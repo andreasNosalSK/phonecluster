@@ -1,6 +1,10 @@
 {
   "name": "code-server",
   "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["vscode", "ide", "dev", "uniza-fri"],
+  "hardware_notes": "Great on 4-6 GB Tier 3/2 phones; override PASSWORD before exposing on LAN.",
   "description": "VS Code in the Browser (code-server ARM64) for mobile/LAN remote development",
   "arch": "arm64",
   "min_ram_mb": 768,

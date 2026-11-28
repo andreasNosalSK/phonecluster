@@ -1,0 +1,33 @@
+{
+  "name": "cpp-distcc-sanitizer-farm",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "embedded",
+  "tags": ["cpp", "distcc", "valgrind", "clang", "uniza-fri"],
+  "hardware_notes": "Tier 2 Debian distributed C/C++ compile farm (`pc distcc-env`) + parallel Valgrind leak/sanitizer runner.",
+  "description": "Distributed C/C++ Compile Farm (distcc, Clang, GCC) & Parallel Valgrind Memory-Leak Runner",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "cpp-distcc-sanitizer-farm",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": [
+        "distcc",
+        "g++",
+        "clang",
+        "clang-tidy",
+        "cmake",
+        "ninja-build",
+        "valgrind",
+        "gdb"
+      ],
+      "workdir": "/srv/phonecluster/cpp-distcc-sanitizer-farm"
+    }
+  }
+}

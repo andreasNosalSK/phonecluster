@@ -1,6 +1,10 @@
 {
   "name": "terraria-tshock",
   "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": ["terraria", "tshock", "gaming", "multiplayer"],
+  "hardware_notes": "Runs smoothly on 4 GB+ Tier 3/2 phones.",
   "description": "Terraria / TShock Dedicated Multiplayer Server (ARM64 compatible)",
   "arch": "arm64",
   "min_ram_mb": 1024,

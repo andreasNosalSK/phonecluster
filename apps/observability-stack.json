@@ -1,0 +1,13 @@
+{
+  "name": "observability-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": ["observability", "uptime-kuma", "prometheus", "grafana", "stack"],
+  "hardware_notes": "Deploys Uptime Kuma (3001) + Prometheus (9090) + Grafana (3002) across Tier 3 Docker phones.",
+  "description": "1-Click Cluster Observability Stack: Uptime Kuma -> Prometheus -> Grafana",
+  "services": [
+    { "app": "uptime-kuma", "env": {}, "node": null, "tier": null },
+    { "app": "prometheus", "env": {}, "node": null, "tier": null },
+    { "app": "grafana", "env": {}, "node": null, "tier": null }
+  ]
+}

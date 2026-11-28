@@ -1,0 +1,29 @@
+{
+  "name": "prometheus",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["prometheus", "metrics", "tsdb", "observability"],
+  "hardware_notes": "ARM64 Prometheus metrics scraper & TSDB on Tier 3 Snap Docker (9090/tcp) with Snap-safe data mount.",
+  "description": "Prometheus Time-Series Metrics Collector & Alerting Engine (9090/tcp)",
+  "arch": "arm64",
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "prometheus",
+  "ports": [
+    { "proto": "tcp", "internal": 9090, "expose": 9090 }
+  ],
+  "healthcheck": { "tcp": 9090, "interval_sec": 30 },
+  "env_defaults": {},
+  "adapters": {
+    "tier3_docker": {
+      "image": "prom/prometheus:latest",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "data", "container": "/prometheus" }],
+      "env": {}
+    }
+  }
+}

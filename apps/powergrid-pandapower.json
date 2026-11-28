@@ -1,0 +1,25 @@
+{
+  "name": "powergrid-pandapower",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "electrical",
+  "tags": ["pandapower", "microgrid", "solar", "battery", "power-flow"],
+  "hardware_notes": "Tier 2 Debian Python venv with pandapower for 3-phase power-flow, solar & battery storage studies.",
+  "description": "Microgrid, Solar + Battery Storage & 3-Phase Power-Flow Simulation Toolchain (pandapower)",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "powergrid-pandapower",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["python3", "python3-venv", "python3-numpy", "python3-scipy"],
+      "install_cmd": "python3 -m venv /srv/phonecluster/powergrid-pandapower/venv && /srv/phonecluster/powergrid-pandapower/venv/bin/pip install --no-cache-dir pandapower",
+      "workdir": "/srv/phonecluster/powergrid-pandapower"
+    }
+  }
+}

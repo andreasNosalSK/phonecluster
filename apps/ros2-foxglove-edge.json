@@ -1,0 +1,36 @@
+{
+  "name": "ros2-foxglove-edge",
+  "type": "app",
+  "mode": "service",
+  "category": "mechatronics",
+  "tags": ["ros2", "robotics", "foxglove", "jazzy", "telemetry"],
+  "hardware_notes": "Best on 4-6 GB Tier 3 Ubuntu Touch Docker phone; exposes Foxglove WebSocket bridge on 8768/tcp (avoids worker :8765).",
+  "description": "ROS 2 Jazzy Edge Node & Foxglove Studio WebSocket Telemetry Bridge (8768/tcp)",
+  "arch": "arm64",
+  "min_ram_mb": 1024,
+  "max_ram_mb": 2048,
+  "max_cpus": 3.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "ros2-foxglove-edge",
+  "ports": [
+    { "proto": "tcp", "internal": 8768, "expose": 8768 }
+  ],
+  "healthcheck": { "tcp": 8768, "interval_sec": 30 },
+  "env_defaults": {
+    "ROS_DOMAIN_ID": "0"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ros:jazzy-ros-base",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "ws", "container": "/ros2_ws" }],
+      "command": [
+        "bash",
+        "-lc",
+        "apt-get update -qq && apt-get install -y --no-install-recommends ros-jazzy-foxglove-bridge && source /opt/ros/jazzy/setup.bash && exec ros2 launch foxglove_bridge foxglove_bridge_launch.xml port:=8768"
+      ],
+      "env": {}
+    }
+  }
+}

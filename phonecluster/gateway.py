@@ -190,6 +190,22 @@ GATEWAY_PRESETS: dict[str, dict[str, Any]] = {
             "api.github.com",
         ],
     },
+    "ghcr_codeberg": {
+        "label": "GHCR & Codeberg Containers",
+        "domains": [
+            "ghcr.io",
+            "pkg-containers.githubusercontent.com",
+            "codeberg.org",
+        ],
+    },
+    "pypi_science": {
+        "label": "PyPI, SciPy & HuggingFace",
+        "domains": [
+            "pypi.org",
+            "files.pythonhosted.org",
+            "huggingface.co",
+        ],
+    },
 }
 
 

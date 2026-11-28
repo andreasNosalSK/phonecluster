@@ -1,0 +1,31 @@
+{
+  "name": "adminer-ui",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["adminer", "sql", "database", "ui", "uniza-fri"],
+  "hardware_notes": "Tiny (~64 MB RAM) web SQL client for PostgreSQL, MySQL & SQLite on Tier 3 Docker (8085/tcp).",
+  "description": "Adminer Lightweight Web Database Management UI for PostgreSQL / MySQL / SQLite (8085/tcp)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "adminer-ui",
+  "ports": [
+    { "proto": "tcp", "internal": 8080, "expose": 8085 }
+  ],
+  "healthcheck": { "tcp": 8085, "interval_sec": 30 },
+  "env_defaults": {
+    "ADMINER_DESIGN": "pepa-linha-dark"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "adminer:latest",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {}
+    }
+  }
+}

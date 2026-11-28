@@ -1,0 +1,13 @@
+{
+  "name": "db-student-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": ["database", "postgres", "redis", "adminer", "uniza-fri", "stack"],
+  "hardware_notes": "Deploys PostgreSQL 16 + Redis 7 + Adminer Web UI in order for database & backend labs.",
+  "description": "1-Click Student Database Stack: PostgreSQL 16 (5432) -> Redis 7 (6379) -> Adminer UI (8085)",
+  "services": [
+    { "app": "postgres-db", "env": {}, "node": null, "tier": null },
+    { "app": "redis-cache", "env": {}, "node": null, "tier": null },
+    { "app": "adminer-ui", "env": {}, "node": null, "tier": null }
+  ]
+}

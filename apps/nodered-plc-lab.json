@@ -1,0 +1,37 @@
+{
+  "name": "nodered-plc-lab",
+  "type": "app",
+  "mode": "service",
+  "category": "mechatronics",
+  "tags": ["nodered", "plc", "modbus", "mqtt", "automation"],
+  "hardware_notes": "Runs on Tier 3 Snap Docker (Snap-safe `/data` mount) or Tier 2 Debian; exposes Flow Editor on 1880/tcp.",
+  "description": "Node-RED Visual PLC, MQTT & Industrial Automation Lab (1880/tcp)",
+  "arch": "arm64",
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "nodered-plc-lab",
+  "ports": [
+    { "proto": "tcp", "internal": 1880, "expose": 1880 }
+  ],
+  "healthcheck": { "tcp": 1880, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "nodered/node-red:latest",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "data", "container": "/data" }],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["nodejs", "npm"],
+      "install_cmd": "npm install -g --unsafe-perm node-red",
+      "workdir": "/srv/phonecluster/nodered-plc-lab",
+      "start_cmd": "node-red -u /srv/phonecluster/nodered-plc-lab/data -p 1880"
+    }
+  }
+}

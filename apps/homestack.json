@@ -1,6 +1,9 @@
 {
   "name": "homestack",
   "type": "stack",
+  "category": "homelab",
+  "tags": ["smarthome", "mqtt", "homeassistant", "stack"],
+  "hardware_notes": "Places Mosquitto on Tier 2/1 and Home Assistant on Tier 3/2 automatically.",
   "description": "One-Click Smart Home Stack: deploys Mosquitto MQTT Broker followed by Home Assistant",
   "services": [
     { "app": "mosquitto", "env": {}, "node": null, "tier": null },

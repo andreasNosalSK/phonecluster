@@ -1,0 +1,24 @@
+{
+  "name": "spice-circuit-lab",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "electrical",
+  "tags": ["spice", "ngspice", "kicad", "pcb", "circuits"],
+  "hardware_notes": "Tier 2 Debian ngspice + KiCad CLI for parallel Monte Carlo analog simulation & Gerber/BOM automation.",
+  "description": "Analog / Mixed-Signal SPICE Simulator (ngspice) & KiCad Gerber/BOM Automation Toolchain",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "spice-circuit-lab",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["ngspice", "kicad-cli", "python3-numpy"],
+      "workdir": "/srv/phonecluster/spice-circuit-lab"
+    }
+  }
+}

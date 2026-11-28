@@ -46,6 +46,20 @@ MAX_PROFILE_BYTES = 64 * 1024  # 64 KiB cap for custom profile JSON imports
 _MAX_WORKER_SVC_RESP_BYTES = 512 * 1024
 _DIRECT_OPENER = build_direct_opener()
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_SAFE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+VALID_APP_CATEGORIES = (
+    "printfarm",
+    "embedded",
+    "mechatronics",
+    "materials",
+    "electrical",
+    "ai",
+    "it",
+    "homelab",
+    "gaming",
+    "compute",
+)
+VALID_APP_MODES = ("service", "toolchain")
 _TIER_TO_ADAPTER = {
     3: "tier3_docker",
     2: "tier2_debian",
@@ -107,6 +121,29 @@ def validate_profile(raw: Any) -> dict[str, Any]:
         raise ValueError(f"Profile 'type' must be 'app' or 'stack' (got {ptype!r})")
     desc = str(raw.get("description") or "").strip()[:300]
 
+    category = str(raw.get("category") or "it").strip().lower() or "it"
+    if category not in VALID_APP_CATEGORIES:
+        raise ValueError(
+            f"Profile 'category' must be one of {', '.join(VALID_APP_CATEGORIES)} (got {category!r})"
+        )
+
+    raw_tags = raw.get("tags")
+    clean_tags: list[str] = []
+    if raw_tags is not None:
+        if not isinstance(raw_tags, list) or len(raw_tags) > 16:
+            raise ValueError("Profile 'tags' must be a list of at most 16 short lowercase strings")
+        for t in raw_tags:
+            ts = str(t or "").strip().lower()
+            if not _SAFE_TAG_RE.fullmatch(ts):
+                raise ValueError(f"Invalid tag {t!r} (use lowercase a-z0-9._-, max 32 chars)")
+            if ts not in clean_tags:
+                clean_tags.append(ts)
+
+    hw_notes = str(raw.get("hardware_notes") or "").strip()
+    if "\x00" in hw_notes:
+        raise ValueError("hardware_notes cannot contain NUL bytes")
+    hw_notes = hw_notes[:300]
+
     if ptype == "stack":
         raw_svcs = raw.get("services")
         if not isinstance(raw_svcs, list) or not raw_svcs or len(raw_svcs) > 16:
@@ -130,11 +167,18 @@ def validate_profile(raw: Any) -> dict[str, Any]:
         return {
             "name": name,
             "type": "stack",
+            "mode": "stack",
+            "category": category,
+            "tags": clean_tags,
+            "hardware_notes": hw_notes,
             "description": desc,
             "services": clean_svcs,
         }
 
     # Single-app profile validation
+    mode = str(raw.get("mode") or "service").strip().lower() or "service"
+    if mode not in VALID_APP_MODES:
+        raise ValueError(f"Profile 'mode' must be one of {', '.join(VALID_APP_MODES)} (got {mode!r})")
     arch = str(raw.get("arch") or "any").strip().lower()[:32]
     min_ram = raw.get("min_ram_mb", 128)
     max_ram = raw.get("max_ram_mb", max(256, int(min_ram) if isinstance(min_ram, int) and not isinstance(min_ram, bool) else 256))
@@ -157,7 +201,7 @@ def validate_profile(raw: Any) -> dict[str, Any]:
 
     thermal_pausable = bool(raw.get("thermal_pausable", False))
     opt_in = bool(raw.get("opt_in", False))
-    autostart = bool(raw.get("autostart", True))
+    autostart = False if mode == "toolchain" else bool(raw.get("autostart", True))
 
     raw_tiers = raw.get("preferred_tiers")
     if raw_tiers is None:
@@ -201,9 +245,11 @@ def validate_profile(raw: Any) -> dict[str, Any]:
             if not isinstance(ad_cfg, dict):
                 raise ValueError(f"Adapter '{ad_name}' must be an object")
             start_cmd = str(ad_cfg.get("start_cmd") or "").strip()
-            if not start_cmd or "\x00" in start_cmd:
+            if "\x00" in start_cmd:
+                raise ValueError(f"Adapter '{ad_name}' start_cmd cannot contain NUL bytes")
+            if mode != "toolchain" and not start_cmd:
                 raise ValueError(f"Adapter '{ad_name}' requires a non-empty 'start_cmd'")
-            entry: dict[str, Any] = {"start_cmd": start_cmd}
+            entry: dict[str, Any] = {"start_cmd": start_cmd} if start_cmd else {}
             for pkg_key in ("apt", "pkg", "pip"):
                 if pkg_key in ad_cfg and ad_cfg[pkg_key] is not None:
                     raw_pl = ad_cfg[pkg_key]
@@ -233,6 +279,10 @@ def validate_profile(raw: Any) -> dict[str, Any]:
     return {
         "name": name,
         "type": "app",
+        "mode": mode,
+        "category": category,
+        "tags": clean_tags,
+        "hardware_notes": hw_notes,
         "description": desc,
         "arch": arch,
         "opt_in": opt_in,
@@ -343,7 +393,12 @@ class AppCatalog:
         self.apps_dir = (apps_dir or default_apps_dir()).resolve()
         self.custom_dir = (custom_dir or (self.apps_dir / "custom")).resolve()
 
-    def list_profiles(self) -> list[dict[str, Any]]:
+    def list_profiles(
+        self,
+        *,
+        category: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
         profiles: dict[str, dict[str, Any]] = {}
         for folder, source in ((self.apps_dir, "builtin"), (self.custom_dir, "custom")):
             if not folder.is_dir():
@@ -356,7 +411,31 @@ class AppCatalog:
                     profiles[clean["name"]] = clean
                 except (OSError, ValueError) as exc:
                     LOG.warning("Skipping invalid app profile %s: %s", p, exc)
-        return [profiles[k] for k in sorted(profiles.keys())]
+        items = [profiles[k] for k in sorted(profiles.keys())]
+        cat_f = str(category or "").strip().lower()
+        if cat_f and cat_f != "all":
+            if cat_f == "custom":
+                items = [p for p in items if p.get("source") == "custom"]
+            else:
+                items = [p for p in items if p.get("category") == cat_f]
+        q = str(search or "").strip().lower()
+        if q:
+            filtered: list[dict[str, Any]] = []
+            for p in items:
+                hay = " ".join(
+                    [
+                        str(p.get("name") or ""),
+                        str(p.get("description") or ""),
+                        str(p.get("category") or ""),
+                        str(p.get("mode") or ""),
+                        str(p.get("hardware_notes") or ""),
+                        " ".join(str(t) for t in (p.get("tags") or [])),
+                    ]
+                ).lower()
+                if q in hay:
+                    filtered.append(p)
+            items = filtered
+        return items
 
     def get_profile(self, name: str) -> dict[str, Any]:
         clean_name = validate_app_name(name)

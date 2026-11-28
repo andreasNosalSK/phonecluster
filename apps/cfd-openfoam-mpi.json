@@ -1,0 +1,24 @@
+{
+  "name": "cfd-openfoam-mpi",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "materials",
+  "tags": ["cfd", "openfoam", "mpi", "fluids", "hpc"],
+  "hardware_notes": "Multi-phone micro-CFD solver on Tier 2 Debian; pair with `pc mpi-hostfile` and active cooling.",
+  "description": "Multi-Phone OpenFOAM + OpenMPI Micro-CFD Solver Toolchain",
+  "arch": "arm64",
+  "min_ram_mb": 1536,
+  "max_ram_mb": 3584,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "cfd-openfoam-mpi",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["openfoam", "openmpi-bin"],
+      "workdir": "/srv/phonecluster/cfd-openfoam-mpi"
+    }
+  }
+}

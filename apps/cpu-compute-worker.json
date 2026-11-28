@@ -1,6 +1,10 @@
 {
   "name": "cpu-compute-worker",
   "type": "app",
+  "mode": "service",
+  "category": "compute",
+  "tags": ["compute", "batch", "thermal-pausable", "opt-in"],
+  "hardware_notes": "Opt-in continuous CPU compute; automatically pauses when phone reaches pause_running_at_c.",
   "description": "Opt-in Thermal-Pausable Background CPU Compute / Miner Worker (auto-pauses when phone hits pause_running_at_c)",
   "arch": "arm64",
   "opt_in": true,

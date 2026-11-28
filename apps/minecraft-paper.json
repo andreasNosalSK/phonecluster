@@ -1,6 +1,10 @@
 {
   "name": "minecraft-paper",
   "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": ["minecraft", "papermc", "java", "gaming"],
+  "hardware_notes": "Best on 6-8 GB Tier 3 Ubuntu Touch or Tier 2 Debian phone with fan cooling.",
   "description": "PaperMC Minecraft Java Server (ARM64) with automatic EULA, memory caps, and persistent world data",
   "arch": "arm64",
   "min_ram_mb": 3072,

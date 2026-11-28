@@ -1,6 +1,10 @@
 {
   "name": "homeassistant",
   "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["homeassistant", "smarthome", "iot", "homelab"],
+  "hardware_notes": "Uses Docker host networking on Tier 3 for mDNS/Zigbee discovery; 4 GB+ RAM recommended.",
   "description": "Home Assistant Smart Home Hub (Docker host network on Tier 3 or Python Core venv on Tier 2 Debian)",
   "arch": "arm64",
   "min_ram_mb": 1024,

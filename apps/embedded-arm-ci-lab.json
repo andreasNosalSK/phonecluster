@@ -1,0 +1,32 @@
+{
+  "name": "embedded-arm-ci-lab",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "embedded",
+  "tags": ["arm", "stm32", "riscv", "qemu", "firmware", "uniza-fri"],
+  "hardware_notes": "Installs ARM/RISC-V bare-metal cross-compilers & QEMU on Tier 2 Debian for parallel `pc map` firmware CI.",
+  "description": "STM32 / ARM Cortex-M / RISC-V Cross-Compiler & Bare-Metal QEMU CI Toolchain",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "embedded-arm-ci-lab",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": [
+        "gcc-arm-none-eabi",
+        "gdb-multiarch",
+        "qemu-system-arm",
+        "qemu-system-misc",
+        "openocd",
+        "cmake",
+        "ninja-build"
+      ],
+      "workdir": "/srv/phonecluster/embedded-arm-ci-lab"
+    }
+  }
+}

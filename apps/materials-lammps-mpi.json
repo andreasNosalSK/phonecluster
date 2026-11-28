@@ -1,0 +1,24 @@
+{
+  "name": "materials-lammps-mpi",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "materials",
+  "tags": ["lammps", "molecular-dynamics", "mpi", "alloys", "polymers"],
+  "hardware_notes": "Tier 2 Debian LAMMPS + OpenMPI molecular dynamics toolchain for crystal/alloy/polymer sweeps.",
+  "description": "LAMMPS + OpenMPI Molecular Dynamics Toolchain for Crystal, Alloy & Polymer Sweeps",
+  "arch": "arm64",
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "materials-lammps-mpi",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["lammps", "openmpi-bin", "python3-numpy"],
+      "workdir": "/srv/phonecluster/materials-lammps-mpi"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "ai-workshop-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": ["ai", "llm", "llama-cpp", "open-webui", "stack"],
+  "hardware_notes": "Spreads llama-server (compute/RAM phone) and Open WebUI (Tier 3 Docker phone) across your cluster.",
+  "description": "1-Click Offline Local AI Workshop Stack: llama-server (8081/tcp) -> Open WebUI (3008/tcp)",
+  "services": [
+    { "app": "llama-server", "env": {}, "node": null, "tier": null },
+    { "app": "open-webui", "env": {}, "node": null, "tier": null }
+  ]
+}

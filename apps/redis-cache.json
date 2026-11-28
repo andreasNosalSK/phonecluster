@@ -1,0 +1,35 @@
+{
+  "name": "redis-cache",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["redis", "cache", "queue", "database"],
+  "hardware_notes": "Ultra-fast in-memory key-value store on Tier 3 Docker or Tier 2 Debian (6379/tcp).",
+  "description": "Redis 7 In-Memory Cache & Message Queue Server (6379/tcp, Tier 3 Docker or Tier 2 Debian)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "redis-cache",
+  "ports": [
+    { "proto": "tcp", "internal": 6379, "expose": 6379 }
+  ],
+  "healthcheck": { "tcp": 6379, "interval_sec": 20 },
+  "env_defaults": {},
+  "adapters": {
+    "tier3_docker": {
+      "image": "redis:7-alpine",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "data", "container": "/data" }],
+      "command": ["redis-server", "--appendonly", "yes"],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["redis-server"],
+      "workdir": "/srv/phonecluster/redis-cache",
+      "start_cmd": "redis-server --bind 0.0.0.0 --port 6379 --appendonly yes"
+    }
+  }
+}

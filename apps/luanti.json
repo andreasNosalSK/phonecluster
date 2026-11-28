@@ -1,6 +1,10 @@
 {
   "name": "luanti",
   "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": ["luanti", "minetest", "udp", "gaming"],
+  "hardware_notes": "Uses UDP 30000 via Master Dynamic UDP Ingress.",
   "description": "Luanti (Minetest) Open-Source Voxel Game Server (UDP 30000 — ideal for ARM64 & UDP Ingress)",
   "arch": "arm64",
   "min_ram_mb": 512,

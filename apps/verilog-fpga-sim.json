@@ -1,0 +1,24 @@
+{
+  "name": "verilog-fpga-sim",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "electrical",
+  "tags": ["verilog", "systemverilog", "iverilog", "verilator", "yosys", "fpga"],
+  "hardware_notes": "Tier 2 Debian Icarus Verilog, Verilator & Yosys for parallel HDL regression suites via `pc map`.",
+  "description": "Parallel Verilog / SystemVerilog HDL Verification & Synthesis Toolchain (Icarus / Verilator / Yosys)",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "verilog-fpga-sim",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["iverilog", "verilator", "yosys"],
+      "workdir": "/srv/phonecluster/verilog-fpga-sim"
+    }
+  }
+}

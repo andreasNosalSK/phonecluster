@@ -1,0 +1,32 @@
+{
+  "name": "grafana",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["grafana", "dashboards", "metrics", "observability"],
+  "hardware_notes": "ARM64 Grafana visualization dashboard on Tier 3 Snap Docker (3002/tcp -> internal 3000) with Snap-safe storage.",
+  "description": "Grafana OSS Telemetry & Lab Metrics Visualization Server (3002/tcp)",
+  "arch": "arm64",
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "grafana",
+  "ports": [
+    { "proto": "tcp", "internal": 3000, "expose": 3002 }
+  ],
+  "healthcheck": { "tcp": 3002, "interval_sec": 30 },
+  "env_defaults": {
+    "GF_SECURITY_ADMIN_USER": "admin",
+    "GF_SECURITY_ADMIN_PASSWORD": "change-me-phonecluster"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "grafana/grafana-oss:latest",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "data", "container": "/var/lib/grafana" }],
+      "env": {}
+    }
+  }
+}

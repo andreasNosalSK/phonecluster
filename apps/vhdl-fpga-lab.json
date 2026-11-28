@@ -1,0 +1,25 @@
+{
+  "name": "vhdl-fpga-lab",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "embedded",
+  "tags": ["vhdl", "fpga", "ghdl", "yosys", "cocotb", "uniza-fri"],
+  "hardware_notes": "Tier 2 Debian ARM64 VHDL simulation (`ghdl` + `cocotb`) and open iCE40 FPGA synthesis for digital logic labs.",
+  "description": "ARM64 VHDL Simulation (GHDL + cocotb) & Open FPGA Synthesis Toolchain (Yosys / nextpnr-ice40)",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "vhdl-fpga-lab",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["ghdl", "yosys", "nextpnr-ice40", "python3-venv"],
+      "install_cmd": "python3 -m venv /srv/phonecluster/vhdl-fpga-lab/venv && /srv/phonecluster/vhdl-fpga-lab/venv/bin/pip install --no-cache-dir cocotb",
+      "workdir": "/srv/phonecluster/vhdl-fpga-lab"
+    }
+  }
+}

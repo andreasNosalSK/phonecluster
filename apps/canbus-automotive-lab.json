@@ -1,0 +1,44 @@
+{
+  "name": "canbus-automotive-lab",
+  "type": "app",
+  "mode": "service",
+  "category": "embedded",
+  "tags": ["canbus", "automotive", "ecu", "telemetry", "uniza-fri"],
+  "hardware_notes": "Pure-Python stdlib monitor on any tier (optional `can-utils` on Tier 2 Debian); listens on 8186/tcp.",
+  "description": "Automotive / Industrial CAN-Bus Telemetry Analyzer, Bitfield Signal Decoder & Offline Monitor UI",
+  "arch": "any",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [2, 3, 1],
+  "persistent_dir": "canbus-automotive-lab",
+  "ports": [
+    { "proto": "tcp", "internal": 8186, "expose": 8186 }
+  ],
+  "healthcheck": { "tcp": 8186, "interval_sec": 20 },
+  "env_defaults": {
+    "PORT": "8186"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "python:3.12-slim",
+      "network_mode": "bridge",
+      "install_script": "scripts/apps/canbus_analyzer.py",
+      "mounts": [{ "subpath": "app", "container": "/app" }],
+      "command": ["python3", "/app/canbus_analyzer.py"],
+      "env": { "PORT": "8186" }
+    },
+    "tier2_debian": {
+      "apt": ["python3", "can-utils"],
+      "install_script": "scripts/apps/canbus_analyzer.py",
+      "workdir": "/srv/phonecluster/canbus-automotive-lab",
+      "start_cmd": "python3 /srv/phonecluster/canbus-automotive-lab/canbus_analyzer.py"
+    },
+    "tier1_termux": {
+      "pkg": ["python"],
+      "install_script": "scripts/apps/canbus_analyzer.py",
+      "start_cmd": "python3 canbus_analyzer.py"
+    }
+  }
+}

@@ -212,8 +212,14 @@ action:
 Deploy long-running apps and multi-service stacks across Tier 3 (Ubuntu Touch Snap Docker), Tier 2 (rooted Debian 13 chroot), and Tier 1 (Termux) with automatic RAM/thermal placement, restart backoff, rolling logs, and zero-pip TCP/UDP Master Ingress:
 
 ```bash
-# Browse starter catalog (minecraft-paper, velocity-proxy, homeassistant, mosquitto, homestack, code-server, terraria-tshock, luanti, cpu-compute-worker)
-pc apps list
+# Browse starter & engineering expansion catalog by category or keyword
+pc app catalog --category embedded
+pc app catalog --category printfarm
+pc app catalog --search vhdl
+
+# Run parallel engineering & FRI UNIZA simulation sweeps (`examples/simulations/`)
+pc map --script examples/simulations/reliability_tmr_mc.py --repeat 4 --output-jsonl tmr.jsonl
+pc map --script examples/simulations/discrete_event_queue.py --repeat 4 --output-jsonl queue.jsonl
 
 # Smart-place & deploy an app or ordered stack (auto-exposes configured ports via Master Ingress)
 pc apps deploy homestack

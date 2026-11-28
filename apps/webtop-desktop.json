@@ -1,0 +1,33 @@
+{
+  "name": "webtop-desktop",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["desktop", "xfce", "browser", "linux", "remote"],
+  "hardware_notes": "Best on 4-6 GB Tier 3 Ubuntu Touch Docker phone (3005/tcp) with Snap-safe /config mount.",
+  "description": "LinuxServer Webtop XFCE Browser Desktop Environment (3005/tcp)",
+  "arch": "arm64",
+  "min_ram_mb": 1536,
+  "max_ram_mb": 3072,
+  "max_cpus": 3.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "webtop-desktop",
+  "ports": [
+    { "proto": "tcp", "internal": 3000, "expose": 3005 }
+  ],
+  "healthcheck": { "tcp": 3005, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PUID": "1000",
+    "PGID": "1000"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/webtop:alpine-xfce",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "config", "container": "/config" }],
+      "env": {}
+    }
+  }
+}

@@ -224,13 +224,22 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
             clean_cmd.append(arg)
 
     clean_env = validate_env_map(adapter.get("env"))
-    return {
+    clean_install_script = ""
+    if adapter.get("install_script"):
+        rel_s = validate_relative_subpath(str(adapter["install_script"]), field_name="tier3_docker.install_script")
+        if not rel_s.startswith("scripts/"):
+            raise ValueError("tier3_docker.install_script must be a relative path under scripts/")
+        clean_install_script = rel_s
+    out: dict[str, Any] = {
         "image": raw_img,
         "network_mode": net_mode,
         "mounts": clean_mounts,
         "env": clean_env,
         "command": clean_cmd,
     }
+    if clean_install_script:
+        out["install_script"] = clean_install_script
+    return out
 
 
 def validate_ports_spec(raw_ports: Any) -> list[dict[str, Any]]:
@@ -383,6 +392,10 @@ def parse_script_requires(script_content: str, *, default_kind: str = "pip") -> 
                 continue
             if ":" in tok:
                 kind_raw, pkg_raw = tok.split(":", 1)
+                kind = kind_raw.strip().lower()
+                pkg = pkg_raw.strip()
+            elif "=" in tok and tok.split("=", 1)[0].strip().lower() in reqs:
+                kind_raw, pkg_raw = tok.split("=", 1)
                 kind = kind_raw.strip().lower()
                 pkg = pkg_raw.strip()
             else:
@@ -1009,7 +1022,10 @@ class ServiceSupervisor:
             env_defaults = validate_env_map(payload.get("env_defaults"))
             env_overrides = validate_env_map(payload.get("env"))
             merged_env = {**env_defaults, **env_overrides}
-            autostart = bool(payload.get("autostart", True))
+            svc_mode = str(payload.get("mode") or "service").strip().lower()
+            if svc_mode not in {"service", "toolchain"}:
+                raise ValueError(f"mode must be 'service' or 'toolchain' (got {svc_mode!r})")
+            autostart = False if svc_mode == "toolchain" else bool(payload.get("autostart", True))
             thermal_pausable = bool(payload.get("thermal_pausable", False))
 
             raw_ram = payload.get("max_ram_mb") or payload.get("min_ram_mb") or 0
@@ -1038,7 +1054,9 @@ class ServiceSupervisor:
                 for m in adapter_cfg.get("mounts") or []:
                     resolve_snap_safe_data_dir(pdir, str(m.get("subpath") or ""), base_root=self.docker_data_root, create=False)
             else:
-                if not isinstance(adapter_cfg, dict) or not str(adapter_cfg.get("start_cmd") or "").strip():
+                if not isinstance(adapter_cfg, dict):
+                    raise ValueError(f"{adapter} adapter must be a JSON object")
+                if svc_mode != "toolchain" and not str(adapter_cfg.get("start_cmd") or "").strip():
                     raise ValueError(f"{adapter} adapter requires a non-empty 'start_cmd'")
                 raw_apt = adapter_cfg.get("apt") or adapter_cfg.get("pkg") or []
                 if not isinstance(raw_apt, list):
@@ -1241,9 +1259,21 @@ class ServiceSupervisor:
             return False, err
 
         cname = f"pc-app-{name}"
-        # Prepare Snap-confined persistent directories
+        # Prepare Snap-confined persistent directories (and stage bundled app script if included)
         try:
-            resolve_snap_safe_data_dir(pdir, base_root=self.docker_data_root, create=True)
+            app_root_dir = resolve_snap_safe_data_dir(pdir, base_root=self.docker_data_root, create=True)
+            script_content = svc.manifest.get("_install_script_content")
+            script_name = Path(str(svc.manifest.get("_install_script_name") or "")).name
+            if isinstance(script_content, str) and script_content and script_name:
+                target_sub = adapter_cfg["mounts"][0]["subpath"] if adapter_cfg["mounts"] else ""
+                stage_base = (
+                    resolve_snap_safe_data_dir(pdir, target_sub, base_root=self.docker_data_root, create=True)
+                    if target_sub
+                    else app_root_dir
+                )
+                staged_p = stage_base / script_name
+                staged_p.write_text(script_content, encoding="utf-8")
+                staged_p.chmod(0o755)
             mount_args: list[str] = []
             for m in adapter_cfg["mounts"]:
                 host_dir = resolve_snap_safe_data_dir(pdir, m["subpath"], base_root=self.docker_data_root, create=True)
@@ -1518,6 +1548,16 @@ class ServiceSupervisor:
                     svc.status = "failed"
                     svc.last_error = err
                 return False, err
+
+        adapter_cfg = svc.manifest["adapters"][svc.adapter]
+        if str(svc.manifest.get("mode") or "service").strip().lower() == "toolchain" and not str(adapter_cfg.get("start_cmd") or "").strip():
+            with self._lock:
+                svc.status = "stopped"
+                svc.desired_state = "stopped"
+                svc.last_error = ""
+                self._save_services_locked()
+            logger.write_line(f"Toolchain '{name}' installed and ready for `pc run` / `pc map` / `pc mpi-hostfile` jobs.")
+            return True, ""
 
         self._stop_local_supervisor_thread(name)
         stop_ev = threading.Event()

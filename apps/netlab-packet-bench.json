@@ -1,0 +1,36 @@
+{
+  "name": "netlab-packet-bench",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["networking", "iperf3", "tshark", "scapy", "benchmark", "usb", "wifi"],
+  "hardware_notes": "Runs `iperf3 -s` on 5201/tcp + 5201/udp for USB vs Wi-Fi Dual-Plane & VLAN lab throughput testing.",
+  "description": "Network Lab Packet & Throughput Benchmark Suite (iperf3 Server 5201/tcp+udp, tcpdump, tshark, Scapy)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [2, 3],
+  "persistent_dir": "netlab-packet-bench",
+  "ports": [
+    { "proto": "tcp", "internal": 5201, "expose": 5201 },
+    { "proto": "udp", "internal": 5201, "expose": 5201 }
+  ],
+  "healthcheck": { "tcp": 5201, "interval_sec": 20 },
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["iperf3", "tcpdump", "tshark", "mtr-tiny", "python3-scapy"],
+      "workdir": "/srv/phonecluster/netlab-packet-bench",
+      "start_cmd": "iperf3 -s -p 5201"
+    },
+    "tier3_docker": {
+      "image": "networkstatic/iperf3:latest",
+      "network_mode": "bridge",
+      "mounts": [],
+      "command": ["-s", "-p", "5201"],
+      "env": {}
+    }
+  }
+}

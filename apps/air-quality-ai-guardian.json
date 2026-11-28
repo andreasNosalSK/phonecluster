@@ -1,0 +1,46 @@
+{
+  "name": "air-quality-ai-guardian",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": ["air-quality", "voc", "pm25", "mqtt", "ventilation", "3dprinting"],
+  "hardware_notes": "Pure-Python SQLite + EWMA/Z-score anomaly forecaster (8182/tcp); auto-subscribes to printfarm/air/# via MQTT.",
+  "description": "Print-Enclosure Air Quality AI Guardian (VOC/PM2.5/CO2 Anomaly Detection, 10m Forecast & Fan Control)",
+  "arch": "any",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [2, 3, 1],
+  "persistent_dir": "air-quality-ai-guardian",
+  "ports": [
+    { "proto": "tcp", "internal": 8182, "expose": 8182 }
+  ],
+  "healthcheck": { "tcp": 8182, "interval_sec": 20 },
+  "env_defaults": {
+    "PORT": "8182",
+    "DATA_DIR": "./data",
+    "MQTT_HOST": ""
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "python:3.12-slim",
+      "network_mode": "bridge",
+      "install_script": "scripts/apps/air_quality_guardian.py",
+      "mounts": [{ "subpath": "data", "container": "/data" }],
+      "command": ["python3", "/data/air_quality_guardian.py"],
+      "env": { "PORT": "8182", "DATA_DIR": "/data" }
+    },
+    "tier2_debian": {
+      "apt": ["python3", "mosquitto-clients"],
+      "install_script": "scripts/apps/air_quality_guardian.py",
+      "workdir": "/srv/phonecluster/air-quality-ai-guardian",
+      "start_cmd": "python3 /srv/phonecluster/air-quality-ai-guardian/air_quality_guardian.py"
+    },
+    "tier1_termux": {
+      "pkg": ["python"],
+      "install_script": "scripts/apps/air_quality_guardian.py",
+      "start_cmd": "python3 air_quality_guardian.py"
+    }
+  }
+}

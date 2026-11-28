@@ -1,0 +1,51 @@
+{
+  "name": "printfarm-ai-watcher",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": ["3dprinting", "ai", "spaghetti", "moonraker", "octoprint"],
+  "hardware_notes": "Runs on Tier 1/2/3; optional ONNX model or stdlib heuristic; AUTO_PAUSE defaults to FALSE (alert-only).",
+  "description": "3D Print Farm AI Failure / Spaghetti Watcher with Moonraker & OctoPrint Gated Auto-Pause",
+  "arch": "any",
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 3.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [3, 2, 1],
+  "persistent_dir": "printfarm-ai-watcher",
+  "ports": [
+    { "proto": "tcp", "internal": 8180, "expose": 8180 }
+  ],
+  "healthcheck": { "tcp": 8180, "interval_sec": 20 },
+  "env_defaults": {
+    "PORT": "8180",
+    "CAMERA_URL": "",
+    "MOONRAKER_URL": "",
+    "OCTOPRINT_URL": "",
+    "MQTT_HOST": "",
+    "CHECK_INTERVAL_SEC": "5",
+    "FAILURE_STREAK_THRESHOLD": "3",
+    "AUTO_PAUSE": "FALSE"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "python:3.12-slim",
+      "network_mode": "bridge",
+      "install_script": "scripts/apps/printfarm_ai_watcher.py",
+      "mounts": [{ "subpath": "app", "container": "/app" }],
+      "command": ["python3", "/app/printfarm_ai_watcher.py"],
+      "env": { "PORT": "8180" }
+    },
+    "tier2_debian": {
+      "apt": ["python3"],
+      "install_script": "scripts/apps/printfarm_ai_watcher.py",
+      "workdir": "/srv/phonecluster/printfarm-ai-watcher",
+      "start_cmd": "python3 /srv/phonecluster/printfarm-ai-watcher/printfarm_ai_watcher.py"
+    },
+    "tier1_termux": {
+      "pkg": ["python"],
+      "install_script": "scripts/apps/printfarm_ai_watcher.py",
+      "start_cmd": "python3 printfarm_ai_watcher.py"
+    }
+  }
+}

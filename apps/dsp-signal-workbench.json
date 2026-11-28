@@ -1,0 +1,44 @@
+{
+  "name": "dsp-signal-workbench",
+  "type": "app",
+  "mode": "service",
+  "category": "embedded",
+  "tags": ["dsp", "fir", "iir", "bode", "signals", "uniza-fri"],
+  "hardware_notes": "Runs on any tier with zero pip dependencies; serves offline SVG Bode & waveform workbench on 8188/tcp.",
+  "description": "Interactive Offline FIR/IIR Digital Filter Designer, Bode Plotter & Signal Filtering Workbench",
+  "arch": "any",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [2, 3, 1],
+  "persistent_dir": "dsp-signal-workbench",
+  "ports": [
+    { "proto": "tcp", "internal": 8188, "expose": 8188 }
+  ],
+  "healthcheck": { "tcp": 8188, "interval_sec": 20 },
+  "env_defaults": {
+    "PORT": "8188"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "python:3.12-slim",
+      "network_mode": "bridge",
+      "install_script": "scripts/apps/dsp_workbench.py",
+      "mounts": [{ "subpath": "app", "container": "/app" }],
+      "command": ["python3", "/app/dsp_workbench.py"],
+      "env": { "PORT": "8188" }
+    },
+    "tier2_debian": {
+      "apt": ["python3"],
+      "install_script": "scripts/apps/dsp_workbench.py",
+      "workdir": "/srv/phonecluster/dsp-signal-workbench",
+      "start_cmd": "python3 /srv/phonecluster/dsp-signal-workbench/dsp_workbench.py"
+    },
+    "tier1_termux": {
+      "pkg": ["python"],
+      "install_script": "scripts/apps/dsp_workbench.py",
+      "start_cmd": "python3 dsp_workbench.py"
+    }
+  }
+}

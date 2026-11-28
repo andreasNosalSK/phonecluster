@@ -1,6 +1,10 @@
 {
   "name": "velocity-proxy",
   "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": ["minecraft", "velocity", "proxy", "gaming"],
+  "hardware_notes": "Lightweight 512 MB proxy; pairs with minecraft-paper over USB/LAN.",
   "description": "PaperMC Velocity Minecraft Reverse Proxy (routes players across cluster game servers)",
   "arch": "arm64",
   "min_ram_mb": 512,

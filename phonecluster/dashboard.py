@@ -1548,6 +1548,25 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
             </label>
           </div>
         </div>
+        <div class="filter-bar" style="margin-bottom:8px;">
+          <label class="sr-only" for="apps-catalog-search">Search app catalog</label>
+          <input id="apps-catalog-search" type="search" placeholder="Search apps, stacks, toolchains, tags (vhdl, printfarm, canbus, fea)..." aria-label="Search app catalog" oninput="onAppCatalogFilterChange()" />
+          <span id="apps-catalog-count" class="hint mono" style="margin:0;"></span>
+        </div>
+        <div id="apps-category-pills" class="chips" style="margin-bottom:10px;" role="group" aria-label="Filter apps by category">
+          <button type="button" class="small primary" data-cat="all" onclick="setAppCategory('all')">All</button>
+          <button type="button" class="small" data-cat="embedded" onclick="setAppCategory('embedded')">Computer Eng / Embedded</button>
+          <button type="button" class="small" data-cat="printfarm" onclick="setAppCategory('printfarm')">Print Farm &amp; AI</button>
+          <button type="button" class="small" data-cat="mechatronics" onclick="setAppCategory('mechatronics')">Mechatronics</button>
+          <button type="button" class="small" data-cat="materials" onclick="setAppCategory('materials')">Materials</button>
+          <button type="button" class="small" data-cat="electrical" onclick="setAppCategory('electrical')">Electrical</button>
+          <button type="button" class="small" data-cat="ai" onclick="setAppCategory('ai')">Local AI</button>
+          <button type="button" class="small" data-cat="it" onclick="setAppCategory('it')">IT &amp; DevOps</button>
+          <button type="button" class="small" data-cat="homelab" onclick="setAppCategory('homelab')">Homelab</button>
+          <button type="button" class="small" data-cat="gaming" onclick="setAppCategory('gaming')">Gaming</button>
+          <button type="button" class="small" data-cat="compute" onclick="setAppCategory('compute')">Compute</button>
+          <button type="button" class="small" data-cat="custom" onclick="setAppCategory('custom')">Custom</button>
+        </div>
         <div id="apps-catalog-grid" class="nodes-grid"></div>
       </div>
 
@@ -5382,6 +5401,145 @@ async function loadAppsTab() {
   await Promise.all([loadAppCatalog(), loadDeployedServices(), loadIngressRoutes()]);
 }
 
+let appCatalogCache = [];
+let activeAppCategory = 'all';
+
+function setAppCategory(cat) {
+  activeAppCategory = String(cat || 'all');
+  const box = document.getElementById('apps-category-pills');
+  if (box) {
+    for (const btn of box.querySelectorAll('button[data-cat]')) {
+      btn.className = 'small' + (btn.dataset.cat === activeAppCategory ? ' primary' : '');
+    }
+  }
+  renderAppCatalog();
+}
+
+function onAppCatalogFilterChange() {
+  renderAppCatalog();
+}
+
+function _mkPill(text, cls) {
+  const sp = document.createElement('span');
+  sp.className = 'pill ' + (cls || 'neutral');
+  sp.textContent = String(text);
+  return sp;
+}
+
+function renderAppCatalog() {
+  const grid = document.getElementById('apps-catalog-grid');
+  const cntEl = document.getElementById('apps-catalog-count');
+  if (!grid) return;
+  const q = (document.getElementById('apps-catalog-search')?.value || '').trim().toLowerCase();
+  const filtered = appCatalogCache.filter(p => {
+    if (activeAppCategory === 'custom') {
+      if (p.source !== 'custom') return false;
+    } else if (activeAppCategory !== 'all') {
+      if ((p.category || 'it') !== activeAppCategory) return false;
+    }
+    if (q) {
+      const hay = [
+        p.name, p.description, p.category, p.mode, p.hardware_notes,
+        Array.isArray(p.tags) ? p.tags.join(' ') : '',
+      ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  if (cntEl) cntEl.textContent = filtered.length + ' / ' + appCatalogCache.length + ' profiles';
+  grid.replaceChildren();
+  if (!filtered.length) {
+    const empty = document.createElement('div');
+    empty.className = 'card';
+    const ep = document.createElement('p');
+    ep.className = 'hint';
+    ep.textContent = 'No app, stack, or toolchain profiles match the current category/search filter.';
+    empty.appendChild(ep);
+    grid.appendChild(empty);
+    return;
+  }
+  for (const p of filtered) {
+    const isStack = p.type === 'stack';
+    const isCustom = p.source === 'custom';
+    const card = document.createElement('div');
+    card.className = 'node-card';
+
+    const head = document.createElement('div');
+    head.className = 'node-head';
+    const title = document.createElement('strong');
+    title.textContent = p.name || '';
+    head.appendChild(title);
+    const headBadges = document.createElement('span');
+    headBadges.style.display = 'inline-flex';
+    headBadges.style.gap = '4px';
+    if (p.mode === 'toolchain') headBadges.appendChild(_mkPill('Toolchain', 'accent'));
+    else if (isStack) headBadges.appendChild(_mkPill('Stack', 'accent'));
+    if (isCustom) headBadges.appendChild(_mkPill('Custom', 'ok'));
+    head.appendChild(headBadges);
+    card.appendChild(head);
+
+    const desc = document.createElement('p');
+    desc.className = 'hint';
+    desc.style.margin = '4px 0 8px';
+    desc.textContent = p.description || '';
+    card.appendChild(desc);
+
+    const chips = document.createElement('div');
+    chips.className = 'chips';
+    chips.style.marginBottom = '8px';
+    if (isStack) {
+      const svcsList = Array.isArray(p.services) ? p.services.map(s => s.app).join(' → ') : '';
+      chips.appendChild(_mkPill(svcsList, 'accent'));
+    } else {
+      for (const t of (p.preferred_tiers || [])) {
+        chips.appendChild(_mkPill('T' + t, 'neutral'));
+      }
+      chips.appendChild(_mkPill((p.min_ram_mb || 0) + ' MB min', 'neutral mono'));
+      if (p.thermal_pausable) chips.appendChild(_mkPill('Thermal Auto-Pause', 'warn'));
+    }
+    if (Array.isArray(p.tags)) {
+      for (const tag of p.tags.slice(0, 5)) {
+        chips.appendChild(_mkPill('#' + tag, 'neutral'));
+      }
+    }
+    card.appendChild(chips);
+
+    if (!isStack && Array.isArray(p.ports) && p.ports.length) {
+      const pLine = document.createElement('div');
+      pLine.className = 'hint mono';
+      pLine.style.margin = '0 0 6px';
+      pLine.textContent = 'Ports: ' + p.ports.map(pt => String(pt.proto || 'tcp').toUpperCase() + ':' + (pt.expose || pt.internal)).join(', ');
+      card.appendChild(pLine);
+    }
+
+    if (p.hardware_notes) {
+      const hw = document.createElement('div');
+      hw.className = 'hint';
+      hw.style.margin = '0 0 8px';
+      hw.textContent = 'Hardware: ' + p.hardware_notes;
+      card.appendChild(hw);
+    }
+
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.margin = '0';
+    const depBtn = document.createElement('button');
+    depBtn.className = 'small primary';
+    depBtn.textContent = p.mode === 'toolchain' ? 'Install Toolchain' : (isStack ? 'Deploy Stack' : 'Deploy');
+    depBtn.addEventListener('click', () => deployCatalogApp(p.name, Boolean(p.opt_in)));
+    row.appendChild(depBtn);
+    if (isCustom) {
+      const delBtn = document.createElement('button');
+      delBtn.className = 'small danger';
+      delBtn.textContent = 'Delete Profile';
+      delBtn.addEventListener('click', () => deleteCustomProfileUi(p.name));
+      row.appendChild(delBtn);
+    }
+    card.appendChild(row);
+    grid.appendChild(card);
+  }
+}
+
 async function loadAppCatalog() {
   const grid = document.getElementById('apps-catalog-grid');
   if (!grid || !getToken()) return;
@@ -5393,33 +5551,17 @@ async function loadAppCatalog() {
       return;
     }
     const d = await readJsonSafe(r);
-    const profiles = (d && Array.isArray(d.profiles)) ? d.profiles : [];
-    if (!profiles.length) {
-      grid.innerHTML = '<div class="card"><p class="hint">No app or stack profiles found.</p></div>';
-      return;
-    }
-    grid.innerHTML = profiles.map(p => {
-      const isStack = p.type === 'stack';
-      const isCustom = p.source === 'custom';
-      const tierBadges = isStack
-        ? '<span class="pill accent">Stack · ' + esc((p.services || []).map(s => s.app).join(' + ')) + '</span>'
-        : (p.preferred_tiers || []).map(t => '<span class="pill neutral">T' + esc(t) + '</span>').join(' ');
-      const ramBadge = isStack ? '' : '<span class="pill neutral mono">' + esc(p.min_ram_mb || 0) + '–' + esc(p.max_ram_mb || 0) + ' MB</span>';
-      const thBadge = p.thermal_pausable ? ' <span class="pill warn">Thermal Auto-Pause</span>' : '';
-      const srcBadge = isCustom ? ' <span class="pill accent">Custom</span>' : '';
-      const portsTxt = isStack ? '' : (p.ports || []).map(pt => String(pt.proto || 'tcp').toUpperCase() + ':' + (pt.expose || pt.internal)).join(', ');
-      return '<div class="node-card">'
-        + '<div class="node-head"><strong>' + esc(p.name) + '</strong>' + srcBadge + '</div>'
-        + '<p class="hint" style="margin:4px 0 8px;">' + esc(p.description || '') + '</p>'
-        + '<div class="chips" style="margin-bottom:8px;">' + tierBadges + ' ' + ramBadge + thBadge + '</div>'
-        + (portsTxt ? '<div class="hint mono" style="margin:0 0 8px;">Ports: ' + esc(portsTxt) + '</div>' : '')
-        + '<div class="row" style="margin:0;">'
-        + '<button class="small primary" onclick="deployCatalogApp(' + jsArg(p.name) + ', ' + (p.opt_in ? 'true' : 'false') + ')">Deploy</button>'
-        + (isCustom ? ' <button class="small danger" onclick="deleteCustomProfileUi(' + jsArg(p.name) + ')">Delete Profile</button>' : '')
-        + '</div></div>';
-    }).join('');
+    appCatalogCache = (d && Array.isArray(d.profiles)) ? d.profiles : [];
+    renderAppCatalog();
   } catch (e) {
-    grid.innerHTML = '<div class="card"><p class="hint">Catalog error: ' + esc(e && e.message ? e.message : String(e)) + '</p></div>';
+    grid.replaceChildren();
+    const errDiv = document.createElement('div');
+    errDiv.className = 'card';
+    const errP = document.createElement('p');
+    errP.className = 'hint';
+    errP.textContent = 'Catalog error: ' + (e && e.message ? e.message : String(e));
+    errDiv.appendChild(errP);
+    grid.appendChild(errDiv);
   }
 }
 
@@ -6295,7 +6437,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     allowed = list(self.server.controller.config.gateway.allowed_domains)
                 self._send_json(HTTPStatus.OK, {"presets": GATEWAY_PRESETS, "allowed_domains": allowed})
             elif path == "/api/apps/catalog":
-                self._send_json(HTTPStatus.OK, {"profiles": self.server.controller.apps.catalog.list_profiles()})
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                cat_q = (qs.get("category") or [""])[0].strip().lower() or None
+                search_q = (qs.get("search") or [""])[0].strip() or None
+                profs = self.server.controller.apps.catalog.list_profiles(
+                    category=cat_q,
+                    search=search_q,
+                )
+                self._send_json(HTTPStatus.OK, {"profiles": profs, "count": len(profs)})
             elif path == "/api/apps/deployed":
                 self._send_json(HTTPStatus.OK, {"services": self.server.controller.apps.list_deployed()})
             elif path == "/api/apps/logs":

@@ -1,0 +1,14 @@
+{
+  "name": "printfarm-ai-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": ["3dprinting", "printfarm", "ai", "mqtt", "spoolman", "stack"],
+  "hardware_notes": "Deploys Mosquitto MQTT -> Spoolman -> Print Farm AI Watcher -> Air Quality Guardian across your cluster.",
+  "description": "1-Click 3D Print Farm AI Stack: Mosquitto MQTT -> Spoolman -> Print Watcher -> Air Quality Guardian",
+  "services": [
+    { "app": "mosquitto", "env": {}, "node": null, "tier": null },
+    { "app": "spoolman", "env": {}, "node": null, "tier": null },
+    { "app": "printfarm-ai-watcher", "env": {}, "node": null, "tier": null },
+    { "app": "air-quality-ai-guardian", "env": {}, "node": null, "tier": null }
+  ]
+}

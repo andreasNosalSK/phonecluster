@@ -1,0 +1,24 @@
+{
+  "name": "gcode-slicer-farm",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "printfarm",
+  "tags": ["3dprinting", "prusaslicer", "gcode", "stl", "batch"],
+  "hardware_notes": "Tier 2 Debian headless PrusaSlicer CLI for parallel STL slicing & print-time estimation via `pc map`.",
+  "description": "Headless ARM64 G-Code Slicer Farm (PrusaSlicer CLI for parallel `pc map` batch slicing)",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "gcode-slicer-farm",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["prusa-slicer", "python3"],
+      "workdir": "/srv/phonecluster/gcode-slicer-farm"
+    }
+  }
+}

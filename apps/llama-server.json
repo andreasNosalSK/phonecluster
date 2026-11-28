@@ -1,0 +1,43 @@
+{
+  "name": "llama-server",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": ["llm", "llama-cpp", "ai", "inference", "gguf"],
+  "hardware_notes": "Best on 6-8 GB phone with quantized 1.5B-3B GGUF model (set MODEL_PATH); thermal auto-pause enabled.",
+  "description": "llama.cpp OpenAI-Compatible Local LLM Inference Server (8081/tcp, thermal auto-pausable)",
+  "arch": "arm64",
+  "min_ram_mb": 1536,
+  "max_ram_mb": 4096,
+  "max_cpus": 6.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2, 1, 3],
+  "persistent_dir": "llama-server",
+  "ports": [
+    { "proto": "tcp", "internal": 8081, "expose": 8081 }
+  ],
+  "healthcheck": { "tcp": 8081, "interval_sec": 30 },
+  "env_defaults": {
+    "MODEL_PATH": "/models/model.gguf",
+    "LLAMA_THREADS": "4",
+    "LLAMA_CTX_SIZE": "2048"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/ggml-org/llama.cpp:server",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "models", "container": "/models" }],
+      "command": ["--host", "0.0.0.0", "--port", "8081", "-m", "/models/model.gguf", "-c", "2048", "-t", "4"],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["ca-certificates", "curl"],
+      "workdir": "/srv/phonecluster/llama-server",
+      "start_cmd": "llama-server --host 0.0.0.0 --port 8081 -m \"$MODEL_PATH\" -c \"$LLAMA_CTX_SIZE\" -t \"$LLAMA_THREADS\""
+    },
+    "tier1_termux": {
+      "pkg": ["clang", "cmake"],
+      "start_cmd": "~/llama.cpp/build/bin/llama-server --host 0.0.0.0 --port 8081 -m \"$MODEL_PATH\" -c \"$LLAMA_CTX_SIZE\" -t \"$LLAMA_THREADS\""
+    }
+  }
+}

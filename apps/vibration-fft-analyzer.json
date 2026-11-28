@@ -1,0 +1,44 @@
+{
+  "name": "vibration-fft-analyzer",
+  "type": "app",
+  "mode": "service",
+  "category": "mechatronics",
+  "tags": ["fft", "vibration", "klipper", "input-shaper", "accelerometer"],
+  "hardware_notes": "Stdlib Cooley-Tukey FFT (or NumPy accelerated) on any tier; serves inline SVG spectrum & Klipper recommendations on 8184/tcp.",
+  "description": "3-Axis Accelerometer Vibration FFT Spectrum Analyzer & Klipper Input Shaper Advisor (8184/tcp)",
+  "arch": "any",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [2, 3, 1],
+  "persistent_dir": "vibration-fft-analyzer",
+  "ports": [
+    { "proto": "tcp", "internal": 8184, "expose": 8184 }
+  ],
+  "healthcheck": { "tcp": 8184, "interval_sec": 20 },
+  "env_defaults": {
+    "PORT": "8184"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "python:3.12-slim",
+      "network_mode": "bridge",
+      "install_script": "scripts/apps/vibration_fft_service.py",
+      "mounts": [{ "subpath": "app", "container": "/app" }],
+      "command": ["python3", "/app/vibration_fft_service.py"],
+      "env": { "PORT": "8184" }
+    },
+    "tier2_debian": {
+      "apt": ["python3"],
+      "install_script": "scripts/apps/vibration_fft_service.py",
+      "workdir": "/srv/phonecluster/vibration-fft-analyzer",
+      "start_cmd": "python3 /srv/phonecluster/vibration-fft-analyzer/vibration_fft_service.py"
+    },
+    "tier1_termux": {
+      "pkg": ["python"],
+      "install_script": "scripts/apps/vibration_fft_service.py",
+      "start_cmd": "python3 vibration_fft_service.py"
+    }
+  }
+}

@@ -2074,38 +2074,77 @@ def _parse_kv_env_list(items: list[str] | None) -> dict[str, str]:
 def _cmd_apps(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     action = getattr(args, "apps_action", None) or "list"
+    if action == "catalog":
+        action = "list"
 
     if action == "list":
-        from .apps import AppCatalog
-        profiles = AppCatalog().list_profiles()
+        from .apps import AppCatalog, VALID_APP_CATEGORIES
+        cat_filter = str(getattr(args, "category", "") or "").strip().lower()
+        search_q = str(getattr(args, "search", "") or "").strip()
+        if cat_filter and cat_filter not in {"all", "custom"} and cat_filter not in VALID_APP_CATEGORIES:
+            print(
+                f"Error: unknown category '{cat_filter}' (valid: {', '.join(VALID_APP_CATEGORIES)}, custom, all)",
+                file=sys.stderr,
+            )
+            return 2
+        profiles = AppCatalog().list_profiles(
+            category=cat_filter or None,
+            search=search_q or None,
+        )
         if getattr(args, "json", False):
-            print(json.dumps({"profiles": profiles}, indent=2))
+            print(json.dumps({"profiles": profiles, "count": len(profiles)}, indent=2))
             return 0
         if not profiles:
-            print("No app or stack profiles found.")
+            print("No app or stack profiles matched your filter.")
             return 0
-        rows: list[list[str]] = []
+        cat_labels = {
+            "embedded": "Computer Eng / Embedded (FRI UNIZA)",
+            "printfarm": "Print Farm & AI Monitoring",
+            "mechatronics": "Mechatronics & Robotics",
+            "materials": "Material Engineering & Physics",
+            "electrical": "Electrical & Electronics",
+            "ai": "Local AI & LLM",
+            "it": "IT, Networking & DevOps",
+            "homelab": "Homelab & Smart Home",
+            "gaming": "Gaming Servers",
+            "compute": "Distributed Compute",
+        }
+        grouped: dict[str, list[dict[str, Any]]] = {}
         for p in profiles:
-            if p["type"] == "stack":
-                tiers_txt = "stack"
-                ram_txt = "-"
-                ports_txt = ", ".join(s["app"] for s in p.get("services") or [])
-            else:
-                tiers_txt = ",".join(f"T{t}" for t in p.get("preferred_tiers") or [])
-                ram_txt = f"{p.get('min_ram_mb', 0)}-{p.get('max_ram_mb', 0)} MB"
-                ports_txt = ", ".join(
-                    f"{pt['proto']}:{pt.get('expose') or pt['internal']}" for pt in (p.get("ports") or [])
-                ) or "-"
-            rows.append([
-                p["name"],
-                p["type"],
-                p.get("source", "builtin"),
-                tiers_txt,
-                ram_txt,
-                ports_txt[:40],
-                str(p.get("description") or "")[:44],
-            ])
-        print(_fmt_table(["NAME", "TYPE", "SOURCE", "TIERS", "RAM", "PORTS / SERVICES", "DESCRIPTION"], rows))
+            ck = str(p.get("category") or "it")
+            grouped.setdefault(ck, []).append(p)
+        ordered_cats = [c for c in VALID_APP_CATEGORIES if c in grouped] + [
+            c for c in sorted(grouped) if c not in VALID_APP_CATEGORIES
+        ]
+        for idx, ck in enumerate(ordered_cats):
+            if idx > 0:
+                print()
+            print(f"=== {cat_labels.get(ck, ck.title())} [{ck}] ({len(grouped[ck])}) ===")
+            rows: list[list[str]] = []
+            for p in grouped[ck]:
+                mode_s = str(p.get("mode") or ("stack" if p["type"] == "stack" else "service"))
+                if p["type"] == "stack":
+                    tiers_txt = "stack"
+                    ram_txt = "-"
+                    ports_txt = ", ".join(s["app"] for s in p.get("services") or [])
+                    th_txt = "-"
+                else:
+                    tiers_txt = "/".join(f"T{t}" for t in p.get("preferred_tiers") or [])
+                    ram_txt = f"{p.get('min_ram_mb', 0)} MB"
+                    ports_txt = ", ".join(
+                        f"{pt['proto']}:{pt.get('expose') or pt['internal']}" for pt in (p.get("ports") or [])
+                    ) or "-"
+                    th_txt = "TH-PAUSE" if p.get("thermal_pausable") else "-"
+                rows.append([
+                    p["name"],
+                    mode_s,
+                    tiers_txt,
+                    ram_txt,
+                    th_txt,
+                    ports_txt[:34],
+                    str(p.get("description") or "")[:50],
+                ])
+            print(_fmt_table(["NAME", "MODE", "TIERS", "MIN-RAM", "THERMAL", "PORTS / SERVICES", "DESCRIPTION"], rows))
         return 0
 
     if action == "import":
@@ -2816,10 +2855,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("command", nargs="*", help="Shell command (used with --repeat)")
     p_map.set_defaults(func=_cmd_map)
 
-    # apps (Unified Cross-Tier App Lifecycle Manager & Custom Profile Import)
-    p_apps = sub.add_parser("apps", help="Deploy, supervise, inspect, and import cross-tier apps & stacks")
+    # apps / app (Unified Cross-Tier App Lifecycle Manager & Custom Profile Import)
+    p_apps = sub.add_parser(
+        "apps",
+        aliases=["app"],
+        help="Deploy, supervise, inspect, and import cross-tier apps, stacks & toolchains",
+    )
     apps_sub = p_apps.add_subparsers(dest="apps_action")
-    p_apps_list = apps_sub.add_parser("list", help="List built-in and custom app/stack profiles")
+    p_apps_list = apps_sub.add_parser(
+        "list",
+        aliases=["catalog"],
+        help="List built-in and custom app/stack/toolchain profiles (grouped by category)",
+    )
+    p_apps_list.add_argument(
+        "--category",
+        default="",
+        help="Filter by category (embedded, printfarm, mechatronics, materials, electrical, ai, it, homelab, gaming, compute, custom)",
+    )
+    p_apps_list.add_argument("--search", default="", help="Filter profiles by name, tag, or description keyword")
     p_apps_list.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_ps = apps_sub.add_parser("ps", help="Show deployed supervised services across all nodes")
     p_apps_ps.add_argument("--json", action="store_true", help="Output raw JSON")
