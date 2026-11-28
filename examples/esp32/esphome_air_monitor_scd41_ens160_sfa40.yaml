@@ -1,0 +1,245 @@
+# Generic ESPHome Smart Print-Lab Fused Air-Quality Monitor
+# Hardware: ESP32-C3 + Sensirion SCD41 (CO2/T/RH) + ScioSense ENS160 (eCO2/TVOC/AQI)
+#           + Sensirion SFA40 / SFA30 (HCHO Formaldehyde) over I2C
+#
+# 100% generic & configurable via `substitutions:` (no hardcoded hostnames or room names).
+# Works simultaneously with Home Assistant Native API AND PhoneCluster `air_quality_hub` (:8182).
+
+substitutions:
+  device_name: "printlab-air-monitor"
+  friendly_name: "Print-Lab Air Monitor"
+  zone_id: "enclosure_1"
+  mqtt_topic_prefix: "printfarm/air"
+  i2c_sda_gpio: "GPIO8"
+  i2c_scl_gpio: "GPIO9"
+  sfa40_warmup_sec: "180"
+
+esphome:
+  name: "${device_name}"
+  friendly_name: "${friendly_name}"
+  on_boot:
+    priority: -100
+    then:
+      - logger.log: "Print-Lab Air Monitor booted; SFA40 warmup gate active."
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+# ESP32-C3 Wi-Fi RF stability fix (8.5 dB prevents brownout/packet-loss on compact C3 SuperMini boards)
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  output_power: 8.5dB
+  ap:
+    ssid: "${device_name}-fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# MQTT bridge to PhoneCluster Mosquitto (`air_quality_hub` auto-subscribes to `printfarm/air/#`)
+mqtt:
+  broker: !secret mqtt_broker_host
+  port: 1883
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  topic_prefix: "${mqtt_topic_prefix}/${zone_id}"
+
+i2c:
+  sda: "${i2c_sda_gpio}"
+  scl: "${i2c_scl_gpio}"
+  scan: true
+  frequency: 100kHz
+
+sensor:
+  - platform: uptime
+    id: device_uptime_sec
+    name: "Uptime"
+    update_interval: 15s
+    entity_category: diagnostic
+
+  # ESP32-C3 internal die/PCB temperature for heat-soak delta diagnostics
+  - platform: internal_temperature
+    id: sensor_pcb_temp
+    name: "Sensor PCB Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    update_interval: 30s
+    entity_category: diagnostic
+
+  # 1) Sensirion SCD41 — True photoacoustic CO2 + accurate ambient Temperature & RH
+  - platform: scd4x
+    id: scd41_sensor
+    address: 0x62
+    update_interval: 30s
+    co2:
+      id: co2_ppm
+      name: "CO2"
+      unit_of_measurement: "ppm"
+      device_class: carbon_dioxide
+      state_class: measurement
+    temperature:
+      id: ambient_temp_c
+      name: "Temperature"
+      unit_of_measurement: "°C"
+      device_class: temperature
+      state_class: measurement
+    humidity:
+      id: ambient_humidity_pct
+      name: "Humidity"
+      unit_of_measurement: "%"
+      device_class: humidity
+      state_class: measurement
+
+  # 2) ScioSense ENS160 — eCO2, TVOC (ppb) & AQI (1..5), compensated live by SCD41 T/RH
+  - platform: ens160_i2c
+    address: 0x53
+    update_interval: 30s
+    compensation:
+      temperature: ambient_temp_c
+      humidity: ambient_humidity_pct
+    eco2:
+      id: eco2_ppm
+      name: "eCO2"
+      unit_of_measurement: "ppm"
+      state_class: measurement
+    tvoc:
+      id: tvoc_ppb
+      name: "TVOC"
+      unit_of_measurement: "ppb"
+      device_class: volatile_organic_compounds_parts
+      state_class: measurement
+    aqi:
+      id: voc_aqi_1_5
+      name: "VOC AQI (1-5)"
+      state_class: measurement
+
+  # 3) Sensirion SFA40 / SFA3x Formaldehyde (HCHO) with warmup gating
+  # NOTE: Do NOT set `device_class: gas` on formaldehyde sensors — Home Assistant rejects
+  # `device_class: gas` with `ppb`/`µg/m³` units for long-term statistics.
+  - platform: sfa3x
+    address: 0x5D
+    update_interval: 30s
+    formaldehyde:
+      id: hcho_raw_ppb
+      internal: true
+
+  - platform: template
+    id: hcho_ppb
+    name: "Formaldehyde (HCHO)"
+    unit_of_measurement: "ppb"
+    state_class: measurement
+    icon: "mdi:molecule"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      if (id(device_uptime_sec).state < ${sfa40_warmup_sec}) {
+        return NAN;  // Warmup gate: avoid false alarms during sensor stabilization
+      }
+      if (isnan(id(hcho_raw_ppb).state) || id(hcho_raw_ppb).state < 0.0f) {
+        return NAN;
+      }
+      return id(hcho_raw_ppb).state;
+
+  # Derived 1: Chemical Fume Anomaly = max(0, eCO2 - CO2)
+  # Isolates melted filament / resin / IPA / flux fumes from human respiration CO2.
+  - platform: template
+    id: chemical_fume_anomaly_ppm
+    name: "Chemical Fume Anomaly"
+    unit_of_measurement: "ppm"
+    state_class: measurement
+    icon: "mdi:alert-decagram"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(eco2_ppm).state) || isnan(id(co2_ppm).state)) return NAN;
+      float diff = id(eco2_ppm).state - id(co2_ppm).state;
+      return diff > 0.0f ? diff : 0.0f;
+
+  # Derived 2: Dew Point (Magnus formula)
+  - platform: template
+    id: dew_point_c
+    name: "Dew Point"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(ambient_temp_c).state) || isnan(id(ambient_humidity_pct).state)) return NAN;
+      float t = id(ambient_temp_c).state;
+      float rh = std::max(0.5f, std::min(100.0f, id(ambient_humidity_pct).state));
+      const float a = 17.625f;
+      const float b = 243.04f;
+      float gamma = logf(rh / 100.0f) + (a * t) / (b + t);
+      return (b * gamma) / (a - gamma);
+
+  # Derived 3: Absolute Humidity (g/m³) — drives Filament Moisture Guard (> 12.5 g/m³)
+  - platform: template
+    id: absolute_humidity_gm3
+    name: "Absolute Humidity"
+    unit_of_measurement: "g/m³"
+    state_class: measurement
+    icon: "mdi:water"
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(ambient_temp_c).state) || isnan(id(ambient_humidity_pct).state)) return NAN;
+      float t = id(ambient_temp_c).state;
+      float rh = std::max(0.0f, std::min(100.0f, id(ambient_humidity_pct).state));
+      float sat_vp = 6.112f * expf((17.67f * t) / (t + 243.5f));
+      return (sat_vp * rh * 2.1674f) / (273.15f + t);
+
+  # Derived 4: Sensor PCB Thermal Delta (°C) — flags enclosure heat-soak if |delta| > 4°C
+  - platform: template
+    id: pcb_thermal_delta_c
+    name: "Sensor PCB Thermal Delta"
+    unit_of_measurement: "°C"
+    state_class: measurement
+    icon: "mdi:chip"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(sensor_pcb_temp).state) || isnan(id(ambient_temp_c).state)) return NAN;
+      return id(sensor_pcb_temp).state - id(ambient_temp_c).state;
+
+# Periodic compact JSON telemetry publisher for PhoneCluster `air_quality_hub`
+interval:
+  - interval: 30s
+    then:
+      - mqtt.publish:
+          topic: "${mqtt_topic_prefix}/${zone_id}"
+          payload: !lambda |-
+            char buf[384];
+            bool hcho_warm = id(device_uptime_sec).state < ${sfa40_warmup_sec} || isnan(id(hcho_ppb).state);
+            snprintf(
+              buf, sizeof(buf),
+              "{\"zone\":\"%s\",\"co2_ppm\":%.1f,\"eco2_ppm\":%.1f,\"tvoc_ppb\":%.1f,"
+              "\"voc_aqi_1_5\":%.1f,\"temp_c\":%.2f,\"humidity_pct\":%.1f,"
+              "\"sensor_pcb_temp_c\":%.2f,\"hcho_ppb\":%s,\"warming_sensors\":%s}",
+              "${zone_id}",
+              isnan(id(co2_ppm).state) ? 0.0f : id(co2_ppm).state,
+              isnan(id(eco2_ppm).state) ? 0.0f : id(eco2_ppm).state,
+              isnan(id(tvoc_ppb).state) ? 0.0f : id(tvoc_ppb).state,
+              isnan(id(voc_aqi_1_5).state) ? 1.0f : id(voc_aqi_1_5).state,
+              isnan(id(ambient_temp_c).state) ? 0.0f : id(ambient_temp_c).state,
+              isnan(id(ambient_humidity_pct).state) ? 0.0f : id(ambient_humidity_pct).state,
+              isnan(id(sensor_pcb_temp).state) ? 0.0f : id(sensor_pcb_temp).state,
+              hcho_warm ? "\"warming\"" : std::to_string(id(hcho_ppb).state).c_str(),
+              hcho_warm ? "[\"hcho_ppb\"]" : "[]"
+            );
+            return std::string(buf);

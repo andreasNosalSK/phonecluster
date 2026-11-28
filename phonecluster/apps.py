@@ -702,6 +702,30 @@ class AppManager:
             return cand.name, cand.read_text(encoding="utf-8")
         return None
 
+    def _build_services_env(self, extra_services: dict[str, str] | None = None) -> dict[str, str]:
+        """Build a bounded `PHONECLUSTER_SERVICES` JSON map for cross-app service discovery."""
+        mapping: dict[str, str] = {}
+        with self.controller.config_lock:
+            for route in self.controller.config.ingress_routes:
+                app_name = str(route.app_name or "").strip()
+                if not app_name or app_name in mapping:
+                    continue
+                try:
+                    n = self.controller.config.get_node(route.target_node)
+                    host = self.controller.transport.data_host(n)
+                except KeyError:
+                    continue
+                if host:
+                    mapping[app_name] = f"http://{format_host_port(host, int(route.target_port))}"
+        if extra_services:
+            mapping.update(extra_services)
+        if not mapping:
+            return {}
+        encoded = json.dumps(mapping, separators=(",", ":"), sort_keys=True)
+        if len(encoded) > 3800:
+            return {}
+        return {"PHONECLUSTER_SERVICES": encoded}
+
     def deploy(
         self,
         profile_name: str,
@@ -713,6 +737,7 @@ class AppManager:
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
         start_ingress_listener: bool = True,
+        _stack_services: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure."""
         profile = self.catalog.get_profile(profile_name)
@@ -720,6 +745,7 @@ class AppManager:
 
         if profile["type"] == "stack":
             step_results: list[dict[str, Any]] = []
+            stack_services: dict[str, str] = dict(_stack_services or {})
             all_ok = True
             for step in profile["services"]:
                 merged_env = {**step.get("env", {}), **clean_env_ov}
@@ -732,11 +758,24 @@ class AppManager:
                     ingress_manager=ingress_manager,
                     save_config_fn=save_config_fn,
                     start_ingress_listener=start_ingress_listener,
+                    _stack_services=stack_services,
                 )
                 step_results.append(res)
                 if not res.get("ok"):
                     all_ok = False
                     break
+                # Record newly deployed service endpoint for subsequent services in the stack
+                try:
+                    step_prof = self.catalog.get_profile(step["app"])
+                    ports = step_prof.get("ports") or []
+                    if ports and res.get("node_id"):
+                        with self.controller.config_lock:
+                            dep_node = self.controller.config.get_node(str(res["node_id"]))
+                            dep_host = self.controller.transport.data_host(dep_node)
+                        if dep_host:
+                            stack_services[step["app"]] = f"http://{format_host_port(dep_host, int(ports[0]['internal']))}"
+                except Exception:
+                    pass
             return {
                 "ok": all_ok,
                 "type": "stack",
@@ -762,10 +801,11 @@ class AppManager:
                 port_override=self.controller.gateway_port_override,
             )
 
+        services_env = self._build_services_env(_stack_services)
         deploy_payload = {
             **profile,
             "adapter": adapter,
-            "env": {**proxy_env, **profile.get("env_defaults", {}), **clean_env_ov},
+            "env": {**proxy_env, **services_env, **profile.get("env_defaults", {}), **clean_env_ov},
             "chroot_path": node.chroot_path,
         }
         ad_cfg = profile["adapters"].get(adapter) or {}

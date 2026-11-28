@@ -1,0 +1,42 @@
+{
+  "name": "tuya-local-bridge",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["tuya", "tinytuya", "smart-home", "lan", "mqtt", "rest", "purifier", "smart-plug"],
+  "hardware_notes": "LAN-only Tuya Wi-Fi DPS bridge (8196/tcp); Tier 2 venv installs tinytuya automatically; local_keys stored chmod 600 and redacted in GET.",
+  "description": "Lightweight LAN-Only Tuya Wi-Fi Device Bridge (REST + MQTT DPS Control for Smart Plugs, Purifiers, Fans & Monitors)",
+  "arch": "any",
+  "min_ram_mb": 128,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [2, 3],
+  "persistent_dir": "tuya-local-bridge",
+  "ports": [
+    { "proto": "tcp", "internal": 8196, "expose": 8196 }
+  ],
+  "healthcheck": { "tcp": 8196, "interval_sec": 30 },
+  "env_defaults": {
+    "PORT": "8196",
+    "DATA_DIR": "./data",
+    "MQTT_HOST": ""
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "python:3.12-slim",
+      "network_mode": "bridge",
+      "install_script": "scripts/apps/tuya_local_bridge.py",
+      "mounts": [{ "subpath": "data", "container": "/data" }],
+      "command": ["sh", "-c", "python3 -c 'import tinytuya' 2>/dev/null || pip install --no-cache-dir tinytuya; exec python3 /data/tuya_local_bridge.py"],
+      "env": { "PORT": "8196", "DATA_DIR": "/data" }
+    },
+    "tier2_debian": {
+      "apt": ["python3", "python3-venv", "mosquitto-clients"],
+      "pip": ["tinytuya"],
+      "install_script": "scripts/apps/tuya_local_bridge.py",
+      "workdir": "/srv/phonecluster/tuya-local-bridge",
+      "start_cmd": "python3 /srv/phonecluster/tuya-local-bridge/tuya_local_bridge.py"
+    }
+  }
+}

@@ -3,9 +3,9 @@
   "type": "app",
   "mode": "service",
   "category": "printfarm",
-  "tags": ["air-quality", "voc", "pm25", "mqtt", "ventilation", "3dprinting"],
-  "hardware_notes": "Pure-Python SQLite + EWMA/Z-score anomaly forecaster (8182/tcp); auto-subscribes to printfarm/air/# via MQTT.",
-  "description": "Print-Enclosure Air Quality AI Guardian (VOC/PM2.5/CO2 Anomaly Detection, 10m Forecast & Fan Control)",
+  "tags": ["air-quality", "air-quality-hub", "voc", "pm25", "hcho", "co2", "mqtt", "home-assistant", "tuya", "wled", "ventilation", "3dprinting"],
+  "hardware_notes": "Stdlib sensor fusion, hysteresis fan curve, Tuya/HA/WLED/sanitizer hub (8182 HTTP/SSE/Metrics + 8183 TCP); set HA_MQTT_DISCOVERY=TRUE for HA.",
+  "description": "Universal Smart Print-Lab & Air-Quality Hub (Sensor Fusion, Hysteresis Control, Sanitizer Interlock, WLED/Tuya/HA Bridge)",
   "arch": "any",
   "min_ram_mb": 128,
   "max_ram_mb": 512,
@@ -14,33 +14,38 @@
   "preferred_tiers": [2, 3, 1],
   "persistent_dir": "air-quality-ai-guardian",
   "ports": [
-    { "proto": "tcp", "internal": 8182, "expose": 8182 }
+    { "proto": "tcp", "internal": 8182, "expose": 8182 },
+    { "proto": "tcp", "internal": 8183, "expose": 8183 }
   ],
   "healthcheck": { "tcp": 8182, "interval_sec": 20 },
   "env_defaults": {
     "PORT": "8182",
+    "TCP_PORT": "8183",
     "DATA_DIR": "./data",
-    "MQTT_HOST": ""
+    "MQTT_HOST": "",
+    "MQTT_PORT": "1883",
+    "HA_MQTT_DISCOVERY": "FALSE",
+    "LOGGING_ENABLED": "TRUE"
   },
   "adapters": {
     "tier3_docker": {
       "image": "python:3.12-slim",
       "network_mode": "bridge",
-      "install_script": "scripts/apps/air_quality_guardian.py",
+      "install_script": "scripts/apps/air_quality_hub.py",
       "mounts": [{ "subpath": "data", "container": "/data" }],
-      "command": ["python3", "/data/air_quality_guardian.py"],
-      "env": { "PORT": "8182", "DATA_DIR": "/data" }
+      "command": ["python3", "/data/air_quality_hub.py"],
+      "env": { "PORT": "8182", "TCP_PORT": "8183", "DATA_DIR": "/data" }
     },
     "tier2_debian": {
       "apt": ["python3", "mosquitto-clients"],
-      "install_script": "scripts/apps/air_quality_guardian.py",
+      "install_script": "scripts/apps/air_quality_hub.py",
       "workdir": "/srv/phonecluster/air-quality-ai-guardian",
-      "start_cmd": "python3 /srv/phonecluster/air-quality-ai-guardian/air_quality_guardian.py"
+      "start_cmd": "python3 /srv/phonecluster/air-quality-ai-guardian/air_quality_hub.py"
     },
     "tier1_termux": {
       "pkg": ["python"],
-      "install_script": "scripts/apps/air_quality_guardian.py",
-      "start_cmd": "python3 air_quality_guardian.py"
+      "install_script": "scripts/apps/air_quality_hub.py",
+      "start_cmd": "python3 air_quality_hub.py"
     }
   }
 }

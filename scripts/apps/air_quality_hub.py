@@ -1,0 +1,2278 @@
+#!/usr/bin/env python3
+"""PhoneCluster Universal Smart Print-Lab & Air-Quality Hub (`:8182` HTTP/REST/SSE/Prometheus + `:8183` TCP).
+
+Zero-pip stdlib-only sensor fusion, proportional hysteresis ventilation control,
+pluggable LAN device/actuator registry, mandatory sanitizer safety interlocks,
+and bidirectional Home Assistant MQTT Discovery bridge.
+
+Endpoints (`:8182`):
+- `GET /`                             — Offline XSS-safe live control dashboard
+- `GET /api/status`                   — Full JSON telemetry, fusion, hysteresis & device state
+- `GET /api/events`                   — Server-Sent Events (`text/event-stream`) live stream
+- `GET /metrics`                      — Prometheus text exposition metrics
+- `GET /api/thresholds` / `POST`      — Read/update live thresholds (`data/config.json`)
+- `GET /api/devices` / `POST` / `DEL` — Pluggable device registry (`data/devices.json`, 0600, redacted)
+- `POST /api/devices/<id>/sanitizer`  — Arm/disarm/start/stop air sanitizer (occupancy+armed interlock)
+- `POST /api/override` / `DELETE`     — Manual override yield (default 20 min, hazard-overridable)
+- `POST /api/ingest`                  — Multi-metric sensor ingestion
+- `POST /api/fleet`                   — Live printer fleet state (`active_printers_count`, `active_materials`)
+- `POST /api/occupancy`               — Room occupancy (`occupied` | `empty` | `unknown`)
+- `GET /api/ha/discovery`             — Inspect generated Home Assistant MQTT Discovery payloads
+- `GET /api/report?format=json|csv|md`— Lab report export
+- `POST /api/logging`                 — Toggle persistent SQLite logging vs. RAM-only mode
+
+TCP Stream & Control Socket (`:8183`, optional `TCP_PORT=0` to disable):
+- Line commands: `STATUS`, `OVERRIDE <pct> [min]`, `AUTO`, `OCCUPANCY <state>`, `INGEST <json>`, `STREAM`, `PING`.
+"""
+
+from __future__ import annotations
+
+import collections
+import csv
+import html
+import io
+import ipaddress
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+
+MAX_BODY_BYTES = 128 * 1024
+MAX_TCP_LINE_BYTES = 4096
+MAX_TCP_CLIENTS = 32
+RETENTION_SEC = 7 * 86400
+REDACTED_VALUE = "***REDACTED***"
+
+_DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_ZONE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+
+_SENSITIVE_KEY_TOKENS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "local_key",
+    "localkey",
+    "access_code",
+    "accesscode",
+    "auth",
+    "bearer",
+)
+
+# All normalized numeric sensor metrics supported by the fusion engine
+NUMERIC_METRICS: tuple[str, ...] = (
+    # Particulate & gas
+    "pm1_0",
+    "pm2_5",
+    "pm4_0",
+    "pm10_0",
+    "pmc0_5",
+    "pmc1_0",
+    "pmc2_5",
+    "pmc4_0",
+    "pmc10",
+    "hcho_ppb",
+    "hcho_ugm3",
+    "tvoc_ppb",
+    "voc_index",
+    "voc_aqi_1_5",
+    "nox_index",
+    "co2_ppm",
+    "eco2_ppm",
+    "co_ppm",
+    "ozone_ppb",
+    # Environment & diagnostics
+    "temp_c",
+    "humidity_pct",
+    "pressure_hpa",
+    "sensor_pcb_temp_c",
+    "enclosure_temp_c",
+    "power_w",
+)
+
+_METRIC_ALIASES: dict[str, str] = {
+    "pm25": "pm2_5",
+    "pm2.5": "pm2_5",
+    "pm10": "pm10_0",
+    "pm1": "pm1_0",
+    "pm4": "pm4_0",
+    "hcho": "hcho_ppb",
+    "formaldehyde_ppb": "hcho_ppb",
+    "formaldehyde_ugm3": "hcho_ugm3",
+    "tvoc": "tvoc_ppb",
+    "voc_aqi": "voc_aqi_1_5",
+    "aqi_1_5": "voc_aqi_1_5",
+    "co2": "co2_ppm",
+    "eco2": "eco2_ppm",
+    "co": "co_ppm",
+    "o3_ppb": "ozone_ppb",
+    "ozone": "ozone_ppb",
+    "temperature_c": "temp_c",
+    "rh": "humidity_pct",
+    "humidity": "humidity_pct",
+    "pcb_temp_c": "sensor_pcb_temp_c",
+}
+
+_POLLUTANT_METRICS = frozenset(
+    {
+        "pm1_0",
+        "pm2_5",
+        "pm4_0",
+        "pm10_0",
+        "pmc0_5",
+        "pmc1_0",
+        "pmc2_5",
+        "pmc4_0",
+        "pmc10",
+        "hcho_ppb",
+        "hcho_ugm3",
+        "tvoc_ppb",
+        "voc_index",
+        "voc_aqi_1_5",
+        "nox_index",
+        "co2_ppm",
+        "eco2_ppm",
+        "co_ppm",
+        "ozone_ppb",
+    }
+)
+
+HIGH_VOC_MATERIALS = frozenset({"ABS", "ASA", "RESIN", "NYLON", "PC", "POLYCARBONATE", "HIPS"})
+VALID_OCCUPANCY = frozenset({"occupied", "empty", "unknown"})
+VALID_DEVICE_TYPES = frozenset({"pwm_fan", "slow_pwm_fan", "air_purifier", "air_sanitizer", "wled_hud"})
+VALID_TRANSPORTS = frozenset({"mqtt", "http_rest", "homeassistant", "tuya_bridge"})
+VALID_SANITIZER_TYPES = frozenset({"hepa_uvc_enclosed", "ionizer", "ozone_open", "uvc_open"})
+OPEN_HAZARD_SANITIZER_TYPES = frozenset({"ozone_open", "uvc_open"})
+
+DEFAULT_THRESHOLDS: dict[str, float] = {
+    "hcho_ppb": 80.0,
+    "tvoc_ppb": 500.0,
+    "co2_ppm": 1200.0,
+    "pm2_5": 35.0,
+    "pm10_0": 75.0,
+    "chemical_fume_ppm": 450.0,
+    "voc_aqi": 3.0,
+    "voc_index": 350.0,
+    "co_ppm": 35.0,
+    "ozone_ppb": 70.0,
+    "stale_timeout_sec": 300.0,
+    "manual_override_minutes": 20.0,
+    "moisture_rh_pct": 55.0,
+    "moisture_abs_gm3": 12.5,
+    "pcb_delta_warn_c": 4.0,
+    "pcb_heat_soak_min": 15.0,
+}
+
+# WLED 4-state visual lighting palettes & speeds
+WLED_STATE_PROFILES: dict[str, dict[str, Any]] = {
+    "clean": {"name": "Ocean", "pal": 9, "fx": 2, "sx": 40, "bri": 128, "col": [[0, 140, 255]]},
+    "printing": {"name": "Aurora", "pal": 50, "fx": 38, "sx": 100, "bri": 160, "col": [[0, 220, 140]]},
+    "paused_failed": {"name": "Sunset", "pal": 13, "fx": 2, "sx": 160, "bri": 200, "col": [[255, 120, 20]]},
+    "fume_alert": {"name": "Lava", "pal": 8, "fx": 1, "sx": 200, "bri": 255, "col": [[255, 20, 0]]},
+}
+
+
+def is_lan_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, str]:
+    """Validate http/https URL and block link-local, cloud metadata, multicast, and non-LAN SSRF."""
+    url = str(raw_url or "").strip()
+    if not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return False, "empty or malformed URL"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False, "invalid URL syntax"
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return False, "URL must use http:// or https:// with a hostname"
+    host = parsed.hostname.strip().rstrip(".")
+    try:
+        infos = socket.getaddrinfo(
+            host,
+            parsed.port or (443 if parsed.scheme.lower() == "https" else 80),
+            type=socket.SOCK_STREAM,
+        )
+    except OSError:
+        try:
+            ip = ipaddress.ip_address(host)
+            infos = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (str(ip), 0))]
+        except ValueError:
+            return False, f"unresolvable host '{host}'"
+    for _fam, _ty, _pr, _cn, sockaddr in infos:
+        ip_s = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(ip_s)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+        except ValueError:
+            return False, "invalid resolved IP"
+        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+            return False, f"SSRF blocked disallowed target IP {addr}"
+        if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.IPv4Network("169.254.0.0/16"):
+            return False, f"SSRF blocked metadata IP {addr}"
+        if not allow_public and not (addr.is_private or addr.is_loopback):
+            return False, f"SSRF blocked non-LAN target IP {addr}"
+    return True, ""
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lk = key.strip().lower()
+    return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
+
+
+def redact_secrets(obj: Any) -> Any:
+    """Recursively redact tokens, API keys, local_keys, access_codes, and passwords."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and _is_sensitive_key(k):
+                out[k] = REDACTED_VALUE if (v is not None and str(v) != "") else ""
+            else:
+                out[k] = redact_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [redact_secrets(x) for x in obj]
+    return obj
+
+
+def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
+    """When updating a device, preserve existing secrets if caller submitted REDACTED_VALUE."""
+    if isinstance(new_obj, dict) and isinstance(old_obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in new_obj.items():
+            if isinstance(k, str) and _is_sensitive_key(k) and v == REDACTED_VALUE and k in old_obj:
+                out[k] = old_obj[k]
+            else:
+                out[k] = _merge_preserved_secrets(v, old_obj.get(k))
+        return out
+    return new_obj
+
+
+def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(str(tmp_path), str(path))
+        os.chmod(str(path), mode)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def compute_aqi(pm25: float, voc_index: float, co2_ppm: float) -> int:
+    """Compute composite indoor AQI (0..500) combining PM2.5 EPA scale, VOC index, and CO2."""
+    p = max(0.0, float(pm25))
+    if p <= 12.0:
+        pm_aqi = (p / 12.0) * 50.0
+    elif p <= 35.4:
+        pm_aqi = 50.0 + ((p - 12.0) / 23.4) * 50.0
+    elif p <= 55.4:
+        pm_aqi = 100.0 + ((p - 35.4) / 20.0) * 50.0
+    elif p <= 150.4:
+        pm_aqi = 150.0 + ((p - 55.4) / 95.0) * 50.0
+    else:
+        pm_aqi = min(500.0, 200.0 + ((p - 150.4) / 100.0) * 100.0)
+    voc_aqi = max(0.0, (float(voc_index) - 100.0) * 0.75)
+    co2_aqi = max(0.0, (float(co2_ppm) - 800.0) * 0.12)
+    return int(round(min(500.0, max(pm_aqi, voc_aqi, co2_aqi))))
+
+
+def compute_dew_point_c(temp_c: float, humidity_pct: float) -> float:
+    """Compute dew point (°C) via Magnus formula (Alduchov-Eskridge constants)."""
+    rh = max(0.5, min(100.0, float(humidity_pct)))
+    t = float(temp_c)
+    a = 17.625
+    b = 243.04
+    gamma = math.log(rh / 100.0) + (a * t) / (b + t)
+    return round((b * gamma) / (a - gamma), 2)
+
+
+def compute_absolute_humidity_gm3(temp_c: float, humidity_pct: float) -> float:
+    """Compute absolute humidity (g/m³) from temperature (°C) and relative humidity (%)."""
+    rh = max(0.0, min(100.0, float(humidity_pct)))
+    t = float(temp_c)
+    sat_vp = 6.112 * math.exp((17.67 * t) / (t + 243.5))
+    ah = (sat_vp * rh * 2.1674) / (273.15 + t)
+    return round(max(0.0, ah), 2)
+
+
+def compute_derived_metrics(metrics: dict[str, float]) -> dict[str, float | None]:
+    """Compute fused derived metrics cleanly; gracefully returns None when inputs are missing."""
+    eco2 = metrics.get("eco2_ppm")
+    co2 = metrics.get("co2_ppm")
+    chem_fume: float | None = None
+    if eco2 is not None and co2 is not None:
+        chem_fume = round(max(0.0, float(eco2) - float(co2)), 1)
+
+    temp_c = metrics.get("temp_c")
+    rh = metrics.get("humidity_pct")
+    dew_pt: float | None = None
+    abs_hum: float | None = None
+    if temp_c is not None and rh is not None:
+        dew_pt = compute_dew_point_c(temp_c, rh)
+        abs_hum = compute_absolute_humidity_gm3(temp_c, rh)
+
+    pcb_temp = metrics.get("sensor_pcb_temp_c")
+    pcb_delta: float | None = None
+    if pcb_temp is not None and temp_c is not None:
+        pcb_delta = round(float(pcb_temp) - float(temp_c), 2)
+
+    return {
+        "chemical_fume_anomaly_ppm": chem_fume,
+        "dew_point_c": dew_pt,
+        "absolute_humidity_gm3": abs_hum,
+        "pcb_thermal_delta_c": pcb_delta,
+    }
+
+
+def compute_severity_and_dominant(
+    metrics: dict[str, float],
+    derived: dict[str, float | None],
+    thresholds: dict[str, float],
+) -> tuple[float, float, str, dict[str, float]]:
+    """Compute normalized multi-pollutant severity (0.00-1.00+) and identify dominant pollutant."""
+    ratios: dict[str, tuple[float, str]] = {}
+
+    hcho_ratio = 0.0
+    if "hcho_ppb" in metrics:
+        val = max(0.0, metrics["hcho_ppb"])
+        hcho_ratio = val / max(1.0, float(thresholds.get("hcho_ppb", 80.0)))
+        ratios["hcho_ppb"] = (hcho_ratio, f"Formaldehyde ({val:.0f} ppb)")
+
+    if "tvoc_ppb" in metrics:
+        val = max(0.0, metrics["tvoc_ppb"])
+        r = val / max(1.0, float(thresholds.get("tvoc_ppb", 500.0)))
+        ratios["tvoc_ppb"] = (r, f"TVOC ({val:.0f} ppb)")
+
+    if "co2_ppm" in metrics:
+        val = max(0.0, metrics["co2_ppm"])
+        thr = max(500.0, float(thresholds.get("co2_ppm", 1200.0)))
+        r = max(0.0, val - 400.0) / max(100.0, thr - 400.0)
+        ratios["co2_ppm"] = (r, f"CO2 ({val:.0f} ppm)")
+
+    if "pm2_5" in metrics:
+        val = max(0.0, metrics["pm2_5"])
+        r = val / max(1.0, float(thresholds.get("pm2_5", 35.0)))
+        ratios["pm2_5"] = (r, f"PM2.5 ({val:.1f} µg/m³)")
+
+    if "pm10_0" in metrics:
+        val = max(0.0, metrics["pm10_0"])
+        r = val / max(1.0, float(thresholds.get("pm10_0", 75.0)))
+        ratios["pm10_0"] = (r, f"PM10 ({val:.1f} µg/m³)")
+
+    chem = derived.get("chemical_fume_anomaly_ppm")
+    if chem is not None:
+        r = max(0.0, float(chem)) / max(1.0, float(thresholds.get("chemical_fume_ppm", 450.0)))
+        ratios["chemical_fume_ppm"] = (r, f"Chemical Fumes ({float(chem):.0f} ppm)")
+
+    if "voc_aqi_1_5" in metrics:
+        val = max(1.0, metrics["voc_aqi_1_5"])
+        thr = max(2.0, float(thresholds.get("voc_aqi", 3.0)))
+        r = max(0.0, val - 1.0) / max(0.5, thr - 1.0)
+        ratios["voc_aqi"] = (r, f"VOC AQI ({val:.1f}/5)")
+
+    if "voc_index" in metrics:
+        val = max(0.0, metrics["voc_index"])
+        thr = max(150.0, float(thresholds.get("voc_index", 350.0)))
+        r = max(0.0, val - 100.0) / max(50.0, thr - 100.0)
+        ratios["voc_index"] = (r, f"VOC Index ({val:.0f})")
+
+    if "co_ppm" in metrics:
+        val = max(0.0, metrics["co_ppm"])
+        r = val / max(1.0, float(thresholds.get("co_ppm", 35.0)))
+        ratios["co_ppm"] = (r, f"CO ({val:.1f} ppm)")
+
+    if "ozone_ppb" in metrics:
+        val = max(0.0, metrics["ozone_ppb"])
+        r = val / max(1.0, float(thresholds.get("ozone_ppb", 70.0)))
+        ratios["ozone_ppb"] = (r, f"Ozone ({val:.0f} ppb)")
+
+    if not ratios:
+        return 0.0, 0.0, "None (Waiting for sensors)", {}
+
+    dom_key = max(ratios.keys(), key=lambda k: ratios[k][0])
+    sev, dom_label = ratios[dom_key]
+    if sev < 0.08:
+        dom_label = "None (Clean Air)"
+    return round(sev, 3), round(hcho_ratio, 3), dom_label, {k: round(v[0], 3) for k, v in ratios.items()}
+
+
+def stepped_hysteresis_target(
+    prev_pct: int,
+    severity: float,
+    hcho_ratio: float,
+    *,
+    active_printers: int = 0,
+    active_materials: list[str] | None = None,
+) -> int:
+    """Compute stepped extraction fan percentage (0/20/40/60/80/100) with hysteresis deadbands."""
+    has_printers = int(active_printers) >= 1
+    mats = {str(m).strip().upper() for m in (active_materials or []) if str(m).strip()}
+    high_voc_active = has_printers and bool(mats & HIGH_VOC_MATERIALS)
+    floor_pct = 40 if high_voc_active else (20 if has_printers else 0)
+
+    # Step-up target
+    if severity >= 1.00 or hcho_ratio >= 1.00:
+        up_pct = 100
+    elif severity >= 0.80:
+        up_pct = 80
+    elif severity >= 0.60:
+        up_pct = 60
+    elif severity >= 0.42:
+        up_pct = 40
+    elif severity >= 0.25 or has_printers:
+        up_pct = 20
+    else:
+        up_pct = 0
+
+    up_pct = max(up_pct, floor_pct)
+
+    # If severity drives us upward (or equal), move immediately
+    if up_pct >= prev_pct:
+        return up_pct
+
+    # Otherwise apply step-down release thresholds (hysteresis deadband)
+    if prev_pct >= 100 and (severity >= 0.88 or hcho_ratio >= 0.85):
+        return 100
+    if prev_pct >= 80 and severity >= 0.68:
+        return max(80, floor_pct)
+    if prev_pct >= 60 and severity >= 0.48:
+        return max(60, floor_pct)
+    if prev_pct >= 40 and severity >= 0.30:
+        return max(40, floor_pct)
+    if prev_pct >= 20 and (severity >= 0.15 or has_printers):
+        return max(20, floor_pct)
+    return max(0, floor_pct)
+
+
+def purifier_mode_for_pct(target_pct: int) -> str:
+    if target_pct <= 0:
+        return "off"
+    if target_pct <= 20:
+        return "sleep"
+    if target_pct <= 40:
+        return "low"
+    if target_pct <= 60:
+        return "medium"
+    if target_pct <= 80:
+        return "high"
+    return "turbo"
+
+
+def stepped_fan_level_for_pct(target_pct: int) -> str:
+    if target_pct <= 0:
+        return "OFF"
+    if target_pct <= 50:
+        return "LOW"
+    return "HIGH"
+
+
+class AirQualityHub:
+    """Universal Smart Print-Lab & Air-Quality Hub engine."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        mqtt_host: str = "",
+        mqtt_port: int = 1883,
+        ha_mqtt_discovery: bool = False,
+        logging_enabled: bool = True,
+        allow_public_urls: bool = False,
+        clock: Callable[[], float] | None = None,
+        mqtt_publish_fn: Callable[[str, str, bool], None] | None = None,
+        http_dispatch_fn: Callable[[str, str, dict[str, str], bytes], tuple[int, str]] | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.data_dir = self.db_path.parent
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.config_path = self.data_dir / "config.json"
+        self.devices_path = self.data_dir / "devices.json"
+        self.mqtt_host = mqtt_host.strip()
+        self.mqtt_port = int(mqtt_port)
+        self.ha_mqtt_discovery = bool(ha_mqtt_discovery)
+        self.logging_enabled = bool(logging_enabled)
+        self.allow_public_urls = bool(allow_public_urls)
+        self._clock = clock or time.time
+        self._mqtt_publish_override = mqtt_publish_fn
+        self._http_dispatch_override = http_dispatch_fn
+
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._mqtt_proc: subprocess.Popen[str] | None = None
+
+        # Persisted thresholds & device registry
+        self.thresholds: dict[str, float] = dict(DEFAULT_THRESHOLDS)
+        self._load_config()
+        self.devices: dict[str, dict[str, Any]] = {}
+        self._load_devices()
+
+        # Live runtime state
+        self._zones: dict[str, dict[str, Any]] = {}
+        self._ram_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=2000)
+        self._current_target_pct: int = 0
+        self._last_fan_duty: int = -1
+        self._last_dispatched_sig: dict[str, str] = {}
+        self.suppressed_command_count: int = 0
+        self.dispatch_log: collections.deque[dict[str, Any]] = collections.deque(maxlen=100)
+
+        # Manual override yield
+        self._manual_override_pct: int | None = None
+        self._manual_override_until: float = 0.0
+        self._manual_override_source: str = ""
+        self._emergency_override_active: bool = False
+
+        # PCB heat-soak tracker (timestamps from sensor/clock)
+        self._pcb_soak_start_ts: float | None = None
+        self._pcb_heat_soak_warning: bool = False
+
+        # Fleet & occupancy state
+        self.occupancy: str = "unknown"
+        self.fleet_state: dict[str, Any] = {
+            "online_count": 0,
+            "printing_count": 0,
+            "paused_or_failed": 0,
+            "active_materials": [],
+            "updated_at": 0.0,
+        }
+
+        # Sanitizer runtime & purge state per device_id
+        self._sanitizer_state: dict[str, dict[str, Any]] = {}
+
+        # SSE / TCP stream subscribers
+        self._stream_subscribers: list[Callable[[dict[str, Any]], None]] = []
+
+        # SQLite connection (disk when logging_enabled, else in-memory)
+        self._conn: sqlite3.Connection | None = None
+        self._init_db()
+
+        if self.ha_mqtt_discovery and self.mqtt_host:
+            self.publish_ha_discovery()
+
+    # ------------------------------------------------------------------
+    # Persistence: SQLite / RAM-only, config.json, devices.json (0600)
+    # ------------------------------------------------------------------
+
+    def _init_db(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+            target = str(self.db_path) if self.logging_enabled else ":memory:"
+            self._conn = sqlite3.connect(target, check_same_thread=False)
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS readings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    source TEXT NOT NULL,
+                    voc_index REAL NOT NULL,
+                    pm25 REAL NOT NULL,
+                    co2_ppm REAL NOT NULL,
+                    temp_c REAL NOT NULL,
+                    humidity_pct REAL NOT NULL,
+                    aqi INTEGER NOT NULL,
+                    metrics_json TEXT DEFAULT '{}'
+                )
+                """
+            )
+            # Upgrade legacy tables seamlessly if metrics_json column is missing
+            cols = {row[1] for row in self._conn.execute("PRAGMA table_info(readings)").fetchall()}
+            if "metrics_json" not in cols:
+                self._conn.execute("ALTER TABLE readings ADD COLUMN metrics_json TEXT DEFAULT '{}'")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_readings_ts ON readings(ts)")
+            self._conn.commit()
+
+    def set_logging_enabled(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            new_val = bool(enabled)
+            if new_val != self.logging_enabled:
+                self.logging_enabled = new_val
+                self._init_db()
+                self._save_config()
+            return {"logging_enabled": self.logging_enabled}
+
+    def _load_config(self) -> None:
+        if not self.config_path.is_file():
+            return
+        try:
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                thr = raw.get("thresholds", raw)
+                if isinstance(thr, dict):
+                    for k, default_v in DEFAULT_THRESHOLDS.items():
+                        if k in thr and not isinstance(thr[k], bool):
+                            fv = float(thr[k])
+                            if math.isfinite(fv) and fv > 0:
+                                self.thresholds[k] = fv
+                if "logging_enabled" in raw and isinstance(raw["logging_enabled"], bool):
+                    self.logging_enabled = raw["logging_enabled"]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_config(self) -> None:
+        _atomic_write_json(
+            self.config_path,
+            {"thresholds": self.thresholds, "logging_enabled": self.logging_enabled},
+            mode=0o644,
+        )
+
+    def _load_devices(self) -> None:
+        if not self.devices_path.is_file():
+            return
+        try:
+            raw = json.loads(self.devices_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for dev_id, cfg in raw.items():
+                    if isinstance(cfg, dict) and _DEVICE_ID_RE.fullmatch(str(dev_id)):
+                        self.devices[str(dev_id)] = cfg
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_devices(self) -> None:
+        _atomic_write_json(self.devices_path, self.devices, mode=0o600)
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._mqtt_proc is not None:
+            try:
+                self._mqtt_proc.terminate()
+            except OSError:
+                pass
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+                self._conn = None
+
+    # ------------------------------------------------------------------
+    # Stream Subscriber Management (SSE & TCP :8183)
+    # ------------------------------------------------------------------
+
+    def add_subscriber(self, cb: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            self._stream_subscribers.append(cb)
+
+    def remove_subscriber(self, cb: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            try:
+                self._stream_subscribers.remove(cb)
+            except ValueError:
+                pass
+
+    def _notify_subscribers(self, snapshot: dict[str, Any]) -> None:
+        with self._lock:
+            subs = list(self._stream_subscribers)
+        for cb in subs:
+            try:
+                cb(snapshot)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Low-Level Transport Helpers (MQTT & SSRF-Validated HTTP)
+    # ------------------------------------------------------------------
+
+    def _mqtt_publish(self, topic: str, payload: str, *, retain: bool = False) -> bool:
+        if self._mqtt_publish_override is not None:
+            self._mqtt_publish_override(topic, payload, retain)
+            return True
+        if not self.mqtt_host or not shutil.which("mosquitto_pub"):
+            return False
+        cmd = [
+            "mosquitto_pub",
+            "-h",
+            self.mqtt_host,
+            "-p",
+            str(self.mqtt_port),
+            "-t",
+            topic,
+            "-m",
+            payload,
+        ]
+        if retain:
+            cmd.append("-r")
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=4.0)
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _http_call(
+        self,
+        url: str,
+        *,
+        method: str = "POST",
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ) -> tuple[bool, str]:
+        ok_u, err_u = is_lan_url_safe(url, allow_public=self.allow_public_urls)
+        if not ok_u:
+            return False, f"SSRF blocked: {err_u}"
+        hdrs = dict(headers or {})
+        if self._http_dispatch_override is not None:
+            code, resp_txt = self._http_dispatch_override(method, url, hdrs, body)
+            return (200 <= code < 300), f"HTTP {code}: {resp_txt[:120]}"
+        try:
+            req = urllib.request.Request(url, data=body if method != "GET" else None, headers=hdrs, method=method)
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return (200 <= int(resp.status) < 300), f"HTTP {resp.status}"
+        except (urllib.error.URLError, OSError) as exc:
+            return False, str(exc)[:160]
+
+    # ------------------------------------------------------------------
+    # Thresholds, Fleet, Occupancy & Manual Override API
+    # ------------------------------------------------------------------
+
+    def update_thresholds(self, updates: dict[str, Any]) -> dict[str, float]:
+        if not isinstance(updates, dict):
+            raise ValueError("Thresholds payload must be a JSON object")
+        with self._lock:
+            for k, v in updates.items():
+                if k not in DEFAULT_THRESHOLDS:
+                    raise ValueError(f"Unknown threshold key '{k}'")
+                if isinstance(v, bool):
+                    raise ValueError(f"Threshold '{k}' must be numeric")
+                fv = float(v)
+                if not math.isfinite(fv) or fv <= 0:
+                    raise ValueError(f"Threshold '{k}' must be a positive finite number")
+                self.thresholds[k] = fv
+            self._save_config()
+            snap = self._evaluate_and_dispatch_locked(self._clock())
+        self._notify_subscribers(snap)
+        return dict(self.thresholds)
+
+    def set_fleet_state(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Fleet payload must be a JSON object")
+        now = self._clock()
+        with self._lock:
+            online = max(0, int(payload.get("online_count", self.fleet_state["online_count"])))
+            printing = max(0, int(payload.get("printing_count", payload.get("active_printers_count", self.fleet_state["printing_count"]))))
+            paused_failed = max(0, int(payload.get("paused_or_failed", self.fleet_state["paused_or_failed"])))
+            raw_mats = payload.get("active_materials", self.fleet_state["active_materials"])
+            if not isinstance(raw_mats, list):
+                raise ValueError("active_materials must be a list of strings")
+            mats = sorted({str(m).strip().upper()[:24] for m in raw_mats if str(m).strip()})
+            self.fleet_state = {
+                "online_count": online,
+                "printing_count": printing,
+                "paused_or_failed": paused_failed,
+                "active_materials": mats,
+                "updated_at": round(now, 2),
+            }
+            snap = self._evaluate_and_dispatch_locked(now)
+        self._notify_subscribers(snap)
+        return snap
+
+    def set_occupancy(self, state: str) -> dict[str, Any]:
+        clean = str(state or "").strip().lower()
+        if clean not in VALID_OCCUPANCY:
+            raise ValueError(f"occupancy must be one of {sorted(VALID_OCCUPANCY)}")
+        now = self._clock()
+        with self._lock:
+            self.occupancy = clean
+            # Safety interlock: immediately shut off and disarm any open-hazard sanitizer if room is NOT empty!
+            if clean != "empty":
+                for dev_id, dev in self.devices.items():
+                    if dev.get("type") == "air_sanitizer" and dev.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES:
+                        st = self._get_sanitizer_state_locked(dev_id)
+                        if st["active"] or st["armed"]:
+                            was_active = st["active"]
+                            st["active"] = False
+                            st["armed"] = False
+                            st["last_abort_reason"] = f"Occupancy changed to '{clean}'"
+                            if was_active:
+                                purge_sec = max(1.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                                st["state"] = "purging"
+                                st["purge_until"] = now + purge_sec
+                                self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "occupancy_abort"})
+                            else:
+                                st["state"] = "idle"
+            snap = self._evaluate_and_dispatch_locked(now)
+        self._notify_subscribers(snap)
+        return snap
+
+    def set_manual_override(
+        self,
+        target_pct: int,
+        *,
+        minutes: float | None = None,
+        source: str = "api",
+    ) -> dict[str, Any]:
+        if isinstance(target_pct, bool):
+            raise ValueError("target_pct must be an integer 0..100")
+        pct = max(0, min(100, int(target_pct)))
+        now = self._clock()
+        with self._lock:
+            dur_min = float(minutes) if minutes is not None else float(self.thresholds.get("manual_override_minutes", 20.0))
+            if not math.isfinite(dur_min) or dur_min <= 0 or dur_min > 720:
+                raise ValueError("override minutes must be between 0.1 and 720")
+            self._manual_override_pct = pct
+            self._manual_override_until = now + dur_min * 60.0
+            self._manual_override_source = str(source or "api")[:32]
+            snap = self._evaluate_and_dispatch_locked(now)
+        self._notify_subscribers(snap)
+        return snap
+
+    def clear_manual_override(self) -> dict[str, Any]:
+        now = self._clock()
+        with self._lock:
+            self._manual_override_pct = None
+            self._manual_override_until = 0.0
+            self._manual_override_source = ""
+            self._emergency_override_active = False
+            snap = self._evaluate_and_dispatch_locked(now)
+        self._notify_subscribers(snap)
+        return snap
+
+    # ------------------------------------------------------------------
+    # Pluggable Device Registry & Mandatory Sanitizer Safety Interlock
+    # ------------------------------------------------------------------
+
+    def register_device(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise ValueError("Device config must be a JSON object")
+        dev_id = str(raw.get("id") or "").strip().lower()
+        if not _DEVICE_ID_RE.fullmatch(dev_id):
+            raise ValueError("Device 'id' must match ^[a-z0-9][a-z0-9_-]{0,47}$")
+        dtype = str(raw.get("type") or "").strip().lower()
+        if dtype not in VALID_DEVICE_TYPES:
+            raise ValueError(f"Unsupported device type '{dtype}' (allowed: {sorted(VALID_DEVICE_TYPES)})")
+        transport = str(raw.get("transport") or "mqtt").strip().lower()
+        if transport not in VALID_TRANSPORTS:
+            raise ValueError(f"Unsupported transport '{transport}' (allowed: {sorted(VALID_TRANSPORTS)})")
+
+        # Validate LAN-only SSRF on all URLs inside device definition
+        for url_key in ("url", "ha_url", "bridge_url", "webhook_url"):
+            if raw.get(url_key):
+                ok_u, err_u = is_lan_url_safe(str(raw[url_key]), allow_public=self.allow_public_urls)
+                if not ok_u:
+                    raise ValueError(f"Device '{dev_id}' {url_key} rejected: {err_u}")
+
+        # Validate sanitizer parameters
+        if dtype == "air_sanitizer":
+            stype = str(raw.get("sanitizer_type") or raw.get("subtype") or "hepa_uvc_enclosed").strip().lower()
+            if stype not in VALID_SANITIZER_TYPES:
+                raise ValueError(f"Invalid sanitizer_type '{stype}' (allowed: {sorted(VALID_SANITIZER_TYPES)})")
+            max_rt = float(raw.get("max_runtime_min", 15.0))
+            purge_m = float(raw.get("exhaust_purge_min", 20.0))
+            if not math.isfinite(max_rt) or max_rt <= 0 or max_rt > 120:
+                raise ValueError("max_runtime_min must be between 0.1 and 120")
+            if not math.isfinite(purge_m) or purge_m < 0 or purge_m > 180:
+                raise ValueError("exhaust_purge_min must be between 0 and 180")
+        else:
+            stype = ""
+            max_rt = 0.0
+            purge_m = 0.0
+
+        with self._lock:
+            existing = self.devices.get(dev_id)
+            merged = _merge_preserved_secrets(dict(raw), existing) if existing else dict(raw)
+            merged["id"] = dev_id
+            merged["name"] = str(merged.get("name") or dev_id)[:64]
+            merged["type"] = dtype
+            merged["transport"] = transport
+            merged["enabled"] = bool(merged.get("enabled", True))
+            if dtype in {"pwm_fan", "slow_pwm_fan"}:
+                merged["control_mode"] = str(merged.get("control_mode") or ("slow_pwm" if dtype == "slow_pwm_fan" else "pwm")).lower()
+            if dtype == "air_purifier":
+                merged.setdefault("filter_hours_used", 0.0)
+                merged.setdefault("filter_max_hours", 2000.0)
+            if dtype == "air_sanitizer":
+                merged["sanitizer_type"] = stype
+                merged["max_runtime_min"] = max_rt
+                merged["exhaust_purge_min"] = purge_m
+            self.devices[dev_id] = merged
+            self._save_devices()
+            return redact_secrets(merged)
+
+    def remove_device(self, dev_id: str) -> bool:
+        clean = str(dev_id or "").strip().lower()
+        with self._lock:
+            if clean not in self.devices:
+                return False
+            del self.devices[clean]
+            self._last_dispatched_sig.pop(clean, None)
+            self._sanitizer_state.pop(clean, None)
+            self._save_devices()
+            return True
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [redact_secrets(self.devices[k]) for k in sorted(self.devices.keys())]
+
+    def _get_sanitizer_state_locked(self, dev_id: str) -> dict[str, Any]:
+        if dev_id not in self._sanitizer_state:
+            self._sanitizer_state[dev_id] = {
+                "armed": False,
+                "active": False,
+                "state": "idle",  # idle | running | purging
+                "started_at": 0.0,
+                "max_stop_at": 0.0,
+                "purge_until": 0.0,
+                "last_abort_reason": "",
+            }
+        return self._sanitizer_state[dev_id]
+
+    def control_sanitizer(self, dev_id: str, action: str) -> dict[str, Any]:
+        """Control an air_sanitizer device with strict occupancy + armed safety interlock."""
+        clean_id = str(dev_id or "").strip().lower()
+        act = str(action or "").strip().lower()
+        if act not in {"arm", "disarm", "start", "stop"}:
+            raise ValueError("action must be one of: arm, disarm, start, stop")
+        now = self._clock()
+        with self._lock:
+            dev = self.devices.get(clean_id)
+            if not dev or dev.get("type") != "air_sanitizer":
+                raise KeyError(f"Sanitizer device '{clean_id}' not found")
+            stype = str(dev.get("sanitizer_type") or "hepa_uvc_enclosed")
+            is_open_hazard = stype in OPEN_HAZARD_SANITIZER_TYPES
+            st = self._get_sanitizer_state_locked(clean_id)
+
+            if act == "arm":
+                if is_open_hazard and self.occupancy != "empty":
+                    raise PermissionError(
+                        f"Safety interlock blocked arming {stype}: occupancy is '{self.occupancy}' (must be 'empty')"
+                    )
+                st["armed"] = True
+            elif act == "disarm":
+                st["armed"] = False
+                if st["active"]:
+                    st["active"] = False
+                    if is_open_hazard:
+                        purge_sec = max(1.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                        st["state"] = "purging"
+                        st["purge_until"] = now + purge_sec
+                    else:
+                        st["state"] = "idle"
+                    self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "disarmed"})
+            elif act == "start":
+                if is_open_hazard:
+                    if self.occupancy != "empty":
+                        raise PermissionError(
+                            f"Safety interlock blocked starting {stype}: room occupancy is '{self.occupancy}' (must be 'empty')"
+                        )
+                    if not st["armed"]:
+                        raise PermissionError(
+                            f"Safety interlock blocked starting {stype}: device must be explicitly armed first"
+                        )
+                max_rt_sec = max(1.0, float(dev.get("max_runtime_min", 15.0))) * 60.0
+                st["active"] = True
+                st["state"] = "running"
+                st["started_at"] = now
+                st["max_stop_at"] = now + max_rt_sec
+                st["purge_until"] = 0.0
+                st["last_abort_reason"] = ""
+                self._dispatch_device_locked(dev, {"on": True, "state": "on", "max_runtime_min": dev.get("max_runtime_min", 15.0)})
+            elif act == "stop":
+                was_active = st["active"]
+                st["active"] = False
+                st["armed"] = False
+                if was_active and is_open_hazard:
+                    purge_sec = max(1.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                    st["state"] = "purging"
+                    st["purge_until"] = now + purge_sec
+                elif not st["purge_until"] or now >= st["purge_until"]:
+                    st["state"] = "idle"
+                self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "manual_stop"})
+
+            snap = self._evaluate_and_dispatch_locked(now)
+        self._notify_subscribers(snap)
+        return {"device_id": clean_id, "sanitizer": dict(st), "safe_to_enter": snap["safe_to_enter"], "target_pct": snap["target_pct"]}
+
+    def _update_sanitizers_locked(self, now: float) -> tuple[bool, bool]:
+        """Advance sanitizer timers; returns (any_purge_active, safe_to_enter)."""
+        any_purge = False
+        safe_to_enter = True
+        for dev_id, dev in self.devices.items():
+            if dev.get("type") != "air_sanitizer":
+                continue
+            stype = str(dev.get("sanitizer_type") or "hepa_uvc_enclosed")
+            is_open_hazard = stype in OPEN_HAZARD_SANITIZER_TYPES
+            st = self._get_sanitizer_state_locked(dev_id)
+
+            if st["active"]:
+                if is_open_hazard:
+                    safe_to_enter = False
+                if now >= st["max_stop_at"]:
+                    st["active"] = False
+                    st["armed"] = False
+                    self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "max_runtime_reached"})
+                    if is_open_hazard:
+                        purge_sec = max(1.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                        st["state"] = "purging"
+                        st["purge_until"] = now + purge_sec
+                        any_purge = True
+                    else:
+                        st["state"] = "idle"
+            elif st["state"] == "purging":
+                if now < st["purge_until"]:
+                    any_purge = True
+                    safe_to_enter = False
+                else:
+                    st["state"] = "idle"
+                    st["purge_until"] = 0.0
+        return any_purge, safe_to_enter
+
+    def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any]) -> bool:
+        """Dispatch command via device's configured transport with duplicate-command suppression."""
+        if not dev.get("enabled", True):
+            return False
+        dev_id = dev["id"]
+        sig = json.dumps(cmd_payload, sort_keys=True)
+        if self._last_dispatched_sig.get(dev_id) == sig:
+            self.suppressed_command_count += 1
+            return False
+
+        transport = dev.get("transport", "mqtt")
+        ok = False
+        detail = ""
+
+        if transport == "mqtt":
+            topic = str(dev.get("topic") or f"phonecluster/devices/{dev_id}/cmd")
+            tmpl = dev.get("payload_template")
+            if isinstance(tmpl, str) and tmpl.strip():
+                try:
+                    msg = tmpl.format(**cmd_payload)
+                except (KeyError, ValueError):
+                    msg = json.dumps(cmd_payload)
+            else:
+                msg = json.dumps(cmd_payload)
+            ok = self._mqtt_publish(topic, msg)
+            detail = f"mqtt:{topic}"
+
+        elif transport == "http_rest":
+            url = str(dev.get("url") or "").strip()
+            if not url:
+                detail = "missing url"
+            else:
+                if dev.get("type") == "wled_hud" and not url.rstrip("/").endswith("/json/state"):
+                    url = url.rstrip("/") + "/json/state"
+                hdrs = {"Content-Type": "application/json"}
+                if dev.get("token"):
+                    hdrs["Authorization"] = f"Bearer {dev['token']}"
+                method = str(dev.get("method") or "POST").upper()
+                ok, detail = self._http_call(
+                    url,
+                    method=method,
+                    headers=hdrs,
+                    body=json.dumps(cmd_payload).encode("utf-8"),
+                )
+
+        elif transport == "homeassistant":
+            ha_url = str(dev.get("ha_url") or os.environ.get("HA_URL") or "").strip().rstrip("/")
+            ha_token = str(dev.get("ha_token") or dev.get("token") or os.environ.get("HA_TOKEN") or "").strip()
+            entity_id = str(dev.get("entity_id") or "").strip()
+            domain = str(dev.get("ha_domain") or (entity_id.split(".", 1)[0] if "." in entity_id else "fan"))
+            if not ha_url or not entity_id:
+                detail = "missing ha_url or entity_id"
+            else:
+                if "target_pct" in cmd_payload:
+                    pct = int(cmd_payload["target_pct"])
+                    if pct <= 0:
+                        svc = "turn_off"
+                        svc_data: dict[str, Any] = {"entity_id": entity_id}
+                    elif domain == "fan":
+                        svc = "set_percentage"
+                        svc_data = {"entity_id": entity_id, "percentage": pct}
+                    else:
+                        svc = "turn_on"
+                        svc_data = {"entity_id": entity_id}
+                elif "mode" in cmd_payload:
+                    mode = str(cmd_payload["mode"])
+                    if mode == "off":
+                        svc = "turn_off"
+                        svc_data = {"entity_id": entity_id}
+                    else:
+                        svc = "set_preset_mode" if domain == "fan" else "turn_on"
+                        svc_data = {"entity_id": entity_id, **({"preset_mode": mode} if domain == "fan" else {})}
+                else:
+                    svc = "turn_on" if cmd_payload.get("on") else "turn_off"
+                    svc_data = {"entity_id": entity_id}
+                hdrs = {"Content-Type": "application/json"}
+                if ha_token:
+                    hdrs["Authorization"] = f"Bearer {ha_token}"
+                ok, detail = self._http_call(
+                    f"{ha_url}/api/services/{domain}/{svc}",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps(svc_data).encode("utf-8"),
+                )
+
+        elif transport == "tuya_bridge":
+            bridge_url = str(dev.get("bridge_url") or os.environ.get("TUYA_BRIDGE_URL") or "").strip().rstrip("/")
+            tuya_id = str(dev.get("tuya_device_id") or dev_id).strip()
+            if not bridge_url:
+                detail = "missing bridge_url"
+            else:
+                dps_map = dev.get("dps_map") if isinstance(dev.get("dps_map"), dict) else {}
+                power_dp = str(dps_map.get("power") or "1")
+                speed_dp = str(dps_map.get("speed") or "3")
+                mode_dp = str(dps_map.get("mode") or "4")
+                dps: dict[str, Any] = {}
+                if "target_pct" in cmd_payload:
+                    pct = int(cmd_payload["target_pct"])
+                    dps[power_dp] = pct > 0
+                    if pct > 0:
+                        dps[speed_dp] = pct
+                elif "mode" in cmd_payload:
+                    mode = str(cmd_payload["mode"])
+                    dps[power_dp] = mode != "off"
+                    if mode != "off":
+                        dps[mode_dp] = mode
+                elif "on" in cmd_payload:
+                    dps[power_dp] = bool(cmd_payload["on"])
+                ok, detail = self._http_call(
+                    f"{bridge_url}/device/{urllib.parse.quote(tuya_id, safe='')}/dps",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"dps": dps}).encode("utf-8"),
+                )
+
+        self._last_dispatched_sig[dev_id] = sig
+        self.dispatch_log.appendleft(
+            {
+                "ts": round(self._clock(), 2),
+                "device_id": dev_id,
+                "type": dev.get("type"),
+                "transport": transport,
+                "command": cmd_payload,
+                "ok": ok,
+                "detail": detail,
+            }
+        )
+        return True
+
+    def _determine_wled_state_locked(self, severity: float, hcho_ratio: float, safe_to_enter: bool) -> str:
+        if not safe_to_enter or severity >= 0.60 or hcho_ratio >= 0.85:
+            return "fume_alert"
+        if int(self.fleet_state.get("paused_or_failed", 0)) > 0:
+            return "paused_failed"
+        if int(self.fleet_state.get("printing_count", 0)) > 0:
+            return "printing"
+        return "clean"
+
+    def _dispatch_all_actuators_locked(
+        self,
+        target_pct: int,
+        severity: float,
+        hcho_ratio: float,
+        safe_to_enter: bool,
+        advisory: str,
+    ) -> None:
+        # Legacy MQTT fan command topic (with duplicate suppression)
+        if target_pct != self._last_fan_duty:
+            self._last_fan_duty = target_pct
+            self._mqtt_publish(
+                "printfarm/fan/cmd",
+                json.dumps({"fan_duty_pct": target_pct, "reason": advisory, "ts": int(self._clock())}),
+            )
+            if self.ha_mqtt_discovery:
+                self._mqtt_publish("phonecluster/aq/fan/percentage", str(target_pct), retain=True)
+                self._mqtt_publish("phonecluster/aq/fan/state", "ON" if target_pct > 0 else "OFF", retain=True)
+
+        wled_key = self._determine_wled_state_locked(severity, hcho_ratio, safe_to_enter)
+        wled_prof = WLED_STATE_PROFILES[wled_key]
+
+        for dev in self.devices.values():
+            dtype = dev.get("type")
+            if dtype in {"pwm_fan", "slow_pwm_fan"}:
+                cmode = dev.get("control_mode", "pwm")
+                if cmode == "stepped":
+                    cmd: dict[str, Any] = {
+                        "target_pct": target_pct,
+                        "level": stepped_fan_level_for_pct(target_pct),
+                        "on": target_pct > 0,
+                    }
+                elif cmode == "slow_pwm" or dtype == "slow_pwm_fan":
+                    cmd = {
+                        "target_pct": target_pct,
+                        "duty_cycle": round(target_pct / 100.0, 2),
+                        "window_sec": float(dev.get("window_sec", 60.0)),
+                        "on": target_pct > 0,
+                    }
+                else:
+                    cmd = {"target_pct": target_pct, "on": target_pct > 0}
+                self._dispatch_device_locked(dev, cmd)
+
+            elif dtype == "air_purifier":
+                mode = purifier_mode_for_pct(target_pct)
+                self._dispatch_device_locked(dev, {"mode": mode, "on": mode != "off"})
+
+            elif dtype == "wled_hud":
+                wled_payload = {
+                    "on": True,
+                    "bri": wled_prof["bri"],
+                    "seg": [
+                        {
+                            "id": 0,
+                            "fx": wled_prof["fx"],
+                            "pal": wled_prof["pal"],
+                            "sx": wled_prof["sx"],
+                            "col": wled_prof["col"],
+                        }
+                    ],
+                    "preset_label": wled_prof["name"],
+                    "hub_state": wled_key,
+                }
+                self._dispatch_device_locked(dev, wled_payload)
+
+    # ------------------------------------------------------------------
+    # Sensor Ingestion, Fusion & Staleness Watchdog
+    # ------------------------------------------------------------------
+
+    def ingest(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON object")
+
+        now_clock = self._clock()
+
+        def _opt_float(raw_v: Any, key: str) -> float | None:
+            if raw_v is None:
+                return None
+            if isinstance(raw_v, str):
+                s = raw_v.strip().lower()
+                if s in {"", "none", "null", "nan", "warming", "warming_up", "unavailable", "unknown"}:
+                    return None
+            if isinstance(raw_v, bool):
+                raise ValueError(f"'{key}' must be numeric")
+            fv = float(raw_v)
+            if not math.isfinite(fv):
+                raise ValueError(f"'{key}' must be finite")
+            return fv
+
+        ts_opt = _opt_float(payload.get("ts"), "ts")
+        ts = ts_opt if ts_opt is not None else now_clock
+        raw_src = str(payload.get("zone") or payload.get("source") or "default").strip()[:48]
+        source = raw_src if _ZONE_ID_RE.fullmatch(raw_src) else re.sub(r"[^A-Za-z0-9._-]", "_", raw_src)[:48] or "default"
+
+        warming_all = bool(payload.get("warming_up", False))
+        warming_set = {
+            _METRIC_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
+            for k in (payload.get("warming_sensors") or [])
+            if str(k).strip()
+        }
+
+        parsed_metrics: dict[str, float] = {}
+        for k, v in payload.items():
+            lk = str(k).strip().lower()
+            canon = _METRIC_ALIASES.get(lk, lk)
+            if canon not in NUMERIC_METRICS:
+                continue
+            if warming_all or canon in warming_set:
+                continue
+            fv = _opt_float(v, k)
+            if fv is None:
+                continue
+            if canon == "humidity_pct":
+                fv = max(0.0, min(100.0, fv))
+            elif canon in _POLLUTANT_METRICS:
+                fv = max(0.0, fv)
+            parsed_metrics[canon] = fv
+
+        # Convert between hcho_ugm3 and hcho_ppb cleanly when only one is supplied
+        if "hcho_ugm3" in parsed_metrics and "hcho_ppb" not in parsed_metrics:
+            parsed_metrics["hcho_ppb"] = round(parsed_metrics["hcho_ugm3"] / 1.228, 2)
+        elif "hcho_ppb" in parsed_metrics and "hcho_ugm3" not in parsed_metrics:
+            parsed_metrics["hcho_ugm3"] = round(parsed_metrics["hcho_ppb"] * 1.228, 2)
+
+        occ_raw = payload.get("occupancy")
+        if occ_raw is not None:
+            occ_clean = str(occ_raw).strip().lower()
+            if occ_clean in VALID_OCCUPANCY:
+                self.set_occupancy(occ_clean)
+
+        with self._lock:
+            z = self._zones.setdefault(
+                source,
+                {"source": source, "metrics": {}, "metric_received_at": {}, "last_ts": ts, "received_at": now_clock, "warming_sensors": []},
+            )
+            z["last_ts"] = ts
+            z["received_at"] = now_clock
+            z["warming_sensors"] = sorted(warming_set)
+            if warming_all:
+                z["warming_up"] = True
+            else:
+                z["warming_up"] = False
+            for mk, mv in parsed_metrics.items():
+                z["metrics"][mk] = mv
+                z["metric_received_at"][mk] = now_clock
+
+            # Persist row (keep backward-compatible columns for EWMA/Z-score/10m forecast)
+            voc_val = parsed_metrics.get("voc_index", z["metrics"].get("voc_index", 100.0))
+            pm25_val = parsed_metrics.get("pm2_5", z["metrics"].get("pm2_5", 5.0))
+            co2_val = parsed_metrics.get("co2_ppm", z["metrics"].get("co2_ppm", 450.0))
+            temp_val = parsed_metrics.get("temp_c", z["metrics"].get("temp_c", 23.0))
+            hum_val = parsed_metrics.get("humidity_pct", z["metrics"].get("humidity_pct", 45.0))
+            aqi = compute_aqi(pm25_val, voc_val, co2_val)
+
+            row_dict = {
+                "ts": ts,
+                "source": source,
+                "voc_index": voc_val,
+                "pm25": pm25_val,
+                "co2_ppm": co2_val,
+                "temp_c": temp_val,
+                "humidity_pct": hum_val,
+                "aqi": aqi,
+                "metrics": dict(parsed_metrics),
+            }
+            self._ram_history.append(row_dict)
+            if self._conn is not None:
+                self._conn.execute(
+                    "INSERT INTO readings (ts, source, voc_index, pm25, co2_ppm, temp_c, humidity_pct, aqi, metrics_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (ts, source, voc_val, pm25_val, co2_val, temp_val, hum_val, aqi, json.dumps(parsed_metrics)),
+                )
+                self._conn.execute("DELETE FROM readings WHERE ts < ?", (ts - RETENTION_SEC,))
+                self._conn.commit()
+
+            # Track PCB thermal delta heat-soak duration using sensor ts (supports deterministic tests!)
+            fused_now, _, _ = self._fuse_zones_locked(now_clock)
+            derived_now = compute_derived_metrics(fused_now)
+            pcb_d = derived_now.get("pcb_thermal_delta_c")
+            warn_delta = float(self.thresholds.get("pcb_delta_warn_c", 4.0))
+            soak_sec = float(self.thresholds.get("pcb_heat_soak_min", 15.0)) * 60.0
+            if pcb_d is not None and abs(pcb_d) > warn_delta:
+                if self._pcb_soak_start_ts is None:
+                    self._pcb_soak_start_ts = ts
+                self._pcb_heat_soak_warning = (ts - self._pcb_soak_start_ts) >= soak_sec
+            elif pcb_d is not None:
+                self._pcb_soak_start_ts = None
+                self._pcb_heat_soak_warning = False
+
+            snap = self._evaluate_and_dispatch_locked(now_clock)
+
+        if self.ha_mqtt_discovery and self.mqtt_host:
+            self._publish_ha_state(snap)
+        self._notify_subscribers(snap)
+        return snap
+
+    def _fuse_zones_locked(self, now_clock: float) -> tuple[dict[str, float], dict[str, Any], list[str]]:
+        """Fuse fresh metrics across all registered sensor zones; flag stale zones as unavailable."""
+        stale_sec = float(self.thresholds.get("stale_timeout_sec", 300.0))
+        fused: dict[str, float] = {}
+        zones_view: dict[str, Any] = {}
+        stale_sources: list[str] = []
+
+        for src, z in sorted(self._zones.items()):
+            age = max(0.0, now_clock - float(z.get("received_at", 0.0)))
+            is_stale = age > stale_sec
+            if is_stale:
+                stale_sources.append(src)
+            fresh_metrics: dict[str, float] = {}
+            for mk, mv in z["metrics"].items():
+                m_age = max(0.0, now_clock - float(z["metric_received_at"].get(mk, 0.0)))
+                if m_age <= stale_sec:
+                    fresh_metrics[mk] = mv
+                    if mk in _POLLUTANT_METRICS:
+                        fused[mk] = max(fused.get(mk, mv), mv)
+                    else:
+                        fused[mk] = mv
+            zones_view[src] = {
+                "source": src,
+                "status": "unavailable" if is_stale else ("warming_up" if z.get("warming_up") else "online"),
+                "unavailable": is_stale,
+                "age_sec": round(age, 1),
+                "last_ts": z.get("last_ts", 0.0),
+                "warming_sensors": list(z.get("warming_sensors") or []),
+                "metrics": fresh_metrics,
+                "derived": compute_derived_metrics(fresh_metrics),
+            }
+        return fused, zones_view, stale_sources
+
+    def _compute_legacy_analytics_locked(self) -> dict[str, Any]:
+        if self._conn is not None:
+            cur = self._conn.execute(
+                "SELECT ts, source, voc_index, pm25, co2_ppm, temp_c, humidity_pct, aqi "
+                "FROM readings ORDER BY id DESC LIMIT 120"
+            )
+            rows = list(reversed(cur.fetchall()))
+        else:
+            rows = [
+                (r["ts"], r["source"], r["voc_index"], r["pm25"], r["co2_ppm"], r["temp_c"], r["humidity_pct"], r["aqi"])
+                for r in list(self._ram_history)[-120:]
+            ]
+
+        if not rows:
+            return {
+                "latest": None,
+                "count": 0,
+                "ewma_voc": 0.0,
+                "ewma_pm25": 0.0,
+                "zscore_voc": 0.0,
+                "zscore_pm25": 0.0,
+                "anomaly_detected": False,
+                "forecast_10m": {"voc_index": 0.0, "pm25": 0.0},
+                "recent": [],
+            }
+
+        vocs = [float(r[2]) for r in rows]
+        pms = [float(r[3]) for r in rows]
+        ts_arr = [float(r[0]) for r in rows]
+
+        alpha = 0.25
+        ewma_voc = vocs[0]
+        ewma_pm = pms[0]
+        for v, p in zip(vocs[1:-1], pms[1:-1]):
+            ewma_voc = alpha * v + (1.0 - alpha) * ewma_voc
+            ewma_pm = alpha * p + (1.0 - alpha) * ewma_pm
+
+        base_vocs = vocs[:-1] if len(vocs) > 1 else vocs
+        base_pms = pms[:-1] if len(pms) > 1 else pms
+        mean_v = sum(base_vocs) / len(base_vocs)
+        mean_p = sum(base_pms) / len(base_pms)
+        std_v = math.sqrt(sum((x - mean_v) ** 2 for x in base_vocs) / len(base_vocs))
+        std_p = math.sqrt(sum((x - mean_p) ** 2 for x in base_pms) / len(base_pms))
+
+        cur_v = vocs[-1]
+        cur_p = pms[-1]
+        z_v = (cur_v - ewma_voc) / max(std_v, 5.0)
+        z_p = (cur_p - ewma_pm) / max(std_p, 1.5)
+        anomaly = (len(rows) >= 4) and (z_v >= 2.5 or z_p >= 2.5)
+
+        win = min(len(rows), 10)
+        dt = max(1.0, ts_arr[-1] - ts_arr[-win]) if win >= 2 else 60.0
+        dv_dt = (vocs[-1] - vocs[-win]) / dt if win >= 2 else 0.0
+        dp_dt = (pms[-1] - pms[-win]) / dt if win >= 2 else 0.0
+        f_voc = max(0.0, round(cur_v + dv_dt * 600.0, 1))
+        f_pm = max(0.0, round(cur_p + dp_dt * 600.0, 1))
+
+        last = rows[-1]
+        return {
+            "latest": {
+                "ts": last[0],
+                "source": last[1],
+                "voc_index": last[2],
+                "pm25": last[3],
+                "co2_ppm": last[4],
+                "temp_c": last[5],
+                "humidity_pct": last[6],
+                "aqi": last[7],
+            },
+            "count": len(rows),
+            "ewma_voc": round(ewma_voc, 2),
+            "ewma_pm25": round(ewma_pm, 2),
+            "zscore_voc": round(z_v, 2),
+            "zscore_pm25": round(z_p, 2),
+            "anomaly_detected": anomaly,
+            "forecast_10m": {"voc_index": f_voc, "pm25": f_pm},
+            "recent": [
+                {"ts": r[0], "voc_index": r[2], "pm25": r[3], "co2_ppm": r[4], "aqi": r[7]}
+                for r in rows[-40:]
+            ],
+        }
+
+    def _evaluate_and_dispatch_locked(self, now_clock: float) -> dict[str, Any]:
+        fused, zones_view, stale_sources = self._fuse_zones_locked(now_clock)
+        derived = compute_derived_metrics(fused)
+        severity, hcho_ratio, dominant, ratios = compute_severity_and_dominant(fused, derived, self.thresholds)
+        any_purge, safe_to_enter = self._update_sanitizers_locked(now_clock)
+        if severity >= 1.0 or hcho_ratio >= 1.0:
+            safe_to_enter = False
+
+        # Stepped hysteresis auto-target
+        auto_pct = stepped_hysteresis_target(
+            self._current_target_pct,
+            severity,
+            hcho_ratio,
+            active_printers=int(self.fleet_state.get("printing_count", 0)),
+            active_materials=list(self.fleet_state.get("active_materials") or []),
+        )
+
+        # Manual override yield + hazard emergency override
+        override_active = self._manual_override_pct is not None and now_clock < self._manual_override_until
+        emergency_override = False
+        if override_active:
+            if severity >= 1.00 or hcho_ratio >= 1.00 or any_purge:
+                emergency_override = True
+                target_pct = 100
+            else:
+                target_pct = int(self._manual_override_pct or 0)
+        else:
+            if self._manual_override_pct is not None and now_clock >= self._manual_override_until:
+                self._manual_override_pct = None
+                self._manual_override_until = 0.0
+                self._manual_override_source = ""
+            target_pct = 100 if any_purge else auto_pct
+
+        self._emergency_override_active = emergency_override
+        self._current_target_pct = target_pct
+
+        # Filament Moisture Guard
+        rh_val = fused.get("humidity_pct")
+        ah_val = derived.get("absolute_humidity_gm3")
+        moisture_alert = bool(
+            (rh_val is not None and rh_val > float(self.thresholds.get("moisture_rh_pct", 55.0)))
+            or (ah_val is not None and ah_val > float(self.thresholds.get("moisture_abs_gm3", 12.5)))
+        )
+
+        # Build human-readable advisory
+        if any_purge:
+            advisory = "POST-SANITIZATION PURGE ACTIVE — Exhaust forced to 100%; DO NOT ENTER until purge completes."
+        elif emergency_override:
+            advisory = f"EMERGENCY HAZARD OVERRIDE ({dominant}) — Overrode manual hold; exhaust at 100%."
+        elif override_active:
+            rem = max(0.0, (self._manual_override_until - now_clock) / 60.0)
+            advisory = f"Manual override active ({target_pct}%, {rem:.1f} min remaining; source={self._manual_override_source})."
+        elif target_pct >= 100:
+            advisory = f"HIGH POLLUTANTS ({dominant}) — Exhaust at 100%; ventilate print lab."
+        elif target_pct >= 60:
+            advisory = f"Elevated fumes/particulates ({dominant}) — Exhaust stepped to {target_pct}%."
+        elif target_pct >= 20:
+            advisory = f"Active ventilation ({target_pct}%, dominant: {dominant})."
+        elif not fused:
+            advisory = "Waiting for air quality sensor readings."
+        else:
+            advisory = "Air quality nominal — Exhaust fan idle (0%)."
+
+        self._dispatch_all_actuators_locked(target_pct, severity, hcho_ratio, safe_to_enter, advisory)
+
+        legacy = self._compute_legacy_analytics_locked()
+        return {
+            "service": "air-quality-hub",
+            **legacy,
+            "severity": severity,
+            "hcho_ratio": hcho_ratio,
+            "pollutant_ratios": ratios,
+            "dominant_pollutant": dominant,
+            "target_pct": target_pct,
+            "recommended_fan_duty_pct": target_pct,
+            "ventilation_needed": target_pct >= 40 or severity >= 0.42 or any_purge,
+            "advisory": advisory,
+            "fused_metrics": fused,
+            "derived": derived,
+            "zones": zones_view,
+            "stale_sources": stale_sources,
+            "filament_moisture_alert": moisture_alert,
+            "pcb_heat_soak_warning": self._pcb_heat_soak_warning,
+            "occupancy": self.occupancy,
+            "fleet_state": dict(self.fleet_state),
+            "override": {
+                "active": override_active,
+                "target_pct": self._manual_override_pct if override_active else None,
+                "remaining_sec": round(max(0.0, self._manual_override_until - now_clock), 1) if override_active else 0.0,
+                "source": self._manual_override_source if override_active else "",
+                "emergency_override": emergency_override,
+            },
+            "safe_to_enter": safe_to_enter,
+            "purge_active": any_purge,
+            "sanitizers": {k: dict(v) for k, v in self._sanitizer_state.items()},
+            "devices": [redact_secrets(self.devices[k]) for k in sorted(self.devices.keys())],
+            "thresholds": dict(self.thresholds),
+            "logging_enabled": self.logging_enabled,
+            "suppressed_command_count": self.suppressed_command_count,
+            "recent_dispatches": list(self.dispatch_log)[:20],
+        }
+
+    def status(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            now_clock = float(now_ts) if now_ts is not None else self._clock()
+            return self._evaluate_and_dispatch_locked(now_clock)
+
+    def tick(self) -> dict[str, Any]:
+        """Advance time-based watchdogs (staleness, sanitizer timers, override expiry)."""
+        snap = self.status()
+        self._notify_subscribers(snap)
+        return snap
+
+    # ------------------------------------------------------------------
+    # Bidirectional Home Assistant MQTT Discovery
+    # ------------------------------------------------------------------
+
+    def build_ha_discovery_configs(self) -> list[tuple[str, dict[str, Any]]]:
+        """Generate standard Home Assistant MQTT Discovery configs (zero invalid `device_class: gas` on HCHO)."""
+        device_block = {
+            "identifiers": ["phonecluster_air_quality_hub"],
+            "name": "PhoneCluster Air Quality Hub",
+            "manufacturer": "PhoneCluster",
+            "model": "Smart Print-Lab Air Hub",
+        }
+        state_topic = "phonecluster/aq/state"
+        configs: list[tuple[str, dict[str, Any]]] = []
+
+        # (key, friendly_name, unit, device_class_or_None, state_class_or_None, icon, value_tpl)
+        sensor_defs: list[tuple[str, str, str | None, str | None, str | None, str, str]] = [
+            ("pm1_0", "PM1.0", "µg/m³", "pm1", "measurement", "mdi:blur", "{{ value_json.fused_metrics.pm1_0 | default(none) }}"),
+            ("pm2_5", "PM2.5", "µg/m³", "pm25", "measurement", "mdi:blur", "{{ value_json.fused_metrics.pm2_5 | default(none) }}"),
+            ("pm10_0", "PM10", "µg/m³", "pm10", "measurement", "mdi:blur", "{{ value_json.fused_metrics.pm10_0 | default(none) }}"),
+            # CRITICAL: Formaldehyde MUST NOT set device_class: "gas" (causes HA statistics errors)
+            ("hcho_ppb", "Formaldehyde (HCHO)", "ppb", None, "measurement", "mdi:molecule", "{{ value_json.fused_metrics.hcho_ppb | default(none) }}"),
+            ("hcho_ugm3", "Formaldehyde Mass", "µg/m³", None, "measurement", "mdi:molecule", "{{ value_json.fused_metrics.hcho_ugm3 | default(none) }}"),
+            ("tvoc_ppb", "TVOC", "ppb", "volatile_organic_compounds_parts", "measurement", "mdi:chemical-weapon", "{{ value_json.fused_metrics.tvoc_ppb | default(none) }}"),
+            ("voc_index", "VOC Index", None, None, "measurement", "mdi:air-filter", "{{ value_json.fused_metrics.voc_index | default(none) }}"),
+            ("co2_ppm", "CO2", "ppm", "carbon_dioxide", "measurement", "mdi:molecule-co2", "{{ value_json.fused_metrics.co2_ppm | default(none) }}"),
+            ("eco2_ppm", "eCO2", "ppm", None, "measurement", "mdi:molecule-co2", "{{ value_json.fused_metrics.eco2_ppm | default(none) }}"),
+            ("temp_c", "Temperature", "°C", "temperature", "measurement", "mdi:thermometer", "{{ value_json.fused_metrics.temp_c | default(none) }}"),
+            ("humidity_pct", "Humidity", "%", "humidity", "measurement", "mdi:water-percent", "{{ value_json.fused_metrics.humidity_pct | default(none) }}"),
+            ("pressure_hpa", "Pressure", "hPa", "atmospheric_pressure", "measurement", "mdi:gauge", "{{ value_json.fused_metrics.pressure_hpa | default(none) }}"),
+            ("chemical_fume_anomaly", "Chemical Fume Anomaly", "ppm", None, "measurement", "mdi:alert-decagram", "{{ value_json.derived.chemical_fume_anomaly_ppm | default(none) }}"),
+            ("dew_point", "Dew Point", "°C", "temperature", "measurement", "mdi:thermometer-water", "{{ value_json.derived.dew_point_c | default(none) }}"),
+            ("absolute_humidity", "Absolute Humidity", "g/m³", None, "measurement", "mdi:water", "{{ value_json.derived.absolute_humidity_gm3 | default(none) }}"),
+            ("pcb_thermal_delta", "Sensor PCB Thermal Delta", "°C", None, "measurement", "mdi:chip", "{{ value_json.derived.pcb_thermal_delta_c | default(none) }}"),
+            ("severity", "Air Quality Severity", None, None, "measurement", "mdi:gauge-full", "{{ value_json.severity }}"),
+            ("dominant_pollutant", "Dominant Pollutant", None, None, None, "mdi:alert-circle-outline", "{{ value_json.dominant_pollutant }}"),
+        ]
+        for key, label, unit, dclass, sclass, icon, tpl in sensor_defs:
+            cfg: dict[str, Any] = {
+                "name": label,
+                "unique_id": f"phonecluster_aq_{key}",
+                "state_topic": state_topic,
+                "value_template": tpl,
+                "icon": icon,
+                "device": device_block,
+            }
+            if unit is not None:
+                cfg["unit_of_measurement"] = unit
+            if dclass is not None:
+                cfg["device_class"] = dclass
+            if sclass is not None:
+                cfg["state_class"] = sclass
+            configs.append((f"homeassistant/sensor/phonecluster_aq/{key}/config", cfg))
+
+        # Binary sensors
+        binary_defs = [
+            ("ventilation_needed", "Ventilation Needed", "problem", "{{ 'ON' if value_json.ventilation_needed else 'OFF' }}"),
+            ("filament_moisture_alert", "Filament Moisture Guard", "moisture", "{{ 'ON' if value_json.filament_moisture_alert else 'OFF' }}"),
+            ("pcb_heat_soak_warning", "Sensor PCB Heat-Soak Warning", "heat", "{{ 'ON' if value_json.pcb_heat_soak_warning else 'OFF' }}"),
+            ("safe_to_enter", "Lab Safe To Enter", "safety", "{{ 'OFF' if value_json.safe_to_enter else 'ON' }}"),
+        ]
+        for key, label, dclass, tpl in binary_defs:
+            configs.append(
+                (
+                    f"homeassistant/binary_sensor/phonecluster_aq/{key}/config",
+                    {
+                        "name": label,
+                        "unique_id": f"phonecluster_aq_{key}",
+                        "state_topic": state_topic,
+                        "value_template": tpl,
+                        "device_class": dclass,
+                        "device": device_block,
+                    },
+                )
+            )
+
+        # Tunable threshold numbers
+        num_defs = [
+            ("hcho_ppb", "HCHO Threshold", "ppb", 10, 500, 5),
+            ("tvoc_ppb", "TVOC Threshold", "ppb", 100, 5000, 25),
+            ("co2_ppm", "CO2 Threshold", "ppm", 600, 3000, 50),
+            ("pm2_5", "PM2.5 Threshold", "µg/m³", 5, 250, 5),
+            ("pm10_0", "PM10 Threshold", "µg/m³", 10, 500, 5),
+            ("chemical_fume_ppm", "Chemical Fume Threshold", "ppm", 50, 2000, 25),
+            ("voc_aqi", "VOC AQI Threshold", None, 2, 5, 1),
+        ]
+        for key, label, unit, vmin, vmax, step in num_defs:
+            ncfg: dict[str, Any] = {
+                "name": label,
+                "unique_id": f"phonecluster_aq_thr_{key}",
+                "state_topic": state_topic,
+                "value_template": f"{{{{ value_json.thresholds.{key} }}}}",
+                "command_topic": f"phonecluster/aq/cmd/threshold/{key}",
+                "min": vmin,
+                "max": vmax,
+                "step": step,
+                "entity_category": "config",
+                "device": device_block,
+            }
+            if unit:
+                ncfg["unit_of_measurement"] = unit
+            configs.append((f"homeassistant/number/phonecluster_aq/thr_{key}/config", ncfg))
+
+        # Exhaust Fan entity (bidirectional override support)
+        configs.append(
+            (
+                "homeassistant/fan/phonecluster_aq/exhaust/config",
+                {
+                    "name": "Print Lab Exhaust Fan",
+                    "unique_id": "phonecluster_aq_exhaust_fan",
+                    "state_topic": "phonecluster/aq/fan/state",
+                    "command_topic": "phonecluster/aq/cmd/fan/state",
+                    "percentage_state_topic": "phonecluster/aq/fan/percentage",
+                    "percentage_command_topic": "phonecluster/aq/cmd/fan/percentage",
+                    "speed_range_min": 1,
+                    "speed_range_max": 100,
+                    "device": device_block,
+                },
+            )
+        )
+        return configs
+
+    def publish_ha_discovery(self) -> int:
+        configs = self.build_ha_discovery_configs()
+        published = 0
+        for topic, payload in configs:
+            if self._mqtt_publish(topic, json.dumps(payload), retain=True):
+                published += 1
+        return published
+
+    def _publish_ha_state(self, snapshot: dict[str, Any]) -> None:
+        compact = {
+            "severity": snapshot["severity"],
+            "dominant_pollutant": snapshot["dominant_pollutant"],
+            "target_pct": snapshot["target_pct"],
+            "ventilation_needed": snapshot["ventilation_needed"],
+            "filament_moisture_alert": snapshot["filament_moisture_alert"],
+            "pcb_heat_soak_warning": snapshot["pcb_heat_soak_warning"],
+            "safe_to_enter": snapshot["safe_to_enter"],
+            "fused_metrics": snapshot["fused_metrics"],
+            "derived": snapshot["derived"],
+            "thresholds": snapshot["thresholds"],
+        }
+        self._mqtt_publish("phonecluster/aq/state", json.dumps(compact), retain=True)
+
+    # ------------------------------------------------------------------
+    # MQTT Listener & Prometheus / Report Exports
+    # ------------------------------------------------------------------
+
+    def start_mqtt_listener(self) -> None:
+        if not self.mqtt_host or not shutil.which("mosquitto_sub"):
+            return
+
+        def _loop() -> None:
+            while not self._stop.is_set():
+                try:
+                    proc = subprocess.Popen(
+                        [
+                            "mosquitto_sub",
+                            "-h",
+                            self.mqtt_host,
+                            "-p",
+                            str(self.mqtt_port),
+                            "-v",
+                            "-t",
+                            "printfarm/air/#",
+                            "-t",
+                            "phonecluster/air/#",
+                            "-t",
+                            "phonecluster/aq/cmd/#",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    self._mqtt_proc = proc
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        if self._stop.is_set():
+                            break
+                        parts = line.strip().split(" ", 1)
+                        if len(parts) != 2:
+                            continue
+                        topic, raw_msg = parts[0], parts[1].strip()
+                        self.handle_mqtt_message(topic, raw_msg)
+                except OSError:
+                    pass
+                self._stop.wait(5.0)
+
+        threading.Thread(target=_loop, name="airq-mqtt", daemon=True).start()
+
+    def handle_mqtt_message(self, topic: str, raw_msg: str) -> None:
+        """Process inbound MQTT sensor telemetry or Home Assistant command topics."""
+        try:
+            if topic.startswith("phonecluster/aq/cmd/threshold/"):
+                key = topic.rsplit("/", 1)[-1]
+                self.update_thresholds({key: float(raw_msg)})
+                return
+            if topic == "phonecluster/aq/cmd/fan/percentage":
+                self.set_manual_override(int(float(raw_msg)), source="homeassistant")
+                return
+            if topic == "phonecluster/aq/cmd/fan/state":
+                val = raw_msg.strip().upper()
+                if val == "OFF":
+                    self.set_manual_override(0, source="homeassistant")
+                elif val == "AUTO":
+                    self.clear_manual_override()
+                return
+            if topic == "phonecluster/aq/cmd/occupancy":
+                self.set_occupancy(raw_msg)
+                return
+            obj = json.loads(raw_msg)
+            if isinstance(obj, dict):
+                if "source" not in obj and "zone" not in obj:
+                    obj["zone"] = topic.rsplit("/", 1)[-1] or "mqtt"
+                self.ingest(obj)
+        except (ValueError, json.JSONDecodeError):
+            pass
+
+    def render_prometheus(self) -> str:
+        st = self.status()
+        lines = [
+            "# HELP phonecluster_aq_severity Normalized multi-pollutant severity ratio (0..1+)",
+            "# TYPE phonecluster_aq_severity gauge",
+            f"phonecluster_aq_severity {st['severity']}",
+            "# HELP phonecluster_aq_target_fan_pct Stepped extraction fan target percentage (0..100)",
+            "# TYPE phonecluster_aq_target_fan_pct gauge",
+            f"phonecluster_aq_target_fan_pct {st['target_pct']}",
+            "# HELP phonecluster_aq_safe_to_enter 1 if safe to enter print lab, 0 if purging or hazard",
+            "# TYPE phonecluster_aq_safe_to_enter gauge",
+            f"phonecluster_aq_safe_to_enter {1 if st['safe_to_enter'] else 0}",
+            "# HELP phonecluster_aq_filament_moisture_alert 1 if RH > 55% or abs_humidity > 12.5 g/m3",
+            "# TYPE phonecluster_aq_filament_moisture_alert gauge",
+            f"phonecluster_aq_filament_moisture_alert {1 if st['filament_moisture_alert'] else 0}",
+            "# HELP phonecluster_aq_suppressed_commands_total Duplicate actuator commands suppressed",
+            "# TYPE phonecluster_aq_suppressed_commands_total counter",
+            f"phonecluster_aq_suppressed_commands_total {st['suppressed_command_count']}",
+        ]
+        for mk, mv in sorted(st["fused_metrics"].items()):
+            lines.append(f'phonecluster_aq_metric{{metric="{mk}"}} {mv}')
+        for dk, dv in sorted(st["derived"].items()):
+            if dv is not None:
+                lines.append(f'phonecluster_aq_derived{{metric="{dk}"}} {dv}')
+        return "\n".join(lines) + "\n"
+
+    def export_report(self, fmt: str = "json") -> tuple[str, str]:
+        st = self.status()
+        f_clean = str(fmt or "json").strip().lower()
+        if f_clean == "csv":
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(["ts", "voc_index", "pm25", "co2_ppm", "aqi"])
+            for r in st["recent"]:
+                writer.writerow([r["ts"], r["voc_index"], r["pm25"], r["co2_ppm"], r["aqi"]])
+            return "text/csv; charset=utf-8", buf.getvalue()
+        if f_clean in {"md", "markdown"}:
+            lines = [
+                "# PhoneCluster Air Quality Lab Report",
+                "",
+                f"- **Severity:** `{st['severity']}` (Dominant: `{st['dominant_pollutant']}`)",
+                f"- **Target Fan:** `{st['target_pct']}%`",
+                f"- **Safe to Enter:** `{st['safe_to_enter']}`",
+                f"- **Filament Moisture Guard:** `{st['filament_moisture_alert']}`",
+                f"- **Advisory:** {st['advisory']}",
+                "",
+                "## Fused Metrics",
+            ]
+            for k, v in sorted(st["fused_metrics"].items()):
+                lines.append(f"- `{k}`: `{v}`")
+            lines.append("")
+            lines.append("## Derived Metrics")
+            for k, v in sorted(st["derived"].items()):
+                lines.append(f"- `{k}`: `{v}`")
+            return "text/markdown; charset=utf-8", "\n".join(lines) + "\n"
+        return "application/json", json.dumps(st, indent=2)
+
+    def render_html(self) -> str:
+        st = self.status()
+        recent = st["recent"]
+        pts = ""
+        if len(recent) >= 2:
+            max_v = max(100.0, max(float(r["voc_index"]) for r in recent))
+            step = 400.0 / max(1, len(recent) - 1)
+            coords = [
+                f"{i * step:.1f},{90.0 - (float(r['voc_index']) / max_v) * 80.0:.1f}"
+                for i, r in enumerate(recent)
+            ]
+            pts = " ".join(coords)
+        latest = st["latest"] or {}
+        svg = (
+            "<svg viewBox='0 0 420 100' width='420' height='100' style='background:#161b22;border-radius:8px;'>"
+            + (f"<polyline fill='none' stroke='#58a6ff' stroke-width='2.5' points='{pts}'/>" if pts else "")
+            + "</svg>"
+        )
+        derived = st["derived"]
+        metric_rows = "".join(
+            f"<tr><td>{html.escape(k)}</td><td><strong>{html.escape(str(v))}</strong></td></tr>"
+            for k, v in sorted(st["fused_metrics"].items())
+        )
+        dev_rows = "".join(
+            f"<tr><td>{html.escape(d['id'])}</td><td>{html.escape(d['type'])}</td>"
+            f"<td>{html.escape(d['transport'])}</td><td>{'ON' if d.get('enabled') else 'OFF'}</td></tr>"
+            for d in st["devices"]
+        )
+        no_metrics = "<tr><td colspan='2'>No active sensor metrics yet.</td></tr>"
+        no_devices = "<tr><td colspan='4'>No actuators registered yet.</td></tr>"
+        safe_badge = "SAFE TO ENTER" if st["safe_to_enter"] else "DO NOT ENTER / PURGING"
+        return (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>PhoneCluster Air Quality AI Guardian &amp; Device Hub</title>"
+            "<style>body{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:20px;}"
+            ".card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px;max-width:820px;margin-bottom:14px;}"
+            "table{border-collapse:collapse;width:100%;margin-top:8px;}th,td{border:1px solid #30363d;padding:5px 8px;text-align:left;}"
+            ".pill{display:inline-block;padding:2px 8px;border-radius:999px;background:#1f6feb;font-size:12px;font-weight:700;}</style></head><body>"
+            "<div class='card'><h1>Air Quality AI Guardian &amp; Smart Device Hub "
+            f"<span class='pill'>{html.escape(safe_badge)}</span></h1>"
+            f"<p><strong>Advisory:</strong> {html.escape(st['advisory'])}</p>"
+            f"<p>Severity: <strong>{st['severity']}</strong> ({html.escape(st['dominant_pollutant'])}) · "
+            f"Exhaust Fan Duty: <strong>{int(st['target_pct'])}%</strong> · "
+            f"AQI: <strong>{html.escape(str(latest.get('aqi', '-')))}</strong> · "
+            f"Occupancy: <strong>{html.escape(st['occupancy'])}</strong></p>"
+            f"<p>Derived — Chemical Fume: <strong>{html.escape(str(derived['chemical_fume_anomaly_ppm']))} ppm</strong> · "
+            f"Dew Point: <strong>{html.escape(str(derived['dew_point_c']))} °C</strong> · "
+            f"Abs Humidity: <strong>{html.escape(str(derived['absolute_humidity_gm3']))} g/m³</strong> "
+            f"({'MOISTURE GUARD' if st['filament_moisture_alert'] else 'OK'}) · "
+            f"PCB Delta: <strong>{html.escape(str(derived['pcb_thermal_delta_c']))} °C</strong> "
+            f"({'HEAT SOAK' if st['pcb_heat_soak_warning'] else 'OK'})</p>"
+            f"<p>Anomaly Detected: <strong>{'YES' if st['anomaly_detected'] else 'No'}</strong> "
+            f"(Z_voc={st['zscore_voc']}, Z_pm25={st['zscore_pm25']}) · "
+            f"10m Forecast VOC: {st['forecast_10m']['voc_index']} · PM2.5: {st['forecast_10m']['pm25']}</p>"
+            f"{svg}"
+            "<p><small>API: <code>POST /api/ingest</code> · <code>GET /api/status</code> · <code>GET /api/events</code> · "
+            "<code>GET /metrics</code> · <code>POST /api/thresholds</code> · <code>POST /api/devices</code> · "
+            "<code>POST /api/override</code> · <code>GET /api/report?format=md</code></small></p></div>"
+            "<div class='card'><h2>Fused Sensors</h2><table><thead><tr><th>Metric</th><th>Value</th></tr></thead>"
+            f"<tbody>{metric_rows or no_metrics}</tbody></table></div>"
+            "<div class='card'><h2>Registered Actuators &amp; Devices</h2>"
+            "<table><thead><tr><th>ID</th><th>Type</th><th>Transport</th><th>Enabled</th></tr></thead>"
+            f"<tbody>{dev_rows or no_devices}</tbody></table></div></body></html>"
+        )
+
+
+# Backward-compatible class alias
+AirQualityGuardian = AirQualityHub
+
+
+def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, ctype: str, raw: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self) -> dict[str, Any] | None:
+            try:
+                clen = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
+                return None
+            if clen <= 0 or clen > MAX_BODY_BYTES:
+                self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 128 KB"}')
+                return None
+            try:
+                obj = json.loads(self.rfile.read(clen).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                return None
+            if not isinstance(obj, dict):
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"JSON body must be an object"}')
+                return None
+            return obj
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if path == "/":
+                self._send(HTTPStatus.OK, "text/html; charset=utf-8", hub.render_html().encode("utf-8"))
+            elif path == "/api/status":
+                self._send(HTTPStatus.OK, "application/json", json.dumps(hub.status()).encode("utf-8"))
+            elif path == "/metrics":
+                self._send(HTTPStatus.OK, "text/plain; version=0.0.4; charset=utf-8", hub.render_prometheus().encode("utf-8"))
+            elif path == "/api/thresholds":
+                self._send(HTTPStatus.OK, "application/json", json.dumps(hub.thresholds).encode("utf-8"))
+            elif path == "/api/devices":
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"devices": hub.list_devices()}).encode("utf-8"))
+            elif path == "/api/ha/discovery":
+                cfgs = [{"topic": t, "payload": p} for t, p in hub.build_ha_discovery_configs()]
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"configs": cfgs}).encode("utf-8"))
+            elif path == "/api/report":
+                fmt = (qs.get("format") or ["json"])[0]
+                ctype, body = hub.export_report(fmt)
+                self._send(HTTPStatus.OK, ctype, body.encode("utf-8"))
+            elif path == "/api/events":
+                self._handle_sse()
+            else:
+                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+
+        def _handle_sse(self) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            q: collections.deque[str] = collections.deque(maxlen=16)
+            ev = threading.Event()
+
+            def _on_update(snap: dict[str, Any]) -> None:
+                q.append(json.dumps(snap))
+                ev.set()
+
+            hub.add_subscriber(_on_update)
+            try:
+                initial = json.dumps(hub.status())
+                self.wfile.write(f"data: {initial}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                deadline = time.monotonic() + 300.0
+                while time.monotonic() < deadline and not hub._stop.is_set():
+                    if ev.wait(timeout=15.0):
+                        ev.clear()
+                        while q:
+                            msg = q.popleft()
+                            self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    else:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except OSError:
+                pass
+            finally:
+                hub.remove_subscriber(_on_update)
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urllib.parse.urlsplit(self.path).path
+            obj = self._read_json_body()
+            if obj is None:
+                return
+            try:
+                if path == "/api/ingest":
+                    res = hub.ingest(obj)
+                elif path == "/api/thresholds":
+                    res = {"thresholds": hub.update_thresholds(obj)}
+                elif path == "/api/devices":
+                    res = {"device": hub.register_device(obj)}
+                elif path == "/api/override":
+                    res = hub.set_manual_override(
+                        int(obj["target_pct"]),
+                        minutes=float(obj["minutes"]) if obj.get("minutes") is not None else None,
+                        source=str(obj.get("source") or "api"),
+                    )
+                elif path == "/api/fleet":
+                    res = hub.set_fleet_state(obj)
+                elif path == "/api/occupancy":
+                    res = hub.set_occupancy(str(obj.get("occupancy") or obj.get("state") or ""))
+                elif path == "/api/logging":
+                    res = hub.set_logging_enabled(bool(obj.get("enabled", True)))
+                elif path.startswith("/api/devices/") and path.endswith("/sanitizer"):
+                    dev_id = path[len("/api/devices/") : -len("/sanitizer")].strip("/")
+                    res = hub.control_sanitizer(dev_id, str(obj.get("action") or ""))
+                else:
+                    self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                    return
+            except KeyError as exc:
+                self._send(HTTPStatus.NOT_FOUND, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                return
+            except PermissionError as exc:
+                self._send(HTTPStatus.CONFLICT, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                return
+            except (ValueError, TypeError) as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                return
+            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/override":
+                res = hub.clear_manual_override()
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+            elif path.startswith("/api/devices/"):
+                dev_id = path[len("/api/devices/") :].strip("/")
+                if hub.remove_device(dev_id):
+                    self._send(HTTPStatus.OK, "application/json", json.dumps({"deleted": dev_id}).encode("utf-8"))
+                else:
+                    self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"device not found"}')
+            else:
+                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+
+    return Handler
+
+
+class AirQualityTcpServer:
+    """Bounded line-oriented TCP stream & control server (`:8183`)."""
+
+    def __init__(self, hub: AirQualityHub, host: str = "0.0.0.0", port: int = 8183) -> None:
+        self.hub = hub
+        self.host = host
+        self.port = int(port)
+        self._sock: socket.socket | None = None
+        self._stop = threading.Event()
+        self._sem = threading.BoundedSemaphore(MAX_TCP_CLIENTS)
+        self._thread: threading.Thread | None = None
+
+    @property
+    def bound_port(self) -> int:
+        if self._sock is None:
+            return self.port
+        return int(self._sock.getsockname()[1])
+
+    def start(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((self.host, self.port))
+        sock.listen(16)
+        sock.settimeout(0.5)
+        self._sock = sock
+        self._thread = threading.Thread(target=self._accept_loop, name="airq-tcp", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _accept_loop(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not self._sem.acquire(blocking=False):
+                try:
+                    conn.sendall(b'{"error":"too many clients"}\n')
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        sub_cb: Callable[[dict[str, Any]], None] | None = None
+        try:
+            conn.settimeout(30.0)
+            buf = b""
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(2048)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > MAX_TCP_LINE_BYTES * 2:
+                    conn.sendall(b'{"error":"line too long"}\n')
+                    break
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    resp, start_stream = self._process_command(line)
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    if start_stream and sub_cb is None:
+                        def _push(snap: dict[str, Any]) -> None:
+                            try:
+                                conn.sendall((json.dumps(snap) + "\n").encode("utf-8"))
+                            except OSError:
+                                pass
+
+                        sub_cb = _push
+                        self.hub.add_subscriber(sub_cb)
+        except OSError:
+            pass
+        finally:
+            if sub_cb is not None:
+                self.hub.remove_subscriber(sub_cb)
+            try:
+                conn.close()
+            except OSError:
+                pass
+            self._sem.release()
+
+    def _process_command(self, line: str) -> tuple[dict[str, Any], bool]:
+        parts = line.split(None, 2)
+        cmd = parts[0].upper()
+        try:
+            if cmd == "PING":
+                return {"pong": True}, False
+            if cmd == "STATUS":
+                return self.hub.status(), False
+            if cmd == "STREAM":
+                return {"streaming": True, "status": self.hub.status()}, True
+            if cmd == "AUTO":
+                return self.hub.clear_manual_override(), False
+            if cmd == "OVERRIDE" and len(parts) >= 2:
+                pct = int(parts[1])
+                mins = float(parts[2]) if len(parts) >= 3 else None
+                return self.hub.set_manual_override(pct, minutes=mins, source="tcp"), False
+            if cmd == "OCCUPANCY" and len(parts) >= 2:
+                return self.hub.set_occupancy(parts[1]), False
+            if cmd == "INGEST" and len(parts) >= 2:
+                raw_json = line[len(parts[0]) :].strip()
+                return self.hub.ingest(json.loads(raw_json)), False
+            return {"error": f"unknown command '{cmd}'"}, False
+        except (ValueError, json.JSONDecodeError, PermissionError) as exc:
+            return {"error": str(exc)}, False
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT", "8182"))
+    tcp_port = int(os.environ.get("TCP_PORT", "8183"))
+    data_dir = Path(os.environ.get("DATA_DIR", "./data"))
+    mqtt_host = os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", "")
+    mqtt_port = int(os.environ.get("MQTT_PORT", "1883"))
+    ha_disc = os.environ.get("HA_MQTT_DISCOVERY", "FALSE").strip().upper() in {"1", "TRUE", "YES"}
+    logging_en = os.environ.get("LOGGING_ENABLED", "TRUE").strip().upper() not in {"0", "FALSE", "NO"}
+    allow_pub = os.environ.get("ALLOW_PUBLIC_URLS", "FALSE").strip().upper() in {"1", "TRUE", "YES"}
+
+    hub = AirQualityHub(
+        data_dir / "air_quality.db",
+        mqtt_host=mqtt_host,
+        mqtt_port=mqtt_port,
+        ha_mqtt_discovery=ha_disc,
+        logging_enabled=logging_en,
+        allow_public_urls=allow_pub,
+    )
+    hub.start_mqtt_listener()
+
+    tcp_srv: AirQualityTcpServer | None = None
+    if tcp_port > 0:
+        tcp_srv = AirQualityTcpServer(hub, "0.0.0.0", tcp_port)
+        tcp_srv.start()
+
+    # Background 15s watchdog tick for staleness, sanitizer max runtime & post-purge completion
+    def _watchdog() -> None:
+        while not hub._stop.is_set():
+            hub._stop.wait(15.0)
+            if not hub._stop.is_set():
+                hub.tick()
+
+    threading.Thread(target=_watchdog, name="airq-watchdog", daemon=True).start()
+
+    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(hub))
+    print(
+        f"air_quality_hub listening on 0.0.0.0:{port} (tcp={tcp_port}, logging={hub.logging_enabled}, ha_discovery={ha_disc})",
+        flush=True,
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if tcp_srv is not None:
+            tcp_srv.stop()
+        hub.close()
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

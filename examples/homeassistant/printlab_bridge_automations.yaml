@@ -1,0 +1,144 @@
+# Generic Home Assistant Package: PhoneCluster Smart Print-Lab Bidirectional Bridge
+#
+# Drop into Home Assistant `packages/printlab_bridge.yaml` (zero hardcoded room names,
+# printer models, or IP addresses — configure all entity IDs and URL via helpers below).
+#
+# Links:
+# - `ha-bambulab` (Cloud+IP or LAN) / Moonraker / OctoPrint printers -> PhoneCluster `air_quality_hub` (`/api/fleet`)
+# - `tuya-local` / `localtuya` / HA air purifiers & fans -> Manual Override Yield (`/api/override`)
+#   so Home Assistant and PhoneCluster NEVER fight in competing fan control loops!
+# - Room occupancy sensor -> PhoneCluster `/api/occupancy` (enforces safe air-sanitizer interlock)
+
+input_text:
+  printlab_air_hub_url:
+    name: "PhoneCluster Air Hub Base URL"
+    initial: "http://192.168.1.50:8182"
+    max: 128
+
+  printlab_active_materials:
+    name: "Active Print Materials (CSV)"
+    initial: "PLA"
+    max: 64
+
+input_boolean:
+  printlab_auto_sync_enabled:
+    name: "PhoneCluster Print-Lab Sync Enabled"
+    initial: true
+
+input_select:
+  printlab_room_occupancy:
+    name: "Print-Lab Occupancy"
+    options:
+      - "occupied"
+      - "empty"
+      - "unknown"
+    initial: "unknown"
+
+rest_command:
+  phonecluster_push_fleet:
+    url: "{{ states('input_text.printlab_air_hub_url') }}/api/fleet"
+    method: POST
+    content_type: "application/json"
+    payload: >-
+      {
+        "online_count": {{ online_count | int }},
+        "printing_count": {{ printing_count | int }},
+        "paused_or_failed": {{ paused_or_failed | int }},
+        "active_materials": {{ active_materials | to_json }}
+      }
+
+  phonecluster_manual_override:
+    url: "{{ states('input_text.printlab_air_hub_url') }}/api/override"
+    method: POST
+    content_type: "application/json"
+    payload: >-
+      {
+        "target_pct": {{ target_pct | int }},
+        "minutes": {{ minutes | default(20) | int }},
+        "source": "homeassistant"
+      }
+
+  phonecluster_push_occupancy:
+    url: "{{ states('input_text.printlab_air_hub_url') }}/api/occupancy"
+    method: POST
+    content_type: "application/json"
+    payload: >-
+      {
+        "occupancy": "{{ occupancy }}"
+      }
+
+automation:
+  # 1) Push printer fleet state & active materials from ha-bambulab / Moonraker / OctoPrint
+  - id: phonecluster_sync_printer_fleet
+    alias: "PhoneCluster: Sync Printer Fleet State to Air Quality Hub"
+    mode: restart
+    trigger:
+      # Replace entity IDs with your own `ha-bambulab`, Moonraker, or OctoPrint print_status sensors
+      - platform: state
+        entity_id:
+          - sensor.printer_1_print_status
+          - sensor.printer_2_print_status
+          - input_text.printlab_active_materials
+    condition:
+      - condition: state
+        entity_id: input_boolean.printlab_auto_sync_enabled
+        state: "on"
+    action:
+      - variables:
+          printers:
+            - "{{ states('sensor.printer_1_print_status') | lower }}"
+            - "{{ states('sensor.printer_2_print_status') | lower }}"
+          online_count: "{{ printers | reject('in', ['unavailable', 'unknown', 'offline']) | list | count }}"
+          printing_count: "{{ printers | select('in', ['running', 'printing', 'prepare']) | list | count }}"
+          paused_or_failed: "{{ printers | select('in', ['pause', 'paused', 'failed', 'error']) | list | count }}"
+          active_materials: >-
+            {{ states('input_text.printlab_active_materials').split(',')
+               | map('trim') | reject('eq', '') | list }}
+      - service: rest_command.phonecluster_push_fleet
+        data:
+          online_count: "{{ online_count }}"
+          printing_count: "{{ printing_count }}"
+          paused_or_failed: "{{ paused_or_failed }}"
+          active_materials: "{{ active_materials }}"
+
+  # 2) Prevent competing fan loops: when a human manually changes a Tuya/HA fan or purifier
+  #    in the HA UI (non-empty user_id), notify PhoneCluster to yield auto-control for 20 min.
+  - id: phonecluster_yield_on_manual_ha_fan_change
+    alias: "PhoneCluster: Yield 20m Override on Manual HA/Tuya Fan Change"
+    mode: queued
+    trigger:
+      # Replace with your `tuya-local`, `localtuya`, or ESPHome fan/purifier entities
+      - platform: state
+        entity_id:
+          - fan.printlab_purifier
+          - fan.printlab_exhaust
+        attribute: percentage
+    condition:
+      - condition: state
+        entity_id: input_boolean.printlab_auto_sync_enabled
+        state: "on"
+      # Only trigger when triggered by a human user in HA (ignores PhoneCluster's own API calls!)
+      - condition: template
+        value_template: "{{ trigger.to_state.context.user_id is not none }}"
+    action:
+      - service: rest_command.phonecluster_manual_override
+        data:
+          target_pct: "{{ state_attr(trigger.entity_id, 'percentage') | int(0) }}"
+          minutes: 20
+
+  # 3) Forward room occupancy to PhoneCluster (hard-blocks open UV-C/ozone sanitizers if occupied)
+  - id: phonecluster_sync_occupancy
+    alias: "PhoneCluster: Sync Room Occupancy for Sanitizer Safety Interlock"
+    mode: restart
+    trigger:
+      - platform: state
+        entity_id: input_select.printlab_room_occupancy
+      # Optional: add your mmWave/PIR presence binary_sensor here
+    condition:
+      - condition: state
+        entity_id: input_boolean.printlab_auto_sync_enabled
+        state: "on"
+    action:
+      - service: rest_command.phonecluster_push_occupancy
+        data:
+          occupancy: "{{ states('input_select.printlab_room_occupancy') }}"

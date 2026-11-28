@@ -3,9 +3,9 @@
   "type": "app",
   "mode": "service",
   "category": "printfarm",
-  "tags": ["3dprinting", "ai", "spaghetti", "moonraker", "octoprint"],
-  "hardware_notes": "Runs on Tier 1/2/3; optional ONNX model or stdlib heuristic; AUTO_PAUSE defaults to FALSE (alert-only).",
-  "description": "3D Print Farm AI Failure / Spaghetti Watcher with Moonraker & OctoPrint Gated Auto-Pause",
+  "tags": ["3dprinting", "printfarm-fleet-ai", "ai", "spaghetti", "moonraker", "octoprint", "bambu", "spoolman"],
+  "hardware_notes": "Runs on Tier 1/2/3; links to air-quality-ai-guardian via $PHONECLUSTER_SERVICES or AIR_QUALITY_HUB_URL; AUTO_PAUSE=FALSE default.",
+  "description": "3D Print Farm Fleet AI Watcher (Failure Detection, Air-Hub Sync, Material Gram Counters, Batch Safe-To-Enter & Local LLM Hook)",
   "arch": "any",
   "min_ram_mb": 256,
   "max_ram_mb": 1024,
@@ -19,10 +19,16 @@
   "healthcheck": { "tcp": 8180, "interval_sec": 20 },
   "env_defaults": {
     "PORT": "8180",
+    "DATA_DIR": "./data",
     "CAMERA_URL": "",
     "MOONRAKER_URL": "",
     "OCTOPRINT_URL": "",
     "MQTT_HOST": "",
+    "AIR_QUALITY_HUB_URL": "",
+    "AI_SUPERVISOR_URL": "",
+    "AI_SUPERVISOR_MODEL": "local-model",
+    "RESTOCK_WEBHOOK_URL": "",
+    "RESTOCK_INTERVAL_G": "1000",
     "CHECK_INTERVAL_SEC": "5",
     "FAILURE_STREAK_THRESHOLD": "3",
     "AUTO_PAUSE": "FALSE"
@@ -31,21 +37,21 @@
     "tier3_docker": {
       "image": "python:3.12-slim",
       "network_mode": "bridge",
-      "install_script": "scripts/apps/printfarm_ai_watcher.py",
+      "install_script": "scripts/apps/printfarm_fleet_ai.py",
       "mounts": [{ "subpath": "app", "container": "/app" }],
-      "command": ["python3", "/app/printfarm_ai_watcher.py"],
-      "env": { "PORT": "8180" }
+      "command": ["python3", "/app/printfarm_fleet_ai.py"],
+      "env": { "PORT": "8180", "DATA_DIR": "/app/data" }
     },
     "tier2_debian": {
-      "apt": ["python3"],
-      "install_script": "scripts/apps/printfarm_ai_watcher.py",
+      "apt": ["python3", "mosquitto-clients"],
+      "install_script": "scripts/apps/printfarm_fleet_ai.py",
       "workdir": "/srv/phonecluster/printfarm-ai-watcher",
-      "start_cmd": "python3 /srv/phonecluster/printfarm-ai-watcher/printfarm_ai_watcher.py"
+      "start_cmd": "python3 /srv/phonecluster/printfarm-ai-watcher/printfarm_fleet_ai.py"
     },
     "tier1_termux": {
       "pkg": ["python"],
-      "install_script": "scripts/apps/printfarm_ai_watcher.py",
-      "start_cmd": "python3 printfarm_ai_watcher.py"
+      "install_script": "scripts/apps/printfarm_fleet_ai.py",
+      "start_cmd": "python3 printfarm_fleet_ai.py"
     }
   }
 }

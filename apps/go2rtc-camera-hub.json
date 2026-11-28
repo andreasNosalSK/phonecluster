@@ -1,0 +1,35 @@
+{
+  "name": "go2rtc-camera-hub",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": ["go2rtc", "camera", "rtsp", "webrtc", "mjpeg", "3dprinting", "printfarm"],
+  "hardware_notes": "Low-overhead ARM64 RTSP/WebRTC/MJPEG restreamer (1984 HTTP/UI, 8554 RTSP) feeding printfarm-ai-watcher and Home Assistant.",
+  "description": "go2rtc Multi-Camera RTSP/WebRTC/MJPEG Restreaming Hub for 3D Printers & Print-Lab Cameras",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "go2rtc-camera-hub",
+  "ports": [
+    { "proto": "tcp", "internal": 1984, "expose": 1984 },
+    { "proto": "tcp", "internal": 8554, "expose": 8554 }
+  ],
+  "healthcheck": { "tcp": 1984, "interval_sec": 20 },
+  "env_defaults": {},
+  "adapters": {
+    "tier3_docker": {
+      "image": "alexxit/go2rtc:latest",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "config", "container": "/config" }]
+    },
+    "tier2_debian": {
+      "apt": ["curl", "ca-certificates"],
+      "workdir": "/srv/phonecluster/go2rtc-camera-hub",
+      "install_cmd": "mkdir -p /srv/phonecluster/go2rtc-camera-hub && test -x /srv/phonecluster/go2rtc-camera-hub/go2rtc || (curl -fsSL https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_linux_arm64 -o /srv/phonecluster/go2rtc-camera-hub/go2rtc && chmod 755 /srv/phonecluster/go2rtc-camera-hub/go2rtc)",
+      "start_cmd": "/srv/phonecluster/go2rtc-camera-hub/go2rtc -config /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml"
+    }
+  }
+}
