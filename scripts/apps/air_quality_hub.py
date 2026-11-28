@@ -505,6 +505,7 @@ class AirQualityHub:
         clock: Callable[[], float] | None = None,
         mqtt_publish_fn: Callable[[str, str, bool], None] | None = None,
         http_dispatch_fn: Callable[[str, str, dict[str, str], bytes], tuple[int, str]] | None = None,
+        async_dispatch: bool | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.data_dir = self.db_path.parent
@@ -519,10 +520,17 @@ class AirQualityHub:
         self._clock = clock or time.time
         self._mqtt_publish_override = mqtt_publish_fn
         self._http_dispatch_override = http_dispatch_fn
+        if async_dispatch is None:
+            self._async_dispatch = (mqtt_publish_fn is None and http_dispatch_fn is None)
+        else:
+            self._async_dispatch = bool(async_dispatch)
 
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._mqtt_proc: subprocess.Popen[str] | None = None
+        self._dispatch_queue: collections.deque[tuple[dict[str, Any], dict[str, Any]]] = collections.deque(maxlen=128)
+        self._dispatch_cond = threading.Condition()
+        self._dispatch_thread: threading.Thread | None = None
 
         # Persisted thresholds & device registry
         self.thresholds: dict[str, float] = dict(DEFAULT_THRESHOLDS)
@@ -659,6 +667,8 @@ class AirQualityHub:
 
     def close(self) -> None:
         self._stop.set()
+        with self._dispatch_cond:
+            self._dispatch_cond.notify_all()
         if self._mqtt_proc is not None:
             try:
                 self._mqtt_proc.terminate()
@@ -1042,16 +1052,33 @@ class AirQualityHub:
                     st["purge_until"] = 0.0
         return any_purge, safe_to_enter
 
-    def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any]) -> bool:
-        """Dispatch command via device's configured transport with duplicate-command suppression."""
-        if not dev.get("enabled", True):
-            return False
-        dev_id = dev["id"]
-        sig = json.dumps(cmd_payload, sort_keys=True)
-        if self._last_dispatched_sig.get(dev_id) == sig:
-            self.suppressed_command_count += 1
-            return False
+    def _dispatch_worker_loop(self) -> None:
+        while not self._stop.is_set():
+            item: tuple[dict[str, Any], dict[str, Any]] | None = None
+            with self._dispatch_cond:
+                while not self._dispatch_queue and not self._stop.is_set():
+                    self._dispatch_cond.wait(timeout=1.0)
+                if self._stop.is_set():
+                    break
+                if self._dispatch_queue:
+                    item = self._dispatch_queue.popleft()
+            if item is not None:
+                self._execute_device_dispatch(item[0], item[1])
 
+    def _enqueue_async_dispatch(self, dev: dict[str, Any], cmd_payload: dict[str, Any]) -> None:
+        with self._dispatch_cond:
+            self._dispatch_queue.append((dict(dev), dict(cmd_payload)))
+            if self._dispatch_thread is None or not self._dispatch_thread.is_alive():
+                self._dispatch_thread = threading.Thread(
+                    target=self._dispatch_worker_loop,
+                    name="airq-dispatch",
+                    daemon=True,
+                )
+                self._dispatch_thread.start()
+            self._dispatch_cond.notify()
+
+    def _execute_device_dispatch(self, dev: dict[str, Any], cmd_payload: dict[str, Any]) -> None:
+        dev_id = dev["id"]
         transport = dev.get("transport", "mqtt")
         ok = False
         detail = ""
@@ -1157,18 +1184,33 @@ class AirQualityHub:
                     body=json.dumps({"dps": dps}).encode("utf-8"),
                 )
 
+        entry = {
+            "ts": round(self._clock(), 2),
+            "device_id": dev_id,
+            "type": dev.get("type"),
+            "transport": transport,
+            "command": cmd_payload,
+            "ok": ok,
+            "detail": detail,
+        }
+        with self._lock:
+            self.dispatch_log.appendleft(entry)
+
+    def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any]) -> bool:
+        """Dispatch command via device's configured transport with duplicate-command suppression."""
+        if not dev.get("enabled", True):
+            return False
+        dev_id = dev["id"]
+        sig = json.dumps(cmd_payload, sort_keys=True)
+        if self._last_dispatched_sig.get(dev_id) == sig:
+            self.suppressed_command_count += 1
+            return False
+
         self._last_dispatched_sig[dev_id] = sig
-        self.dispatch_log.appendleft(
-            {
-                "ts": round(self._clock(), 2),
-                "device_id": dev_id,
-                "type": dev.get("type"),
-                "transport": transport,
-                "command": cmd_payload,
-                "ok": ok,
-                "detail": detail,
-            }
-        )
+        if self._async_dispatch:
+            self._enqueue_async_dispatch(dev, cmd_payload)
+        else:
+            self._execute_device_dispatch(dict(dev), dict(cmd_payload))
         return True
 
     def _determine_wled_state_locked(self, severity: float, hcho_ratio: float, safe_to_enter: bool) -> str:

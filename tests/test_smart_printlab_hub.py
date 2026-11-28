@@ -347,7 +347,13 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             db_file = Path(td) / "air.db"
             # Test RAM-only logging mode (`logging_enabled=False` creates no SQLite file on disk)
-            hub = self.mod.AirQualityHub(db_file, logging_enabled=False)
+            # and non-blocking async actuator dispatch with mocked HTTP transport.
+            hub = self.mod.AirQualityHub(
+                db_file,
+                logging_enabled=False,
+                http_dispatch_fn=lambda *a: (200, '{"ok":true}'),
+                async_dispatch=True,
+            )
             srv = ThreadingHTTPServer(("127.0.0.1", 0), self.mod.make_handler(hub))
             http_port = srv.server_address[1]
             tcp_srv = self.mod.AirQualityTcpServer(hub, "127.0.0.1", 0)
