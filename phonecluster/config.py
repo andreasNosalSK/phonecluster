@@ -22,6 +22,68 @@ DEFAULT_SSH_PORT = 8022
 DEFAULT_GATEWAY_PORT = 8888
 DEFAULT_CONFIG_PATH = Path("config/cluster.json")
 VALID_TRANSPORT_MODES: tuple[str, ...] = ("auto", "dual_plane", "usb_only", "wifi_only")
+APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_CHROOT_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*$")
+
+
+def validate_app_name(name: str) -> str:
+    """Validate an app, service, or profile identifier (`^[a-z0-9][a-z0-9_-]{0,47}$`)."""
+    clean = str(name or "").strip()
+    if not APP_NAME_RE.fullmatch(clean):
+        raise ValueError(
+            f"Invalid app/service name '{clean}' (must match ^[a-z0-9][a-z0-9_-]{{0,47}}$)"
+        )
+    return clean
+
+
+def validate_chroot_path(path: str) -> str:
+    """Validate an optional absolute Tier 2 Debian chroot path (no `..`, root `/`, or shell chars)."""
+    clean = str(path or "").strip()
+    if not clean:
+        return ""
+    if (
+        clean == "/"
+        or ".." in clean.split("/")
+        or not _SAFE_CHROOT_PATH_RE.fullmatch(clean)
+    ):
+        raise ValueError(f"Invalid chroot_path '{clean}' (must be a safe non-root absolute path)")
+    return clean.rstrip("/")
+
+
+def validate_thermal_policy(
+    block_temp_c: Any,
+    resume_temp_c: Any,
+    pause_running_at_c: Any,
+) -> tuple[dict[str, float], str]:
+    """Validate thermal thresholds with enforced hysteresis and return `(policy, lipo_warning)`."""
+    blk = _parse_float_field(block_temp_c, 40.0, "block_temp_c")
+    res = _parse_float_field(resume_temp_c, 37.0, "resume_temp_c")
+    pau = _parse_float_field(pause_running_at_c, max(45.0, blk), "pause_running_at_c")
+    if not (25.0 <= blk <= 85.0):
+        raise ValueError("block_temp_c must be between 25.0 and 85.0 C")
+    if not (15.0 <= res <= blk - 1.0):
+        raise ValueError(
+            f"resume_temp_c ({res}C) must be at least 1.0C below block_temp_c ({blk}C) and >= 15.0C (hysteresis required)"
+        )
+    if not (blk <= pau <= 95.0):
+        raise ValueError(
+            f"pause_running_at_c ({pau}C) must be between block_temp_c ({blk}C) and 95.0C"
+        )
+    warn = ""
+    if blk > 45.0 or pau > 50.0:
+        warn = (
+            f"Li-Po battery safety warning: block_temp_c={blk:.1f}C / pause_running_at_c={pau:.1f}C "
+            "exceeds recommended 45C phone battery thermal ceiling; prolonged heat accelerates battery swelling."
+        )
+    return (
+        {
+            "block_temp_c": round(blk, 1),
+            "resume_temp_c": round(res, 1),
+            "pause_running_at_c": round(pau, 1),
+        },
+        warn,
+    )
 
 
 def normalize_host(host: str) -> str:
@@ -284,6 +346,20 @@ class NodeConfig:
     usb_worker_port: int = 0  # Optional USB worker port override (0 = inherit worker_port)
     wifi_worker_port: int = 0  # Optional Wi-Fi worker port override (0 = inherit worker_port / adb remote)
     usb_ssh_port: int = 0  # Optional USB SSH port override (0 = inherit ssh_port)
+    chroot_path: str = ""  # Optional Tier 2 Debian 13 chroot directory (e.g. /data/local/linux/debian13)
+    thermal_override: dict[str, float] = field(default_factory=dict)  # Optional per-node thermal thresholds
+
+    def effective_thermal_policy(self, safety: "SafetyConfig") -> dict[str, float]:
+        """Return effective `{block_temp_c, resume_temp_c, pause_running_at_c}` merging per-node override."""
+        ov = self.thermal_override if isinstance(self.thermal_override, dict) else {}
+        blk = float(ov.get("block_temp_c", safety.max_temp_c))
+        res = float(ov.get("resume_temp_c", safety.resume_temp_c))
+        pau = float(ov.get("pause_running_at_c", max(safety.pause_running_at_c, blk)))
+        return {
+            "block_temp_c": round(blk, 1),
+            "resume_temp_c": round(res, 1),
+            "pause_running_at_c": round(pau, 1),
+        }
 
     @property
     def base_url(self) -> str:
@@ -425,6 +501,22 @@ class NodeConfig:
             raise ValueError(f"wifi_worker_port must be 0..65535 for node '{node_id}'")
         if not (0 <= usb_s_port <= 65535):
             raise ValueError(f"usb_ssh_port must be 0..65535 for node '{node_id}'")
+        raw_chroot = data.get("chroot_path")
+        if raw_chroot is not None and not isinstance(raw_chroot, str):
+            raise ValueError(f"chroot_path for node '{node_id}' must be a string")
+        chroot_path = validate_chroot_path(raw_chroot or "")
+        raw_th = data.get("thermal_override")
+        thermal_override: dict[str, float] = {}
+        if raw_th is not None:
+            if not isinstance(raw_th, dict):
+                raise ValueError(f"thermal_override for node '{node_id}' must be a JSON object")
+            if raw_th:
+                pol, _ = validate_thermal_policy(
+                    raw_th.get("block_temp_c", raw_th.get("max_temp_c", 40.0)),
+                    raw_th.get("resume_temp_c", 37.0),
+                    raw_th.get("pause_running_at_c", max(45.0, _parse_float_field(raw_th.get("block_temp_c", raw_th.get("max_temp_c")), 40.0, "block_temp_c"))),
+                )
+                thermal_override = pol
         return cls(
             id=node_id,
             host=host,
@@ -445,6 +537,8 @@ class NodeConfig:
             usb_worker_port=usb_w_port,
             wifi_worker_port=wifi_w_port,
             usb_ssh_port=usb_s_port,
+            chroot_path=chroot_path,
+            thermal_override=thermal_override,
         )
 
 
@@ -460,25 +554,35 @@ class SafetyConfig:
     battery_poll_sec: int = 60
     webhook_cooldown_sec: int = 900
     battery_webhook_url: str = ""
+    pause_running_at_c: float = 45.0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SafetyConfig":
         raw_wb = data.get("battery_webhook_url")
         if raw_wb is not None and not isinstance(raw_wb, str):
             raise ValueError("safety.battery_webhook_url must be a string")
+        max_t = _parse_float_field(data.get("max_temp_c"), 40.0, "safety.max_temp_c")
+        res_t = _parse_float_field(data.get("resume_temp_c"), 37.0, "safety.resume_temp_c")
+        default_pause = max(45.0, max_t)
+        pause_t = _parse_float_field(data.get("pause_running_at_c"), default_pause, "safety.pause_running_at_c")
         cfg = cls(
-            max_temp_c=_parse_float_field(data.get("max_temp_c"), 40.0, "safety.max_temp_c"),
-            resume_temp_c=_parse_float_field(data.get("resume_temp_c"), 37.0, "safety.resume_temp_c"),
+            max_temp_c=max_t,
+            resume_temp_c=res_t,
             min_free_ram_mb=_parse_int_field(data.get("min_free_ram_mb"), 256, "safety.min_free_ram_mb"),
             battery_low_pct=_parse_int_field(data.get("battery_low_pct"), 45, "safety.battery_low_pct"),
             battery_high_pct=_parse_int_field(data.get("battery_high_pct"), 60, "safety.battery_high_pct"),
             battery_poll_sec=_parse_int_field(data.get("battery_poll_sec"), 60, "safety.battery_poll_sec"),
             webhook_cooldown_sec=_parse_int_field(data.get("webhook_cooldown_sec"), 900, "safety.webhook_cooldown_sec"),
             battery_webhook_url=(raw_wb or ""),
+            pause_running_at_c=pause_t,
         )
         if not (10.0 <= cfg.resume_temp_c <= cfg.max_temp_c <= 100.0):
             raise ValueError(
                 "safety temperature thresholds must satisfy 10.0 <= resume_temp_c <= max_temp_c <= 100.0"
+            )
+        if not (cfg.max_temp_c <= cfg.pause_running_at_c <= 100.0):
+            raise ValueError(
+                "safety.pause_running_at_c must satisfy max_temp_c <= pause_running_at_c <= 100.0"
             )
         if cfg.min_free_ram_mb < 0 or cfg.battery_poll_sec < 1 or cfg.webhook_cooldown_sec < 0:
             raise ValueError("safety min_free_ram_mb/webhook_cooldown_sec must be >= 0 and battery_poll_sec >= 1")
@@ -737,6 +841,75 @@ class TransportConfig:
 
 
 @dataclass
+class IngressRouteConfig:
+    """Persisted Master dynamic TCP/UDP ingress port-forwarding rule."""
+
+    listen_port: int
+    target_node: str
+    target_port: int
+    proto: str = "tcp"  # "tcp" | "udp"
+    bind_host: str = "0.0.0.0"
+    app_name: str = ""
+    max_connections: int = 128
+    max_sessions: int = 256
+    idle_timeout_sec: float = 60.0
+    enabled: bool = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "IngressRouteConfig":
+        if not isinstance(data, dict):
+            raise ValueError("Ingress route entry must be a JSON object")
+        lp = _parse_int_field(data.get("listen_port"), 0, "ingress.listen_port")
+        tp = _parse_int_field(data.get("target_port"), 0, "ingress.target_port")
+        if not (1 <= lp <= 65535):
+            raise ValueError(f"ingress.listen_port must be 1..65535 (got {lp})")
+        if not (1 <= tp <= 65535):
+            raise ValueError(f"ingress.target_port must be 1..65535 (got {tp})")
+        raw_proto = data.get("proto", "tcp")
+        if not isinstance(raw_proto, str):
+            raise ValueError("ingress.proto must be 'tcp' or 'udp'")
+        proto = raw_proto.strip().lower()
+        if proto not in {"tcp", "udp"}:
+            raise ValueError(f"ingress.proto must be 'tcp' or 'udp' (got '{proto}')")
+        raw_tn = data.get("target_node")
+        if not isinstance(raw_tn, str) or not raw_tn.strip():
+            raise ValueError("ingress.target_node must be a non-empty node id")
+        target_node = validate_node_id(raw_tn)
+        raw_bind = data.get("bind_host")
+        if raw_bind is not None and not isinstance(raw_bind, str):
+            raise ValueError("ingress.bind_host must be a string")
+        bind_host = validate_host(raw_bind) if (raw_bind and raw_bind.strip()) else "0.0.0.0"
+        raw_app = data.get("app_name")
+        if raw_app is not None and not isinstance(raw_app, str):
+            raise ValueError("ingress.app_name must be a string")
+        app_name = validate_app_name(raw_app) if (raw_app and raw_app.strip()) else ""
+        mc = _parse_int_field(data.get("max_connections"), 128, "ingress.max_connections")
+        ms = _parse_int_field(data.get("max_sessions"), 256, "ingress.max_sessions")
+        if not (1 <= mc <= 1024):
+            raise ValueError("ingress.max_connections must be between 1 and 1024")
+        if not (1 <= ms <= 2048):
+            raise ValueError("ingress.max_sessions must be between 1 and 2048")
+        idle_to = _parse_float_field(data.get("idle_timeout_sec"), 60.0, "ingress.idle_timeout_sec")
+        if not (5.0 <= idle_to <= 3600.0):
+            raise ValueError("ingress.idle_timeout_sec must be between 5.0 and 3600.0")
+        raw_en = data.get("enabled")
+        if raw_en is not None and not isinstance(raw_en, bool):
+            raise ValueError("ingress.enabled must be a boolean")
+        return cls(
+            listen_port=lp,
+            target_node=target_node,
+            target_port=tp,
+            proto=proto,
+            bind_host=bind_host,
+            app_name=app_name,
+            max_connections=mc,
+            max_sessions=ms,
+            idle_timeout_sec=idle_to,
+            enabled=True if raw_en is None else raw_en,
+        )
+
+
+@dataclass
 class ClusterConfig:
     """Top-level PhoneCluster configuration."""
 
@@ -752,6 +925,7 @@ class ClusterConfig:
     dashboard_require_auth: bool = False
     custom_services: dict[str, str] = field(default_factory=dict)
     transport: TransportConfig = field(default_factory=TransportConfig)
+    ingress_routes: list[IngressRouteConfig] = field(default_factory=list)
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -776,6 +950,16 @@ class ClusterConfig:
         gateway = GatewayConfig.from_dict(data.get("gateway"))
         network = NetworkHardeningConfig.from_dict(data.get("network"))
         transport = TransportConfig.from_dict(data.get("transport"))
+        raw_ingress = data.get("ingress_routes")
+        ingress_routes: list[IngressRouteConfig] = []
+        if isinstance(raw_ingress, list):
+            seen_keys: set[tuple[str, int]] = set()
+            for item in raw_ingress[:64]:
+                route = IngressRouteConfig.from_dict(item)
+                key = (route.proto, route.listen_port)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    ingress_routes.append(route)
         raw_svcs = data.get("custom_services") or {}
         custom_services: dict[str, str] = {}
         if isinstance(raw_svcs, dict):
@@ -808,6 +992,7 @@ class ClusterConfig:
             dashboard_require_auth=bool(data.get("dashboard_require_auth", False)),
             custom_services=custom_services,
             transport=transport,
+            ingress_routes=ingress_routes,
         )
 
     def to_dict(self) -> dict[str, Any]:

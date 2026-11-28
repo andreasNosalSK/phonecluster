@@ -1,0 +1,30 @@
+{
+  "name": "cpu-compute-worker",
+  "type": "app",
+  "description": "Opt-in Thermal-Pausable Background CPU Compute / Miner Worker (auto-pauses when phone hits pause_running_at_c)",
+  "arch": "arm64",
+  "opt_in": true,
+  "min_ram_mb": 256,
+  "max_ram_mb": 512,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2, 1],
+  "persistent_dir": "cpu-compute-worker",
+  "ports": [],
+  "healthcheck": { "interval_sec": 30 },
+  "env_defaults": {
+    "WORKER_THREADS": "2",
+    "COMPUTE_CMD": "python3 -c \"import hashlib, time; i=0\nwhile True:\n hashlib.sha256(str(i).encode()).hexdigest(); i+=1\n if i % 50000 == 0: time.sleep(0.05)\""
+  },
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["python3"],
+      "workdir": "/srv/phonecluster/cpu-compute-worker",
+      "start_cmd": "sh -c \"$COMPUTE_CMD\""
+    },
+    "tier1_termux": {
+      "pkg": ["python"],
+      "start_cmd": "sh -c \"$COMPUTE_CMD\""
+    }
+  }
+}

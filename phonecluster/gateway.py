@@ -167,6 +167,29 @@ GATEWAY_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Home Assistant / HACS",
         "domains": ["version.home-assistant.io", "wheels.home-assistant.io"],
     },
+    "minecraft_paper": {
+        "label": "PaperMC & Minecraft",
+        "domains": [
+            "api.papermc.io",
+            "fill.papermc.io",
+            "piston-meta.mojang.com",
+            "piston-data.mojang.com",
+            "launcher.mojang.com",
+            "libraries.minecraft.net",
+            "sessionserver.mojang.com",
+            "authserver.mojang.com",
+        ],
+    },
+    "apps_misc": {
+        "label": "Apps & Game Servers (code-server / TShock / Luanti)",
+        "domains": [
+            "code-server.dev",
+            "open-vsx.org",
+            "*.open-vsx.org",
+            "content.luanti.org",
+            "api.github.com",
+        ],
+    },
 }
 
 

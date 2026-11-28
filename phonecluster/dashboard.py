@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .apps import MAX_PROFILE_BYTES
 from .auth import (
     AuthRateLimiter,
     _is_webhook_ip_disallowed,
@@ -39,6 +40,7 @@ from .config import (
     DEFAULT_WORKER_PORT,
     ConfigConflictError,
     GatewayConfig,
+    IngressRouteConfig,
     NetworkHardeningConfig,
     NodeConfig,
     SafetyConfig,
@@ -50,15 +52,18 @@ from .config import (
     normalize_host,
     save_config,
     validate_allowed_master_entry,
+    validate_app_name,
     validate_domain_pattern,
     validate_host,
     validate_node_id,
     validate_pool_name,
     validate_ssh_user,
+    validate_thermal_policy,
 )
 from .discovery import detect_local_ip, discover_lan_nodes
 from .doctor import run_doctor
-from .gateway import GatewayManager, _rndis_master_host_for_node
+from .gateway import GATEWAY_PRESETS, GatewayManager, _rndis_master_host_for_node
+from .ingress import IngressManager
 from .master import JobSpec, MasterController
 from .netguard import apply_security_profile, audit_cluster_network, infer_lan_subnet
 from .pairing import PairingManager
@@ -743,6 +748,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <button role="tab" id="tab-workloads" aria-selected="false" tabindex="-1" aria-controls="panel-workloads" onclick="selectTab('workloads')">4. Workloads &amp; Service Mesh</button>
     <button role="tab" id="tab-network" aria-selected="false" tabindex="-1" aria-controls="panel-network" onclick="selectTab('network')">5. Network &amp; Pi Guard</button>
     <button role="tab" id="tab-setup" aria-selected="false" tabindex="-1" aria-controls="panel-setup" onclick="selectTab('setup')">6. Phones, Safety &amp; Doctor</button>
+    <button role="tab" id="tab-apps" aria-selected="false" tabindex="-1" aria-controls="panel-apps" onclick="selectTab('apps')">7. Apps &amp; Ingress</button>
   </nav>
 
   <main id="main-content">
@@ -1201,10 +1207,14 @@ pc usb-hub verify</pre>
 
         <div class="card">
           <h2>2. Thermal &amp; 24/7 Battery Safety</h2>
-          <p class="hint">Adjust automatic overheat throttling and unrooted smart-plug / Home Assistant webhook alerts.</p>
+          <p class="hint">Adjust automatic overheat throttling, heavy-app auto-pause limits, and unrooted smart-plug / Home Assistant webhook alerts.</p>
+          <div id="thermal-lipo-warn" class="banner warn hidden" role="status" aria-live="polite" style="margin-bottom:10px;">
+            <div><strong>Li-Po Battery Warning:</strong> <span id="thermal-lipo-warn-text"></span></div>
+          </div>
           <div class="form-grid">
-            <div class="field"><label for="set-max-temp">Pause Jobs At (°C)</label><input id="set-max-temp" type="number" step="0.5" value="40.0" /></div>
-            <div class="field"><label for="set-res-temp">Resume Jobs At (°C)</label><input id="set-res-temp" type="number" step="0.5" value="37.0" /></div>
+            <div class="field"><label for="set-max-temp">Block New Jobs At (°C)</label><input id="set-max-temp" type="number" step="0.5" value="40.0" /></div>
+            <div class="field"><label for="set-res-temp">Resume Jobs/Apps At (°C)</label><input id="set-res-temp" type="number" step="0.5" value="37.0" /></div>
+            <div class="field"><label for="set-pause-temp">Auto-Pause Heavy Apps At (°C)</label><input id="set-pause-temp" type="number" step="0.5" value="45.0" /></div>
             <div class="field"><label for="set-bat-low">Charge On Below (%)</label><input id="set-bat-low" type="number" min="10" max="80" value="45" /></div>
             <div class="field"><label for="set-bat-high">Cut Charge Above (%)</label><input id="set-bat-high" type="number" min="40" max="95" value="60" /></div>
           </div>
@@ -1215,7 +1225,12 @@ pc usb-hub verify</pre>
           <div class="row">
             <button class="small primary" onclick="saveSafetySettings()">Save Safety Settings</button>
             <button class="small" onclick="testSafetyWebhook()">Send Test Webhook</button>
+            <button class="small" onclick="loadThermalControls()">Refresh Thermal Overrides</button>
           </div>
+
+          <h3 style="margin:14px 0 6px;">Per-Phone Thermal Overrides (Live Worker Sync)</h3>
+          <p class="hint" style="margin-top:0;">Override block/resume/auto-pause thresholds for individual phones (e.g. passively cooled phone vs. fan-cooled phone) and push live via <code class="mono">POST /config/thermal</code>.</p>
+          <div id="thermal-nodes-table" class="hint">Unlock with Master token to configure per-phone thermal limits.</div>
 
           <h2 style="margin-top:18px;">3. Cluster Doctor (Health Audit)</h2>
           <div class="row">
@@ -1505,6 +1520,105 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
 
         <h3 style="margin:10px 0 6px;">Failover &amp; Auto-Recovery Event Log</h3>
         <div id="tr-events-table" class="hint">No failover or recovery transitions recorded yet.</div>
+      </div>
+    </section>
+
+    <!-- TAB 7: UNIFIED APPS, SERVICE SUPERVISOR, CUSTOM IMPORT & MASTER INGRESS -->
+    <section id="panel-apps" class="panel" role="tabpanel" aria-labelledby="tab-apps">
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">1. Unified App &amp; Stack Catalog (Smart Placement Across All Tiers)</h2>
+          <button class="small primary" onclick="loadAppsTab()">Refresh Apps &amp; Ingress</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Deploy 1-click apps &amp; multi-service stacks across <strong>Tier 3 Ubuntu Touch Snap Docker</strong>, <strong>Tier 2 Debian 13 Chroot</strong>, and <strong>Tier 1 Termux</strong>. Smart placement checks available RAM (minus reserved apps), live thermal headroom, and preferred tier automatically.</p>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="app-deploy-node">Target Phone (optional override)</label>
+            <select id="app-deploy-node">
+              <option value="">⚡ Auto-Place (Smart RAM/Thermal/Tier)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="app-deploy-env">Env Overrides (optional, comma-separated <code class="mono">KEY=VAL</code>)</label>
+            <input id="app-deploy-env" placeholder="EULA=TRUE, MEMORY=2G" />
+          </div>
+          <div class="field" style="justify-content:flex-end;">
+            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:6px; margin-top:20px;">
+              <input id="app-deploy-expose" type="checkbox" checked style="width:auto; padding:0;" /> Auto-expose ports on Master Ingress
+            </label>
+          </div>
+        </div>
+        <div id="apps-catalog-grid" class="nodes-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">2. Deployed Supervised Services &amp; Rolling Logs</h2>
+          <button class="small" onclick="loadDeployedServices()">Refresh Services</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Supervised daemons auto-restart with exponential backoff, persist across reboots, and auto-pause heavy (<code class="mono">thermal_pausable</code>) workloads when a phone exceeds its thermal pause limit.</p>
+        <div id="apps-deployed-table" class="hint" style="margin-bottom:10px;">Unlock with Master token to inspect and manage supervised services.</div>
+        <div id="app-logs-box" style="display:none; margin-top:10px;">
+          <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+            <strong id="app-logs-title">Service Logs</strong>
+            <div class="row" style="margin:0;">
+              <button class="small" onclick="copyEl('app-logs-viewer')">Copy Logs</button>
+              <button class="small ghost" onclick="closeAppLogs()">Close</button>
+            </div>
+          </div>
+          <pre id="app-logs-viewer" class="code" style="max-height:280px;"></pre>
+        </div>
+      </div>
+
+      <div class="col-grid">
+        <div id="app-import-card" class="card">
+          <h2>3. Import Custom App Profile (2-Step Security Review)</h2>
+          <p class="hint" style="margin-top:0;">Upload or paste a custom app/stack JSON manifest (max <strong>64 KB</strong>). Step 1 audits Snap-path confinement, blocks <code class="mono">--privileged</code> / <code class="mono">docker.sock</code>, and lists every shell command &amp; port before saving into <code class="mono">apps/custom/</code>.</p>
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <label class="small" style="cursor:pointer; border:1px solid var(--border); border-radius:6px; padding:4px 9px;">
+              Load .json File <input id="app-import-file" type="file" accept=".json" style="display:none" onchange="loadCustomProfileFile(this)" />
+            </label>
+            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+              <input id="app-import-overwrite" type="checkbox" style="width:auto; padding:0;" /> Allow overwriting existing custom profile
+            </label>
+          </div>
+          <label for="app-import-json" class="sr-only">Custom app profile JSON</label>
+          <textarea id="app-import-json" style="min-height:130px;" placeholder='{"name": "my-service", "type": "app", "description": "Custom HTTP service", "preferred_tiers": [3, 2, 1], "min_ram_mb": 256, "ports": [{"internal": 8000, "expose": 8000, "proto": "tcp"}], "adapters": {"tier1_termux": {"start_cmd": "python3 -m http.server 8000"}}}'></textarea>
+          <div class="row" style="margin-top:8px;">
+            <button id="btn-review-import" class="small primary" onclick="reviewCustomProfile()">Step 1: Security Review</button>
+            <button id="btn-confirm-import" class="small" onclick="confirmImportProfile()" disabled>Step 2: Confirm &amp; Save Profile</button>
+          </div>
+          <div id="app-import-review-box" class="check-item" style="display:none; margin-top:8px;"></div>
+        </div>
+
+        <div id="ingress-card" class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <h2 style="margin:0;">4. Master Dynamic TCP &amp; UDP Ingress Router</h2>
+            <button class="small" onclick="loadIngressRoutes()">Refresh Routes</button>
+          </div>
+          <p class="hint" style="margin-top:0;">Expose apps running on private USB <code class="mono">/30</code> subnets or Dual-Plane nodes via <code class="mono">&lt;Master-IP&gt;:&lt;port&gt;</code> — zero manual <code class="mono">iptables</code>/<code class="mono">socat</code>. SSRF-locked to registered cluster nodes with FD/session caps.</p>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="field"><label for="ing-listen-port">Master Port</label><input id="ing-listen-port" type="number" min="1" max="65535" placeholder="25565" /></div>
+            <div class="field">
+              <label for="ing-proto">Protocol</label>
+              <select id="ing-proto">
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ing-target-node">Cluster Node</label>
+              <select id="ing-target-node"></select>
+            </div>
+            <div class="field"><label for="ing-target-port">Node App Port</label><input id="ing-target-port" type="number" min="1" max="65535" placeholder="25565" /></div>
+            <div class="field"><label for="ing-max-conn">Max Conn / Sessions</label><input id="ing-max-conn" type="number" min="1" max="2048" value="128" /></div>
+            <div class="field"><label for="ing-app-name">Label (optional)</label><input id="ing-app-name" placeholder="minecraft-paper" /></div>
+          </div>
+          <div class="row" style="margin-bottom:10px;">
+            <button id="btn-expose-ingress" class="small primary" onclick="exposeIngressPort()">+ Expose Port on Master</button>
+          </div>
+          <div id="ingress-routes-table" class="hint">Unlock with Master token to manage Master Ingress routes.</div>
+        </div>
       </div>
     </section>
   </main>
@@ -1857,6 +1971,16 @@ function scrubSensitiveDom(scrubFleet) {
   if (netChk) netChk.innerHTML = '<p class="hint">Unlock with your Master token to view hardening checks.</p>';
   const gwIso = document.getElementById('gw-isolation-box');
   if (gwIso) gwIso.innerHTML = '';
+  const appDep = document.getElementById('apps-deployed-table');
+  if (appDep) appDep.innerHTML = '<p class="hint">Unlock with your Master token to manage supervised services.</p>';
+  const appLogsV = document.getElementById('app-logs-viewer');
+  if (appLogsV) appLogsV.textContent = '';
+  const appLogsB = document.getElementById('app-logs-box');
+  if (appLogsB) appLogsB.style.display = 'none';
+  const ingTbl = document.getElementById('ingress-routes-table');
+  if (ingTbl) ingTbl.innerHTML = '<p class="hint">Unlock with your Master token to manage Master Ingress routes.</p>';
+  const thTbl = document.getElementById('thermal-nodes-table');
+  if (thTbl) thTbl.innerHTML = '<p class="hint">Unlock with your Master token to configure per-phone thermal limits.</p>';
 
   closeNodeTierEditor();
   lastDoctorChecks = [];
@@ -2127,7 +2251,7 @@ function initPreferences() {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
-    const tabMap = { '1': 'overview', '2': 'terminal', '3': 'jobs', '4': 'workloads', '5': 'network', '6': 'setup' };
+    const tabMap = { '1': 'overview', '2': 'terminal', '3': 'jobs', '4': 'workloads', '5': 'network', '6': 'setup', '7': 'apps' };
     if (hasOwn(tabMap, e.key)) {
       e.preventDefault();
       selectTab(tabMap[e.key]);
@@ -2158,7 +2282,7 @@ function initPreferences() {
 }
 
 function selectTab(name) {
-  const tabs = ['overview', 'terminal', 'jobs', 'workloads', 'network', 'setup'];
+  const tabs = ['overview', 'terminal', 'jobs', 'workloads', 'network', 'setup', 'apps'];
   for (const t of tabs) {
     const btn = document.getElementById('tab-' + t);
     const panel = document.getElementById('panel-' + t);
@@ -2170,6 +2294,7 @@ function selectTab(name) {
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') loadNetworkCenter();
+  if (name === 'apps') loadAppsTab();
   if (name === 'setup') {
     const savedMode = localStorage.getItem('pc_setup_mode');
     if (!savedMode && lastLive && Array.isArray(lastLive.summary && lastLive.summary.nodes)) {
@@ -2178,6 +2303,7 @@ function selectTab(name) {
     }
     if (getToken()) {
       loadSafetySettings();
+      loadThermalControls();
       pollPairingStatus();
       const usbCard = document.getElementById('setup-usb-card');
       if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -2468,6 +2594,34 @@ async function refreshLive(opts) {
       if (Array.from(mapSel.options).some(o => o.value === prevMap)) {
         mapSel.value = prevMap;
       }
+    }
+
+    // Keep Tab 7 Apps target node & Ingress target node dropdowns synced with fleet
+    const appNodeSel = document.getElementById('app-deploy-node');
+    if (appNodeSel && appNodeSel.dataset.sig !== termSig && document.activeElement !== appNodeSel) {
+      const prevA = appNodeSel.value || '';
+      appNodeSel.innerHTML = '<option value="">⚡ Auto-Place (Smart RAM/Thermal/Tier)</option>';
+      for (const n of nodesArr) {
+        const opt = document.createElement('option');
+        opt.value = n.id;
+        opt.textContent = n.id + ' (T' + (n.tier || 1) + ':' + (n.pool || 'compute') + ' · ' + n.host + ')';
+        appNodeSel.appendChild(opt);
+      }
+      appNodeSel.dataset.sig = termSig;
+      if (Array.from(appNodeSel.options).some(o => o.value === prevA)) appNodeSel.value = prevA;
+    }
+    const ingNodeSel = document.getElementById('ing-target-node');
+    if (ingNodeSel && ingNodeSel.dataset.sig !== termSig && document.activeElement !== ingNodeSel) {
+      const prevI = ingNodeSel.value || '';
+      ingNodeSel.innerHTML = '';
+      for (const n of nodesArr) {
+        const opt = document.createElement('option');
+        opt.value = n.id;
+        opt.textContent = n.id + ' (' + n.host + ')';
+        ingNodeSel.appendChild(opt);
+      }
+      ingNodeSel.dataset.sig = termSig;
+      if (Array.from(ingNodeSel.options).some(o => o.value === prevI)) ingNodeSel.value = prevI;
     }
 
     renderPoolStrip(d);
@@ -4068,16 +4222,33 @@ async function loadSafetySettings() {
     if (!s || typeof s !== 'object') return;
     document.getElementById('set-max-temp').value = s.max_temp_c;
     document.getElementById('set-res-temp').value = s.resume_temp_c;
+    const pauseEl = document.getElementById('set-pause-temp');
+    if (pauseEl) pauseEl.value = s.pause_running_at_c ?? Math.max(45.0, Number(s.max_temp_c || 40));
     document.getElementById('set-bat-low').value = s.battery_low_pct;
     document.getElementById('set-bat-high').value = s.battery_high_pct;
     document.getElementById('set-webhook').value = s.battery_webhook_url || '';
+    updateThermalLipoWarning(Number(s.max_temp_c || 40), Number(s.pause_running_at_c || 45));
   } catch (_e) {}
+}
+
+function updateThermalLipoWarning(blockC, pauseC) {
+  const banner = document.getElementById('thermal-lipo-warn');
+  const txt = document.getElementById('thermal-lipo-warn-text');
+  if (!banner || !txt) return;
+  if (blockC > 45 || pauseC > 50) {
+    txt.textContent = 'Thresholds above 45 °C block or 50 °C auto-pause increase Li-Po battery swelling risk on enclosed phones. Use active fan cooling!';
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
 }
 
 async function saveSafetySettings() {
   await withBusyAction('save-safety', null, '', async () => {
     const rawMaxT = document.getElementById('set-max-temp').value.trim();
     const rawResT = document.getElementById('set-res-temp').value.trim();
+    const pauseEl = document.getElementById('set-pause-temp');
+    const rawPauseT = pauseEl ? pauseEl.value.trim() : '';
     const rawLowB = document.getElementById('set-bat-low').value.trim();
     const rawHighB = document.getElementById('set-bat-high').value.trim();
     if (!rawMaxT || !rawResT || !rawLowB || !rawHighB) {
@@ -4086,10 +4257,15 @@ async function saveSafetySettings() {
     }
     const maxT = Number(rawMaxT);
     const resT = Number(rawResT);
+    const pauseT = rawPauseT ? Number(rawPauseT) : Math.max(45.0, maxT);
     const lowB = Number(rawLowB);
     const highB = Number(rawHighB);
-    if (!Number.isFinite(maxT) || !Number.isFinite(resT) || resT >= maxT) {
-      showToast('Resume temperature must be lower than pause temperature.', 'warn');
+    if (!Number.isFinite(maxT) || !Number.isFinite(resT) || resT > maxT - 1.0) {
+      showToast('Resume temperature must be at least 1.0 °C lower than block temperature.', 'warn');
+      return;
+    }
+    if (!Number.isFinite(pauseT) || pauseT < maxT || pauseT > 95) {
+      showToast('Auto-pause temperature must be >= block temperature and <= 95 °C.', 'warn');
       return;
     }
     if (!Number.isFinite(lowB) || !Number.isFinite(highB) || lowB >= highB || lowB < 5 || highB > 100) {
@@ -4104,14 +4280,87 @@ async function saveSafetySettings() {
     const payload = {
       max_temp_c: maxT,
       resume_temp_c: resT,
+      pause_running_at_c: pauseT,
       battery_low_pct: lowB,
       battery_high_pct: highB,
       battery_webhook_url: webhookUrl,
     };
     const data = await authPost('/api/settings', payload);
     if (data.error) { showToast('Save failed: ' + data.error, 'bad'); return; }
+    updateThermalLipoWarning(maxT, pauseT);
     showPolicyResult('Controller safety settings saved.', data.pushed);
+    loadThermalControls();
     refreshLive();
+  });
+}
+
+async function loadThermalControls() {
+  const tbl = document.getElementById('thermal-nodes-table');
+  if (!tbl) return;
+  if (!getToken()) {
+    tbl.innerHTML = '<p class="hint">Unlock with Master token to configure per-phone thermal limits.</p>';
+    return;
+  }
+  try {
+    const r = await apiFetch('/api/thermal', { timeoutMs: 12000 });
+    if (r.status === 401 || r.status === 429) {
+      const body = await readJsonSafe(r);
+      handleAuthFailure(r.status, body && body.retry_after_sec);
+      return;
+    }
+    if (!r.ok) { tbl.innerHTML = '<p class="hint">Thermal status error (HTTP ' + r.status + ').</p>'; return; }
+    const d = await readJsonSafe(r);
+    if (!d || typeof d !== 'object') return;
+    const cs = d.cluster_safety || {};
+    updateThermalLipoWarning(Number(cs.block_temp_c || 40), Number(cs.pause_running_at_c || 45));
+    const nodes = Array.isArray(d.nodes) ? d.nodes : [];
+    if (!nodes.length) { tbl.innerHTML = '<p class="hint">No phones configured yet.</p>'; return; }
+    tbl.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr>'
+      + '<th>Phone</th><th>Live Temp</th><th>Block (°C)</th><th>Resume (°C)</th><th>Pause Apps (°C)</th><th>Scope</th><th>Actions</th>'
+      + '</tr></thead><tbody>'
+      + nodes.map(n => {
+          const eff = n.effective_thermal || {};
+          const hasOv = Boolean(n.thermal_override && Object.keys(n.thermal_override).length);
+          const safeId = esc(n.id);
+          const tVal = n.temp_c != null ? (Number(n.temp_c).toFixed(1) + ' °C') : 'N/A';
+          return '<tr>'
+            + '<td><strong>' + safeId + '</strong></td>'
+            + '<td class="mono">' + esc(tVal) + (n.overheated ? ' <span class="pill bad">HOT</span>' : '') + '</td>'
+            + '<td><input id="th-blk-' + safeId + '" type="number" step="0.5" style="width:74px" value="' + esc(eff.block_temp_c ?? 40) + '" /></td>'
+            + '<td><input id="th-res-' + safeId + '" type="number" step="0.5" style="width:74px" value="' + esc(eff.resume_temp_c ?? 37) + '" /></td>'
+            + '<td><input id="th-pau-' + safeId + '" type="number" step="0.5" style="width:74px" value="' + esc(eff.pause_running_at_c ?? 45) + '" /></td>'
+            + '<td><span class="pill ' + (hasOv ? 'accent' : 'neutral') + '">' + (hasOv ? 'Custom' : 'Cluster') + '</span></td>'
+            + '<td style="white-space:nowrap;">'
+            + '<button class="small primary" onclick="saveNodeThermal(' + jsArg(n.id) + ')">Save &amp; Sync</button>'
+            + (hasOv ? ' <button class="small ghost" onclick="clearNodeThermal(' + jsArg(n.id) + ')">Reset</button>' : '')
+            + '</td></tr>';
+        }).join('')
+      + '</tbody></table></div>';
+  } catch (e) {
+    tbl.innerHTML = '<p class="hint">Thermal status error: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
+  }
+}
+
+async function saveNodeThermal(nodeId) {
+  await withBusyAction('th-save:' + nodeId, null, '', async () => {
+    const blk = Number(document.getElementById('th-blk-' + nodeId)?.value);
+    const res = Number(document.getElementById('th-res-' + nodeId)?.value);
+    const pau = Number(document.getElementById('th-pau-' + nodeId)?.value);
+    const data = await authPost('/api/thermal', { node_id: nodeId, block_temp_c: blk, resume_temp_c: res, pause_running_at_c: pau });
+    if (data.error) { showToast('Thermal update failed: ' + data.error, 'bad'); return; }
+    showToast('Updated thermal gate on ' + nodeId + (data.warning ? (' — ' + data.warning) : ' and synced live.'), data.warning ? 'warn' : 'ok');
+    loadThermalControls();
+    refreshLive({ fresh: true });
+  });
+}
+
+async function clearNodeThermal(nodeId) {
+  await withBusyAction('th-clr:' + nodeId, null, '', async () => {
+    const data = await authPost('/api/thermal', { node_id: nodeId, clear_override: true });
+    if (data.error) { showToast('Reset failed: ' + data.error, 'bad'); return; }
+    showToast('Reset ' + nodeId + ' to cluster thermal defaults.', 'ok');
+    loadThermalControls();
+    refreshLive({ fresh: true });
   });
 }
 
@@ -4982,10 +5231,20 @@ async function loadGatewayStatus() {
   }
 }
 
-function addGatewayPreset(key) {
+async function addGatewayPreset(key) {
   if (!hasOwn(gwPresetsCache, key)) return;
   const p = gwPresetsCache[key];
   if (!p) return;
+  if (getToken() && !gwFormDirty) {
+    const data = await authPost('/api/gateway/presets', { preset: key, action: 'add' });
+    if (!data.error && Array.isArray(data.allowed_domains)) {
+      const el = document.getElementById('gw-allowed');
+      if (el) el.value = data.allowed_domains.join('\n');
+      showToast('Applied 1-click preset "' + p.label + '" to Network Guard allowlist!', 'ok');
+      loadGatewayStatus();
+      return;
+    }
+  }
   const el = document.getElementById('gw-allowed');
   const existing = el.value.split('\n').map(s => s.trim().toLowerCase()).filter(Boolean);
   const set = new Set(existing);
@@ -5094,12 +5353,352 @@ function copyEl(id) {
   copyText(el.textContent || '', 'Copied to clipboard!');
 }
 
+let pendingCustomProfileObj = null;
+const MAX_PROFILE_UPLOAD_BYTES = 64 * 1024;
+
+function parseEnvOverridesInput(raw) {
+  const out = {};
+  const parts = String(raw || '').split(',');
+  for (const part of parts) {
+    const s = part.trim();
+    if (!s) continue;
+    const eq = s.indexOf('=');
+    if (eq <= 0) throw new Error('Invalid env override "' + s + '" (expected KEY=VAL)');
+    out[s.slice(0, eq).trim()] = s.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+async function loadAppsTab() {
+  if (!getToken()) {
+    const cg = document.getElementById('apps-catalog-grid');
+    if (cg) cg.innerHTML = '<div class="card"><p class="hint">Unlock with your Master token to browse &amp; deploy apps.</p></div>';
+    const dt = document.getElementById('apps-deployed-table');
+    if (dt) dt.innerHTML = '<p class="hint">Unlock with your Master token to manage supervised services.</p>';
+    const it = document.getElementById('ingress-routes-table');
+    if (it) it.innerHTML = '<p class="hint">Unlock with your Master token to manage Master Ingress routes.</p>';
+    return;
+  }
+  await Promise.all([loadAppCatalog(), loadDeployedServices(), loadIngressRoutes()]);
+}
+
+async function loadAppCatalog() {
+  const grid = document.getElementById('apps-catalog-grid');
+  if (!grid || !getToken()) return;
+  try {
+    const r = await apiFetch('/api/apps/catalog', { timeoutMs: 12000 });
+    if (r.status === 401 || r.status === 429) {
+      const body = await readJsonSafe(r);
+      handleAuthFailure(r.status, body && body.retry_after_sec);
+      return;
+    }
+    const d = await readJsonSafe(r);
+    const profiles = (d && Array.isArray(d.profiles)) ? d.profiles : [];
+    if (!profiles.length) {
+      grid.innerHTML = '<div class="card"><p class="hint">No app or stack profiles found.</p></div>';
+      return;
+    }
+    grid.innerHTML = profiles.map(p => {
+      const isStack = p.type === 'stack';
+      const isCustom = p.source === 'custom';
+      const tierBadges = isStack
+        ? '<span class="pill accent">Stack · ' + esc((p.services || []).map(s => s.app).join(' + ')) + '</span>'
+        : (p.preferred_tiers || []).map(t => '<span class="pill neutral">T' + esc(t) + '</span>').join(' ');
+      const ramBadge = isStack ? '' : '<span class="pill neutral mono">' + esc(p.min_ram_mb || 0) + '–' + esc(p.max_ram_mb || 0) + ' MB</span>';
+      const thBadge = p.thermal_pausable ? ' <span class="pill warn">Thermal Auto-Pause</span>' : '';
+      const srcBadge = isCustom ? ' <span class="pill accent">Custom</span>' : '';
+      const portsTxt = isStack ? '' : (p.ports || []).map(pt => String(pt.proto || 'tcp').toUpperCase() + ':' + (pt.expose || pt.internal)).join(', ');
+      return '<div class="node-card">'
+        + '<div class="node-head"><strong>' + esc(p.name) + '</strong>' + srcBadge + '</div>'
+        + '<p class="hint" style="margin:4px 0 8px;">' + esc(p.description || '') + '</p>'
+        + '<div class="chips" style="margin-bottom:8px;">' + tierBadges + ' ' + ramBadge + thBadge + '</div>'
+        + (portsTxt ? '<div class="hint mono" style="margin:0 0 8px;">Ports: ' + esc(portsTxt) + '</div>' : '')
+        + '<div class="row" style="margin:0;">'
+        + '<button class="small primary" onclick="deployCatalogApp(' + jsArg(p.name) + ', ' + (p.opt_in ? 'true' : 'false') + ')">Deploy</button>'
+        + (isCustom ? ' <button class="small danger" onclick="deleteCustomProfileUi(' + jsArg(p.name) + ')">Delete Profile</button>' : '')
+        + '</div></div>';
+    }).join('');
+  } catch (e) {
+    grid.innerHTML = '<div class="card"><p class="hint">Catalog error: ' + esc(e && e.message ? e.message : String(e)) + '</p></div>';
+  }
+}
+
+async function deployCatalogApp(name, isOptIn) {
+  if (isOptIn && !confirmAction('"' + name + '" runs continuous CPU compute (thermal auto-pause enabled). Deploy now?')) return;
+  let envObj = {};
+  try {
+    envObj = parseEnvOverridesInput(document.getElementById('app-deploy-env')?.value || '');
+  } catch (e) {
+    showToast(e.message, 'warn');
+    return;
+  }
+  const nodeId = document.getElementById('app-deploy-node')?.value || '';
+  const expose = Boolean(document.getElementById('app-deploy-expose')?.checked);
+  await withBusyAction('deploy-app:' + name, null, '', async () => {
+    showToast('Deploying "' + name + '"...', 'neutral');
+    const data = await authPost('/api/apps/deploy', { name, node_id: nodeId, env: envObj, expose });
+    if (data.error || !data.ok) {
+      showToast('Deploy failed: ' + (data.error || 'see details'), 'bad');
+      return;
+    }
+    const where = data.type === 'stack'
+      ? ((data.services || []).length + ' stack services')
+      : (data.node_id + ' via ' + data.adapter);
+    showToast('Deployed "' + name + '" on ' + where + '!', 'ok');
+    loadDeployedServices();
+    loadIngressRoutes();
+    refreshLive({ fresh: true });
+  });
+}
+
+async function loadDeployedServices() {
+  const tbl = document.getElementById('apps-deployed-table');
+  if (!tbl || !getToken()) return;
+  try {
+    const r = await apiFetch('/api/apps/deployed', { timeoutMs: 12000 });
+    if (r.status === 401 || r.status === 429) return;
+    const d = await readJsonSafe(r);
+    const svcs = (d && Array.isArray(d.services)) ? d.services : [];
+    if (!svcs.length) {
+      tbl.innerHTML = '<p class="hint">No supervised services deployed yet. Pick an app from the catalog above.</p>';
+      return;
+    }
+    tbl.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr>'
+      + '<th>Service</th><th>Node</th><th>Adapter</th><th>Status</th><th>Restarts</th><th>Uptime</th><th>Ports</th><th>Controls</th>'
+      + '</tr></thead><tbody>'
+      + svcs.map(s => {
+          const st = String(s.status || 'stopped');
+          const stCls = st === 'running' ? 'ok' : (st === 'thermal_paused' || st === 'restarting' ? 'warn' : (st === 'failed' ? 'bad' : 'neutral'));
+          const ports = (s.ports || []).map(p => String(p.proto || 'tcp').toUpperCase() + ':' + (p.expose || p.internal)).join(', ') || '-';
+          return '<tr>'
+            + '<td><strong>' + esc(s.name) + '</strong>' + (s.thermal_pausable ? ' <span class="pill warn" title="Thermal auto-pausable">TH</span>' : '') + '</td>'
+            + '<td class="mono">' + esc(s.node_id) + '</td>'
+            + '<td class="mono">' + esc(s.adapter) + '</td>'
+            + '<td><span class="pill ' + stCls + '">' + esc(st.toUpperCase()) + '</span></td>'
+            + '<td class="mono">' + esc(s.restarts ?? 0) + '</td>'
+            + '<td class="mono">' + esc(fmtUptime(s.uptime_sec)) + '</td>'
+            + '<td class="mono">' + esc(ports) + '</td>'
+            + '<td style="white-space:nowrap;">'
+            + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'start\')">Start</button> '
+            + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'stop\')">Stop</button> '
+            + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'restart\')">Restart</button> '
+            + '<button class="small" onclick="viewAppLogs(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ')">Logs</button> '
+            + '<button class="small danger" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'remove\')">Remove</button>'
+            + '</td></tr>';
+        }).join('')
+      + '</tbody></table></div>';
+  } catch (e) {
+    tbl.innerHTML = '<p class="hint">Services error: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
+  }
+}
+
+async function serviceActionUi(name, nodeId, action) {
+  if (action === 'remove' && !confirmAction('Remove service "' + name + '" from ' + nodeId + ' (persistent data is preserved unless purged via CLI)?')) return;
+  await withBusyAction('svc-act:' + name + ':' + action, null, '', async () => {
+    const data = await authPost('/api/apps/action', { name, node_id: nodeId, action });
+    if (data.error || !data.ok) { showToast('Action failed: ' + (data.error || 'unknown error'), 'bad'); return; }
+    showToast('Service "' + name + '" ' + action + ' complete.', 'ok');
+    loadDeployedServices();
+    if (action === 'remove') loadIngressRoutes();
+  });
+}
+
+async function viewAppLogs(name, nodeId) {
+  const box = document.getElementById('app-logs-box');
+  const title = document.getElementById('app-logs-title');
+  const viewer = document.getElementById('app-logs-viewer');
+  if (!box || !viewer) return;
+  title.textContent = 'Logs: ' + name + ' (' + nodeId + ')';
+  viewer.textContent = 'Loading bounded service logs...';
+  box.style.display = 'block';
+  try {
+    const r = await apiFetch('/api/apps/logs?name=' + encodeURIComponent(name) + '&node_id=' + encodeURIComponent(nodeId) + '&tail=200', { timeoutMs: 12000 });
+    const d = await readJsonSafe(r);
+    if (!r.ok || !d || !d.ok) {
+      viewer.textContent = 'Error loading logs: ' + ((d && d.error) || ('HTTP ' + r.status));
+      return;
+    }
+    viewer.textContent = d.logs || '(no log output yet)';
+  } catch (e) {
+    viewer.textContent = 'Error loading logs: ' + (e && e.message ? e.message : String(e));
+  }
+}
+
+function closeAppLogs() {
+  const box = document.getElementById('app-logs-box');
+  const viewer = document.getElementById('app-logs-viewer');
+  if (box) box.style.display = 'none';
+  if (viewer) viewer.textContent = '';
+}
+
+function loadCustomProfileFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  if (file.size > MAX_PROFILE_UPLOAD_BYTES) {
+    showToast('Profile JSON exceeds 64 KB safety limit.', 'bad');
+    input.value = '';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const ta = document.getElementById('app-import-json');
+    if (ta) ta.value = String(reader.result || '');
+    pendingCustomProfileObj = null;
+    const btn2 = document.getElementById('btn-confirm-import');
+    if (btn2) btn2.disabled = true;
+    showToast('Loaded "' + file.name + '" — click Step 1: Security Review.', 'ok');
+  };
+  reader.readAsText(file);
+  input.value = '';
+}
+
+async function reviewCustomProfile() {
+  const rawTxt = (document.getElementById('app-import-json')?.value || '').trim();
+  const box = document.getElementById('app-import-review-box');
+  const btn2 = document.getElementById('btn-confirm-import');
+  if (btn2) btn2.disabled = true;
+  pendingCustomProfileObj = null;
+  if (!rawTxt) { showToast('Paste or load a JSON profile first.', 'warn'); return; }
+  if (new Blob([rawTxt]).size > MAX_PROFILE_UPLOAD_BYTES) {
+    showToast('Profile JSON exceeds 64 KB limit.', 'bad');
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawTxt);
+  } catch (e) {
+    showToast('Invalid JSON syntax: ' + e.message, 'bad');
+    return;
+  }
+  await withBusyAction('review-import', 'btn-review-import', 'Reviewing...', async () => {
+    const overwrite = Boolean(document.getElementById('app-import-overwrite')?.checked);
+    const data = await authPost('/api/apps/import', { profile: parsed, dry_run: true, overwrite });
+    if (!box) return;
+    box.style.display = 'block';
+    if (!data || !data.valid) {
+      const errs = (data && Array.isArray(data.errors) && data.errors.length) ? data.errors : [(data && data.error) || 'Validation failed'];
+      box.innerHTML = '<span class="pill bad">BLOCKED</span> <strong>Security Validation Failed:</strong><ul>'
+        + errs.map(er => '<li>' + esc(er) + '</li>').join('') + '</ul>';
+      return;
+    }
+    pendingCustomProfileObj = parsed;
+    if (btn2) btn2.disabled = false;
+    const risk = String(data.risk_level || 'low');
+    const rCls = risk === 'low' ? 'ok' : 'warn';
+    const warns = Array.isArray(data.warnings) ? data.warnings : [];
+    const cmds = (data.summary && Array.isArray(data.summary.commands)) ? data.summary.commands : [];
+    box.innerHTML = '<div><span class="pill ' + rCls + '">RISK: ' + esc(risk.toUpperCase()) + '</span> '
+      + '<strong>' + esc(data.name) + '</strong> — Ready for Step 2 confirmation</div>'
+      + (warns.length ? '<ul style="margin:6px 0;">' + warns.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul>' : '<p class="hint">No security warnings.</p>')
+      + (cmds.length ? '<pre class="code" style="margin-top:6px;">' + esc(cmds.join('\n')) + '</pre>' : '');
+    showToast('Security review passed — inspect warnings and click Step 2 to save.', 'ok');
+  });
+}
+
+async function confirmImportProfile() {
+  if (!pendingCustomProfileObj) { showToast('Run Step 1: Security Review first.', 'warn'); return; }
+  await withBusyAction('confirm-import', 'btn-confirm-import', 'Saving...', async () => {
+    const overwrite = Boolean(document.getElementById('app-import-overwrite')?.checked);
+    const data = await authPost('/api/apps/import', { profile: pendingCustomProfileObj, dry_run: false, overwrite });
+    if (!data || !data.saved) {
+      const msg = (data && data.errors && data.errors[0]) || (data && data.error) || 'Save failed';
+      showToast('Import failed: ' + msg, 'bad');
+      return;
+    }
+    pendingCustomProfileObj = null;
+    const btn2 = document.getElementById('btn-confirm-import');
+    if (btn2) btn2.disabled = true;
+    showToast('Saved custom profile "' + data.name + '" to apps/custom/!', 'ok');
+    loadAppCatalog();
+  });
+}
+
+async function deleteCustomProfileUi(name) {
+  if (!confirmAction('Delete custom profile "' + name + '" from apps/custom/?')) return;
+  await withBusyAction('del-prof:' + name, null, '', async () => {
+    const data = await authPost('/api/apps/profile/delete', { name });
+    if (data.error || !data.deleted) { showToast('Delete failed: ' + (data.error || 'not found'), 'bad'); return; }
+    showToast('Deleted custom profile "' + name + '".', 'warn');
+    loadAppCatalog();
+  });
+}
+
+async function loadIngressRoutes() {
+  const tbl = document.getElementById('ingress-routes-table');
+  if (!tbl || !getToken()) return;
+  try {
+    const r = await apiFetch('/api/ingress', { timeoutMs: 10000 });
+    if (r.status === 401 || r.status === 429) return;
+    const d = await readJsonSafe(r);
+    const routes = (d && Array.isArray(d.routes)) ? d.routes : [];
+    if (!routes.length) {
+      tbl.innerHTML = '<p class="hint">No dynamic Ingress routes active yet. Expose an app port above.</p>';
+      return;
+    }
+    const masterHost = window.location.hostname || '127.0.0.1';
+    tbl.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr>'
+      + '<th>Proto</th><th>Master Endpoint</th><th>Cluster Target</th><th>Active</th><th>Traffic</th><th>Status</th><th>Action</th>'
+      + '</tr></thead><tbody>'
+      + routes.map(rt => {
+          const ep = masterHost + ':' + rt.listen_port;
+          const actN = rt.proto === 'udp' ? (rt.active_sessions || 0) : (rt.active_connections || 0);
+          const kb = (((rt.bytes_in || 0) + (rt.bytes_out || 0)) / 1024).toFixed(1);
+          const stPill = rt.running ? '<span class="pill ok">LIVE</span>' : '<span class="pill bad">' + esc(rt.last_error || 'STOPPED') + '</span>';
+          return '<tr>'
+            + '<td class="mono"><strong>' + esc(String(rt.proto || 'tcp').toUpperCase()) + '</strong></td>'
+            + '<td class="mono">' + esc(ep) + ' <button class="small ghost" onclick="copyText(' + jsArg(ep) + ', \'Copied Master endpoint!\')">Copy</button></td>'
+            + '<td class="mono">' + esc(rt.target_node) + ' (' + esc(rt.target_host || '?') + ':' + esc(rt.target_port) + ')</td>'
+            + '<td class="mono">' + esc(actN) + '</td>'
+            + '<td class="mono">' + esc(kb) + ' KB</td>'
+            + '<td>' + stPill + '</td>'
+            + '<td><button class="small danger" onclick="unexposeIngressPort(' + Number(rt.listen_port) + ',' + jsArg(rt.proto) + ')">Unexpose</button></td>'
+            + '</tr>';
+        }).join('')
+      + '</tbody></table></div>';
+  } catch (e) {
+    tbl.innerHTML = '<p class="hint">Ingress error: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
+  }
+}
+
+async function exposeIngressPort() {
+  const listen_port = Number(document.getElementById('ing-listen-port')?.value);
+  const proto = document.getElementById('ing-proto')?.value || 'tcp';
+  const target_node = document.getElementById('ing-target-node')?.value || '';
+  const target_port = Number(document.getElementById('ing-target-port')?.value);
+  const max_n = Number(document.getElementById('ing-max-conn')?.value || 128);
+  const app_name = (document.getElementById('ing-app-name')?.value || '').trim();
+  if (!safePort(listen_port) || !safePort(target_port) || !target_node) {
+    showToast('Enter valid Master port (1–65535), target node, and node port.', 'warn');
+    return;
+  }
+  await withBusyAction('expose-ing', 'btn-expose-ingress', 'Exposing...', async () => {
+    const data = await authPost('/api/ingress/expose', {
+      listen_port, proto, target_node, target_port, app_name,
+      max_connections: max_n, max_sessions: Math.max(max_n, 256),
+    });
+    if (data.error) { showToast('Expose failed: ' + data.error, 'bad'); return; }
+    showToast('Exposed ' + proto.toUpperCase() + ' :' + listen_port + ' → ' + target_node + ':' + target_port + '!', 'ok');
+    loadIngressRoutes();
+  });
+}
+
+async function unexposeIngressPort(listenPort, proto) {
+  await withBusyAction('unexpose-ing:' + proto + ':' + listenPort, null, '', async () => {
+    const data = await authPost('/api/ingress/unexpose', { listen_port: listenPort, proto });
+    if (data.error) { showToast('Unexpose failed: ' + data.error, 'bad'); return; }
+    showToast('Removed ingress route ' + String(proto).toUpperCase() + ':' + listenPort + '.', 'neutral');
+    loadIngressRoutes();
+  });
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
   if (document.getElementById('panel-network').classList.contains('active')) loadNetworkCenter();
+  if (document.getElementById('panel-apps')?.classList.contains('active')) loadAppsTab();
   if (document.getElementById('panel-setup').classList.contains('active') && getToken()) {
     loadSafetySettings();
+    loadThermalControls();
     pollPairingStatus();
     const usbCard = document.getElementById('setup-usb-card');
     if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -5131,6 +5730,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         pairing_fail_delay_sec: float = 1.0,
         enable_usb_watchdog: bool = True,
         enable_transport_prober: bool = True,
+        enable_ingress: bool = True,
     ) -> None:
         self.controller = controller
         self.config_path = config_path
@@ -5177,6 +5777,12 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self.start_usb_watchdog()
         if enable_transport_prober:
             controller.transport.start_background_prober()
+        self.ingress_manager = IngressManager(
+            controller,
+            extra_reserved_ports={int(self.server_address[1])},
+        )
+        if enable_ingress:
+            self.ingress_manager.start_configured_routes()
 
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
@@ -5301,6 +5907,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         try:
+            self.ingress_manager.stop_all()
             self.controller.transport.stop_background_prober()
             self.stop_usb_watchdog()
             self.pairing_manager.close_session()
@@ -5657,6 +6264,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 safety_payload = {
                     "max_temp_c": s.max_temp_c,
                     "resume_temp_c": s.resume_temp_c,
+                    "pause_running_at_c": s.pause_running_at_c,
                     "min_free_ram_mb": s.min_free_ram_mb,
                     "battery_low_pct": s.battery_low_pct,
                     "battery_high_pct": s.battery_high_pct,
@@ -5665,17 +6273,84 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, safety_payload)
         elif path in {
             "/api/gateway/status",
+            "/api/gateway/presets",
             "/api/network/audit",
             "/api/doctor",
             "/api/usb-hub",
             "/api/transport",
             "/api/discover",
+            "/api/apps/catalog",
+            "/api/apps/deployed",
+            "/api/apps/logs",
+            "/api/ingress",
+            "/api/thermal",
         }:
-            # Always require Master auth for active local/LAN scans, audit logs & host path diagnostics
+            # Always require Master auth for active local/LAN scans, audit logs, apps, ingress & thermal controls
             if not self._require_auth():
                 return
             if path == "/api/gateway/status":
                 self._send_json(HTTPStatus.OK, self.server.gateway_manager.status())
+            elif path == "/api/gateway/presets":
+                with self.server.controller.config_lock:
+                    allowed = list(self.server.controller.config.gateway.allowed_domains)
+                self._send_json(HTTPStatus.OK, {"presets": GATEWAY_PRESETS, "allowed_domains": allowed})
+            elif path == "/api/apps/catalog":
+                self._send_json(HTTPStatus.OK, {"profiles": self.server.controller.apps.catalog.list_profiles()})
+            elif path == "/api/apps/deployed":
+                self._send_json(HTTPStatus.OK, {"services": self.server.controller.apps.list_deployed()})
+            elif path == "/api/apps/logs":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                raw_name = (qs.get("name") or [""])[0].strip()
+                raw_node = (qs.get("node_id") or [""])[0].strip()
+                raw_tail = (qs.get("tail") or ["200"])[0].strip()
+                try:
+                    clean_name = validate_app_name(raw_name)
+                    tail_n = max(1, min(1000, int(raw_tail)))
+                except (ValueError, TypeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                try:
+                    res = self.server.controller.apps.service_logs(clean_name, node_id=raw_node or None, tail=tail_n)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+            elif path == "/api/ingress":
+                self._send_json(HTTPStatus.OK, {"routes": self.server.ingress_manager.list_routes()})
+            elif path == "/api/thermal":
+                summary = self.server.controller.cluster_summary(record_history=False)
+                safety = summary.get("safety") or {}
+                blk_c = float(safety.get("max_temp_c", 40.0))
+                res_c = float(safety.get("resume_temp_c", 37.0))
+                pau_c = float(safety.get("pause_running_at_c", 45.0))
+                warn = (
+                    "Li-Po safety warning: thresholds above 45°C block or 50°C auto-pause increase battery swelling risk."
+                    if (blk_c > 45.0 or pau_c > 50.0)
+                    else ""
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "cluster_safety": {
+                            "block_temp_c": blk_c,
+                            "resume_temp_c": res_c,
+                            "pause_running_at_c": pau_c,
+                        },
+                        "lipo_warning": warn,
+                        "nodes": [
+                            {
+                                "id": n["id"],
+                                "online": n["online"],
+                                "temp_c": (n.get("health") or {}).get("temp_c"),
+                                "overheated": bool((n.get("health") or {}).get("overheated")),
+                                "thermal_override": n.get("thermal_override") or {},
+                                "effective_thermal": n.get("effective_thermal") or {},
+                                "worker_reported_limits": (n.get("health") or {}).get("thermal_limits") or {},
+                            }
+                            for n in summary.get("nodes") or []
+                        ],
+                    },
+                )
             elif path == "/api/transport":
                 self._send_json(HTTPStatus.OK, self.server.controller.transport.status())
             elif path == "/api/network/audit":
@@ -5866,6 +6541,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/services/custom/remove",
             "/api/services/probe",
             "/api/gateway/settings",
+            "/api/gateway/presets",
             "/api/gateway/logs/clear",
             "/api/gateway/allow-domain",
             "/api/gateway/quarantine",
@@ -5880,6 +6556,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/workloads/action",
             "/api/settings",
             "/api/settings/test-webhook",
+            "/api/thermal",
+            "/api/apps/deploy",
+            "/api/apps/action",
+            "/api/apps/import",
+            "/api/apps/profile/delete",
+            "/api/ingress/expose",
+            "/api/ingress/unexpose",
             "/api/pair/open",
             "/api/pair/close",
             "/api/usb-hub/setup",
@@ -5897,7 +6580,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._require_auth():
             return
-        body = self._read_json()
+        body_cap = MAX_PROFILE_BYTES if path == "/api/apps/import" else MAX_DASHBOARD_BODY
+        body = self._read_json(max_bytes=body_cap)
         if body is None:
             return
 
@@ -6977,10 +7661,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     return fallback if v is None else v
 
                 try:
+                    raw_max_t = _set_val("max_temp_c", cur_s.max_temp_c)
+                    raw_pause_t = body.get("pause_running_at_c")
+                    eff_pause_t = (
+                        raw_pause_t
+                        if raw_pause_t is not None
+                        else max(float(cur_s.pause_running_at_c), float(raw_max_t))
+                    )
                     updated = SafetyConfig.from_dict(
                         {
-                            "max_temp_c": _set_val("max_temp_c", cur_s.max_temp_c),
+                            "max_temp_c": raw_max_t,
                             "resume_temp_c": _set_val("resume_temp_c", cur_s.resume_temp_c),
+                            "pause_running_at_c": eff_pause_t,
                             "min_free_ram_mb": _set_val("min_free_ram_mb", cur_s.min_free_ram_mb),
                             "battery_low_pct": _set_val("battery_low_pct", cur_s.battery_low_pct),
                             "battery_high_pct": _set_val("battery_high_pct", cur_s.battery_high_pct),
@@ -7303,6 +7995,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 node_count = len(fresh_cfg.nodes)
                 cluster_name = fresh_cfg.cluster_name
             ctrl.transport.sync_nodes()
+            self.server.ingress_manager.stop_all()
+            self.server.ingress_manager.start_configured_routes()
             self.server.invalidate_live()
             self._send_json(
                 HTTPStatus.OK,
@@ -7314,6 +8008,308 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "gateway_msg": gw_msg,
                 },
             )
+
+        elif path == "/api/gateway/presets":
+            preset_key = str(body.get("preset") or "").strip().lower()
+            act = str(body.get("action") or "add").strip().lower()
+            if preset_key not in GATEWAY_PRESETS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"unknown gateway preset '{preset_key}'"})
+                return
+            if act not in {"add", "remove"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "action must be 'add' or 'remove'"})
+                return
+            preset_domains = [validate_domain_pattern(d) for d in GATEWAY_PRESETS[preset_key]["domains"]]
+            with ctrl.config_lock:
+                prev_domains = list(ctrl.config.gateway.allowed_domains)
+                if act == "add":
+                    merged = list(prev_domains)
+                    for dom in preset_domains:
+                        if dom not in merged:
+                            merged.append(dom)
+                    if len(merged) > MAX_GATEWAY_RULES:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"allowed_domains limit ({MAX_GATEWAY_RULES}) exceeded"})
+                        return
+                    ctrl.config.gateway.allowed_domains = merged
+                else:
+                    rm_set = set(preset_domains)
+                    ctrl.config.gateway.allowed_domains = [d for d in prev_domains if d not in rm_set]
+
+                def _rb_gw_preset() -> None:
+                    ctrl.config.gateway.allowed_domains = prev_domains
+
+                if not self._save_config_or_rollback(_rb_gw_preset):
+                    return
+                updated_domains = list(ctrl.config.gateway.allowed_domains)
+            self._send_json(
+                HTTPStatus.OK,
+                {"preset": preset_key, "action": act, "allowed_domains": updated_domains},
+            )
+
+        elif path == "/api/thermal":
+            raw_nid = body.get("node_id")
+            if raw_nid is not None and not isinstance(raw_nid, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "node_id must be a string"})
+                return
+            nid = (raw_nid or "").strip()
+            try:
+                clear_ov = self._parse_bool_arg(body, "clear_override", False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            with ctrl.config_lock:
+                if nid:
+                    try:
+                        node = ctrl.config.get_node(nid)
+                    except KeyError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                        return
+                    prev_ov = dict(node.thermal_override)
+                    try:
+                        if clear_ov:
+                            node.thermal_override = {}
+                            eff = node.effective_thermal_policy(ctrl.config.safety)
+                            clean_pol, lipo_warn = validate_thermal_policy(
+                                eff["block_temp_c"], eff["resume_temp_c"], eff["pause_running_at_c"]
+                            )
+                        else:
+                            cur = node.effective_thermal_policy(ctrl.config.safety)
+                            blk = cur["block_temp_c"] if body.get("block_temp_c") is None else body.get("block_temp_c")
+                            res_t = cur["resume_temp_c"] if body.get("resume_temp_c") is None else body.get("resume_temp_c")
+                            pau = cur["pause_running_at_c"] if body.get("pause_running_at_c") is None else body.get("pause_running_at_c")
+                            clean_pol, lipo_warn = validate_thermal_policy(blk, res_t, pau)
+                            node.thermal_override = {
+                                "block_temp_c": clean_pol["block_temp_c"],
+                                "resume_temp_c": clean_pol["resume_temp_c"],
+                                "pause_running_at_c": clean_pol["pause_running_at_c"],
+                            }
+                    except (TypeError, ValueError) as exc:
+                        node.thermal_override = prev_ov
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+
+                    def _rb_th_node() -> None:
+                        node.thermal_override = prev_ov
+
+                    if not self._save_config_or_rollback(_rb_th_node):
+                        return
+                    target_ids: list[str] | None = [node.id]
+                else:
+                    cur_s = copy.deepcopy(ctrl.config.safety)
+                    try:
+                        blk = cur_s.max_temp_c if body.get("block_temp_c") is None else body.get("block_temp_c")
+                        res_t = cur_s.resume_temp_c if body.get("resume_temp_c") is None else body.get("resume_temp_c")
+                        pau = cur_s.pause_running_at_c if body.get("pause_running_at_c") is None else body.get("pause_running_at_c")
+                        clean_pol, lipo_warn = validate_thermal_policy(blk, res_t, pau)
+                        ctrl.config.safety.max_temp_c = clean_pol["block_temp_c"]
+                        ctrl.config.safety.resume_temp_c = clean_pol["resume_temp_c"]
+                        ctrl.config.safety.pause_running_at_c = clean_pol["pause_running_at_c"]
+                    except (TypeError, ValueError) as exc:
+                        ctrl.config.safety = cur_s
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+
+                    def _rb_th_cluster() -> None:
+                        ctrl.config.safety = cur_s
+
+                    if not self._save_config_or_rollback(_rb_th_cluster):
+                        return
+                    target_ids = None
+            pushed = ctrl.push_thermal_to_all(node_ids=target_ids)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "saved": True,
+                    "scope": nid or "cluster",
+                    "policy": clean_pol,
+                    "warning": lipo_warn,
+                    "pushed": pushed,
+                },
+            )
+
+        elif path == "/api/apps/deploy":
+            raw_name = body.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing app or stack 'name'"})
+                return
+            try:
+                clean_name = validate_app_name(raw_name)
+                expose_flag = self._parse_bool_arg(body, "expose", True)
+                raw_tier = body.get("tier")
+                tier_val = self._parse_int_arg(raw_tier) if raw_tier not in (None, "") else None
+                if tier_val is not None and tier_val not in {1, 2, 3}:
+                    raise ValueError("tier must be 1, 2, or 3")
+            except (TypeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            raw_node = body.get("node_id")
+            if raw_node is not None and not isinstance(raw_node, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "node_id must be a string"})
+                return
+            raw_env = body.get("env")
+            if raw_env is not None and not isinstance(raw_env, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "env must be a JSON object"})
+                return
+
+            def _save_if_disk() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                res = ctrl.apps.deploy(
+                    clean_name,
+                    target_node=(raw_node or "").strip() or None,
+                    target_tier=tier_val,
+                    env_overrides=raw_env or {},
+                    expose=expose_flag,
+                    ingress_manager=self.server.ingress_manager,
+                    save_config_fn=_save_if_disk,
+                    start_ingress_listener=True,
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+
+        elif path == "/api/apps/action":
+            raw_name = body.get("name")
+            raw_act = str(body.get("action") or "").strip().lower()
+            raw_node = body.get("node_id")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing service 'name'"})
+                return
+            if raw_act not in {"start", "stop", "restart", "remove"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "action must be start, stop, restart, or remove"})
+                return
+            if raw_node is not None and not isinstance(raw_node, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "node_id must be a string"})
+                return
+            try:
+                clean_name = validate_app_name(raw_name)
+                purge_data = self._parse_bool_arg(body, "purge_data", False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            def _save_if_disk_rm() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                res = ctrl.apps.service_action(
+                    clean_name,
+                    raw_act,
+                    node_id=(raw_node or "").strip() or None,
+                    purge_data=purge_data,
+                    ingress_manager=(self.server.ingress_manager if raw_act == "remove" else None),
+                    save_config_fn=_save_if_disk_rm,
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+
+        elif path == "/api/apps/import":
+            raw_profile = body.get("profile")
+            if not isinstance(raw_profile, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing 'profile' JSON object"})
+                return
+            try:
+                dry_run = self._parse_bool_arg(body, "dry_run", True)
+                overwrite = self._parse_bool_arg(body, "overwrite", False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            res = ctrl.apps.catalog.import_profile(raw_profile, overwrite=overwrite, dry_run=dry_run)
+            status_code = HTTPStatus.OK if res.get("valid") else HTTPStatus.BAD_REQUEST
+            self._send_json(status_code, res)
+
+        elif path == "/api/apps/profile/delete":
+            raw_name = body.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing custom profile 'name'"})
+                return
+            try:
+                clean_name = validate_app_name(raw_name)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            deleted = ctrl.apps.catalog.delete_custom_profile(clean_name)
+            if not deleted:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"custom profile '{clean_name}' not found", "deleted": False})
+                return
+            self._send_json(HTTPStatus.OK, {"deleted": True, "name": clean_name})
+
+        elif path == "/api/ingress/expose":
+            try:
+                route = IngressRouteConfig(
+                    listen_port=self._parse_int_arg(body.get("listen_port")),
+                    target_node=str(body.get("target_node") or "").strip(),
+                    target_port=self._parse_int_arg(body.get("target_port")),
+                    proto=str(body.get("proto") or "tcp").strip().lower(),
+                    bind_host=str(body.get("bind_host") or "0.0.0.0").strip(),
+                    app_name=str(body.get("app_name") or "").strip(),
+                    max_connections=self._parse_int_arg(body.get("max_connections"), 128),
+                    max_sessions=self._parse_int_arg(body.get("max_sessions"), 256),
+                    idle_timeout_sec=float(body.get("idle_timeout_sec", 60.0)),
+                    enabled=self._parse_bool_arg(body, "enabled", True),
+                )
+            except (TypeError, ValueError, OverflowError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            def _save_ing() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                info = self.server.ingress_manager.expose(route, start_listener=True, save_fn=_save_ing)
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except ConfigConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"{exc} Click 'Reload Config from Disk' or restart the dashboard."})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            except OSError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"Could not bind Master ingress port {route.listen_port}: {exc}"})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK, {"route": info})
+
+        elif path == "/api/ingress/unexpose":
+            try:
+                listen_port = self._parse_int_arg(body.get("listen_port"))
+                proto = str(body.get("proto") or "tcp").strip().lower()
+                if proto not in {"tcp", "udp"}:
+                    raise ValueError("proto must be 'tcp' or 'udp'")
+            except (TypeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            def _save_uning() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                removed = self.server.ingress_manager.unexpose(listen_port, proto=proto, save_fn=_save_uning)
+            except ConfigConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"{exc} Click 'Reload Config from Disk' or restart the dashboard."})
+                return
+            if not removed:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"ingress route {proto.upper()}:{listen_port} not found"})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK, {"removed": True, "listen_port": listen_port, "proto": proto})
 
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:

@@ -1,0 +1,37 @@
+{
+  "name": "mosquitto",
+  "type": "app",
+  "description": "Eclipse Mosquitto Lightweight MQTT Message Broker (Tier 3 Docker, Tier 2 Debian, or Tier 1 Termux)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [2, 3, 1],
+  "persistent_dir": "mosquitto",
+  "ports": [
+    { "proto": "tcp", "internal": 1883, "expose": 1883 }
+  ],
+  "healthcheck": { "tcp": 1883, "interval_sec": 20 },
+  "env_defaults": {},
+  "adapters": {
+    "tier3_docker": {
+      "image": "eclipse-mosquitto:2",
+      "network_mode": "bridge",
+      "mounts": [
+        { "subpath": "data", "container": "/mosquitto/data" },
+        { "subpath": "log", "container": "/mosquitto/log" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["mosquitto"],
+      "workdir": "/srv/phonecluster/mosquitto",
+      "start_cmd": "mosquitto -p 1883 -v"
+    },
+    "tier1_termux": {
+      "pkg": ["mosquitto"],
+      "start_cmd": "mosquitto -p 1883 -v"
+    }
+  }
+}

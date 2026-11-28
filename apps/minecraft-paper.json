@@ -1,0 +1,36 @@
+{
+  "name": "minecraft-paper",
+  "type": "app",
+  "description": "PaperMC Minecraft Java Server (ARM64) with automatic EULA, memory caps, and persistent world data",
+  "arch": "arm64",
+  "min_ram_mb": 3072,
+  "max_ram_mb": 3584,
+  "max_cpus": 4.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "minecraft-paper",
+  "ports": [
+    { "proto": "tcp", "internal": 25565, "expose": 25565 }
+  ],
+  "healthcheck": { "tcp": 25565, "interval_sec": 30 },
+  "env_defaults": {
+    "MEMORY": "3G",
+    "EULA": "TRUE",
+    "PAPER_VERSION": "latest"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "itzg/minecraft-server:java21",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "data", "container": "/data" }],
+      "env": { "TYPE": "PAPER" }
+    },
+    "tier2_debian": {
+      "apt": ["openjdk-21-jre-headless", "curl", "jq"],
+      "install_script": "scripts/apps/install_paper.sh",
+      "install_cmd": "bash /srv/phonecluster/minecraft-paper/install_paper.sh",
+      "workdir": "/srv/phonecluster/minecraft-paper",
+      "start_cmd": "java -Xms2G -Xmx${MEMORY} -jar paper.jar --nogui"
+    }
+  }
+}

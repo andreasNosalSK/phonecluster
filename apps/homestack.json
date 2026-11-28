@@ -1,0 +1,9 @@
+{
+  "name": "homestack",
+  "type": "stack",
+  "description": "One-Click Smart Home Stack: deploys Mosquitto MQTT Broker followed by Home Assistant",
+  "services": [
+    { "app": "mosquitto", "env": {}, "node": null, "tier": null },
+    { "app": "homeassistant", "env": {}, "node": null, "tier": null }
+  ]
+}

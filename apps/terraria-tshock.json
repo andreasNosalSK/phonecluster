@@ -1,0 +1,33 @@
+{
+  "name": "terraria-tshock",
+  "type": "app",
+  "description": "Terraria / TShock Dedicated Multiplayer Server (ARM64 compatible)",
+  "arch": "arm64",
+  "min_ram_mb": 1024,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "terraria-tshock",
+  "ports": [
+    { "proto": "tcp", "internal": 7777, "expose": 7777 }
+  ],
+  "healthcheck": { "tcp": 7777, "interval_sec": 30 },
+  "env_defaults": {
+    "WORLD_FILENAME": "phonecluster.wld",
+    "AUTOCREATE": "2"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ryshe/terraria:latest",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "worlds", "container": "/root/.local/share/Terraria/Worlds" }],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["curl", "unzip", "libicu-dev"],
+      "workdir": "/srv/phonecluster/terraria-tshock",
+      "start_cmd": "./TShock.Server -port 7777 -world /srv/phonecluster/terraria-tshock/worlds/${WORLD_FILENAME}"
+    }
+  }
+}

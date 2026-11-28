@@ -55,6 +55,13 @@ from .config import (
     save_config,
 )
 from .discovery import DISCOVERY_PORT, DiscoveryResponder
+from .supervisor import (
+    ServiceSupervisor,
+    bootstrap_script_requires,
+    build_chroot_argv,
+    parse_script_requires,
+    resolve_chroot_path,
+)
 from .telemetry import (
     SNAP_BIN_DIR,
     SNAP_DOCKER_VAR_DIR,
@@ -107,6 +114,9 @@ class WorkerState:
     require_signed_requests: bool = False
     config_path: Path | None = None
     allowed_hosts: set[str] = field(default_factory=set)
+    supervisor_dir: Path | None = None
+    chroot_path: str = ""
+    load_persisted_supervisor: bool = False
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -137,6 +147,12 @@ class WorkerState:
         exact, nets = self._build_allowed_clients(self.allowed_client_ips)
         self._allowed_exact_ips = exact
         self._allowed_networks = nets
+        self.supervisor = ServiceSupervisor(
+            self,
+            state_dir=self.supervisor_dir,
+            chroot_path=self.chroot_path,
+            load_persisted=bool(self.load_persisted_supervisor or self.supervisor_dir is not None),
+        )
 
     @staticmethod
     def _entries_contain_hostnames(raw_entries: set[str] | list[str]) -> bool:
@@ -573,6 +589,10 @@ class WorkerState:
                     "battery_poll_sec": _sv("battery_poll_sec", cur_s.battery_poll_sec),
                     "webhook_cooldown_sec": _sv("webhook_cooldown_sec", cur_s.webhook_cooldown_sec),
                     "battery_webhook_url": _sv("battery_webhook_url", cur_s.battery_webhook_url),
+                    "pause_running_at_c": _sv(
+                        "pause_running_at_c",
+                        max(float(cur_s.pause_running_at_c), float(_sv("max_temp_c", cur_s.max_temp_c))),
+                    ),
                 }
                 new_safety = SafetyConfig.from_dict(merged_s)
             except (ValueError, TypeError, OverflowError) as exc:
@@ -1271,6 +1291,17 @@ def _execute_job_payload(state: WorkerState, payload: dict[str, Any]) -> tuple[i
     if not exists_dir:
         return HTTPStatus.BAD_REQUEST, {"error": f"workdir does not exist: {cwd}"}
 
+    use_chroot = bool(payload.get("chroot", False))
+    raw_chroot_path = payload.get("chroot_path")
+    if raw_chroot_path is not None and not isinstance(raw_chroot_path, str):
+        return HTTPStatus.BAD_REQUEST, {"error": "'chroot_path' must be a string"}
+    validated_chroot_path = ""
+    if use_chroot:
+        try:
+            validated_chroot_path = resolve_chroot_path(str(raw_chroot_path or state.chroot_path or ""))
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
     preview = (
         f"script:{str(payload.get('script_name') or 'inline')[:100]}"
         if script_content
@@ -1317,31 +1348,71 @@ def _execute_job_payload(state: WorkerState, payload: dict[str, Any]) -> tuple[i
             interp_parts = list(parsed_interp_parts) if parsed_interp_parts else ["python3" if suffix == ".py" else "sh"]
             args = list(parsed_script_args)
 
-            safe_job_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", job_id).strip("._")[:40] or "job"
-            stage_dir = _private_script_stage_dir(cwd) or cwd
+            # Optional `# pc-requires:` auto-dependency bootstrapper (strictly validated package tokens)
+            default_req_kind = "pip" if (suffix == ".py" or (interp_parts and "python" in interp_parts[0])) else "apt"
             try:
-                fd, tmp_name = tempfile.mkstemp(
-                    prefix=f"pc_{safe_job_prefix}_", suffix=suffix, dir=str(stage_dir)
-                )
-            except OSError:
-                # Fall back to system temp dir when `cwd` is read-only (e.g. `/` or `/etc`)
-                fd, tmp_name = tempfile.mkstemp(
-                    prefix=f"pc_{safe_job_prefix}_", suffix=suffix
-                )
-            temp_script_path = Path(tmp_name)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                if hasattr(os, "fchmod"):
-                    try:
-                        os.fchmod(fh.fileno(), 0o700)
-                    except OSError:
-                        pass  # Android /sdcard FUSE/exFAT rejects chmod even though interpreter doesn't need +x
-                fh.write(str(script_content))
-            temp_script_path = temp_script_path.resolve()
+                reqs = parse_script_requires(str(script_content), default_kind=default_req_kind)
+            except ValueError as exc:
+                stderr_text = f"Invalid # pc-requires directive: {exc}"
+                returncode = 2
+                reqs = {"pip": [], "apt": [], "pkg": []}
+            if returncode != 2 and any(reqs.values()):
+                try:
+                    venv_py, _b_logs = bootstrap_script_requires(
+                        reqs, env=env, state_dir=state.supervisor.state_dir
+                    )
+                    if venv_py and interp_parts and os.path.basename(interp_parts[0]) in {"python", "python3"}:
+                        interp_parts = [venv_py, *interp_parts[1:]]
+                except Exception as exc:
+                    stderr_text = f"Dependency bootstrap failed (# pc-requires): {exc}"
+                    returncode = 127
 
-            cmd_list = interp_parts + [str(temp_script_path)] + args
+            if returncode not in {2, 127}:
+                safe_job_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", job_id).strip("._")[:40] or "job"
+                stage_dir = _private_script_stage_dir(cwd) or cwd
+                try:
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=f"pc_{safe_job_prefix}_", suffix=suffix, dir=str(stage_dir)
+                    )
+                except OSError:
+                    # Fall back to system temp dir when `cwd` is read-only (e.g. `/` or `/etc`)
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=f"pc_{safe_job_prefix}_", suffix=suffix
+                    )
+                temp_script_path = Path(tmp_name)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    if hasattr(os, "fchmod"):
+                        try:
+                            os.fchmod(fh.fileno(), 0o700)
+                        except OSError:
+                            pass  # Android /sdcard FUSE/exFAT rejects chmod even though interpreter doesn't need +x
+                    fh.write(str(script_content))
+                temp_script_path = temp_script_path.resolve()
+
+                cmd_list = interp_parts + [str(temp_script_path)] + args
+                proc = subprocess.Popen(
+                    cmd_list,
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                active_job = state.attach_process(job_id, proc)
+                returncode, stdout_text, stderr_text, timed_out = _run_process_bounded(
+                    proc, timeout_sec=timeout_sec, max_bytes=MAX_OUTPUT_BYTES, job=active_job
+                )
+        elif use_chroot:
+            cpath = validated_chroot_path
+            chroot_argv = build_chroot_argv(
+                cpath,
+                str(command),
+                env={k: v for k, v in extra_env.items() if isinstance(k, str) and _VALID_ENV_KEY_RE.fullmatch(k)},
+                workdir=str(req_workdir) if (isinstance(req_workdir, str) and req_workdir.startswith("/")) else None,
+            )
             proc = subprocess.Popen(
-                cmd_list,
-                cwd=str(cwd),
+                chroot_argv,
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -1774,9 +1845,35 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             health = self.server.state.get_health()
             with self.server.state.lock:
                 health["recent_alerts"] = list(self.server.state.recent_alerts)[:5]
+                health["thermal_limits"] = {
+                    "block_temp_c": self.server.state.safety.max_temp_c,
+                    "resume_temp_c": self.server.state.safety.resume_temp_c,
+                    "pause_running_at_c": self.server.state.safety.pause_running_at_c,
+                }
+            health["ram_reserved_mb"] = self.server.state.supervisor.total_reserved_ram_mb()
+            health["managed_services_count"] = len(self.server.state.supervisor._services)
             self._send_json(HTTPStatus.OK, health)
         elif path == "/jobs":
             self._send_json(HTTPStatus.OK, self.server.state.list_jobs())
+        elif path == "/services":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "node_id": self.server.state.node_id,
+                    "services": self.server.state.supervisor.list_services(),
+                },
+            )
+        elif path.startswith("/services/") and path.endswith("/logs"):
+            svc_name = path[len("/services/") : -len("/logs")]
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            raw_tail = (qs.get("tail") or ["200"])[0]
+            try:
+                tail_n = int(raw_tail)
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid tail query parameter"})
+                return
+            status, body = self.server.state.supervisor.get_service_logs(svc_name, tail=tail_n)
+            self._send_json(status, body)
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -1801,6 +1898,19 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"job_id": job_id, "cancelled": True})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"job '{job_id}' not active"})
+        elif path == "/services/deploy":
+            if self.server.state._shutting_down:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "node_shutting_down"})
+                return
+            status, body = self.server.state.supervisor.deploy_service(payload)
+            self._send_json(status, body)
+        elif path.startswith("/services/") and path.endswith("/action"):
+            svc_name = path[len("/services/") : -len("/action")]
+            status, body = self.server.state.supervisor.service_action(svc_name, payload)
+            self._send_json(status, body)
+        elif path == "/config/thermal":
+            status, body = self.server.state.supervisor.apply_thermal_config(payload)
+            self._send_json(status, body)
         elif path == "/workloads/llama-rpc-stop":
             if payload:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "RPC stop takes no arguments"})
@@ -1866,6 +1976,7 @@ def serve_worker(
     """Run the worker HTTP daemon (stealth on UDP by default) until interrupted."""
     server, guard, stop_event = create_worker_server(bind_host, port, state)
     state.start_health_sampler(stop_event)
+    state.supervisor.start()
     guard.start()
     wakelock_proc = _start_ubuntu_touch_wakelock()
 
@@ -1926,6 +2037,7 @@ def serve_worker(
         stop_event.set()
         if responder is not None:
             responder.stop()
+        state.supervisor.stop()
         state.cancel_all_jobs()
         _stop_ubuntu_touch_wakelock(wakelock_proc)
         server.server_close()

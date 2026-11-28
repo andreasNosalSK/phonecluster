@@ -1,0 +1,32 @@
+{
+  "name": "luanti",
+  "type": "app",
+  "description": "Luanti (Minetest) Open-Source Voxel Game Server (UDP 30000 — ideal for ARM64 & UDP Ingress)",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "luanti",
+  "ports": [
+    { "proto": "udp", "internal": 30000, "expose": 30000 }
+  ],
+  "healthcheck": { "udp": 30000, "interval_sec": 30 },
+  "env_defaults": {
+    "CLI_ARGS": "--gameid minetest"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/luanti:latest",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "config", "container": "/config/.minetest" }],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["minetest-server"],
+      "workdir": "/srv/phonecluster/luanti",
+      "start_cmd": "minetestserver --port 30000 --world /srv/phonecluster/luanti/world"
+    }
+  }
+}

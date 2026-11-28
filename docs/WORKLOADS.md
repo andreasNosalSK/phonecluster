@@ -17,7 +17,22 @@ Dispatch across the entire cluster with automatic thermal throttling & failover:
 ```bash
 pc map --jobs-file jobs.txt --retries 2 --output-jsonl results.jsonl
 ```
-Choose a new `--output-jsonl` path for every batch. PhoneCluster refuses to replace an existing file and appends completed results to the new file as they arrive.
+Choose a new `--output-jsonl` path for every batch, or pass `--resume` to continue an interrupted batch (already-succeeded task indices are skipped and remaining results are appended):
+```bash
+pc map --jobs-file jobs.txt --output-jsonl results.jsonl --resume
+```
+
+### Auto-Bootstrapping Script Dependencies (`# pc-requires:`) & Tier 2 Chroot Execution
+Add a `# pc-requires:` comment in the first 30 lines of any inline Python or shell script to auto-install missing packages on the worker (Python packages install into a cached per-worker job venv; `apt:` and `pkg:` check installation idempotently):
+```python
+# pc-requires: pip:requests apt:jq
+import requests
+print(requests.__version__)
+```
+Run ad-hoc commands inside a rooted Android/LineageOS Tier 2 Debian 13 ARM64 chroot directly from Master:
+```bash
+pc run --target tier:2 --chroot "cat /etc/debian_version && uname -m"
+```
 
 The worker caps captured output and clips it further when JSON encoding would exceed the response limit. The resulting text includes a truncation marker. Write full logs or binary results to files when you need to retain the complete output.
 
@@ -188,4 +203,45 @@ action:
           - service: switch.turn_on
             target:
               entity_id: "{{ chargers[trigger.json.node_id] }}"
+```
+
+---
+
+## 6. Unified Apps, Cross-Tier Service Supervisor, Master Ingress & Custom Thermal Controls
+
+Deploy long-running apps and multi-service stacks across Tier 3 (Ubuntu Touch Snap Docker), Tier 2 (rooted Debian 13 chroot), and Tier 1 (Termux) with automatic RAM/thermal placement, restart backoff, rolling logs, and zero-pip TCP/UDP Master Ingress:
+
+```bash
+# Browse starter catalog (minecraft-paper, velocity-proxy, homeassistant, mosquitto, homestack, code-server, terraria-tshock, luanti, cpu-compute-worker)
+pc apps list
+
+# Smart-place & deploy an app or ordered stack (auto-exposes configured ports via Master Ingress)
+pc apps deploy homestack
+pc apps deploy minecraft-paper --env EULA=TRUE --env MEMORY=2G
+
+# Manage supervised services & bounded logs
+pc apps ps
+pc apps logs minecraft-paper --tail 200
+pc apps restart minecraft-paper
+pc apps remove minecraft-paper
+
+# Import a custom JSON app/stack profile with 2-step security review (saved under apps/custom/)
+pc apps import my-app.json            # Step 1: audit warnings, commands & ports
+pc apps import my-app.json --yes      # Step 2: confirm and save
+
+# Master Dynamic TCP & UDP Ingress Router (SSRF-locked to registered cluster nodes)
+pc expose 25565 node1:25565 --proto tcp
+pc expose 30000 node2:30000 --proto udp
+pc ingress list
+pc ingress serve                      # Headless foreground router (also runs automatically inside `pc dashboard`)
+pc unexpose 25565 --proto tcp
+
+# Cluster & Per-Node Thermal Gates (live worker sync + Li-Po safety warnings)
+pc thermal status
+pc thermal set --block 42 --resume 38 --pause-running 46
+pc thermal set --node node1 --block 44 --resume 40 --pause-running 48
+pc thermal set --node node1 --clear-override
+
+# Tier 2 Magisk boot persistence (rooted Android/LineageOS)
+sudo bash scripts/install_tier2_boot_hook.sh --node-id node2 --dry-run
 ```

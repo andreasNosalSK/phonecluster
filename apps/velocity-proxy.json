@@ -1,0 +1,34 @@
+{
+  "name": "velocity-proxy",
+  "type": "app",
+  "description": "PaperMC Velocity Minecraft Reverse Proxy (routes players across cluster game servers)",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 768,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "velocity-proxy",
+  "ports": [
+    { "proto": "tcp", "internal": 25577, "expose": 25577 }
+  ],
+  "healthcheck": { "tcp": 25577, "interval_sec": 30 },
+  "env_defaults": {
+    "MEMORY": "512M",
+    "TYPE": "VELOCITY"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "itzg/mc-proxy:latest",
+      "network_mode": "bridge",
+      "mounts": [{ "subpath": "server", "container": "/server" }],
+      "env": { "TYPE": "VELOCITY" }
+    },
+    "tier2_debian": {
+      "apt": ["openjdk-21-jre-headless", "curl", "jq"],
+      "install_cmd": "VER=$(curl -fsSL https://api.papermc.io/v2/projects/velocity | jq -r '.versions[-1]') && BLD=$(curl -fsSL \"https://api.papermc.io/v2/projects/velocity/versions/${VER}\" | jq -r '.builds[-1]') && JAR=$(curl -fsSL \"https://api.papermc.io/v2/projects/velocity/versions/${VER}/builds/${BLD}\" | jq -r '.downloads.application.name') && curl -fsSL -o velocity.jar \"https://api.papermc.io/v2/projects/velocity/versions/${VER}/builds/${BLD}/downloads/${JAR}\"",
+      "workdir": "/srv/phonecluster/velocity-proxy",
+      "start_cmd": "java -Xms256M -Xmx${MEMORY} -jar velocity.jar"
+    }
+  }
+}

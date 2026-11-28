@@ -1,0 +1,33 @@
+{
+  "name": "homeassistant",
+  "type": "app",
+  "description": "Home Assistant Smart Home Hub (Docker host network on Tier 3 or Python Core venv on Tier 2 Debian)",
+  "arch": "arm64",
+  "min_ram_mb": 1024,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "homeassistant",
+  "ports": [
+    { "proto": "tcp", "internal": 8123, "expose": 8123 }
+  ],
+  "healthcheck": { "tcp": 8123, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/home-assistant/home-assistant:stable",
+      "network_mode": "host",
+      "mounts": [{ "subpath": "config", "container": "/config" }],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["python3", "python3-venv", "python3-dev", "libffi-dev", "libssl-dev", "zlib1g-dev"],
+      "install_cmd": "python3 -m venv /srv/phonecluster/homeassistant/venv && /srv/phonecluster/homeassistant/venv/bin/pip install --upgrade pip wheel homeassistant",
+      "workdir": "/srv/phonecluster/homeassistant",
+      "start_cmd": "/srv/phonecluster/homeassistant/venv/bin/hass -c /srv/phonecluster/homeassistant/config"
+    }
+  }
+}

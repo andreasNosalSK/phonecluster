@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from typing import Any, Callable
 
+from .apps import AppManager
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
     build_auth_headers,
@@ -130,6 +131,8 @@ class JobSpec:
     workdir: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     force: bool = False
+    chroot: bool = False
+    chroot_path: str = ""
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -151,6 +154,10 @@ class JobSpec:
             payload["workdir"] = self.workdir
         if self.env:
             payload["env"] = self.env
+        if self.chroot:
+            payload["chroot"] = True
+            if self.chroot_path:
+                payload["chroot_path"] = self.chroot_path
         return payload
 
     @property
@@ -392,6 +399,7 @@ class MasterController:
         self.metrics_history = MetricsHistory(maxlen=60)
         self.gateway_port_override: int | None = None
         self.transport = TransportManager(self)
+        self.apps = AppManager(self)
 
     def _headers_for(
         self, node: NodeConfig, method: str = "GET", path: str = "/", body: bytes = b""
@@ -1344,6 +1352,8 @@ class MasterController:
                 workdir=raw_step.get("workdir") or None,
                 env=step_env,
                 force=bool(raw_step.get("force", False)),
+                chroot=bool(raw_step.get("chroot", False)),
+                chroot_path=str(raw_step.get("chroot_path") or ""),
             )
             outcomes = self.run_single(spec, target=target, workload_hint=workload_hint)
             primary = outcomes[0]
@@ -1643,7 +1653,9 @@ class MasterController:
     def cluster_summary(self, record_history: bool = True) -> dict[str, Any]:
         """Return an aggregate 'one PC' resource summary across all nodes."""
         snapshots = self.poll_health()
-        quarantined = self._quarantined_ids()
+        with self.config_lock:
+            quarantined = set(self.config.gateway.quarantined_nodes)
+            s_cfg = replace(self.config.safety)
         total_cores = 0
         cpu_weight_total = 0
         total_ram_mb = 0
@@ -1716,6 +1728,9 @@ class MasterController:
                     "error": snap.error,
                     "health": snap.health,
                     "transport": self.transport.compact_node_status(snap.node),
+                    "chroot_path": snap.node.chroot_path,
+                    "thermal_override": dict(snap.node.thermal_override),
+                    "effective_thermal": snap.node.effective_thermal_policy(s_cfg),
                 }
             )
 
@@ -1740,6 +1755,7 @@ class MasterController:
             safety_dict = {
                 "max_temp_c": s_cfg.max_temp_c,
                 "resume_temp_c": s_cfg.resume_temp_c,
+                "pause_running_at_c": s_cfg.pause_running_at_c,
                 "min_free_ram_mb": s_cfg.min_free_ram_mb,
                 "battery_low_pct": s_cfg.battery_low_pct,
                 "battery_high_pct": s_cfg.battery_high_pct,
@@ -2464,9 +2480,11 @@ class MasterController:
                     allowed_ips.append(rndis_m_ip)
                 if node.has_dual_plane():
                     need_lan_ip = True
+            eff_th = node.effective_thermal_policy(s)
             safety_dict = {
-                "max_temp_c": s.max_temp_c,
-                "resume_temp_c": s.resume_temp_c,
+                "max_temp_c": eff_th["block_temp_c"],
+                "resume_temp_c": eff_th["resume_temp_c"],
+                "pause_running_at_c": eff_th["pause_running_at_c"],
                 "min_free_ram_mb": s.min_free_ram_mb,
                 "battery_low_pct": s.battery_low_pct,
                 "battery_high_pct": s.battery_high_pct,
@@ -2544,6 +2562,80 @@ class MasterController:
         ok_count = sum(1 for r in results if r.get("ok"))
         persisted_count = sum(1 for r in results if r.get("ok") and r.get("persisted"))
         return {"ok_count": ok_count, "persisted_count": persisted_count, "total": len(results), "results": results}
+
+    def push_thermal_to_node(
+        self,
+        node: NodeConfig,
+        *,
+        block_temp_c: float | None = None,
+        resume_temp_c: float | None = None,
+        pause_running_at_c: float | None = None,
+        timeout_sec: float = 3.0,
+    ) -> dict[str, Any]:
+        """Push effective or explicit thermal thresholds live to one worker via `POST /config/thermal`."""
+        with self.config_lock:
+            eff = node.effective_thermal_policy(self.config.safety)
+        payload = {
+            "block_temp_c": eff["block_temp_c"] if block_temp_c is None else float(block_temp_c),
+            "resume_temp_c": eff["resume_temp_c"] if resume_temp_c is None else float(resume_temp_c),
+            "pause_running_at_c": eff["pause_running_at_c"] if pause_running_at_c is None else float(pause_running_at_c),
+        }
+        body = json.dumps(payload).encode("utf-8")
+        tried: set[tuple[str, int]] = set()
+        last_err = ""
+        for _attempt in range(2):
+            ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
+            if (ctl_host, ctl_port) in tried:
+                break
+            tried.add((ctl_host, ctl_port))
+            url = f"http://{format_host_port(ctl_host, ctl_port)}/config/thermal"
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers=self._headers_for(node, "POST", "/config/thermal", body),
+                method="POST",
+            )
+            try:
+                with _DIRECT_OPENER.open(req, timeout=timeout_sec) as resp:
+                    data = read_json_object_bounded(
+                        resp, _MAX_CTRL_RESP_BYTES, deadline_sec=max(1.0, float(timeout_sec))
+                    )
+                    self.transport.record_probe(node.id, ctl_plane, True)
+                    return {"node_id": node.id, "ok": True, **data}
+            except urllib.error.HTTPError as exc:
+                raw = _read_http_error_body(exc, 4096)[:200]
+                return {"node_id": node.id, "ok": False, "error": f"HTTP {exc.code}: {raw}"}
+            except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError, ValueError, OverflowError) as exc:
+                last_err = str(exc)
+                self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                next_h, next_p, _ = self.transport.control_endpoint(node)
+                if (next_h, next_p) in tried:
+                    break
+        return {"node_id": node.id, "ok": False, "error": last_err or "unreachable"}
+
+    def push_thermal_to_all(
+        self,
+        node_ids: list[str] | None = None,
+        timeout_sec: float = 3.0,
+    ) -> dict[str, Any]:
+        """Push effective thermal limits to online workers in parallel."""
+        with self.config_lock:
+            if node_ids is not None:
+                want = set(node_ids)
+                nodes = [n for n in self.config.nodes if n.id in want]
+            else:
+                quarantined = set(self.config.gateway.quarantined_nodes)
+                nodes = [n for n in self.config.nodes if n.id not in quarantined]
+        if not nodes:
+            return {"ok_count": 0, "total": 0, "results": []}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+            futs = {pool.submit(self.push_thermal_to_node, n, timeout_sec=timeout_sec): idx for idx, n in enumerate(nodes)}
+            ordered: list[dict[str, Any] | None] = [None] * len(nodes)
+            for fut in concurrent.futures.as_completed(futs):
+                ordered[futs[fut]] = fut.result()
+        results = [r for r in ordered if r is not None]
+        ok_count = sum(1 for r in results if r.get("ok"))
+        return {"ok_count": ok_count, "total": len(results), "results": results}
 
     def cancel_node_job(self, node_id: str, job_id: str) -> dict[str, Any]:
         """Cancel a running job on a specific node via its active control plane."""

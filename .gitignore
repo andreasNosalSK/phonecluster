@@ -6,6 +6,8 @@ logs/
 *.jsonl
 .venv/
 apks/
+apps/custom/*
+!apps/custom/.gitkeep
 # Local personal research notes / PDFs (remove these two lines if you want to publish them)
 instruction.txt
 *.pdf

@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,15 +18,18 @@ import time
 import urllib.parse
 import uuid
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .apps import MAX_PROFILE_BYTES
 from .bundled import bundled_script
 from .config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
     VALID_TRANSPORT_MODES,
+    IngressRouteConfig,
     config_revision,
     create_default_config,
     format_host_for_url,
@@ -35,13 +39,17 @@ from .config import (
     normalize_host,
     resolve_config_path,
     save_config,
+    validate_app_name,
+    validate_chroot_path,
     validate_host,
     validate_pool_name,
+    validate_thermal_policy,
 )
 from .dashboard import serve_dashboard
 from .discovery import discover_lan_nodes
 from .doctor import run_doctor
 from .gateway import GatewayManager, _rndis_master_host_for_node
+from .ingress import IngressManager
 from .master import JobOutcome, JobSpec, MasterController
 from .netguard import apply_security_profile, audit_cluster_network
 from .pairing import (
@@ -142,17 +150,26 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         for n in cfg.nodes:
             if n.role == "master" and n.host:
                 allowed_ips.add(n.host)
+    eff_th = node.effective_thermal_policy(cfg.safety)
+    node_safety = replace(
+        cfg.safety,
+        max_temp_c=eff_th["block_temp_c"],
+        resume_temp_c=eff_th["resume_temp_c"],
+        pause_running_at_c=eff_th["pause_running_at_c"],
+    )
     state = WorkerState(
         node_id=node.id,
         role=node.role,
         auth_token=cfg.token_for_node(node),
-        safety=cfg.safety,
+        safety=node_safety,
         max_concurrency=int(max_conc),
         workdir=workdir,
         allowed_client_ips=allowed_ips,
         require_signed_requests=bool(cfg.network.require_signed_requests),
         config_path=cfg_path,
         allowed_hosts={n.host for n in cfg.nodes if n.host},
+        chroot_path=node.chroot_path,
+        load_persisted_supervisor=True,
     )
     serve_worker(
         args.bind,
@@ -319,6 +336,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
             return 2
         script_name = sp.name
 
+    chroot_flag = bool(getattr(args, "chroot", False))
+    chroot_path_raw = str(getattr(args, "chroot_path", "") or "").strip()
+    if chroot_path_raw:
+        try:
+            chroot_path_raw = validate_chroot_path(chroot_path_raw)
+        except ValueError as exc:
+            print(f"Error: invalid --chroot-path: {exc}", file=sys.stderr)
+            return 2
+
     spec = JobSpec(
         index=0,
         job_id=f"run-{int(time.time())}-{uuid.uuid4().hex[:6]}",
@@ -330,6 +356,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout or cfg.default_job_timeout_sec,
         workdir=args.workdir,
         force=args.force,
+        chroot=chroot_flag,
+        chroot_path=chroot_path_raw,
     )
     tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
     outcomes = ctrl.run_single(
@@ -490,6 +518,62 @@ def _cmd_map(args: argparse.Namespace) -> int:
         print("No jobs to run.", file=sys.stderr)
         return 0
 
+    resume_flag = bool(getattr(args, "resume", False))
+    if resume_flag and not args.output_jsonl:
+        print("Error: --resume requires --output-jsonl <path>.", file=sys.stderr)
+        return 2
+
+    skipped_count = 0
+    if resume_flag and args.output_jsonl:
+        out_path_check = Path(args.output_jsonl)
+        if out_path_check.exists():
+            completed_indices: set[int] = set()
+            try:
+                with out_path_check.open("r", encoding="utf-8", errors="replace") as rf:
+                    for line in rf:
+                        s_line = line.strip()
+                        if not s_line:
+                            continue
+                        try:
+                            rec = json.loads(s_line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        idx_val = rec.get("index")
+                        if type(idx_val) is int:
+                            rec_ok = rec.get("ok") is True or (
+                                rec.get("returncode") == 0
+                                and not rec.get("error")
+                                and not rec.get("timed_out")
+                                and not rec.get("cancelled")
+                                and not rec.get("outcome_unknown")
+                            )
+                            if rec_ok:
+                                completed_indices.add(idx_val)
+            except OSError as exc:
+                print(f"Cannot read existing --output-jsonl for --resume ({out_path_check}): {exc}", file=sys.stderr)
+                return 2
+            orig_total = len(jobs)
+            jobs = [j for j in jobs if j.index not in completed_indices]
+            skipped_count = orig_total - len(jobs)
+            if not jobs:
+                print(f"All {orig_total} jobs in {out_path_check} already succeeded. Nothing to resume.")
+                return 0
+            if not args.quiet and skipped_count > 0:
+                print(f"Resuming batch from {out_path_check}: skipping {skipped_count} completed task(s), running {len(jobs)} remaining.")
+
+    chroot_flag = bool(getattr(args, "chroot", False))
+    chroot_path_raw = str(getattr(args, "chroot_path", "") or "").strip()
+    if chroot_path_raw:
+        try:
+            chroot_path_raw = validate_chroot_path(chroot_path_raw)
+        except ValueError as exc:
+            print(f"Error: invalid --chroot-path: {exc}", file=sys.stderr)
+            return 2
+    if chroot_flag:
+        jobs = [replace(j, chroot=True, chroot_path=chroot_path_raw) for j in jobs]
+
     tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
     t0 = time.monotonic()
 
@@ -499,9 +583,13 @@ def _cmd_map(args: argparse.Namespace) -> int:
             out_path = Path(args.output_jsonl)
             try:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                jsonl = files.enter_context(out_path.open("x", encoding="utf-8"))
+                mode = "a" if resume_flag else "x"
+                jsonl = files.enter_context(out_path.open(mode, encoding="utf-8"))
             except FileExistsError:
-                print(f"Batch output already exists: {out_path}. Choose a new --output-jsonl path.", file=sys.stderr)
+                print(
+                    f"Batch output already exists: {out_path}. Pass --resume to continue it or choose a new --output-jsonl path.",
+                    file=sys.stderr,
+                )
                 return 2
             except OSError as exc:
                 print(f"Cannot open batch output {out_path}: {exc}", file=sys.stderr)
@@ -1973,6 +2061,496 @@ def _cmd_update(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_kv_env_list(items: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            raise ValueError(f"Invalid --env entry '{raw}' (expected KEY=VALUE)")
+        k, v = raw.split("=", 1)
+        out[k.strip()] = v
+    return out
+
+
+def _cmd_apps(args: argparse.Namespace) -> int:
+    cfg_path = resolve_config_path(args.config)
+    action = getattr(args, "apps_action", None) or "list"
+
+    if action == "list":
+        from .apps import AppCatalog
+        profiles = AppCatalog().list_profiles()
+        if getattr(args, "json", False):
+            print(json.dumps({"profiles": profiles}, indent=2))
+            return 0
+        if not profiles:
+            print("No app or stack profiles found.")
+            return 0
+        rows: list[list[str]] = []
+        for p in profiles:
+            if p["type"] == "stack":
+                tiers_txt = "stack"
+                ram_txt = "-"
+                ports_txt = ", ".join(s["app"] for s in p.get("services") or [])
+            else:
+                tiers_txt = ",".join(f"T{t}" for t in p.get("preferred_tiers") or [])
+                ram_txt = f"{p.get('min_ram_mb', 0)}-{p.get('max_ram_mb', 0)} MB"
+                ports_txt = ", ".join(
+                    f"{pt['proto']}:{pt.get('expose') or pt['internal']}" for pt in (p.get("ports") or [])
+                ) or "-"
+            rows.append([
+                p["name"],
+                p["type"],
+                p.get("source", "builtin"),
+                tiers_txt,
+                ram_txt,
+                ports_txt[:40],
+                str(p.get("description") or "")[:44],
+            ])
+        print(_fmt_table(["NAME", "TYPE", "SOURCE", "TIERS", "RAM", "PORTS / SERVICES", "DESCRIPTION"], rows))
+        return 0
+
+    if action == "import":
+        from .apps import AppCatalog
+        src = Path(args.file)
+        if not src.is_file():
+            print(f"Error: profile file not found: {src}", file=sys.stderr)
+            return 2
+        raw_bytes = src.read_bytes()
+        if len(raw_bytes) > MAX_PROFILE_BYTES:
+            print(f"Error: profile JSON exceeds {MAX_PROFILE_BYTES // 1024} KB limit.", file=sys.stderr)
+            return 2
+        try:
+            raw_obj = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            print(f"Error: invalid JSON profile: {exc}", file=sys.stderr)
+            return 2
+        catalog = AppCatalog()
+        review = catalog.import_profile(raw_obj, overwrite=bool(args.overwrite), dry_run=True)
+        if not review.get("valid"):
+            if getattr(args, "json", False):
+                print(json.dumps(review, indent=2))
+            else:
+                print("Profile rejected by security validator:", file=sys.stderr)
+                for err in review.get("errors") or []:
+                    print(f"  - {err}", file=sys.stderr)
+            return 2
+
+        confirmed = bool(args.yes)
+        if not confirmed:
+            if not getattr(args, "json", False):
+                print(f"=== Security Review: {review['name']} (Risk: {str(review['risk_level']).upper()}) ===")
+                for w in review.get("warnings") or []:
+                    print(f"  WARN: {w}")
+                cmds = (review.get("summary") or {}).get("commands") or []
+                for c in cmds:
+                    print(f"  CMD : {c}")
+            if sys.stdin.isatty() and not getattr(args, "json", False):
+                try:
+                    ans = input("Approve and save this custom profile to apps/custom/? [y/N]: ").strip().lower()
+                    confirmed = ans in {"y", "yes"}
+                except (EOFError, KeyboardInterrupt):
+                    confirmed = False
+            else:
+                if getattr(args, "json", False):
+                    print(json.dumps(review, indent=2))
+                else:
+                    print("\nDry-run review complete. Re-run with `--yes` to confirm and save.")
+                return 0
+
+        if not confirmed:
+            print("Custom profile import cancelled.")
+            return 1
+        saved = catalog.import_profile(raw_obj, overwrite=bool(args.overwrite), dry_run=False)
+        if getattr(args, "json", False):
+            print(json.dumps(saved, indent=2))
+            return 0 if saved.get("saved") else 2
+        if not saved.get("saved"):
+            print("Could not save profile: " + "; ".join(saved.get("errors") or ["unknown error"]), file=sys.stderr)
+            return 2
+        print(f"Saved custom profile '{saved['name']}' to {saved['path']}.")
+        return 0
+
+    if action == "delete-profile":
+        from .apps import AppCatalog
+        try:
+            clean_name = validate_app_name(args.name)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        deleted = AppCatalog().delete_custom_profile(clean_name)
+        if getattr(args, "json", False):
+            print(json.dumps({"deleted": deleted, "name": clean_name}, indent=2))
+        elif deleted:
+            print(f"Deleted custom profile '{clean_name}'.")
+        else:
+            print(f"Custom profile '{clean_name}' not found in apps/custom/.", file=sys.stderr)
+        return 0 if deleted else 1
+
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+
+    if action == "ps":
+        svcs = ctrl.apps.list_deployed()
+        if getattr(args, "json", False):
+            print(json.dumps({"services": svcs}, indent=2))
+            return 0
+        if not svcs:
+            print("No supervised services deployed across online nodes.")
+            return 0
+        rows = []
+        for s in svcs:
+            ports_s = ", ".join(
+                f"{p.get('proto', 'tcp')}:{p.get('expose') or p.get('internal')}"
+                for p in (s.get("ports") or [])
+                if isinstance(p, dict)
+            ) or "-"
+            rows.append([
+                str(s.get("name", "?")),
+                str(s.get("node_id", "?")),
+                str(s.get("adapter", "-")),
+                str(s.get("status", "unknown")).upper(),
+                str(s.get("restarts", 0)),
+                f"{int(s.get('uptime_sec', 0))}s",
+                ports_s,
+                "yes" if s.get("thermal_pausable") else "no",
+            ])
+        print(_fmt_table(["SERVICE", "NODE", "ADAPTER", "STATUS", "RESTARTS", "UPTIME", "PORTS", "TH-PAUSE"], rows))
+        return 0
+
+    if action == "deploy":
+        try:
+            env_map = _parse_kv_env_list(args.env)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        ingress_mgr = IngressManager(ctrl) if not args.no_expose else None
+        try:
+            res = ctrl.apps.deploy(
+                args.name,
+                target_node=args.node or None,
+                target_tier=args.tier,
+                env_overrides=env_map,
+                expose=not args.no_expose,
+                ingress_manager=ingress_mgr,
+                save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+                start_ingress_listener=False,
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if res.get("type") == "stack":
+            for sr in res.get("services") or []:
+                st = "OK" if sr.get("ok") else f"FAIL: {sr.get('error')}"
+                print(f"  [{sr.get('name')}] -> {sr.get('node_id', '?')} ({sr.get('adapter', '-')}) : {st}")
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"Deploy failed for '{args.name}': {res.get('error')}", file=sys.stderr)
+            return 1
+        print(f"Deployed '{res['name']}' on {res['node_id']} via {res['adapter']} ({res.get('placement_reason', '')}).")
+        for rt in res.get("ingress_routes") or []:
+            print(
+                f"  Ingress saved: {str(rt['proto']).upper()} :{rt['listen_port']} -> "
+                f"{rt['target_node']}:{rt['target_port']} (active in `pc dashboard` or `pc ingress serve`)"
+            )
+        for w in res.get("warnings") or []:
+            print(f"  WARN: {w}", file=sys.stderr)
+        return 0
+
+    if action in {"start", "stop", "restart", "remove"}:
+        ingress_mgr = IngressManager(ctrl) if action == "remove" else None
+        try:
+            res = ctrl.apps.service_action(
+                args.name,
+                action,
+                node_id=args.node or None,
+                purge_data=bool(getattr(args, "purge_data", False)),
+                ingress_manager=ingress_mgr,
+                save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        elif res.get("ok"):
+            print(f"Action '{action}' succeeded for '{args.name}' on {res.get('node_id')}.")
+        else:
+            print(f"Action '{action}' failed for '{args.name}': {res.get('error')}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if action == "logs":
+        try:
+            res = ctrl.apps.service_logs(args.name, node_id=args.node or None, tail=int(args.tail))
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"Could not fetch logs for '{args.name}': {res.get('error')}", file=sys.stderr)
+            return 1
+        print(res.get("logs") or "(no log output yet)", end="" if str(res.get("logs") or "").endswith("\n") else "\n")
+        return 0
+
+    print(f"Unknown apps action: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_expose(args: argparse.Namespace) -> int:
+    cfg_path = resolve_config_path(args.config)
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    raw_target = str(args.target or "").strip()
+    if ":" not in raw_target:
+        print("Error: target must be formatted as <node_id>:<target_port> (e.g. node1:25565).", file=sys.stderr)
+        return 2
+    node_id, port_str = raw_target.rsplit(":", 1)
+    try:
+        target_port = int(port_str)
+        route = IngressRouteConfig(
+            listen_port=int(args.listen_port),
+            target_node=node_id.strip(),
+            target_port=target_port,
+            proto=str(args.proto or "tcp").lower(),
+            bind_host=str(args.bind or "0.0.0.0").strip(),
+            app_name=str(args.app or "").strip(),
+            max_connections=int(args.max_conn),
+            max_sessions=int(args.max_sessions),
+            idle_timeout_sec=float(args.idle_timeout),
+            enabled=True,
+        )
+    except (ValueError, TypeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    mgr = IngressManager(ctrl)
+    try:
+        info = mgr.expose(
+            route,
+            start_listener=bool(args.serve),
+            save_fn=lambda: save_config(ctrl.config, cfg_path),
+        )
+    except (KeyError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "json", False) and not args.serve:
+        print(json.dumps(info, indent=2))
+        return 0
+    print(
+        f"Exposed {str(info['proto']).upper()} {info['bind_host']}:{info['listen_port']} -> "
+        f"{info['target_node']} ({info['target_host']}:{info['target_port']})"
+    )
+    if args.serve:
+        print("Master Ingress listener running in foreground. Press Ctrl+C to stop.")
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            print("\nStopping Master Ingress listener...")
+        finally:
+            mgr.stop_all()
+    else:
+        print("Saved route to cluster.json. Keep `pc dashboard` or `pc ingress serve` running on Master to forward traffic.")
+    return 0
+
+
+def _cmd_unexpose(args: argparse.Namespace) -> int:
+    cfg_path = resolve_config_path(args.config)
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    mgr = IngressManager(ctrl)
+    removed = mgr.unexpose(
+        int(args.listen_port),
+        proto=str(args.proto or "tcp").lower(),
+        save_fn=lambda: save_config(ctrl.config, cfg_path),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps({"removed": removed, "listen_port": int(args.listen_port), "proto": args.proto}, indent=2))
+        return 0 if removed else 1
+    if removed:
+        print(f"Removed ingress route {str(args.proto).upper()}:{args.listen_port} from {cfg_path}.")
+        return 0
+    print(f"No ingress route found for {str(args.proto).upper()}:{args.listen_port}.", file=sys.stderr)
+    return 1
+
+
+def _cmd_ingress(args: argparse.Namespace) -> int:
+    cfg_path = resolve_config_path(args.config)
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = str(getattr(args, "action", "list") or "list").lower()
+    mgr = IngressManager(ctrl)
+
+    if action == "serve":
+        mgr.start_configured_routes()
+        routes = mgr.list_routes()
+        if not routes:
+            print("No configured ingress routes in cluster.json. Add one with `pc expose <port> <node>:<port>`.")
+        else:
+            for r in routes:
+                st = "ACTIVE" if r.get("running") else f"ERR ({r.get('last_error') or 'stopped'})"
+                print(
+                    f"  {str(r['proto']).upper():3s} {r['bind_host']}:{r['listen_port']} -> "
+                    f"{r['target_node']} ({r['target_host']}:{r['target_port']}) [{st}]"
+                )
+        print("Master Dynamic TCP/UDP Ingress Router running. Press Ctrl+C to stop.")
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            print("\nStopping Master Ingress Router...")
+        finally:
+            mgr.stop_all()
+        return 0
+
+    routes = mgr.list_routes()
+    if getattr(args, "json", False):
+        print(json.dumps({"routes": routes}, indent=2))
+        return 0
+    if not routes:
+        print("No ingress routes configured. Expose an app with: pc expose 25565 node1:25565 --proto tcp")
+        return 0
+    rows = [
+        [
+            str(r["proto"]).upper(),
+            f"{r['bind_host']}:{r['listen_port']}",
+            f"{r['target_node']} ({r['target_host'] or '?'}:{r['target_port']})",
+            r["app_name"] or "-",
+            f"conn={r['max_connections']} sess={r['max_sessions']} idle={r['idle_timeout_sec']}s",
+            "ON" if r["enabled"] else "OFF",
+        ]
+        for r in routes
+    ]
+    print(_fmt_table(["PROTO", "MASTER LISTEN", "CLUSTER TARGET", "APP", "LIMITS", "ENABLED"], rows))
+    return 0
+
+
+def _cmd_thermal(args: argparse.Namespace) -> int:
+    cfg_path = resolve_config_path(args.config)
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "thermal_action", None) or "status"
+
+    if action == "status":
+        summary = ctrl.cluster_summary(record_history=False)
+        safety = summary.get("safety") or {}
+        warning = ""
+        if float(safety.get("max_temp_c", 40.0)) > 45.0 or float(safety.get("pause_running_at_c", 45.0)) > 50.0:
+            warning = "Li-Po safety warning: thresholds above 45°C block / 50°C pause accelerate battery swelling."
+        out = {
+            "cluster_safety": safety,
+            "lipo_warning": warning,
+            "nodes": [
+                {
+                    "id": n["id"],
+                    "online": n["online"],
+                    "temp_c": (n.get("health") or {}).get("temp_c"),
+                    "overheated": bool((n.get("health") or {}).get("overheated")),
+                    "thermal_override": n.get("thermal_override") or {},
+                    "effective_thermal": n.get("effective_thermal") or {},
+                    "worker_reported_limits": (n.get("health") or {}).get("thermal_limits") or {},
+                }
+                for n in summary.get("nodes") or []
+            ],
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2))
+            return 0
+        print(
+            f"Cluster Thermal Gate: Block >= {safety.get('max_temp_c')}C · "
+            f"Resume <= {safety.get('resume_temp_c')}C · "
+            f"Auto-Pause Heavy Apps >= {safety.get('pause_running_at_c')}C"
+        )
+        if warning:
+            print(f"  WARNING: {warning}")
+        print()
+        rows = []
+        for nd in out["nodes"]:
+            eff = nd["effective_thermal"]
+            t_val = f"{nd['temp_c']}C" if nd["temp_c"] is not None else "N/A"
+            ov = "CUSTOM" if nd["thermal_override"] else "cluster"
+            rows.append([
+                nd["id"],
+                "ONLINE" if nd["online"] else "OFFLINE",
+                t_val,
+                "HOT" if nd["overheated"] else "OK",
+                f"{eff.get('block_temp_c')}C / {eff.get('resume_temp_c')}C / {eff.get('pause_running_at_c')}C",
+                ov,
+            ])
+        print(_fmt_table(["NODE", "STATE", "LIVE TEMP", "GATE", "BLOCK / RESUME / PAUSE", "POLICY"], rows))
+        return 0
+
+    if action == "set":
+        nid = str(getattr(args, "node", "") or "").strip()
+        try:
+            with ctrl.config_lock:
+                if nid:
+                    node = ctrl.config.get_node(nid)
+                    if getattr(args, "clear_override", False):
+                        node.thermal_override = {}
+                        eff = node.effective_thermal_policy(ctrl.config.safety)
+                        clean_pol, lipo_warn = validate_thermal_policy(
+                            eff["block_temp_c"], eff["resume_temp_c"], eff["pause_running_at_c"]
+                        )
+                    else:
+                        cur = node.effective_thermal_policy(ctrl.config.safety)
+                        blk = cur["block_temp_c"] if args.block is None else float(args.block)
+                        res_t = cur["resume_temp_c"] if args.resume is None else float(args.resume)
+                        pau = cur["pause_running_at_c"] if args.pause_running is None else float(args.pause_running)
+                        clean_pol, lipo_warn = validate_thermal_policy(blk, res_t, pau)
+                        node.thermal_override = {
+                            "block_temp_c": clean_pol["block_temp_c"],
+                            "resume_temp_c": clean_pol["resume_temp_c"],
+                            "pause_running_at_c": clean_pol["pause_running_at_c"],
+                        }
+                    save_config(ctrl.config, cfg_path)
+                    push_res = (
+                        {"ok_count": 0, "total": 0, "results": []}
+                        if args.no_push
+                        else ctrl.push_thermal_to_all(node_ids=[node.id])
+                    )
+                else:
+                    s = ctrl.config.safety
+                    blk = s.max_temp_c if args.block is None else float(args.block)
+                    res_t = s.resume_temp_c if args.resume is None else float(args.resume)
+                    pau = s.pause_running_at_c if args.pause_running is None else float(args.pause_running)
+                    clean_pol, lipo_warn = validate_thermal_policy(blk, res_t, pau)
+                    s.max_temp_c = clean_pol["block_temp_c"]
+                    s.resume_temp_c = clean_pol["resume_temp_c"]
+                    s.pause_running_at_c = clean_pol["pause_running_at_c"]
+                    save_config(ctrl.config, cfg_path)
+                    push_res = (
+                        {"ok_count": 0, "total": 0, "results": []}
+                        if args.no_push
+                        else ctrl.push_thermal_to_all()
+                    )
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        out = {"scope": nid or "cluster", "policy": clean_pol, "warning": lipo_warn, "push": push_res}
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2))
+            return 0
+        print(
+            f"Saved thermal policy ({nid or 'cluster'}): "
+            f"block={clean_pol['block_temp_c']}C, resume={clean_pol['resume_temp_c']}C, "
+            f"pause_running={clean_pol['pause_running_at_c']}C."
+        )
+        if lipo_warn:
+            print(f"  WARNING: {lipo_warn}", file=sys.stderr)
+        if not args.no_push:
+            print(f"Live sync pushed to {push_res['ok_count']}/{push_res['total']} worker(s).")
+        return 0
+
+    print(f"Unknown thermal action: {action}", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="phonecluster",
@@ -2197,6 +2775,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--tags", default=None, help="Comma-separated node tags filter")
     p_run.add_argument("--timeout", type=float, default=0, help="Job timeout in seconds")
     p_run.add_argument("--workdir", default=None, help="Remote working directory")
+    p_run.add_argument("--chroot", action="store_true", help="Execute command inside the node's Tier 2 Debian 13 chroot")
+    p_run.add_argument("--chroot-path", default="", help="Override chroot root path (e.g. /data/local/linux/debian13)")
     p_run.add_argument("--force", action="store_true", help="Bypass thermal/RAM gate")
     p_run.add_argument("--retry-unknown", action="store_true", help="Allow failover after a lost result for work safe to repeat")
     p_run.add_argument("--json", action="store_true", help="Output raw JSON")
@@ -2227,11 +2807,95 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--tags", default=None, help="Comma-separated node tags filter")
     p_map.add_argument("--timeout", type=float, default=0, help="Per-job timeout in seconds")
     p_map.add_argument("--workdir", default=None, help="Remote working directory")
+    p_map.add_argument("--chroot", action="store_true", help="Execute batch tasks inside each node's Tier 2 Debian chroot")
+    p_map.add_argument("--chroot-path", default="", help="Override chroot root path for --chroot")
     p_map.add_argument("--force", action="store_true", help="Bypass thermal/RAM gate")
-    p_map.add_argument("--output-jsonl", default=None, help="Write and flush results in completion order to a new file")
+    p_map.add_argument("--output-jsonl", default=None, help="Write and flush results in completion order to a JSONL file")
+    p_map.add_argument("--resume", action="store_true", help="Resume an interrupted --output-jsonl batch, skipping succeeded indices")
     p_map.add_argument("-q", "--quiet", action="store_true", help="Suppress per-job progress lines")
     p_map.add_argument("command", nargs="*", help="Shell command (used with --repeat)")
     p_map.set_defaults(func=_cmd_map)
+
+    # apps (Unified Cross-Tier App Lifecycle Manager & Custom Profile Import)
+    p_apps = sub.add_parser("apps", help="Deploy, supervise, inspect, and import cross-tier apps & stacks")
+    apps_sub = p_apps.add_subparsers(dest="apps_action")
+    p_apps_list = apps_sub.add_parser("list", help="List built-in and custom app/stack profiles")
+    p_apps_list.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_ps = apps_sub.add_parser("ps", help="Show deployed supervised services across all nodes")
+    p_apps_ps.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_dep = apps_sub.add_parser("deploy", help="Deploy an app or stack with smart RAM/thermal placement")
+    p_apps_dep.add_argument("name", help="App or stack profile name (from `pc apps list`)")
+    p_apps_dep.add_argument("--node", default="", help="Optional target node ID override")
+    p_apps_dep.add_argument("--tier", type=int, choices=[1, 2, 3], default=None, help="Optional target tier override")
+    p_apps_dep.add_argument("--env", action="append", default=[], help="Environment override KEY=VALUE (repeatable)")
+    p_apps_dep.add_argument("--no-expose", action="store_true", help="Skip auto-registering Master Ingress ports")
+    p_apps_dep.add_argument("--json", action="store_true", help="Output raw JSON")
+    for act_name, act_help in (
+        ("start", "Start a deployed supervised service"),
+        ("stop", "Stop a deployed supervised service"),
+        ("restart", "Restart a deployed supervised service"),
+        ("remove", "Remove a deployed supervised service"),
+    ):
+        p_act = apps_sub.add_parser(act_name, help=act_help)
+        p_act.add_argument("name", help="Service name")
+        p_act.add_argument("--node", default="", help="Optional node ID if deployed on multiple nodes")
+        if act_name == "remove":
+            p_act.add_argument("--purge-data", action="store_true", help="Also remove persistent data directory")
+        p_act.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_logs = apps_sub.add_parser("logs", help="View bounded rolling logs for a supervised service")
+    p_apps_logs.add_argument("name", help="Service name")
+    p_apps_logs.add_argument("--node", default="", help="Optional node ID")
+    p_apps_logs.add_argument("--tail", type=int, default=200, help="Lines to tail (1..1000, default 200)")
+    p_apps_logs.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_imp = apps_sub.add_parser("import", help="Import a custom JSON app/stack profile with 2-step security review")
+    p_apps_imp.add_argument("file", help="Path to custom profile JSON (max 64 KB)")
+    p_apps_imp.add_argument("--yes", action="store_true", help="Approve security review and save to apps/custom/")
+    p_apps_imp.add_argument("--overwrite", action="store_true", help="Overwrite an existing custom profile")
+    p_apps_imp.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_del = apps_sub.add_parser("delete-profile", help="Delete a user-imported custom profile from apps/custom/")
+    p_apps_del.add_argument("name", help="Custom profile name")
+    p_apps_del.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps.set_defaults(func=_cmd_apps)
+
+    # expose / unexpose / ingress (Zero-Pip Master Dynamic TCP & UDP Ingress Router)
+    p_exp = sub.add_parser("expose", help="Expose a cluster node TCP/UDP port via Master Ingress (SSRF-guarded)")
+    p_exp.add_argument("listen_port", type=int, help="Master port to listen on (1..65535, non-reserved)")
+    p_exp.add_argument("target", help="Cluster target as <node_id>:<target_port> (e.g. node1:25565)")
+    p_exp.add_argument("--proto", choices=["tcp", "udp"], default="tcp", help="Protocol: tcp (default) or udp")
+    p_exp.add_argument("--bind", default="0.0.0.0", help="Master bind address (default: 0.0.0.0)")
+    p_exp.add_argument("--app", default="", help="Optional app name label")
+    p_exp.add_argument("--max-conn", type=int, default=128, help="Max concurrent TCP connections (default: 128)")
+    p_exp.add_argument("--max-sessions", type=int, default=256, help="Max concurrent UDP sessions (default: 256)")
+    p_exp.add_argument("--idle-timeout", type=float, default=60.0, help="Idle timeout in seconds (default: 60)")
+    p_exp.add_argument("--serve", action="store_true", help="Run listener in foreground immediately after saving")
+    p_exp.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_exp.set_defaults(func=_cmd_expose)
+
+    p_unexp = sub.add_parser("unexpose", help="Remove a Master Ingress route")
+    p_unexp.add_argument("listen_port", type=int, help="Master listen port to remove")
+    p_unexp.add_argument("--proto", choices=["tcp", "udp"], default="tcp", help="Protocol: tcp (default) or udp")
+    p_unexp.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_unexp.set_defaults(func=_cmd_unexpose)
+
+    p_ing = sub.add_parser("ingress", help="List or serve Master Dynamic TCP & UDP Ingress routes")
+    p_ing.add_argument("action", nargs="?", default="list", choices=["list", "serve"], help="list (default) or serve")
+    p_ing.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ing.set_defaults(func=_cmd_ingress)
+
+    # thermal (Cluster + Per-Node Thermal Gate & Heavy-App Auto-Pause Controls)
+    p_th = sub.add_parser("thermal", help="Inspect or configure cluster & per-node thermal gates and auto-pause limits")
+    th_sub = p_th.add_subparsers(dest="thermal_action")
+    p_th_st = th_sub.add_parser("status", help="Show live temperatures, thermal gates, and per-node overrides")
+    p_th_st.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_th_set = th_sub.add_parser("set", help="Update cluster or per-node thermal thresholds and sync live to workers")
+    p_th_set.add_argument("--node", default="", help="Optional single node ID for a per-node override (omit for cluster default)")
+    p_th_set.add_argument("--block", type=float, default=None, help="Block new jobs at this temperature (°C)")
+    p_th_set.add_argument("--resume", type=float, default=None, help="Resume scheduling/apps at this temperature (°C, <= block - 1)")
+    p_th_set.add_argument("--pause-running", type=float, default=None, help="Auto-pause heavy apps at this temperature (°C, >= block)")
+    p_th_set.add_argument("--clear-override", action="store_true", help="Clear per-node override and inherit cluster default")
+    p_th_set.add_argument("--no-push", action="store_true", help="Save to cluster.json without live HTTP sync to workers")
+    p_th_set.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_th.set_defaults(func=_cmd_thermal)
 
     # distcc-env
     p_distcc = sub.add_parser("distcc-env", help="Print `export DISTCC_HOSTS=...` for healthy distccd phones")
@@ -2388,7 +3052,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     subcmd = getattr(args, "subcommand", None)
-    _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway"})
+    _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway", "ingress"})
     if not subcmd:
         if sys.stdin.isatty():
             return run_interactive_menu(args.config)
