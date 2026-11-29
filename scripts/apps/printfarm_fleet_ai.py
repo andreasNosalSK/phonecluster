@@ -406,7 +406,11 @@ class PrintFarmFleetAI:
         restock_interval_g: float = 1000.0,
         data_dir: Path | None = None,
         http_client_fn: Callable[[str, str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
+        mqtt_username: str = "",
+        mqtt_password: str = "",
     ) -> None:
+        self.mqtt_username = str(mqtt_username or "").strip()
+        self.mqtt_password = str(mqtt_password or "")
         self.camera_url = camera_url.strip()
         self.moonraker_url = moonraker_url.strip().rstrip("/")
         self.octoprint_url = octoprint_url.strip().rstrip("/")
@@ -559,6 +563,11 @@ class PrintFarmFleetAI:
                         self.mqtt_host,
                         "-p",
                         str(self.mqtt_port),
+                        *(
+                            ["-u", self.mqtt_username, "-P", self.mqtt_password]
+                            if self.mqtt_username and self.mqtt_password
+                            else []
+                        ),
                         "-t",
                         "printfarm/ai/alert",
                         "-s",
@@ -1201,6 +1210,8 @@ def main() -> None:
         octoprint_api_key=os.environ.get("OCTOPRINT_API_KEY", ""),
         mqtt_host=os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", ""),
         mqtt_port=int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT", "1883")),
+        mqtt_username=os.environ.get("MQTT_USERNAME") or os.environ.get("PHONECLUSTER_MQTT_USERNAME", ""),
+        mqtt_password=os.environ.get("MQTT_PASSWORD") or os.environ.get("PHONECLUSTER_MQTT_PASSWORD", ""),
         model_path=os.environ.get("MODEL_PATH", ""),
         auto_pause=os.environ.get("AUTO_PAUSE", "FALSE").strip().upper() in {"1", "TRUE", "YES"},
         streak_threshold=int(os.environ.get("FAILURE_STREAK_THRESHOLD", "3")),

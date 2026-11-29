@@ -117,7 +117,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `POST /api/network/profile` | Bearer | Apply a 1-click security profile (`standard`, `airgap_workers`, or `lockdown`) |
 | `POST /api/network/hardening` | Bearer | Configure `dashboard_require_auth`, `enforce_worker_source_ip`, `lan_subnet`, and `adguard_url` |
 | `POST /api/jobs/cancel` | Bearer | Cancel a running job on a specific `node_id` |
-| `POST /api/workloads/action` | Bearer | Start/stop `distcc` or `llama-rpc` across all ready phones |
+| `POST /api/workloads/action` | Bearer | Start/stop `distcc` or `llama-rpc` across all ready phones (RPC workers bind `127.0.0.1` behind a guard that admits only cluster nodes and `network.llama_rpc_clients`) |
 | `POST /api/nodes/add` | Bearer | Add a discovered or manual worker phone (with optional `tier` & `pool`) into `config/cluster.json` |
 | `POST /api/nodes/update` | Bearer | Update a phone's `tier` (`0..3`), `pool`, `max_concurrency`, `weight`, `notes`, or Dual-Plane `usb_host`/`wifi_host`/ports in `config/cluster.json` |
 | `POST /api/nodes/remove` | Bearer | Remove a worker phone from `config/cluster.json` (Master protected) |
@@ -138,6 +138,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `GET /api/apps/deployed` | Bearer | Aggregate deployed supervised services across all online cluster nodes |
 | `GET /api/apps/logs` | Bearer | Fetch bounded rolling logs for a deployed service (`?name=<app>&node_id=<id>&tail=200`) |
 | `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure |
+| `POST /api/apps/credentials` | Bearer | Show the generated logins (`{"name": "<app or stack>"}`) derived from the Master-only `app_secret_key`, e.g. the MQTT password; never included in the unauthenticated `GET` endpoints |
 | `POST /api/apps/action` | Bearer | `start`, `stop`, `restart`, or `remove` a deployed supervised service (cleans up Ingress routes on `remove`) |
 | `POST /api/apps/import` | Bearer | 2-step security review (`dry_run: true` → `dry_run: false`) custom profile import into `apps/custom/` (64 KB body cap) |
 | `POST /api/apps/profile/delete` | Bearer | Delete a custom profile from `apps/custom/` |

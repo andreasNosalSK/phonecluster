@@ -19,7 +19,7 @@
   "healthcheck": { "tcp": 8443, "interval_sec": 30 },
   "env_defaults": {
     "TZ": "UTC",
-    "PASSWORD": "change-me-phonecluster"
+    "PASSWORD": "{{secret:code-server}}"
   },
   "adapters": {
     "tier3_docker": {

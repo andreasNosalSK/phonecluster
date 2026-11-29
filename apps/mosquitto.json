@@ -4,8 +4,8 @@
   "mode": "service",
   "category": "homelab",
   "tags": ["mqtt", "mosquitto-mqtt", "iot", "printfarm", "homelab"],
-  "hardware_notes": "Ultra-lightweight (<32 MB RAM); runs effortlessly on any Tier 1/2/3 phone.",
-  "description": "Eclipse Mosquitto Lightweight MQTT Message Broker (Tier 3 Docker, Tier 2 Debian, or Tier 1 Termux)",
+  "hardware_notes": "Ultra-lightweight (<32 MB RAM); runs effortlessly on any Tier 1/2/3 phone. Clients log in with the generated MQTT credentials (`pc apps credentials mosquitto`); without them the broker only accepts local clients.",
+  "description": "Eclipse Mosquitto MQTT Message Broker with password auth (Tier 3 Docker, Tier 2 Debian, or Tier 1 Termux)",
   "arch": "arm64",
   "min_ram_mb": 128,
   "max_ram_mb": 256,
@@ -17,31 +17,33 @@
     { "proto": "tcp", "internal": 1883, "expose": 1883 }
   ],
   "healthcheck": { "tcp": 1883, "interval_sec": 20 },
-  "env_defaults": {},
+  "env_defaults": {
+    "MQTT_USERNAME": "phonecluster",
+    "MQTT_PASSWORD": "{{secret:mqtt}}"
+  },
   "adapters": {
     "tier3_docker": {
       "image": "eclipse-mosquitto:2",
       "network_mode": "bridge",
+      "install_script": "scripts/apps/mosquitto_start.sh",
       "mounts": [
         { "subpath": "config", "container": "/mosquitto/config" },
         { "subpath": "data", "container": "/mosquitto/data" },
         { "subpath": "log", "container": "/mosquitto/log" }
       ],
-      "command": [
-        "sh",
-        "-c",
-        "mkdir -p /mosquitto/config /mosquitto/data /mosquitto/log && ([ -f /mosquitto/config/mosquitto.conf ] || printf 'listener 1883 0.0.0.0\\nallow_anonymous true\\npersistence true\\npersistence_location /mosquitto/data/\\n' > /mosquitto/config/mosquitto.conf) && exec mosquitto -c /mosquitto/config/mosquitto.conf"
-      ],
+      "command": ["sh", "/mosquitto/config/mosquitto_start.sh", "/mosquitto/config", "/mosquitto/data"],
       "env": {}
     },
     "tier2_debian": {
       "apt": ["mosquitto"],
+      "install_script": "scripts/apps/mosquitto_start.sh",
       "workdir": "/srv/phonecluster/mosquitto",
-      "start_cmd": "([ -f /srv/phonecluster/mosquitto/mosquitto.conf ] || printf 'listener 1883 0.0.0.0\\nallow_anonymous true\\n' > /srv/phonecluster/mosquitto/mosquitto.conf) && exec mosquitto -c /srv/phonecluster/mosquitto/mosquitto.conf -v"
+      "start_cmd": "exec sh /srv/phonecluster/mosquitto/mosquitto_start.sh /srv/phonecluster/mosquitto \"\" -v"
     },
     "tier1_termux": {
       "pkg": ["mosquitto"],
-      "start_cmd": "([ -f ./mosquitto.conf ] || printf 'listener 1883 0.0.0.0\\nallow_anonymous true\\n' > ./mosquitto.conf) && exec mosquitto -c ./mosquitto.conf -v"
+      "install_script": "scripts/apps/mosquitto_start.sh",
+      "start_cmd": "exec sh ./mosquitto_start.sh . \"\" -v"
     }
   }
 }

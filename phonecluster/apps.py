@@ -25,6 +25,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .appsecrets import (
+    describe_app_credentials,
+    generate_app_secret_key,
+    resolve_secret_refs,
+)
 from .auth import build_direct_opener, read_json_object_bounded, safe_json_dumps
 from .config import (
     IngressRouteConfig,
@@ -899,6 +904,12 @@ class AppManager:
         adapter_env = ad_cfg.get("env") if isinstance(ad_cfg.get("env"), dict) else {}
         # Strict env precedence: services_env < env_defaults < adapter_cfg.env < user env_overrides < Network Guard proxy_env
         combined_env = {**services_env, **profile.get("env_defaults", {}), **adapter_env, **clean_env_ov}
+        # Replace `{{secret:<label>}}` placeholders (and legacy public defaults) with per-cluster credentials
+        combined_env, generated_secret_keys = resolve_secret_refs(
+            profile["name"],
+            combined_env,
+            lambda: self.ensure_app_secret_key(save_config_fn),
+        )
         if proxy_env:
             combined_env = {k: v for k, v in combined_env.items() if k.upper() not in _GATEWAY_RESERVED_ENV_KEYS}
             combined_env.update(proxy_env)
@@ -954,7 +965,7 @@ class AppManager:
                 except Exception as exc:
                     expose_warnings.append(f"Could not auto-expose {route.proto.upper()}:{route.listen_port}: {exc}")
 
-        return {
+        result = {
             "ok": True,
             "type": "app",
             "name": profile["name"],
@@ -964,6 +975,72 @@ class AppManager:
             "service": resp.get("service"),
             "ingress_routes": exposed_routes,
             "warnings": expose_warnings,
+        }
+        if generated_secret_keys:
+            result["generated_secrets"] = generated_secret_keys
+            result["credentials_hint"] = (
+                f"Generated credentials for {', '.join(generated_secret_keys)}. "
+                f"Show them with `pc apps credentials {profile['name']}` on the Master "
+                "or the Login button in Apps & Stacks."
+            )
+        return result
+
+    def ensure_app_secret_key(self, save_config_fn: Any | None = None) -> str:
+        """Return the Master-only app credential key, generating and persisting it on first use."""
+        with self.controller.config_lock:
+            existing = self.controller.config.app_secret_key
+            if existing:
+                return existing
+            new_key = generate_app_secret_key()
+            self.controller.config.app_secret_key = new_key
+        if save_config_fn is None:
+            LOG.warning("Generated app_secret_key without a save callback; it is kept in memory only")
+            return new_key
+        try:
+            save_config_fn()
+        except Exception as exc:
+            with self.controller.config_lock:
+                if self.controller.config.app_secret_key == new_key:
+                    self.controller.config.app_secret_key = ""
+            raise ValueError(
+                "Could not save the generated app_secret_key to cluster.json, so the deploy was stopped "
+                f"before any app received credentials ({exc}). Reload the config and retry."
+            ) from exc
+        return new_key
+
+    def get_credentials(self, name: str) -> dict[str, Any]:
+        """Return generated credentials for an app (or every app in a stack) without deploying anything."""
+        profile = self.catalog.get_profile(name)
+        with self.controller.config_lock:
+            key = self.controller.config.app_secret_key
+        apps: list[dict[str, Any]] = []
+        members = (
+            [self.catalog.get_profile(step["app"]) for step in profile["services"]]
+            if profile["type"] == "stack"
+            else [profile]
+        )
+        seen: set[str] = set()
+        for member in members:
+            if member["name"] in seen or member["type"] != "app":
+                continue
+            seen.add(member["name"])
+            creds = describe_app_credentials(member, key) if key else {}
+            if creds:
+                apps.append({"name": member["name"], "credentials": creds})
+        return {
+            "name": profile["name"],
+            "type": profile["type"],
+            "key_generated": bool(key),
+            "apps": apps,
+            "note": (
+                "Values set with --env / env overrides at deploy time replace these generated defaults."
+                if apps
+                else (
+                    "No generated credentials yet: deploy the app first."
+                    if not key
+                    else "This profile does not use generated credentials."
+                )
+            ),
         }
 
     def _find_service_node(self, app_name: str, node_id: str | None = None) -> NodeConfig:

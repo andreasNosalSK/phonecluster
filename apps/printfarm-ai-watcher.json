@@ -24,6 +24,8 @@
     "MOONRAKER_URL": "",
     "OCTOPRINT_URL": "",
     "MQTT_HOST": "",
+    "MQTT_USERNAME": "phonecluster",
+    "MQTT_PASSWORD": "{{secret:mqtt}}",
     "AIR_QUALITY_HUB_URL": "",
     "AI_SUPERVISOR_URL": "",
     "AI_SUPERVISOR_MODEL": "local-model",

@@ -27,6 +27,8 @@
     "POLL_INTERVAL_SEC": "300",
     "AIR_QUALITY_HUB_URL": "",
     "MQTT_HOST": "",
+    "MQTT_USERNAME": "phonecluster",
+    "MQTT_PASSWORD": "{{secret:mqtt}}",
     "HA_MQTT_DISCOVERY": "TRUE"
   },
   "adapters": {

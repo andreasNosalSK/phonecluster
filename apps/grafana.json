@@ -19,7 +19,7 @@
   "healthcheck": { "tcp": 3002, "interval_sec": 30 },
   "env_defaults": {
     "GF_SECURITY_ADMIN_USER": "admin",
-    "GF_SECURITY_ADMIN_PASSWORD": "change-me-phonecluster"
+    "GF_SECURITY_ADMIN_PASSWORD": "{{secret:grafana}}"
   },
   "adapters": {
     "tier3_docker": {

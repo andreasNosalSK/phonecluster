@@ -20,7 +20,10 @@
   "env_defaults": {
     "PORT": "8196",
     "DATA_DIR": "./data",
-    "MQTT_HOST": ""
+    "MQTT_HOST": "",
+    "MQTT_USERNAME": "phonecluster",
+    "MQTT_PASSWORD": "{{secret:mqtt}}",
+    "TUYA_BRIDGE_TOKEN": "{{secret:tuya-bridge}}"
   },
   "adapters": {
     "tier3_docker": {

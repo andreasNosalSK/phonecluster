@@ -17,6 +17,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .appsecrets import validate_app_secret_key
+
 DEFAULT_WORKER_PORT = 8765
 DEFAULT_SSH_PORT = 8022
 DEFAULT_GATEWAY_PORT = 8888
@@ -727,29 +729,38 @@ class NetworkHardeningConfig:
     allowed_master_ips: list[str] = field(default_factory=list)
     adguard_url: str = ""  # Optional custom AdGuard Home URL (e.g. http://192.168.1.200:3000)
     lan_subnet: str = ""   # Optional LAN CIDR for firewall generation (e.g. 192.168.1.0/24)
+    # Extra non-cluster hosts (IP, CIDR, or hostname) allowed to reach llama.cpp RPC workers,
+    # e.g. a desktop PC running llama-server with the phones as `--rpc` backends.
+    llama_rpc_clients: list[str] = field(default_factory=list)
+
+    @staticmethod
+    def _parse_host_entries(raw_list: Any, field_name: str) -> list[str]:
+        out: list[str] = []
+        if not isinstance(raw_list, list):
+            return out
+        seen: set[str] = set()
+        for ip in raw_list:
+            if ip is None:
+                continue
+            if not isinstance(ip, str):
+                raise ValueError(f"network.{field_name} entries must be strings")
+            cleaned = ip.strip()
+            if not cleaned:
+                continue
+            validated = validate_allowed_master_entry(cleaned)
+            if validated not in seen:
+                seen.add(validated)
+                out.append(validated)
+            if len(out) >= 32:
+                break
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "NetworkHardeningConfig":
         if not isinstance(data, dict):
             return cls()
-        raw_ips = data.get("allowed_master_ips")
-        ips: list[str] = []
-        if isinstance(raw_ips, list):
-            seen_ips: set[str] = set()
-            for ip in raw_ips:
-                if ip is None:
-                    continue
-                if not isinstance(ip, str):
-                    raise ValueError("network.allowed_master_ips entries must be strings")
-                cleaned = ip.strip()
-                if not cleaned:
-                    continue
-                validated = validate_allowed_master_entry(cleaned)
-                if validated not in seen_ips:
-                    seen_ips.add(validated)
-                    ips.append(validated)
-                if len(ips) >= 32:
-                    break
+        ips = cls._parse_host_entries(data.get("allowed_master_ips"), "allowed_master_ips")
+        rpc_clients = cls._parse_host_entries(data.get("llama_rpc_clients"), "llama_rpc_clients")
         raw_ag = data.get("adguard_url")
         if raw_ag is not None and not isinstance(raw_ag, str):
             raise ValueError("network.adguard_url must be a string")
@@ -786,6 +797,7 @@ class NetworkHardeningConfig:
             allowed_master_ips=ips,
             adguard_url=ag_url,
             lan_subnet=lan_sub,
+            llama_rpc_clients=rpc_clients,
         )
 
 
@@ -958,6 +970,9 @@ class ClusterConfig:
     custom_services: dict[str, str] = field(default_factory=dict)
     transport: TransportConfig = field(default_factory=TransportConfig)
     ingress_routes: list[IngressRouteConfig] = field(default_factory=list)
+    # Master-only key that app credentials are derived from (see phonecluster/appsecrets.py).
+    # Generated on the first deploy that needs it; never copied to workers by `pc sync`.
+    app_secret_key: str = ""
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1025,6 +1040,7 @@ class ClusterConfig:
             custom_services=custom_services,
             transport=transport,
             ingress_routes=ingress_routes,
+            app_secret_key=validate_app_secret_key(data.get("app_secret_key")),
         )
 
     def to_dict(self) -> dict[str, Any]:

@@ -24,6 +24,9 @@
     "DATA_DIR": "./data",
     "MQTT_HOST": "",
     "MQTT_PORT": "1883",
+    "MQTT_USERNAME": "phonecluster",
+    "MQTT_PASSWORD": "{{secret:mqtt}}",
+    "TUYA_BRIDGE_TOKEN": "{{secret:tuya-bridge}}",
     "HA_MQTT_DISCOVERY": "FALSE",
     "LOGGING_ENABLED": "TRUE"
   },

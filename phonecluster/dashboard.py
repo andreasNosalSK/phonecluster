@@ -5632,10 +5632,13 @@ async function deployCatalogApp(name, isOptIn, btnEl) {
           if (s && Array.isArray(s.warnings)) warns.push(...s.warnings);
         }
       }
+      const hasLogins = Boolean(data.generated_secrets && data.generated_secrets.length)
+        || (Array.isArray(data.services) && data.services.some(s => s && s.generated_secrets && s.generated_secrets.length));
+      const loginHint = hasLogins ? ' Generated logins: click Login in the services table.' : '';
       if (warns.length) {
-        showToast('Deployed "' + name + '" on ' + where + ' (warning: ' + warns[0] + ')', 'warn');
+        showToast('Deployed "' + name + '" on ' + where + ' (warning: ' + warns[0] + ')' + loginHint, 'warn');
       } else {
-        showToast('Deployed "' + name + '" on ' + where + '!', 'ok');
+        showToast('Deployed "' + name + '" on ' + where + '!' + loginHint, 'ok');
       }
       loadDeployedServices();
       loadIngressRoutes();
@@ -5686,6 +5689,7 @@ async function loadDeployedServices() {
             + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'stop\')">Stop</button> '
             + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'restart\')">Restart</button> '
             + '<button class="small" onclick="viewAppLogs(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ')">Logs</button> '
+            + '<button class="small" title="Show generated logins (MQTT, Redis, passwords)" onclick="viewAppCredentials(' + jsArg(s.name) + ')">Login</button> '
             + '<button class="small danger" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'remove\')">Remove</button>'
             + '</td></tr>';
         }).join('')
@@ -5724,6 +5728,37 @@ async function viewAppLogs(name, nodeId) {
     viewer.textContent = d.logs || '(no log output yet)';
   } catch (e) {
     viewer.textContent = 'Error loading logs: ' + (e && e.message ? e.message : String(e));
+  }
+}
+
+async function viewAppCredentials(name) {
+  const box = document.getElementById('app-logs-box');
+  const title = document.getElementById('app-logs-title');
+  const viewer = document.getElementById('app-logs-viewer');
+  if (!box || !viewer) return;
+  title.textContent = 'Generated logins: ' + name;
+  viewer.textContent = 'Loading...';
+  box.style.display = 'block';
+  try {
+    const d = await authPost('/api/apps/credentials', { name });
+    if (!d || d.error) {
+      viewer.textContent = 'Error: ' + ((d && d.error) || 'unknown error');
+      return;
+    }
+    const apps = Array.isArray(d.apps) ? d.apps : [];
+    if (!apps.length) {
+      viewer.textContent = String(d.note || 'No generated credentials.');
+      return;
+    }
+    const lines = [];
+    for (const a of apps) {
+      lines.push('[' + String(a.name) + ']');
+      for (const [k, v] of Object.entries(a.credentials || {})) lines.push('  ' + k + '=' + String(v));
+    }
+    lines.push('', '# ' + String(d.note || ''));
+    viewer.textContent = lines.join('\n');
+  } catch (e) {
+    viewer.textContent = 'Error loading credentials: ' + (e && e.message ? e.message : String(e));
   }
 }
 
@@ -6787,6 +6822,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/thermal",
             "/api/apps/deploy",
             "/api/apps/action",
+            "/api/apps/credentials",
             "/api/apps/import",
             "/api/apps/profile/delete",
             "/api/ingress/expose",
@@ -8443,6 +8479,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             self.server.invalidate_live()
             self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+
+        elif path == "/api/apps/credentials":
+            raw_name = body.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing app 'name'"})
+                return
+            try:
+                res = ctrl.apps.get_credentials(validate_app_name(raw_name))
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, res)
 
         elif path == "/api/apps/import":
             raw_profile = body.get("profile")

@@ -20,6 +20,7 @@ from http import HTTPStatus
 from typing import Any, Callable
 
 from .apps import AppManager
+from .appsecrets import mqtt_client_env
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
     build_auth_headers,
@@ -593,6 +594,11 @@ class MasterController:
                 master_host=eff_master or None,
                 port_override=self.gateway_port_override,
             )
+            app_key = self.config.app_secret_key
+        if merged.get("PHONECLUSTER_MQTT_HOST"):
+            # Jobs (e.g. pipeline `mosquitto_pub` steps) need the broker login. Added here, never in
+            # build_cross_tier_env, because that env is also served by the dashboard's public /api/services.
+            merged.update(mqtt_client_env(app_key))
         if spec.env:
             for k, v in spec.env.items():
                 if not isinstance(k, str):
@@ -1514,6 +1520,31 @@ class MasterController:
                 entries.append(f"{format_host_for_url(data_host)}/{cores},lzo")
         return " ".join(entries)
 
+    def build_llama_rpc_allowlist(self, master_lan_host: str | None = None) -> str:
+        """Comma-separated hosts each worker's llama.cpp RPC guard admits (besides loopback).
+
+        llama.cpp RPC is unauthenticated, so workers only relay connections from cluster members
+        (every node address, Master's RNDIS `/30` gateways, `network.allowed_master_ips`) plus the
+        operator's extra inference hosts in `network.llama_rpc_clients`.
+        """
+        eff_master = master_lan_host if master_lan_host is not None else self._resolve_master_lan_host_unlocked()
+        raw: list[str] = [eff_master] if eff_master else []
+        with self.config_lock:
+            for n in self.config.nodes:
+                raw.extend(n.all_hosts())
+                rndis_gw = _rndis_master_host_for_node(n)
+                if rndis_gw:
+                    raw.append(rndis_gw)
+            raw.extend(self.config.network.allowed_master_ips)
+            raw.extend(self.config.network.llama_rpc_clients)
+        out: list[str] = []
+        for entry in raw:
+            host = normalize_host(entry)
+            # Loopback is always admitted by the guard; unspecified addresses can never be a peer.
+            if host and not is_loopback_or_unspecified_host(host) and host not in out:
+                out.append(host)
+        return ",".join(out[:128])
+
     def start_llama_rpc(self, spec: JobSpec) -> list[JobOutcome]:
         snapshots = self.poll_health()
         quarantined = self._quarantined_ids()
@@ -1527,6 +1558,7 @@ class MasterController:
                 returncode=-1, duration_sec=0.0, error="No ready worker phones for llama.cpp RPC. Master skipped.",
             )]
         master_lan = self._resolve_master_lan_host_unlocked()
+        spec = replace(spec, env={**(spec.env or {}), "PHONECLUSTER_RPC_ALLOW": self.build_llama_rpc_allowlist(master_lan)})
         with self.config_lock:
             cross_by_id = {
                 s.node.id: build_cross_tier_env(

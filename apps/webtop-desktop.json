@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "it",
   "tags": ["desktop", "xfce", "browser", "linux", "remote"],
-  "hardware_notes": "Best on 4-6 GB Tier 3 Ubuntu Touch Docker phone (3005/tcp) with Snap-safe /config mount.",
+  "hardware_notes": "Best on 4-6 GB Tier 3 Ubuntu Touch Docker phone (3005/tcp) with Snap-safe /config mount. Protected by HTTP Basic auth with the generated login (`pc apps credentials webtop-desktop`).",
   "description": "LinuxServer Webtop XFCE Browser Desktop Environment (3005/tcp)",
   "arch": "arm64",
   "min_ram_mb": 1536,
@@ -20,7 +20,9 @@
   "env_defaults": {
     "TZ": "UTC",
     "PUID": "1000",
-    "PGID": "1000"
+    "PGID": "1000",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:webtop-desktop}}"
   },
   "adapters": {
     "tier3_docker": {

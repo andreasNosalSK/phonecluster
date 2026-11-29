@@ -24,6 +24,7 @@ from typing import Any
 
 from . import __version__
 from .apps import MAX_PROFILE_BYTES
+from .appsecrets import mqtt_client_env
 from .bundled import bundled_script
 from .config import (
     DEFAULT_CONFIG_PATH,
@@ -664,6 +665,10 @@ def _cmd_llama_rpc(args: argparse.Namespace) -> int:
         print("# No healthy nodes listening on llama.cpp RPC port detected.", file=sys.stderr)
         return 1
     print(f"--rpc {rpc}")
+    print(
+        "# RPC workers only admit cluster nodes; add other inference hosts to network.llama_rpc_clients.",
+        file=sys.stderr,
+    )
     return 0
 
 
@@ -1981,7 +1986,11 @@ def _cmd_services(args: argparse.Namespace) -> int:
         print(json.dumps(info, indent=2))
         return 0
     if args.env:
-        for k, v in sorted(info.get("env", {}).items()):
+        env_out = dict(info.get("env", {}))
+        if env_out.get("PHONECLUSTER_MQTT_HOST"):
+            # Local Master shell only: the dashboard's /api/services never includes the broker login.
+            env_out.update(mqtt_client_env(cfg.app_secret_key))
+        for k, v in sorted(env_out.items()):
             print(f'export {k}={shlex.quote(str(v))}')
         return 0
     if args.hosts:
@@ -2241,6 +2250,25 @@ def _cmd_apps(args: argparse.Namespace) -> int:
     cfg = load_config(cfg_path)
     ctrl = MasterController(cfg)
 
+    if action == "credentials":
+        try:
+            creds = ctrl.apps.get_credentials(args.name)
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(creds, indent=2))
+            return 0
+        if not creds["apps"]:
+            print(creds["note"])
+            return 0
+        for entry in creds["apps"]:
+            print(f"[{entry['name']}]")
+            for env_key, value in entry["credentials"].items():
+                print(f"  {env_key}={value}")
+        print(f"# {creds['note']}", file=sys.stderr)
+        return 0
+
     if action == "ps":
         svcs = ctrl.apps.list_deployed()
         if getattr(args, "json", False):
@@ -2297,6 +2325,8 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             for sr in res.get("services") or []:
                 st = "OK" if sr.get("ok") else f"FAIL: {sr.get('error')}"
                 print(f"  [{sr.get('name')}] -> {sr.get('node_id', '?')} ({sr.get('adapter', '-')}) : {st}")
+            if any(sr.get("generated_secrets") for sr in res.get("services") or []):
+                print(f"  Generated logins: run `pc apps credentials {res.get('name')}` to show them.")
             return 0 if res.get("ok") else 1
         if not res.get("ok"):
             print(f"Deploy failed for '{args.name}': {res.get('error')}", file=sys.stderr)
@@ -2309,6 +2339,8 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             )
         for w in res.get("warnings") or []:
             print(f"  WARN: {w}", file=sys.stderr)
+        if res.get("credentials_hint"):
+            print(f"  {res['credentials_hint']}")
         return 0
 
     if action in {"start", "stop", "restart", "remove"}:
@@ -2914,6 +2946,12 @@ def build_parser() -> argparse.ArgumentParser:
         if act_name == "remove":
             p_act.add_argument("--purge-data", action="store_true", help="Also remove persistent data directory")
         p_act.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_creds = apps_sub.add_parser(
+        "credentials",
+        help="Show the generated logins (MQTT, Redis, code-server, Grafana, ...) for an app or stack",
+    )
+    p_apps_creds.add_argument("name", help="App or stack profile name")
+    p_apps_creds.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_logs = apps_sub.add_parser("logs", help="View bounded rolling logs for a supervised service")
     p_apps_logs.add_argument("name", help="Service name")
     p_apps_logs.add_argument("--node", default="", help="Optional node ID")

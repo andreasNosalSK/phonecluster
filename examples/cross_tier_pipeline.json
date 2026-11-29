@@ -12,7 +12,7 @@
       "name": "Step 2 · Relay Result via Tier 2 Debian Services / MQTT",
       "target": "tier:2",
       "workload": "service",
-      "command": "echo \"Tier 2 ($PHONECLUSTER_NODE_ID) got payload from $PHONECLUSTER_PREV_NODE (T$PHONECLUSTER_PREV_TIER): $PHONECLUSTER_PREV_STDOUT\" && if command -v mosquitto_pub >/dev/null 2>&1 && [ -n \"$PHONECLUSTER_MQTT_HOST\" ]; then mosquitto_pub -h \"$PHONECLUSTER_MQTT_HOST\" -p \"${PHONECLUSTER_MQTT_PORT:-1883}\" -t phonecluster/pipeline -m \"$PHONECLUSTER_PREV_STDOUT\"; fi"
+      "command": "echo \"Tier 2 ($PHONECLUSTER_NODE_ID) got payload from $PHONECLUSTER_PREV_NODE (T$PHONECLUSTER_PREV_TIER): $PHONECLUSTER_PREV_STDOUT\" && if command -v mosquitto_pub >/dev/null 2>&1 && [ -n \"$PHONECLUSTER_MQTT_HOST\" ]; then mosquitto_pub -h \"$PHONECLUSTER_MQTT_HOST\" -p \"${PHONECLUSTER_MQTT_PORT:-1883}\" ${PHONECLUSTER_MQTT_PASSWORD:+-u \"$PHONECLUSTER_MQTT_USERNAME\" -P \"$PHONECLUSTER_MQTT_PASSWORD\"} -t phonecluster/pipeline -m \"$PHONECLUSTER_PREV_STDOUT\"; fi"
     },
     {
       "name": "Step 3 · Inspect or Trigger Containers on Tier 3 Docker",

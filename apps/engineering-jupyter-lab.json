@@ -18,7 +18,7 @@
   ],
   "healthcheck": { "tcp": 8888, "interval_sec": 30 },
   "env_defaults": {
-    "JUPYTER_TOKEN": "change-me-phonecluster"
+    "JUPYTER_TOKEN": "{{secret:engineering-jupyter-lab}}"
   },
   "adapters": {
     "tier2_debian": {

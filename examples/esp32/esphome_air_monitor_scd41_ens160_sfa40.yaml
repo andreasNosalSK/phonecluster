@@ -55,6 +55,7 @@ ota:
 mqtt:
   broker: !secret mqtt_broker_host
   port: 1883
+  # PhoneCluster Mosquitto requires a login: copy it from `pc apps credentials mosquitto` into secrets.yaml
   username: !secret mqtt_username
   password: !secret mqtt_password
   discovery: false

@@ -26,6 +26,7 @@ PhoneCluster gives you **one entry point** (Web UI + interactive terminal menu +
   - Cluster is **completely silent on UDP by default** — strangers on Wi-Fi cannot scan or sneak into your cluster.
   - Opening a temporary **2-minute Pairing Window** lets new phones auto-find your Master on Wi-Fi and join with a **6-digit PIN**, protected by **2048-bit Ephemeral Diffie-Hellman + PBKDF2-HMAC-SHA256 + Mutual Proof + Encrypt-then-MAC** (zero pip dependencies!).
   - Every paired phone gets its **own unique per-node 256-bit token** (least-privilege isolation), 5-attempt lockout, brute-force `429` rate limiting, and optional `pc dashboard --require-auth` lockdown for shared Wi-Fi.
+  - Catalog apps get **unique per-cluster logins** (Mosquitto MQTT, Redis, code-server, JupyterLab, Grafana, Postgres, Webtop, Tuya bridge) instead of anonymous access or shared default passwords — show them with `pc apps credentials <app>`. llama.cpp RPC workers bind `127.0.0.1` behind a guard that only admits cluster nodes ([details](docs/SECURITY.md#7-secure-by-default-app-services-generated-logins--guarded-ports)).
   - Also includes a PC USB Fleet Provisioner ([`scripts/setup_all_via_adb.sh`](scripts/setup_all_via_adb.sh)), One-Line Installer ([`install.sh`](install.sh)), Guided Setup Wizard (`pc wizard`), and Cluster Doctor (`pc doctor`).
 - **Optional Master Network Guard, Worker Hardening & Raspberry Pi / Native AdGuard Hub (`Tab 5`)**:
   - **OFF by default** — switch ON with 1 click (`Standard Home LAN` / `Air-Gapped Old Phones` / `Maximum Lockdown`) in **Tab 5 (`Network & Pi Guard`)** or via `pc gateway` / `pc net-audit`.
@@ -113,7 +114,7 @@ pc map --script examples/sample_job.py --args-file examples/sample_args.txt
 
 # Workload integrations
 eval "$(pc distcc-env)"               # Compiler PC: export DISTCC_HOSTS from ready phones
-pc llama-rpc                          # Local AI: print --rpc ip1:50052,ip2:50052
+pc llama-rpc                          # Local AI: print --rpc ip1:50052,ip2:50052 (guarded: cluster nodes only)
 pc mpi-hostfile -o hosts.mpi          # OpenMPI: generate hostfile from ready phones
 pc docker status                      # Ubuntu Touch / Snap Docker: inspect containers & Swarm
 pc docker swarm-init                  # Optional: unite Tier 3 Docker phones into a Docker Swarm

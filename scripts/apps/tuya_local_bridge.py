@@ -11,6 +11,9 @@ air-quality monitors using optional `tinytuya` (stdlib HTTP/REST API, zero core 
 - `POST /device/<id>/dps`    — Set one or more Tuya DPS values (`{"dps": {"1": true}}`)
 
 Security:
+- `POST`/`DELETE` and live status reads require `Authorization: Bearer $TUYA_BRIDGE_TOKEN`
+  (generated per cluster by the PhoneCluster Master at deploy time and shared with
+  `air_quality_hub`). Without a token the control API stays disabled.
 - Strictly enforces LAN-only private/loopback IP addresses (blocks public, link-local,
   cloud metadata `169.254.0.0/16`, multicast, and unspecified IPs).
 - Redacts `local_key` / `token` / `password` in every GET response.
@@ -18,6 +21,7 @@ Security:
 
 from __future__ import annotations
 
+import hmac
 import html
 import ipaddress
 import json
@@ -176,10 +180,16 @@ class TuyaLocalBridge:
         mqtt_host: str = "",
         mqtt_port: int = 1883,
         driver_fn: Callable[[dict[str, Any], str, dict[str, Any] | None], dict[str, Any]] | None = None,
+        mqtt_username: str = "",
+        mqtt_password: str = "",
+        api_token: str = "",
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.devices_path = self.data_dir / "tuya_devices.json"
+        self.mqtt_username = str(mqtt_username or "").strip()
+        self.mqtt_password = str(mqtt_password or "")
+        self.api_token = str(api_token or "").strip()
         try:
             self.mqtt_host = _validate_mqtt_host(mqtt_host)
         except ValueError:
@@ -243,6 +253,11 @@ class TuyaLocalBridge:
                     self.mqtt_host,
                     "-p",
                     str(self.mqtt_port),
+                    *(
+                        ["-u", self.mqtt_username, "-P", self.mqtt_password]
+                        if self.mqtt_username and self.mqtt_password
+                        else []
+                    ),
                     "-t",
                     f"phonecluster/tuya/{dev_id}/state",
                     "-s",
@@ -382,7 +397,8 @@ class TuyaLocalBridge:
             "table{border-collapse:collapse;width:100%;max-width:760px;}th,td{border:1px solid #30363d;padding:6px 10px;text-align:left;}</style></head><body>"
             "<h1>Tuya Local LAN Bridge</h1>"
             "<p>API: <code>GET /devices</code> · <code>POST /devices</code> · "
-            "<code>GET /device/&lt;id&gt;/status</code> · <code>POST /device/&lt;id&gt;/dps</code></p>"
+            "<code>GET /device/&lt;id&gt;/status</code> · <code>POST /device/&lt;id&gt;/dps</code> "
+            "(control calls need <code>Authorization: Bearer $TUYA_BRIDGE_TOKEN</code>)</p>"
             "<table><thead><tr><th>ID</th><th>Name</th><th>LAN IP</th><th>Version</th><th>Local Key</th></tr></thead>"
             f"<tbody>{rows or empty}</tbody></table></body></html>"
         )
@@ -417,6 +433,22 @@ def make_handler(bridge: TuyaLocalBridge) -> type[BaseHTTPRequestHandler]:
         def _send_json(self, code: int, data: Any) -> None:
             self._send(code, "application/json", json.dumps(data, allow_nan=False).encode("utf-8"))
 
+        def _check_control_auth(self) -> bool:
+            """Registering devices and setting DPS switches real mains devices: require the bridge token."""
+            if not bridge.api_token:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "control API disabled: set TUYA_BRIDGE_TOKEN (PhoneCluster generates it at deploy time)"},
+                )
+                return False
+            scheme, _, supplied = (self.headers.get("Authorization") or "").strip().partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(
+                supplied.strip().encode("utf-8"), bridge.api_token.encode("utf-8")
+            ):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized: send Authorization: Bearer <TUYA_BRIDGE_TOKEN>"})
+                return False
+            return True
+
         def _read_json(self) -> dict[str, Any] | None:
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
@@ -450,6 +482,8 @@ def make_handler(bridge: TuyaLocalBridge) -> type[BaseHTTPRequestHandler]:
             elif path == "/devices":
                 self._send_json(HTTPStatus.OK, {"devices": bridge.list_devices()})
             elif path.startswith("/device/") and path.endswith("/status"):
+                if not self._check_control_auth():
+                    return
                 dev_id = urllib.parse.unquote(path[len("/device/") : -len("/status")].strip("/"))
                 if not _ID_RE.fullmatch(dev_id):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid device id"})
@@ -472,6 +506,8 @@ def make_handler(bridge: TuyaLocalBridge) -> type[BaseHTTPRequestHandler]:
             is_dps = path.startswith("/device/") and path.endswith("/dps")
             if not (is_devices or is_dps):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            if not self._check_control_auth():
                 return
             dev_id = ""
             if is_dps:
@@ -502,6 +538,8 @@ def make_handler(bridge: TuyaLocalBridge) -> type[BaseHTTPRequestHandler]:
         def do_DELETE(self) -> None:  # noqa: N802
             path = urllib.parse.urlsplit(self.path).path
             if path.startswith("/devices/"):
+                if not self._check_control_auth():
+                    return
                 dev_id = urllib.parse.unquote(path[len("/devices/") :].strip("/"))
                 if not _ID_RE.fullmatch(dev_id):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid device id"})
@@ -521,9 +559,18 @@ def main() -> None:
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     mqtt_host = os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", "")
     mqtt_port = int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT") or "1883")
-    bridge = TuyaLocalBridge(data_dir, mqtt_host=mqtt_host, mqtt_port=mqtt_port)
+    bridge = TuyaLocalBridge(
+        data_dir,
+        mqtt_host=mqtt_host,
+        mqtt_port=mqtt_port,
+        mqtt_username=os.environ.get("MQTT_USERNAME") or os.environ.get("PHONECLUSTER_MQTT_USERNAME", ""),
+        mqtt_password=os.environ.get("MQTT_PASSWORD") or os.environ.get("PHONECLUSTER_MQTT_PASSWORD", ""),
+        api_token=os.environ.get("TUYA_BRIDGE_TOKEN", ""),
+    )
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(bridge))
     print(f"tuya_local_bridge listening on 0.0.0.0:{port} (devices={len(bridge.devices)})", flush=True)
+    if not bridge.api_token:
+        print("WARN: TUYA_BRIDGE_TOKEN is not set; device control API is disabled.", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

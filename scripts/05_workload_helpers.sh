@@ -75,6 +75,156 @@ import time
 
 BINARIES = ("ggml-rpc-server", "rpc-server")
 LOG_DIR = Path.home() / "phonecluster" / "logs"
+GUARD_MARKER = "phonecluster-llama-rpc-guard"
+# Injected by the Master (`PHONECLUSTER_RPC_ALLOW` = every cluster node + network.llama_rpc_clients).
+ALLOW_ENV_KEYS = ("PHONECLUSTER_RPC_ALLOW", "PHONECLUSTER_MASTER_HOST", "PHONECLUSTER_DATA_HOST", "PHONECLUSTER_CONTROL_HOST")
+
+# llama.cpp's RPC protocol has no authentication, and upstream warns never to expose rpc-server on an
+# open network. rpc-server therefore binds 127.0.0.1 on a private port, and this guard owns the public
+# port: it forwards only connections from loopback and the allowlisted cluster hosts, and exits when
+# the rpc-server it fronts goes away.
+GUARD_SRC = r'''
+import ipaddress
+import signal
+import socket
+import sys
+import threading
+import time
+
+_marker, LISTEN_HOST, PORT, BACKEND_PORT, RPC_PID, RPC_STARTED, ALLOW = sys.argv[1:8]
+PORT, BACKEND_PORT, RPC_PID = int(PORT), int(BACKEND_PORT), int(RPC_PID)
+MAX_CLIENTS = 64
+CHUNK = 256 * 1024
+
+
+def log(msg):
+    print(f"llama-rpc-guard[{PORT}]: {msg}", flush=True)
+
+
+def build_allowlist(raw):
+    nets = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")]
+    for item in raw.split(","):
+        item = item.strip().strip("[]")
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+            continue
+        except ValueError:
+            pass
+        try:
+            for info in socket.getaddrinfo(item, None, type=socket.SOCK_STREAM):
+                nets.append(ipaddress.ip_network(info[4][0].split("%")[0]))
+        except (OSError, ValueError, UnicodeError):
+            log(f"ignoring unresolvable allow entry {item!r}")
+    return nets
+
+
+NETS = build_allowlist(ALLOW)
+
+
+def allowed(peer):
+    try:
+        addr = ipaddress.ip_address(peer.split("%")[0])
+    except ValueError:
+        return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr.version == net.version and addr in net for net in NETS)
+
+
+def backend_alive():
+    try:
+        with open(f"/proc/{RPC_PID}/stat", encoding="utf-8", errors="replace") as fh:
+            fields = fh.read().rsplit(") ", 1)[1].split()
+        return fields[0] != "Z" and fields[19] == RPC_STARTED
+    except (OSError, IndexError):
+        return False
+
+
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(CHUNK)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for sock in (src, dst):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def handle(client, slots):
+    backend = None
+    try:
+        backend = socket.create_connection(("127.0.0.1", BACKEND_PORT), timeout=5.0)
+        for sock in (client, backend):
+            sock.settimeout(None)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        upstream = threading.Thread(target=pump, args=(backend, client), daemon=True)
+        upstream.start()
+        pump(client, backend)
+        upstream.join()
+    except OSError:
+        pass
+    finally:
+        for sock in (client, backend):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        slots.release()
+
+
+def main():
+    family = socket.AF_INET6 if ":" in LISTEN_HOST else socket.AF_INET
+    server = socket.socket(family, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if family == socket.AF_INET6:
+        try:
+            server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except (AttributeError, OSError):
+            pass
+    server.bind((LISTEN_HOST, PORT))
+    server.listen(64)
+    server.settimeout(1.0)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    slots = threading.BoundedSemaphore(MAX_CLIENTS)
+    rejected = {}
+    log(f"listening on {LISTEN_HOST}:{PORT} -> 127.0.0.1:{BACKEND_PORT}; allowed: loopback,{ALLOW}")
+    while backend_alive():
+        try:
+            client, addr = server.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            time.sleep(0.1)
+            continue
+        peer = str(addr[0])
+        if not allowed(peer):
+            now = time.monotonic()
+            if now - rejected.get(peer, -3600.0) >= 60.0:
+                if len(rejected) > 1024:
+                    rejected.clear()
+                rejected[peer] = now
+                log(f"rejected {peer}: not a cluster node (add it to network.llama_rpc_clients on the Master)")
+            client.close()
+            continue
+        if not slots.acquire(blocking=False):
+            client.close()
+            continue
+        threading.Thread(target=handle, args=(client, slots), daemon=True).start()
+    log("rpc-server exited; stopping guard")
+
+
+main()
+'''
 
 
 def parse_port(value):
@@ -91,14 +241,45 @@ def parse_bind_host(value):
         raise ValueError(f"Invalid RPC bind host IP {value!r}.") from exc
 
 
+def parse_allow(values):
+    """Validate comma-separated IPs, CIDRs (no broader than /8 or /48), or hostnames for the guard."""
+    out = []
+    for raw in values:
+        for item in str(raw or "").split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if len(item) > 253 or item.startswith("-") or not all(c.isascii() and (c.isalnum() or c in ".:-/[]_") for c in item):
+                raise ValueError(f"Invalid RPC allow entry {item!r}.")
+            clean = item.strip("[]")
+            try:
+                net = ipaddress.ip_network(clean, strict=False)
+            except ValueError:
+                if "/" in clean:
+                    raise ValueError(f"Invalid RPC allow entry {item!r}.") from None
+            else:
+                if net.prefixlen < (8 if net.version == 4 else 48):
+                    raise ValueError(f"RPC allow entry {item!r} is too broad for an unauthenticated service.")
+                clean = str(net) if "/" in clean else str(net.network_address)
+            if clean not in out:
+                out.append(clean)
+    return out
+
+
+def proc_info(pid):
+    proc = Path("/proc") / str(pid)
+    executable = Path(os.readlink(proc / "exe").removesuffix(" (deleted)"))
+    args = (proc / "cmdline").read_bytes().rstrip(b"\x00").split(b"\x00")
+    fields = (proc / "stat").read_text(encoding="utf-8", errors="replace").rsplit(") ", 1)[1].split()
+    return executable, args, fields
+
+
 def process_start(pid, port):
+    """Start time of the rpc-server listening on `port` with this PID, else None (guards against PID reuse)."""
     if pid <= 1:
         return None
-    proc = Path("/proc") / str(pid)
     try:
-        executable = Path(os.readlink(proc / "exe").removesuffix(" (deleted)"))
-        args = (proc / "cmdline").read_bytes().rstrip(b"\x00").split(b"\x00")
-        fields = (proc / "stat").read_text(encoding="utf-8", errors="replace").rsplit(") ", 1)[1].split()
+        executable, args, fields = proc_info(pid)
         if executable.name in BINARIES and args[-2:] == [b"-p", str(port).encode()] and fields[0] != "Z":
             return fields[19]
     except (OSError, IndexError):
@@ -106,30 +287,62 @@ def process_start(pid, port):
     return None
 
 
-def owned_session(file, port):
+def guard_start(pid, port):
+    """Start time of the PhoneCluster RPC guard for public `port` with this PID, else None."""
+    if pid <= 1:
+        return None
+    try:
+        _executable, args, fields = proc_info(pid)
+        if args[3:4] == [GUARD_MARKER.encode()] and args[5:6] == [str(port).encode()] and fields[0] != "Z":
+            return fields[19]
+    except (OSError, IndexError):
+        pass
+    return None
+
+
+def identity(kind, pid, port):
+    return guard_start(pid, port) if kind == "guard" else process_start(pid, port)
+
+
+def read_session(file, port):
+    """Return verified `(kind, pid, start, port)` entries recorded for public `port`, or [] if none run."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(file, flags)
     except OSError:
-        return None
+        return []
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-            return None
-        raw = os.read(fd, 128).decode("ascii", errors="strict")
+            return []
+        raw = os.read(fd, 256).decode("ascii", errors="strict")
     except (OSError, UnicodeDecodeError):
-        return None
+        return []
     finally:
         os.close(fd)
+    fields = raw.split()
     try:
-        fields = raw.split()
         pid = int(fields[0])
     except (IndexError, ValueError):
-        return None
-    started = process_start(pid, port)
-    if started and (len(fields) == 1 or fields == [str(pid), started]):
-        return pid, started
-    return None
+        return []
+    owned = []
+    if len(fields) <= 2:
+        # Legacy / loopback-only session: "<pid>" or "<pid> <start>", rpc-server on the public port.
+        started = process_start(pid, port)
+        if started and (len(fields) == 1 or fields[1] == started):
+            owned.append(("rpc", pid, started, port))
+    elif len(fields) == 5:
+        # Guarded session: "<rpc pid> <rpc start> <loopback port> <guard pid> <guard start>".
+        try:
+            backend = parse_port(fields[2])
+            guard_pid = int(fields[3])
+        except ValueError:
+            return []
+        if guard_pid and guard_start(guard_pid, port) == fields[4]:
+            owned.append(("guard", guard_pid, fields[4], port))
+        if process_start(pid, backend) == fields[1]:
+            owned.append(("rpc", pid, fields[1], backend))
+    return owned
 
 
 def listening(port, bind_host="0.0.0.0"):
@@ -145,10 +358,45 @@ def listening(port, bind_host="0.0.0.0"):
         return False
 
 
-def start_rpc(directory, port, bind_host="0.0.0.0"):
+def write_session(session, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=LOG_DIR, delete=False, encoding="ascii") as stream:
+        temp = Path(stream.name)
+        stream.write(text)
+    try:
+        temp.replace(session)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def free_loopback_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def wait_ready(process, ready):
+    for _ in range(50):
+        if process.poll() is not None:
+            return False
+        if ready():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def terminate(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def start_rpc(directory, port, bind_host="0.0.0.0", allow=()):
     session = LOG_DIR / f"llama-rpc-{port}.pid"
-    owned = owned_session(session, port)
-    if owned:
+    if read_session(session, port):
         if not listening(port, bind_host):
             raise RuntimeError(f"Managed RPC process exists on port {port}, but its listener is unavailable.")
         print(f"Managed RPC server already running on port {port}.")
@@ -164,40 +412,55 @@ def start_rpc(directory, port, bind_host="0.0.0.0"):
 
     if listening(port, bind_host):
         raise RuntimeError(f"Port {port} is already in use.")
+    guarded = not ipaddress.ip_address(bind_host).is_loopback
+    rpc_host, rpc_port = ("127.0.0.1", free_loopback_port()) if guarded else (bind_host, port)
     log_path = LOG_DIR / f"llama-rpc-{port}.log"
-    with log_path.open("ab") as log:
-        process = subprocess.Popen(
-            [str(Path(binary).resolve()), "-H", bind_host, "-p", str(port)],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-        )
+    rpc_proc = guard_proc = None
     written = False
     try:
-        for _ in range(50):
-            if process.poll() is not None:
-                break
-            started = process_start(process.pid, port)
-            if started and not written:
-                with tempfile.NamedTemporaryFile(mode="w", dir=LOG_DIR, delete=False, encoding="ascii") as stream:
-                    temp = Path(stream.name)
-                    stream.write(f"{process.pid} {started}\n")
-                try:
-                    temp.replace(session)
-                finally:
-                    temp.unlink(missing_ok=True)
+        with log_path.open("ab") as log:
+            rpc_proc = subprocess.Popen(
+                [str(Path(binary).resolve()), "-H", rpc_host, "-p", str(rpc_port)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+            )
+        rpc_started = None
+
+        def rpc_ready():
+            nonlocal rpc_started, written
+            rpc_started = rpc_started or process_start(rpc_proc.pid, rpc_port)
+            if rpc_started and not written:
+                # Record the PID before anything else so `llama-rpc-stop` can always clean up.
+                write_session(session, f"{rpc_proc.pid} {rpc_started} {rpc_port} 0 0\n" if guarded else f"{rpc_proc.pid} {rpc_started}\n")
                 written = True
-            if written and started and listening(port, bind_host):
-                print(f"Started {Path(binary).name} on port {port}.")
-                return
-            time.sleep(0.1)
-        raise RuntimeError(f"RPC listener on port {port} did not become ready. See {log_path}.")
+            return written and listening(rpc_port, rpc_host)
+
+        if not wait_ready(rpc_proc, rpc_ready):
+            raise RuntimeError(f"RPC listener on port {rpc_port} did not become ready. See {log_path}.")
+        if not guarded:
+            print(f"Started {Path(binary).name} on {rpc_host}:{port} (loopback only).")
+            return
+
+        with log_path.open("ab") as log:
+            guard_proc = subprocess.Popen(
+                [sys.executable or "python3", "-c", GUARD_SRC, GUARD_MARKER, bind_host, str(port), str(rpc_port),
+                 str(rpc_proc.pid), rpc_started, ",".join(allow)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+            )
+        guard_started = None
+
+        def guard_ready():
+            nonlocal guard_started
+            guard_started = guard_started or guard_start(guard_proc.pid, port)
+            return bool(guard_started) and listening(port, bind_host)
+
+        if not wait_ready(guard_proc, guard_ready):
+            raise RuntimeError(f"RPC guard on port {port} did not become ready. See {log_path}.")
+        write_session(session, f"{rpc_proc.pid} {rpc_started} {rpc_port} {guard_proc.pid} {guard_started}\n")
+        clients = ", ".join(allow) if allow else "only this phone (pass allowed client IPs to open it to the cluster)"
+        print(f"Started {Path(binary).name} on {bind_host}:{port} behind the PhoneCluster RPC guard (allowed: {clients}).")
     except BaseException:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        terminate(guard_proc)
+        terminate(rpc_proc)
         if written:
             session.unlink(missing_ok=True)
         raise
@@ -215,30 +478,34 @@ def stop_rpc():
                 port = parse_port(file.stem.removeprefix("llama-rpc-"))
             except ValueError:
                 continue
-            identity = owned_session(file, port)
-            if identity:
-                pid, started = identity
+            owned = read_session(file, port)
+            if not owned:
+                file.unlink(missing_ok=True)
+                continue
+            for _kind, pid, _started, _check_port in owned:
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-                stopped.append((file, pid, port, started))
-            else:
-                file.unlink(missing_ok=True)
+            stopped.append((file, port, owned))
 
     deadline = time.monotonic() + 3
-    for file, pid, port, started in stopped:
-        while process_start(pid, port) == started and time.monotonic() < deadline:
-            time.sleep(0.05)
-        if process_start(pid, port) == started:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-            kill_deadline = time.monotonic() + 1.0
-            while process_start(pid, port) == started and time.monotonic() < kill_deadline:
+    for file, port, owned in stopped:
+        survivors = False
+        for kind, pid, started, check_port in owned:
+            while identity(kind, pid, check_port) == started and time.monotonic() < deadline:
                 time.sleep(0.05)
-        if process_start(pid, port) == started:
+            if identity(kind, pid, check_port) == started:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                kill_deadline = time.monotonic() + 1.0
+                while identity(kind, pid, check_port) == started and time.monotonic() < kill_deadline:
+                    time.sleep(0.05)
+            if identity(kind, pid, check_port) == started:
+                survivors = True
+        if survivors:
             errors.append(str(port))
         else:
             file.unlink(missing_ok=True)
@@ -253,6 +520,7 @@ try:
         directory = Path(args[0]).expanduser() if args else Path.home() / "llama.cpp"
         port = parse_port(args[1] if len(args) > 1 else "50052")
         bind_host = parse_bind_host(args[2] if len(args) > 2 else "0.0.0.0")
+        allow = parse_allow([os.environ.get(key, "") for key in ALLOW_ENV_KEYS] + args[3:4])
     LOG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.chmod(LOG_DIR, 0o700)
@@ -261,7 +529,7 @@ try:
     with (LOG_DIR / "llama-rpc.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if command == "llama-rpc-start":
-            start_rpc(directory, port, bind_host=bind_host)
+            start_rpc(directory, port, bind_host=bind_host, allow=allow)
         else:
             stop_rpc()
 except (OSError, RuntimeError, ValueError) as exc:
@@ -354,7 +622,11 @@ Usage: bash scripts/05_workload_helpers.sh <subcommand> [args]
 Subcommands:
   distcc-start [cidr] [jobs]       Start distccd compiler worker (default: 192.168.1.0/24)
   distcc-stop                      Stop distccd
-  llama-rpc-start [dir] [port]     Start ggml-rpc-server or rpc-server (default: ~/llama.cpp, port 50052)
+  llama-rpc-start [dir] [port] [bind_ip] [allow]
+                                   Start ggml-rpc-server or rpc-server (default: ~/llama.cpp, port 50052).
+                                   rpc-server binds 127.0.0.1; a guard on bind_ip:port (default 0.0.0.0)
+                                   admits only loopback, the Master, $PHONECLUSTER_RPC_ALLOW and the
+                                   comma-separated IPs/CIDRs in [allow]. bind_ip 127.0.0.1 = loopback only.
   llama-rpc-stop                   Stop PhoneCluster-managed llama.cpp RPC processes
   docker-status                    Show Docker / Snap Docker version, Swarm state, and running containers
   docker-swarm-init [adv_ip]       Initialize Docker Swarm manager on this phone

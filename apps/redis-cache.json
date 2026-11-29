@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "it",
   "tags": ["redis", "cache", "queue", "database"],
-  "hardware_notes": "Ultra-fast in-memory key-value store on Tier 3 Docker or Tier 2 Debian (6379/tcp).",
+  "hardware_notes": "Ultra-fast in-memory key-value store on Tier 3 Docker or Tier 2 Debian (6379/tcp). Clients authenticate with the generated REDIS_PASSWORD (`pc apps credentials redis-cache`).",
   "description": "Redis 7 In-Memory Cache & Message Queue Server (6379/tcp, Tier 3 Docker or Tier 2 Debian)",
   "arch": "arm64",
   "min_ram_mb": 128,
@@ -17,19 +17,21 @@
     { "proto": "tcp", "internal": 6379, "expose": 6379 }
   ],
   "healthcheck": { "tcp": 6379, "interval_sec": 20 },
-  "env_defaults": {},
+  "env_defaults": {
+    "REDIS_PASSWORD": "{{secret:redis-cache}}"
+  },
   "adapters": {
     "tier3_docker": {
       "image": "redis:7-alpine",
       "network_mode": "bridge",
       "mounts": [{ "subpath": "data", "container": "/data" }],
-      "command": ["redis-server", "--appendonly", "yes"],
+      "command": ["sh", "-c", "case \"$REDIS_PASSWORD\" in ''|'{{'*) echo 'REDIS_PASSWORD is missing; refusing to expose Redis without a password' >&2; exit 1;; esac; exec docker-entrypoint.sh redis-server --appendonly yes --requirepass \"$REDIS_PASSWORD\""],
       "env": {}
     },
     "tier2_debian": {
       "apt": ["redis-server"],
       "workdir": "/srv/phonecluster/redis-cache",
-      "start_cmd": "redis-server --bind 0.0.0.0 --port 6379 --appendonly yes"
+      "start_cmd": "case \"$REDIS_PASSWORD\" in ''|'{{'*) echo 'REDIS_PASSWORD is missing; refusing to expose Redis without a password' >&2; exit 1;; esac; exec redis-server --bind 0.0.0.0 --port 6379 --appendonly yes --requirepass \"$REDIS_PASSWORD\""
     }
   }
 }

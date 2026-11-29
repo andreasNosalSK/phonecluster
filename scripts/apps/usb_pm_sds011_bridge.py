@@ -207,7 +207,11 @@ class Sds011Bridge:
         mqtt_host: str = "",
         mqtt_port: int = 1883,
         ha_discovery: bool = True,
+        mqtt_username: str = "",
+        mqtt_password: str = "",
     ) -> None:
+        self.mqtt_username = str(mqtt_username or "").strip()
+        self.mqtt_password = str(mqtt_password or "")
         self.serial_port = serial_port.strip()
         self.tcp_host = tcp_host.strip()
         self.tcp_port = int(tcp_port)
@@ -247,6 +251,11 @@ class Sds011Bridge:
             self.mqtt_host,
             "-p",
             str(self.mqtt_port),
+            *(
+                ["-u", self.mqtt_username, "-P", self.mqtt_password]
+                if self.mqtt_username and self.mqtt_password
+                else []
+            ),
             "-t",
             topic,
             "-s",
@@ -520,6 +529,8 @@ def main() -> None:
         mqtt_host=os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", ""),
         mqtt_port=int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT") or "1883"),
         ha_discovery=os.environ.get("HA_MQTT_DISCOVERY", "TRUE").strip().upper() in {"1", "TRUE", "YES"},
+        mqtt_username=os.environ.get("MQTT_USERNAME") or os.environ.get("PHONECLUSTER_MQTT_USERNAME", ""),
+        mqtt_password=os.environ.get("MQTT_PASSWORD") or os.environ.get("PHONECLUSTER_MQTT_PASSWORD", ""),
     )
     bridge.start_background_loop()
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(bridge))

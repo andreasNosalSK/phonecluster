@@ -125,7 +125,8 @@ Use RPC on a trusted, isolated network. Build compatible versions on the inferen
    ```bash
    pc run --target node1 'bash ~/phonecluster/scripts/05_workload_helpers.sh llama-rpc-start ~/llama.cpp 50052'
    ```
-3. Verify that the inference host can reach the workers. The generated flag lists direct addresses and excludes ADB control forwards.
+   llama.cpp RPC has no authentication, so `rpc-server` binds `127.0.0.1` and a PhoneCluster guard owns port `50052`. The dashboard button lets every cluster node through; a manual `pc run` start admits only the Master and the phone itself unless you pass extra IPs/CIDRs as the 4th argument (`... llama-rpc-start ~/llama.cpp 50052 0.0.0.0 192.168.1.50`).
+3. Verify that the inference host can reach the workers. The generated flag lists direct addresses and excludes ADB control forwards. If the inference host is not a cluster phone (for example a desktop PC), add its IP to `"network": {"llama_rpc_clients": ["192.168.1.50"]}` in the Master's `cluster.json` and restart the RPC workers. Rejected clients are logged in `~/phonecluster/logs/llama-rpc-50052.log` on each worker.
    ```bash
    if RPC_FLAG="$(pc llama-rpc)"; then
      ~/llama.cpp/build/bin/llama-cli -m model-q4_k_m.gguf ${RPC_FLAG} -p "Summarize distributed computing."
@@ -224,6 +225,9 @@ pc map --script examples/simulations/discrete_event_queue.py --repeat 4 --output
 # Smart-place & deploy an app or ordered stack (auto-exposes configured ports via Master Ingress)
 pc apps deploy homestack
 pc apps deploy minecraft-paper --env EULA=TRUE --env MEMORY=2G
+
+# Show the per-cluster logins generated at deploy time (MQTT, Redis, code-server, Grafana, ...)
+pc apps credentials homestack
 
 # Manage supervised services & bounded logs
 pc apps ps

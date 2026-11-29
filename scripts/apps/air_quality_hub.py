@@ -637,6 +637,9 @@ class AirQualityHub:
         mqtt_publish_fn: Callable[[str, str, bool], None] | None = None,
         http_dispatch_fn: Callable[[str, str, dict[str, str], bytes], tuple[int, str]] | None = None,
         async_dispatch: bool | None = None,
+        mqtt_username: str = "",
+        mqtt_password: str = "",
+        tuya_bridge_token: str = "",
     ) -> None:
         self.db_path = Path(db_path)
         self.data_dir = self.db_path.parent
@@ -646,6 +649,9 @@ class AirQualityHub:
         self.sanitizer_state_path = self.data_dir / "sanitizer_state.json"
         self.mqtt_host = _validate_mqtt_host(mqtt_host)
         self.mqtt_port = max(1, min(65535, int(mqtt_port)))
+        self.mqtt_username = str(mqtt_username or "").strip()
+        self.mqtt_password = str(mqtt_password or "")
+        self.tuya_bridge_token = str(tuya_bridge_token or "").strip()
         self.ha_mqtt_discovery = bool(ha_mqtt_discovery)
         self.logging_enabled = bool(logging_enabled)
         self.allow_public_urls = bool(allow_public_urls)
@@ -882,6 +888,12 @@ class AirQualityHub:
     # Low-Level Transport Helpers (MQTT & SSRF-Validated HTTP)
     # ------------------------------------------------------------------
 
+    def _mqtt_auth_args(self) -> list[str]:
+        """mosquitto_pub/sub login flags for the cluster broker (password auth since PhoneCluster's MQTT hardening)."""
+        if self.mqtt_username and self.mqtt_password:
+            return ["-u", self.mqtt_username, "-P", self.mqtt_password]
+        return []
+
     def _mqtt_publish(self, topic: str, payload: str, *, retain: bool = False) -> bool:
         try:
             clean_topic = _validate_mqtt_topic(topic, allow_internal=True)
@@ -898,6 +910,7 @@ class AirQualityHub:
             self.mqtt_host,
             "-p",
             str(self.mqtt_port),
+            *self._mqtt_auth_args(),
             "-t",
             clean_topic,
             "-s",
@@ -1461,10 +1474,13 @@ class AirQualityHub:
                         dps[mode_dp] = mode
                 elif "on" in cmd_payload:
                     dps[power_dp] = bool(cmd_payload["on"])
+                bridge_hdrs = {"Content-Type": "application/json"}
+                if self.tuya_bridge_token:
+                    bridge_hdrs["Authorization"] = f"Bearer {self.tuya_bridge_token}"
                 ok, detail = self._http_call(
                     f"{bridge_url}/device/{urllib.parse.quote(tuya_id, safe='')}/dps",
                     method="POST",
-                    headers={"Content-Type": "application/json"},
+                    headers=bridge_hdrs,
                     body=json.dumps({"dps": dps}).encode("utf-8"),
                 )
 
@@ -2141,6 +2157,7 @@ class AirQualityHub:
                             self.mqtt_host,
                             "-p",
                             str(self.mqtt_port),
+                            *self._mqtt_auth_args(),
                             "-v",
                             "-t",
                             "printfarm/air/#",
@@ -2699,6 +2716,9 @@ def main() -> None:
         ha_mqtt_discovery=ha_disc,
         logging_enabled=logging_en,
         allow_public_urls=allow_pub,
+        mqtt_username=os.environ.get("MQTT_USERNAME") or os.environ.get("PHONECLUSTER_MQTT_USERNAME", ""),
+        mqtt_password=os.environ.get("MQTT_PASSWORD") or os.environ.get("PHONECLUSTER_MQTT_PASSWORD", ""),
+        tuya_bridge_token=os.environ.get("TUYA_BRIDGE_TOKEN", ""),
     )
     hub.start_mqtt_listener()
 

@@ -103,3 +103,39 @@ sudo bash scripts/setup_pi_master.sh --with-adguard --with-firewall --enable-gat
 - **Listening-Port Attack Surface Audit (`/proc/net/tcp`):** Every online phone reports externally bound listening TCP ports; `pc net-audit` and Tab 5 highlight unexpected ports and compute a 0–100 Hardening Score.
 - **Browser CSRF & Security Headers:** Both Master Dashboard and Workers return `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on `/api/*`. Cross-origin browser `POST` requests whose `Origin` mismatches `Host` are rejected (`HTTP 403`).
 - **3 One-Click Security Profiles (`Tab 5` or `pc net-audit --profile ...`):** `standard` (default direct LAN), `airgap_workers` (allowlist proxy + SSRF guard + rate quota), and `lockdown` (air-gap `block_all` + Dashboard read-auth lock + Worker Master-IP allowlist).
+
+---
+
+## 7. Secure-by-Default App Services (Generated Logins & Guarded Ports)
+
+Catalog apps that open a network port no longer ship anonymous access or a shared, publicly known password:
+
+| Service | Protection | Credential (env) |
+| :--- | :--- | :--- |
+| Mosquitto MQTT (`1883`) | `allow_anonymous false` + hashed `password_file`, written by [`scripts/apps/mosquitto_start.sh`](../scripts/apps/mosquitto_start.sh) | `MQTT_USERNAME` / `MQTT_PASSWORD` (label `mqtt`, shared by every bundled MQTT client) |
+| Redis (`6379`) | `--requirepass`; refuses to start without a password | `REDIS_PASSWORD` |
+| code-server, JupyterLab, Grafana, Postgres | Unique per-cluster secret instead of the old public `change-me-phonecluster` default | `PASSWORD`, `JUPYTER_TOKEN`, `GF_SECURITY_ADMIN_PASSWORD`, `POSTGRES_PASSWORD` |
+| Webtop desktop (`3005`) | HTTP Basic auth | `CUSTOM_USER` / `PASSWORD` |
+| Tuya LAN bridge (`8196`) | Device registration, DPS writes, deletes, and live status need `Authorization: Bearer` | `TUYA_BRIDGE_TOKEN` (shared with the air-quality hub) |
+| llama.cpp RPC (`50052`) | `rpc-server` binds `127.0.0.1`; an allowlisting guard owns the public port | Allowlist (no secret) |
+
+### How generated credentials work
+- Profiles reference a secret with a full-value placeholder such as `"PASSWORD": "{{secret:code-server}}"`. The first deploy that needs one creates `app_secret_key` in the **Master's** `cluster.json`; each value is `HMAC-SHA256(app_secret_key, label)`, so apps that share a label (the broker and its clients) always agree.
+- The key stays on the Master: `pc sync` and pairing never copy it to workers, which only receive the derived values for the apps they run. `pc token --rotate` does not change app logins.
+- Show them with `pc apps credentials <app|stack>` on the Master, or **Login** in *Apps & Stacks* (requires the dashboard token). Values passed with `--env KEY=VALUE` at deploy time replace the generated defaults.
+- Jobs receive `PHONECLUSTER_MQTT_USERNAME` / `PHONECLUSTER_MQTT_PASSWORD` once a broker is discovered, and `eval "$(pc services --env)"` exports them in a Master shell. The read-only `GET /api/services` never includes them.
+- Third-party MQTT clients (the Home Assistant MQTT integration, ESPHome `mqtt_username` / `mqtt_password` secrets, Node-RED) use the values from `pc apps credentials mosquitto`.
+
+### llama.cpp RPC guard
+- `llama-rpc-start` runs `rpc-server` on `127.0.0.1:<random port>` and a small stdlib guard on `0.0.0.0:50052`. The guard admits loopback, every cluster node address (including Master's RNDIS `/30` gateways), `network.allowed_master_ips`, and `network.llama_rpc_clients`. Everything else is dropped and logged in `~/phonecluster/logs/llama-rpc-50052.log`.
+- To use the phones from a PC, add the PC's IP (or a `/24`) to `network.llama_rpc_clients` in the Master's `cluster.json`, then **Stop All** and **Start RPC Workers** again.
+- The guard limits *who* can connect; RPC traffic is still unencrypted. On shared Wi-Fi, prefer USB-hub mode or a VPN overlay. `llama-rpc-start <dir> <port> 127.0.0.1` keeps a worker loopback-only (for SSH tunnels or the ADB peer mesh).
+
+### Upgrading an existing cluster
+- Redeploy apps from the updated Master to apply the new defaults. Mosquitto configs written by earlier versions are upgraded automatically on start; a hand-edited `mosquitto.conf` (one without the `# phonecluster-managed` first line) is kept, with a warning if it still allows anonymous clients.
+- Redeploy the broker and its MQTT clients together (the `homestack`, `printfarm-ai-stack`, and `printlab-smart-home-stack` stacks do this).
+- Postgres and Grafana read their password env only when their data directory is first initialized, so existing data keeps the old password. Change it inside the app (`ALTER USER ... PASSWORD`, Grafana admin settings) or pin the old value with `--env POSTGRES_PASSWORD=...` until you do.
+
+### Known limitations
+- Master ↔ worker traffic is HMAC-signed and replay-protected but not encrypted.
+- The control APIs of the other bundled Python services (air-quality hub, print-farm watcher, CAN/DSP/vibration labs, SDS011 bridge), the Node-RED editor, and the go2rtc API have no login yet. Several third-party apps (Uptime Kuma, Open WebUI, Forgejo) make the first visitor the admin, so finish their setup right after deploying. Keep these on a trusted network until they are hardened.
