@@ -54,11 +54,19 @@ curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/in
 ```
 
 The installer:
-- Clones (or updates) PhoneCluster into `~/phonecluster`.
+- Clones PhoneCluster into `~/phonecluster` and checks out the newest verified `vX.Y.Z` release, or updates an existing checkout the same way (see [Updating Safely](#6-updating-safely)). No repository file is checked out before the chosen ref passes its checks.
 - Installs `openssh`, `termux-api`, `python`, `jq`, `tmux`, `git` (pass `--with-compute` for `clang`, `cmake`, `distcc`, `openmpi`, `htop`).
 - Creates global `phonecluster` and short `pc` commands in PATH.
 - Starts `sshd` on port `8022` and sets up `~/.termux/boot/00-start-cluster.sh` (with `termux-wake-lock`).
 - Offers to run `pc wizard` on your Master phone.
+
+**Pin the release (recommended).** Install the same reviewed version on every phone by fetching the installer from that tag and pinning the code to it. Replace `v1.2.3` with a tag from the Releases page:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/v1.2.3/install.sh | PHONECLUSTER_REF=v1.2.3 bash
+```
+
+`PHONECLUSTER_REF` (or `--ref`) also accepts a commit id. Until the first release is published, the plain one-liner uses the tip of `main` and prints a `WARNING`; pin a commit you have reviewed with `PHONECLUSTER_REF=<commit>` to avoid that.
 
 ---
 
@@ -108,6 +116,45 @@ PhoneCluster stays **completely silent on Wi-Fi** by default so strangers cannot
 
 ---
 
+## 6. Updating Safely
+
+Update the Master phone, then push the same code to the workers:
+
+```bash
+pc update --dry-run     # fetch, verify and list the incoming commits without switching
+pc update --sync        # switch to the newest release, then sync it to the workers
+pc update --ref v1.2.3  # or a specific tag or commit id (also read from PHONECLUSTER_REF)
+```
+
+Before switching, PhoneCluster:
+- verifies a signed tag with `git tag -v` and a signed commit with `git verify-commit`;
+- for an unsigned ref, allows only a fast-forward of what is installed, and prints the incoming commits and a diff summary first;
+- refuses a release tag that moved on GitHub, and a checkout with local edits to tracked files.
+
+If a check fails, the checkout is left as it was and `pc update` exits with an error. Re-running the installer on an installed phone updates it the same way. When that update is refused, the installer keeps the current version and finishes the install. If you set `PHONECLUSTER_REF` or required signatures, it stops with an error instead.
+
+If your checkout is already ahead of the newest release (for example it was installed from `main` before releases existed), `pc update` leaves it in place. It moves to the next release that includes your commit.
+
+**Require signed releases.** If the maintainer signs releases, import their public key on each phone and turn on the requirement:
+
+```bash
+gpg --import maintainer.asc        # OpenPGP-signed tags
+# or, for SSH-signed tags: one line per key, "release@example.org ssh-ed25519 AAAA..."
+git -C ~/phonecluster config gpg.ssh.allowedSignersFile ~/.config/phonecluster/allowed_signers
+export PHONECLUSTER_REQUIRE_SIGNED=1   # e.g. in ~/.bashrc, or pass --require-signed
+```
+
+Without the key, a signed release is refused rather than installed unverified. With the requirement on, unsigned refs are refused too.
+
+**Rolling back.** A signed older release can be selected with `pc update --ref <tag>`. Moving back to an older *unsigned* release is refused automatically. Review it, switch by hand, then sync:
+
+```bash
+git -C ~/phonecluster checkout --detach v1.2.2
+pc sync
+```
+
+---
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -117,3 +164,8 @@ PhoneCluster stays **completely silent on Wi-Fi** by default so strangers cannot
 | `pc discover` finds 0 phones | Router AP/Client Isolation enabled, or worker daemons not running | Disable AP Isolation in router Wi-Fi settings, or enter static phone IPs manually in `pc wizard`. |
 | Phone shows `PAUSED (overheated)` | Temperature reached `40.0 °C` | Stand phones vertically with air gaps. Running jobs continue. The worker accepts new jobs again at `37.0 °C`. |
 | `HTTP 401 unauthorized` | The worker's local credential differs from its entry on the Master. | Run `pc sync` on the Master. If it reports shared or missing credentials, follow the [credential migration steps](SECURITY.md#migrating-a-cluster-that-used-shared-credentials). |
+| `WARNING: No PhoneCluster release tags (vX.Y.Z) exist yet` | No release has been published, so the installer used the tip of `main` | Expected until the first release. Pin a commit you reviewed with `PHONECLUSTER_REF=<commit>`. |
+| Update refused: `not a fast-forward of the current checkout` | `origin`'s history was rewritten, or the ref is an older unsigned release | Ask the maintainer what changed. To go back on purpose, see **Rolling back** in [section 6](#6-updating-safely). |
+| Update refused: `could not be verified against a trusted key` | The release is signed by a key this phone does not trust, or no key is configured | Import the maintainer's key ([section 6](#6-updating-safely)). Do not work around the check. |
+| Update refused: `origin moved a release tag` | A published tag was changed on GitHub | Ask the maintainer. Delete the local tag (`git -C ~/phonecluster tag -d <tag>`) only once you trust the new one. |
+| Update refused: `has local changes to tracked files` | Files in `~/phonecluster` were edited, or a Master on another version synced its code over this checkout | Discard the edits (`git -C ~/phonecluster checkout -- .`) or keep updating this phone from the Master with `pc sync`. |

@@ -73,7 +73,12 @@ This audits every connected phone, ranks your best Master (`node0`), disables An
 ```bash
 curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash
 ```
-The installer clones/updates PhoneCluster, installs `openssh`, `termux-api`, `python`, sets up `~/.termux/boot/` auto-start, and creates global `pc` / `phonecluster` commands. Choose **Master** on `node0` and **Worker** on the others.
+The installer clones PhoneCluster and checks out the newest verified `vX.Y.Z` release ([how releases are pinned and verified](#releases--verified-updates)), installs `openssh`, `termux-api`, `python`, sets up `~/.termux/boot/` auto-start, and creates global `pc` / `phonecluster` commands. Choose **Master** on `node0` and **Worker** on the others.
+
+To put the same reviewed release on every phone, fetch the installer from that tag and pin the code to it (replace `v1.2.3` with a tag from the Releases page):
+```bash
+curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/v1.2.3/install.sh | PHONECLUSTER_REF=v1.2.3 bash
+```
 
 ### Step 3 — Add more phones in 15 seconds (Secure Auto-Search Pairing!)
 1. On your **Master phone**, open a temporary 2-minute Pairing Window:
@@ -96,7 +101,8 @@ pc copy model.gguf ~/models/          # Copy datasets/models to all worker phone
 pc token                              # Show unlock token for Web UI (`--rotate` to renew)
 pc sync                               # Sync code & scoped least-privilege configs to workers (pins TLS certs)
 pc tls status --probe                 # Which phones use pinned TLS, legacy HTTP, or are not pinned yet
-pc update --sync                      # Pull latest updates from GitHub & push to workers
+pc update --dry-run                   # Verify the newest release & list its commits without switching
+pc update --sync                      # Switch to the newest verified release & push it to workers
 pc doctor                             # Check SSH, security isolation, temps, 24/7 battery safety
 pc wizard                             # Guided interactive setup wizard
 
@@ -133,6 +139,39 @@ pc usb-hub setup --mode adb --write-config  # Or: sudo bash scripts/07_usb_hub_r
 | **Tier 1: Unrooted Termux** *(Default)* | No | Parallel scripts/jobs, `distcc`, `OpenMPI`, `llama.cpp` RPC & 1.5B–3B local LLMs, Web Dashboard | No native Docker, no port 53, no kernel `ACC` (use PhoneCluster's smart-plug webhook instead). |
 | **Tier 2: Native Debian 13 ARM64 chroot** | Yes (Magisk + stock kernel) | **Full glibc Debian 13 (`apt`)**, Home Assistant Core venv, Mosquitto/Zigbee2MQTT, Nomad, Slurm, AdGuard Home (port 53), Tailscale/WireGuard, `vr-25/acc` battery limits | Stock Android 4.14 kernels omit namespaces/cgroups → no native Docker. |
 | **Tier 3: Ubuntu Touch (Snap Docker) or Droidspaces** | No (UT) / Yes (Android) | **Docker Engine & Containers**, 2-phone Docker Swarm, Home Assistant Container, K3s | On Ubuntu Touch (`scripts/06_ubuntu_touch_node_setup.sh`), Snap Docker bind-mounts must live inside `$HOME` (`~/phonecluster/docker-data`); on Android, requires custom kernel + sparse `ext4` rootfs. |
+
+---
+
+## Releases & Verified Updates
+
+Phones run tagged releases, not whatever was pushed to `main` last.
+
+- **Default:** `install.sh` and `pc update` check out the newest `vMAJOR.MINOR.PATCH` tag (pre-release tags such as `v1.0.0-rc.1` are skipped). Until the first release is published they fall back to the tip of `main` and print a `WARNING`.
+- **Pin a version:** set `PHONECLUSTER_REF` for the installer (or pass `--ref`), and pass `--ref` to `pc update` (it also reads `PHONECLUSTER_REF`). A ref is a tag, a commit id on one of `origin`'s branches or tags, or a branch of `origin`; branches print a warning because they move. The plain one-liner still downloads `install.sh` itself from `main`, so fetch the installer from the tag too:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/v1.2.3/install.sh | PHONECLUSTER_REF=v1.2.3 bash
+  pc update --ref v1.2.3 --sync
+  ```
+- **Checks before switching.** If one fails, the checkout is left as it was:
+  - A signed tag must pass `git tag -v`, and a signed commit `git verify-commit`.
+  - An unsigned ref must be a fast-forward of what is installed. The incoming commits and a diff summary are printed first. Rewritten history and moves back to an older unsigned release are refused.
+  - A release tag that moved on GitHub is refused, and so are local edits to tracked files.
+- **Review first:** `pc update --dry-run` fetches, verifies and lists the incoming commits without switching.
+- **Require signatures:** import the maintainer's public key (`gpg --import`, or `git -C ~/phonecluster config gpg.ssh.allowedSignersFile <file>` for SSH signatures), then set `PHONECLUSTER_REQUIRE_SIGNED=1` or pass `--require-signed`. Unsigned refs are then refused too.
+
+The checkout ends on a detached `HEAD` at the verified commit. [Setup Guide §6](docs/SETUP_GUIDE.md#6-updating-safely) covers rollback and troubleshooting.
+
+### Cutting a release (maintainers)
+
+1. Bump `version` in `pyproject.toml` and `__version__` in `phonecluster/__init__.py` to the same `MAJOR.MINOR.PATCH`, and merge to `main`.
+2. The [Release workflow](.github/workflows/release.yml) runs the full CI suite, then tags that commit `vX.Y.Z` and publishes a GitHub release. Phones get it on their next `pc update`.
+3. **Signed releases:** set the repository variable `RELEASE_TAGGING=manual` (Settings → Secrets and variables → Actions → Variables) so the workflow never creates unsigned tags. After the bump is on `main`, sign and push the tag yourself; the workflow tests and publishes it:
+   ```bash
+   git tag -s v1.2.3 -m "PhoneCluster 1.2.3" <bump-commit>
+   git push origin v1.2.3
+   ```
+
+To publish the current version without bumping it (for example the first release, `v0.1.0`), run the workflow by hand: Actions → Release → Run workflow.
 
 ---
 

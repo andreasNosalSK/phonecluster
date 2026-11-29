@@ -2,8 +2,11 @@
 # PhoneCluster Universal One-Command Installer & Updater
 # Works on: Android Termux (unrooted), Ubuntu Touch (Snap Docker), Debian 13 ARM64 chroot, and Linux/macOS PCs.
 #
-# True one-line remote install:
+# True one-line remote install (newest vX.Y.Z release; main with a warning while none exists):
 #   curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash
+#
+# Pinned to one release (installer and code from the same tag):
+#   curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/v1.2.3/install.sh | PHONECLUSTER_REF=v1.2.3 bash
 #
 # Local install / flags:
 #   bash install.sh --master --with-compute
@@ -17,6 +20,11 @@ NON_INTERACTIVE=0
 DIR_EXPLICIT=0
 INSTALL_DIR="${PHONECLUSTER_DIR:-${HOME}/phonecluster}"
 REPO_URL="${PHONECLUSTER_REPO_URL:-https://github.com/andreasNosalSK/phonecluster.git}"
+RELEASE_REF="${PHONECLUSTER_REF:-}"
+REQUIRE_SIGNED=0
+case "$(printf '%s' "${PHONECLUSTER_REQUIRE_SIGNED:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) REQUIRE_SIGNED=1 ;;
+esac
 
 usage() {
   cat <<'EOF'
@@ -30,8 +38,14 @@ Options:
   --node-id <id>      Node ID (e.g. node0, node1, node2)
   --with-compute      Also install clang, cmake, distcc, openmpi, htop
   --dir <path>        Install directory (default: ~/phonecluster)
+  --ref <ref>         Release tag, commit or origin branch to install (default: $PHONECLUSTER_REF,
+                      else the newest vX.Y.Z release tag, or main with a warning while none exists)
+  --require-signed    Refuse refs without a verified git signature (or PHONECLUSTER_REQUIRE_SIGNED=1)
   --non-interactive   Skip prompts and use flags/defaults
   -h, --help          Show this help
+
+Signed tags and commits must pass `git tag -v` / `git verify-commit`. Unsigned ones must be a
+fast-forward of the current checkout, and the incoming commits are listed before switching.
 EOF
 }
 
@@ -52,6 +66,191 @@ ask() {
   printf '%s' "${reply:-${default_val}}"
 }
 
+# ---------------------------------------------------------------------------
+# Release pinning: choose, verify and check out the ref this install runs.
+# `pc update` applies the same rules in phonecluster/updater.py, and
+# tests/test_release_pinning.py runs both through the same scenarios, so change
+# their rules and messages together.
+#   * RELEASE_REF (PHONECLUSTER_REF / --ref) names a tag, commit id or origin branch.
+#   * Otherwise the newest vMAJOR.MINOR.PATCH tag is used, or origin/main with a
+#     warning while no release tag exists.
+#   * Signed tags must pass `git tag -v` and signed commits `git verify-commit`.
+#   * Unsigned targets must fast-forward the current checkout, and the incoming
+#     commits are printed first. REQUIRE_SIGNED=1 refuses unsigned targets.
+#   * The checkout ends on a detached HEAD at the verified commit.
+# These functions run inside `if ! pc_checkout_release ...`, where `set -e` is
+# off, so every step checks its own exit status.
+# ---------------------------------------------------------------------------
+RELEASE_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+pc_valid_ref() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ && "$1" != *..* && "$1" != *//* && "$1" != */.* \
+     && "$1" != */ && "$1" != *. && "$1" != *.lock ]]
+}
+
+pc_git() {
+  LC_ALL=C GIT_TERMINAL_PROMPT=0 git -C "${INSTALL_DIR}" "$@"
+}
+
+# Commit messages are untrusted: replace terminal controls and bidi overrides before printing.
+pc_clean() {
+  LC_ALL=C tr '\000-\010\013-\037\177' '[?*]' \
+    | LC_ALL=C sed -e $'s/\xc2[\x80-\x9f]/?/g' -e $'s/\xe2\x80[\x8e\x8f\xaa-\xae]/?/g' -e $'s/\xe2\x81[\xa6-\xa9]/?/g'
+}
+
+pc_indent() {
+  pc_clean | sed 's/^/  /'
+}
+
+pc_commit_of() {
+  pc_git rev-parse --verify --quiet "$1^{commit}" 2>/dev/null
+}
+
+# Sets PC_KIND (tag, commit or branch), PC_NAME and PC_COMMIT.
+pc_select_ref() {
+  PC_KIND="" PC_NAME="" PC_COMMIT=""
+  if [[ -n "${RELEASE_REF}" ]]; then
+    local lower
+    lower="$(printf '%s' "${RELEASE_REF}" | tr '[:upper:]' '[:lower:]')"
+    PC_NAME="${RELEASE_REF}"
+    if PC_COMMIT="$(pc_commit_of "refs/tags/${RELEASE_REF}")"; then
+      PC_KIND="tag"
+    elif [[ "${RELEASE_REF}" =~ ^[0-9a-fA-F]{7,64}$ ]] && PC_COMMIT="$(pc_commit_of "${RELEASE_REF}")" \
+        && [[ "${PC_COMMIT}" == "${lower}"* ]]; then
+      PC_KIND="commit"
+    elif PC_COMMIT="$(pc_commit_of "refs/remotes/origin/${RELEASE_REF}")"; then
+      PC_KIND="branch"
+    else
+      echo "Error: unknown PhoneCluster ref '${RELEASE_REF}': no tag, commit or origin branch has that name." >&2
+      return 1
+    fi
+    return 0
+  fi
+  PC_NAME="$(pc_git tag --list 'v*' --sort=-v:refname | grep -E "${RELEASE_TAG_RE}" | head -n 1 || true)"
+  if [[ -n "${PC_NAME}" ]]; then
+    PC_KIND="tag"
+    PC_COMMIT="$(pc_commit_of "refs/tags/${PC_NAME}")" && return 0
+    echo "Error: release tag ${PC_NAME} does not point to a commit." >&2
+    return 1
+  fi
+  PC_NAME="main" PC_KIND="branch"
+  PC_COMMIT="$(pc_commit_of "refs/remotes/origin/main")" && return 0
+  echo "Error: origin has no release tags and no 'main' branch; set PHONECLUSTER_REF." >&2
+  return 1
+}
+
+# Whether the tag object (for tags) or the commit (otherwise) carries a signature.
+pc_is_signed() {
+  local object
+  if [[ "${PC_KIND}" == "tag" ]]; then
+    [[ "$(pc_git cat-file -t "refs/tags/${PC_NAME}" 2>/dev/null)" == "tag" ]] || return 1
+    object="$(pc_git cat-file tag "refs/tags/${PC_NAME}")" || return 1
+    grep -qE '^-----BEGIN (PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----$' <<<"${object}"
+  else
+    object="$(pc_git cat-file commit "${PC_COMMIT}")" || return 1
+    grep -qE '^gpgsig(-sha256)? ' <<<"${object%%$'\n\n'*}"
+  fi
+}
+
+pc_verify_signature() {
+  local out rc=0
+  if [[ "${PC_KIND}" == "tag" ]]; then
+    out="$(pc_git tag -v "${PC_NAME}" 2>&1 >/dev/null)" || rc=$?
+  else
+    out="$(pc_git verify-commit "${PC_COMMIT}" 2>&1 >/dev/null)" || rc=$?
+  fi
+  [[ -z "${out}" ]] || printf '%s\n' "${out}" | pc_indent
+  return "${rc}"
+}
+
+pc_print_incoming() {  # <from> <to>
+  local count
+  count="$(pc_git rev-list --count "$1..$2")" || return 1
+  echo "Incoming commits ${1:0:12}..${2:0:12} (${count}):"
+  pc_git log --max-count=20 --no-decorate --date=short --format='  %h %ad %s (%an)' "$1..$2" | pc_clean
+  if (( count > 20 )); then
+    echo "  ... and $(( count - 20 )) more: git -C \"${INSTALL_DIR}\" log ${1:0:12}..${2:0:12}"
+  fi
+  pc_git diff --shortstat "$1" "$2" | pc_clean
+}
+
+# $1: "fresh" for a new --no-checkout clone, "existing" for an installed checkout.
+pc_checkout_release() {
+  local mode="$1" head="" signed=0 fetch_log ahead
+  if [[ "${mode}" == "existing" ]]; then
+    echo "Fetching PhoneCluster releases from origin..."
+    if ! fetch_log="$(pc_git fetch --tags origin 2>&1)"; then
+      if [[ "${fetch_log}" == *"would clobber existing tag"* ]]; then
+        echo "Error: origin moved a release tag that this checkout already has; refusing to update." >&2
+        echo "  A published tag should never change. Ask the maintainer what happened; once you trust the new tag," >&2
+        echo "  delete the local copy (git -C \"${INSTALL_DIR}\" tag -d <tag>) and run the installer again." >&2
+      else
+        echo "Error: could not fetch from origin." >&2
+      fi
+      printf '%s\n' "${fetch_log}" | pc_indent >&2
+      return 1
+    fi
+    if ! head="$(pc_git rev-parse --verify --quiet HEAD)"; then
+      echo "Error: ${INSTALL_DIR} has no checked-out commit." >&2
+      return 1
+    fi
+  fi
+  pc_select_ref || return 1
+  echo "Selected ${PC_KIND} ${PC_NAME} (commit ${PC_COMMIT:0:12})."
+  if [[ "${PC_KIND}" == "branch" ]]; then
+    if [[ -n "${RELEASE_REF}" ]]; then
+      echo "WARNING: '${PC_NAME}' is a branch: you get whatever was pushed to it last, not a reviewed release." >&2
+    else
+      echo "WARNING: No PhoneCluster release tags (vX.Y.Z) exist yet; using the unreviewed tip of 'main'." >&2
+    fi
+    echo "WARNING: Pin a reviewed commit with PHONECLUSTER_REF=<commit> or pc update --ref <commit>." >&2
+  fi
+
+  if pc_is_signed; then
+    echo "Verifying the signature on ${PC_NAME}..."
+    if ! pc_verify_signature; then
+      echo "Error: the signature on ${PC_NAME} could not be verified against a trusted key; refusing to switch." >&2
+      echo "  Import the maintainer's key (gpg --import KEYFILE, or set gpg.ssh.allowedSignersFile for SSH signatures) and retry." >&2
+      return 1
+    fi
+    signed=1
+  elif [[ "${REQUIRE_SIGNED}" -eq 1 ]]; then
+    echo "Error: ${PC_NAME} is not signed, and signed releases are required (--require-signed / PHONECLUSTER_REQUIRE_SIGNED)." >&2
+    return 1
+  fi
+
+  if [[ "${mode}" == "fresh" ]]; then
+    [[ "${signed}" -eq 1 ]] || echo "Note: ${PC_NAME} is unsigned; a fresh install has no earlier checkout to compare it with."
+    pc_git log -1 --no-decorate --date=short --format='  %h %ad %s (%an)' "${PC_COMMIT}" | pc_clean
+  elif [[ "${head}" == "${PC_COMMIT}" ]]; then
+    echo "Already at ${PC_NAME} (${head:0:12})."
+    pc_git checkout --quiet --detach "${PC_COMMIT}" || return 1
+    return 0
+  elif pc_git merge-base --is-ancestor "${head}" "${PC_COMMIT}"; then
+    pc_print_incoming "${head}" "${PC_COMMIT}" || return 1
+  elif [[ "${signed}" -eq 1 ]]; then
+    echo "Note: ${PC_NAME} is not a fast-forward of ${head:0:12}; switching because its signature verified."
+    pc_print_incoming "${head}" "${PC_COMMIT}" || return 1
+  elif [[ -z "${RELEASE_REF}" ]] && pc_git merge-base --is-ancestor "${PC_COMMIT}" "${head}"; then
+    ahead="$(pc_git rev-list --count "${PC_COMMIT}..${head}")" || ahead="?"
+    echo "This checkout (${head:0:12}) already contains ${PC_NAME} and is ${ahead} commit(s) ahead of it; leaving it as is."
+    echo "To switch to the release anyway, review it and run: git -C \"${INSTALL_DIR}\" checkout --detach ${PC_NAME}"
+    return 0
+  else
+    echo "Error: ${PC_NAME} (${PC_COMMIT:0:12}) is not a fast-forward of the current checkout (${head:0:12}); refusing to switch." >&2
+    echo "  This happens when origin's history was rewritten, or when going back to an older unsigned release." >&2
+    echo "  If that is intended, review the commit and switch by hand: git -C \"${INSTALL_DIR}\" checkout --detach ${PC_COMMIT:0:12}" >&2
+    return 1
+  fi
+
+  if [[ "${mode}" == "existing" && -n "$(pc_git status --porcelain --untracked-files=no)" ]]; then
+    echo "Error: ${INSTALL_DIR} has local changes to tracked files; commit or stash them first." >&2
+    return 1
+  fi
+  pc_git checkout --quiet --detach "${PC_COMMIT}" || return 1
+  echo "PhoneCluster is now at ${PC_NAME} (${PC_COMMIT:0:12})."
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --master) ROLE="master"; shift ;;
@@ -63,6 +262,10 @@ while [[ $# -gt 0 ]]; do
     --dir)
       [[ $# -ge 2 ]] || { echo "Error: --dir requires a path" >&2; usage; exit 2; }
       INSTALL_DIR="$2"; DIR_EXPLICIT=1; shift 2 ;;
+    --ref)
+      [[ $# -ge 2 ]] || { echo "Error: --ref requires a tag, commit or branch" >&2; usage; exit 2; }
+      RELEASE_REF="$2"; shift 2 ;;
+    --require-signed) REQUIRE_SIGNED=1; shift ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
@@ -71,6 +274,11 @@ done
 
 if [[ -n "${NODE_ID}" && ! "${NODE_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; then
   echo "Error: Invalid --node-id '${NODE_ID}' (must start with alphanumeric and contain only A-Za-z0-9._-, max 40 chars)." >&2
+  exit 2
+fi
+
+if [[ -n "${RELEASE_REF}" ]] && ! pc_valid_ref "${RELEASE_REF}"; then
+  echo "Error: Invalid PHONECLUSTER_REF/--ref '${RELEASE_REF}' (use a release tag such as v1.2.3, a commit id or a branch name)." >&2
   exit 2
 fi
 
@@ -119,7 +327,17 @@ fi
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
   if command -v git >/dev/null 2>&1; then
     echo "Existing installation found at ${INSTALL_DIR} — updating..."
-    git -C "${INSTALL_DIR}" pull --ff-only || echo "Warning: git pull skipped (local changes or offline?)."
+    if ! pc_checkout_release existing; then
+      if [[ -n "${RELEASE_REF}" || "${REQUIRE_SIGNED}" -eq 1 ]]; then
+        echo "Error: the requested PhoneCluster release was not installed; ${INSTALL_DIR} is unchanged." >&2
+        exit 1
+      fi
+      # Re-running the installer to reconfigure a phone still works offline or on a refused update.
+      echo "Warning: update skipped; keeping the current checkout in ${INSTALL_DIR}." >&2
+    fi
+  elif [[ -n "${RELEASE_REF}" ]]; then
+    echo "Error: git is required to check out '${RELEASE_REF}' in ${INSTALL_DIR}." >&2
+    exit 1
   fi
 elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
   if ! command -v git >/dev/null 2>&1; then
@@ -133,7 +351,24 @@ elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
     fi
   fi
   echo "Cloning PhoneCluster into ${INSTALL_DIR}..."
-  git clone "${REPO_URL}" "${INSTALL_DIR}"
+  CLONE_MADE_DIR=1
+  if [[ -e "${INSTALL_DIR}" ]]; then
+    CLONE_MADE_DIR=0
+  fi
+  # --no-checkout: no repository file is checked out until a ref has been chosen and verified.
+  git clone --no-checkout "${REPO_URL}" "${INSTALL_DIR}"
+  if ! pc_checkout_release fresh; then
+    if [[ "${CLONE_MADE_DIR}" -eq 1 ]]; then
+      rm -rf -- "${INSTALL_DIR}"
+    else
+      rm -rf -- "${INSTALL_DIR}/.git"
+    fi
+    echo "Error: no verified PhoneCluster release could be checked out, so nothing was installed." >&2
+    exit 1
+  fi
+elif [[ -n "${RELEASE_REF}" ]]; then
+  echo "Error: ${INSTALL_DIR} is not a git checkout, so '${RELEASE_REF}' cannot be checked out there." >&2
+  exit 1
 fi
 
 ENV_LABEL="Standard Linux / Debian"
