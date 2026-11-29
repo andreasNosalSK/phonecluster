@@ -21,6 +21,7 @@ from __future__ import annotations
 import html
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -35,27 +36,105 @@ from pathlib import Path
 from typing import Any, Callable
 
 MAX_BODY_BYTES = 64 * 1024
+MAX_DEVICES = 128
 REDACTED_VALUE = "***REDACTED***"
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+_DPS_KEY_RE = re.compile(r"^[1-9][0-9]{0,2}$")
+_MQTT_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
 _VALID_VERSIONS = {"3.1", "3.2", "3.3", "3.4", "3.5"}
+
+_BLOCKED_V4_NETS = (
+    ipaddress.IPv4Network("169.254.0.0/16"),  # link-local / cloud metadata
+    ipaddress.IPv4Network("100.64.0.0/10"),   # CGNAT / shared address space
+    ipaddress.IPv4Network("192.0.0.0/24"),    # IETF protocol assignments
+    ipaddress.IPv4Network("198.18.0.0/15"),   # benchmark testing
+    ipaddress.IPv4Network("240.0.0.0/4"),     # reserved / limited broadcast 255.255.255.255
+)
+_BLOCKED_V6_NETS = (
+    ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IMDSv2 IPv6
+)
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def _extract_embedded_addrs(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Return address plus any embedded IPv4 addresses (IPv4-mapped, 6to4, Teredo, NAT64)."""
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            out.append(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            out.append(addr.sixtofour)
+        if addr.teredo is not None:
+            out.extend(addr.teredo)
+        if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL:
+            out.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    return out
 
 
 def validate_lan_ip(raw_ip: str) -> str:
     """Validate that a Tuya target IP is a strict private/loopback LAN IP address."""
     clean = str(raw_ip or "").strip()
+    if "%" in clean:
+        raise ValueError(f"IPv6 zone identifiers are not allowed: {clean!r}")
     try:
-        addr = ipaddress.ip_address(clean)
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
+        root_addr = ipaddress.ip_address(clean)
     except ValueError as exc:
         raise ValueError(f"Invalid IP address: {clean!r}") from exc
-    if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-        raise ValueError(f"Disallowed non-LAN IP address: {addr}")
-    if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.IPv4Network("169.254.0.0/16"):
-        raise ValueError(f"Metadata IP address blocked: {addr}")
-    if not (addr.is_private or addr.is_loopback):
-        raise ValueError(f"Public IP address blocked (LAN-only bridge): {addr}")
-    return str(addr)
+
+    addrs = _extract_embedded_addrs(root_addr)
+    # If IPv6 wraps an IPv4 address (e.g. ::ffff:192.168.1.10), check the embedded IPv4(s);
+    # for native IPv6 or Teredo, every checked address must be strictly LAN-safe.
+    targets = addrs[1:] if len(addrs) > 1 else addrs
+    for addr in targets:
+        if addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+            raise ValueError(f"Disallowed non-LAN IP address: {addr}")
+        if isinstance(addr, ipaddress.IPv4Address):
+            for net in _BLOCKED_V4_NETS:
+                if addr in net:
+                    raise ValueError(f"Blocked special-use IPv4 address: {addr}")
+        else:
+            for net in _BLOCKED_V6_NETS:
+                if addr in net:
+                    raise ValueError(f"Blocked special-use IPv6 address: {addr}")
+        if not (addr.is_private or addr.is_loopback):
+            raise ValueError(f"Public IP address blocked (LAN-only bridge): {addr}")
+    if isinstance(root_addr, ipaddress.IPv6Address) and root_addr.ipv4_mapped is not None:
+        return str(root_addr.ipv4_mapped)
+    return str(root_addr)
+
+
+def _validate_mqtt_host(host: str) -> str:
+    h = str(host or "").strip()
+    if not h:
+        return ""
+    if h.startswith("-") or not _MQTT_HOST_RE.fullmatch(h):
+        raise ValueError(f"Invalid MQTT host: {h!r}")
+    return h
+
+
+def _validate_dps_value(val: Any) -> bool | int | float | str:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if abs(val) > 10**12:
+            raise ValueError("DPS integer value out of bounds")
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError("DPS float value must be finite")
+        return val
+    if isinstance(val, str):
+        if len(val) > 256:
+            raise ValueError("DPS string value exceeds 256 characters")
+        return val
+    raise ValueError(f"Unsupported DPS value type: {type(val).__name__}")
+
+
+def _clean_text(raw: Any, default: str, max_len: int) -> str:
+    txt = str(raw if raw is not None else default).strip()
+    txt = "".join(ch for ch in txt if ord(ch) >= 32 and ch != "\x7f")
+    return (txt or default)[:max_len]
 
 
 def _redact_device(dev: dict[str, Any]) -> dict[str, Any]:
@@ -95,12 +174,21 @@ class TuyaLocalBridge:
         data_dir: Path,
         *,
         mqtt_host: str = "",
+        mqtt_port: int = 1883,
         driver_fn: Callable[[dict[str, Any], str, dict[str, Any] | None], dict[str, Any]] | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.devices_path = self.data_dir / "tuya_devices.json"
-        self.mqtt_host = mqtt_host.strip()
+        try:
+            self.mqtt_host = _validate_mqtt_host(mqtt_host)
+        except ValueError:
+            self.mqtt_host = ""
+        try:
+            mp = int(mqtt_port)
+            self.mqtt_port = mp if 1 <= mp <= 65535 else 1883
+        except (TypeError, ValueError):
+            self.mqtt_port = 1883
         self._driver_override = driver_fn
         self._lock = threading.RLock()
         self.devices: dict[str, dict[str, Any]] = {}
@@ -114,8 +202,29 @@ class TuyaLocalBridge:
             raw = json.loads(self.devices_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 for k, v in raw.items():
+                    if len(self.devices) >= MAX_DEVICES:
+                        break
                     if isinstance(v, dict) and _ID_RE.fullmatch(str(k)):
-                        self.devices[str(k)] = v
+                        try:
+                            ip = validate_lan_ip(str(v.get("ip") or ""))
+                        except ValueError:
+                            continue
+                        ver = str(v.get("version") or "3.3").strip()
+                        if ver not in _VALID_VERSIONS:
+                            ver = "3.3"
+                        key = str(v.get("local_key") or "").strip()
+                        if not key:
+                            continue
+                        did = str(k)
+                        self.devices[did] = {
+                            "id": did,
+                            "tuya_id": _clean_text(v.get("tuya_id"), did, 64),
+                            "name": _clean_text(v.get("name"), did, 64),
+                            "ip": ip,
+                            "local_key": key,
+                            "version": ver,
+                            "category": _clean_text(v.get("category"), "generic", 32),
+                        }
         except (OSError, ValueError):
             pass
 
@@ -123,23 +232,26 @@ class TuyaLocalBridge:
         _atomic_write_json(self.devices_path, self.devices, mode=0o600)
 
     def _publish_mqtt(self, dev_id: str, payload: dict[str, Any]) -> None:
-        if not self.mqtt_host or not shutil.which("mosquitto_pub"):
+        if not self.mqtt_host or not _ID_RE.fullmatch(dev_id) or not shutil.which("mosquitto_pub"):
             return
         try:
+            raw = json.dumps(payload, allow_nan=False).encode("utf-8")
             subprocess.run(
                 [
                     "mosquitto_pub",
                     "-h",
                     self.mqtt_host,
+                    "-p",
+                    str(self.mqtt_port),
                     "-t",
                     f"phonecluster/tuya/{dev_id}/state",
-                    "-m",
-                    json.dumps(payload),
+                    "-s",
                 ],
+                input=raw,
                 capture_output=True,
                 timeout=4.0,
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError):
             pass
 
     def register_device(self, raw: dict[str, Any]) -> dict[str, Any]:
@@ -154,22 +266,24 @@ class TuyaLocalBridge:
             raise ValueError(f"Unsupported Tuya protocol version '{version}' (allowed: {sorted(_VALID_VERSIONS)})")
 
         with self._lock:
+            if dev_id not in self.devices and len(self.devices) >= MAX_DEVICES:
+                raise ValueError(f"Maximum configured Tuya devices ({MAX_DEVICES}) reached")
             existing = self.devices.get(dev_id) or {}
             raw_key = str(raw.get("local_key") or "").strip()
             if raw_key == REDACTED_VALUE and existing.get("local_key"):
                 local_key = str(existing["local_key"])
             else:
                 local_key = raw_key
-            if not local_key:
-                raise ValueError("Tuya device requires non-empty 'local_key'")
+            if not local_key or len(local_key) > 128:
+                raise ValueError("Tuya device requires non-empty 'local_key' (<= 128 chars)")
             rec = {
                 "id": dev_id,
-                "tuya_id": str(raw.get("tuya_id") or dev_id).strip()[:64],
-                "name": str(raw.get("name") or dev_id).strip()[:64],
+                "tuya_id": _clean_text(raw.get("tuya_id"), dev_id, 64),
+                "name": _clean_text(raw.get("name"), dev_id, 64),
                 "ip": ip,
                 "local_key": local_key,
                 "version": version,
-                "category": str(raw.get("category") or "generic").strip()[:32],
+                "category": _clean_text(raw.get("category"), "generic", 32),
             }
             self.devices[dev_id] = rec
             self._save_devices_locked()
@@ -190,21 +304,34 @@ class TuyaLocalBridge:
 
     def _exec_driver(self, dev: dict[str, Any], action: str, dps: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._driver_override is not None:
-            return self._driver_override(dict(dev), action, dps)
+            try:
+                res = self._driver_override(dict(dev), action, dps)
+            except (OSError, ValueError, TypeError) as exc:
+                raise RuntimeError(f"Tuya driver error: {exc}") from exc
+            if isinstance(res, dict) and res.get("Error"):
+                raise RuntimeError(f"Tuya device error: {res.get('Error')}")
+            return res if isinstance(res, dict) else {"result": res}
         try:
             import tinytuya  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError("tinytuya is not installed in this environment (install via Tier 2 venv or Docker image)") from exc
 
-        d = tinytuya.Device(dev["tuya_id"], dev["ip"], dev["local_key"], version=float(dev["version"]))
-        d.set_socketTimeout(4.0)
-        d.set_socketRetryLimit(2)
-        if action == "status":
-            res = d.status()
-        elif action == "set_dps" and dps:
-            res = d.set_multiple_values(dps)
-        else:
-            raise ValueError(f"Unsupported driver action: {action}")
+        try:
+            d = tinytuya.Device(dev["tuya_id"], dev["ip"], dev["local_key"], version=float(dev["version"]))
+            d.set_socketTimeout(4.0)
+            d.set_socketRetryLimit(2)
+            if action == "status":
+                res = d.status()
+            elif action == "set_dps" and dps:
+                res = d.set_multiple_values(dps)
+            else:
+                raise ValueError(f"Unsupported driver action: {action}")
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"Tuya LAN communication error: {exc}") from exc
+        if isinstance(res, dict) and res.get("Error"):
+            raise RuntimeError(f"Tuya device error: {res.get('Error')}")
         return res if isinstance(res, dict) else {"result": res}
 
     def get_status(self, dev_id: str) -> dict[str, Any]:
@@ -212,7 +339,8 @@ class TuyaLocalBridge:
             dev = self.devices.get(dev_id)
             if not dev:
                 raise KeyError(f"Tuya device '{dev_id}' not found")
-        res = self._exec_driver(dev, "status", None)
+            dev_copy = dict(dev)
+        res = self._exec_driver(dev_copy, "status", None)
         with self._lock:
             self._last_dps[dev_id] = res
         self._publish_mqtt(dev_id, {"device_id": dev_id, "ts": int(time.time()), "data": res})
@@ -224,14 +352,15 @@ class TuyaLocalBridge:
         clean_dps: dict[str, Any] = {}
         for k, v in dps.items():
             sk = str(k).strip()
-            if not sk.isdigit():
-                raise ValueError(f"DPS key must be numeric string (got {k!r})")
-            clean_dps[sk] = v
+            if not _DPS_KEY_RE.fullmatch(sk):
+                raise ValueError(f"DPS key must be an ASCII integer string 1..999 (got {k!r})")
+            clean_dps[sk] = _validate_dps_value(v)
         with self._lock:
             dev = self.devices.get(dev_id)
             if not dev:
                 raise KeyError(f"Tuya device '{dev_id}' not found")
-        res = self._exec_driver(dev, "set_dps", clean_dps)
+            dev_copy = dict(dev)
+        res = self._exec_driver(dev_copy, "set_dps", clean_dps)
         with self._lock:
             self._last_dps[dev_id] = {"dps": clean_dps, "response": res}
         self._publish_mqtt(dev_id, {"device_id": dev_id, "ts": int(time.time()), "dps": clean_dps})
@@ -240,9 +369,9 @@ class TuyaLocalBridge:
     def render_html(self) -> str:
         devs = self.list_devices()
         rows = "".join(
-            f"<tr><td>{html.escape(d['id'])}</td><td>{html.escape(d['name'])}</td>"
-            f"<td>{html.escape(d['ip'])}</td><td>{html.escape(d['version'])}</td>"
-            f"<td>{html.escape(d['local_key'])}</td></tr>"
+            f"<tr><td>{html.escape(str(d.get('id', '')))}</td><td>{html.escape(str(d.get('name', '')))}</td>"
+            f"<td>{html.escape(str(d.get('ip', '')))}</td><td>{html.escape(str(d.get('version', '')))}</td>"
+            f"<td>{html.escape(str(d.get('local_key', '')))}</td></tr>"
             for d in devs
         )
         empty = "<tr><td colspan='5'>No Tuya devices registered yet.</td></tr>"
@@ -259,8 +388,21 @@ class TuyaLocalBridge:
         )
 
 
+class _HardenedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
 def make_handler(bridge: TuyaLocalBridge) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.request.settimeout(10.0)
+            except OSError:
+                pass
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -272,22 +414,32 @@ def make_handler(bridge: TuyaLocalBridge) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_json(self, code: int, data: Any) -> None:
+            self._send(code, "application/json", json.dumps(data, allow_nan=False).encode("utf-8"))
+
         def _read_json(self) -> dict[str, Any] | None:
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
                 return None
-            if clen <= 0 or clen > MAX_BODY_BYTES:
-                self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 64 KB"}')
+            if clen <= 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty request body"})
+                return None
+            if clen > MAX_BODY_BYTES:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload exceeds 64 KB"})
+                return None
+            raw = self.rfile.read(clen)
+            if len(raw) != clen:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated request body"})
                 return None
             try:
-                obj = json.loads(self.rfile.read(clen).decode("utf-8"))
+                obj = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return None
             if not isinstance(obj, dict):
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"JSON body must be an object"}')
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object"})
                 return None
             return obj
 
@@ -296,57 +448,70 @@ def make_handler(bridge: TuyaLocalBridge) -> type[BaseHTTPRequestHandler]:
             if path == "/":
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", bridge.render_html().encode("utf-8"))
             elif path == "/devices":
-                self._send(HTTPStatus.OK, "application/json", json.dumps({"devices": bridge.list_devices()}).encode("utf-8"))
+                self._send_json(HTTPStatus.OK, {"devices": bridge.list_devices()})
             elif path.startswith("/device/") and path.endswith("/status"):
                 dev_id = urllib.parse.unquote(path[len("/device/") : -len("/status")].strip("/"))
+                if not _ID_RE.fullmatch(dev_id):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid device id"})
+                    return
                 try:
                     res = bridge.get_status(dev_id)
                 except KeyError as exc:
-                    self._send(HTTPStatus.NOT_FOUND, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                     return
                 except RuntimeError as exc:
-                    self._send(HTTPStatus.SERVICE_UNAVAILABLE, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
                     return
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+                self._send_json(HTTPStatus.OK, res)
             else:
-                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
             path = urllib.parse.urlsplit(self.path).path
+            is_devices = path == "/devices"
+            is_dps = path.startswith("/device/") and path.endswith("/dps")
+            if not (is_devices or is_dps):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            dev_id = ""
+            if is_dps:
+                dev_id = urllib.parse.unquote(path[len("/device/") : -len("/dps")].strip("/"))
+                if not _ID_RE.fullmatch(dev_id):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid device id"})
+                    return
             obj = self._read_json()
             if obj is None:
                 return
             try:
-                if path == "/devices":
+                if is_devices:
                     res = {"device": bridge.register_device(obj)}
-                elif path.startswith("/device/") and path.endswith("/dps"):
-                    dev_id = urllib.parse.unquote(path[len("/device/") : -len("/dps")].strip("/"))
+                else:
                     dps = obj.get("dps") if "dps" in obj else obj
                     res = bridge.set_dps(dev_id, dps)
-                else:
-                    self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
-                    return
             except KeyError as exc:
-                self._send(HTTPStatus.NOT_FOUND, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 return
             except RuntimeError as exc:
-                self._send(HTTPStatus.SERVICE_UNAVAILABLE, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
                 return
             except (ValueError, TypeError) as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
-            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+            self._send_json(HTTPStatus.OK, res)
 
         def do_DELETE(self) -> None:  # noqa: N802
             path = urllib.parse.urlsplit(self.path).path
             if path.startswith("/devices/"):
                 dev_id = urllib.parse.unquote(path[len("/devices/") :].strip("/"))
+                if not _ID_RE.fullmatch(dev_id):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid device id"})
+                    return
                 if bridge.remove_device(dev_id):
-                    self._send(HTTPStatus.OK, "application/json", json.dumps({"deleted": dev_id}).encode("utf-8"))
+                    self._send_json(HTTPStatus.OK, {"deleted": dev_id})
                 else:
-                    self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"device not found"}')
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "device not found"})
             else:
-                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     return Handler
 
@@ -355,8 +520,9 @@ def main() -> None:
     port = int(os.environ.get("PORT", "8196"))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     mqtt_host = os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", "")
-    bridge = TuyaLocalBridge(data_dir, mqtt_host=mqtt_host)
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(bridge))
+    mqtt_port = int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT") or "1883")
+    bridge = TuyaLocalBridge(data_dir, mqtt_host=mqtt_host, mqtt_port=mqtt_port)
+    srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(bridge))
     print(f"tuya_local_bridge listening on 0.0.0.0:{port} (devices={len(bridge.devices)})", flush=True)
     try:
         srv.serve_forever()

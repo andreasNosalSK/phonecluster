@@ -669,6 +669,7 @@ class WorkerState:
             if new_safety is not None:
                 self.safety = new_safety
                 self.thermal_gate.update_limits(new_safety.max_temp_c, new_safety.resume_temp_c)
+                self._health_sample = None
             if new_max_conc is not None:
                 self.max_concurrency = new_max_conc
             if new_allowed_ips is not None and compiled_clients is not None:
@@ -685,6 +686,21 @@ class WorkerState:
             cur_signed_only = bool(self.require_signed_requests)
         if new_safety is not None:
             self._health_wakeup.set()
+            try:
+                self.supervisor._atomic_write_json(
+                    self.supervisor.thermal_file,
+                    {
+                        "block_temp_c": new_safety.max_temp_c,
+                        "resume_temp_c": new_safety.resume_temp_c,
+                        "pause_running_at_c": new_safety.pause_running_at_c,
+                    },
+                )
+            except OSError:
+                pass
+            try:
+                self.supervisor.check_thermal_once()
+            except Exception:
+                pass
 
         # Persist OUTSIDE `self.lock` (serialized by `_config_update_lock`) so eMMC fsync never stalls /health or /exec
         persisted = False
@@ -1275,22 +1291,6 @@ def _execute_job_payload(state: WorkerState, payload: dict[str, Any]) -> tuple[i
     if not isinstance(extra_env, dict):
         return HTTPStatus.BAD_REQUEST, {"error": "'env' must be a JSON object"}
 
-    req_workdir = payload.get("workdir")
-    if req_workdir is not None and req_workdir != "":
-        if not isinstance(req_workdir, str) or "\x00" in req_workdir:
-            return HTTPStatus.BAD_REQUEST, {"error": "invalid workdir path"}
-        try:
-            raw_p = Path(req_workdir).expanduser()
-            cwd = (raw_p if raw_p.is_absolute() else (state.workdir / raw_p)).resolve()
-            exists_dir = cwd.exists() and cwd.is_dir()
-        except (OSError, ValueError, RuntimeError) as exc:
-            return HTTPStatus.BAD_REQUEST, {"error": f"invalid workdir path: {exc}"}
-    else:
-        cwd = state.workdir
-        exists_dir = cwd.exists() and cwd.is_dir()
-    if not exists_dir:
-        return HTTPStatus.BAD_REQUEST, {"error": f"workdir does not exist: {cwd}"}
-
     use_chroot = bool(payload.get("chroot", False))
     raw_chroot_path = payload.get("chroot_path")
     if raw_chroot_path is not None and not isinstance(raw_chroot_path, str):
@@ -1301,6 +1301,28 @@ def _execute_job_payload(state: WorkerState, payload: dict[str, Any]) -> tuple[i
             validated_chroot_path = resolve_chroot_path(str(raw_chroot_path or state.chroot_path or ""))
         except ValueError as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+    req_workdir = payload.get("workdir")
+    if req_workdir is not None and req_workdir != "":
+        if not isinstance(req_workdir, str) or "\x00" in req_workdir:
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid workdir path"}
+        if use_chroot:
+            if not req_workdir.startswith("/") or ".." in req_workdir.split("/") or "\n" in req_workdir or "\r" in req_workdir:
+                return HTTPStatus.BAD_REQUEST, {"error": f"invalid chroot workdir path: {req_workdir}"}
+            cwd = state.workdir
+            exists_dir = True
+        else:
+            try:
+                raw_p = Path(req_workdir).expanduser()
+                cwd = (raw_p if raw_p.is_absolute() else (state.workdir / raw_p)).resolve()
+                exists_dir = cwd.exists() and cwd.is_dir()
+            except (OSError, ValueError, RuntimeError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": f"invalid workdir path: {exc}"}
+    else:
+        cwd = state.workdir
+        exists_dir = True if use_chroot else (cwd.exists() and cwd.is_dir())
+    if not exists_dir:
+        return HTTPStatus.BAD_REQUEST, {"error": f"workdir does not exist: {cwd}"}
 
     preview = (
         f"script:{str(payload.get('script_name') or 'inline')[:100]}"
@@ -1369,46 +1391,85 @@ def _execute_job_payload(state: WorkerState, payload: dict[str, Any]) -> tuple[i
 
             if returncode not in {2, 127}:
                 safe_job_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", job_id).strip("._")[:40] or "job"
-                stage_dir = _private_script_stage_dir(cwd) or cwd
-                try:
-                    fd, tmp_name = tempfile.mkstemp(
-                        prefix=f"pc_{safe_job_prefix}_", suffix=suffix, dir=str(stage_dir)
+                if use_chroot:
+                    # Stage script inside chroot `/tmp` and execute via build_chroot_argv
+                    import base64 as _b64
+                    chroot_script = f"/tmp/pc_{safe_job_prefix}_{os.getpid()}{suffix}"
+                    b64_script = _b64.b64encode(str(script_content).encode("utf-8")).decode("ascii")
+                    cmd_tokens = " ".join(shlex.quote(tok) for tok in (interp_parts + [chroot_script] + args))
+                    inner_script_cmd = (
+                        f"trap 'rm -f {shlex.quote(chroot_script)}' EXIT; "
+                        f"python3 -c 'import base64,sys; open(sys.argv[1],\"wb\").write(base64.b64decode(sys.argv[2]))' "
+                        f"{shlex.quote(chroot_script)} {shlex.quote(b64_script)} && "
+                        f"chmod 700 {shlex.quote(chroot_script)} && {cmd_tokens}"
                     )
-                except OSError:
-                    # Fall back to system temp dir when `cwd` is read-only (e.g. `/` or `/etc`)
-                    fd, tmp_name = tempfile.mkstemp(
-                        prefix=f"pc_{safe_job_prefix}_", suffix=suffix
+                    sanitized_chroot_env = {
+                        k: str(v).replace("\x00", "")
+                        for k, v in extra_env.items()
+                        if isinstance(k, str) and _VALID_ENV_KEY_RE.fullmatch(k)
+                    }
+                    _augment_job_env(sanitized_chroot_env, state.node_id, job_id)
+                    chroot_argv = build_chroot_argv(
+                        validated_chroot_path,
+                        inner_script_cmd,
+                        env=sanitized_chroot_env,
+                        workdir=str(req_workdir) if (isinstance(req_workdir, str) and req_workdir.startswith("/")) else None,
                     )
-                temp_script_path = Path(tmp_name)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    if hasattr(os, "fchmod"):
-                        try:
-                            os.fchmod(fh.fileno(), 0o700)
-                        except OSError:
-                            pass  # Android /sdcard FUSE/exFAT rejects chmod even though interpreter doesn't need +x
-                    fh.write(str(script_content))
-                temp_script_path = temp_script_path.resolve()
+                    proc = subprocess.Popen(
+                        chroot_argv,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        start_new_session=True,
+                    )
+                else:
+                    stage_dir = _private_script_stage_dir(cwd) or cwd
+                    try:
+                        fd, tmp_name = tempfile.mkstemp(
+                            prefix=f"pc_{safe_job_prefix}_", suffix=suffix, dir=str(stage_dir)
+                        )
+                    except OSError:
+                        # Fall back to system temp dir when `cwd` is read-only (e.g. `/` or `/etc`)
+                        fd, tmp_name = tempfile.mkstemp(
+                            prefix=f"pc_{safe_job_prefix}_", suffix=suffix
+                        )
+                    temp_script_path = Path(tmp_name)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        if hasattr(os, "fchmod"):
+                            try:
+                                os.fchmod(fh.fileno(), 0o700)
+                            except OSError:
+                                pass  # Android /sdcard FUSE/exFAT rejects chmod even though interpreter doesn't need +x
+                        fh.write(str(script_content))
+                    temp_script_path = temp_script_path.resolve()
 
-                cmd_list = interp_parts + [str(temp_script_path)] + args
-                proc = subprocess.Popen(
-                    cmd_list,
-                    cwd=str(cwd),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
-                )
+                    cmd_list = interp_parts + [str(temp_script_path)] + args
+                    proc = subprocess.Popen(
+                        cmd_list,
+                        cwd=str(cwd),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        start_new_session=True,
+                    )
                 active_job = state.attach_process(job_id, proc)
                 returncode, stdout_text, stderr_text, timed_out = _run_process_bounded(
                     proc, timeout_sec=timeout_sec, max_bytes=MAX_OUTPUT_BYTES, job=active_job
                 )
         elif use_chroot:
             cpath = validated_chroot_path
+            sanitized_chroot_env = {
+                k: str(v).replace("\x00", "")
+                for k, v in extra_env.items()
+                if isinstance(k, str) and _VALID_ENV_KEY_RE.fullmatch(k)
+            }
+            _augment_job_env(sanitized_chroot_env, state.node_id, job_id)
             chroot_argv = build_chroot_argv(
                 cpath,
                 str(command),
-                env={k: v for k, v in extra_env.items() if isinstance(k, str) and _VALID_ENV_KEY_RE.fullmatch(k)},
+                env=sanitized_chroot_env,
                 workdir=str(req_workdir) if (isinstance(req_workdir, str) and req_workdir.startswith("/")) else None,
             )
             proc = subprocess.Popen(
@@ -1837,6 +1898,16 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:  # noqa: N802
+        try:
+            self._handle_get()
+        except Exception:
+            LOG.exception("Unhandled worker GET error on %s", self.path)
+            try:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal worker error"})
+            except OSError:
+                pass
+
+    def _handle_get(self) -> None:
         path = self.path.split("?", 1)[0]
         ok, _ = self._authenticate("GET", path, read_body=False)
         if not ok:
@@ -1851,7 +1922,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "pause_running_at_c": self.server.state.safety.pause_running_at_c,
                 }
             health["ram_reserved_mb"] = self.server.state.supervisor.total_reserved_ram_mb()
-            health["managed_services_count"] = len(self.server.state.supervisor._services)
+            health["managed_services_count"] = self.server.state.supervisor.service_count()
             self._send_json(HTTPStatus.OK, health)
         elif path == "/jobs":
             self._send_json(HTTPStatus.OK, self.server.state.list_jobs())
@@ -1878,6 +1949,16 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        try:
+            self._handle_post()
+        except Exception:
+            LOG.exception("Unhandled worker POST error on %s", self.path)
+            try:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal worker error"})
+            except OSError:
+                pass
+
+    def _handle_post(self) -> None:
         path = self.path.split("?", 1)[0]
         ok, raw_body = self._authenticate("POST", path, read_body=True)
         if not ok:

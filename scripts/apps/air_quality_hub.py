@@ -30,6 +30,7 @@ from __future__ import annotations
 import collections
 import csv
 import html
+import http.client
 import io
 import ipaddress
 import json
@@ -54,11 +55,20 @@ from typing import Any, Callable
 MAX_BODY_BYTES = 128 * 1024
 MAX_TCP_LINE_BYTES = 4096
 MAX_TCP_CLIENTS = 32
+MAX_SSE_CLIENTS = 32
+MAX_ZONES = 64
+MAX_DEVICES = 128
 RETENTION_SEC = 7 * 86400
 REDACTED_VALUE = "***REDACTED***"
 
 _DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _ZONE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+_MQTT_TOPIC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_MQTT_HOST_RE = re.compile(r"^[A-Za-z0-9\[][A-Za-z0-9._:\[\]-]{0,127}$")
+_HA_ENTITY_RE = re.compile(r"^[a-z0-9_]{1,32}\.[a-z0-9_]{1,64}$")
+_HA_ALLOWED_DOMAINS = frozenset({"fan", "switch", "humidifier", "light", "climate", "input_boolean", "script"})
+_SAFE_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH"})
+_TPL_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
 _SENSITIVE_KEY_TOKENS = (
     "token",
@@ -73,6 +83,8 @@ _SENSITIVE_KEY_TOKENS = (
     "accesscode",
     "auth",
     "bearer",
+    "cookie",
+    "credential",
 )
 
 # All normalized numeric sensor metrics supported by the fusion engine
@@ -188,8 +200,68 @@ WLED_STATE_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Hard-block HTTP redirects so SSRF validation and Authorization headers can never be bypassed."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise urllib.error.URLError(f"HTTP redirect blocked by SSRF guard ({code})")
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+_DISALLOWED_V4_NETS = (
+    ipaddress.IPv4Network("169.254.0.0/16"),  # Link-local / Cloud IMDS
+    ipaddress.IPv4Network("100.64.0.0/10"),   # CGNAT / Alibaba IMDS
+    ipaddress.IPv4Network("192.0.0.0/24"),    # IETF protocol assignments
+    ipaddress.IPv4Network("198.18.0.0/15"),   # Benchmark
+    ipaddress.IPv4Network("240.0.0.0/4"),     # Reserved + 255.255.255.255 broadcast
+)
+_RFC1918_V4_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+)
+_DISALLOWED_V6_NETS = (
+    ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
+)
+_NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def _check_resolved_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_public: bool) -> tuple[bool, str]:
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            candidates.append(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            candidates.append(addr.sixtofour)
+        if addr.teredo is not None:
+            candidates.extend(addr.teredo)
+        if addr in _NAT64_PREFIX:
+            candidates.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    for cand in candidates:
+        if cand.is_link_local or cand.is_multicast or cand.is_unspecified or cand.is_reserved:
+            return False, f"SSRF blocked disallowed target IP {cand}"
+        if isinstance(cand, ipaddress.IPv4Address):
+            if any(cand in net for net in _DISALLOWED_V4_NETS):
+                return False, f"SSRF blocked disallowed IPv4 range {cand}"
+            if not allow_public and not any(cand in net for net in _RFC1918_V4_NETS):
+                return False, f"SSRF blocked non-LAN target IP {cand}"
+        else:
+            if any(cand in net for net in _DISALLOWED_V6_NETS):
+                return False, f"SSRF blocked metadata IPv6 {cand}"
+            if not allow_public and not (cand.is_loopback or cand in ipaddress.IPv6Network("fc00::/7")):
+                return False, f"SSRF blocked non-LAN IPv6 target {cand}"
+    return True, ""
+
+
 def is_lan_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, str]:
-    """Validate http/https URL and block link-local, cloud metadata, multicast, and non-LAN SSRF."""
+    """Validate http/https URL and block link-local, metadata, special/reserved, and non-LAN SSRF."""
     url = str(raw_url or "").strip()
     if not url or any(c.isspace() or ord(c) < 32 for c in url):
         return False, "empty or malformed URL"
@@ -217,37 +289,96 @@ def is_lan_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, 
         ip_s = str(sockaddr[0]).split("%", 1)[0]
         try:
             addr = ipaddress.ip_address(ip_s)
-            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-                addr = addr.ipv4_mapped
         except ValueError:
             return False, "invalid resolved IP"
-        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-            return False, f"SSRF blocked disallowed target IP {addr}"
-        if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.IPv4Network("169.254.0.0/16"):
-            return False, f"SSRF blocked metadata IP {addr}"
-        if not allow_public and not (addr.is_private or addr.is_loopback):
-            return False, f"SSRF blocked non-LAN target IP {addr}"
+        ok_ip, err_ip = _check_resolved_ip(addr, allow_public=allow_public)
+        if not ok_ip:
+            return False, err_ip
     return True, ""
 
 
 def _is_sensitive_key(key: str) -> bool:
-    lk = key.strip().lower()
+    lk = key.strip().lower().replace("-", "_")
     return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
 
 
+def redact_url(raw_url: str) -> str:
+    """Scrub embedded userinfo (`user:pass@`) and sensitive query params from URLs."""
+    s = str(raw_url or "")
+    if "://" not in s:
+        return s
+    try:
+        p = urllib.parse.urlsplit(s)
+        netloc = p.netloc
+        if "@" in netloc:
+            _, hostpart = netloc.rsplit("@", 1)
+            netloc = f"{REDACTED_VALUE}@{hostpart}"
+        query = p.query
+        if query:
+            q_pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+            redacted_q = [
+                (k, REDACTED_VALUE if _is_sensitive_key(k) else v)
+                for k, v in q_pairs
+            ]
+            query = urllib.parse.urlencode(redacted_q)
+        return urllib.parse.urlunsplit((p.scheme, netloc, p.path, query, p.fragment))
+    except ValueError:
+        return s
+
+
 def redact_secrets(obj: Any) -> Any:
-    """Recursively redact tokens, API keys, local_keys, access_codes, and passwords."""
+    """Recursively redact tokens, API keys, local_keys, access_codes, URL credentials, and passwords."""
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
             if isinstance(k, str) and _is_sensitive_key(k):
                 out[k] = REDACTED_VALUE if (v is not None and str(v) != "") else ""
+            elif isinstance(v, str) and ("://" in v):
+                out[k] = redact_url(v)
             else:
                 out[k] = redact_secrets(v)
         return out
     if isinstance(obj, list):
         return [redact_secrets(x) for x in obj]
     return obj
+
+
+def _validate_mqtt_topic(topic: str, *, allow_internal: bool = False) -> str:
+    t = str(topic or "").strip()
+    if not _MQTT_TOPIC_RE.fullmatch(t) or "+" in t or "#" in t or "\x00" in t or t.startswith(("-", "$")):
+        raise ValueError(f"Unsafe MQTT topic: {topic!r}")
+    if not allow_internal and (t.startswith("phonecluster/aq/cmd") or t.startswith("homeassistant/")):
+        raise ValueError(f"Device MQTT topic cannot target reserved control prefix: {topic!r}")
+    return t
+
+
+def _validate_mqtt_host(host: str) -> str:
+    h = str(host or "").strip()
+    if not h:
+        return ""
+    if h.startswith("-") or not _MQTT_HOST_RE.fullmatch(h):
+        return ""
+    return h
+
+
+def _safe_render_template(tmpl: str, ctx: dict[str, Any]) -> str:
+    bounded = str(tmpl or "")[:512]
+
+    def _repl(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in ctx:
+            return str(ctx[key])[:128]
+        return match.group(0)
+
+    return _TPL_TOKEN_RE.sub(_repl, bounded)
+
+
+def _url_origin(raw_url: str) -> tuple[str, str, int]:
+    p = urllib.parse.urlsplit(str(raw_url or "").strip())
+    scheme = p.scheme.lower()
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    port = p.port or (443 if scheme == "https" else 80)
+    return scheme, host, int(port)
 
 
 def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
@@ -512,8 +643,9 @@ class AirQualityHub:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.data_dir / "config.json"
         self.devices_path = self.data_dir / "devices.json"
-        self.mqtt_host = mqtt_host.strip()
-        self.mqtt_port = int(mqtt_port)
+        self.sanitizer_state_path = self.data_dir / "sanitizer_state.json"
+        self.mqtt_host = _validate_mqtt_host(mqtt_host)
+        self.mqtt_port = max(1, min(65535, int(mqtt_port)))
         self.ha_mqtt_discovery = bool(ha_mqtt_discovery)
         self.logging_enabled = bool(logging_enabled)
         self.allow_public_urls = bool(allow_public_urls)
@@ -528,7 +660,7 @@ class AirQualityHub:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._mqtt_proc: subprocess.Popen[str] | None = None
-        self._dispatch_queue: collections.deque[tuple[dict[str, Any], dict[str, Any]]] = collections.deque(maxlen=128)
+        self._dispatch_queue: collections.deque[tuple[dict[str, Any], dict[str, Any], str]] = collections.deque(maxlen=128)
         self._dispatch_cond = threading.Condition()
         self._dispatch_thread: threading.Thread | None = None
 
@@ -544,6 +676,7 @@ class AirQualityHub:
         self._current_target_pct: int = 0
         self._last_fan_duty: int = -1
         self._last_dispatched_sig: dict[str, str] = {}
+        self._last_purifier_tick_ts: float = self._clock()
         self.suppressed_command_count: int = 0
         self.dispatch_log: collections.deque[dict[str, Any]] = collections.deque(maxlen=100)
 
@@ -553,8 +686,8 @@ class AirQualityHub:
         self._manual_override_source: str = ""
         self._emergency_override_active: bool = False
 
-        # PCB heat-soak tracker (timestamps from sensor/clock)
-        self._pcb_soak_start_ts: float | None = None
+        # PCB heat-soak tracker per zone (timestamps from sensor/clock)
+        self._pcb_soak_start_by_zone: dict[str, float] = {}
         self._pcb_heat_soak_warning: bool = False
 
         # Fleet & occupancy state
@@ -567,8 +700,9 @@ class AirQualityHub:
             "updated_at": 0.0,
         }
 
-        # Sanitizer runtime & purge state per device_id
+        # Sanitizer runtime & purge state per device_id (persisted + fail-safe OFF on startup)
         self._sanitizer_state: dict[str, dict[str, Any]] = {}
+        self._load_sanitizer_state_and_failsafe()
 
         # SSE / TCP stream subscribers
         self._stream_subscribers: list[Callable[[dict[str, Any]], None]] = []
@@ -579,6 +713,44 @@ class AirQualityHub:
 
         if self.ha_mqtt_discovery and self.mqtt_host:
             self.publish_ha_discovery()
+
+    def _save_sanitizer_state_locked(self) -> None:
+        try:
+            _atomic_write_json(self.sanitizer_state_path, self._sanitizer_state, mode=0o600)
+        except OSError:
+            pass
+
+    def _load_sanitizer_state_and_failsafe(self) -> None:
+        now = self._clock()
+        if self.sanitizer_state_path.is_file():
+            try:
+                raw = json.loads(self.sanitizer_state_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for dev_id, st in raw.items():
+                        if isinstance(st, dict) and dev_id in self.devices:
+                            self._sanitizer_state[dev_id] = dict(st)
+            except (OSError, ValueError):
+                pass
+        # Fail-safe startup: send OFF to any previously active sanitizer & preserve active purge window
+        changed = False
+        for dev_id, dev in self.devices.items():
+            if dev.get("type") != "air_sanitizer":
+                continue
+            st = self._sanitizer_state.get(dev_id)
+            if st and st.get("active"):
+                st["active"] = False
+                st["armed"] = False
+                st["last_abort_reason"] = "hub_restart_failsafe"
+                if dev.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES:
+                    purge_sec = max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                    st["state"] = "purging"
+                    st["purge_until"] = max(float(st.get("purge_until") or 0.0), now + purge_sec)
+                else:
+                    st["state"] = "idle"
+                self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "startup_failsafe"}, force=True)
+                changed = True
+        if changed:
+            self._save_sanitizer_state_locked()
 
     # ------------------------------------------------------------------
     # Persistence: SQLite / RAM-only, config.json, devices.json (0600)
@@ -711,8 +883,12 @@ class AirQualityHub:
     # ------------------------------------------------------------------
 
     def _mqtt_publish(self, topic: str, payload: str, *, retain: bool = False) -> bool:
+        try:
+            clean_topic = _validate_mqtt_topic(topic, allow_internal=True)
+        except ValueError:
+            return False
         if self._mqtt_publish_override is not None:
-            self._mqtt_publish_override(topic, payload, retain)
+            self._mqtt_publish_override(clean_topic, payload, retain)
             return True
         if not self.mqtt_host or not shutil.which("mosquitto_pub"):
             return False
@@ -723,15 +899,14 @@ class AirQualityHub:
             "-p",
             str(self.mqtt_port),
             "-t",
-            topic,
-            "-m",
-            payload,
+            clean_topic,
+            "-s",
         ]
         if retain:
             cmd.append("-r")
         try:
-            subprocess.run(cmd, capture_output=True, timeout=4.0)
-            return True
+            res = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, timeout=4.0)
+            return res.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
@@ -746,16 +921,19 @@ class AirQualityHub:
         ok_u, err_u = is_lan_url_safe(url, allow_public=self.allow_public_urls)
         if not ok_u:
             return False, f"SSRF blocked: {err_u}"
+        m_up = str(method or "POST").upper()
+        if m_up not in _SAFE_HTTP_METHODS:
+            return False, f"Unsupported HTTP method '{m_up}'"
         hdrs = dict(headers or {})
         if self._http_dispatch_override is not None:
-            code, resp_txt = self._http_dispatch_override(method, url, hdrs, body)
-            return (200 <= code < 300), f"HTTP {code}: {resp_txt[:120]}"
+            code, resp_txt = self._http_dispatch_override(m_up, url, hdrs, body)
+            return (200 <= code < 300), f"HTTP {code}: {redact_url(str(resp_txt))[:120]}"
         try:
-            req = urllib.request.Request(url, data=body if method != "GET" else None, headers=hdrs, method=method)
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            req = urllib.request.Request(url, data=body if m_up != "GET" else None, headers=hdrs, method=m_up)
+            with _DIRECT_HTTP_OPENER.open(req, timeout=5.0) as resp:
                 return (200 <= int(resp.status) < 300), f"HTTP {resp.status}"
-        except (urllib.error.URLError, OSError) as exc:
-            return False, str(exc)[:160]
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+            return False, redact_url(str(exc))[:160]
 
     # ------------------------------------------------------------------
     # Thresholds, Fleet, Occupancy & Manual Override API
@@ -776,6 +954,7 @@ class AirQualityHub:
                 self.thresholds[k] = fv
             self._save_config()
             snap = self._evaluate_and_dispatch_locked(self._clock())
+        self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return dict(self.thresholds)
 
@@ -799,8 +978,37 @@ class AirQualityHub:
                 "updated_at": round(now, 2),
             }
             snap = self._evaluate_and_dispatch_locked(now)
+        self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return snap
+
+    def _apply_occupancy_locked(self, clean: str, now: float) -> None:
+        self.occupancy = clean
+        # Safety interlock: immediately shut off and disarm any open-hazard sanitizer if room is NOT empty!
+        if clean != "empty":
+            changed = False
+            for dev_id, dev in self.devices.items():
+                if dev.get("type") == "air_sanitizer" and dev.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES:
+                    st = self._get_sanitizer_state_locked(dev_id)
+                    if st["active"] or st["armed"]:
+                        was_active = st["active"]
+                        st["active"] = False
+                        st["armed"] = False
+                        st["last_abort_reason"] = f"Occupancy changed to '{clean}'"
+                        if was_active:
+                            purge_sec = max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                            st["state"] = "purging"
+                            st["purge_until"] = now + purge_sec
+                            self._dispatch_device_locked(
+                                dev,
+                                {"on": False, "state": "off", "reason": "occupancy_abort"},
+                                force=True,
+                            )
+                        else:
+                            st["state"] = "idle"
+                        changed = True
+            if changed:
+                self._save_sanitizer_state_locked()
 
     def set_occupancy(self, state: str) -> dict[str, Any]:
         clean = str(state or "").strip().lower()
@@ -808,25 +1016,9 @@ class AirQualityHub:
             raise ValueError(f"occupancy must be one of {sorted(VALID_OCCUPANCY)}")
         now = self._clock()
         with self._lock:
-            self.occupancy = clean
-            # Safety interlock: immediately shut off and disarm any open-hazard sanitizer if room is NOT empty!
-            if clean != "empty":
-                for dev_id, dev in self.devices.items():
-                    if dev.get("type") == "air_sanitizer" and dev.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES:
-                        st = self._get_sanitizer_state_locked(dev_id)
-                        if st["active"] or st["armed"]:
-                            was_active = st["active"]
-                            st["active"] = False
-                            st["armed"] = False
-                            st["last_abort_reason"] = f"Occupancy changed to '{clean}'"
-                            if was_active:
-                                purge_sec = max(1.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
-                                st["state"] = "purging"
-                                st["purge_until"] = now + purge_sec
-                                self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "occupancy_abort"})
-                            else:
-                                st["state"] = "idle"
-            snap = self._evaluate_and_dispatch_locked(now)
+            self._apply_occupancy_locked(clean, now)
+            snap = self._evaluate_locked(now, dispatch=True)
+        self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return snap
 
@@ -849,6 +1041,7 @@ class AirQualityHub:
             self._manual_override_until = now + dur_min * 60.0
             self._manual_override_source = str(source or "api")[:32]
             snap = self._evaluate_and_dispatch_locked(now)
+        self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return snap
 
@@ -860,6 +1053,7 @@ class AirQualityHub:
             self._manual_override_source = ""
             self._emergency_override_active = False
             snap = self._evaluate_and_dispatch_locked(now)
+        self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return snap
 
@@ -887,17 +1081,36 @@ class AirQualityHub:
                 if not ok_u:
                     raise ValueError(f"Device '{dev_id}' {url_key} rejected: {err_u}")
 
+        if transport == "mqtt" and raw.get("topic"):
+            _validate_mqtt_topic(str(raw["topic"]), allow_internal=False)
+        if transport == "http_rest" and raw.get("method"):
+            m_up = str(raw["method"]).strip().upper()
+            if m_up not in _SAFE_HTTP_METHODS:
+                raise ValueError(f"Unsupported HTTP method '{m_up}' (allowed: {sorted(_SAFE_HTTP_METHODS)})")
+        if transport == "homeassistant":
+            ent = str(raw.get("entity_id") or "").strip().lower()
+            if ent and not _HA_ENTITY_RE.fullmatch(ent):
+                raise ValueError(f"Invalid Home Assistant entity_id: {raw.get('entity_id')!r}")
+            dom = str(raw.get("ha_domain") or (ent.split(".", 1)[0] if "." in ent else "")).strip().lower()
+            if dom and dom not in _HA_ALLOWED_DOMAINS:
+                raise ValueError(f"Disallowed Home Assistant domain '{dom}' (allowed: {sorted(_HA_ALLOWED_DOMAINS)})")
+
         # Validate sanitizer parameters
         if dtype == "air_sanitizer":
             stype = str(raw.get("sanitizer_type") or raw.get("subtype") or "hepa_uvc_enclosed").strip().lower()
             if stype not in VALID_SANITIZER_TYPES:
                 raise ValueError(f"Invalid sanitizer_type '{stype}' (allowed: {sorted(VALID_SANITIZER_TYPES)})")
-            max_rt = float(raw.get("max_runtime_min", 15.0))
-            purge_m = float(raw.get("exhaust_purge_min", 20.0))
+            raw_max_rt = raw.get("max_runtime_min", 15.0)
+            raw_purge_m = raw.get("exhaust_purge_min", 20.0)
+            if isinstance(raw_max_rt, bool) or isinstance(raw_purge_m, bool):
+                raise ValueError("max_runtime_min and exhaust_purge_min must be numeric")
+            max_rt = float(raw_max_rt)
+            purge_m = float(raw_purge_m)
             if not math.isfinite(max_rt) or max_rt <= 0 or max_rt > 120:
                 raise ValueError("max_runtime_min must be between 0.1 and 120")
-            if not math.isfinite(purge_m) or purge_m < 0 or purge_m > 180:
-                raise ValueError("exhaust_purge_min must be between 0 and 180")
+            min_purge = 10.0 if stype in OPEN_HAZARD_SANITIZER_TYPES else 0.0
+            if not math.isfinite(purge_m) or purge_m < min_purge or purge_m > 180:
+                raise ValueError(f"exhaust_purge_min for {stype} must be between {min_purge:.0f} and 180 minutes")
         else:
             stype = ""
             max_rt = 0.0
@@ -905,12 +1118,23 @@ class AirQualityHub:
 
         with self._lock:
             existing = self.devices.get(dev_id)
+            if existing is None and len(self.devices) >= MAX_DEVICES:
+                raise ValueError(f"Device limit reached (max {MAX_DEVICES} devices)")
+            # Safety interlock: block mutating an air_sanitizer while it is active or purging!
+            if existing is not None and existing.get("type") == "air_sanitizer":
+                st = self._sanitizer_state.get(dev_id)
+                if st and (st.get("active") or st.get("state") == "purging"):
+                    raise PermissionError(
+                        f"Safety interlock blocked modifying sanitizer '{dev_id}' while state is '{st.get('state')}'"
+                    )
             merged = _merge_preserved_secrets(dict(raw), existing) if existing else dict(raw)
             merged["id"] = dev_id
             merged["name"] = str(merged.get("name") or dev_id)[:64]
             merged["type"] = dtype
             merged["transport"] = transport
             merged["enabled"] = bool(merged.get("enabled", True))
+            if transport == "mqtt" and merged.get("topic"):
+                merged["topic"] = _validate_mqtt_topic(str(merged["topic"]), allow_internal=False)
             if dtype in {"pwm_fan", "slow_pwm_fan"}:
                 merged["control_mode"] = str(merged.get("control_mode") or ("slow_pwm" if dtype == "slow_pwm_fan" else "pwm")).lower()
             if dtype == "air_purifier":
@@ -927,12 +1151,20 @@ class AirQualityHub:
     def remove_device(self, dev_id: str) -> bool:
         clean = str(dev_id or "").strip().lower()
         with self._lock:
-            if clean not in self.devices:
+            dev = self.devices.get(clean)
+            if dev is None:
                 return False
+            if dev.get("type") == "air_sanitizer":
+                st = self._sanitizer_state.get(clean)
+                if st and (st.get("active") or st.get("state") == "purging"):
+                    raise PermissionError(
+                        f"Safety interlock blocked removing sanitizer '{clean}' while state is '{st.get('state')}'"
+                    )
             del self.devices[clean]
             self._last_dispatched_sig.pop(clean, None)
             self._sanitizer_state.pop(clean, None)
             self._save_devices()
+            self._save_sanitizer_state_locked()
             return True
 
     def list_devices(self) -> list[dict[str, Any]]:
@@ -968,6 +1200,8 @@ class AirQualityHub:
             st = self._get_sanitizer_state_locked(clean_id)
 
             if act == "arm":
+                if not dev.get("enabled", True):
+                    raise PermissionError(f"Sanitizer '{clean_id}' is disabled")
                 if is_open_hazard and self.occupancy != "empty":
                     raise PermissionError(
                         f"Safety interlock blocked arming {stype}: occupancy is '{self.occupancy}' (must be 'empty')"
@@ -978,13 +1212,19 @@ class AirQualityHub:
                 if st["active"]:
                     st["active"] = False
                     if is_open_hazard:
-                        purge_sec = max(1.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                        purge_sec = max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
                         st["state"] = "purging"
                         st["purge_until"] = now + purge_sec
                     else:
                         st["state"] = "idle"
-                    self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "disarmed"})
+                    self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "disarmed"}, force=True)
             elif act == "start":
+                if not dev.get("enabled", True):
+                    raise PermissionError(f"Sanitizer '{clean_id}' is disabled")
+                if st["active"]:
+                    raise PermissionError(
+                        f"Safety interlock blocked repeat start on '{clean_id}': stop and re-arm before starting a new cycle"
+                    )
                 if is_open_hazard:
                     if self.occupancy != "empty":
                         raise PermissionError(
@@ -996,32 +1236,40 @@ class AirQualityHub:
                         )
                 max_rt_sec = max(1.0, float(dev.get("max_runtime_min", 15.0))) * 60.0
                 st["active"] = True
+                st["armed"] = False
                 st["state"] = "running"
                 st["started_at"] = now
                 st["max_stop_at"] = now + max_rt_sec
                 st["purge_until"] = 0.0
                 st["last_abort_reason"] = ""
-                self._dispatch_device_locked(dev, {"on": True, "state": "on", "max_runtime_min": dev.get("max_runtime_min", 15.0)})
+                self._dispatch_device_locked(
+                    dev,
+                    {"on": True, "state": "on", "max_runtime_min": dev.get("max_runtime_min", 15.0)},
+                    force=True,
+                )
             elif act == "stop":
                 was_active = st["active"]
                 st["active"] = False
                 st["armed"] = False
                 if was_active and is_open_hazard:
-                    purge_sec = max(1.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                    purge_sec = max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
                     st["state"] = "purging"
                     st["purge_until"] = now + purge_sec
                 elif not st["purge_until"] or now >= st["purge_until"]:
                     st["state"] = "idle"
-                self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "manual_stop"})
+                self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "manual_stop"}, force=True)
 
-            snap = self._evaluate_and_dispatch_locked(now)
+            self._save_sanitizer_state_locked()
+            snap = self._evaluate_locked(now, dispatch=True)
+        self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return {"device_id": clean_id, "sanitizer": dict(st), "safe_to_enter": snap["safe_to_enter"], "target_pct": snap["target_pct"]}
 
-    def _update_sanitizers_locked(self, now: float) -> tuple[bool, bool]:
+    def _update_sanitizers_locked(self, now: float, *, dispatch: bool = True) -> tuple[bool, bool]:
         """Advance sanitizer timers; returns (any_purge_active, safe_to_enter)."""
         any_purge = False
         safe_to_enter = True
+        changed = False
         for dev_id, dev in self.devices.items():
             if dev.get("type") != "air_sanitizer":
                 continue
@@ -1033,28 +1281,40 @@ class AirQualityHub:
                 if is_open_hazard:
                     safe_to_enter = False
                 if now >= st["max_stop_at"]:
-                    st["active"] = False
-                    st["armed"] = False
-                    self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "max_runtime_reached"})
-                    if is_open_hazard:
-                        purge_sec = max(1.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
-                        st["state"] = "purging"
-                        st["purge_until"] = now + purge_sec
+                    if dispatch:
+                        st["active"] = False
+                        st["armed"] = False
+                        self._dispatch_device_locked(
+                            dev,
+                            {"on": False, "state": "off", "reason": "max_runtime_reached"},
+                            force=True,
+                        )
+                        if is_open_hazard:
+                            purge_sec = max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+                            st["state"] = "purging"
+                            st["purge_until"] = now + purge_sec
+                            any_purge = True
+                        else:
+                            st["state"] = "idle"
+                        changed = True
+                    elif is_open_hazard:
                         any_purge = True
-                    else:
-                        st["state"] = "idle"
+                        safe_to_enter = False
             elif st["state"] == "purging":
                 if now < st["purge_until"]:
                     any_purge = True
                     safe_to_enter = False
-                else:
+                elif dispatch:
                     st["state"] = "idle"
                     st["purge_until"] = 0.0
+                    changed = True
+        if changed:
+            self._save_sanitizer_state_locked()
         return any_purge, safe_to_enter
 
     def _dispatch_worker_loop(self) -> None:
         while not self._stop.is_set():
-            item: tuple[dict[str, Any], dict[str, Any]] | None = None
+            item: tuple[dict[str, Any], dict[str, Any], str] | None = None
             with self._dispatch_cond:
                 while not self._dispatch_queue and not self._stop.is_set():
                     self._dispatch_cond.wait(timeout=1.0)
@@ -1063,11 +1323,25 @@ class AirQualityHub:
                 if self._dispatch_queue:
                     item = self._dispatch_queue.popleft()
             if item is not None:
-                self._execute_device_dispatch(item[0], item[1])
+                try:
+                    self._execute_device_dispatch(item[0], item[1], item[2])
+                except Exception as exc:
+                    with self._lock:
+                        self.dispatch_log.appendleft(
+                            {
+                                "ts": round(self._clock(), 2),
+                                "device_id": item[0].get("id", "?"),
+                                "type": item[0].get("type"),
+                                "transport": item[0].get("transport"),
+                                "command": item[1],
+                                "ok": False,
+                                "detail": f"dispatch error: {redact_url(str(exc))[:140]}",
+                            }
+                        )
 
-    def _enqueue_async_dispatch(self, dev: dict[str, Any], cmd_payload: dict[str, Any]) -> None:
+    def _enqueue_async_dispatch(self, dev: dict[str, Any], cmd_payload: dict[str, Any], sig: str) -> None:
         with self._dispatch_cond:
-            self._dispatch_queue.append((dict(dev), dict(cmd_payload)))
+            self._dispatch_queue.append((dict(dev), dict(cmd_payload), sig))
             if self._dispatch_thread is None or not self._dispatch_thread.is_alive():
                 self._dispatch_thread = threading.Thread(
                     target=self._dispatch_worker_loop,
@@ -1077,24 +1351,27 @@ class AirQualityHub:
                 self._dispatch_thread.start()
             self._dispatch_cond.notify()
 
-    def _execute_device_dispatch(self, dev: dict[str, Any], cmd_payload: dict[str, Any]) -> None:
+    def _execute_device_dispatch(self, dev: dict[str, Any], cmd_payload: dict[str, Any], sig: str) -> None:
         dev_id = dev["id"]
         transport = dev.get("transport", "mqtt")
         ok = False
         detail = ""
 
         if transport == "mqtt":
-            topic = str(dev.get("topic") or f"phonecluster/devices/{dev_id}/cmd")
-            tmpl = dev.get("payload_template")
-            if isinstance(tmpl, str) and tmpl.strip():
-                try:
-                    msg = tmpl.format(**cmd_payload)
-                except (KeyError, ValueError):
+            raw_topic = str(dev.get("topic") or f"phonecluster/devices/{dev_id}/cmd")
+            try:
+                topic = _validate_mqtt_topic(raw_topic, allow_internal=False)
+            except ValueError as exc:
+                topic = ""
+                detail = str(exc)
+            if topic:
+                tmpl = dev.get("payload_template")
+                if isinstance(tmpl, str) and tmpl.strip():
+                    msg = _safe_render_template(tmpl, cmd_payload)
+                else:
                     msg = json.dumps(cmd_payload)
-            else:
-                msg = json.dumps(cmd_payload)
-            ok = self._mqtt_publish(topic, msg)
-            detail = f"mqtt:{topic}"
+                ok = self._mqtt_publish(topic, msg)
+                detail = f"mqtt:{topic}"
 
         elif transport == "http_rest":
             url = str(dev.get("url") or "").strip()
@@ -1115,12 +1392,19 @@ class AirQualityHub:
                 )
 
         elif transport == "homeassistant":
-            ha_url = str(dev.get("ha_url") or os.environ.get("HA_URL") or "").strip().rstrip("/")
-            ha_token = str(dev.get("ha_token") or dev.get("token") or os.environ.get("HA_TOKEN") or "").strip()
-            entity_id = str(dev.get("entity_id") or "").strip()
-            domain = str(dev.get("ha_domain") or (entity_id.split(".", 1)[0] if "." in entity_id else "fan"))
-            if not ha_url or not entity_id:
-                detail = "missing ha_url or entity_id"
+            env_ha_url = str(os.environ.get("HA_URL") or "").strip().rstrip("/")
+            dev_ha_url = str(dev.get("ha_url") or "").strip().rstrip("/")
+            ha_url = dev_ha_url or env_ha_url
+            # Security: NEVER leak server env HA_TOKEN to a different caller-supplied ha_url origin!
+            ha_token = str(dev.get("ha_token") or dev.get("token") or "").strip()
+            if not ha_token and ha_url and env_ha_url and (not dev_ha_url or _url_origin(dev_ha_url) == _url_origin(env_ha_url)):
+                ha_token = str(os.environ.get("HA_TOKEN") or "").strip()
+            entity_id = str(dev.get("entity_id") or "").strip().lower()
+            domain = str(dev.get("ha_domain") or (entity_id.split(".", 1)[0] if "." in entity_id else "")).strip().lower()
+            if not ha_url or not entity_id or not _HA_ENTITY_RE.fullmatch(entity_id):
+                detail = "missing or invalid ha_url / entity_id"
+            elif domain not in _HA_ALLOWED_DOMAINS:
+                detail = f"disallowed HA domain '{domain}'"
             else:
                 if "target_pct" in cmd_payload:
                     pct = int(cmd_payload["target_pct"])
@@ -1191,26 +1475,29 @@ class AirQualityHub:
             "transport": transport,
             "command": cmd_payload,
             "ok": ok,
-            "detail": detail,
+            "detail": redact_url(detail),
         }
         with self._lock:
             self.dispatch_log.appendleft(entry)
+            if not ok and self._last_dispatched_sig.get(dev_id) == sig:
+                # Allow retry on next cycle if this dispatch failed transiently
+                self._last_dispatched_sig.pop(dev_id, None)
 
-    def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any]) -> bool:
+    def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any], *, force: bool = False) -> bool:
         """Dispatch command via device's configured transport with duplicate-command suppression."""
-        if not dev.get("enabled", True):
+        if not force and not dev.get("enabled", True):
             return False
         dev_id = dev["id"]
         sig = json.dumps(cmd_payload, sort_keys=True)
-        if self._last_dispatched_sig.get(dev_id) == sig:
+        if not force and self._last_dispatched_sig.get(dev_id) == sig:
             self.suppressed_command_count += 1
             return False
 
         self._last_dispatched_sig[dev_id] = sig
         if self._async_dispatch:
-            self._enqueue_async_dispatch(dev, cmd_payload)
+            self._enqueue_async_dispatch(dev, cmd_payload, sig)
         else:
-            self._execute_device_dispatch(dict(dev), dict(cmd_payload))
+            self._execute_device_dispatch(dict(dev), dict(cmd_payload), sig)
         return True
 
     def _determine_wled_state_locked(self, severity: float, hcho_ratio: float, safe_to_enter: bool) -> str:
@@ -1347,12 +1634,18 @@ class AirQualityHub:
             parsed_metrics["hcho_ugm3"] = round(parsed_metrics["hcho_ppb"] * 1.228, 2)
 
         occ_raw = payload.get("occupancy")
-        if occ_raw is not None:
-            occ_clean = str(occ_raw).strip().lower()
-            if occ_clean in VALID_OCCUPANCY:
-                self.set_occupancy(occ_clean)
+        occ_clean = str(occ_raw).strip().lower() if occ_raw is not None else ""
 
         with self._lock:
+            if occ_clean in VALID_OCCUPANCY:
+                self._apply_occupancy_locked(occ_clean, now_clock)
+
+            # Cap distinct zones to prevent unbounded RAM growth from arbitrary zone names
+            if source not in self._zones and len(self._zones) >= MAX_ZONES:
+                oldest_key = min(self._zones.keys(), key=lambda k: float(self._zones[k].get("received_at", 0.0)))
+                self._zones.pop(oldest_key, None)
+                self._pcb_soak_start_by_zone.pop(oldest_key, None)
+
             z = self._zones.setdefault(
                 source,
                 {"source": source, "metrics": {}, "metric_received_at": {}, "last_ts": ts, "received_at": now_clock, "warming_sensors": []},
@@ -1360,10 +1653,7 @@ class AirQualityHub:
             z["last_ts"] = ts
             z["received_at"] = now_clock
             z["warming_sensors"] = sorted(warming_set)
-            if warming_all:
-                z["warming_up"] = True
-            else:
-                z["warming_up"] = False
+            z["warming_up"] = bool(warming_all)
             for mk, mv in parsed_metrics.items():
                 z["metrics"][mk] = mv
                 z["metric_received_at"][mk] = now_clock
@@ -1394,27 +1684,29 @@ class AirQualityHub:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (ts, source, voc_val, pm25_val, co2_val, temp_val, hum_val, aqi, json.dumps(parsed_metrics)),
                 )
-                self._conn.execute("DELETE FROM readings WHERE ts < ?", (ts - RETENTION_SEC,))
+                # Use server clock (not untrusted client ts) so a future-dated packet cannot wipe history
+                cutoff_ts = min(ts, now_clock) - RETENTION_SEC
+                self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff_ts,))
                 self._conn.commit()
 
-            # Track PCB thermal delta heat-soak duration using sensor ts (supports deterministic tests!)
-            fused_now, _, _ = self._fuse_zones_locked(now_clock)
-            derived_now = compute_derived_metrics(fused_now)
-            pcb_d = derived_now.get("pcb_thermal_delta_c")
+            # Track PCB thermal delta heat-soak per zone (never mixes temp_c from zone A with pcb_temp from zone B!)
+            z_derived = compute_derived_metrics(z["metrics"])
+            pcb_d = z_derived.get("pcb_thermal_delta_c")
             warn_delta = float(self.thresholds.get("pcb_delta_warn_c", 4.0))
             soak_sec = float(self.thresholds.get("pcb_heat_soak_min", 15.0)) * 60.0
             if pcb_d is not None and abs(pcb_d) > warn_delta:
-                if self._pcb_soak_start_ts is None:
-                    self._pcb_soak_start_ts = ts
-                self._pcb_heat_soak_warning = (ts - self._pcb_soak_start_ts) >= soak_sec
+                if source not in self._pcb_soak_start_by_zone:
+                    self._pcb_soak_start_by_zone[source] = ts
             elif pcb_d is not None:
-                self._pcb_soak_start_ts = None
-                self._pcb_heat_soak_warning = False
+                self._pcb_soak_start_by_zone.pop(source, None)
+            self._pcb_heat_soak_warning = any(
+                (float(self._zones.get(zn, {}).get("last_ts", ts)) - start_t) >= soak_sec
+                for zn, start_t in self._pcb_soak_start_by_zone.items()
+            )
 
-            snap = self._evaluate_and_dispatch_locked(now_clock)
+            snap = self._evaluate_locked(now_clock, dispatch=True)
 
-        if self.ha_mqtt_discovery and self.mqtt_host:
-            self._publish_ha_state(snap)
+        self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return snap
 
@@ -1533,11 +1825,31 @@ class AirQualityHub:
             ],
         }
 
-    def _evaluate_and_dispatch_locked(self, now_clock: float) -> dict[str, Any]:
+    def _publish_ha_if_enabled(self, snap: dict[str, Any]) -> None:
+        if self.ha_mqtt_discovery and self.mqtt_host:
+            self._publish_ha_state(snap)
+
+    def _aggregate_zone_derived(self, zones_view: dict[str, Any], fused: dict[str, float]) -> dict[str, float | None]:
+        """Compute derived metrics per-zone first so multi-zone sensors never cross-contaminate thermal deltas."""
+        per_zone = [z["derived"] for z in zones_view.values() if not z.get("unavailable") and isinstance(z.get("derived"), dict)]
+        if not per_zone:
+            return compute_derived_metrics(fused)
+        chem_vals = [d["chemical_fume_anomaly_ppm"] for d in per_zone if d.get("chemical_fume_anomaly_ppm") is not None]
+        dew_vals = [d["dew_point_c"] for d in per_zone if d.get("dew_point_c") is not None]
+        ah_vals = [d["absolute_humidity_gm3"] for d in per_zone if d.get("absolute_humidity_gm3") is not None]
+        pcb_vals = [d["pcb_thermal_delta_c"] for d in per_zone if d.get("pcb_thermal_delta_c") is not None]
+        return {
+            "chemical_fume_anomaly_ppm": max(chem_vals) if chem_vals else compute_derived_metrics(fused)["chemical_fume_anomaly_ppm"],
+            "dew_point_c": max(dew_vals) if dew_vals else None,
+            "absolute_humidity_gm3": max(ah_vals) if ah_vals else None,
+            "pcb_thermal_delta_c": max(pcb_vals, key=lambda x: abs(x)) if pcb_vals else None,
+        }
+
+    def _evaluate_locked(self, now_clock: float, *, dispatch: bool) -> dict[str, Any]:
         fused, zones_view, stale_sources = self._fuse_zones_locked(now_clock)
-        derived = compute_derived_metrics(fused)
+        derived = self._aggregate_zone_derived(zones_view, fused)
         severity, hcho_ratio, dominant, ratios = compute_severity_and_dominant(fused, derived, self.thresholds)
-        any_purge, safe_to_enter = self._update_sanitizers_locked(now_clock)
+        any_purge, safe_to_enter = self._update_sanitizers_locked(now_clock, dispatch=dispatch)
         if severity >= 1.0 or hcho_ratio >= 1.0:
             safe_to_enter = False
 
@@ -1560,21 +1872,33 @@ class AirQualityHub:
             else:
                 target_pct = int(self._manual_override_pct or 0)
         else:
-            if self._manual_override_pct is not None and now_clock >= self._manual_override_until:
+            if dispatch and self._manual_override_pct is not None and now_clock >= self._manual_override_until:
                 self._manual_override_pct = None
                 self._manual_override_until = 0.0
                 self._manual_override_source = ""
             target_pct = 100 if any_purge else auto_pct
 
-        self._emergency_override_active = emergency_override
-        self._current_target_pct = target_pct
+        if dispatch:
+            self._emergency_override_active = emergency_override
+            self._current_target_pct = target_pct
+            # Accumulate air_purifier filter_hours_used when running
+            elapsed_h = max(0.0, (now_clock - self._last_purifier_tick_ts) / 3600.0)
+            self._last_purifier_tick_ts = now_clock
+            if target_pct > 0 and elapsed_h > 0.0:
+                for dev in self.devices.values():
+                    if dev.get("type") == "air_purifier" and dev.get("enabled", True):
+                        dev["filter_hours_used"] = round(float(dev.get("filter_hours_used") or 0.0) + elapsed_h, 4)
 
-        # Filament Moisture Guard
-        rh_val = fused.get("humidity_pct")
-        ah_val = derived.get("absolute_humidity_gm3")
-        moisture_alert = bool(
-            (rh_val is not None and rh_val > float(self.thresholds.get("moisture_rh_pct", 55.0)))
-            or (ah_val is not None and ah_val > float(self.thresholds.get("moisture_abs_gm3", 12.5)))
+        # Filament Moisture Guard (worst-case across active zones)
+        rh_thr = float(self.thresholds.get("moisture_rh_pct", 55.0))
+        ah_thr = float(self.thresholds.get("moisture_abs_gm3", 12.5))
+        moisture_alert = any(
+            (not z.get("unavailable"))
+            and (
+                (z["metrics"].get("humidity_pct") is not None and z["metrics"]["humidity_pct"] > rh_thr)
+                or (z["derived"].get("absolute_humidity_gm3") is not None and z["derived"]["absolute_humidity_gm3"] > ah_thr)
+            )
+            for z in zones_view.values()
         )
 
         # Build human-readable advisory
@@ -1596,7 +1920,8 @@ class AirQualityHub:
         else:
             advisory = "Air quality nominal — Exhaust fan idle (0%)."
 
-        self._dispatch_all_actuators_locked(target_pct, severity, hcho_ratio, safe_to_enter, advisory)
+        if dispatch:
+            self._dispatch_all_actuators_locked(target_pct, severity, hcho_ratio, safe_to_enter, advisory)
 
         legacy = self._compute_legacy_analytics_locked()
         return {
@@ -1635,14 +1960,20 @@ class AirQualityHub:
             "recent_dispatches": list(self.dispatch_log)[:20],
         }
 
+    def _evaluate_and_dispatch_locked(self, now_clock: float) -> dict[str, Any]:
+        return self._evaluate_locked(now_clock, dispatch=True)
+
     def status(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        """Pure read-only snapshot (never mutates hysteresis or dispatches actuators on GET scrapes)."""
         with self._lock:
             now_clock = float(now_ts) if now_ts is not None else self._clock()
-            return self._evaluate_and_dispatch_locked(now_clock)
+            return self._evaluate_locked(now_clock, dispatch=False)
 
     def tick(self) -> dict[str, Any]:
-        """Advance time-based watchdogs (staleness, sanitizer timers, override expiry)."""
-        snap = self.status()
+        """Advance time-based watchdogs (staleness, sanitizer timers, override expiry) and dispatch changes."""
+        with self._lock:
+            snap = self._evaluate_locked(self._clock(), dispatch=True)
+        self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return snap
 
@@ -1801,6 +2132,7 @@ class AirQualityHub:
 
         def _loop() -> None:
             while not self._stop.is_set():
+                proc: subprocess.Popen[str] | None = None
                 try:
                     proc = subprocess.Popen(
                         [
@@ -1833,6 +2165,21 @@ class AirQualityHub:
                         self.handle_mqtt_message(topic, raw_msg)
                 except OSError:
                     pass
+                finally:
+                    if proc is not None:
+                        if proc.stdout is not None:
+                            try:
+                                proc.stdout.close()
+                            except OSError:
+                                pass
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=3.0)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
                 self._stop.wait(5.0)
 
         threading.Thread(target=_loop, name="airq-mqtt", daemon=True).start()
@@ -1851,6 +2198,10 @@ class AirQualityHub:
                 val = raw_msg.strip().upper()
                 if val == "OFF":
                     self.set_manual_override(0, source="homeassistant")
+                elif val == "ON":
+                    with self._lock:
+                        cur_pct = self._current_target_pct
+                    self.set_manual_override(max(20, cur_pct), source="homeassistant")
                 elif val == "AUTO":
                     self.clear_manual_override()
                 return
@@ -1862,7 +2213,7 @@ class AirQualityHub:
                 if "source" not in obj and "zone" not in obj:
                     obj["zone"] = topic.rsplit("/", 1)[-1] or "mqtt"
                 self.ingest(obj)
-        except (ValueError, json.JSONDecodeError):
+        except (ValueError, TypeError, json.JSONDecodeError, PermissionError):
             pass
 
     def render_prometheus(self) -> str:
@@ -1992,8 +2343,19 @@ class AirQualityHub:
 AirQualityGuardian = AirQualityHub
 
 
+class _HardenedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
+    sse_sem = threading.BoundedSemaphore(MAX_SSE_CLIENTS)
+
     class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            self.request.settimeout(10.0)
+            super().setup()
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -2006,12 +2368,19 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(raw)
 
         def _read_json_body(self) -> dict[str, Any] | None:
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"missing Content-Length"}')
+                return None
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
+                clen = int(raw_cl)
             except ValueError:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
                 return None
-            if clen <= 0 or clen > MAX_BODY_BYTES:
+            if clen <= 0:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"request body must be non-empty"}')
+                return None
+            if clen > MAX_BODY_BYTES:
                 self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 128 KB"}')
                 return None
             try:
@@ -2035,7 +2404,9 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
             elif path == "/metrics":
                 self._send(HTTPStatus.OK, "text/plain; version=0.0.4; charset=utf-8", hub.render_prometheus().encode("utf-8"))
             elif path == "/api/thresholds":
-                self._send(HTTPStatus.OK, "application/json", json.dumps(hub.thresholds).encode("utf-8"))
+                with hub._lock:
+                    thr_snap = dict(hub.thresholds)
+                self._send(HTTPStatus.OK, "application/json", json.dumps(thr_snap).encode("utf-8"))
             elif path == "/api/devices":
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"devices": hub.list_devices()}).encode("utf-8"))
             elif path == "/api/ha/discovery":
@@ -2051,6 +2422,9 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
 
         def _handle_sse(self) -> None:
+            if not sse_sem.acquire(blocking=False):
+                self._send(HTTPStatus.SERVICE_UNAVAILABLE, "application/json", b'{"error":"too many SSE clients"}')
+                return
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -2083,9 +2457,22 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
                 pass
             finally:
                 hub.remove_subscriber(_on_update)
+                sse_sem.release()
 
         def do_POST(self) -> None:  # noqa: N802
             path = urllib.parse.urlsplit(self.path).path
+            known = path in {
+                "/api/ingest",
+                "/api/thresholds",
+                "/api/devices",
+                "/api/override",
+                "/api/fleet",
+                "/api/occupancy",
+                "/api/logging",
+            } or (path.startswith("/api/devices/") and path.endswith("/sanitizer"))
+            if not known:
+                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                return
             obj = self._read_json_body()
             if obj is None:
                 return
@@ -2097,9 +2484,14 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/devices":
                     res = {"device": hub.register_device(obj)}
                 elif path == "/api/override":
+                    if "target_pct" not in obj or isinstance(obj["target_pct"], bool):
+                        raise ValueError("missing or non-numeric 'target_pct'")
+                    raw_min = obj.get("minutes")
+                    if raw_min is not None and isinstance(raw_min, bool):
+                        raise ValueError("'minutes' must be numeric")
                     res = hub.set_manual_override(
                         int(obj["target_pct"]),
-                        minutes=float(obj["minutes"]) if obj.get("minutes") is not None else None,
+                        minutes=float(raw_min) if raw_min is not None else None,
                         source=str(obj.get("source") or "api"),
                     )
                 elif path == "/api/fleet":
@@ -2108,12 +2500,9 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
                     res = hub.set_occupancy(str(obj.get("occupancy") or obj.get("state") or ""))
                 elif path == "/api/logging":
                     res = hub.set_logging_enabled(bool(obj.get("enabled", True)))
-                elif path.startswith("/api/devices/") and path.endswith("/sanitizer"):
+                else:
                     dev_id = path[len("/api/devices/") : -len("/sanitizer")].strip("/")
                     res = hub.control_sanitizer(dev_id, str(obj.get("action") or ""))
-                else:
-                    self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
-                    return
             except KeyError as exc:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 return
@@ -2132,7 +2521,12 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
                 self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             elif path.startswith("/api/devices/"):
                 dev_id = path[len("/api/devices/") :].strip("/")
-                if hub.remove_device(dev_id):
+                try:
+                    removed = hub.remove_device(dev_id)
+                except PermissionError as exc:
+                    self._send(HTTPStatus.CONFLICT, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                    return
+                if removed:
                     self._send(HTTPStatus.OK, "application/json", json.dumps({"deleted": dev_id}).encode("utf-8"))
                 else:
                     self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"device not found"}')
@@ -2172,6 +2566,8 @@ class AirQualityTcpServer:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -2195,23 +2591,43 @@ class AirQualityTcpServer:
                 except OSError:
                     pass
                 continue
-            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+            try:
+                threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+            except RuntimeError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                self._sem.release()
 
     def _handle_client(self, conn: socket.socket) -> None:
         sub_cb: Callable[[dict[str, Any]], None] | None = None
+        stream_q: collections.deque[bytes] = collections.deque(maxlen=16)
+        send_lock = threading.Lock()
+        streaming = False
+        idle_deadline = time.monotonic() + 60.0
         try:
-            conn.settimeout(30.0)
+            conn.settimeout(1.0)
             buf = b""
             while not self._stop.is_set():
+                # Drain any queued stream pushes non-blockingly
+                while stream_q:
+                    msg = stream_q.popleft()
+                    with send_lock:
+                        conn.sendall(msg)
                 try:
                     chunk = conn.recv(2048)
                 except socket.timeout:
+                    if not streaming and time.monotonic() >= idle_deadline:
+                        break
                     continue
                 if not chunk:
                     break
+                idle_deadline = time.monotonic() + 60.0
                 buf += chunk
                 if len(buf) > MAX_TCP_LINE_BYTES * 2:
-                    conn.sendall(b'{"error":"line too long"}\n')
+                    with send_lock:
+                        conn.sendall(b'{"error":"line too long"}\n')
                     break
                 while b"\n" in buf:
                     raw_line, buf = buf.split(b"\n", 1)
@@ -2219,13 +2635,13 @@ class AirQualityTcpServer:
                     if not line:
                         continue
                     resp, start_stream = self._process_command(line)
-                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    with send_lock:
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                     if start_stream and sub_cb is None:
+                        streaming = True
+
                         def _push(snap: dict[str, Any]) -> None:
-                            try:
-                                conn.sendall((json.dumps(snap) + "\n").encode("utf-8"))
-                            except OSError:
-                                pass
+                            stream_q.append((json.dumps(snap) + "\n").encode("utf-8"))
 
                         sub_cb = _push
                         self.hub.add_subscriber(sub_cb)
@@ -2262,7 +2678,7 @@ class AirQualityTcpServer:
                 raw_json = line[len(parts[0]) :].strip()
                 return self.hub.ingest(json.loads(raw_json)), False
             return {"error": f"unknown command '{cmd}'"}, False
-        except (ValueError, json.JSONDecodeError, PermissionError) as exc:
+        except (ValueError, TypeError, json.JSONDecodeError, PermissionError) as exc:
             return {"error": str(exc)}, False
 
 
@@ -2271,7 +2687,7 @@ def main() -> None:
     tcp_port = int(os.environ.get("TCP_PORT", "8183"))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     mqtt_host = os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", "")
-    mqtt_port = int(os.environ.get("MQTT_PORT", "1883"))
+    mqtt_port = int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT", "1883"))
     ha_disc = os.environ.get("HA_MQTT_DISCOVERY", "FALSE").strip().upper() in {"1", "TRUE", "YES"}
     logging_en = os.environ.get("LOGGING_ENABLED", "TRUE").strip().upper() not in {"0", "FALSE", "NO"}
     allow_pub = os.environ.get("ALLOW_PUBLIC_URLS", "FALSE").strip().upper() in {"1", "TRUE", "YES"}
@@ -2300,7 +2716,7 @@ def main() -> None:
 
     threading.Thread(target=_watchdog, name="airq-watchdog", daemon=True).start()
 
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(hub))
+    srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(hub))
     print(
         f"air_quality_hub listening on 0.0.0.0:{port} (tcp={tcp_port}, logging={hub.logging_enabled}, ha_discovery={ha_disc})",
         flush=True,

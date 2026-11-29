@@ -17,14 +17,11 @@ import tempfile
 from pathlib import Path
 
 
-def run_vhdl_regression(width: int, cycles: int) -> dict[str, object]:
-    if not shutil.which("ghdl"):
-        raise RuntimeError("ghdl not installed (deploy `vhdl-fpga-lab` toolchain or run on Tier 2 Debian)")
+def generate_vhdl_counter_tb(width: int, cycles: int) -> str:
+    """Generate a width-safe (4..64 bit) VHDL testbench avoiding 32-bit `integer` overflow."""
     w = max(4, min(64, int(width)))
     n_cyc = max(4, min(10000, int(cycles)))
-    mod_val = 1 << w
-
-    vhdl_src = f"""
+    return f"""
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -36,13 +33,13 @@ architecture sim of counter_tb is
   signal cnt : unsigned({w - 1} downto 0) := (others => '0');
 begin
   process
-    variable expected : integer := 0;
+    variable expected : unsigned({w - 1} downto 0) := (others => '0');
   begin
     for i in 1 to {n_cyc} loop
       cnt <= cnt + 1;
       wait for 10 ns;
-      expected := (expected + 1) mod {mod_val};
-      assert to_integer(cnt) = expected
+      expected := expected + 1;
+      assert cnt = expected
         report "Mismatch at cycle " & integer'image(i) severity failure;
     end loop;
     report "VHDL_PASS cycles=" & integer'image({n_cyc});
@@ -50,6 +47,14 @@ begin
   end process;
 end architecture;
 """
+
+
+def run_vhdl_regression(width: int, cycles: int) -> dict[str, object]:
+    if not shutil.which("ghdl"):
+        raise RuntimeError("ghdl not installed (deploy `vhdl-fpga-lab` toolchain or run on Tier 2 Debian)")
+    w = max(4, min(64, int(width)))
+    n_cyc = max(4, min(10000, int(cycles)))
+    vhdl_src = generate_vhdl_counter_tb(w, n_cyc)
     with tempfile.TemporaryDirectory() as td:
         src_p = Path(td) / "counter_tb.vhd"
         src_p.write_text(vhdl_src, encoding="utf-8")

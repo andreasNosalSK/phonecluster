@@ -13,6 +13,7 @@ Zero external dependencies (Python 3.9+ stdlib only). Supports:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -52,11 +53,66 @@ MAX_LOG_TAIL_LINES = 1000
 MAX_LOG_TAIL_BYTES = 256 * 1024  # 256 KiB DoS cap
 
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_SAFE_SCRIPT_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_DOCKER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,200}$")
 _SAFE_REL_SUBPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _SAFE_CONTAINER_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*$")
 _FORBIDDEN_DOCKER_CAPS = frozenset({"ALL", "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE", "NET_ADMIN"})
 _FORBIDDEN_MOUNT_TOKENS = ("docker.sock", "/var/run/docker", "/run/docker")
+_BOOTSTRAP_LOCK = threading.Lock()
+
+
+def _validate_script_basename(raw_name: str) -> str:
+    raw = str(raw_name or "").strip()
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        raise ValueError(f"Unsafe install_script filename: {raw_name!r}")
+    parts = raw.split("/")
+    if any(p in {"", ".", ".."} for p in parts):
+        raise ValueError(f"Unsafe install_script filename: {raw_name!r}")
+    base = parts[-1]
+    if base in {"", ".", ".."} or not _SAFE_SCRIPT_BASENAME_RE.fullmatch(base):
+        raise ValueError(f"Unsafe install_script filename: {raw_name!r}")
+    return base
+
+
+def _stage_script_atomically(dest_dir: Path, script_name: str, content: str, *, allowed_root: Path | None = None) -> Path:
+    """Safely write an executable script without following symlinks or escaping `allowed_root`."""
+    clean_name = _validate_script_basename(script_name)
+    root_res = allowed_root.resolve() if allowed_root is not None else None
+    if root_res is not None:
+        # Reject any symlink component between allowed_root and dest_dir
+        dest_res = dest_dir.resolve()
+        try:
+            rel_parts = dest_res.relative_to(root_res).parts
+        except ValueError as exc:
+            raise ValueError(f"Script destination escapes confined root {root_res}: {dest_dir}") from exc
+        cur = root_res
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Symlink component rejected in script staging path: {cur}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / clean_name
+    if target.is_symlink():
+        raise ValueError(f"Refusing to stage script over symlink target: {target}")
+    fd, tmp = tempfile.mkstemp(prefix=f".{clean_name}.", suffix=".tmp", dir=str(dest_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fh.fileno(), 0o755)
+                except OSError:
+                    pass
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -154,7 +210,8 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("tier3_docker.cap_add must be a list")
         for cap in raw_caps:
             c_up = str(cap or "").strip().upper()
-            if c_up in _FORBIDDEN_DOCKER_CAPS or c_up == "ALL":
+            c_norm = c_up[4:] if c_up.startswith("CAP_") else c_up
+            if c_norm in _FORBIDDEN_DOCKER_CAPS or c_norm == "ALL":
                 raise ValueError(f"Forbidden tier3_docker capability: cap_add '{cap}' is hard-blocked")
 
     raw_img = str(adapter.get("image") or "").strip()
@@ -297,9 +354,9 @@ def build_chroot_shell_command(
     inner = str(inner_cmd or "").replace("\x00", "")
     if workdir:
         wdir = str(workdir).strip()
-        if not wdir.startswith("/") or ".." in wdir.split("/") or "\x00" in wdir or "\n" in wdir:
+        if not wdir.startswith("/") or ".." in wdir.split("/") or "\x00" in wdir or "\n" in wdir or "\r" in wdir:
             raise ValueError(f"Invalid chroot workdir: {workdir!r}")
-        inner = f"mkdir -p {shlex.quote(wdir)} && cd {shlex.quote(wdir)} && {inner}"
+        inner = f"mkdir -p {shlex.quote(wdir)} && cd {shlex.quote(wdir)} && {{ {inner}\n}}"
 
     env_assigns = [
         "HOME=/root",
@@ -425,100 +482,119 @@ def bootstrap_script_requires(
     logs: list[str] = []
     venv_python: str | None = None
 
-    pip_pkgs = list(reqs.get("pip") or [])
-    if pip_pkgs:
-        venv_dir = state_dir / "job-venv"
-        v_py = venv_dir / "bin" / "python3"
-        v_pip = venv_dir / "bin" / "pip"
-        if not v_py.exists():
-            venv_dir.parent.mkdir(parents=True, exist_ok=True)
-            res = run_fn(
-                [sys.executable, "-m", "venv", str(venv_dir)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=90.0,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"Failed creating cached job venv: {(res.stderr or res.stdout)[:240]}")
-            logs.append(f"created job venv at {venv_dir}")
-        marker_file = venv_dir / ".installed_pip.json"
-        installed_set: set[str] = set()
-        if marker_file.is_file():
-            try:
-                loaded = json.loads(marker_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    installed_set = {str(x) for x in loaded}
-            except (OSError, ValueError):
-                installed_set = set()
-        missing_pip = [p for p in pip_pkgs if p not in installed_set]
-        if missing_pip:
-            pip_cmd = [str(v_pip) if v_pip.exists() else str(v_py), "install", "--quiet", "--disable-pip-version-check", *missing_pip]
-            if not v_pip.exists():
-                pip_cmd = [str(v_py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *missing_pip]
-            res = run_fn(
-                pip_cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=300.0,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"pip bootstrap failed for {missing_pip}: {(res.stderr or res.stdout)[:300]}")
-            installed_set.update(missing_pip)
-            try:
-                marker_file.write_text(json.dumps(sorted(installed_set)), encoding="utf-8")
-            except OSError:
-                pass
-            logs.append(f"pip installed: {', '.join(missing_pip)}")
-        venv_python = str(v_py)
+    def _validate_pkg_list(raw_list: Any, kind: str) -> list[str]:
+        out_p: list[str] = []
+        for item in (raw_list or []):
+            ps = str(item or "").strip()
+            if not _SAFE_PKG_RE.fullmatch(ps):
+                raise ValueError(f"Unsafe {kind} package name: {item!r}")
+            if ps not in out_p:
+                out_p.append(ps)
+        return out_p
 
-    apt_pkgs = list(reqs.get("apt") or [])
-    if apt_pkgs and shutil.which("dpkg"):
-        missing_apt: list[str] = []
-        for p in apt_pkgs:
-            chk = run_fn(["dpkg", "-s", p], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
-            if chk.returncode != 0:
-                missing_apt.append(p)
-        if missing_apt and shutil.which("apt-get"):
-            apt_env = dict(env)
-            apt_env["DEBIAN_FRONTEND"] = "noninteractive"
-            run_fn(["apt-get", "update", "-qq"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=apt_env, timeout=120.0)
-            res = run_fn(
-                ["apt-get", "install", "-y", "--no-install-recommends", *missing_apt],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                env=apt_env,
-                timeout=300.0,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"apt bootstrap failed for {missing_apt}: {(res.stderr or res.stdout)[:300]}")
-            logs.append(f"apt installed: {', '.join(missing_apt)}")
+    pip_pkgs = _validate_pkg_list(reqs.get("pip"), "pip")
+    apt_pkgs = _validate_pkg_list(reqs.get("apt"), "apt")
+    pkg_pkgs = _validate_pkg_list(reqs.get("pkg"), "pkg")
 
-    pkg_pkgs = list(reqs.get("pkg") or [])
-    if pkg_pkgs and shutil.which("pkg"):
-        missing_t: list[str] = []
-        for p in pkg_pkgs:
-            if shutil.which("dpkg"):
-                chk = run_fn(["dpkg", "-s", p], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
-                if chk.returncode == 0:
+    def _dpkg_is_installed(pkg_name: str) -> bool:
+        chk = run_fn(
+            ["dpkg-query", "-W", "-f=${Status}\n", pkg_name],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        return chk.returncode == 0 and (chk.stdout or "").strip() == "install ok installed"
+
+    with _BOOTSTRAP_LOCK:
+        if pip_pkgs:
+            venv_dir = state_dir / "job-venv"
+            v_py = venv_dir / "bin" / "python3"
+            v_pip = venv_dir / "bin" / "pip"
+            if not v_py.exists():
+                venv_dir.parent.mkdir(parents=True, exist_ok=True)
+                res = run_fn(
+                    [sys.executable, "-m", "venv", str(venv_dir)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=90.0,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"Failed creating cached job venv: {(res.stderr or res.stdout)[:240]}")
+                logs.append(f"created job venv at {venv_dir}")
+            marker_file = venv_dir / ".installed_pip.json"
+            installed_set: set[str] = set()
+            if marker_file.is_file():
+                try:
+                    loaded = json.loads(marker_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        installed_set = {str(x) for x in loaded}
+                except (OSError, ValueError):
+                    installed_set = set()
+            missing_pip = [p for p in pip_pkgs if p not in installed_set]
+            if missing_pip:
+                pip_cmd = [str(v_pip) if v_pip.exists() else str(v_py), "install", "--quiet", "--disable-pip-version-check", *missing_pip]
+                if not v_pip.exists():
+                    pip_cmd = [str(v_py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *missing_pip]
+                res = run_fn(
+                    pip_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=300.0,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"pip bootstrap failed for {missing_pip}: {(res.stderr or res.stdout)[:300]}")
+                installed_set.update(missing_pip)
+                try:
+                    fd, tmp = tempfile.mkstemp(prefix=".pip.", suffix=".tmp", dir=str(venv_dir))
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(json.dumps(sorted(installed_set)))
+                    os.replace(tmp, marker_file)
+                except OSError:
+                    pass
+                logs.append(f"pip installed: {', '.join(missing_pip)}")
+            venv_python = str(v_py)
+
+        if apt_pkgs and shutil.which("dpkg-query"):
+            missing_apt = [p for p in apt_pkgs if not _dpkg_is_installed(p)]
+            if missing_apt and shutil.which("apt-get"):
+                apt_env = dict(env)
+                apt_env["DEBIAN_FRONTEND"] = "noninteractive"
+                run_fn(["apt-get", "update", "-qq"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=apt_env, timeout=120.0)
+                res = run_fn(
+                    ["apt-get", "install", "-y", "--no-install-recommends", *missing_apt],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=apt_env,
+                    timeout=300.0,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"apt bootstrap failed for {missing_apt}: {(res.stderr or res.stdout)[:300]}")
+                logs.append(f"apt installed: {', '.join(missing_apt)}")
+
+        if pkg_pkgs and shutil.which("pkg"):
+            missing_t: list[str] = []
+            for p in pkg_pkgs:
+                if shutil.which("dpkg-query") and _dpkg_is_installed(p):
                     continue
-            missing_t.append(p)
-        if missing_t:
-            res = run_fn(
-                ["pkg", "install", "-y", *missing_t],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=300.0,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"pkg bootstrap failed for {missing_t}: {(res.stderr or res.stdout)[:300]}")
-            logs.append(f"pkg installed: {', '.join(missing_t)}")
+                missing_t.append(p)
+            if missing_t:
+                res = run_fn(
+                    ["pkg", "install", "-y", *missing_t],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=300.0,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"pkg bootstrap failed for {missing_t}: {(res.stderr or res.stdout)[:300]}")
+                logs.append(f"pkg installed: {', '.join(missing_t)}")
 
     return venv_python, logs
 
@@ -585,7 +661,7 @@ class RollingLogFile:
 
 
 def read_tail_bounded(path: Path, tail: int = 200) -> str:
-    """Read up to `tail` recent lines (hard-capped at 1000 lines & 256 KiB)."""
+    """Read up to `tail` recent lines (hard-capped at 1000 lines & 256 KiB UTF-8 bytes)."""
     n_lines = max(1, min(MAX_LOG_TAIL_LINES, int(tail)))
     if not path.is_file():
         return ""
@@ -598,9 +674,24 @@ def read_tail_bounded(path: Path, tail: int = 200) -> str:
             raw = fh.read(read_sz)
     except OSError:
         return ""
+    if size > read_sz:
+        # Skip leading UTF-8 continuation bytes so decoding mid-character never expands into U+FFFD
+        i = 0
+        while i < len(raw) and (raw[i] & 0xC0) == 0x80:
+            i += 1
+        raw = raw[i:]
     text = raw.decode("utf-8", errors="replace")
     lines = text.splitlines()
-    return "\n".join(lines[-n_lines:])
+    out = "\n".join(lines[-n_lines:])
+    out_b = out.encode("utf-8")
+    if len(out_b) > MAX_LOG_TAIL_BYTES:
+        # Slice on exact UTF-8 byte boundary from the tail
+        trimmed = out_b[-MAX_LOG_TAIL_BYTES:]
+        i = 0
+        while i < len(trimmed) and (trimmed[i] & 0xC0) == 0x80:
+            i += 1
+        out = trimmed[i:].decode("utf-8", errors="ignore")
+    return out
 
 
 def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
@@ -722,6 +813,8 @@ class ServiceSupervisor:
         self._thermal_poll_sec = max(0.5, float(thermal_poll_sec))
 
         self._lock = threading.RLock()
+        self._thermal_lock = threading.Lock()
+        self._op_locks: dict[str, threading.Lock] = {}
         self._services: dict[str, ManagedService] = {}
         self._stop_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -732,6 +825,18 @@ class ServiceSupervisor:
         if load_persisted:
             self._load_persisted_thermal()
             self._load_persisted_services()
+
+    def _service_op_lock(self, name: str) -> threading.Lock:
+        with self._lock:
+            lk = self._op_locks.get(name)
+            if lk is None:
+                lk = threading.Lock()
+                self._op_locks[name] = lk
+            return lk
+
+    def service_count(self) -> int:
+        with self._lock:
+            return len(self._services)
 
     # ------------------------------------------------------------------
     # Persistence: services.json & thermal.json
@@ -758,10 +863,20 @@ class ServiceSupervisor:
             raise
 
     def _save_services_locked(self) -> None:
+        persisted_rows: list[dict[str, Any]] = []
+        for s in self._services.values():
+            row = s.to_persisted_dict()
+            # Never bloat services.json on phone eMMC with large embedded script source blobs
+            mf = row.get("manifest")
+            if isinstance(mf, dict) and "_install_script_content" in mf:
+                mf_clean = dict(mf)
+                mf_clean.pop("_install_script_content", None)
+                row["manifest"] = mf_clean
+            persisted_rows.append(row)
         payload = {
             "version": 1,
             "node_id": self.worker_state.node_id,
-            "services": [s.to_persisted_dict() for s in self._services.values()],
+            "services": persisted_rows,
         }
         try:
             self._atomic_write_json(self.services_file, payload)
@@ -785,18 +900,20 @@ class ServiceSupervisor:
                 adapter = str(item.get("adapter") or "")
                 if adapter not in {"tier3_docker", "tier2_debian", "tier1_termux"}:
                     continue
+                desired_state = str(item.get("desired_state") or "running")
+                initial_status = "thermal_paused" if desired_state == "thermal_paused" else "stopped"
                 svc = ManagedService(
                     name=name,
                     adapter=adapter,
                     manifest=item.get("manifest") if isinstance(item.get("manifest"), dict) else {},
-                    status="stopped",
+                    status=initial_status,
                     ports=validate_ports_spec(item.get("ports")),
                     persistent_dir=str(item.get("persistent_dir") or name),
                     autostart=bool(item.get("autostart", True)),
                     ram_mb_reserved=max(0, int(item.get("ram_mb_reserved") or 0)),
                     max_cpus=float(item["max_cpus"]) if item.get("max_cpus") is not None else None,
                     thermal_pausable=bool(item.get("thermal_pausable", False)),
-                    desired_state=str(item.get("desired_state") or "running"),
+                    desired_state=desired_state,
                     chroot_path=str(item.get("chroot_path") or ""),
                     env=validate_env_map(item.get("env")),
                 )
@@ -902,76 +1019,84 @@ class ServiceSupervisor:
 
     def check_thermal_once(self, temp_override_c: float | None = None) -> dict[str, Any]:
         """Auto-pause running `thermal_pausable` services at `pause_running_at_c` and resume at `resume_temp_c`."""
-        temp_c = temp_override_c
-        if temp_c is None:
-            try:
-                health = self.worker_state.get_health()
-                raw_t = health.get("temp_c")
-                if raw_t is not None and not isinstance(raw_t, bool):
-                    tf = float(raw_t)
-                    if math.isfinite(tf):
-                        temp_c = tf
-            except Exception:
-                temp_c = None
+        with self._thermal_lock:
+            temp_c = temp_override_c
+            if temp_c is None:
+                try:
+                    health = self.worker_state.get_health()
+                    raw_t = health.get("temp_c")
+                    if raw_t is not None and not isinstance(raw_t, bool):
+                        tf = float(raw_t)
+                        if math.isfinite(tf):
+                            temp_c = tf
+                except Exception:
+                    temp_c = None
 
-        with self.worker_state.lock:
-            pause_at = float(self.worker_state.safety.pause_running_at_c)
-            resume_at = float(self.worker_state.safety.resume_temp_c)
+            with self.worker_state.lock:
+                pause_at = float(self.worker_state.safety.pause_running_at_c)
+                resume_at = float(self.worker_state.safety.resume_temp_c)
 
-        paused: list[str] = []
-        resumed: list[str] = []
-        if temp_c is None:
-            return {"temp_c": None, "paused": paused, "resumed": resumed}
+            paused: list[str] = []
+            resumed: list[str] = []
+            if temp_c is None:
+                return {"temp_c": None, "paused": paused, "resumed": resumed}
 
-        if temp_c >= pause_at:
+            if temp_c >= pause_at:
+                with self._lock:
+                    candidates = [
+                        s.name for s in self._services.values()
+                        if s.thermal_pausable and s.desired_state == "running" and s.status in {"running", "restarting"}
+                    ]
+                for name in candidates:
+                    if self._thermal_pause_service(name, temp_c, pause_at):
+                        paused.append(name)
+            elif temp_c <= resume_at:
+                with self._lock:
+                    candidates = [
+                        s.name for s in self._services.values()
+                        if s.thermal_pausable and s.status == "thermal_paused" and s.desired_state == "thermal_paused"
+                    ]
+                for name in candidates:
+                    if self._thermal_resume_service(name, temp_c, resume_at):
+                        resumed.append(name)
+            return {"temp_c": temp_c, "paused": paused, "resumed": resumed}
+
+    def _thermal_pause_service(self, name: str, temp_c: float, limit_c: float) -> bool:
+        with self._service_op_lock(name):
             with self._lock:
-                candidates = [
-                    s.name for s in self._services.values()
-                    if s.thermal_pausable and s.status in {"running", "restarting"}
-                ]
-            for name in candidates:
-                self._thermal_pause_service(name, temp_c, pause_at)
-                paused.append(name)
-        elif temp_c <= resume_at:
+                svc = self._services.get(name)
+                if svc is None or svc.desired_state != "running" or svc.status not in {"running", "restarting"}:
+                    return False
+                adapter = svc.adapter
+            LOG.warning("Thermal auto-pause '%s' at %.1fC (>= %.1fC)", name, temp_c, limit_c)
+            if adapter == "tier3_docker":
+                if not self._docker_action(name, "stop"):
+                    LOG.warning("Thermal pause failed stopping Docker container '%s'; will retry", name)
+                    return False
+            else:
+                self._stop_local_supervisor_thread(name)
             with self._lock:
-                candidates = [
-                    s.name for s in self._services.values()
-                    if s.thermal_pausable and s.status == "thermal_paused"
-                ]
-            for name in candidates:
-                self._thermal_resume_service(name, temp_c, resume_at)
-                resumed.append(name)
-        return {"temp_c": temp_c, "paused": paused, "resumed": resumed}
+                svc = self._services.get(name)
+                if svc is not None and svc.desired_state == "running":
+                    svc.status = "thermal_paused"
+                    svc.desired_state = "thermal_paused"
+                    svc.last_error = f"auto-paused at {temp_c:.1f}C (limit {limit_c:.1f}C)"
+                    self._save_services_locked()
+                    return True
+            return False
 
-    def _thermal_pause_service(self, name: str, temp_c: float, limit_c: float) -> None:
-        with self._lock:
-            svc = self._services.get(name)
-            if svc is None:
-                return
-            adapter = svc.adapter
-        LOG.warning("Thermal auto-pause '%s' at %.1fC (>= %.1fC)", name, temp_c, limit_c)
-        if adapter == "tier3_docker":
-            self._docker_action(name, "stop")
-        else:
-            self._stop_local_supervisor_thread(name)
-        with self._lock:
-            svc = self._services.get(name)
-            if svc is not None:
-                svc.status = "thermal_paused"
-                svc.desired_state = "thermal_paused"
-                svc.last_error = f"auto-paused at {temp_c:.1f}C (limit {limit_c:.1f}C)"
+    def _thermal_resume_service(self, name: str, temp_c: float, resume_c: float) -> bool:
+        with self._service_op_lock(name):
+            with self._lock:
+                svc = self._services.get(name)
+                if svc is None or svc.status != "thermal_paused" or svc.desired_state != "thermal_paused":
+                    return False
+                LOG.info("Thermal auto-resume '%s' at %.1fC (<= %.1fC)", name, temp_c, resume_c)
+                svc.desired_state = "running"
+                svc.last_error = ""
                 self._save_services_locked()
-
-    def _thermal_resume_service(self, name: str, temp_c: float, resume_c: float) -> None:
-        LOG.info("Thermal auto-resume '%s' at %.1fC (<= %.1fC)", name, temp_c, resume_c)
-        with self._lock:
-            svc = self._services.get(name)
-            if svc is None:
-                return
-            svc.desired_state = "running"
-            svc.last_error = ""
-            self._save_services_locked()
-        self._start_service_internal(name)
+            ok, _err = self._start_service_internal(name)
+            return ok
 
     # ------------------------------------------------------------------
     # Public Service API (wired to Worker HTTP endpoints)
@@ -1029,14 +1154,17 @@ class ServiceSupervisor:
             thermal_pausable = bool(payload.get("thermal_pausable", False))
 
             raw_ram = payload.get("max_ram_mb") or payload.get("min_ram_mb") or 0
-            if isinstance(raw_ram, bool):
+            if isinstance(raw_ram, bool) or not isinstance(raw_ram, (int, float)):
                 raise ValueError("RAM limit must be an integer")
-            ram_mb = max(0, min(65536, int(raw_ram)))
+            ram_f = float(raw_ram)
+            if not math.isfinite(ram_f):
+                raise ValueError("RAM limit must be finite")
+            ram_mb = max(0, min(65536, int(ram_f)))
 
             raw_cpus = payload.get("max_cpus")
             max_cpus: float | None = None
             if raw_cpus is not None:
-                if isinstance(raw_cpus, bool):
+                if isinstance(raw_cpus, bool) or not isinstance(raw_cpus, (int, float)):
                     raise ValueError("max_cpus must be a number")
                 cf = float(raw_cpus)
                 if not math.isfinite(cf) or not (0.1 <= cf <= 128.0):
@@ -1044,6 +1172,10 @@ class ServiceSupervisor:
                 max_cpus = round(cf, 2)
 
             chroot_path = validate_chroot_path(str(payload.get("chroot_path") or "")) if payload.get("chroot_path") else self._default_chroot_path
+
+            # Validate optional embedded install script name early
+            if payload.get("_install_script_name"):
+                _validate_script_basename(str(payload["_install_script_name"]))
 
             # Validate adapter-specific rules upfront BEFORE modifying state!
             adapter_cfg = adapters[adapter]
@@ -1058,13 +1190,22 @@ class ServiceSupervisor:
                     raise ValueError(f"{adapter} adapter must be a JSON object")
                 if svc_mode != "toolchain" and not str(adapter_cfg.get("start_cmd") or "").strip():
                     raise ValueError(f"{adapter} adapter requires a non-empty 'start_cmd'")
-                raw_apt = adapter_cfg.get("apt") or adapter_cfg.get("pkg") or []
-                if not isinstance(raw_apt, list):
-                    raise ValueError(f"{adapter} package list must be an array")
-                for pkg in raw_apt:
-                    if not _SAFE_PKG_RE.fullmatch(str(pkg or "").strip()):
-                        raise ValueError(f"Unsafe package name in {adapter}: {pkg!r}")
-        except (ValueError, TypeError) as exc:
+                if adapter_cfg.get("workdir"):
+                    wdir_s = str(adapter_cfg["workdir"]).strip()
+                    if "\x00" in wdir_s or "\n" in wdir_s or "\r" in wdir_s or "\\" in wdir_s or ".." in wdir_s.split("/"):
+                        raise ValueError(f"Unsafe {adapter}.workdir: {wdir_s!r}")
+                    if adapter == "tier2_debian" and not wdir_s.startswith("/"):
+                        raise ValueError("tier2_debian.workdir must be an absolute path inside the chroot")
+                for pkg_key in ("apt", "pkg", "pip"):
+                    raw_pl = adapter_cfg.get(pkg_key)
+                    if raw_pl is None:
+                        continue
+                    if not isinstance(raw_pl, list) or len(raw_pl) > 64:
+                        raise ValueError(f"{adapter}.{pkg_key} package list must be an array of <= 64 entries")
+                    for pkg in raw_pl:
+                        if not _SAFE_PKG_RE.fullmatch(str(pkg or "").strip()):
+                            raise ValueError(f"Unsafe package name in {adapter}.{pkg_key}: {pkg!r}")
+        except (ValueError, TypeError, OverflowError) as exc:
             return 400, {"error": str(exc)}
 
         svc = ManagedService(
@@ -1083,22 +1224,27 @@ class ServiceSupervisor:
             env=merged_env,
         )
 
-        # Stop any prior version of this service before re-deploying
-        with self._lock:
-            existing = self._services.get(name)
-        if existing is not None:
-            self._stop_service_internal(name)
+        with self._service_op_lock(name):
+            # Stop any prior version of this service before re-deploying
+            with self._lock:
+                existing = self._services.get(name)
+            if existing is not None:
+                self._stop_service_internal(name)
 
-        with self._lock:
-            self._services[name] = svc
-            self._save_services_locked()
+            with self._lock:
+                self._services[name] = svc
+                self._save_services_locked()
 
-        ok, err = self._start_service_internal(name, bootstrap=True)
-        with self._lock:
-            rec = self._services[name].to_status_dict()
-        if not ok:
-            return 500, {"error": err or "service deploy failed", "service": rec}
-        return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
+            ok, err = self._start_service_internal(name, bootstrap=True)
+            with self._lock:
+                cur_svc = self._services.get(name)
+                if cur_svc is None:
+                    return 409, {"error": f"Service '{name}' was removed concurrently during deploy"}
+                cur_svc.manifest.pop("_install_script_content", None)
+                rec = cur_svc.to_status_dict()
+            if not ok:
+                return 500, {"error": err or "service deploy failed", "service": rec}
+            return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
 
     def service_action(self, name: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Execute `start`, `stop`, `restart`, or `remove` on a managed service."""
@@ -1113,57 +1259,69 @@ class ServiceSupervisor:
             return 400, {"error": "action must be 'start', 'stop', 'restart', or 'remove'"}
         purge_data = bool(payload.get("purge_data", False))
 
-        with self._lock:
-            svc = self._services.get(clean_name)
-        if svc is None:
-            return 404, {"error": f"Managed service '{clean_name}' not found on {self.worker_state.node_id}"}
+        with self._service_op_lock(clean_name):
+            with self._lock:
+                svc = self._services.get(clean_name)
+            if svc is None:
+                return 404, {"error": f"Managed service '{clean_name}' not found on {self.worker_state.node_id}"}
 
-        if action == "stop":
+            if action == "stop":
+                self._stop_service_internal(clean_name)
+                with self._lock:
+                    svc.desired_state = "stopped"
+                    svc.status = "stopped"
+                    self._save_services_locked()
+                    return 200, {"ok": True, "action": action, "service": svc.to_status_dict()}
+
+            if action == "start":
+                with self._lock:
+                    svc.desired_state = "running"
+                    svc.last_error = ""
+                    self._save_services_locked()
+                ok, err = self._start_service_internal(clean_name, bootstrap=False)
+                with self._lock:
+                    rec = svc.to_status_dict()
+                return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
+
+            if action == "restart":
+                self._stop_service_internal(clean_name)
+                with self._lock:
+                    svc.desired_state = "running"
+                    svc.last_error = ""
+                    self._save_services_locked()
+                ok, err = self._start_service_internal(clean_name, bootstrap=False)
+                with self._lock:
+                    rec = svc.to_status_dict()
+                return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
+
+            # action == "remove"
             self._stop_service_internal(clean_name)
-            with self._lock:
-                svc.desired_state = "stopped"
-                svc.status = "stopped"
-                self._save_services_locked()
-                return 200, {"ok": True, "action": action, "service": svc.to_status_dict()}
-
-        if action == "start":
-            with self._lock:
-                svc.desired_state = "running"
-                svc.last_error = ""
-                self._save_services_locked()
-            ok, err = self._start_service_internal(clean_name, bootstrap=False)
-            with self._lock:
-                rec = svc.to_status_dict()
-            return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
-
-        if action == "restart":
-            self._stop_service_internal(clean_name)
-            with self._lock:
-                svc.desired_state = "running"
-                svc.last_error = ""
-                self._save_services_locked()
-            ok, err = self._start_service_internal(clean_name, bootstrap=False)
-            with self._lock:
-                rec = svc.to_status_dict()
-            return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
-
-        # action == "remove"
-        self._stop_service_internal(clean_name)
-        if svc.adapter == "tier3_docker":
-            self._docker_action(clean_name, "rm")
-        data_purged = False
-        if purge_data and svc.persistent_dir:
+            if svc.adapter == "tier3_docker":
+                self._docker_action(clean_name, "rm")
+            data_purged = False
+            service_home = self.state_dir / "services" / clean_name
+            marker_p = service_home / ".installed"
             try:
-                target_dir = resolve_snap_safe_data_dir(svc.persistent_dir, base_root=self.docker_data_root, create=False)
-                if target_dir.exists():
-                    shutil.rmtree(target_dir, ignore_errors=True)
-                    data_purged = True
-            except ValueError:
+                if marker_p.exists():
+                    marker_p.unlink()
+            except OSError:
                 pass
-        with self._lock:
-            self._services.pop(clean_name, None)
-            self._save_services_locked()
-        return 200, {"ok": True, "action": "remove", "name": clean_name, "data_purged": data_purged}
+            if purge_data:
+                if service_home.exists():
+                    shutil.rmtree(service_home, ignore_errors=True)
+                    data_purged = True
+                if svc.persistent_dir:
+                    try:
+                        target_dir = resolve_snap_safe_data_dir(svc.persistent_dir, base_root=self.docker_data_root, create=False)
+                        if target_dir.exists():
+                            shutil.rmtree(target_dir, ignore_errors=True)
+                            data_purged = True
+                    except ValueError:
+                        pass
+            with self._lock:
+                self._services.pop(clean_name, None)
+                self._save_services_locked()
+            return 200, {"ok": True, "action": "remove", "name": clean_name, "data_purged": data_purged}
 
     def get_service_logs(self, name: str, tail: int = 200) -> tuple[int, dict[str, Any]]:
         """Return recent log lines for `name` (hard-capped at 1000 lines / 256 KiB)."""
@@ -1192,8 +1350,9 @@ class ServiceSupervisor:
                     timeout=10.0,
                 )
                 combined = ((res.stdout or "") + (("\n" + res.stderr) if res.stderr else "")).strip()
-                if len(combined.encode("utf-8", errors="replace")) > MAX_LOG_TAIL_BYTES:
-                    combined = combined[-MAX_LOG_TAIL_BYTES:]
+                raw_b = combined.encode("utf-8", errors="replace")
+                if len(raw_b) > MAX_LOG_TAIL_BYTES:
+                    combined = raw_b[-MAX_LOG_TAIL_BYTES:].decode("utf-8", errors="ignore")
                 return 200, {"name": clean_name, "adapter": svc.adapter, "logs": combined}
             except (OSError, subprocess.SubprocessError) as exc:
                 return 500, {"error": f"docker logs failed: {exc}"}
@@ -1263,17 +1422,15 @@ class ServiceSupervisor:
         try:
             app_root_dir = resolve_snap_safe_data_dir(pdir, base_root=self.docker_data_root, create=True)
             script_content = svc.manifest.get("_install_script_content")
-            script_name = Path(str(svc.manifest.get("_install_script_name") or "")).name
-            if isinstance(script_content, str) and script_content and script_name:
+            raw_script_name = str(svc.manifest.get("_install_script_name") or "")
+            if isinstance(script_content, str) and script_content and raw_script_name:
                 target_sub = adapter_cfg["mounts"][0]["subpath"] if adapter_cfg["mounts"] else ""
                 stage_base = (
                     resolve_snap_safe_data_dir(pdir, target_sub, base_root=self.docker_data_root, create=True)
                     if target_sub
                     else app_root_dir
                 )
-                staged_p = stage_base / script_name
-                staged_p.write_text(script_content, encoding="utf-8")
-                staged_p.chmod(0o755)
+                _stage_script_atomically(stage_base, raw_script_name, script_content, allowed_root=self.docker_data_root)
             mount_args: list[str] = []
             for m in adapter_cfg["mounts"]:
                 host_dir = resolve_snap_safe_data_dir(pdir, m["subpath"], base_root=self.docker_data_root, create=True)
@@ -1421,32 +1578,45 @@ class ServiceSupervisor:
 
         # Stage optional embedded install script (e.g. scripts/apps/install_paper.sh)
         script_content = svc.manifest.get("_install_script_content")
-        script_name = Path(str(svc.manifest.get("_install_script_name") or "install.sh")).name
+        raw_script_name = str(svc.manifest.get("_install_script_name") or "install.sh")
         if isinstance(script_content, str) and script_content:
-            target_dir = Path(str(adapter_cfg.get("workdir") or service_home))
-            if svc.adapter == "tier2_debian" and svc.chroot_path:
-                # Stage inside chroot rootfs when chroot exists, else local service_home
-                c_target = Path(svc.chroot_path) / str(target_dir).lstrip("/")
+            script_name = _validate_script_basename(raw_script_name)
+            wdir_str = str(adapter_cfg.get("workdir") or "").strip()
+            if svc.adapter == "tier2_debian":
+                cpath = svc.chroot_path or resolve_chroot_path("")
+                in_chroot_dir = wdir_str if wdir_str.startswith("/") else f"/srv/phonecluster/{svc.name}"
+                c_root = Path(cpath).resolve()
+                c_target = c_root / in_chroot_dir.lstrip("/")
                 try:
-                    c_target.mkdir(parents=True, exist_ok=True)
-                    sp = c_target / script_name
-                    sp.write_text(script_content, encoding="utf-8")
-                    sp.chmod(0o755)
+                    _stage_script_atomically(c_target, script_name, script_content, allowed_root=c_root)
                 except OSError:
-                    sp = service_home / script_name
-                    sp.write_text(script_content, encoding="utf-8")
-                    sp.chmod(0o755)
+                    # Non-root worker: stage inside chroot using root via chroot_exec instead of silently leaking outside chroot
+                    b64_payload = base64.b64encode(script_content.encode("utf-8")).decode("ascii")
+                    dest_in_chroot = f"{in_chroot_dir.rstrip('/')}/{script_name}"
+                    stage_cmd = (
+                        f"mkdir -p {shlex.quote(in_chroot_dir)} && "
+                        f"python3 -c 'import base64,os,sys; p=sys.argv[1]; t=p+\".tmp\"; "
+                        f"open(t,\"wb\").write(base64.b64decode(sys.argv[2])); os.chmod(t,0o755); os.replace(t,p)' "
+                        f"{shlex.quote(dest_in_chroot)} {shlex.quote(b64_payload)}"
+                    )
+                    try:
+                        sres = chroot_exec(stage_cmd, chroot_path=cpath, env=svc.env, timeout_sec=30.0, runner=self._cmd_runner)
+                        if sres.returncode != 0:
+                            _stage_script_atomically(service_home, script_name, script_content, allowed_root=self.state_dir)
+                    except (OSError, subprocess.SubprocessError):
+                        _stage_script_atomically(service_home, script_name, script_content, allowed_root=self.state_dir)
             else:
-                sp = service_home / script_name
-                sp.write_text(script_content, encoding="utf-8")
-                sp.chmod(0o755)
+                _stage_script_atomically(service_home, script_name, script_content, allowed_root=self.state_dir)
 
         if svc.adapter == "tier2_debian":
+            cpath = svc.chroot_path or resolve_chroot_path("")
             apt_pkgs = [str(p).strip() for p in (adapter_cfg.get("apt") or []) if str(p).strip()]
             if apt_pkgs and not marker.exists():
                 pkg_args = " ".join(shlex.quote(p) for p in apt_pkgs)
                 apt_cmd = (
-                    f"MISSING=''; for p in {pkg_args}; do dpkg -s \"$p\" >/dev/null 2>&1 || MISSING=\"$MISSING $p\"; done; "
+                    f"MISSING=''; for p in {pkg_args}; do "
+                    f'dpkg-query -W -f=\'${{Status}}\\n\' "$p" 2>/dev/null | grep -qx \'install ok installed\' || MISSING="$MISSING $p"; '
+                    f"done; "
                     f'if [ -n "$MISSING" ]; then DEBIAN_FRONTEND=noninteractive apt-get update -qq && '
                     f'DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $MISSING; fi'
                 )
@@ -1454,7 +1624,7 @@ class ServiceSupervisor:
                 try:
                     res = chroot_exec(
                         apt_cmd,
-                        chroot_path=svc.chroot_path,
+                        chroot_path=cpath,
                         env=svc.env,
                         timeout_sec=300.0,
                         runner=self._cmd_runner,
@@ -1467,13 +1637,40 @@ class ServiceSupervisor:
                     logger.write_line(f"apt install exception: {exc}")
                     return False, str(exc)
 
+            pip_pkgs = [str(p).strip() for p in (adapter_cfg.get("pip") or []) if str(p).strip()]
+            if pip_pkgs and not marker.exists():
+                wdir_in = str(adapter_cfg.get("workdir") or f"/srv/phonecluster/{svc.name}").strip()
+                venv_in = f"{wdir_in.rstrip('/')}/venv"
+                pip_args = " ".join(shlex.quote(p) for p in pip_pkgs)
+                pip_cmd = (
+                    f"mkdir -p {shlex.quote(wdir_in)} && "
+                    f"([ -x {shlex.quote(venv_in + '/bin/python3')} ] || python3 -m venv {shlex.quote(venv_in)}) && "
+                    f"{shlex.quote(venv_in + '/bin/python3')} -m pip install --no-cache-dir --quiet --disable-pip-version-check {pip_args}"
+                )
+                logger.write_line(f"Installing Tier 2 Debian venv pip packages: {', '.join(pip_pkgs)}")
+                try:
+                    res = chroot_exec(
+                        pip_cmd,
+                        chroot_path=cpath,
+                        env=svc.env,
+                        timeout_sec=300.0,
+                        runner=self._cmd_runner,
+                    )
+                    if res.returncode != 0:
+                        err = (res.stderr or res.stdout or "pip install failed")[:300]
+                        logger.write_line(f"pip install error: {err}")
+                        return False, err
+                except (OSError, subprocess.SubprocessError) as exc:
+                    logger.write_line(f"pip install exception: {exc}")
+                    return False, str(exc)
+
             install_cmd = str(adapter_cfg.get("install_cmd") or "").strip()
             if install_cmd and not marker.exists():
                 logger.write_line(f"Running one-time Tier 2 install_cmd for {svc.name}")
                 try:
                     res = chroot_exec(
                         install_cmd,
-                        chroot_path=svc.chroot_path,
+                        chroot_path=cpath,
                         env=svc.env,
                         workdir=str(adapter_cfg.get("workdir") or "") or None,
                         timeout_sec=300.0,
@@ -1597,10 +1794,17 @@ class ServiceSupervisor:
                     return
                 adapter_cfg = svc.manifest["adapters"][svc.adapter]
                 start_cmd = str(adapter_cfg.get("start_cmd") or "").strip()
-                polite_cmd = self._build_polite_cmd(start_cmd, svc.max_cpus)
                 workdir = str(adapter_cfg.get("workdir") or "")
+                has_pip = bool(adapter_cfg.get("pip"))
+                if svc.adapter == "tier2_debian" and has_pip:
+                    venv_bin = f"{(workdir or f'/srv/phonecluster/{name}').rstrip('/')}/venv/bin"
+                    start_cmd = f"export PATH={shlex.quote(venv_bin)}:\"$PATH\"; {start_cmd}"
+                polite_cmd = self._build_polite_cmd(start_cmd, svc.max_cpus)
                 env = os.environ.copy()
                 env.update(svc.env)
+                if svc.adapter == "tier1_termux" and has_pip:
+                    venv_bin_t1 = str(self.state_dir / "job-venv" / "bin")
+                    env["PATH"] = f"{venv_bin_t1}:{env.get('PATH', '')}"
                 use_chroot = svc.adapter == "tier2_debian" and not bool(adapter_cfg.get("direct_host"))
                 cpath = svc.chroot_path or resolve_chroot_path("")
 
@@ -1634,18 +1838,30 @@ class ServiceSupervisor:
                         svc.last_error = str(exc)[:200]
                 return
 
+            killed_early = False
             with self._lock:
-                self._procs[name] = proc
-                svc = self._services.get(name)
-                if svc is not None:
-                    svc.status = "running"
-                    svc.pid_or_id = str(proc.pid)
-                    svc.started_at = time.time()
+                if stop_ev.is_set() or name not in self._services:
+                    killed_early = True
+                else:
+                    self._procs[name] = proc
+                    svc = self._services.get(name)
+                    if svc is not None:
+                        svc.status = "running"
+                        svc.pid_or_id = str(proc.pid)
+                        svc.started_at = time.time()
+            if killed_early:
+                _terminate_proc_group(proc)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                return
 
-            # Stream output lines into rolling log file
+            # Stream bounded chunks into rolling log file (prevents OOM on newline-less floods)
             try:
                 if proc.stdout is not None:
-                    for raw_chunk in iter(lambda: proc.stdout.readline(), b""):
+                    for raw_chunk in iter(lambda: proc.stdout.readline(8192), b""):
                         if not raw_chunk:
                             break
                         logger.write_bytes(raw_chunk)

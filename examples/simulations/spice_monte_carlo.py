@@ -21,6 +21,12 @@ from pathlib import Path
 
 
 def run_spice_trial(r_ohm: float, c_farad: float, tol_pct: float, seed: int) -> dict[str, object]:
+    if not math.isfinite(r_ohm) or r_ohm <= 0.0:
+        raise ValueError("r_ohm must be a finite positive number")
+    if not math.isfinite(c_farad) or c_farad <= 0.0:
+        raise ValueError("c_farad must be a finite positive number")
+    if not math.isfinite(tol_pct) or not (0.0 <= tol_pct <= 99.0):
+        raise ValueError("tol_pct must be between 0 and 99")
     if not shutil.which("ngspice"):
         raise RuntimeError("ngspice not installed (deploy `spice-circuit-lab` toolchain on Tier 2 Debian)")
     rng = random.Random(seed)

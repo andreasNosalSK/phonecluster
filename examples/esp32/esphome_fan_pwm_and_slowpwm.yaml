@@ -45,20 +45,26 @@ ota:
   - platform: esphome
     password: !secret ota_password
 
-# MQTT bridge receiving JSON `{"fan_duty_pct": 0..100}` from PhoneCluster `air_quality_hub`
+# MQTT bridge receiving JSON `{"fan_duty_pct": 0..100}` (or `{"target_pct": 0..100}`) from PhoneCluster `air_quality_hub`
+# Note: `discovery: false` avoids duplicate HA entities when Native `api:` is enabled (set `true` if `api:` is removed).
 mqtt:
   broker: !secret mqtt_broker_host
   port: 1883
   username: !secret mqtt_username
   password: !secret mqtt_password
-  discovery: true
+  discovery: false
   on_json_message:
     - topic: "${mqtt_cmd_topic}"
       then:
         - lambda: |-
-            if (!x.containsKey("fan_duty_pct")) return;
-            int pct = x["fan_duty_pct"];
-            pct = std::max(0, std::min(100, pct));
+            const char *key = x.containsKey("fan_duty_pct") ? "fan_duty_pct"
+                            : (x.containsKey("target_pct") ? "target_pct" : nullptr);
+            if (key == nullptr) return;
+            JsonVariantConst v = x[key];
+            if (!v.is<int>() && !v.is<float>()) return;
+            float raw_pct = v.as<float>();
+            if (!std::isfinite(raw_pct)) return;
+            int pct = std::max(0, std::min(100, static_cast<int>(lroundf(raw_pct))));
             if (pct == 0) {
               id(pwm_exhaust_fan).turn_off().perform();
               id(slow_pwm_exhaust_fan).turn_off().perform();
@@ -86,7 +92,9 @@ output:
   #   gate_pin: GPIO6
   #   zero_cross_pin:
   #     number: GPIO7
-  #     mode: INPUT_PULLUP
+  #     mode:
+  #       input: true
+  #       pullup: true
   #   min_power: 0.25
   #   zero_means_zero: true
 

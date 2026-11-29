@@ -583,6 +583,12 @@ def _cmd_map(args: argparse.Namespace) -> int:
             out_path = Path(args.output_jsonl)
             try:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
+                if resume_flag and out_path.exists() and out_path.stat().st_size > 0:
+                    # Ensure partial/truncated trailing JSONL line doesn't corrupt newly appended records
+                    with out_path.open("rb+") as check_f:
+                        check_f.seek(-1, os.SEEK_END)
+                        if check_f.read(1) != b"\n":
+                            check_f.write(b"\n")
                 mode = "a" if resume_flag else "x"
                 jsonl = files.enter_context(out_path.open(mode, encoding="utf-8"))
             except FileExistsError:
@@ -2153,7 +2159,15 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         if not src.is_file():
             print(f"Error: profile file not found: {src}", file=sys.stderr)
             return 2
-        raw_bytes = src.read_bytes()
+        try:
+            if src.stat().st_size > MAX_PROFILE_BYTES:
+                print(f"Error: profile JSON exceeds {MAX_PROFILE_BYTES // 1024} KB limit.", file=sys.stderr)
+                return 2
+            with src.open("rb") as pf:
+                raw_bytes = pf.read(MAX_PROFILE_BYTES + 1)
+        except OSError as exc:
+            print(f"Error: cannot read profile file: {exc}", file=sys.stderr)
+            return 2
         if len(raw_bytes) > MAX_PROFILE_BYTES:
             print(f"Error: profile JSON exceeds {MAX_PROFILE_BYTES // 1024} KB limit.", file=sys.stderr)
             return 2
@@ -2349,17 +2363,19 @@ def _cmd_expose(args: argparse.Namespace) -> int:
     node_id, port_str = raw_target.rsplit(":", 1)
     try:
         target_port = int(port_str)
-        route = IngressRouteConfig(
-            listen_port=int(args.listen_port),
-            target_node=node_id.strip(),
-            target_port=target_port,
-            proto=str(args.proto or "tcp").lower(),
-            bind_host=str(args.bind or "0.0.0.0").strip(),
-            app_name=str(args.app or "").strip(),
-            max_connections=int(args.max_conn),
-            max_sessions=int(args.max_sessions),
-            idle_timeout_sec=float(args.idle_timeout),
-            enabled=True,
+        route = IngressRouteConfig.from_dict(
+            {
+                "listen_port": int(args.listen_port),
+                "target_node": node_id.strip(),
+                "target_port": target_port,
+                "proto": str(args.proto or "tcp").lower(),
+                "bind_host": str(args.bind or "0.0.0.0").strip(),
+                "app_name": str(args.app or "").strip(),
+                "max_connections": int(args.max_conn),
+                "max_sessions": int(args.max_sessions),
+                "idle_timeout_sec": float(args.idle_timeout),
+                "enabled": True,
+            }
         )
     except (ValueError, TypeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -2525,6 +2541,10 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
 
     if action == "set":
         nid = str(getattr(args, "node", "") or "").strip()
+        if getattr(args, "clear_override", False) and not nid:
+            print("Error: --clear-override requires --node <node_id>.", file=sys.stderr)
+            return 2
+        push_node_ids: list[str] | None = None
         try:
             with ctrl.config_lock:
                 if nid:
@@ -2547,11 +2567,7 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
                             "pause_running_at_c": clean_pol["pause_running_at_c"],
                         }
                     save_config(ctrl.config, cfg_path)
-                    push_res = (
-                        {"ok_count": 0, "total": 0, "results": []}
-                        if args.no_push
-                        else ctrl.push_thermal_to_all(node_ids=[node.id])
-                    )
+                    push_node_ids = [node.id]
                 else:
                     s = ctrl.config.safety
                     blk = s.max_temp_c if args.block is None else float(args.block)
@@ -2562,14 +2578,17 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
                     s.resume_temp_c = clean_pol["resume_temp_c"]
                     s.pause_running_at_c = clean_pol["pause_running_at_c"]
                     save_config(ctrl.config, cfg_path)
-                    push_res = (
-                        {"ok_count": 0, "total": 0, "results": []}
-                        if args.no_push
-                        else ctrl.push_thermal_to_all()
-                    )
+                    push_node_ids = None
         except (KeyError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
+
+        # Push OUTSIDE `ctrl.config_lock` so ThreadPoolExecutor worker threads never deadlock on RLock!
+        push_res = (
+            {"ok_count": 0, "total": 0, "results": []}
+            if args.no_push
+            else ctrl.push_thermal_to_all(node_ids=push_node_ids)
+        )
 
         out = {"scope": nid or "cluster", "policy": clean_pol, "warning": lipo_warn, "push": push_res}
         if getattr(args, "json", False):

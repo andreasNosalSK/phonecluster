@@ -22,6 +22,17 @@ def run_microgrid_sweep(
     panel_eur_per_kwp: float = 950.0,
     battery_eur_per_kwh: float = 380.0,
 ) -> dict[str, object]:
+    for name, val in (
+        ("solar_kwp", solar_kwp),
+        ("battery_kwh", battery_kwh),
+        ("grid_eur_per_kwh", grid_eur_per_kwh),
+        ("panel_eur_per_kwp", panel_eur_per_kwp),
+        ("battery_eur_per_kwh", battery_eur_per_kwh),
+    ):
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"{name} must be a finite non-negative number")
+    if not math.isfinite(daily_load_kwh) or daily_load_kwh <= 0.0:
+        raise ValueError("daily_load_kwh must be a finite positive number")
     try:
         import numpy as np  # type: ignore[import-not-found]
         hours = np.arange(8760, dtype=np.float64)

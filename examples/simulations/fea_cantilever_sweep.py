@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -17,8 +18,45 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+_DISP_ROW_RE = re.compile(
+    r"^\s*\d+\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s*$"
+)
+
+
+def parse_ccx_max_deflection(dat_text: str) -> float | None:
+    """Extract max |uz| from ONLY the CalculiX `displacements` section of a `.dat` file."""
+    in_disp = False
+    uz_vals: list[float] = []
+    for raw_line in dat_text.splitlines():
+        low = raw_line.strip().lower()
+        if not low:
+            continue
+        if "displacements" in low:
+            in_disp = True
+            continue
+        if in_disp:
+            m = _DISP_ROW_RE.match(raw_line)
+            if m:
+                val = abs(float(m.group(3)))
+                if math.isfinite(val):
+                    uz_vals.append(val)
+            elif any(ch.isalpha() for ch in low):
+                # Reached next output block (e.g., stresses / forces)
+                in_disp = False
+    return round(max(uz_vals), 6) if uz_vals else None
+
 
 def run_cantilever_fea(length_mm: float, width_mm: float, thick_mm: float, load_n: float, modulus_mpa: float) -> dict[str, object]:
+    for name, val in (
+        ("length_mm", length_mm),
+        ("width_mm", width_mm),
+        ("thick_mm", thick_mm),
+        ("modulus_mpa", modulus_mpa),
+    ):
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"{name} must be a finite positive number")
+    if not math.isfinite(load_n):
+        raise ValueError("load_n must be a finite number")
     if not shutil.which("ccx"):
         raise RuntimeError("ccx (CalculiX) not installed (deploy `fea-calculix-solver` toolchain on Tier 2 Debian)")
     # Analytical Euler-Bernoulli tip deflection & root bending stress
@@ -70,9 +108,7 @@ S
         max_uz = None
         if dat_p.is_file():
             txt = dat_p.read_text(encoding="utf-8", errors="replace")
-            uz_vals = [abs(float(m.group(3))) for m in re.finditer(r"^\s*\d+\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)", txt, re.M)]
-            if uz_vals:
-                max_uz = round(max(uz_vals), 6)
+            max_uz = parse_ccx_max_deflection(txt)
         return {
             "ok": proc.returncode == 0 and max_uz is not None,
             "node_id": os.environ.get("PHONECLUSTER_NODE_ID", "local"),

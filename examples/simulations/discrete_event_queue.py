@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import heapq
 import json
+import math
 import os
 import random
 
@@ -25,10 +26,14 @@ def simulate_mmc_queue(
     seed: int = 42,
 ) -> dict[str, object]:
     """Event-driven M/M/c queue simulation reporting wait times, utilization & max queue depth."""
-    lam = max(1e-6, float(arrival_rate))
-    mu = max(1e-6, float(service_rate))
-    c = max(1, int(servers))
-    n_cust = max(50, int(customers))
+    lam = float(arrival_rate)
+    mu = float(service_rate)
+    if not math.isfinite(lam) or lam <= 0.0:
+        raise ValueError("arrival_rate must be a finite positive number")
+    if not math.isfinite(mu) or mu <= 0.0:
+        raise ValueError("service_rate must be a finite positive number")
+    c = max(1, min(10000, int(servers)))
+    n_cust = max(50, min(500000, int(customers)))
     rng = random.Random(seed)
 
     server_free_heap = [0.0] * c

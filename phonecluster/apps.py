@@ -43,10 +43,20 @@ from .supervisor import (
 LOG = logging.getLogger("phonecluster.apps")
 
 MAX_PROFILE_BYTES = 64 * 1024  # 64 KiB cap for custom profile JSON imports
-_MAX_WORKER_SVC_RESP_BYTES = 512 * 1024
+_MAX_WORKER_SVC_RESP_BYTES = 1024 * 1024  # 1 MiB cap (accommodates JSON-escaped ANSI log tails)
 _DIRECT_OPENER = build_direct_opener()
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_GATEWAY_RESERVED_ENV_KEYS = frozenset(
+    {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "PIP_PROXY",
+        "PHONECLUSTER_GATEWAY_ENABLED",
+    }
+)
 VALID_APP_CATEGORIES = (
     "printfarm",
     "embedded",
@@ -160,7 +170,7 @@ def validate_profile(raw: Any) -> dict[str, Any]:
             raw_tier = item.get("tier")
             tier_pin: int | None = None
             if raw_tier is not None:
-                if isinstance(raw_tier, bool) or int(raw_tier) not in {1, 2, 3}:
+                if isinstance(raw_tier, bool) or not isinstance(raw_tier, int) or raw_tier not in {1, 2, 3}:
                     raise ValueError(f"Stack services[{idx}].tier must be 1, 2, or 3")
                 tier_pin = int(raw_tier)
             clean_svcs.append({"app": app_ref, "env": env_ov, "node": node_pin, "tier": tier_pin})
@@ -192,7 +202,7 @@ def validate_profile(raw: Any) -> dict[str, Any]:
     max_cpus: float | None = None
     if raw.get("max_cpus") is not None:
         raw_c = raw["max_cpus"]
-        if isinstance(raw_c, bool):
+        if isinstance(raw_c, bool) or not isinstance(raw_c, (int, float)):
             raise ValueError("max_cpus must be a number")
         cf = float(raw_c)
         if not math.isfinite(cf) or not (0.1 <= cf <= 128.0):
@@ -209,7 +219,7 @@ def validate_profile(raw: Any) -> dict[str, Any]:
     elif isinstance(raw_tiers, list) and raw_tiers:
         pref_tiers = []
         for t in raw_tiers:
-            if isinstance(t, bool) or int(t) not in {1, 2, 3}:
+            if isinstance(t, bool) or not isinstance(t, int) or t not in {1, 2, 3}:
                 raise ValueError("preferred_tiers entries must be 1, 2, or 3")
             ti = int(t)
             if ti not in pref_tiers:
@@ -273,6 +283,13 @@ def validate_profile(raw: Any) -> dict[str, Any]:
                         if not clean_rel.startswith("scripts/"):
                             raise ValueError("install_script must be a relative path under scripts/")
                         sv = clean_rel
+                    elif opt_str == "workdir":
+                        if "\n" in sv or "\r" in sv or "\\" in sv:
+                            raise ValueError(f"{ad_name}.workdir contains disallowed control or backslash characters")
+                        if ".." in sv.split("/"):
+                            raise ValueError(f"{ad_name}.workdir cannot contain '..' path traversal segments")
+                        if ad_name == "tier2_debian" and not sv.startswith("/"):
+                            raise ValueError("tier2_debian.workdir must be an absolute path inside the Debian chroot")
                     entry[opt_str] = sv
             clean_adapters[ad_name] = entry
 
@@ -304,7 +321,7 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
     """Perform a 2-step security review of a candidate profile before custom import/deployment."""
     try:
         clean = validate_profile(raw)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         return {
             "valid": False,
             "errors": [str(exc)],
@@ -315,15 +332,26 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
 
     warnings: list[str] = []
     if clean["type"] == "stack":
+        warnings.append(
+            f"Stack deploys {len(clean['services'])} services sequentially: {', '.join(s['app'] for s in clean['services'])}."
+        )
+        stack_env_notes: list[str] = []
+        for step in clean["services"]:
+            if step.get("env"):
+                keys = ", ".join(sorted(step["env"].keys())[:12])
+                stack_env_notes.append(f"[{step['app']} env] {keys}")
+        if stack_env_notes:
+            warnings.append("Stack overrides service environment variables — review keys below.")
         return {
             "valid": True,
             "errors": [],
-            "warnings": [f"Stack deploys {len(clean['services'])} services sequentially: {', '.join(s['app'] for s in clean['services'])}."],
-            "risk_level": "low",
+            "warnings": warnings,
+            "risk_level": "medium" if stack_env_notes else "low",
             "summary": {
                 "name": clean["name"],
                 "type": "stack",
                 "services": [s["app"] for s in clean["services"]],
+                "commands": stack_env_notes,
             },
             "normalized": clean,
         }
@@ -335,6 +363,11 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
         if dk.get("network_mode") == "host":
             warnings.append("Docker adapter requests network_mode='host' (shares the host phone's network namespace).")
         warnings.append(f"Docker adapter pulls external image '{dk['image']}' — verify you trust its publisher.")
+        if dk.get("command"):
+            cmd_txt = " ".join(str(a) for a in dk["command"])
+            preview = cmd_txt[:600] + (f" ... (+{len(cmd_txt) - 600} chars)" if len(cmd_txt) > 600 else "")
+            commands_review.append(f"[tier3_docker command] {preview}")
+            warnings.append("Docker adapter runs a custom container command — inspect command below.")
     for ad_name in ("tier2_debian", "tier1_termux"):
         if ad_name in adapters:
             ad = adapters[ad_name]
@@ -342,10 +375,14 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
                 pkgs = (ad.get("apt") or []) + (ad.get("pkg") or []) + (ad.get("pip") or [])
                 warnings.append(f"{ad_name} installs packages on the phone: {', '.join(pkgs[:12])}.")
             if ad.get("install_cmd"):
-                commands_review.append(f"[{ad_name} install_cmd] {ad['install_cmd'][:180]}")
+                ic = ad["install_cmd"]
+                preview = ic[:600] + (f" ... (+{len(ic) - 600} chars)" if len(ic) > 600 else "")
+                commands_review.append(f"[{ad_name} install_cmd] {preview}")
                 warnings.append(f"{ad_name} executes a custom install_cmd during first deployment — inspect command below.")
             if ad.get("start_cmd"):
-                commands_review.append(f"[{ad_name} start_cmd] {ad['start_cmd'][:180]}")
+                sc = ad["start_cmd"]
+                preview = sc[:600] + (f" ... (+{len(sc) - 600} chars)" if len(sc) > 600 else "")
+                commands_review.append(f"[{ad_name} start_cmd] {preview}")
 
     if clean["ports"]:
         port_list = ", ".join(f"{p['proto'].upper()}:{p['expose'] or p['internal']}" for p in clean["ports"])
@@ -462,13 +499,25 @@ class AppCatalog:
         clean = review["normalized"]
         name = clean["name"]
         target = self.custom_dir / f"{name}.json"
+        shadows_builtin = (self.apps_dir / f"{name}.json").is_file()
+        warnings = list(review["warnings"])
+        if shadows_builtin:
+            warnings.append(
+                f"Profile name '{name}' shadows built-in catalog app '{name}' (pass overwrite=true to explicitly override)."
+            )
         if not dry_run:
-            if target.exists() and not overwrite:
+            if (target.exists() or shadows_builtin) and not overwrite:
+                reason = (
+                    f"Built-in profile '{name}' would be shadowed (pass overwrite=true to explicitly override)"
+                    if shadows_builtin and not target.exists()
+                    else f"Custom profile '{name}' already exists (pass overwrite=true to replace)"
+                )
                 return {
                     **review,
+                    "warnings": warnings,
                     "valid": False,
                     "saved": False,
-                    "errors": [f"Custom profile '{name}' already exists (pass overwrite=true to replace)"],
+                    "errors": [reason],
                 }
             self.custom_dir.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=str(self.custom_dir))
@@ -492,9 +541,9 @@ class AppCatalog:
             "saved": not dry_run,
             "dry_run": dry_run,
             "name": name,
-            "path": str(target),
-            "risk_level": review["risk_level"],
-            "warnings": review["warnings"],
+            "path": f"apps/custom/{name}.json",
+            "risk_level": "medium" if shadows_builtin and review["risk_level"] == "low" else review["risk_level"],
+            "warnings": warnings,
             "summary": review["summary"],
             "profile": {**clean, "source": "custom"},
         }
@@ -572,8 +621,11 @@ def select_node_for_app(
                 continue
 
         if adapter == "tier3_docker" and tools and tools.get("docker") is False:
-            rejections.append(f"{node.id}: Docker runtime not detected")
-            continue
+            if "tier2_debian" in adapters:
+                adapter = "tier2_debian"
+            else:
+                rejections.append(f"{node.id}: Docker runtime not detected")
+                continue
 
         mem_avail = int(h.get("mem_available_mb") or 0)
         ram_reserved = int(h.get("ram_reserved_mb") or 0)
@@ -687,6 +739,15 @@ class AppManager:
         out.sort(key=lambda r: (str(r.get("name", "")), str(r.get("node_id", ""))))
         return out
 
+    @staticmethod
+    def _worker_port_for_adapter(profile: dict[str, Any], adapter: str, port_spec: dict[str, Any]) -> int:
+        """Return the TCP/UDP port reachable on the worker host for the selected adapter."""
+        if adapter == "tier3_docker":
+            ad_cfg = (profile.get("adapters") or {}).get("tier3_docker") or {}
+            if str(ad_cfg.get("network_mode") or "bridge").strip().lower() == "bridge":
+                return int(port_spec.get("expose") or port_spec["internal"])
+        return int(port_spec["internal"])
+
     def _load_install_script(self, rel_path: str) -> tuple[str, str] | None:
         clean_rel = validate_relative_subpath(rel_path, field_name="install_script")
         if not clean_rel.startswith("scripts/"):
@@ -700,10 +761,20 @@ class AppManager:
             raise ValueError("install_script escapes scripts/ directory") from exc
         if cand.is_file():
             return cand.name, cand.read_text(encoding="utf-8")
+        # Fallback for installed wheel (`share/phonecluster/scripts/...`)
+        try:
+            target_tail = ("share", "phonecluster", *Path(clean_rel).parts)
+            for entry in importlib.metadata.files("phonecluster") or ():
+                if len(entry.parts) >= len(target_tail) and entry.parts[-len(target_tail) :] == target_tail:
+                    loc = Path(entry.locate()).resolve()
+                    if loc.is_file():
+                        return loc.name, loc.read_text(encoding="utf-8")
+        except importlib.metadata.PackageNotFoundError:
+            pass
         return None
 
     def _build_services_env(self, extra_services: dict[str, str] | None = None) -> dict[str, str]:
-        """Build a bounded `PHONECLUSTER_SERVICES` JSON map for cross-app service discovery."""
+        """Build `PHONECLUSTER_SERVICES` plus companion host/URL env hints for cross-app discovery."""
         mapping: dict[str, str] = {}
         with self.controller.config_lock:
             for route in self.controller.config.ingress_routes:
@@ -721,10 +792,23 @@ class AppManager:
             mapping.update(extra_services)
         if not mapping:
             return {}
+        out: dict[str, str] = {}
         encoded = json.dumps(mapping, separators=(",", ":"), sort_keys=True)
-        if len(encoded) > 3800:
-            return {}
-        return {"PHONECLUSTER_SERVICES": encoded}
+        if len(encoded) <= 3800:
+            out["PHONECLUSTER_SERVICES"] = encoded
+        # Expose convenience MQTT / LLM endpoints discovered from deployed cluster services
+        if "mosquitto" in mapping:
+            try:
+                mp = urllib.parse.urlsplit(mapping["mosquitto"])
+                if mp.hostname:
+                    out["PHONECLUSTER_MQTT_HOST"] = mp.hostname
+                    if mp.port:
+                        out["PHONECLUSTER_MQTT_PORT"] = str(mp.port)
+            except ValueError:
+                pass
+        if "llama-server" in mapping:
+            out["PHONECLUSTER_LLAMA_API_URL"] = mapping["llama-server"]
+        return out
 
     def deploy(
         self,
@@ -738,12 +822,19 @@ class AppManager:
         save_config_fn: Any | None = None,
         start_ingress_listener: bool = True,
         _stack_services: dict[str, str] | None = None,
+        _visited_stacks: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure."""
         profile = self.catalog.get_profile(profile_name)
         clean_env_ov = validate_env_map(env_overrides)
 
         if profile["type"] == "stack":
+            visited = _visited_stacks or frozenset()
+            if profile["name"] in visited:
+                raise ValueError(f"Circular stack dependency detected involving '{profile['name']}'")
+            if len(visited) >= 4:
+                raise ValueError(f"Stack nesting depth exceeded while deploying '{profile['name']}'")
+            next_visited = visited | {profile["name"]}
             step_results: list[dict[str, Any]] = []
             stack_services: dict[str, str] = dict(_stack_services or {})
             all_ok = True
@@ -759,12 +850,13 @@ class AppManager:
                     save_config_fn=save_config_fn,
                     start_ingress_listener=start_ingress_listener,
                     _stack_services=stack_services,
+                    _visited_stacks=next_visited,
                 )
                 step_results.append(res)
                 if not res.get("ok"):
                     all_ok = False
                     break
-                # Record newly deployed service endpoint for subsequent services in the stack
+                # Record newly deployed service endpoint (using actual worker-facing port) for subsequent stack steps
                 try:
                     step_prof = self.catalog.get_profile(step["app"])
                     ports = step_prof.get("ports") or []
@@ -773,7 +865,8 @@ class AppManager:
                             dep_node = self.controller.config.get_node(str(res["node_id"]))
                             dep_host = self.controller.transport.data_host(dep_node)
                         if dep_host:
-                            stack_services[step["app"]] = f"http://{format_host_port(dep_host, int(ports[0]['internal']))}"
+                            w_port = self._worker_port_for_adapter(step_prof, str(res.get("adapter") or ""), ports[0])
+                            stack_services[step["app"]] = f"http://{format_host_port(dep_host, w_port)}"
                 except Exception:
                     pass
             return {
@@ -802,13 +895,20 @@ class AppManager:
             )
 
         services_env = self._build_services_env(_stack_services)
+        ad_cfg = profile["adapters"].get(adapter) or {}
+        adapter_env = ad_cfg.get("env") if isinstance(ad_cfg.get("env"), dict) else {}
+        # Strict env precedence: services_env < env_defaults < adapter_cfg.env < user env_overrides < Network Guard proxy_env
+        combined_env = {**services_env, **profile.get("env_defaults", {}), **adapter_env, **clean_env_ov}
+        if proxy_env:
+            combined_env = {k: v for k, v in combined_env.items() if k.upper() not in _GATEWAY_RESERVED_ENV_KEYS}
+            combined_env.update(proxy_env)
+
         deploy_payload = {
             **profile,
             "adapter": adapter,
-            "env": {**proxy_env, **services_env, **profile.get("env_defaults", {}), **clean_env_ov},
+            "env": combined_env,
             "chroot_path": node.chroot_path,
         }
-        ad_cfg = profile["adapters"].get(adapter) or {}
         if ad_cfg.get("install_script"):
             loaded_script = self._load_install_script(ad_cfg["install_script"])
             if loaded_script is not None:
@@ -834,10 +934,11 @@ class AppManager:
                 ex_port = p.get("expose")
                 if not ex_port:
                     continue
+                worker_target_port = self._worker_port_for_adapter(profile, adapter, p)
                 route = IngressRouteConfig(
                     listen_port=int(ex_port),
                     target_node=node.id,
-                    target_port=int(p["internal"]),
+                    target_port=worker_target_port,
                     proto=str(p["proto"]),
                     app_name=profile["name"],
                 )
@@ -847,6 +948,7 @@ class AppManager:
                             route,
                             start_listener=start_ingress_listener,
                             save_fn=save_config_fn,
+                            replace_for_app=True,
                         )
                     )
                 except Exception as exc:

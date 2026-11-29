@@ -121,6 +121,23 @@ def compute_freq_response(b: list[float], a: list[float], fs: float, num_points:
     return {"freqs_hz": freqs, "mag_db": mag_db, "phase_deg": phase_deg}
 
 
+def _as_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a number, not bool")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be a finite number")
+    return f
+
+
+def _as_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        raise ValueError(f"{name} must be an integer")
+    return int(val)
+
+
 def apply_filter(b: list[float], a: list[float], signal: list[float]) -> list[float]:
     """Direct Form I causal difference equation filter."""
     y: list[float] = []
@@ -133,28 +150,38 @@ def apply_filter(b: list[float], a: list[float], signal: list[float]) -> list[fl
         for k in range(1, len(a)):
             if n - k >= 0:
                 acc -= a[k] * y[n - k]
-        y.append(round(acc / a0, 6))
+        out = acc / a0
+        if not math.isfinite(out):
+            raise ValueError("Filter output became non-finite (unstable or overflow)")
+        y.append(round(out, 6))
     return y
 
 
 def design_filter(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Payload must be a JSON object")
-    ftype = str(payload.get("filter_type") or "fir").strip().lower()
-    mode = str(payload.get("mode") or "lowpass").strip().lower()
-    fs = float(payload.get("sample_rate_hz") or 1000.0)
-    fc = float(payload.get("cutoff_hz") or 150.0)
+    ftype = str(payload.get("filter_type") if payload.get("filter_type") is not None else "fir").strip().lower()
+    mode = str(payload.get("mode") if payload.get("mode") is not None else "lowpass").strip().lower()
+    raw_fs = payload.get("sample_rate_hz")
+    fs = _as_finite_float(raw_fs if raw_fs is not None else 1000.0, "sample_rate_hz")
+    raw_fc = payload.get("cutoff_hz")
+    fc = _as_finite_float(raw_fc if raw_fc is not None else 150.0, "cutoff_hz")
     fc_hi_raw = payload.get("cutoff_high_hz")
-    fc_hi = float(fc_hi_raw) if fc_hi_raw not in (None, "") else None
-    num_taps = int(payload.get("num_taps") or 51)
-    window = str(payload.get("window") or "hamming").strip().lower()
+    fc_hi = _as_finite_float(fc_hi_raw, "cutoff_high_hz") if fc_hi_raw not in (None, "") else None
+    raw_taps = payload.get("num_taps")
+    num_taps = _as_int(raw_taps if raw_taps is not None else 51, "num_taps")
+    if num_taps < 3 or num_taps > 255:
+        raise ValueError("num_taps must be between 3 and 255")
+    window = str(payload.get("window") if payload.get("window") is not None else "hamming").strip().lower()
+    if ftype == "fir" and window not in {"hamming", "hann", "blackman"}:
+        raise ValueError(f"Unsupported FIR window '{window}' (use hamming, hann, or blackman)")
 
-    if not math.isfinite(fs) or fs <= 0 or fs > 1e8:
+    if fs <= 0 or fs > 1e8:
         raise ValueError("sample_rate_hz must be positive and <= 1e8")
     nyq = fs * 0.5
-    if not math.isfinite(fc) or not (0.0 < fc < nyq):
+    if not (0.0 < fc < nyq):
         raise ValueError(f"cutoff_hz ({fc}) must lie strictly between 0 and Nyquist ({nyq} Hz)")
-    if fc_hi is not None and (not math.isfinite(fc_hi) or not (fc < fc_hi < nyq)):
+    if fc_hi is not None and not (fc < fc_hi < nyq):
         raise ValueError(f"cutoff_high_hz ({fc_hi}) must lie between cutoff_hz ({fc}) and Nyquist ({nyq} Hz)")
 
     if ftype == "fir":
@@ -170,7 +197,7 @@ def design_filter(payload: dict[str, Any]) -> dict[str, Any]:
     if raw_sig is not None:
         if not isinstance(raw_sig, list) or len(raw_sig) > MAX_SIGNAL_LEN:
             raise ValueError(f"signal must be a list of at most {MAX_SIGNAL_LEN} floats")
-        sig_f = [float(v) for v in raw_sig]
+        sig_f = [_as_finite_float(v, "signal sample") for v in raw_sig]
         filtered = apply_filter(b, a, sig_f)
 
     return {
@@ -229,7 +256,20 @@ def render_workbench_html() -> str:
     )
 
 
+class _HardenedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
 class Handler(BaseHTTPRequestHandler):
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.request.settimeout(10.0)
+        except OSError:
+            pass
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
@@ -241,38 +281,48 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_json(self, code: int, data: Any) -> None:
+        self._send(code, "application/json", json.dumps(data, allow_nan=False).encode("utf-8"))
+
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         if path == "/":
             self._send(HTTPStatus.OK, "text/html; charset=utf-8", render_workbench_html().encode("utf-8"))
         else:
-            self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         if path != "/api/design":
-            self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
         try:
             clen = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
             return
-        if clen <= 0 or clen > MAX_BODY_BYTES:
-            self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 512 KB"}')
+        if clen <= 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty request body"})
+            return
+        if clen > MAX_BODY_BYTES:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload exceeds 512 KB"})
+            return
+        raw = self.rfile.read(clen)
+        if len(raw) != clen:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated request body"})
             return
         try:
-            obj = json.loads(self.rfile.read(clen).decode("utf-8"))
+            obj = json.loads(raw.decode("utf-8"))
             res = design_filter(obj)
-        except (ValueError, json.JSONDecodeError) as exc:
-            self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
-        self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+        self._send_json(HTTPStatus.OK, res)
 
 
 def main() -> None:
     port = int(os.environ.get("PORT", "8188"))
-    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    srv = _HardenedHTTPServer(("0.0.0.0", port), Handler)
     print(f"dsp_workbench listening on 0.0.0.0:{port}", flush=True)
     try:
         srv.serve_forever()

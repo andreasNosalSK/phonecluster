@@ -26,10 +26,16 @@ def simulate_architectures(
 ) -> dict[str, object]:
     """Compare analytical & Monte Carlo mission reliability + steady-state availability."""
     rng = random.Random(seed)
-    lam = max(1e-12, float(lambda_rate))
-    mu = max(0.0, float(mu_rate))
-    t_h = max(0.0, float(mission_hours))
-    n = max(100, int(trials))
+    lam = float(lambda_rate)
+    mu = float(mu_rate)
+    t_h = float(mission_hours)
+    if not math.isfinite(lam) or lam <= 0.0:
+        raise ValueError("lambda_rate must be a finite positive number")
+    if not math.isfinite(mu) or mu < 0.0:
+        raise ValueError("mu_rate must be a finite non-negative number")
+    if not math.isfinite(t_h) or t_h < 0.0:
+        raise ValueError("mission_hours must be a finite non-negative number")
+    n = max(100, min(500000, int(trials)))
 
     simplex_ok = 0
     one_oo2_ok = 0

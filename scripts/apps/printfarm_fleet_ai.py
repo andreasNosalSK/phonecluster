@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import collections
 import html
+import http.client
 import ipaddress
 import json
 import math
@@ -48,9 +49,12 @@ from typing import Any, Callable
 MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
 MAX_AI_RESP_BYTES = 64 * 1024
+MAX_AI_CTX_BYTES = 16 * 1024
+MAX_PRINTERS = 64
 REDACTED_VALUE = "***REDACTED***"
 
 _PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_MQTT_HOST_RE = re.compile(r"^[A-Za-z0-9\[][A-Za-z0-9._:\[\]-]{0,127}$")
 _CANONICAL_MATERIALS = ("PLA", "PETG", "TPU", "ABS", "ASA", "OTHER")
 _SENSITIVE_KEY_TOKENS = (
     "token",
@@ -65,6 +69,8 @@ _SENSITIVE_KEY_TOKENS = (
     "accesscode",
     "auth",
     "bearer",
+    "cookie",
+    "credential",
 )
 _AIR_HUB_SERVICE_KEYS = (
     "air-quality-ai-guardian",
@@ -74,8 +80,38 @@ _AIR_HUB_SERVICE_KEYS = (
 )
 
 
-def is_url_safe(raw_url: str, *, allow_public: bool = True) -> tuple[bool, str]:
-    """Validate http/https URL and block link-local/cloud metadata/multicast/unspecified SSRF."""
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise urllib.error.URLError(f"HTTP redirect blocked by SSRF guard ({code})")
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+_ONNX_SESSION_CACHE: dict[str, Any] = {}
+
+_DISALLOWED_V4_NETS = (
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    ipaddress.IPv4Network("198.18.0.0/15"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+_RFC1918_V4_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+)
+_DISALLOWED_V6_NETS = (ipaddress.IPv6Network("fd00:ec2::254/128"),)
+_NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def is_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, str]:
+    """Validate http/https URL and block link-local, metadata, special/reserved, and non-LAN SSRF."""
     url = str(raw_url or "").strip()
     if not url or any(c.isspace() or ord(c) < 32 for c in url):
         return False, "empty or malformed URL"
@@ -103,31 +139,67 @@ def is_url_safe(raw_url: str, *, allow_public: bool = True) -> tuple[bool, str]:
         ip_s = str(sockaddr[0]).split("%", 1)[0]
         try:
             addr = ipaddress.ip_address(ip_s)
-            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-                addr = addr.ipv4_mapped
         except ValueError:
             return False, "invalid resolved IP"
-        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-            return False, f"SSRF blocked disallowed target IP {addr}"
-        if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.IPv4Network("169.254.0.0/16"):
-            return False, f"SSRF blocked metadata IP {addr}"
-        if not allow_public and not (addr.is_private or addr.is_loopback):
-            return False, f"SSRF blocked non-LAN target IP {addr}"
+        candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+        if isinstance(addr, ipaddress.IPv6Address):
+            if addr.ipv4_mapped is not None:
+                candidates.append(addr.ipv4_mapped)
+            if addr.sixtofour is not None:
+                candidates.append(addr.sixtofour)
+            if addr.teredo is not None:
+                candidates.extend(addr.teredo)
+            if addr in _NAT64_PREFIX:
+                candidates.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+        for cand in candidates:
+            if cand.is_link_local or cand.is_multicast or cand.is_unspecified or cand.is_reserved:
+                return False, f"SSRF blocked disallowed target IP {cand}"
+            if isinstance(cand, ipaddress.IPv4Address):
+                if any(cand in net for net in _DISALLOWED_V4_NETS):
+                    return False, f"SSRF blocked disallowed IPv4 range {cand}"
+                if not allow_public and not any(cand in net for net in _RFC1918_V4_NETS):
+                    return False, f"SSRF blocked non-LAN target IP {cand}"
+            else:
+                if any(cand in net for net in _DISALLOWED_V6_NETS):
+                    return False, f"SSRF blocked metadata IPv6 {cand}"
+                if not allow_public and not (cand.is_loopback or cand in ipaddress.IPv6Network("fc00::/7")):
+                    return False, f"SSRF blocked non-LAN IPv6 target {cand}"
     return True, ""
 
 
 def _is_sensitive_key(key: str) -> bool:
-    lk = key.strip().lower()
+    lk = key.strip().lower().replace("-", "_")
     return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
 
 
+def redact_url(raw_url: str) -> str:
+    s = str(raw_url or "")
+    if "://" not in s:
+        return s
+    try:
+        p = urllib.parse.urlsplit(s)
+        netloc = p.netloc
+        if "@" in netloc:
+            _, hostpart = netloc.rsplit("@", 1)
+            netloc = f"{REDACTED_VALUE}@{hostpart}"
+        query = p.query
+        if query:
+            q_pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+            query = urllib.parse.urlencode([(k, REDACTED_VALUE if _is_sensitive_key(k) else v) for k, v in q_pairs])
+        return urllib.parse.urlunsplit((p.scheme, netloc, p.path, query, p.fragment))
+    except ValueError:
+        return s
+
+
 def redact_secrets(obj: Any) -> Any:
-    """Recursively redact Bambu access_codes, API keys, tokens, and passwords."""
+    """Recursively redact Bambu access_codes, API keys, tokens, URL credentials, and passwords."""
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
             if isinstance(k, str) and _is_sensitive_key(k):
                 out[k] = REDACTED_VALUE if (v is not None and str(v) != "") else ""
+            elif isinstance(v, str) and "://" in v:
+                out[k] = redact_url(v)
             else:
                 out[k] = redact_secrets(v)
         return out
@@ -264,7 +336,10 @@ def analyze_frame_bytes(
             import numpy as np  # type: ignore[import-not-found]
             import onnxruntime as ort  # type: ignore[import-not-found]
 
-            sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+            sess = _ONNX_SESSION_CACHE.get(model_path)
+            if sess is None:
+                sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+                _ONNX_SESSION_CACHE[model_path] = sess
             inp = sess.get_inputs()[0]
             shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
             arr = np.frombuffer(raw_bytes[: int(np.prod(shape))], dtype=np.uint8).astype(np.float32) / 255.0
@@ -272,6 +347,8 @@ def analyze_frame_bytes(
                 arr = np.pad(arr, (0, int(np.prod(shape)) - arr.size))
             out = sess.run(None, {inp.name: arr.reshape(shape)})
             raw_score = float(np.ravel(out[0])[0])
+            if not math.isfinite(raw_score):
+                raise ValueError("ONNX returned non-finite score")
             score = max(0.0, min(1.0, raw_score))
             return {
                 "score": round(score, 4),
@@ -314,6 +391,7 @@ class PrintFarmFleetAI:
         octoprint_url: str = "",
         octoprint_api_key: str = "",
         mqtt_host: str = "",
+        mqtt_port: int = 1883,
         model_path: str = "",
         auto_pause: bool = False,
         streak_threshold: int = 3,
@@ -333,7 +411,9 @@ class PrintFarmFleetAI:
         self.moonraker_url = moonraker_url.strip().rstrip("/")
         self.octoprint_url = octoprint_url.strip().rstrip("/")
         self.octoprint_api_key = octoprint_api_key.strip()
-        self.mqtt_host = mqtt_host.strip()
+        raw_mh = mqtt_host.strip()
+        self.mqtt_host = raw_mh if (raw_mh and not raw_mh.startswith("-") and _MQTT_HOST_RE.fullmatch(raw_mh)) else ""
+        self.mqtt_port = max(1, min(65535, int(mqtt_port)))
         self.model_path = model_path.strip()
         self.auto_pause = bool(auto_pause)
         self.streak_threshold = max(1, int(streak_threshold))
@@ -350,8 +430,10 @@ class PrintFarmFleetAI:
         self._http_client_override = http_client_fn
 
         self._lock = threading.RLock()
+        self._hub_push_lock = threading.Lock()
         self._prev_bytes: bytes | None = None
         self.failure_streak = 0
+        self._pause_latched = False
         self.pause_triggered_count = 0
         self.last_pause_result = ""
         self.last_error = ""
@@ -401,14 +483,16 @@ class PrintFarmFleetAI:
                     mg = raw.get("material_grams")
                     if isinstance(mg, dict):
                         for m in _CANONICAL_MATERIALS:
-                            if m in mg:
-                                self.material_grams[m] = max(0.0, float(mg[m]))
+                            if m in mg and not isinstance(mg[m], bool):
+                                fv = float(mg[m])
+                                if math.isfinite(fv) and fv >= 0.0:
+                                    self.material_grams[m] = fv
                     rb = raw.get("restock_buckets")
                     if isinstance(rb, dict):
                         for m in _CANONICAL_MATERIALS:
-                            if m in rb:
+                            if m in rb and not isinstance(rb[m], bool):
                                 self._restock_buckets[m] = max(0, int(rb[m]))
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 pass
 
     def _save_state_locked(self) -> None:
@@ -439,14 +523,14 @@ class PrintFarmFleetAI:
                 code, txt = self._http_client_override(method, url, hdrs, body, timeout)
                 return (200 <= code < 300), int(code), str(txt)
             except Exception as exc:
-                return False, 0, str(exc)[:200]
+                return False, 0, redact_url(str(exc))[:200]
         try:
             req = urllib.request.Request(url, data=body if method != "GET" else None, headers=hdrs, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
                 raw = resp.read(MAX_AI_RESP_BYTES)
                 return (200 <= int(resp.status) < 300), int(resp.status), raw.decode("utf-8", errors="replace")
-        except (urllib.error.URLError, OSError) as exc:
-            return False, 0, str(exc)[:200]
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+            return False, 0, redact_url(str(exc))[:200]
 
     def _emit_alert(self, kind: str, message: str, extra: dict[str, Any] | None = None, *, webhook_url: str = "") -> dict[str, Any]:
         rec = {
@@ -473,11 +557,13 @@ class PrintFarmFleetAI:
                         "mosquitto_pub",
                         "-h",
                         self.mqtt_host,
+                        "-p",
+                        str(self.mqtt_port),
                         "-t",
                         "printfarm/ai/alert",
-                        "-m",
-                        json.dumps(rec),
+                        "-s",
                     ],
+                    input=json.dumps(rec).encode("utf-8"),
                     capture_output=True,
                     timeout=4.0,
                 )
@@ -515,17 +601,21 @@ class PrintFarmFleetAI:
     def _push_fleet_to_air_hub(self, summary: dict[str, Any]) -> str:
         if not self.air_quality_hub_url:
             return "not-configured"
-        ok, code, txt = self._http_call(
-            f"{self.air_quality_hub_url}/api/fleet",
-            method="POST",
-            headers={"Content-Type": "application/json"},
-            body=json.dumps(summary).encode("utf-8"),
-            timeout=4.0,
-        )
-        res = f"HTTP {code}" if ok else f"err({txt[:120]})"
-        with self._lock:
-            self._last_hub_push_result = res
-        return res
+        with self._hub_push_lock:
+            # Always push the latest fleet snapshot so concurrent updates never arrive out of order
+            with self._lock:
+                latest_summary = dict(self._last_fleet_summary)
+            ok, code, txt = self._http_call(
+                f"{self.air_quality_hub_url}/api/fleet",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(latest_summary).encode("utf-8"),
+                timeout=4.0,
+            )
+            res = f"HTTP {code}" if ok else f"err({txt[:120]})"
+            with self._lock:
+                self._last_hub_push_result = res
+            return res
 
     def _check_batch_finished_air_safety(self) -> dict[str, Any]:
         """Query air_quality_hub when printing_count drops from >0 to 0 and emit a single summary alert."""
@@ -552,11 +642,22 @@ class PrintFarmFleetAI:
 
         try:
             hub_st = json.loads(txt)
+            if not isinstance(hub_st, dict) or "safe_to_enter" not in hub_st:
+                raise ValueError("malformed air hub status response")
         except ValueError:
-            hub_st = {}
-        safe = bool(hub_st.get("safe_to_enter", True))
-        target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 0)))
-        severity = float(hub_st.get("severity", 0.0))
+            # Fail closed: never report "lab air is clean" on corrupted/incomplete hub telemetry
+            alert = self._emit_alert(
+                "batch_complete",
+                "Batch complete — air quality hub returned invalid telemetry; verify ventilation before entering.",
+                {"safe_to_enter": None},
+            )
+            with self._lock:
+                self._last_batch_alert = alert
+            return alert
+
+        safe = bool(hub_st.get("safe_to_enter", False))
+        target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
+        severity = float(hub_st.get("severity", 1.0))
         dominant = str(hub_st.get("dominant_pollutant") or "None")
         purge_active = bool(hub_st.get("purge_active", False))
 
@@ -585,6 +686,8 @@ class PrintFarmFleetAI:
         """Register or update a printer's live state, push fleet summary to air_quality_hub, and detect batch finish."""
         if not isinstance(raw, dict):
             raise ValueError("Printer payload must be a JSON object")
+        if len(json.dumps(raw).encode("utf-8")) > 16 * 1024:
+            raise ValueError("Printer payload exceeds 16 KB limit")
         pid = str(raw.get("id") or raw.get("printer_id") or "").strip().lower()
         if not _PRINTER_ID_RE.fullmatch(pid):
             raise ValueError("Printer 'id' must match ^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -594,11 +697,24 @@ class PrintFarmFleetAI:
                 if not ok_u:
                     raise ValueError(f"Printer '{pid}' {url_key} rejected: {err_u}")
 
+        # Validate grams_used upfront BEFORE committing printer state
+        parsed_grams: float | None = None
+        grams_used = raw.get("grams_used")
+        if grams_used is not None:
+            if isinstance(grams_used, bool):
+                raise ValueError("'grams_used' must be numeric")
+            gv = float(grams_used)
+            if not math.isfinite(gv) or gv < 0:
+                raise ValueError("'grams_used' must be a non-negative finite number")
+            if gv > 0:
+                parsed_grams = gv
+
         batch_finished = False
         state_changed = False
-        grams_used = raw.get("grams_used")
 
         with self._lock:
+            if pid not in self.printers and len(self.printers) >= MAX_PRINTERS:
+                raise ValueError(f"Printer registry limit reached (max {MAX_PRINTERS})")
             prev_summary = dict(self._last_fleet_summary)
             existing = self.printers.get(pid)
             merged = _merge_preserved_secrets(dict(raw), existing) if existing else dict(raw)
@@ -618,10 +734,8 @@ class PrintFarmFleetAI:
             safe_printer = redact_secrets(merged)
 
         restock_alert = None
-        if grams_used is not None and not isinstance(grams_used, bool):
-            gv = float(grams_used)
-            if math.isfinite(gv) and gv > 0:
-                restock_alert = self.record_material_usage(str(merged.get("material") or "OTHER"), gv)
+        if parsed_grams is not None:
+            restock_alert = self.record_material_usage(str(merged.get("material") or "OTHER"), parsed_grams)
 
         hub_push = self._push_fleet_to_air_hub(new_summary) if state_changed else "unchanged"
         batch_alert = self._check_batch_finished_air_safety() if batch_finished else None
@@ -689,17 +803,25 @@ class PrintFarmFleetAI:
 
     def request_ai_briefing(self, context: dict[str, Any] | None = None, *, trigger: str = "manual") -> dict[str, Any]:
         """Query optional OpenAI-compatible local LLM (`llama-server`); never blocks hardware safety."""
+        with self._lock:
+            fleet_snap = dict(self._last_fleet_summary)
+            streak_snap = self.failure_streak
+            mat_snap = dict(self.material_grams)
+            batch_snap = self._last_batch_alert
         ctx = context if context is not None else {
-            "fleet": dict(self._last_fleet_summary),
-            "failure_streak": self.failure_streak,
-            "material_grams": dict(self.material_grams),
-            "last_batch_alert": self._last_batch_alert,
+            "fleet": fleet_snap,
+            "failure_streak": streak_snap,
+            "material_grams": mat_snap,
+            "last_batch_alert": batch_snap,
         }
+        ctx_json = json.dumps(redact_secrets(ctx))
+        if len(ctx_json.encode("utf-8")) > MAX_AI_CTX_BYTES:
+            raise ValueError("AI briefing context exceeds 16 KB limit")
         deterministic_summary = (
-            f"Fleet: {self._last_fleet_summary['printing_count']} printing / "
-            f"{self._last_fleet_summary['online_count']} online, "
-            f"paused/failed={self._last_fleet_summary['paused_or_failed']}, "
-            f"failure_streak={self.failure_streak}/{self.streak_threshold}."
+            f"Fleet: {fleet_snap['printing_count']} printing / "
+            f"{fleet_snap['online_count']} online, "
+            f"paused/failed={fleet_snap['paused_or_failed']}, "
+            f"failure_streak={streak_snap}/{self.streak_threshold}."
         )
         if not self.ai_supervisor_url:
             res = {
@@ -726,7 +848,7 @@ class PrintFarmFleetAI:
                 },
                 {
                     "role": "user",
-                    "content": json.dumps(ctx),
+                    "content": ctx_json,
                 },
             ],
             "max_tokens": 160,
@@ -822,8 +944,12 @@ class PrintFarmFleetAI:
                 self.failure_streak += 1
             else:
                 self.failure_streak = 0
+                self._pause_latched = False
             streak = self.failure_streak
-            should_pause = streak >= self.streak_threshold
+            # Latch once per failure episode so polling a paused bed doesn't trigger a 5s pause/alert/LLM storm
+            should_pause = streak >= self.streak_threshold and not self._pause_latched
+            if should_pause:
+                self._pause_latched = True
 
         # Deterministic hardware safety ALWAYS executes unconditionally BEFORE any optional AI hook!
         if should_pause:
@@ -845,9 +971,10 @@ class PrintFarmFleetAI:
                 trigger="print_failure",
             )
 
+        safe_src = redact_url(str(source or "upload"))[:128]
         record = {
             "ts": int(time.time()),
-            "source": source,
+            "source": safe_src,
             **res,
             "failure_streak": streak,
             "streak_threshold": self.streak_threshold,
@@ -865,11 +992,11 @@ class PrintFarmFleetAI:
         if not ok_u:
             raise ValueError(f"Camera URL rejected by SSRF guard: {err_u}")
         req = urllib.request.Request(url, headers={"User-Agent": "PhoneCluster-PrintWatcher/2.0"})
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with _DIRECT_HTTP_OPENER.open(req, timeout=8.0) as resp:
             raw = resp.read(MAX_SNAPSHOT_BYTES + 1)
             if len(raw) > MAX_SNAPSHOT_BYTES:
                 raise ValueError("Snapshot exceeds 4 MB limit")
-        return self.evaluate_frame(raw, source=url)
+        return self.evaluate_frame(raw, source=redact_url(url))
 
     def start_background_poll(self) -> None:
         if not self.camera_url:
@@ -891,7 +1018,7 @@ class PrintFarmFleetAI:
                     self.last_error = ""
             except Exception as exc:
                 with self._lock:
-                    self.last_error = str(exc)[:200]
+                    self.last_error = redact_url(str(exc))[:200]
             self._stop.wait(self.check_interval_sec)
 
     def status(self) -> dict[str, Any]:
@@ -974,8 +1101,17 @@ class PrintFarmFleetAI:
 PrintFarmWatcher = PrintFarmFleetAI
 
 
+class _HardenedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def make_handler(watcher: PrintFarmFleetAI) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            self.request.settimeout(10.0)
+            super().setup()
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -1000,13 +1136,19 @@ def make_handler(watcher: PrintFarmFleetAI) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if path not in {"/api/analyze", "/api/printers", "/api/fleet/update", "/api/materials/usage", "/api/ai/briefing"}:
+                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
                 return
-            if clen < 0 or clen > MAX_BODY_BYTES:
-                self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload size invalid or > 4 MB"}')
+            if clen < 0:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
+                return
+            if clen > MAX_BODY_BYTES:
+                self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 4 MB"}')
                 return
             raw = self.rfile.read(clen) if clen > 0 else b""
             ct = (self.headers.get("Content-Type") or "").lower()
@@ -1020,7 +1162,7 @@ def make_handler(watcher: PrintFarmFleetAI) -> type[BaseHTTPRequestHandler]:
                             raise ValueError("JSON body must be an object")
                         if obj.get("image_b64"):
                             img_bytes = base64.b64decode(str(obj["image_b64"]), validate=True)
-                            res = watcher.evaluate_frame(img_bytes, source=str(obj.get("source") or "api-b64"))
+                            res = watcher.evaluate_frame(img_bytes, source=str(obj.get("source") or "api-b64")[:128])
                         elif obj.get("url"):
                             res = watcher.fetch_and_analyze_url(str(obj["url"]))
                         else:
@@ -1032,18 +1174,17 @@ def make_handler(watcher: PrintFarmFleetAI) -> type[BaseHTTPRequestHandler]:
                     res = watcher.update_printer(obj)
                 elif path == "/api/materials/usage":
                     obj = json.loads(raw.decode("utf-8"))
-                    if not isinstance(obj, dict):
-                        raise ValueError("JSON body must be an object")
+                    if not isinstance(obj, dict) or "grams" not in obj or isinstance(obj["grams"], bool):
+                        raise ValueError("Provide JSON object with numeric 'grams'")
                     alert = watcher.record_material_usage(str(obj.get("material") or "OTHER"), float(obj["grams"]))
-                    res = {"material_grams": dict(watcher.material_grams), "restock_alert": alert}
-                elif path == "/api/ai/briefing":
+                    with watcher._lock:
+                        mat_snap = dict(watcher.material_grams)
+                    res = {"material_grams": mat_snap, "restock_alert": alert}
+                else:
                     obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
                     res = watcher.request_ai_briefing(obj if isinstance(obj, dict) and obj else None, trigger="api")
-                else:
-                    self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
-                    return
-            except (ValueError, KeyError, TypeError, urllib.error.URLError, OSError) as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+            except (ValueError, KeyError, TypeError, urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": redact_url(str(exc))}).encode("utf-8"))
                 return
             self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
 
@@ -1059,6 +1200,7 @@ def main() -> None:
         octoprint_url=os.environ.get("OCTOPRINT_URL", ""),
         octoprint_api_key=os.environ.get("OCTOPRINT_API_KEY", ""),
         mqtt_host=os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", ""),
+        mqtt_port=int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT", "1883")),
         model_path=os.environ.get("MODEL_PATH", ""),
         auto_pause=os.environ.get("AUTO_PAUSE", "FALSE").strip().upper() in {"1", "TRUE", "YES"},
         streak_threshold=int(os.environ.get("FAILURE_STREAK_THRESHOLD", "3")),
@@ -1066,7 +1208,7 @@ def main() -> None:
         check_interval_sec=float(os.environ.get("CHECK_INTERVAL_SEC", "5")),
         allow_public_urls=os.environ.get("ALLOW_PUBLIC_URLS", "FALSE").strip().upper() in {"1", "TRUE", "YES"},
         air_quality_hub_url=os.environ.get("AIR_QUALITY_HUB_URL", ""),
-        ai_supervisor_url=os.environ.get("AI_SUPERVISOR_URL", ""),
+        ai_supervisor_url=os.environ.get("AI_SUPERVISOR_URL", "") or os.environ.get("PHONECLUSTER_LLAMA_API_URL", ""),
         ai_supervisor_model=os.environ.get("AI_SUPERVISOR_MODEL", "local-model"),
         restock_webhook_url=os.environ.get("RESTOCK_WEBHOOK_URL", ""),
         alert_webhook_url=os.environ.get("ALERT_WEBHOOK_URL", ""),
@@ -1074,7 +1216,7 @@ def main() -> None:
         data_dir=data_dir,
     )
     watcher.start_background_poll()
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(watcher))
+    srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(watcher))
     print(
         f"printfarm_fleet_ai listening on 0.0.0.0:{port} (AUTO_PAUSE={watcher.auto_pause}, air_hub={bool(watcher.air_quality_hub_url)})",
         flush=True,

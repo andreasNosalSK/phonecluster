@@ -50,12 +50,15 @@ ota:
     password: !secret ota_password
 
 # MQTT bridge to PhoneCluster Mosquitto (`air_quality_hub` auto-subscribes to `printfarm/air/#`)
+# Note: `discovery: false` avoids duplicate HA entities when Native `api:` is enabled, and
+# using a separate `topic_prefix` prevents raw per-sensor subtopics from flooding `printfarm/air/#`.
 mqtt:
   broker: !secret mqtt_broker_host
   port: 1883
   username: !secret mqtt_username
   password: !secret mqtt_password
-  topic_prefix: "${mqtt_topic_prefix}/${zone_id}"
+  discovery: false
+  topic_prefix: "esphome/${device_name}"
 
 i2c:
   sda: "${i2c_sda_gpio}"
@@ -127,10 +130,11 @@ sensor:
       name: "VOC AQI (1-5)"
       state_class: measurement
 
-  # 3) Sensirion SFA40 / SFA3x Formaldehyde (HCHO) with warmup gating
+  # 3) Sensirion SFA40 Formaldehyde (HCHO) with warmup gating
+  # (Use `platform: sfa3x` if wiring an older Sensirion SFA30 module at 0x5D.)
   # NOTE: Do NOT set `device_class: gas` on formaldehyde sensors — Home Assistant rejects
   # `device_class: gas` with `ppb`/`µg/m³` units for long-term statistics.
-  - platform: sfa3x
+  - platform: sfa40
     address: 0x5D
     update_interval: 30s
     formaldehyde:
@@ -146,8 +150,8 @@ sensor:
     accuracy_decimals: 1
     update_interval: 30s
     lambda: |-
-      if (id(device_uptime_sec).state < ${sfa40_warmup_sec}) {
-        return NAN;  // Warmup gate: avoid false alarms during sensor stabilization
+      if (isnan(id(device_uptime_sec).state) || id(device_uptime_sec).state < ${sfa40_warmup_sec}) {
+        return NAN;  // Warmup gate: avoid false alarms during boot & sensor stabilization
       }
       if (isnan(id(hcho_raw_ppb).state) || id(hcho_raw_ppb).state < 0.0f) {
         return NAN;
@@ -224,22 +228,32 @@ interval:
       - mqtt.publish:
           topic: "${mqtt_topic_prefix}/${zone_id}"
           payload: !lambda |-
-            char buf[384];
-            bool hcho_warm = id(device_uptime_sec).state < ${sfa40_warmup_sec} || isnan(id(hcho_ppb).state);
+            auto fmt_num = [](float v, const char *fmt) -> std::string {
+              if (!std::isfinite(v)) return "null";
+              char nb[32];
+              snprintf(nb, sizeof(nb), fmt, v);
+              return std::string(nb);
+            };
+            bool hcho_warm = isnan(id(device_uptime_sec).state) ||
+                             id(device_uptime_sec).state < ${sfa40_warmup_sec} ||
+                             !std::isfinite(id(hcho_ppb).state);
+            std::string s_co2 = fmt_num(id(co2_ppm).state, "%.1f");
+            std::string s_eco2 = fmt_num(id(eco2_ppm).state, "%.1f");
+            std::string s_tvoc = fmt_num(id(tvoc_ppb).state, "%.1f");
+            std::string s_aqi = fmt_num(id(voc_aqi_1_5).state, "%.1f");
+            std::string s_temp = fmt_num(id(ambient_temp_c).state, "%.2f");
+            std::string s_hum = fmt_num(id(ambient_humidity_pct).state, "%.1f");
+            std::string s_pcb = fmt_num(id(sensor_pcb_temp).state, "%.2f");
+            std::string s_hcho = hcho_warm ? "\"warming\"" : fmt_num(id(hcho_ppb).state, "%.1f");
+            char buf[512];
             snprintf(
               buf, sizeof(buf),
-              "{\"zone\":\"%s\",\"co2_ppm\":%.1f,\"eco2_ppm\":%.1f,\"tvoc_ppb\":%.1f,"
-              "\"voc_aqi_1_5\":%.1f,\"temp_c\":%.2f,\"humidity_pct\":%.1f,"
-              "\"sensor_pcb_temp_c\":%.2f,\"hcho_ppb\":%s,\"warming_sensors\":%s}",
+              "{\"zone\":\"%s\",\"co2_ppm\":%s,\"eco2_ppm\":%s,\"tvoc_ppb\":%s,"
+              "\"voc_aqi_1_5\":%s,\"temp_c\":%s,\"humidity_pct\":%s,"
+              "\"sensor_pcb_temp_c\":%s,\"hcho_ppb\":%s,\"warming_sensors\":%s}",
               "${zone_id}",
-              isnan(id(co2_ppm).state) ? 0.0f : id(co2_ppm).state,
-              isnan(id(eco2_ppm).state) ? 0.0f : id(eco2_ppm).state,
-              isnan(id(tvoc_ppb).state) ? 0.0f : id(tvoc_ppb).state,
-              isnan(id(voc_aqi_1_5).state) ? 1.0f : id(voc_aqi_1_5).state,
-              isnan(id(ambient_temp_c).state) ? 0.0f : id(ambient_temp_c).state,
-              isnan(id(ambient_humidity_pct).state) ? 0.0f : id(ambient_humidity_pct).state,
-              isnan(id(sensor_pcb_temp).state) ? 0.0f : id(sensor_pcb_temp).state,
-              hcho_warm ? "\"warming\"" : std::to_string(id(hcho_ppb).state).c_str(),
+              s_co2.c_str(), s_eco2.c_str(), s_tvoc.c_str(), s_aqi.c_str(),
+              s_temp.c_str(), s_hum.c_str(), s_pcb.c_str(), s_hcho.c_str(),
               hcho_warm ? "[\"hcho_ppb\"]" : "[]"
             );
             return std::string(buf);

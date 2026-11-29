@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "ai",
   "tags": ["llm", "llama-cpp", "ai", "inference", "gguf"],
-  "hardware_notes": "Best on 6-8 GB phone with quantized 1.5B-3B GGUF model (set MODEL_PATH); thermal auto-pause enabled.",
+  "hardware_notes": "Best on 6-8 GB phone with quantized 1.5B-3B GGUF model (set MODEL_PATH on Tier 1/2 or LLAMA_ARG_MODEL on Tier 3 Docker); thermal auto-pause enabled.",
   "description": "llama.cpp OpenAI-Compatible Local LLM Inference Server (8081/tcp, thermal auto-pausable)",
   "arch": "arm64",
   "min_ram_mb": 1536,
@@ -27,8 +27,12 @@
       "image": "ghcr.io/ggml-org/llama.cpp:server",
       "network_mode": "bridge",
       "mounts": [{ "subpath": "models", "container": "/models" }],
-      "command": ["--host", "0.0.0.0", "--port", "8081", "-m", "/models/model.gguf", "-c", "2048", "-t", "4"],
-      "env": {}
+      "command": ["--host", "0.0.0.0", "--port", "8081"],
+      "env": {
+        "LLAMA_ARG_MODEL": "/models/model.gguf",
+        "LLAMA_ARG_CTX_SIZE": "2048",
+        "LLAMA_ARG_THREADS": "4"
+      }
     },
     "tier2_debian": {
       "apt": ["ca-certificates", "curl"],

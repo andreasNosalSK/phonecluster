@@ -44,7 +44,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 for P in "${HOOK_PATH}" "${CHROOT_DIR}" "${CONFIG_PATH}"; do
-  if [[ -z "${P}" || "${P}" == "/" || "${P}" != /* || "${P}" == *".."* || "${P}" == *$'\n'* || "${P}" == *'"'* || "${P}" == *'$'* || "${P}" == *'`'* ]]; then
+  if [[ -z "${P}" || "${P}" == "/" || "${P}" != /* || "${P}" == *".."* || ! "${P}" =~ ^/[A-Za-z0-9._/@+-]+$ ]]; then
     echo "Error: Unsafe path '${P}'" >&2
     exit 2
   fi
@@ -78,7 +78,7 @@ mountpoint -q "\${CHROOT}/dev/shm" 2>/dev/null || mount -t tmpfs -o size=256M tm
 chroot "\${CHROOT}" /usr/bin/env -i \\
   HOME=/root \\
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\
-  /bin/bash -lc "nohup python3 -m phonecluster.cli --config '${CONFIG_PATH}' worker --node-id '${NODE_ID}' >> /root/.phonecluster/worker-boot.log 2>&1 &"
+  /bin/bash -lc "mkdir -p /root/.phonecluster && nohup python3 -m phonecluster.cli --config '${CONFIG_PATH}' worker --node-id '${NODE_ID}' >> /root/.phonecluster/worker-boot.log 2>&1 &"
 EOF
 )"
 

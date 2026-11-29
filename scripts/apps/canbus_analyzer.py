@@ -26,10 +26,30 @@ from typing import Any
 
 MAX_BODY_BYTES = 512 * 1024
 MAX_RING_FRAMES = 1000
+MAX_TRACKED_IDS = 1024
+MAX_SIGNAL_RULES = 512
+_RATE_WINDOW_SEC = 10.0
 _CANDUMP_RE = re.compile(
     r"^(?:\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)\s+)?([A-Za-z0-9_.:-]+)\s+([0-9A-Fa-f]{1,8})#([0-9A-Fa-f]{0,16})$"
 )
 _HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
+
+
+def _as_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a number, not bool")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be a finite number")
+    return f
+
+
+def _as_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        raise ValueError(f"{name} must be an integer")
+    return int(val)
 
 
 def parse_candump_line(line: str) -> dict[str, Any]:
@@ -37,7 +57,7 @@ def parse_candump_line(line: str) -> dict[str, Any]:
     m = _CANDUMP_RE.fullmatch(str(line or "").strip())
     if not m:
         raise ValueError(f"Invalid candump frame syntax: {line!r}")
-    ts = float(m.group(1)) if m.group(1) else time.time()
+    ts = _as_finite_float(m.group(1), "ts") if m.group(1) else time.time()
     bus = m.group(2)[:32]
     id_hex = f"{int(m.group(3), 16):03X}"
     data_hex = m.group(4).upper()
@@ -60,26 +80,31 @@ def decode_bitfield_signal(
     total_bits = len(raw_bytes) * 8
     if start_bit < 0 or bit_len < 1 or bit_len > 64 or (start_bit + bit_len) > total_bits:
         raise ValueError(f"Bitfield [{start_bit}:{start_bit + bit_len}] out of frame bounds ({total_bits} bits)")
+    sc = _as_finite_float(scale, "scale")
+    off = _as_finite_float(offset, "offset")
     val_int = int.from_bytes(raw_bytes, byteorder="little", signed=False)
     raw_u = (val_int >> start_bit) & ((1 << bit_len) - 1)
     if signed and (raw_u & (1 << (bit_len - 1))):
         raw_val: int = raw_u - (1 << bit_len)
     else:
         raw_val = raw_u
-    return round(raw_val * float(scale) + float(offset), 4)
+    out = raw_val * sc + off
+    if not math.isfinite(out):
+        raise ValueError("Decoded signal overflowed finite range")
+    return round(out, 4)
 
 
 class CanBusAnalyzer:
     """Bounded CAN-bus frame ring buffer, signal decoder, and rate/bus-load tracker."""
 
     def __init__(self, *, max_frames: int = MAX_RING_FRAMES, bitrate_bps: int = 500000) -> None:
-        self.max_frames = max(10, int(max_frames))
-        self.bitrate_bps = max(10000, int(bitrate_bps))
+        self.max_frames = max(10, _as_int(max_frames, "max_frames"))
+        self.bitrate_bps = max(10000, _as_int(bitrate_bps, "bitrate_bps"))
         self._lock = threading.Lock()
         self.frames: collections.deque[dict[str, Any]] = collections.deque(maxlen=self.max_frames)
         self.signals: dict[str, list[dict[str, Any]]] = {}
         self.decoded_latest: dict[str, dict[str, Any]] = {}
-        self._id_timestamps: dict[str, collections.deque[float]] = {}
+        self._id_timestamps: collections.OrderedDict[str, collections.deque[float]] = collections.OrderedDict()
 
     def register_signal(self, rule: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(rule, dict):
@@ -91,16 +116,14 @@ class CanBusAnalyzer:
         name = str(rule.get("name") or "").strip()[:64]
         if not name:
             raise ValueError("Signal rule requires non-empty 'name'")
-        start_bit = int(rule.get("start_bit", 0))
-        bit_len = int(rule.get("bit_len", 8))
-        scale = float(rule.get("scale", 1.0))
-        offset = float(rule.get("offset", 0.0))
+        start_bit = _as_int(rule.get("start_bit", 0), "start_bit")
+        bit_len = _as_int(rule.get("bit_len", 8), "bit_len")
+        scale = _as_finite_float(rule.get("scale", 1.0), "scale")
+        offset = _as_finite_float(rule.get("offset", 0.0), "offset")
         unit = str(rule.get("unit") or "")[:16]
         signed = bool(rule.get("signed", False))
         if start_bit < 0 or bit_len < 1 or bit_len > 64 or (start_bit + bit_len) > 64:
             raise ValueError("Signal bitfield must lie within 0..64 bits")
-        if not (math.isfinite(scale) and math.isfinite(offset)):
-            raise ValueError("scale and offset must be finite numbers")
         clean = {
             "id_hex": id_hex,
             "name": name,
@@ -112,6 +135,11 @@ class CanBusAnalyzer:
             "signed": signed,
         }
         with self._lock:
+            total_rules = sum(len(v) for v in self.signals.values())
+            existing_for_id = self.signals.get(id_hex, [])
+            replacing = any(r["name"] == name for r in existing_for_id)
+            if not replacing and total_rules >= MAX_SIGNAL_RULES:
+                raise ValueError(f"Maximum signal rules ({MAX_SIGNAL_RULES}) reached")
             rules = self.signals.setdefault(id_hex, [])
             rules[:] = [r for r in rules if r["name"] != name]
             rules.append(clean)
@@ -131,7 +159,7 @@ class CanBusAnalyzer:
         data_hex = str(item.get("data_hex") or "").strip().upper().replace(" ", "")
         if len(data_hex) > 16 or len(data_hex) % 2 != 0 or (data_hex and not _HEX_RE.fullmatch(data_hex)):
             raise ValueError(f"Invalid data_hex: {item.get('data_hex')!r}")
-        ts = float(item.get("ts") if item.get("ts") is not None else time.time())
+        ts = _as_finite_float(item["ts"], "ts") if item.get("ts") is not None else time.time()
         bus = str(item.get("bus") or "can0")[:32]
         return {"ts": ts, "bus": bus, "id_hex": id_hex, "data_hex": data_hex, "dlc": len(data_hex) // 2}
 
@@ -166,6 +194,8 @@ class CanBusAnalyzer:
                         )
                         decoded[rule["name"]] = val
                         decoded_now[rule["name"]] = val
+                        if rule["name"] not in self.decoded_latest and len(self.decoded_latest) >= MAX_SIGNAL_RULES:
+                            self.decoded_latest.pop(next(iter(self.decoded_latest)))
                         self.decoded_latest[rule["name"]] = {
                             "value": val,
                             "unit": rule["unit"],
@@ -176,7 +206,15 @@ class CanBusAnalyzer:
                         pass
                 frame["decoded"] = decoded
                 self.frames.append(frame)
-                dq = self._id_timestamps.setdefault(frame["id_hex"], collections.deque(maxlen=64))
+                cid = frame["id_hex"]
+                dq = self._id_timestamps.get(cid)
+                if dq is None:
+                    while len(self._id_timestamps) >= MAX_TRACKED_IDS:
+                        self._id_timestamps.popitem(last=False)
+                    dq = collections.deque(maxlen=64)
+                    self._id_timestamps[cid] = dq
+                else:
+                    self._id_timestamps.move_to_end(cid)
                 dq.append(frame["ts"])
                 ingested += 1
         return {"ingested": ingested, "buffered_frames": len(self.frames), "decoded": decoded_now}
@@ -184,18 +222,26 @@ class CanBusAnalyzer:
     def snapshot(self, limit: int = 100) -> dict[str, Any]:
         with self._lock:
             frames_list = list(self.frames)
+            ref_ts = max((f["ts"] for f in frames_list), default=time.time())
+            cutoff = ref_ts - _RATE_WINDOW_SEC
             rates: dict[str, float] = {}
             total_fps = 0.0
+            stale_ids: list[str] = []
             for cid, dq in self._id_timestamps.items():
-                if len(dq) >= 2:
-                    dt = dq[-1] - dq[0]
-                    hz = (len(dq) - 1) / dt if dt > 1e-6 else float(len(dq))
-                elif len(dq) == 1:
-                    hz = 1.0
+                recent = [t for t in dq if t >= cutoff]
+                if not recent:
+                    if dq and (ref_ts - max(dq)) > 60.0:
+                        stale_ids.append(cid)
+                    continue
+                if len(recent) >= 2:
+                    dt = max(recent) - min(recent)
+                    hz = (len(recent) - 1) / dt if dt > 1e-6 else float(len(recent))
                 else:
-                    hz = 0.0
+                    hz = 1.0 / _RATE_WINDOW_SEC
                 rates[cid] = round(hz, 2)
                 total_fps += hz
+            for cid in stale_ids:
+                self._id_timestamps.pop(cid, None)
             bus_load_pct = min(100.0, round((total_fps * 111.0 / self.bitrate_bps) * 100.0, 2))
             return {
                 "service": "canbus-automotive-lab",
@@ -206,7 +252,7 @@ class CanBusAnalyzer:
                 "id_rates_hz": rates,
                 "decoded_signals": dict(self.decoded_latest),
                 "signal_rules": [r for rules in self.signals.values() for r in rules],
-                "frames": list(reversed(frames_list[-max(1, min(limit, self.max_frames)) :])),
+                "frames": list(reversed(frames_list[-max(1, min(int(limit), self.max_frames)) :])),
             }
 
     def render_html(self) -> str:
@@ -224,6 +270,7 @@ class CanBusAnalyzer:
         )
         empty_sig = "<tr><td colspan='3'>Register signal rules via POST /api/signals</td></tr>"
         empty_frm = "<tr><td colspan='5'>No CAN frames ingested yet.</td></tr>"
+        kbps = self.bitrate_bps // 1000
         return (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<title>PhoneCluster CAN-Bus Automotive Telemetry Lab</title>"
@@ -232,7 +279,7 @@ class CanBusAnalyzer:
             "<h1>CAN-Bus Automotive &amp; ECU Telemetry Monitor</h1>"
             f"<p>Buffered Frames: <strong>{snap['buffered_frames']}/{snap['max_frames']}</strong> · "
             f"Total Rate: <strong>{snap['total_frame_rate_hz']} Hz</strong> · "
-            f"Est. Bus Load (500 kbps): <strong>{snap['bus_load_pct']}%</strong></p>"
+            f"Est. Bus Load ({kbps} kbps): <strong>{snap['bus_load_pct']}%</strong></p>"
             "<h2>Decoded ECU Signals</h2>"
             "<table><thead><tr><th>Signal</th><th>CAN ID</th><th>Value</th></tr></thead>"
             f"<tbody>{sig_rows or empty_sig}</tbody></table>"
@@ -243,8 +290,21 @@ class CanBusAnalyzer:
         )
 
 
+class _HardenedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
 def make_handler(analyzer: CanBusAnalyzer) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.request.settimeout(10.0)
+            except OSError:
+                pass
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -256,33 +316,43 @@ def make_handler(analyzer: CanBusAnalyzer) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_json(self, code: int, data: Any) -> None:
+            self._send(code, "application/json", json.dumps(data, allow_nan=False).encode("utf-8"))
+
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path == "/":
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", analyzer.render_html().encode("utf-8"))
             elif path == "/api/frames":
-                self._send(HTTPStatus.OK, "application/json", json.dumps(analyzer.snapshot()).encode("utf-8"))
+                self._send_json(HTTPStatus.OK, analyzer.snapshot())
             elif path == "/api/signals":
                 snap = analyzer.snapshot(limit=1)
-                self._send(HTTPStatus.OK, "application/json", json.dumps({"signals": snap["signal_rules"]}).encode("utf-8"))
+                self._send_json(HTTPStatus.OK, {"signals": snap["signal_rules"]})
             else:
-                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path not in {"/api/ingest", "/api/signals"}:
-                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
                 return
-            if clen <= 0 or clen > MAX_BODY_BYTES:
-                self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 512 KB"}')
+            if clen <= 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty request body"})
                 return
-            raw_txt = self.rfile.read(clen).decode("utf-8", errors="replace")
+            if clen > MAX_BODY_BYTES:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload exceeds 512 KB"})
+                return
+            raw_bytes = self.rfile.read(clen)
+            if len(raw_bytes) != clen:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated request body"})
+                return
             try:
+                raw_txt = raw_bytes.decode("utf-8")
                 if path == "/api/signals":
                     obj = json.loads(raw_txt)
                     res = analyzer.register_signal(obj)
@@ -293,10 +363,10 @@ def make_handler(analyzer: CanBusAnalyzer) -> type[BaseHTTPRequestHandler]:
                         res = analyzer.ingest({"lines": lines})
                     else:
                         res = analyzer.ingest(json.loads(raw_txt))
-            except (ValueError, json.JSONDecodeError) as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+            except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
-            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+            self._send_json(HTTPStatus.OK, res)
 
     return Handler
 
@@ -304,7 +374,7 @@ def make_handler(analyzer: CanBusAnalyzer) -> type[BaseHTTPRequestHandler]:
 def main() -> None:
     port = int(os.environ.get("PORT", "8186"))
     analyzer = CanBusAnalyzer()
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(analyzer))
+    srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(analyzer))
     print(f"canbus_analyzer listening on 0.0.0.0:{port}", flush=True)
     try:
         srv.serve_forever()

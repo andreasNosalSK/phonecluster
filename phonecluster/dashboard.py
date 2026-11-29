@@ -1551,21 +1551,21 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
         <div class="filter-bar" style="margin-bottom:8px;">
           <label class="sr-only" for="apps-catalog-search">Search app catalog</label>
           <input id="apps-catalog-search" type="search" placeholder="Search apps, stacks, toolchains, tags (vhdl, printfarm, canbus, fea)..." aria-label="Search app catalog" oninput="onAppCatalogFilterChange()" />
-          <span id="apps-catalog-count" class="hint mono" style="margin:0;"></span>
+          <span id="apps-catalog-count" class="hint mono" style="margin:0;" aria-live="polite"></span>
         </div>
         <div id="apps-category-pills" class="chips" style="margin-bottom:10px;" role="group" aria-label="Filter apps by category">
-          <button type="button" class="small primary" data-cat="all" onclick="setAppCategory('all')">All</button>
-          <button type="button" class="small" data-cat="embedded" onclick="setAppCategory('embedded')">Computer Eng / Embedded</button>
-          <button type="button" class="small" data-cat="printfarm" onclick="setAppCategory('printfarm')">Print Farm &amp; AI</button>
-          <button type="button" class="small" data-cat="mechatronics" onclick="setAppCategory('mechatronics')">Mechatronics</button>
-          <button type="button" class="small" data-cat="materials" onclick="setAppCategory('materials')">Materials</button>
-          <button type="button" class="small" data-cat="electrical" onclick="setAppCategory('electrical')">Electrical</button>
-          <button type="button" class="small" data-cat="ai" onclick="setAppCategory('ai')">Local AI</button>
-          <button type="button" class="small" data-cat="it" onclick="setAppCategory('it')">IT &amp; DevOps</button>
-          <button type="button" class="small" data-cat="homelab" onclick="setAppCategory('homelab')">Homelab</button>
-          <button type="button" class="small" data-cat="gaming" onclick="setAppCategory('gaming')">Gaming</button>
-          <button type="button" class="small" data-cat="compute" onclick="setAppCategory('compute')">Compute</button>
-          <button type="button" class="small" data-cat="custom" onclick="setAppCategory('custom')">Custom</button>
+          <button type="button" class="small primary" data-cat="all" aria-pressed="true" onclick="setAppCategory('all')">All</button>
+          <button type="button" class="small" data-cat="embedded" aria-pressed="false" onclick="setAppCategory('embedded')">Computer Eng / Embedded</button>
+          <button type="button" class="small" data-cat="printfarm" aria-pressed="false" onclick="setAppCategory('printfarm')">Print Farm &amp; AI</button>
+          <button type="button" class="small" data-cat="mechatronics" aria-pressed="false" onclick="setAppCategory('mechatronics')">Mechatronics</button>
+          <button type="button" class="small" data-cat="materials" aria-pressed="false" onclick="setAppCategory('materials')">Materials</button>
+          <button type="button" class="small" data-cat="electrical" aria-pressed="false" onclick="setAppCategory('electrical')">Electrical</button>
+          <button type="button" class="small" data-cat="ai" aria-pressed="false" onclick="setAppCategory('ai')">Local AI</button>
+          <button type="button" class="small" data-cat="it" aria-pressed="false" onclick="setAppCategory('it')">IT &amp; DevOps</button>
+          <button type="button" class="small" data-cat="homelab" aria-pressed="false" onclick="setAppCategory('homelab')">Homelab</button>
+          <button type="button" class="small" data-cat="gaming" aria-pressed="false" onclick="setAppCategory('gaming')">Gaming</button>
+          <button type="button" class="small" data-cat="compute" aria-pressed="false" onclick="setAppCategory('compute')">Compute</button>
+          <button type="button" class="small" data-cat="custom" aria-pressed="false" onclick="setAppCategory('custom')">Custom</button>
         </div>
         <div id="apps-catalog-grid" class="nodes-grid"></div>
       </div>
@@ -1602,7 +1602,7 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
             </label>
           </div>
           <label for="app-import-json" class="sr-only">Custom app profile JSON</label>
-          <textarea id="app-import-json" style="min-height:130px;" placeholder='{"name": "my-service", "type": "app", "description": "Custom HTTP service", "preferred_tiers": [3, 2, 1], "min_ram_mb": 256, "ports": [{"internal": 8000, "expose": 8000, "proto": "tcp"}], "adapters": {"tier1_termux": {"start_cmd": "python3 -m http.server 8000"}}}'></textarea>
+          <textarea id="app-import-json" style="min-height:130px;" oninput="onCustomProfileJsonInput()" placeholder='{"name": "my-service", "type": "app", "description": "Custom HTTP service", "preferred_tiers": [3, 2, 1], "min_ram_mb": 256, "ports": [{"internal": 8000, "expose": 8000, "proto": "tcp"}], "adapters": {"tier1_termux": {"start_cmd": "python3 -m http.server 8000"}}}'></textarea>
           <div class="row" style="margin-top:8px;">
             <button id="btn-review-import" class="small primary" onclick="reviewCustomProfile()">Step 1: Security Review</button>
             <button id="btn-confirm-import" class="small" onclick="confirmImportProfile()" disabled>Step 2: Confirm &amp; Save Profile</button>
@@ -1992,6 +1992,16 @@ function scrubSensitiveDom(scrubFleet) {
   if (gwIso) gwIso.innerHTML = '';
   const appDep = document.getElementById('apps-deployed-table');
   if (appDep) appDep.innerHTML = '<p class="hint">Unlock with your Master token to manage supervised services.</p>';
+  appCatalogCache = [];
+  pendingCustomProfileObj = null;
+  const appGrid = document.getElementById('apps-catalog-grid');
+  if (appGrid) appGrid.replaceChildren();
+  const appCnt = document.getElementById('apps-catalog-count');
+  if (appCnt) appCnt.textContent = '';
+  const appImpBox = document.getElementById('app-import-review-box');
+  if (appImpBox) { appImpBox.innerHTML = ''; appImpBox.style.display = 'none'; }
+  const btnImp2 = document.getElementById('btn-confirm-import');
+  if (btnImp2) btnImp2.disabled = true;
   const appLogsV = document.getElementById('app-logs-viewer');
   if (appLogsV) appLogsV.textContent = '';
   const appLogsB = document.getElementById('app-logs-box');
@@ -4345,9 +4355,9 @@ async function loadThermalControls() {
           return '<tr>'
             + '<td><strong>' + safeId + '</strong></td>'
             + '<td class="mono">' + esc(tVal) + (n.overheated ? ' <span class="pill bad">HOT</span>' : '') + '</td>'
-            + '<td><input id="th-blk-' + safeId + '" type="number" step="0.5" style="width:74px" value="' + esc(eff.block_temp_c ?? 40) + '" /></td>'
-            + '<td><input id="th-res-' + safeId + '" type="number" step="0.5" style="width:74px" value="' + esc(eff.resume_temp_c ?? 37) + '" /></td>'
-            + '<td><input id="th-pau-' + safeId + '" type="number" step="0.5" style="width:74px" value="' + esc(eff.pause_running_at_c ?? 45) + '" /></td>'
+            + '<td><input id="th-blk-' + safeId + '" type="number" step="0.5" style="width:74px" aria-label="Block temp °C for ' + safeId + '" value="' + esc(eff.block_temp_c ?? 40) + '" /></td>'
+            + '<td><input id="th-res-' + safeId + '" type="number" step="0.5" style="width:74px" aria-label="Resume temp °C for ' + safeId + '" value="' + esc(eff.resume_temp_c ?? 37) + '" /></td>'
+            + '<td><input id="th-pau-' + safeId + '" type="number" step="0.5" style="width:74px" aria-label="Pause apps temp °C for ' + safeId + '" value="' + esc(eff.pause_running_at_c ?? 45) + '" /></td>'
             + '<td><span class="pill ' + (hasOv ? 'accent' : 'neutral') + '">' + (hasOv ? 'Custom' : 'Cluster') + '</span></td>'
             + '<td style="white-space:nowrap;">'
             + '<button class="small primary" onclick="saveNodeThermal(' + jsArg(n.id) + ')">Save &amp; Sync</button>'
@@ -4361,13 +4371,22 @@ async function loadThermalControls() {
 }
 
 async function saveNodeThermal(nodeId) {
+  const rawBlk = (document.getElementById('th-blk-' + nodeId)?.value || '').trim();
+  const rawRes = (document.getElementById('th-res-' + nodeId)?.value || '').trim();
+  const rawPau = (document.getElementById('th-pau-' + nodeId)?.value || '').trim();
+  const blk = Number(rawBlk);
+  const res = Number(rawRes);
+  const pau = Number(rawPau);
+  if (!rawBlk || !rawRes || !rawPau || !Number.isFinite(blk) || !Number.isFinite(res) || !Number.isFinite(pau)) {
+    showToast('Enter valid numeric Block, Resume, and Pause temperatures for ' + nodeId + '.', 'warn');
+    return;
+  }
   await withBusyAction('th-save:' + nodeId, null, '', async () => {
-    const blk = Number(document.getElementById('th-blk-' + nodeId)?.value);
-    const res = Number(document.getElementById('th-res-' + nodeId)?.value);
-    const pau = Number(document.getElementById('th-pau-' + nodeId)?.value);
     const data = await authPost('/api/thermal', { node_id: nodeId, block_temp_c: blk, resume_temp_c: res, pause_running_at_c: pau });
     if (data.error) { showToast('Thermal update failed: ' + data.error, 'bad'); return; }
-    showToast('Updated thermal gate on ' + nodeId + (data.warning ? (' — ' + data.warning) : ' and synced live.'), data.warning ? 'warn' : 'ok');
+    const pushedOk = Boolean(data.pushed && data.pushed.ok_count > 0);
+    const syncMsg = pushedOk ? ' and synced live.' : ' (saved; worker offline/pending sync).';
+    showToast('Updated thermal gate on ' + nodeId + (data.warning ? (' — ' + data.warning) : syncMsg), data.warning ? 'warn' : (pushedOk ? 'ok' : 'warn'));
     loadThermalControls();
     refreshLive({ fresh: true });
   });
@@ -4377,7 +4396,8 @@ async function clearNodeThermal(nodeId) {
   await withBusyAction('th-clr:' + nodeId, null, '', async () => {
     const data = await authPost('/api/thermal', { node_id: nodeId, clear_override: true });
     if (data.error) { showToast('Reset failed: ' + data.error, 'bad'); return; }
-    showToast('Reset ' + nodeId + ' to cluster thermal defaults.', 'ok');
+    const pushedOk = Boolean(data.pushed && data.pushed.ok_count > 0);
+    showToast('Reset ' + nodeId + ' to cluster thermal defaults' + (pushedOk ? ' and synced live.' : ' (saved; worker offline).'), pushedOk ? 'ok' : 'warn');
     loadThermalControls();
     refreshLive({ fresh: true });
   });
@@ -5254,25 +5274,31 @@ async function addGatewayPreset(key) {
   if (!hasOwn(gwPresetsCache, key)) return;
   const p = gwPresetsCache[key];
   if (!p) return;
-  if (getToken() && !gwFormDirty) {
-    const data = await authPost('/api/gateway/presets', { preset: key, action: 'add' });
-    if (!data.error && Array.isArray(data.allowed_domains)) {
-      const el = document.getElementById('gw-allowed');
-      if (el) el.value = data.allowed_domains.join('\n');
-      showToast('Applied 1-click preset "' + p.label + '" to Network Guard allowlist!', 'ok');
-      loadGatewayStatus();
-      return;
+  await withBusyAction('gw-preset:' + key, null, '', async () => {
+    if (getToken() && !gwFormDirty) {
+      const data = await authPost('/api/gateway/presets', { preset: key, action: 'add' });
+      if (data.error) {
+        showToast('Could not apply preset "' + p.label + '": ' + data.error, 'bad');
+        return;
+      }
+      if (Array.isArray(data.allowed_domains)) {
+        const el = document.getElementById('gw-allowed');
+        if (el) el.value = data.allowed_domains.join('\n');
+        showToast('Applied 1-click preset "' + p.label + '" to Network Guard allowlist!', 'ok');
+        loadGatewayStatus();
+        return;
+      }
     }
-  }
-  const el = document.getElementById('gw-allowed');
-  const existing = el.value.split('\n').map(s => s.trim().toLowerCase()).filter(Boolean);
-  const set = new Set(existing);
-  for (const d of (p.domains || [])) set.add(d);
-  el.value = Array.from(set).join('\n');
-  gwFormDirty = true;
-  const gp = document.getElementById('gw-unsaved-pill');
-  if (gp) gp.style.display = 'inline-flex';
-  showToast('Added ' + p.label + ' domains — click Save & Apply to activate.', 'ok');
+    const el = document.getElementById('gw-allowed');
+    const existing = el.value.split('\n').map(s => s.trim().toLowerCase()).filter(Boolean);
+    const set = new Set(existing);
+    for (const d of (p.domains || [])) set.add(d);
+    el.value = Array.from(set).join('\n');
+    gwFormDirty = true;
+    const gp = document.getElementById('gw-unsaved-pill');
+    if (gp) gp.style.display = 'inline-flex';
+    showToast('Added ' + p.label + ' domains — click Save & Apply to activate.', 'ok');
+  });
 }
 
 async function saveGatewaySettings() {
@@ -5409,7 +5435,9 @@ function setAppCategory(cat) {
   const box = document.getElementById('apps-category-pills');
   if (box) {
     for (const btn of box.querySelectorAll('button[data-cat]')) {
-      btn.className = 'small' + (btn.dataset.cat === activeAppCategory ? ' primary' : '');
+      const active = btn.dataset.cat === activeAppCategory;
+      btn.className = 'small' + (active ? ' primary' : '');
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
   }
   renderAppCatalog();
@@ -5526,7 +5554,7 @@ function renderAppCatalog() {
     const depBtn = document.createElement('button');
     depBtn.className = 'small primary';
     depBtn.textContent = p.mode === 'toolchain' ? 'Install Toolchain' : (isStack ? 'Deploy Stack' : 'Deploy');
-    depBtn.addEventListener('click', () => deployCatalogApp(p.name, Boolean(p.opt_in)));
+    depBtn.addEventListener('click', () => deployCatalogApp(p.name, Boolean(p.opt_in), depBtn));
     row.appendChild(depBtn);
     if (isCustom) {
       const delBtn = document.createElement('button');
@@ -5551,7 +5579,10 @@ async function loadAppCatalog() {
       return;
     }
     const d = await readJsonSafe(r);
-    appCatalogCache = (d && Array.isArray(d.profiles)) ? d.profiles : [];
+    if (!r.ok || !d) {
+      throw new Error((d && d.error) || ('HTTP ' + r.status));
+    }
+    appCatalogCache = Array.isArray(d.profiles) ? d.profiles : [];
     renderAppCatalog();
   } catch (e) {
     grid.replaceChildren();
@@ -5565,7 +5596,7 @@ async function loadAppCatalog() {
   }
 }
 
-async function deployCatalogApp(name, isOptIn) {
+async function deployCatalogApp(name, isOptIn, btnEl) {
   if (isOptIn && !confirmAction('"' + name + '" runs continuous CPU compute (thermal auto-pause enabled). Deploy now?')) return;
   let envObj = {};
   try {
@@ -5576,20 +5607,42 @@ async function deployCatalogApp(name, isOptIn) {
   }
   const nodeId = document.getElementById('app-deploy-node')?.value || '';
   const expose = Boolean(document.getElementById('app-deploy-expose')?.checked);
+  const origLabel = btnEl ? btnEl.textContent : '';
   await withBusyAction('deploy-app:' + name, null, '', async () => {
-    showToast('Deploying "' + name + '"...', 'neutral');
-    const data = await authPost('/api/apps/deploy', { name, node_id: nodeId, env: envObj, expose });
-    if (data.error || !data.ok) {
-      showToast('Deploy failed: ' + (data.error || 'see details'), 'bad');
-      return;
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Deploying...'; }
+    try {
+      showToast('Deploying "' + name + '"...', 'neutral');
+      const data = await authPost('/api/apps/deploy', { name, node_id: nodeId, env: envObj, expose });
+      if (data.error || !data.ok) {
+        let detail = data.error || '';
+        if (!detail && Array.isArray(data.services)) {
+          const failedStep = data.services.find(s => s && !s.ok);
+          if (failedStep) detail = (failedStep.name ? (failedStep.name + ': ') : '') + (failedStep.error || 'step failed');
+        }
+        showToast('Deploy failed: ' + (detail || 'see details'), 'bad');
+        return;
+      }
+      const where = data.type === 'stack'
+        ? ((data.services || []).length + ' stack services')
+        : (data.node_id + ' via ' + data.adapter);
+      const warns = [];
+      if (Array.isArray(data.warnings)) warns.push(...data.warnings);
+      if (Array.isArray(data.services)) {
+        for (const s of data.services) {
+          if (s && Array.isArray(s.warnings)) warns.push(...s.warnings);
+        }
+      }
+      if (warns.length) {
+        showToast('Deployed "' + name + '" on ' + where + ' (warning: ' + warns[0] + ')', 'warn');
+      } else {
+        showToast('Deployed "' + name + '" on ' + where + '!', 'ok');
+      }
+      loadDeployedServices();
+      loadIngressRoutes();
+      refreshLive({ fresh: true });
+    } finally {
+      if (btnEl) { btnEl.disabled = false; btnEl.textContent = origLabel; }
     }
-    const where = data.type === 'stack'
-      ? ((data.services || []).length + ' stack services')
-      : (data.node_id + ' via ' + data.adapter);
-    showToast('Deployed "' + name + '" on ' + where + '!', 'ok');
-    loadDeployedServices();
-    loadIngressRoutes();
-    refreshLive({ fresh: true });
   });
 }
 
@@ -5598,9 +5651,17 @@ async function loadDeployedServices() {
   if (!tbl || !getToken()) return;
   try {
     const r = await apiFetch('/api/apps/deployed', { timeoutMs: 12000 });
-    if (r.status === 401 || r.status === 429) return;
+    if (r.status === 401 || r.status === 429) {
+      const body = await readJsonSafe(r);
+      handleAuthFailure(r.status, body && body.retry_after_sec);
+      return;
+    }
     const d = await readJsonSafe(r);
-    const svcs = (d && Array.isArray(d.services)) ? d.services : [];
+    if (!r.ok || !d) {
+      tbl.innerHTML = '<p class="hint">Services error: ' + esc((d && d.error) || ('HTTP ' + r.status)) + '</p>';
+      return;
+    }
+    const svcs = Array.isArray(d.services) ? d.services : [];
     if (!svcs.length) {
       tbl.innerHTML = '<p class="hint">No supervised services deployed yet. Pick an app from the catalog above.</p>';
       return;
@@ -5671,6 +5732,12 @@ function closeAppLogs() {
   const viewer = document.getElementById('app-logs-viewer');
   if (box) box.style.display = 'none';
   if (viewer) viewer.textContent = '';
+}
+
+function onCustomProfileJsonInput() {
+  pendingCustomProfileObj = null;
+  const btn2 = document.getElementById('btn-confirm-import');
+  if (btn2) btn2.disabled = true;
 }
 
 function loadCustomProfileFile(input) {
@@ -5750,6 +5817,8 @@ async function confirmImportProfile() {
     pendingCustomProfileObj = null;
     const btn2 = document.getElementById('btn-confirm-import');
     if (btn2) btn2.disabled = true;
+    const box = document.getElementById('app-import-review-box');
+    if (box) { box.innerHTML = ''; box.style.display = 'none'; }
     showToast('Saved custom profile "' + data.name + '" to apps/custom/!', 'ok');
     loadAppCatalog();
   });
@@ -5770,9 +5839,17 @@ async function loadIngressRoutes() {
   if (!tbl || !getToken()) return;
   try {
     const r = await apiFetch('/api/ingress', { timeoutMs: 10000 });
-    if (r.status === 401 || r.status === 429) return;
+    if (r.status === 401 || r.status === 429) {
+      const body = await readJsonSafe(r);
+      handleAuthFailure(r.status, body && body.retry_after_sec);
+      return;
+    }
     const d = await readJsonSafe(r);
-    const routes = (d && Array.isArray(d.routes)) ? d.routes : [];
+    if (!r.ok || !d) {
+      tbl.innerHTML = '<p class="hint">Ingress error: ' + esc((d && d.error) || ('HTTP ' + r.status)) + '</p>';
+      return;
+    }
+    const routes = Array.isArray(d.routes) ? d.routes : [];
     if (!routes.length) {
       tbl.innerHTML = '<p class="hint">No dynamic Ingress routes active yet. Expose an app port above.</p>';
       return;
@@ -5809,14 +5886,16 @@ async function exposeIngressPort() {
   const target_port = Number(document.getElementById('ing-target-port')?.value);
   const max_n = Number(document.getElementById('ing-max-conn')?.value || 128);
   const app_name = (document.getElementById('ing-app-name')?.value || '').trim();
-  if (!safePort(listen_port) || !safePort(target_port) || !target_node) {
-    showToast('Enter valid Master port (1–65535), target node, and node port.', 'warn');
+  const maxLimit = proto === 'udp' ? 2048 : 1024;
+  if (!safePort(listen_port) || !safePort(target_port) || !target_node || !Number.isInteger(max_n) || max_n < 1 || max_n > maxLimit) {
+    showToast('Enter valid Master port (1–65535), target node, node port, and limit (1–' + maxLimit + ').', 'warn');
     return;
   }
   await withBusyAction('expose-ing', 'btn-expose-ingress', 'Exposing...', async () => {
     const data = await authPost('/api/ingress/expose', {
       listen_port, proto, target_node, target_port, app_name,
-      max_connections: max_n, max_sessions: Math.max(max_n, 256),
+      max_connections: proto === 'tcp' ? max_n : 128,
+      max_sessions: proto === 'udp' ? max_n : 256,
     });
     if (data.error) { showToast('Expose failed: ' + data.error, 'bad'); return; }
     showToast('Exposed ' + proto.toUpperCase() + ' :' + listen_port + ' → ' + target_node + ':' + target_port + '!', 'ok');
@@ -6729,7 +6808,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._require_auth():
             return
-        body_cap = MAX_PROFILE_BYTES if path == "/api/apps/import" else MAX_DASHBOARD_BODY
+        body_cap = (MAX_PROFILE_BYTES + 4096) if path == "/api/apps/import" else MAX_DASHBOARD_BODY
         body = self._read_json(max_bytes=body_cap)
         if body is None:
             return
@@ -8370,6 +8449,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(raw_profile, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing 'profile' JSON object"})
                 return
+            if len(json.dumps(raw_profile, ensure_ascii=False).encode("utf-8")) > MAX_PROFILE_BYTES:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"valid": False, "error": f"Profile exceeds maximum allowed size ({MAX_PROFILE_BYTES} bytes)"},
+                )
+                return
             try:
                 dry_run = self._parse_bool_arg(body, "dry_run", True)
                 overwrite = self._parse_bool_arg(body, "overwrite", False)
@@ -8398,17 +8483,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/ingress/expose":
             try:
-                route = IngressRouteConfig(
-                    listen_port=self._parse_int_arg(body.get("listen_port")),
-                    target_node=str(body.get("target_node") or "").strip(),
-                    target_port=self._parse_int_arg(body.get("target_port")),
-                    proto=str(body.get("proto") or "tcp").strip().lower(),
-                    bind_host=str(body.get("bind_host") or "0.0.0.0").strip(),
-                    app_name=str(body.get("app_name") or "").strip(),
-                    max_connections=self._parse_int_arg(body.get("max_connections"), 128),
-                    max_sessions=self._parse_int_arg(body.get("max_sessions"), 256),
-                    idle_timeout_sec=float(body.get("idle_timeout_sec", 60.0)),
-                    enabled=self._parse_bool_arg(body, "enabled", True),
+                route = IngressRouteConfig.from_dict(
+                    {
+                        "listen_port": self._parse_int_arg(body.get("listen_port")),
+                        "target_node": str(body.get("target_node") or "").strip(),
+                        "target_port": self._parse_int_arg(body.get("target_port")),
+                        "proto": str(body.get("proto") or "tcp").strip().lower(),
+                        "bind_host": str(body.get("bind_host") or "0.0.0.0").strip(),
+                        "app_name": str(body.get("app_name") or "").strip(),
+                        "max_connections": self._parse_int_arg(body.get("max_connections"), 128),
+                        "max_sessions": self._parse_int_arg(body.get("max_sessions"), 256),
+                        "idle_timeout_sec": body.get("idle_timeout_sec", 60.0),
+                        "enabled": self._parse_bool_arg(body, "enabled", True),
+                    }
                 )
             except (TypeError, ValueError, OverflowError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

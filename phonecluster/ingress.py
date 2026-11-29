@@ -68,10 +68,29 @@ def reserved_cluster_ports(
     if config.gateway.port > 0:
         ports.add(int(config.gateway.port))
     for n in config.nodes:
-        if n.worker_port > 0 and is_loopback_or_unspecified_host(n.host):
-            ports.add(int(n.worker_port))
-        if n.ssh_port > 0 and is_loopback_or_unspecified_host(n.host):
-            ports.add(int(n.ssh_port))
+        is_local = (
+            is_loopback_or_unspecified_host(n.host)
+            or n.role == "master"
+        )
+        if is_local:
+            if n.worker_port > 0:
+                ports.add(int(n.worker_port))
+            if n.ssh_port > 0:
+                ports.add(int(n.ssh_port))
+        if n.usb_host and is_loopback_or_unspecified_host(n.usb_host):
+            if n.usb_worker_port > 0:
+                ports.add(int(n.usb_worker_port))
+            if n.usb_ssh_port > 0:
+                ports.add(int(n.usb_ssh_port))
+        if n.adb is not None:
+            if n.worker_port > 0:
+                ports.add(int(n.worker_port))
+            if n.ssh_port > 0:
+                ports.add(int(n.ssh_port))
+            if n.adb.remote_worker_port > 0:
+                ports.add(int(n.adb.remote_worker_port))
+            if n.adb.remote_ssh_port > 0:
+                ports.add(int(n.adb.remote_ssh_port))
     if extra_reserved:
         ports.update(int(p) for p in extra_reserved if int(p) > 0)
     return ports
@@ -159,6 +178,9 @@ class TcpIngressProxy:
 
     def stop(self) -> None:
         self._stop.set()
+        t = self._accept_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
         sock = self._sock
         self._sock = None
         if sock is not None:
@@ -166,9 +188,6 @@ class TcpIngressProxy:
                 sock.close()
             except OSError:
                 pass
-        t = self._accept_thread
-        if t is not None and t.is_alive():
-            t.join(timeout=2.0)
 
     def _accept_loop(self) -> None:
         while not self._stop.is_set():
@@ -192,8 +211,19 @@ class TcpIngressProxy:
             with self._lock:
                 self.active_connections += 1
                 self.total_connections += 1
-            t = threading.Thread(target=self._relay_conn, args=(client,), daemon=True)
-            t.start()
+            try:
+                t = threading.Thread(target=self._relay_conn, args=(client,), daemon=True)
+                t.start()
+            except RuntimeError as exc:
+                with self._lock:
+                    self.active_connections = max(0, self.active_connections - 1)
+                    self.rejected_connections += 1
+                    self.last_error = str(exc)[:180]
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                self._sem.release()
 
     def _relay_conn(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
@@ -374,6 +404,9 @@ class UdpIngressProxy:
 
     def stop(self) -> None:
         self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
         sock = self._sock
         self._sock = None
         if sock is not None:
@@ -381,9 +414,6 @@ class UdpIngressProxy:
                 sock.close()
             except OSError:
                 pass
-        t = self._thread
-        if t is not None and t.is_alive():
-            t.join(timeout=2.0)
 
     def _loop(self) -> None:
         listen_sock = self._sock
@@ -439,6 +469,7 @@ class UdpIngressProxy:
                                 with self._lock:
                                     self.dropped_packets += 1
                                 continue
+                            u_sock = None
                             try:
                                 t_host, t_port = self._target_resolver()
                                 u_fam = socket.AF_INET6 if ":" in t_host else socket.AF_INET
@@ -446,6 +477,11 @@ class UdpIngressProxy:
                                 u_sock.setblocking(False)
                                 sel.register(u_sock, selectors.EVENT_READ, data="upstream")
                             except (OSError, ValueError) as exc:
+                                if u_sock is not None:
+                                    try:
+                                        u_sock.close()
+                                    except OSError:
+                                        pass
                                 with self._lock:
                                     self.last_error = str(exc)[:180]
                                 continue
@@ -460,9 +496,19 @@ class UdpIngressProxy:
                             with self._lock:
                                 self.active_sessions = len(sessions)
                                 self.total_sessions += 1
-                        sess.last_active = now
+                        else:
+                            # Follow Dual-Plane IP failover cleanly when active target IP changes
+                            try:
+                                cur_target = self._target_resolver()
+                                if cur_target != sess.target_addr:
+                                    same_fam = (":" in cur_target[0]) == (":" in sess.target_addr[0])
+                                    if same_fam:
+                                        sess.target_addr = cur_target
+                            except (OSError, ValueError):
+                                pass
                         try:
                             sent = sess.upstream_sock.sendto(data, sess.target_addr)
+                            sess.last_active = now
                             with self._lock:
                                 self.bytes_out += sent
                         except OSError as exc:
@@ -474,8 +520,14 @@ class UdpIngressProxy:
                         if sess is None:
                             continue
                         try:
-                            resp_data, _src = u_sock.recvfrom(UDP_MAX_DATAGRAM)
+                            resp_data, src = u_sock.recvfrom(UDP_MAX_DATAGRAM)
                         except OSError:
+                            continue
+                        # Anti-spoofing guard: only accept responses from the session's actual target IP:port
+                        src_ip = str(src[0]).split("%", 1)[0]
+                        if (src_ip, int(src[1])) != (sess.target_addr[0], int(sess.target_addr[1])):
+                            with self._lock:
+                                self.dropped_packets += 1
                             continue
                         sess.last_active = now
                         try:
@@ -533,8 +585,12 @@ class IngressManager:
         self._errors: dict[tuple[str, int], str] = {}
 
     def _reserved_ports(self) -> set[int]:
+        extra = set(self._extra_reserved)
+        gw_ov = getattr(self.controller, "gateway_port_override", None)
+        if gw_ov and int(gw_ov) > 0:
+            extra.add(int(gw_ov))
         with self.controller.config_lock:
-            return reserved_cluster_ports(self.controller.config, extra_reserved=self._extra_reserved)
+            return reserved_cluster_ports(self.controller.config, extra_reserved=extra)
 
     def _validate_route_against_cluster(self, route: IngressRouteConfig) -> str:
         reserved = self._reserved_ports()
@@ -542,7 +598,25 @@ class IngressManager:
             raise ValueError(
                 f"Port {route.listen_port} is reserved by PhoneCluster control services (reserved: {sorted(reserved)})"
             )
-        _node, target_ip = resolve_registered_target(self.controller, route.target_node)
+        node, target_ip = resolve_registered_target(self.controller, route.target_node)
+        # Prevent control-plane SSRF pivot: never forward LAN Ingress directly onto a node's Worker API or SSH port
+        node_control_ports = {
+            p
+            for p in (
+                int(node.worker_port),
+                int(node.usb_worker_port),
+                int(node.wifi_worker_port),
+                int(node.ssh_port),
+                int(node.usb_ssh_port),
+                int(node.adb.remote_worker_port) if node.adb is not None else 0,
+                int(node.adb.remote_ssh_port) if node.adb is not None else 0,
+            )
+            if p > 0
+        }
+        if int(route.target_port) in node_control_ports:
+            raise ValueError(
+                f"Ingress target_port {route.target_port} on node '{node.id}' targets a protected PhoneCluster control/SSH port"
+            )
         return target_ip
 
     def _start_proxy_locked(self, route: IngressRouteConfig) -> TcpIngressProxy | UdpIngressProxy:
@@ -596,30 +670,43 @@ class IngressManager:
         *,
         start_listener: bool = True,
         save_fn: Callable[[], None] | None = None,
+        replace_for_app: bool = False,
     ) -> dict[str, Any]:
         """Validate, start, and register a dynamic TCP or UDP ingress route."""
         target_ip = self._validate_route_against_cluster(route)
         key = (route.proto, int(route.listen_port))
         with self._lock:
-            if key in self._proxies:
-                raise ValueError(f"Ingress route {route.proto.upper()}:{route.listen_port} is already exposed")
+            existing_proxy = self._proxies.get(key)
             with self.controller.config_lock:
-                prev_routes = list(self.controller.config.ingress_routes)
-                if any((r.proto, r.listen_port) == key for r in prev_routes):
-                    raise ValueError(f"Ingress route {route.proto.upper()}:{route.listen_port} is already configured")
-                if len(prev_routes) >= 64:
+                existing_cfg = [r for r in self.controller.config.ingress_routes if (r.proto, r.listen_port) == key]
+                can_replace = (
+                    replace_for_app
+                    and bool(route.app_name)
+                    and all(r.app_name == route.app_name for r in existing_cfg)
+                )
+                if (existing_proxy is not None or existing_cfg) and not can_replace:
+                    raise ValueError(f"Ingress route {route.proto.upper()}:{route.listen_port} is already exposed")
+                if not existing_cfg and len(self.controller.config.ingress_routes) >= 64:
                     raise ValueError("Maximum number of ingress routes (64) reached")
+            old_proxy = self._proxies.pop(key, None) if existing_proxy is not None else None
+            if old_proxy is not None:
+                old_proxy.stop()
             proxy: TcpIngressProxy | UdpIngressProxy | None = None
             if start_listener and route.enabled:
                 proxy = self._start_proxy_locked(route)
             try:
                 with self.controller.config_lock:
-                    self.controller.config.ingress_routes.append(route)
-                    if save_fn is not None:
-                        save_fn()
+                    prev_routes = list(self.controller.config.ingress_routes)
+                    self.controller.config.ingress_routes = [
+                        r for r in prev_routes if (r.proto, r.listen_port) != key
+                    ] + [route]
+                    try:
+                        if save_fn is not None:
+                            save_fn()
+                    except Exception:
+                        self.controller.config.ingress_routes = prev_routes
+                        raise
             except Exception:
-                with self.controller.config_lock:
-                    self.controller.config.ingress_routes = prev_routes
                 if proxy is not None:
                     self._proxies.pop(key, None)
                     proxy.stop()

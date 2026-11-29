@@ -28,8 +28,8 @@
     "tier2_debian": {
       "apt": ["curl", "ca-certificates"],
       "workdir": "/srv/phonecluster/go2rtc-camera-hub",
-      "install_cmd": "mkdir -p /srv/phonecluster/go2rtc-camera-hub && test -x /srv/phonecluster/go2rtc-camera-hub/go2rtc || (curl -fsSL https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_linux_arm64 -o /srv/phonecluster/go2rtc-camera-hub/go2rtc && chmod 755 /srv/phonecluster/go2rtc-camera-hub/go2rtc)",
-      "start_cmd": "/srv/phonecluster/go2rtc-camera-hub/go2rtc -config /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml"
+      "install_cmd": "mkdir -p /srv/phonecluster/go2rtc-camera-hub && (test -f /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml || printf 'streams: {}\\n' > /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml) && (test -x /srv/phonecluster/go2rtc-camera-hub/go2rtc || (curl -fsSL https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_linux_arm64 -o /srv/phonecluster/go2rtc-camera-hub/go2rtc && chmod 755 /srv/phonecluster/go2rtc-camera-hub/go2rtc))",
+      "start_cmd": "(test -f /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml || printf 'streams: {}\\n' > /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml) && exec /srv/phonecluster/go2rtc-camera-hub/go2rtc -config /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml"
     }
   }
 }

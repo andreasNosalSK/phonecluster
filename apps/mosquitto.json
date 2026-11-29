@@ -23,19 +23,25 @@
       "image": "eclipse-mosquitto:2",
       "network_mode": "bridge",
       "mounts": [
+        { "subpath": "config", "container": "/mosquitto/config" },
         { "subpath": "data", "container": "/mosquitto/data" },
         { "subpath": "log", "container": "/mosquitto/log" }
+      ],
+      "command": [
+        "sh",
+        "-c",
+        "mkdir -p /mosquitto/config /mosquitto/data /mosquitto/log && ([ -f /mosquitto/config/mosquitto.conf ] || printf 'listener 1883 0.0.0.0\\nallow_anonymous true\\npersistence true\\npersistence_location /mosquitto/data/\\n' > /mosquitto/config/mosquitto.conf) && exec mosquitto -c /mosquitto/config/mosquitto.conf"
       ],
       "env": {}
     },
     "tier2_debian": {
       "apt": ["mosquitto"],
       "workdir": "/srv/phonecluster/mosquitto",
-      "start_cmd": "mosquitto -p 1883 -v"
+      "start_cmd": "([ -f /srv/phonecluster/mosquitto/mosquitto.conf ] || printf 'listener 1883 0.0.0.0\\nallow_anonymous true\\n' > /srv/phonecluster/mosquitto/mosquitto.conf) && exec mosquitto -c /srv/phonecluster/mosquitto/mosquitto.conf -v"
     },
     "tier1_termux": {
       "pkg": ["mosquitto"],
-      "start_cmd": "mosquitto -p 1883 -v"
+      "start_cmd": "([ -f ./mosquitto.conf ] || printf 'listener 1883 0.0.0.0\\nallow_anonymous true\\n' > ./mosquitto.conf) && exec mosquitto -c ./mosquitto.conf -v"
     }
   }
 }

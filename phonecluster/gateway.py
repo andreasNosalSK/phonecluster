@@ -133,6 +133,9 @@ GATEWAY_PRESETS: dict[str, dict[str, Any]] = {
             "deb.debian.org",
             "security.debian.org",
             "ftp.debian.org",
+            "registry.npmjs.org",
+            "packages.ros.org",
+            "ports.ubuntu.com",
         ],
     },
     "pypi": {
@@ -152,6 +155,10 @@ GATEWAY_PRESETS: dict[str, dict[str, Any]] = {
             "index.docker.io",
             "hub.docker.com",
             "ghcr.io",
+            "pkg-containers.githubusercontent.com",
+            "lscr.io",
+            "quay.io",
+            "cdn.quay.io",
         ],
     },
     "snap": {
@@ -188,6 +195,9 @@ GATEWAY_PRESETS: dict[str, dict[str, Any]] = {
             "*.open-vsx.org",
             "content.luanti.org",
             "api.github.com",
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
         ],
     },
     "ghcr_codeberg": {
@@ -204,6 +214,8 @@ GATEWAY_PRESETS: dict[str, dict[str, Any]] = {
             "pypi.org",
             "files.pythonhosted.org",
             "huggingface.co",
+            "cdn-lfs.huggingface.co",
+            "*.hf.co",
         ],
     },
 }

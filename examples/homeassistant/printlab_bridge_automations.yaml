@@ -20,6 +20,13 @@ input_text:
     initial: "PLA"
     max: 64
 
+  # Optional: paste the HA User ID of the dedicated Long-Lived Access Token account used by
+  # PhoneCluster so PhoneCluster's own fan service calls never self-trigger manual override yield.
+  printlab_phonecluster_user_id:
+    name: "PhoneCluster Service Account HA User ID"
+    initial: ""
+    max: 64
+
 input_boolean:
   printlab_auto_sync_enabled:
     name: "PhoneCluster Print-Lab Sync Enabled"
@@ -36,35 +43,35 @@ input_select:
 
 rest_command:
   phonecluster_push_fleet:
-    url: "{{ states('input_text.printlab_air_hub_url') }}/api/fleet"
+    url: "{{ states('input_text.printlab_air_hub_url') | trim | regex_replace('/+$', '') }}/api/fleet"
     method: POST
     content_type: "application/json"
     payload: >-
       {
-        "online_count": {{ online_count | int }},
-        "printing_count": {{ printing_count | int }},
-        "paused_or_failed": {{ paused_or_failed | int }},
+        "online_count": {{ online_count | int(0) }},
+        "printing_count": {{ printing_count | int(0) }},
+        "paused_or_failed": {{ paused_or_failed | int(0) }},
         "active_materials": {{ active_materials | to_json }}
       }
 
   phonecluster_manual_override:
-    url: "{{ states('input_text.printlab_air_hub_url') }}/api/override"
+    url: "{{ states('input_text.printlab_air_hub_url') | trim | regex_replace('/+$', '') }}/api/override"
     method: POST
     content_type: "application/json"
     payload: >-
       {
-        "target_pct": {{ target_pct | int }},
-        "minutes": {{ minutes | default(20) | int }},
+        "target_pct": {{ target_pct | int(0) }},
+        "minutes": {{ minutes | default(20) | int(20) }},
         "source": "homeassistant"
       }
 
   phonecluster_push_occupancy:
-    url: "{{ states('input_text.printlab_air_hub_url') }}/api/occupancy"
+    url: "{{ states('input_text.printlab_air_hub_url') | trim | regex_replace('/+$', '') }}/api/occupancy"
     method: POST
     content_type: "application/json"
     payload: >-
       {
-        "occupancy": "{{ occupancy }}"
+        "occupancy": {{ occupancy | to_json }}
       }
 
 automation:
@@ -93,7 +100,7 @@ automation:
           paused_or_failed: "{{ printers | select('in', ['pause', 'paused', 'failed', 'error']) | list | count }}"
           active_materials: >-
             {{ states('input_text.printlab_active_materials').split(',')
-               | map('trim') | reject('eq', '') | list }}
+               | map('trim') | reject('in', ['', 'unknown', 'unavailable']) | list }}
       - service: rest_command.phonecluster_push_fleet
         data:
           online_count: "{{ online_count }}"
@@ -102,7 +109,8 @@ automation:
           active_materials: "{{ active_materials }}"
 
   # 2) Prevent competing fan loops: when a human manually changes a Tuya/HA fan or purifier
-  #    in the HA UI (non-empty user_id), notify PhoneCluster to yield auto-control for 20 min.
+  #    in the HA UI (non-empty user_id, excluding PhoneCluster's own service user_id),
+  #    notify PhoneCluster to yield auto-control for 20 min.
   - id: phonecluster_yield_on_manual_ha_fan_change
     alias: "PhoneCluster: Yield 20m Override on Manual HA/Tuya Fan Change"
     mode: queued
@@ -113,17 +121,29 @@ automation:
           - fan.printlab_purifier
           - fan.printlab_exhaust
         attribute: percentage
+      - platform: state
+        entity_id:
+          - fan.printlab_purifier
+          - fan.printlab_exhaust
+        to:
+          - "on"
+          - "off"
     condition:
       - condition: state
         entity_id: input_boolean.printlab_auto_sync_enabled
         state: "on"
-      # Only trigger when triggered by a human user in HA (ignores PhoneCluster's own API calls!)
+      # Trigger ONLY for human HA user actions (ignores automations & PhoneCluster's service user_id)
       - condition: template
-        value_template: "{{ trigger.to_state.context.user_id is not none }}"
+        value_template: >-
+          {% set pc_uid = states('input_text.printlab_phonecluster_user_id') | trim %}
+          {{ trigger.to_state.context.user_id is not none
+             and (pc_uid == '' or trigger.to_state.context.user_id != pc_uid) }}
     action:
       - service: rest_command.phonecluster_manual_override
         data:
-          target_pct: "{{ state_attr(trigger.entity_id, 'percentage') | int(0) }}"
+          target_pct: >-
+            {{ 0 if is_state(trigger.entity_id, 'off')
+               else (state_attr(trigger.entity_id, 'percentage') | int(0)) }}
           minutes: 20
 
   # 3) Forward room occupancy to PhoneCluster (hard-blocks open UV-C/ozone sanitizers if occupied)

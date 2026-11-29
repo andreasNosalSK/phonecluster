@@ -855,6 +855,38 @@ class IngressRouteConfig:
     idle_timeout_sec: float = 60.0
     enabled: bool = True
 
+    def __post_init__(self) -> None:
+        if isinstance(self.listen_port, bool) or not isinstance(self.listen_port, int) or not (1 <= self.listen_port <= 65535):
+            raise ValueError(f"ingress.listen_port must be 1..65535 (got {self.listen_port!r})")
+        if isinstance(self.target_port, bool) or not isinstance(self.target_port, int) or not (1 <= self.target_port <= 65535):
+            raise ValueError(f"ingress.target_port must be 1..65535 (got {self.target_port!r})")
+        if not isinstance(self.proto, str):
+            raise ValueError("ingress.proto must be 'tcp' or 'udp'")
+        self.proto = self.proto.strip().lower()
+        if self.proto not in {"tcp", "udp"}:
+            raise ValueError(f"ingress.proto must be 'tcp' or 'udp' (got '{self.proto}')")
+        if not isinstance(self.target_node, str) or not self.target_node.strip():
+            raise ValueError("ingress.target_node must be a non-empty node id")
+        self.target_node = validate_node_id(self.target_node)
+        if not isinstance(self.bind_host, str):
+            raise ValueError("ingress.bind_host must be a string")
+        self.bind_host = validate_host(self.bind_host) if self.bind_host.strip() else "0.0.0.0"
+        if not isinstance(self.app_name, str):
+            raise ValueError("ingress.app_name must be a string")
+        self.app_name = validate_app_name(self.app_name) if self.app_name.strip() else ""
+        if isinstance(self.max_connections, bool) or not isinstance(self.max_connections, int) or not (1 <= self.max_connections <= 1024):
+            raise ValueError("ingress.max_connections must be between 1 and 1024")
+        if isinstance(self.max_sessions, bool) or not isinstance(self.max_sessions, int) or not (1 <= self.max_sessions <= 2048):
+            raise ValueError("ingress.max_sessions must be between 1 and 2048")
+        if isinstance(self.idle_timeout_sec, bool) or not isinstance(self.idle_timeout_sec, (int, float)):
+            raise ValueError("ingress.idle_timeout_sec must be numeric")
+        idle_f = float(self.idle_timeout_sec)
+        if not math.isfinite(idle_f) or not (5.0 <= idle_f <= 3600.0):
+            raise ValueError("ingress.idle_timeout_sec must be between 5.0 and 3600.0")
+        self.idle_timeout_sec = idle_f
+        if not isinstance(self.enabled, bool):
+            raise ValueError("ingress.enabled must be a boolean")
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "IngressRouteConfig":
         if not isinstance(data, dict):

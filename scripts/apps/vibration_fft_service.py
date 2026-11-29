@@ -58,34 +58,56 @@ def _fft_radix2(buf: list[complex]) -> list[complex]:
     return a
 
 
-def compute_rfft_magnitude(samples: list[float], sample_rate_hz: float) -> tuple[list[float], list[float]]:
+def _as_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a number, not bool")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be a finite number")
+    return f
+
+
+def _next_pow2(n: int) -> int:
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
+def compute_rfft_magnitude(
+    samples: list[float],
+    sample_rate_hz: float,
+    *,
+    n_fft: int | None = None,
+) -> tuple[list[float], list[float]]:
     """Compute one-sided magnitude spectrum `(freqs_hz, mags)` with DC removal & Hann window."""
     if len(samples) < 8:
         raise ValueError("Need at least 8 samples for FFT analysis")
     n_orig = min(len(samples), MAX_SAMPLES)
-    vals = [float(v) for v in samples[:n_orig]]
+    vals = [_as_finite_float(v, "sample") for v in samples[:n_orig]]
     mean_v = sum(vals) / n_orig
     windowed = [
         (vals[i] - mean_v) * (0.5 - 0.5 * math.cos(2.0 * math.pi * i / max(1, n_orig - 1)))
         for i in range(n_orig)
     ]
-    n_fft = 1
-    while n_fft < n_orig:
-        n_fft <<= 1
+    min_fft = _next_pow2(n_orig)
+    fft_len = _next_pow2(max(min_fft, int(n_fft))) if n_fft is not None else min_fft
+    if fft_len > MAX_SAMPLES * 2:
+        fft_len = MAX_SAMPLES * 2
 
     try:
         import numpy as np  # type: ignore[import-not-found]
 
-        spec = np.fft.rfft(np.array(windowed, dtype=np.float64), n=n_fft)
+        spec = np.fft.rfft(np.array(windowed, dtype=np.float64), n=fft_len)
         mags = (np.abs(spec) * (2.0 / n_orig)).tolist()
-        freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate_hz).tolist()
+        freqs = np.fft.rfftfreq(fft_len, d=1.0 / sample_rate_hz).tolist()
         return [round(float(f), 3) for f in freqs], [round(float(m), 6) for m in mags]
     except Exception:
-        padded = [complex(v, 0.0) for v in windowed] + [0.0j] * (n_fft - n_orig)
+        padded = [complex(v, 0.0) for v in windowed] + [0.0j] * (fft_len - n_orig)
         spec_c = _fft_radix2(padded)
-        half = n_fft // 2 + 1
+        half = fft_len // 2 + 1
         scale = 2.0 / n_orig
-        freqs = [round(i * sample_rate_hz / n_fft, 3) for i in range(half)]
+        freqs = [round(i * sample_rate_hz / fft_len, 3) for i in range(half)]
         mags = [round(abs(spec_c[i]) * scale, 6) for i in range(half)]
         return freqs, mags
 
@@ -105,8 +127,11 @@ def find_top_peaks(freqs: list[float], mags: list[float], *, top_k: int = 5, min
 def analyze_vibration_burst(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Payload must be a JSON object")
-    sr = float(payload.get("sample_rate_hz") or 0.0)
-    if not math.isfinite(sr) or sr < 10.0 or sr > 100000.0:
+    raw_sr = payload.get("sample_rate_hz")
+    if raw_sr is None:
+        raise ValueError("sample_rate_hz is required (between 10 and 100000)")
+    sr = _as_finite_float(raw_sr, "sample_rate_hz")
+    if sr < 10.0 or sr > 100000.0:
         raise ValueError("sample_rate_hz must be between 10 and 100000")
 
     axes: dict[str, list[float]] = {}
@@ -117,23 +142,24 @@ def analyze_vibration_burst(payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"Axis '{axis}' must be an array of at least 8 numbers")
             if len(raw) > MAX_SAMPLES:
                 raise ValueError(f"Axis '{axis}' exceeds {MAX_SAMPLES} samples")
-            axes[axis] = [float(v) for v in raw]
+            axes[axis] = [_as_finite_float(v, f"axis '{axis}' sample") for v in raw]
     if not axes:
         raise ValueError("Provide at least one axis array ('x', 'y', or 'z')")
 
+    # Use a shared power-of-2 FFT grid across all provided axes so frequency bins align exactly
+    shared_n_fft = _next_pow2(max(len(d) for d in axes.values()))
     per_axis: dict[str, Any] = {}
     combined_freqs: list[float] = []
     combined_mags: list[float] = []
     for axis, data in axes.items():
-        freqs, mags = compute_rfft_magnitude(data, sr)
+        freqs, mags = compute_rfft_magnitude(data, sr, n_fft=shared_n_fft)
         peaks = find_top_peaks(freqs, mags, top_k=5)
         per_axis[axis] = {"peaks": peaks, "dominant_hz": peaks[0]["freq_hz"] if peaks else 0.0}
         if not combined_freqs:
             combined_freqs = freqs
             combined_mags = [m * m for m in mags]
         else:
-            n_min = min(len(combined_mags), len(mags))
-            for i in range(n_min):
+            for i in range(len(combined_mags)):
                 combined_mags[i] += mags[i] * mags[i]
     combined_mags = [round(math.sqrt(v), 6) for v in combined_mags]
     top_peaks = find_top_peaks(combined_freqs, combined_mags, top_k=5)
@@ -221,8 +247,21 @@ class VibrationAnalyzerState:
         )
 
 
+class _HardenedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
 def make_handler(state: VibrationAnalyzerState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.request.settimeout(10.0)
+            except OSError:
+                pass
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -234,35 +273,45 @@ def make_handler(state: VibrationAnalyzerState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_json(self, code: int, data: Any) -> None:
+            self._send(code, "application/json", json.dumps(data, allow_nan=False).encode("utf-8"))
+
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path == "/":
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", state.render_html().encode("utf-8"))
             elif path == "/api/latest":
-                self._send(HTTPStatus.OK, "application/json", json.dumps(state.get_latest()).encode("utf-8"))
+                self._send_json(HTTPStatus.OK, state.get_latest())
             else:
-                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path != "/api/ingest":
-                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
                 return
-            if clen <= 0 or clen > MAX_BODY_BYTES:
-                self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 2 MB"}')
+            if clen <= 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty request body"})
+                return
+            if clen > MAX_BODY_BYTES:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload exceeds 2 MB"})
+                return
+            raw = self.rfile.read(clen)
+            if len(raw) != clen:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated request body"})
                 return
             try:
-                obj = json.loads(self.rfile.read(clen).decode("utf-8"))
+                obj = json.loads(raw.decode("utf-8"))
                 res = state.update(obj)
-            except (ValueError, json.JSONDecodeError) as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+            except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
-            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+            self._send_json(HTTPStatus.OK, res)
 
     return Handler
 
@@ -270,7 +319,7 @@ def make_handler(state: VibrationAnalyzerState) -> type[BaseHTTPRequestHandler]:
 def main() -> None:
     port = int(os.environ.get("PORT", "8184"))
     state = VibrationAnalyzerState()
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(state))
+    srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(state))
     print(f"vibration_fft_service listening on 0.0.0.0:{port}", flush=True)
     try:
         srv.serve_forever()
