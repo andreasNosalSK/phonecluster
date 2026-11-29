@@ -7408,7 +7408,7 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
 
         install_sh = (repo / "install.sh").read_text(encoding="utf-8")
         self.assertLess(
-            install_sh.index('git -C "${INSTALL_DIR}" pull --ff-only'),
+            install_sh.index("if ! pc_checkout_release existing; then"),
             install_sh.index('elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then'),
         )
 

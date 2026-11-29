@@ -60,6 +60,7 @@ from .pairing import (
 )
 from .telemetry import detect_os_environment, is_ubuntu_touch_os
 from .tui import run_top_tui
+from .updater import UpdateError, env_flag, update_checkout
 from .usbhub import (
     DEFAULT_ADB_SSH_BASE_PORT,
     DEFAULT_ADB_WORKER_BASE_PORT,
@@ -2051,11 +2052,18 @@ def _cmd_update(args: argparse.Namespace) -> int:
     if not (REPO_ROOT / ".git").exists() or not (REPO_ROOT / "install.sh").is_file():
         print("Use the package manager that installed PhoneCluster to update it, then run pc sync.", file=sys.stderr)
         return 2
+    ref = args.ref if args.ref is not None else os.environ.get("PHONECLUSTER_REF", "")
+    require_signed = args.require_signed or env_flag("PHONECLUSTER_REQUIRE_SIGNED")
     print(f"Updating PhoneCluster in {REPO_ROOT}...")
-    rc = subprocess.call(["git", "-C", str(REPO_ROOT), "pull", "--ff-only"])
-    if rc != 0:
-        return rc
-    if args.sync:
+    try:
+        update_checkout(REPO_ROOT, ref or None, require_signed=require_signed, dry_run=args.dry_run)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except UpdateError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.sync and not args.dry_run:
         cfg_path = resolve_config_path(args.config).resolve()
         if not cfg_path.exists():
             print(f"Warning: --sync skipped because config file does not exist: {cfg_path}", file=sys.stderr)
@@ -2794,7 +2802,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--dry-run", action="store_true", help="Preview selected nodes without SSH or key setup")
     p_sync.set_defaults(func=_cmd_sync)
 
-    p_upd = sub.add_parser("update", help="Pull latest PhoneCluster updates from GitHub")
+    p_upd = sub.add_parser("update", help="Update to the newest verified PhoneCluster release from GitHub")
+    p_upd.add_argument(
+        "--ref",
+        default=None,
+        help="Tag, commit or origin branch to check out (default: $PHONECLUSTER_REF, else the newest "
+        "vX.Y.Z release tag, or main with a warning while no release exists)",
+    )
+    p_upd.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="Refuse refs without a verified git signature (also PHONECLUSTER_REQUIRE_SIGNED=1)",
+    )
+    p_upd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Fetch and verify, print the incoming commits, but do not switch",
+    )
     p_upd.add_argument("--sync", action="store_true", help="Also sync the update to all worker phones")
     p_upd.set_defaults(func=_cmd_update)
 
