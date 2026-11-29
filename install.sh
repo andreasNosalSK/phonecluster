@@ -148,9 +148,9 @@ echo
 
 # 1. Install OS packages cleanly
 if [[ "${IS_TERMUX}" -eq 1 ]]; then
-  echo "[1/4] Installing Termux packages (openssh, termux-api, python, jq, tmux, git)..."
+  echo "[1/4] Installing Termux packages (openssh, termux-api, python, jq, tmux, git, openssl-tool)..."
   DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confold"
-  DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" openssh termux-api python jq tmux git
+  DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" openssh termux-api python jq tmux git openssl-tool
   if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
     echo "[1b/4] Installing native ARM64 compute & compiler tools..."
     DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" clang cmake make distcc openmpi htop

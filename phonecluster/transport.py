@@ -22,22 +22,21 @@ import socket
 import threading
 import time
 import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .auth import build_direct_opener, read_json_object_bounded
+from .auth import read_json_object_bounded
 from .config import (
     VALID_TRANSPORT_MODES,
     NodeConfig,
     TransportConfig,
-    format_host_port,
     normalize_host,
 )
+from .workertls import build_worker_opener, worker_base_url, worker_request
 
 LOG = logging.getLogger("phonecluster.transport")
 
-_DIRECT_OPENER = build_direct_opener()
+_DIRECT_OPENER = build_worker_opener()  # Pinned TLS per node; same opener as MasterController
 _MAX_PROBE_RESP_BYTES = 256 * 1024
 _MAX_EVENT_HISTORY = 120
 
@@ -441,11 +440,14 @@ class TransportManager:
         port: int,
         timeout_sec: float,
     ) -> tuple[bool, float, str]:
-        """Verify worker reachability & node_id identity via authenticated `GET /health` on `(host, port)`."""
+        """Verify worker reachability & node_id identity via authenticated `GET /health` on `(host, port)`.
+
+        Uses the node's pinned TLS certificate, so a plane whose endpoint presents another certificate
+        counts as down and failover moves control to the other plane.
+        """
         t0 = time.monotonic()
-        url = f"http://{format_host_port(host, port)}/health"
         headers = self.controller._headers_for(node, "GET", "/health")
-        req = urllib.request.Request(url, headers=headers, method="GET")
+        req = worker_request(node, host, port, "/health", headers=headers, method="GET")
         try:
             with _DIRECT_OPENER.open(req, timeout=max(0.2, float(timeout_sec))) as resp:
                 data = read_json_object_bounded(resp, _MAX_PROBE_RESP_BYTES, deadline_sec=max(0.5, float(timeout_sec)))
@@ -629,8 +631,9 @@ class TransportManager:
         return node.host, node.worker_port, ("usb" if node.is_usb_primary() else "wifi")
 
     def control_base_url(self, node: NodeConfig) -> str:
+        """Base URL of the active control plane (`https://` for pinned nodes)."""
         host, port, _ = self.control_endpoint(node)
-        return f"http://{format_host_port(host, port)}"
+        return worker_base_url(node, host, port)
 
     def control_ssh_endpoint(self, node: NodeConfig, plane_override: str = "auto") -> tuple[str, int, str]:
         """Return `(host, ssh_port, plane)` for interactive SSH / SCP management."""

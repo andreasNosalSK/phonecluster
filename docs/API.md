@@ -1,13 +1,21 @@
 # REST & Discovery API Reference
 
-All HTTP payloads are UTF-8 JSON. Mutating and worker endpoints require:
+All HTTP payloads are UTF-8 JSON. Master dashboard endpoints marked *Bearer* require:
 ```http
 Authorization: Bearer <auth_token>
 ```
+Worker endpoints use pinned TLS and signed requests; see [Transport and authentication](#transport-and-authentication).
 
 ---
 
-## 1. Worker Agent API (Default Port `8765`)
+## 1. Worker Agent API (Default Port `8765`, pinned TLS)
+
+### Transport and authentication
+- **TLS with certificate pinning.** Each worker serves a self-signed certificate that it creates with the `openssl` command on first start (`~/.phonecluster/tls/`). Clients verify it by the SHA-256 fingerprint of the certificate (DER), stored per node as `tls_fingerprint` in the Master's `cluster.json`. There is no CA and no hostname check, so the same pin works for Wi-Fi, RNDIS USB, and ADB-forwarded `127.0.0.1` endpoints. The Master checks the pin before sending any request bytes and refuses a mismatch. TLS 1.2 is the minimum.
+- **Plain HTTP during migration.** The same port also answers plain HTTP (the worker looks at the first byte of each connection) until `network.require_worker_tls` is on; then plain-HTTP clients get `426 Upgrade Required` with a JSON `error`. The Master itself uses plain HTTP only for nodes with `legacy_http: true` and for endpoints on its own machine (loopback or its own addresses, never ADB forwards).
+- **Request signing on top of TLS.** The Master sends `Authorization: PC-HMAC-SHA256 ts=<unix seconds>,nonce=<16-64 hex>,sig=<hex>`, where `sig = HMAC-SHA256(node_token, "PC-V1|<METHOD>|<path>|<ts>|<nonce>|<sha256(body) hex>")`. Workers allow 60 s of clock skew and accept each nonce once. A legacy `Authorization: Bearer <node_token>` is accepted unless `network.require_signed_requests` is on.
+- **Checking a worker by hand.** The fingerprint from `openssl s_client -connect 192.168.1.202:8765 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256` must match `pc tls status` on the Master and `pc tls show` on the phone.
+- **Config fields.** Per node: `tls_fingerprint` (64 hex digits; the `AB:CD:...` form is accepted on input) and `legacy_http` (boolean, default `false`). Cluster-wide: `network.require_worker_tls` (boolean, default `false`).
 
 ### `GET /health` *(Auth required)*
 Returns live node telemetry, thermal/RAM readiness, active jobs, and detected local services.
@@ -29,9 +37,15 @@ Returns live node telemetry, thermal/RAM readiness, active jobs, and detected lo
   "active_jobs": 0,
   "max_concurrency": 2,
   "tools": {"python3": true, "distccd": true},
-  "services": {"sshd_8022": true, "distccd_3632": true, "llama_rpc_50052": false}
+  "services": {"sshd_8022": true, "distccd_3632": true, "llama_rpc_50052": false},
+  "tls": {
+    "enabled": true,
+    "fingerprint_sha256": "79fe7fc9ed2d2cdc70924ff2caf76e613eb94cef7a8965d1c20e1470cf11c083",
+    "plain_http_allowed": true
+  }
 }
 ```
+`tls` is informational. The Master trusts only its pinned fingerprint, never this field.
 
 ### `GET /jobs` *(Auth required)*
 Returns `{"active": [...], "recent": [...]}` for jobs on this phone.
@@ -77,6 +91,23 @@ Controls a deployed supervised service:
 
 ### `GET /services/<name>/logs?tail=200` *(Auth required)*
 Returns bounded rolling service logs (hard-capped at 1000 lines / 256 KB).
+
+### `POST /config` *(Auth required)*
+Live policy push from the Master (`pc push-config`). Every field is optional:
+```json
+{
+  "target_node_id": "node1",
+  "max_concurrency": 2,
+  "safety": {"max_temp_c": 40.0, "resume_temp_c": 37.0},
+  "network": {
+    "enforce_worker_source_ip": false,
+    "require_signed_requests": false,
+    "require_worker_tls": true,
+    "allowed_master_ips": ["192.168.1.201"]
+  }
+}
+```
+The response confirms `node_id`, `updated`, and `persisted`, plus the effective `require_worker_tls`. A worker that serves no TLS certificate keeps accepting plain HTTP, reports `"require_worker_tls": false`, and adds a `tls_warning`.
 
 ### `POST /config/thermal` *(Auth required)*
 Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_running_at_c`) with enforced hysteresis (`resume_temp_c <= block_temp_c - 1.0`, `block_temp_c <= pause_running_at_c <= 95.0`), persists across restarts in `~/.phonecluster/thermal.json`, and immediately applies to the active thermal auto-pause monitor.
@@ -126,7 +157,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `POST /api/transport/probe` | Bearer | Actively probe both USB & Wi-Fi planes across all nodes (or one `node_id`) |
 | `POST /api/transport/failover` | Bearer | Pin a dual-plane node (`node_id`, `plane`: `usb`/`wifi`/`auto`) or trigger immediate recovery (`action: "recover"`) |
 | `GET /api/pair/hello` | Open Window | Public DH hello (`dh_pub`, `salt`, `session_id`, `fingerprint`) ONLY while a pairing window is open (`403` when closed) |
-| `POST /api/pair/complete` | Open Window | Completes 2048-bit DH + PIN mutual-proof handshake and returns Encrypt-then-MAC enrollment bundle (5-attempt lockout) |
+| `POST /api/pair/complete` | Open Window | Completes 2048-bit DH + PIN mutual-proof handshake and returns Encrypt-then-MAC enrollment bundle (5-attempt lockout). `metadata.tls_fingerprint` (covered by `client_proof`) becomes the node's pinned worker certificate; the bundle echoes it back |
 | `GET /api/pair/status` | Bearer | Returns active pairing window PIN, fingerprint, countdown, attempts left, and recently paired nodes |
 | `POST /api/pair/open` | Bearer | Opens a temporary pairing window (`ttl_sec`, `max_devices`) and starts the temporary UDP `8766` pairing beacon |
 | `POST /api/pair/close` | Bearer | Immediately closes any active pairing window and stops the UDP beacon |
@@ -171,3 +202,17 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
   }
   ```
 - **Security:** `auth_token` is never sent over UDP.
+
+---
+
+## 4. Worker TLS Helper (`python3 -m phonecluster.workertls`)
+
+A stdlib-only helper that `pc sync` runs on phones over SSH. It does not load the full CLI.
+
+| Command | Output |
+| :--- | :--- |
+| `ensure [--node-id ID] [--tls-dir DIR]` | Creates the worker certificate if missing (needs `openssl`) and prints one JSON line: `{"available": true, "fingerprint": "<64 hex>", "created": false, "cert_path": "..."}`, or `{"available": false, "error": "..."}`. Always exits `0`. |
+| `show [--tls-dir DIR]` | Prints the fingerprint as `AB:CD:...`; exits `1` if there is no certificate yet. |
+| `record --config PATH --node-id ID --fingerprint FP` | On the Master: pins `FP` for `ID` in `cluster.json` and clears `legacy_http`. Prints `{"status": "pinned" \| "changed" \| "unchanged", "previous": "..."}`. |
+
+The same operations are available as `pc tls show`, `pc tls pin`, `pc tls status [--probe]`, `pc tls allow-http` / `deny-http`, and `pc tls require on|off`.

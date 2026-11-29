@@ -27,6 +27,31 @@ VALID_TRANSPORT_MODES: tuple[str, ...] = ("auto", "dual_plane", "usb_only", "wif
 APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_CHROOT_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*$")
+_TLS_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
+_TLS_FINGERPRINT_PREFIXES = ("sha256 fingerprint=", "sha256:", "sha256=")
+
+
+def validate_tls_fingerprint(raw: Any) -> str:
+    """Return a worker certificate's SHA-256 fingerprint as 64 lowercase hex digits ('' when unset).
+
+    Accepts the `AB:CD:...` form printed by `pc tls show` and `openssl x509 -fingerprint -sha256`,
+    with or without colons and an optional `sha256:` / `SHA256 Fingerprint=` prefix.
+    """
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("TLS fingerprint must be a string")
+    text = raw.strip().lower()
+    if not text:
+        return ""
+    for prefix in _TLS_FINGERPRINT_PREFIXES:
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    clean = text.replace(":", "").replace(" ", "")
+    if not _TLS_FINGERPRINT_RE.fullmatch(clean):
+        raise ValueError("TLS fingerprint must be a SHA-256 digest: 64 hex characters, colons optional")
+    return clean
 
 
 def validate_app_name(name: str) -> str:
@@ -350,6 +375,10 @@ class NodeConfig:
     usb_ssh_port: int = 0  # Optional USB SSH port override (0 = inherit ssh_port)
     chroot_path: str = ""  # Optional Tier 2 Debian 13 chroot directory (e.g. /data/local/linux/debian13)
     thermal_override: dict[str, float] = field(default_factory=dict)  # Optional per-node thermal thresholds
+    # Pinned SHA-256 of the worker's self-signed TLS certificate. Delivered by pairing or `pc sync`.
+    tls_fingerprint: str = ""
+    # Explicit migration fallback: plain HTTP to this node while no certificate is pinned.
+    legacy_http: bool = False
 
     def effective_thermal_policy(self, safety: "SafetyConfig") -> dict[str, float]:
         """Return effective `{block_temp_c, resume_temp_c, pause_running_at_c}` merging per-node override."""
@@ -365,12 +394,13 @@ class NodeConfig:
 
     @property
     def base_url(self) -> str:
-        return f"http://{format_host_port(self.host, self.worker_port)}"
+        return self.base_url_for(self.host)
 
     def base_url_for(self, host: str, port: int | None = None) -> str:
-        """Build a worker HTTP base URL for a specific plane host and port."""
+        """Build a worker base URL for a plane host and port (`https` once a certificate is pinned)."""
         eff_port = self.worker_port if port is None else int(port)
-        return f"http://{format_host_port(host, eff_port)}"
+        scheme = "https" if self.tls_fingerprint else "http"
+        return f"{scheme}://{format_host_port(host, eff_port)}"
 
     def is_usb_primary(self) -> bool:
         """Return True if this node's primary `host` represents a USB transport endpoint."""
@@ -519,6 +549,13 @@ class NodeConfig:
                     raw_th.get("pause_running_at_c", max(45.0, _parse_float_field(raw_th.get("block_temp_c", raw_th.get("max_temp_c")), 40.0, "block_temp_c"))),
                 )
                 thermal_override = pol
+        try:
+            tls_fingerprint = validate_tls_fingerprint(data.get("tls_fingerprint"))
+        except ValueError as exc:
+            raise ValueError(f"tls_fingerprint for node '{node_id}': {exc}") from exc
+        legacy_http = data.get("legacy_http", False)
+        if not isinstance(legacy_http, bool):
+            raise ValueError(f"legacy_http for node '{node_id}' must be true or false")
         return cls(
             id=node_id,
             host=host,
@@ -541,6 +578,8 @@ class NodeConfig:
             usb_ssh_port=usb_s_port,
             chroot_path=chroot_path,
             thermal_override=thermal_override,
+            tls_fingerprint=tls_fingerprint,
+            legacy_http=legacy_http,
         )
 
 
@@ -726,6 +765,7 @@ class NetworkHardeningConfig:
 
     enforce_worker_source_ip: bool = False  # Workers only accept HTTP :8765 from allowed_master_ips
     require_signed_requests: bool = False   # Workers reject legacy Bearer and accept ONLY HMAC-SHA256 signed requests
+    require_worker_tls: bool = False        # Workers refuse plain HTTP on :8765 (turn on once every node is pinned)
     allowed_master_ips: list[str] = field(default_factory=list)
     adguard_url: str = ""  # Optional custom AdGuard Home URL (e.g. http://192.168.1.200:3000)
     lan_subnet: str = ""   # Optional LAN CIDR for firewall generation (e.g. 192.168.1.0/24)
@@ -794,6 +834,7 @@ class NetworkHardeningConfig:
         return cls(
             enforce_worker_source_ip=bool(data.get("enforce_worker_source_ip", False)),
             require_signed_requests=bool(data.get("require_signed_requests", False)),
+            require_worker_tls=bool(data.get("require_worker_tls", False)),
             allowed_master_ips=ips,
             adguard_url=ag_url,
             lan_subnet=lan_sub,

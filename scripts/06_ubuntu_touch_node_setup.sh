@@ -93,6 +93,13 @@ if [[ "${BOOT_ONLY}" -eq 0 ]]; then
   elif command -v android-gadget-service >/dev/null 2>&1; then
     android-gadget-service enable ssh 2>/dev/null || true
   fi
+
+  # The worker creates its pinned TLS certificate with the openssl command (read-only rootfs: no apt install here)
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "  WARNING: openssl not found. This worker can only serve plain HTTP, which the Master refuses unless you"
+    echo "           allow it explicitly (pc tls allow-http <node-id>). Prefer a WireGuard/Tailscale overlay"
+    echo "           on this phone (see docs/SECURITY.md)."
+  fi
 fi
 
 # 2. Snap Docker confinement & group setup

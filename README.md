@@ -26,6 +26,7 @@ PhoneCluster gives you **one entry point** (Web UI + interactive terminal menu +
   - Cluster is **completely silent on UDP by default** — strangers on Wi-Fi cannot scan or sneak into your cluster.
   - Opening a temporary **2-minute Pairing Window** lets new phones auto-find your Master on Wi-Fi and join with a **6-digit PIN**, protected by **2048-bit Ephemeral Diffie-Hellman + PBKDF2-HMAC-SHA256 + Mutual Proof + Encrypt-then-MAC** (zero pip dependencies!).
   - Every paired phone gets its **own unique per-node 256-bit token** (least-privilege isolation), 5-attempt lockout, brute-force `429` rate limiting, and optional `pc dashboard --require-auth` lockdown for shared Wi-Fi.
+  - Master → worker commands, job output, and deploy env travel over **TLS pinned to each phone's own certificate** (created with `openssl` on first start, pinned by pairing or `pc sync`), with HMAC-signed requests on top. Plain HTTP is only an explicit per-node migration fallback; check with `pc tls status --probe` ([details](docs/SECURITY.md#8-encrypted-master-to-worker-control-api-pinned-tls)).
   - Catalog apps get **unique per-cluster logins** (Mosquitto MQTT, Redis, code-server, JupyterLab, Grafana, Postgres, Webtop, Tuya bridge) instead of anonymous access or shared default passwords — show them with `pc apps credentials <app>`. llama.cpp RPC workers bind `127.0.0.1` behind a guard that only admits cluster nodes ([details](docs/SECURITY.md#7-secure-by-default-app-services-generated-logins--guarded-ports)).
   - Also includes a PC USB Fleet Provisioner ([`scripts/setup_all_via_adb.sh`](scripts/setup_all_via_adb.sh)), One-Line Installer ([`install.sh`](install.sh)), Guided Setup Wizard (`pc wizard`), and Cluster Doctor (`pc doctor`).
 - **Optional Master Network Guard, Worker Hardening & Raspberry Pi / Native AdGuard Hub (`Tab 5`)**:
@@ -49,8 +50,8 @@ PhoneCluster gives you **one entry point** (Web UI + interactive terminal menu +
 ```mermaid
 flowchart LR
     User["Browser / SSH / PC"] --> Master["Master Phone (node0)<br/>Web Control Center :8080<br/>CLI / Parallel Scheduler<br/>Local Worker :8765"]
-    Master -- "HTTP + Bearer Token<br/>GET /health · POST /exec" --> W1["Worker Phone 1 (node1)<br/>Worker Agent :8765<br/>Thermal & Battery Guard"]
-    Master -- "HTTP + Bearer Token<br/>GET /health · POST /exec" --> W2["Worker Phone 2 (node2)<br/>Worker Agent :8765<br/>Thermal & Battery Guard"]
+    Master -- "Pinned TLS + HMAC-signed requests<br/>GET /health · POST /exec" --> W1["Worker Phone 1 (node1)<br/>Worker Agent :8765<br/>Thermal & Battery Guard"]
+    Master -- "Pinned TLS + HMAC-signed requests<br/>GET /health · POST /exec" --> W2["Worker Phone 2 (node2)<br/>Worker Agent :8765<br/>Thermal & Battery Guard"]
     Master -. "UDP :8766<br/>LAN Auto-Discovery" .- W1
     Master -. "UDP :8766<br/>LAN Auto-Discovery" .- W2
 ```
@@ -93,7 +94,8 @@ pc cancel node1 <job_id>              # Cancel a runaway job on any phone
 pc ssh node1                          # Instant SSH into a phone by node name
 pc copy model.gguf ~/models/          # Copy datasets/models to all worker phones via SCP
 pc token                              # Show unlock token for Web UI (`--rotate` to renew)
-pc sync                               # Sync code & scoped least-privilege configs to workers
+pc sync                               # Sync code & scoped least-privilege configs to workers (pins TLS certs)
+pc tls status --probe                 # Which phones use pinned TLS, legacy HTTP, or are not pinned yet
 pc update --sync                      # Pull latest updates from GitHub & push to workers
 pc doctor                             # Check SSH, security isolation, temps, 24/7 battery safety
 pc wizard                             # Guided interactive setup wizard
@@ -136,7 +138,7 @@ pc usb-hub setup --mode adb --write-config  # Or: sudo bash scripts/07_usb_hub_r
 
 ## Documentation
 
-- **[Security Architecture & Pairing Protocol](docs/SECURITY.md)** — Threat model, 2048-bit DH + PIN pairing, per-node token isolation, stealth LAN posture, and shared Wi-Fi lockdown.
+- **[Security Architecture & Pairing Protocol](docs/SECURITY.md)** — Threat model, 2048-bit DH + PIN pairing, per-node token isolation, pinned TLS for Master ↔ worker traffic, stealth LAN posture, and shared Wi-Fi lockdown.
 - **[Complete Step-by-Step Setup Guide](docs/SETUP_GUIDE.md)** — Android settings, ADB fleet setup, secure pairing, and troubleshooting.
 - **[Ubuntu Touch & Snap Docker Guide](docs/UBUNTU_TOUCH_DOCKER.md)** — Clustering two Ubuntu Touch (UBports) phones with Docker via Snap, read-only rootfs `systemd --user` services, `repowerd` wake-locks, and optional Docker Swarm.
 - **[USB 3.0 Hub Routing Guide (Zero Wi-Fi)](docs/USB_HUB_ROUTING.md)** — Connecting 2–6+ phones through one powered USB 3.0 hub via zero-root ADB Peer Mesh or Layer-3 `/30` RNDIS subnets (eliminating `10.15.19.82` / `192.168.42.x` collisions).

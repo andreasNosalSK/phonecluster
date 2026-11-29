@@ -26,6 +26,18 @@ from .telemetry import (
     read_battery_via_termux,
 )
 from .usbhub import detect_usb_hub_topology
+from .workertls import (
+    INSTALL_OPENSSL_HINT,
+    MODE_LEGACY_HTTP,
+    MODE_LOCAL_HTTP,
+    MODE_TLS,
+    MODE_UNPINNED,
+    TLSIdentityError,
+    find_openssl,
+    load_worker_identity,
+    node_transport_summary,
+    short_fingerprint,
+)
 
 
 @dataclass
@@ -39,6 +51,121 @@ class CheckResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _local_tls_check() -> CheckResult:
+    """Can a worker on this device serve pinned TLS? (openssl CLI + existing certificate)."""
+    try:
+        identity = load_worker_identity()
+    except TLSIdentityError as exc:
+        return CheckResult("Worker TLS Certificate", "fail", str(exc), "Move ~/.phonecluster/tls aside, restart the worker, then run `pc sync` on the Master.")
+    if identity is not None:
+        return CheckResult(
+            "Worker TLS Certificate",
+            "ok",
+            f"Present (SHA-256 {short_fingerprint(identity.fingerprint)}...); show it in full with `pc tls show`",
+        )
+    if find_openssl():
+        return CheckResult(
+            "Worker TLS Certificate",
+            "ok",
+            "openssl available: a worker started here creates its TLS certificate automatically",
+        )
+    return CheckResult(
+        "Worker TLS Certificate",
+        "warn",
+        "openssl not found: a worker on this device can only serve plain HTTP",
+        INSTALL_OPENSSL_HINT,
+    )
+
+
+def _master_tls_check(cfg: ClusterConfig) -> CheckResult | None:
+    """Flag nodes the Master reaches over plain HTTP, or cannot reach because nothing is pinned."""
+    if not any(n.role == "master" for n in cfg.nodes):
+        return None  # Scoped worker config: pins live on the Master.
+    by_mode: dict[str, list[str]] = {MODE_TLS: [], MODE_LEGACY_HTTP: [], MODE_UNPINNED: [], MODE_LOCAL_HTTP: []}
+    for n in cfg.nodes:
+        by_mode.setdefault(node_transport_summary(n), []).append(n.id)
+    legacy, unpinned = by_mode[MODE_LEGACY_HTTP], by_mode[MODE_UNPINNED]
+    name = "Master->Worker Encryption (TLS)"
+    if unpinned:
+        return CheckResult(
+            name,
+            "fail",
+            f"No pinned TLS certificate for: {', '.join(unpinned)} (the Master refuses to send them commands)",
+            "Run `pc sync` to pin certificates over SSH, or re-pair (`pc pair` + `pc join`). "
+            "Temporary migration fallback: `pc tls allow-http <id>`.",
+        )
+    if legacy:
+        locked = cfg.network.require_worker_tls
+        return CheckResult(
+            name,
+            "fail" if locked else "warn",
+            (
+                f"network.require_worker_tls is on, so these legacy plain-HTTP nodes refuse the Master: {', '.join(legacy)}"
+                if locked
+                else f"Plain HTTP (explicit legacy fallback) to: {', '.join(legacy)}. Commands, job output and app "
+                "passwords sent to them are readable on shared Wi-Fi"
+            ),
+            "Install openssl on those phones and run `pc sync`, then `pc tls deny-http --all`. "
+            "Phones without openssl: use a WireGuard/Tailscale overlay (docs/SECURITY.md).",
+        )
+    pinned, local = by_mode[MODE_TLS], by_mode[MODE_LOCAL_HTTP]
+    if local and cfg.network.require_worker_tls:
+        return CheckResult(
+            name,
+            "fail",
+            f"network.require_worker_tls is on, but the Master reaches these same-host workers over plain HTTP, "
+            f"so they refuse it: {', '.join(local)}",
+            f"Pin this machine's own worker with `pc tls pin {local[0]} --local` (or run `pc sync` without --skip-node).",
+        )
+    parts = [f"{len(pinned)} remote node(s) use pinned TLS"]
+    if local:
+        parts.append(f"same-host (no network): {', '.join(local)}")
+    parts.append("workers refuse plain HTTP" if cfg.network.require_worker_tls else "workers still accept legacy HTTP (`pc tls require on` to stop)")
+    return CheckResult(name, "ok", "; ".join(parts))
+
+
+def _live_tls_checks(snaps: list[Any]) -> list[CheckResult]:
+    """Explain TLS failures seen while polling: pin mismatches, non-TLS workers, unpinned TLS workers."""
+    mismatch = [s.node.id for s in snaps if not s.online and "fingerprint mismatch" in (s.error or "")]
+    no_tls = [s.node.id for s in snaps if not s.online and "TLS handshake" in (s.error or "")]
+    capable: list[str] = []
+    for s in snaps:
+        h = s.health if (s.online and isinstance(s.health, dict)) else {}
+        tls_info = h.get("tls") if isinstance(h.get("tls"), dict) else {}
+        if s.node.legacy_http and not s.node.tls_fingerprint and tls_info.get("enabled") and tls_info.get("fingerprint_sha256"):
+            capable.append(f"{s.node.id} ({short_fingerprint(str(tls_info['fingerprint_sha256']))}...)")
+    out: list[CheckResult] = []
+    if mismatch:
+        out.append(
+            CheckResult(
+                "TLS Certificate Pin Mismatch",
+                "fail",
+                f"Presented a certificate other than the pinned one (refused): {', '.join(mismatch)}",
+                "If the phone was reset or reinstalled, run `pc sync` to re-pin it. Otherwise treat it as possible "
+                "interception and check the network (`pc tls status --probe`).",
+            )
+        )
+    if no_tls:
+        out.append(
+            CheckResult(
+                "Pinned Worker Not Serving TLS",
+                "warn",
+                f"TLS handshake failed with: {', '.join(no_tls)}",
+                "Update and restart those workers with `pc sync`; check the worker log for TLS errors.",
+            )
+        )
+    if capable:
+        out.append(
+            CheckResult(
+                "Unpinned TLS-Capable Workers",
+                "warn",
+                f"Still on legacy HTTP although they serve TLS: {', '.join(capable)}",
+                "Run `pc sync`, or compare `pc tls show` on the phone and pin it with `pc tls pin <id> <fingerprint>`.",
+            )
+        )
+    return out
 
 
 def run_doctor(config_path: str | Path | None = None, check_remote: bool = True) -> dict[str, Any]:
@@ -294,6 +421,9 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                 )
             )
 
+    # 4b. Can a worker on this device serve pinned TLS?
+    checks.append(_local_tls_check())
+
     # 5. Configuration file & security checks
     resolved_cfg = resolve_config_path(config_path)
     cfg: ClusterConfig | None = None
@@ -523,6 +653,10 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                             "Pair dual-plane endpoints with `pc transport set-node <id> --usb-host <ip> --wifi-host <ip>` or switch mode to `auto`.",
                         )
                     )
+            # 5d. Master -> Worker encryption (pinned TLS vs. legacy plain HTTP)
+            tls_check = _master_tls_check(cfg)
+            if tls_check is not None:
+                checks.append(tls_check)
         except Exception as exc:
             checks.append(
                 CheckResult(
@@ -591,6 +725,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                     f"All {len(snaps)}/{len(snaps)} nodes online ({len(ready)} ready for jobs{q_suffix})",
                 )
             )
+        checks.extend(_live_tls_checks(snaps))
 
         if cfg.nodes and any(n.has_dual_plane() for n in cfg.nodes):
             t_stat = ctrl.transport.probe_all(dual_plane_only=True)

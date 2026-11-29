@@ -79,6 +79,22 @@ from .usbhub import (
 )
 from .wizard import _print_doctor_report, run_interactive_menu, run_setup_wizard
 from .worker import WorkerState, serve_worker
+from .workertls import (
+    MODE_LEGACY_HTTP,
+    MODE_LOCAL_HTTP,
+    MODE_TLS,
+    MODE_UNPINNED,
+    TLSIdentityError,
+    ensure_worker_identity,
+    format_fingerprint,
+    load_worker_identity,
+    node_transport_modes,
+    node_transport_summary,
+    normalize_fingerprint,
+    probe_worker_certificate,
+    setup_worker_tls,
+    short_fingerprint,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -172,6 +188,26 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         chroot_path=node.chroot_path,
         load_persisted_supervisor=True,
     )
+    require_tls = bool(cfg.network.require_worker_tls)
+    try:
+        tls_ctx, tls_identity = setup_worker_tls(
+            node.id,
+            require=require_tls,
+            disabled=bool(getattr(args, "no_tls", False)),
+            tls_dir=getattr(args, "tls_dir", "") or None,
+        )
+    except TLSIdentityError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if tls_identity is not None:
+        state.tls_fingerprint = tls_identity.fingerprint
+        state.require_worker_tls = require_tls
+        if tls_identity.created:
+            print(
+                f"Created this worker's TLS certificate (SHA-256 {tls_identity.display_fingerprint}). "
+                "Run `pc sync` on the Master to pin it.",
+                file=sys.stderr,
+            )
     serve_worker(
         args.bind,
         port,
@@ -179,6 +215,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         ssh_port=node.ssh_port,
         ssh_user=node.ssh_user,
         enable_discovery=bool(args.discover),
+        tls_context=tls_ctx,
     )
     return 0
 
@@ -1412,6 +1449,8 @@ def _cmd_join(args: argparse.Namespace) -> int:
             tier=args.tier,
             pool=validated_pool,
             expected_fingerprint=fingerprint,
+            tls_dir=getattr(args, "tls_dir", "") or None,
+            enable_tls=not getattr(args, "no_tls", False),
         )
     except (RuntimeError, ValueError) as exc:
         print(f"Pairing failed: {exc}", file=sys.stderr)
@@ -1425,6 +1464,21 @@ def _cmd_join(args: argparse.Namespace) -> int:
     print(f"  Scoped Config    : {res['config_path']} (0600, unique per-node token)")
     if res["ssh_key_trusted"]:
         print("  Master SSH Key   : Added to ~/.ssh/authorized_keys")
+    if res.get("tls_pinned"):
+        print(f"  TLS Certificate  : Pinned by Master (SHA-256 {format_fingerprint(res['tls_fingerprint'])})")
+    elif res.get("tls_fingerprint"):
+        print(
+            "  TLS Certificate  : WARNING: the Master did not confirm the pin (it may run an older version). "
+            f"On the Master: pc tls pin {res['node_id']} {format_fingerprint(res['tls_fingerprint'])}",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"  TLS Certificate  : NONE ({res.get('tls_error') or 'unavailable'})\n"
+            "                     The Master refuses plain-HTTP workers. After installing openssl, run `pc join` "
+            f"again, or on the Master allow legacy HTTP: pc tls allow-http {res['node_id']}",
+            file=sys.stderr,
+        )
 
     # Configure OS auto-start automatically (Termux:Boot on Android, systemd --user on Ubuntu Touch — offline-safe!)
     started_by_systemd = False
@@ -1949,6 +2003,231 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     if args.dry_run:
         cmd.append("--dry-run")
     return subprocess.call(cmd, env={**os.environ, "PHONECLUSTER_MODULE_ROOT": str(REPO_ROOT)})
+
+
+_TLS_MODE_LABELS = {
+    MODE_TLS: "pinned TLS",
+    MODE_LEGACY_HTTP: "PLAIN HTTP (legacy fallback)",
+    MODE_LOCAL_HTTP: "same host (no network)",
+    MODE_UNPINNED: "NOT PINNED (refused)",
+}
+_TLS_RELOAD_HINT = "If the dashboard is running, click 'Reload Config from Disk' (or restart it) to apply."
+
+
+def _tls_show(args: argparse.Namespace) -> int:
+    tls_dir = getattr(args, "tls_dir", "") or None
+    try:
+        identity = ensure_worker_identity(tls_dir) if getattr(args, "ensure", False) else load_worker_identity(tls_dir)
+    except TLSIdentityError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if identity is None:
+        if getattr(args, "ensure", False):
+            print("Cannot create a worker TLS certificate: the openssl command was not found.", file=sys.stderr)
+        else:
+            print("No worker TLS certificate yet. Start the worker or run `pc tls show --ensure`.", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"fingerprint": identity.fingerprint, "cert_path": str(identity.cert_path), "created": identity.created}))
+        return 0
+    print(f"Worker TLS certificate : {identity.cert_path}{' (just created)' if identity.created else ''}")
+    print(f"SHA-256 fingerprint    : {identity.display_fingerprint}")
+    print("Compare it with `pc tls status` on the Master. To pin it there by hand:")
+    print(f"  pc tls pin <node-id> {identity.display_fingerprint}")
+    return 0
+
+
+def _tls_status(cfg: Any, args: argparse.Namespace) -> int:
+    do_probe = bool(getattr(args, "probe", False))
+    timeout = float(getattr(args, "timeout", 3.0))
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > 30:
+        print("Error: --timeout must be between 0 and 30 seconds", file=sys.stderr)
+        return 2
+    records: list[dict[str, Any]] = []
+    mismatch = False
+    for n in cfg.nodes:
+        rec: dict[str, Any] = {
+            "node_id": n.id,
+            "role": n.role,
+            "host": n.host,
+            "mode": node_transport_summary(n),
+            "planes": node_transport_modes(n),
+            "tls_fingerprint": n.tls_fingerprint,
+            "legacy_http": n.legacy_http,
+        }
+        if do_probe:
+            probes: dict[str, Any] = {}
+            for plane in ("usb", "wifi"):
+                host, port = n.plane_endpoint(plane)
+                if not host or not port:
+                    continue
+                try:
+                    seen = probe_worker_certificate(host, port, timeout=timeout)
+                except (OSError, ValueError) as exc:
+                    probes[plane] = {"endpoint": format_host_port(host, port), "error": str(exc)[:160]}
+                    continue
+                matches = (seen == n.tls_fingerprint) if n.tls_fingerprint else None
+                mismatch = mismatch or matches is False
+                probes[plane] = {"endpoint": format_host_port(host, port), "fingerprint": seen, "matches_pin": matches}
+            rec["probe"] = probes
+        records.append(rec)
+    if getattr(args, "json", False):
+        print(json.dumps({"require_worker_tls": cfg.network.require_worker_tls, "nodes": records}, indent=2))
+        return 1 if mismatch else 0
+    headers = ["NODE", "HOST", "TRANSPORT", "PINNED CERT"] + (["PRESENTED"] if do_probe else [])
+    rows: list[list[str]] = []
+    for rec in records:
+        row = [
+            rec["node_id"],
+            rec["host"],
+            _TLS_MODE_LABELS.get(rec["mode"], rec["mode"]),
+            short_fingerprint(rec["tls_fingerprint"]) + "..." if rec["tls_fingerprint"] else "-",
+        ]
+        if do_probe:
+            cells = []
+            for plane, res in rec.get("probe", {}).items():
+                if "error" in res:
+                    cells.append(f"{plane}: no TLS ({res['error'][:40]})")
+                elif res["matches_pin"] is None:
+                    cells.append(f"{plane}: {short_fingerprint(res['fingerprint'])}...")
+                else:
+                    cells.append(f"{plane}: {'OK' if res['matches_pin'] else 'MISMATCH ' + short_fingerprint(res['fingerprint'])}")
+            row.append("; ".join(cells) or "-")
+        rows.append(row)
+    print(_fmt_table(headers, rows))
+    unpinned = [r["node_id"] for r in records if r["mode"] == MODE_UNPINNED]
+    legacy = [r["node_id"] for r in records if r["mode"] == MODE_LEGACY_HTTP]
+    print(f"\nWorkers refuse plain HTTP (network.require_worker_tls): {'ON' if cfg.network.require_worker_tls else 'off'}")
+    if unpinned:
+        print(f"Refused until pinned: {', '.join(unpinned)}. Run `pc sync`, re-pair, or `pc tls pin <node> <fingerprint>`.")
+    if legacy:
+        print(f"Plain HTTP (readable on shared Wi-Fi): {', '.join(legacy)}. Pin them with `pc sync`, then `pc tls deny-http`.")
+    if mismatch:
+        print("A worker presented a certificate other than its pin: the Master refuses it. If the phone was reset, run `pc sync`.")
+    return 1 if mismatch else 0
+
+
+def _tls_pin(cfg: Any, cfg_path: Path, args: argparse.Namespace) -> int:
+    node = cfg.get_node(args.node_id)
+    if args.local:
+        try:
+            identity = load_worker_identity(getattr(args, "tls_dir", "") or None)
+        except TLSIdentityError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if identity is None:
+            print("This machine has no worker TLS certificate yet. Start its worker first.", file=sys.stderr)
+            return 1
+        fingerprint = identity.fingerprint
+    elif args.from_probe:
+        ctl_host, ctl_port = node.host, node.worker_port
+        try:
+            fingerprint = probe_worker_certificate(ctl_host, ctl_port, timeout=5.0)
+        except (OSError, ValueError) as exc:
+            print(f"Error: could not read the certificate at {format_host_port(ctl_host, ctl_port)}: {exc}", file=sys.stderr)
+            return 1
+        print(f"{node.id} at {format_host_port(ctl_host, ctl_port)} presents SHA-256 {format_fingerprint(fingerprint)}")
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("Refusing to pin without confirmation. Compare with `pc tls show` on the phone, then pass --yes.", file=sys.stderr)
+                return 1
+            answer = input("Does this match `pc tls show` on the phone itself? Pin it? [y/N]: ").strip().lower()
+            if answer not in {"y", "yes"}:
+                print("Not pinned.")
+                return 1
+    else:
+        fingerprint = normalize_fingerprint(args.fingerprint)
+        if not fingerprint:
+            print("Error: pass the fingerprint (from `pc tls show` on the phone), --local, or --from-probe.", file=sys.stderr)
+            return 2
+    previous = node.tls_fingerprint
+    node.tls_fingerprint = fingerprint
+    node.legacy_http = False
+    save_config(cfg, cfg_path)
+    note = f" (replaced {short_fingerprint(previous)}...)" if previous and previous != fingerprint else ""
+    print(f"Pinned {node.id}: {format_fingerprint(fingerprint)}{note}")
+    print(_TLS_RELOAD_HINT)
+    return 0
+
+
+def _cmd_tls(args: argparse.Namespace) -> int:
+    action = getattr(args, "tls_action", None) or "status"
+    if action == "show":
+        return _tls_show(args)
+    cfg_path = resolve_config_path(args.config)
+    cfg = load_config(cfg_path)
+    if action == "status":
+        return _tls_status(cfg, args)
+    try:
+        if action == "pin":
+            return _tls_pin(cfg, cfg_path, args)
+        if action == "unpin":
+            node = cfg.get_node(args.node_id)
+            node.tls_fingerprint = ""
+            save_config(cfg, cfg_path)
+            print(f"Removed the pinned certificate of {node.id}. The Master now refuses it unless you re-pin it or run `pc tls allow-http {node.id}`.")
+            print(_TLS_RELOAD_HINT)
+            return 0
+    except KeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if action in {"allow-http", "deny-http"}:
+        allow = action == "allow-http"
+        if allow and args.unpinned:
+            targets = [n for n in cfg.nodes if node_transport_summary(n) == MODE_UNPINNED]
+        elif not allow and args.all:
+            targets = [n for n in cfg.nodes if n.legacy_http]
+        else:
+            if not args.node_ids:
+                print(f"Error: name node IDs or pass {'--unpinned' if allow else '--all'}.", file=sys.stderr)
+                return 2
+            try:
+                targets = [cfg.get_node(nid) for nid in args.node_ids]
+            except KeyError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+        changed: list[str] = []
+        for n in targets:
+            if allow and n.tls_fingerprint:
+                print(f"{n.id} has a pinned certificate, so it always uses TLS; legacy_http left unchanged.")
+                continue
+            if n.legacy_http != allow:
+                n.legacy_http = allow
+                changed.append(n.id)
+        if changed:
+            save_config(cfg, cfg_path)
+        if allow:
+            print(f"Plain-HTTP legacy fallback enabled for: {', '.join(changed) or 'none'}.")
+            if changed:
+                print(
+                    "WARNING: commands, job output and deploy env (including generated app passwords) to these nodes "
+                    "are readable by anyone on the same Wi-Fi. Pin them with `pc sync` as soon as possible."
+                )
+        else:
+            print(f"Plain-HTTP fallback removed for: {', '.join(changed) or 'none'}.")
+        if changed:
+            print(_TLS_RELOAD_HINT)
+        return 0
+    if action == "require":
+        want = args.state == "on"
+        if want:
+            # Same-host nodes count too: once workers refuse plain HTTP, the Master's own worker needs a pin.
+            weak = [n.id for n in cfg.nodes if node_transport_summary(n) != MODE_TLS]
+            if weak and not args.force:
+                local = [n.id for n in cfg.nodes if node_transport_summary(n) == MODE_LOCAL_HTTP]
+                local_hint = f" For this machine's own worker: pc tls pin {local[0]} --local." if local else ""
+                print(
+                    f"Not pinned yet: {', '.join(weak)}. Their workers would refuse the Master. Pin them first "
+                    f"(`pc sync`).{local_hint} Or pass --force.",
+                    file=sys.stderr,
+                )
+                return 1
+        cfg.network.require_worker_tls = want
+        save_config(cfg, cfg_path)
+        print(f"network.require_worker_tls = {str(want).lower()}. Apply it live with `pc push-config` (or `pc sync`).")
+        return 0
+    print(f"Unknown tls action: {action}", file=sys.stderr)
+    return 2
 
 
 def _cmd_pools(args: argparse.Namespace) -> int:
@@ -2691,6 +2970,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_join.add_argument("--trust-ssh", action="store_true", help="Automatically trust Master's SSH public key")
     p_join.add_argument("--no-ssh-key", action="store_true", help="Do not install Master's SSH public key")
     p_join.add_argument("--no-start", action="store_true", help="Save config only; do not auto-start worker daemon")
+    p_join.add_argument(
+        "--tls-dir",
+        default="",
+        help="Worker TLS certificate folder (default: $PHONECLUSTER_TLS_DIR or ~/.phonecluster/tls)",
+    )
+    p_join.add_argument(
+        "--no-tls",
+        action="store_true",
+        help="Do not create or send a TLS certificate (the Master then needs `pc tls allow-http` for this phone)",
+    )
     p_join.set_defaults(func=_cmd_join)
 
     # wizard
@@ -2746,6 +3035,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--discover",
         action="store_true",
         help="Opt-in: broadcast presence on UDP port 8766 (OFF by default for LAN privacy)",
+    )
+    p_worker.add_argument(
+        "--tls-dir",
+        default="",
+        help="Worker TLS certificate folder (default: $PHONECLUSTER_TLS_DIR or ~/.phonecluster/tls)",
+    )
+    p_worker.add_argument(
+        "--no-tls",
+        action="store_true",
+        help="Serve plain HTTP only (debugging; the Master then needs `legacy_http` for this node)",
     )
     p_worker.set_defaults(func=_cmd_worker)
 
@@ -2819,6 +3118,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.set_defaults(func=_cmd_push_config)
 
     # sync & update
+    p_tls = sub.add_parser(
+        "tls",
+        help="Show and manage the pinned TLS certificates that encrypt Master -> worker traffic",
+    )
+    tls_sub = p_tls.add_subparsers(dest="tls_action")
+    p_tls_status = tls_sub.add_parser("status", help="Show each node's transport: pinned TLS, legacy HTTP, or not pinned")
+    p_tls_status.add_argument("--probe", action="store_true", help="Also connect and compare the certificate each worker presents")
+    p_tls_status.add_argument("--timeout", type=float, default=3.0, help="Probe timeout per endpoint in seconds (default: 3)")
+    p_tls_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_tls_show = tls_sub.add_parser("show", help="On a worker phone: print its certificate fingerprint for manual checks")
+    p_tls_show.add_argument("--ensure", action="store_true", help="Create the certificate first if missing (needs openssl)")
+    p_tls_show.add_argument("--tls-dir", default="", help="Certificate folder (default: ~/.phonecluster/tls)")
+    p_tls_show.add_argument("--json", action="store_true", help="Output JSON")
+    p_tls_pin = tls_sub.add_parser("pin", help="Pin a node's certificate fingerprint (verify it with `pc tls show` on the phone)")
+    p_tls_pin.add_argument("node_id", help="Node ID from cluster.json")
+    p_tls_pin.add_argument("fingerprint", nargs="?", default="", help="SHA-256 fingerprint (AB:CD:... or 64 hex characters)")
+    p_tls_pin.add_argument("--local", action="store_true", help="Pin the worker certificate of this machine (e.g. the Master's own node)")
+    p_tls_pin.add_argument("--from-probe", action="store_true", help="Read the certificate the node presents and confirm it interactively")
+    p_tls_pin.add_argument("--yes", action="store_true", help="With --from-probe: pin without the confirmation prompt")
+    p_tls_pin.add_argument("--tls-dir", default="", help="With --local: certificate folder (default: ~/.phonecluster/tls)")
+    p_tls_unpin = tls_sub.add_parser("unpin", help="Forget a node's pinned certificate (the Master then refuses it)")
+    p_tls_unpin.add_argument("node_id", help="Node ID from cluster.json")
+    p_tls_allow = tls_sub.add_parser(
+        "allow-http", help="Explicit migration fallback: allow plain HTTP to node(s) that have no pinned certificate"
+    )
+    p_tls_allow.add_argument("node_ids", nargs="*", help="Node IDs")
+    p_tls_allow.add_argument("--unpinned", action="store_true", help="Every node that is currently refused for lacking a pin")
+    p_tls_deny = tls_sub.add_parser("deny-http", help="Remove the plain-HTTP fallback from node(s)")
+    p_tls_deny.add_argument("node_ids", nargs="*", help="Node IDs")
+    p_tls_deny.add_argument("--all", action="store_true", help="Every node with the fallback enabled")
+    p_tls_req = tls_sub.add_parser("require", help="Make workers refuse plain HTTP (network.require_worker_tls)")
+    p_tls_req.add_argument("state", choices=["on", "off"])
+    p_tls_req.add_argument("--force", action="store_true", help="Turn on even while some nodes are not pinned")
+    p_tls.set_defaults(func=_cmd_tls)
+
     p_sync = sub.add_parser("sync", help="Push code & cluster.json to all phones and restart workers")
     p_sync.add_argument("--setup-keys", action="store_true", help="Copy SSH keys with ssh-copy-id first")
     p_sync.add_argument("--skip-node", default="", help="Skip syncing one node ID (e.g. node0)")

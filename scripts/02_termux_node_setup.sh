@@ -72,7 +72,8 @@ if [[ "${BOOT_ONLY}" -eq 0 ]]; then
   export DEBIAN_FRONTEND=noninteractive
   pkg update -y
   pkg upgrade -y -o Dpkg::Options::="--force-confold"
-  pkg install -y openssh termux-api python jq tmux git
+  # openssl-tool provides the `openssl` command the worker uses to create its pinned TLS certificate
+  pkg install -y openssh termux-api python jq tmux git openssl-tool
 
   if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
     echo "[1b/4] Installing native ARM64 compute & compiler toolchain..."

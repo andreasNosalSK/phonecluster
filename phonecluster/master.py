@@ -13,7 +13,6 @@ import socket
 import threading
 import time
 import urllib.error
-import urllib.request
 import uuid
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
@@ -24,7 +23,6 @@ from .appsecrets import mqtt_client_env
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
     build_auth_headers,
-    build_direct_opener,
     build_signed_auth_headers,
     read_json_object_bounded,
     safe_json_dumps,
@@ -51,11 +49,12 @@ from .routing import (
 )
 from .transport import TransportManager
 from .usbhub import USB_MESH_DEFAULT_PORTS
+from .workertls import build_worker_opener, worker_request
 
 LOG = logging.getLogger("phonecluster.master")
 
-# Direct LAN opener: Master <-> Worker traffic ignores host HTTP_PROXY and refuses HTTP redirects (SSRF defense)
-_DIRECT_OPENER = build_direct_opener()
+# Master -> Worker opener: pinned TLS (plain HTTP only for explicit legacy/same-host nodes), no proxies, no redirects
+_DIRECT_OPENER = build_worker_opener()
 _MAX_HEALTH_RESP_BYTES = 256 * 1024
 _MAX_JOBS_RESP_BYTES = 512 * 1024
 _MAX_CTRL_RESP_BYTES = 64 * 1024
@@ -442,9 +441,8 @@ class MasterController:
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
-            url = f"http://{format_host_port(ctl_host, ctl_port)}/health"
-            req = urllib.request.Request(
-                url, headers=self._headers_for(node, "GET", "/health"), method="GET"
+            req = worker_request(
+                node, ctl_host, ctl_port, "/health", headers=self._headers_for(node, "GET", "/health"), method="GET"
             )
             t0 = time.monotonic()
             try:
@@ -515,9 +513,8 @@ class MasterController:
         for _attempt in range(2):
             ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
             tried.add((ctl_host, ctl_port))
-            url = f"http://{format_host_port(ctl_host, ctl_port)}/exec"
-            req = urllib.request.Request(
-                url, data=body, headers=self._headers_for(node, "POST", "/exec", body), method="POST"
+            req = worker_request(
+                node, ctl_host, ctl_port, "/exec", data=body, headers=self._headers_for(node, "POST", "/exec", body), method="POST"
             )
             try:
                 with _DIRECT_OPENER.open(req, timeout=http_timeout) as resp:
@@ -1597,9 +1594,9 @@ class MasterController:
         def stop(node: NodeConfig) -> dict[str, Any]:
             path = "/workloads/llama-rpc-stop"
             body = b"{}"
-            base_url = self.transport.control_base_url(node)
-            request = urllib.request.Request(
-                f"{base_url}{path}", data=body, method="POST",
+            ctl_host, ctl_port, _ = self.transport.control_endpoint(node)
+            request = worker_request(
+                node, ctl_host, ctl_port, path, data=body, method="POST",
                 headers=self._headers_for(node, "POST", path, body),
             )
             failed = {"node_id": node.id, "ok": False}
@@ -2446,9 +2443,8 @@ class MasterController:
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
-            url = f"http://{format_host_port(ctl_host, ctl_port)}/jobs"
-            req = urllib.request.Request(
-                url, headers=self._headers_for(node, "GET", "/jobs"), method="GET"
+            req = worker_request(
+                node, ctl_host, ctl_port, "/jobs", headers=self._headers_for(node, "GET", "/jobs"), method="GET"
             )
             try:
                 with _DIRECT_OPENER.open(req, timeout=jobs_to) as resp:
@@ -2494,6 +2490,7 @@ class MasterController:
             )
             enforce_ip = net.enforce_worker_source_ip
             req_signed = net.require_signed_requests
+            req_tls = net.require_worker_tls
             allowed_ips = list(net.allowed_master_ips)
             need_lan_ip = False
             if enforce_ip and master_node is not None:
@@ -2536,6 +2533,7 @@ class MasterController:
             "network": {
                 "enforce_worker_source_ip": enforce_ip,
                 "require_signed_requests": req_signed,
+                "require_worker_tls": req_tls,
                 "allowed_master_ips": allowed_ips,
             },
         }
@@ -2547,9 +2545,11 @@ class MasterController:
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
-            url = f"http://{format_host_port(ctl_host, ctl_port)}/config"
-            req = urllib.request.Request(
-                url,
+            req = worker_request(
+                node,
+                ctl_host,
+                ctl_port,
+                "/config",
                 data=body,
                 headers=self._headers_for(node, "POST", "/config", body),
                 method="POST",
@@ -2620,9 +2620,11 @@ class MasterController:
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
-            url = f"http://{format_host_port(ctl_host, ctl_port)}/config/thermal"
-            req = urllib.request.Request(
-                url,
+            req = worker_request(
+                node,
+                ctl_host,
+                ctl_port,
+                "/config/thermal",
                 data=body,
                 headers=self._headers_for(node, "POST", "/config/thermal", body),
                 method="POST",
@@ -2681,9 +2683,8 @@ class MasterController:
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
-            url = f"http://{format_host_port(ctl_host, ctl_port)}/cancel"
-            req = urllib.request.Request(
-                url, data=body, headers=self._headers_for(node, "POST", "/cancel", body), method="POST"
+            req = worker_request(
+                node, ctl_host, ctl_port, "/cancel", data=body, headers=self._headers_for(node, "POST", "/cancel", body), method="POST"
             )
             try:
                 with _DIRECT_OPENER.open(req, timeout=5.0) as resp:

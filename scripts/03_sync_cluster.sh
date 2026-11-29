@@ -69,6 +69,8 @@ if skip_id and skip_id not in known:
 if skip_id in requested:
     raise SystemExit(f"Node {skip_id} was both selected and skipped.")
 nodes = [n for n in cfg.nodes if n.id != skip_id and (not requested or n.id in requested)]
+# Master-role nodes receive the full config: sync them last so it carries every TLS pin recorded below.
+nodes.sort(key=lambda n: n.role == "master")
 selected_ids = {n.id for n in nodes}
 repairs = [n for n in cfg.workers_needing_tokens() if n.id in selected_ids]
 if repairs:
@@ -123,7 +125,7 @@ while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE <&3; do
   [[ -n "${SSH_USER}" ]] && TARGET="${SSH_USER}@${HOST}"
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "Would transfer code and config, then restart '${NODE_ID}' (${ROLE}) at ${TARGET}:${SSH_PORT}"
+    echo "Would transfer code and config, pin the TLS certificate, then restart '${NODE_ID}' (${ROLE}) at ${TARGET}:${SSH_PORT}"
     continue
   fi
 
@@ -176,6 +178,40 @@ python3 -m phonecluster.config_transfer config/cluster.json"
     echo "Error: Invalid config revision returned by '${NODE_ID}'." >&2
     exit 1
   fi
+
+  # Create (or read) the worker's TLS certificate over SSH and pin its SHA-256 fingerprint in the Master's
+  # cluster.json. SSH host-key checking authenticates this channel; the worker restarted below serves that
+  # certificate on its port. A phone without openssl keeps working only as an explicit legacy HTTP node.
+  TLS_JSON="$(
+    ssh -p "${SSH_PORT}" -- "${TARGET}" \
+      "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.workertls ensure --node-id ${SQ_NID}" < /dev/null || true
+  )"
+  python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${NODE_ID}" "${TLS_JSON}" <<'PY' \
+    || echo "  TLS: could not record the certificate of '${NODE_ID}'; the Master refuses it until it is pinned." >&2
+import json, sys
+cfg_path, module_root, node_id, raw = sys.argv[1:]
+sys.path.insert(0, module_root)
+from phonecluster.workertls import format_fingerprint, pin_node_fingerprint, short_fingerprint
+
+lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith("{")]
+try:
+    info = json.loads(lines[-1]) if lines else {}
+except ValueError:
+    info = {}
+if not isinstance(info, dict) or not info.get("available") or not info.get("fingerprint"):
+    reason = (info.get("error") if isinstance(info, dict) else "") or "no reply from the phone"
+    print(f"  TLS: WARNING: '{node_id}' has no TLS certificate ({reason})", file=sys.stderr)
+    print(f"       The Master refuses it unless you allow legacy HTTP: pc tls allow-http {node_id}", file=sys.stderr)
+    raise SystemExit(0)
+res = pin_node_fingerprint(cfg_path, node_id, info["fingerprint"])
+if res["status"] == "changed":
+    print(f"  TLS: '{node_id}' has a NEW certificate; re-pinned over SSH "
+          f"(was {short_fingerprint(res['previous'])}..., now {format_fingerprint(res['fingerprint'])})")
+elif res["status"] == "pinned":
+    print(f"  TLS: pinned '{node_id}' certificate SHA-256 {format_fingerprint(res['fingerprint'])}")
+else:
+    print(f"  TLS: '{node_id}' certificate unchanged ({short_fingerprint(res['fingerprint'])}...)")
+PY
 
   # Build scoped config locally FIRST so a Python failure NEVER truncates remote config/cluster.json to 0 bytes
   SCOPED_CFG="$(python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${NODE_ID}" "${ROLE}" "${HOST}" "${SSH_PORT}" "${SSH_USER}" <<'PY'
@@ -234,6 +270,7 @@ else:
         "network": {
             "enforce_worker_source_ip": bool(net_cfg.get("enforce_worker_source_ip", False)),
             "require_signed_requests": bool(net_cfg.get("require_signed_requests", False)),
+            "require_worker_tls": bool(net_cfg.get("require_worker_tls", False)),
             "allowed_master_ips": allowed_masters,
         },
         "nodes": [scoped_node],
@@ -337,5 +374,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 echo
-echo "Sync complete! Verify the whole cluster with:"
+echo "Sync complete! Verify the whole cluster and its encryption with:"
 echo "  python3 phonecluster_cli.py --config ${CONFIG_PATH} status"
+echo "  python3 phonecluster_cli.py --config ${CONFIG_PATH} tls status --probe"
+echo "(A running dashboard picks up new certificate pins after 'Reload Config from Disk'.)"

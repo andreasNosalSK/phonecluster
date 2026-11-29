@@ -68,6 +68,7 @@ from .config import (
     validate_node_id,
     validate_pool_name,
     validate_ssh_user,
+    validate_tls_fingerprint,
 )
 from .discovery import DISCOVERY_PORT, _candidate_broadcast_addresses, detect_local_ip
 from .telemetry import (
@@ -76,6 +77,7 @@ from .telemetry import (
     detect_os_environment,
     read_memory_info,
 )
+from .workertls import INSTALL_OPENSSL_HINT, TLSIdentityError, ensure_worker_identity
 
 LOG = logging.getLogger("phonecluster.pairing")
 
@@ -792,6 +794,12 @@ class PairingManager:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
         os_env = re.sub(r"[^A-Za-z0-9._-]", "", str(metadata.get("os_env") or "unknown"))[:32] or "unknown"
         node_tier = raw_tier if raw_tier in {0, 1, 2, 3} else 0
+        # The worker's TLS certificate fingerprint is covered by client_proof (HMAC over the metadata,
+        # keyed from the PIN + DH secret), so a Wi-Fi attacker cannot substitute their own certificate.
+        try:
+            tls_fingerprint = validate_tls_fingerprint(metadata.get("tls_fingerprint"))
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": f"Invalid tls_fingerprint in pairing metadata: {exc}"}
         node_token = generate_auth_token()
 
         with self._lock, self.config_lock:
@@ -838,6 +846,8 @@ class PairingManager:
                     existing.pool,
                     existing.auth_token,
                     existing.notes,
+                    existing.tls_fingerprint,
+                    existing.legacy_http,
                 )
                 existing.host = client_ip
                 existing.worker_port = worker_port
@@ -847,6 +857,10 @@ class PairingManager:
                 existing.tier = node_tier
                 existing.pool = node_pool
                 existing.auth_token = node_token
+                # Pin only what this handshake attested; a phone without openssl stays unpinned.
+                existing.tls_fingerprint = tls_fingerprint
+                if tls_fingerprint:
+                    existing.legacy_http = False
                 existing.notes = f"Re-paired ({os_env}, T{node_tier or '?'} {node_pool}, {cores}c, {mem_mb} MB RAM)"
                 assigned_node = existing
             else:
@@ -868,6 +882,7 @@ class PairingManager:
                     tags=["worker", "paired", f"tier{node_tier}" if node_tier else "auto"],
                     notes=f"Securely paired ({os_env}, T{node_tier or '?'} {node_pool}, {cores}c, {mem_mb} MB RAM)",
                     auth_token=node_token,
+                    tls_fingerprint=tls_fingerprint,
                 )
                 self.config.nodes.append(assigned_node)
                 appended_new = True
@@ -887,6 +902,8 @@ class PairingManager:
                             existing.pool,
                             existing.auth_token,
                             existing.notes,
+                            existing.tls_fingerprint,
+                            existing.legacy_http,
                         ) = prev_snapshot
                     elif appended_new:
                         self.config.nodes.pop()
@@ -934,9 +951,12 @@ class PairingManager:
                 "network": {
                     "enforce_worker_source_ip": self.config.network.enforce_worker_source_ip,
                     "require_signed_requests": self.config.network.require_signed_requests,
+                    "require_worker_tls": self.config.network.require_worker_tls,
                     "allowed_master_ips": sorted(allowed_master_set),
                 },
                 "master_ssh_pubkey": _read_master_ssh_pubkey(),
+                # Echo of the pinned certificate so the phone can confirm what the Master recorded.
+                "tls_fingerprint": tls_fingerprint,
             }
 
             server_proof = compute_proof(
@@ -950,6 +970,7 @@ class PairingManager:
                 "host": client_ip,
                 "os_env": os_env,
                 "paired_at": int(time.time()),
+                "tls": bool(tls_fingerprint),
             }
             self._session.paired_nodes.append(paired_rec)
             self._recent_paired.append(paired_rec)
@@ -960,7 +981,12 @@ class PairingManager:
                 self._stop_beacon_locked()
                 self._session = None
 
-        LOG.info("Securely paired '%s' (%s) with unique per-node token.", assigned_node.id, client_ip)
+        LOG.info(
+            "Securely paired '%s' (%s) with unique per-node token (%s).",
+            assigned_node.id,
+            client_ip,
+            "TLS certificate pinned" if tls_fingerprint else "NO TLS certificate: Master will refuse it until pinned",
+        )
         return HTTPStatus.OK, {
             "session_id": session_id,
             "node_id": assigned_node.id,
@@ -1286,8 +1312,14 @@ def join_cluster_via_pairing(
     tier: int = 0,
     pool: str = "auto",
     expected_fingerprint: str = "",
+    tls_dir: str | Path | None = None,
+    enable_tls: bool = True,
 ) -> dict[str, Any]:
-    """Perform authenticated DH pairing with Master and save a scoped worker config."""
+    """Perform authenticated DH pairing with Master and save a scoped worker config.
+
+    Creates this phone's worker TLS certificate first (when `openssl` is available) and sends its
+    SHA-256 fingerprint inside the PIN-authenticated metadata so the Master can pin it.
+    """
     previous_revision = config_revision(config_out)
     clean_master = normalize_host(master_host)
     base_url = f"http://{format_host_port(clean_master, pair_port)}"
@@ -1361,6 +1393,20 @@ def join_cluster_via_pairing(
         "mem_total_mb": mem["total_mb"],
         "max_concurrency": max_concurrency,
     }
+    tls_fingerprint = ""
+    tls_error = ""
+    if enable_tls:
+        try:
+            tls_identity = ensure_worker_identity(tls_dir)
+        except TLSIdentityError as exc:
+            tls_identity, tls_error = None, str(exc)
+        if tls_identity is not None:
+            tls_fingerprint = tls_identity.fingerprint
+            metadata["tls_fingerprint"] = tls_fingerprint
+        elif not tls_error:
+            tls_error = f"openssl not found. {INSTALL_OPENSSL_HINT}"
+    else:
+        tls_error = "TLS disabled with --no-tls."
     meta_canonical = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
     client_proof = compute_proof(k_auth, "client", session_id, pub_a_hex, pub_b_hex, meta_canonical)
 
@@ -1443,4 +1489,7 @@ def join_cluster_via_pairing(
         "master_host": str(bundle.get("master_host", master_host)),
         "config_path": str(config_out),
         "ssh_key_trusted": ssh_trusted,
+        "tls_fingerprint": tls_fingerprint,
+        "tls_pinned": bool(tls_fingerprint) and str(bundle.get("tls_fingerprint") or "") == tls_fingerprint,
+        "tls_error": tls_error,
     }

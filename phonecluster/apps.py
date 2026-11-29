@@ -21,7 +21,6 @@ import socket
 import tempfile
 import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +29,7 @@ from .appsecrets import (
     generate_app_secret_key,
     resolve_secret_refs,
 )
-from .auth import build_direct_opener, read_json_object_bounded, safe_json_dumps
+from .auth import read_json_object_bounded, safe_json_dumps
 from .config import (
     IngressRouteConfig,
     NodeConfig,
@@ -44,12 +43,13 @@ from .supervisor import (
     validate_ports_spec,
     validate_relative_subpath,
 )
+from .workertls import build_worker_opener, worker_request
 
 LOG = logging.getLogger("phonecluster.apps")
 
 MAX_PROFILE_BYTES = 64 * 1024  # 64 KiB cap for custom profile JSON imports
 _MAX_WORKER_SVC_RESP_BYTES = 1024 * 1024  # 1 MiB cap (accommodates JSON-escaped ANSI log tails)
-_DIRECT_OPENER = build_direct_opener()
+_DIRECT_OPENER = build_worker_opener()  # Pinned TLS to workers (deploy env carries app passwords)
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _GATEWAY_RESERVED_ENV_KEYS = frozenset(
@@ -697,10 +697,12 @@ class AppManager:
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
-            url = f"http://{format_host_port(ctl_host, ctl_port)}{path}"
             headers = self.controller._headers_for(node, method, path.split("?", 1)[0], body)
-            req = urllib.request.Request(
-                url,
+            req = worker_request(
+                node,
+                ctl_host,
+                ctl_port,
+                path,
                 data=(body if method == "POST" else None),
                 headers=headers,
                 method=method,

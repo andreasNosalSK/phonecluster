@@ -31,6 +31,11 @@ from .telemetry import (
     is_ubuntu_touch_os,
     read_memory_info,
 )
+from .workertls import MODE_LEGACY_HTTP, MODE_LOCAL_HTTP, MODE_TLS, MODE_UNPINNED, node_transport_summary
+
+# Raw audit points: 100 for the original checks + 15 for pinned-TLS Master->Worker transport, scaled back to 0-100.
+_AUDIT_RAW_MAX_POINTS = 115
+_TLS_AUDIT_POINTS = 15
 
 KNOWN_CLUSTER_PORTS: set[int] = {
     22,
@@ -849,6 +854,7 @@ def audit_cluster_network(
                 "pool": pool,
                 "online": snap.online,
                 "token_isolated": snap.node.role == "master" or bool(snap.node.auth_token and snap.node.auth_token != config.auth_token),
+                "transport": node_transport_summary(snap.node),
                 "source_ip_allowlist_active": bool(h.get("source_ip_allowlist_active", False)),
                 "quarantined": snap.node.id in gw.quarantined_nodes,
                 "exposed_ports": exposed_ports,
@@ -904,7 +910,58 @@ def audit_cluster_network(
             "fix": "",
         })
 
-    # 9. Dual-Plane Transport (USB Control + Wi-Fi Data) posture
+    # 9. Encrypted Master->Worker control API (pinned TLS) — 15 raw pts for the share of remote nodes pinned
+    tls_modes = {n.id: node_transport_summary(n) for n in config.nodes}
+    remote_ids = [nid for nid, mode in tls_modes.items() if mode != MODE_LOCAL_HTTP]
+    pinned_ids = [nid for nid, mode in tls_modes.items() if mode == MODE_TLS]
+    plain_ids = [nid for nid, mode in tls_modes.items() if mode == MODE_LEGACY_HTTP]
+    unpinned_ids = [nid for nid, mode in tls_modes.items() if mode == MODE_UNPINNED]
+    # With require_worker_tls on, the Master's own unpinned (same-host) worker refuses its plain-HTTP calls.
+    locked_local_ids = (
+        [nid for nid, mode in tls_modes.items() if mode == MODE_LOCAL_HTTP] if config.network.require_worker_tls else []
+    )
+    score += round(_TLS_AUDIT_POINTS * len(pinned_ids) / len(remote_ids)) if remote_ids else _TLS_AUDIT_POINTS
+    if plain_ids or unpinned_ids or locked_local_ids:
+        tls_parts: list[str] = []
+        if plain_ids:
+            tls_parts.append(
+                f"plain HTTP (explicit legacy fallback, readable on shared Wi-Fi): {', '.join(plain_ids)}"
+            )
+        if unpinned_ids:
+            tls_parts.append(f"not pinned, so the Master refuses them: {', '.join(unpinned_ids)}")
+        if config.network.require_worker_tls and plain_ids:
+            tls_parts.append("network.require_worker_tls is on, so the legacy nodes' workers refuse the Master")
+        if locked_local_ids:
+            tls_parts.append(
+                "network.require_worker_tls is on, but these same-host workers are not pinned and refuse the "
+                f"Master's plain HTTP: {', '.join(locked_local_ids)} (fix: `pc tls pin <id> --local`)"
+            )
+        checks.append({
+            "name": "Encrypted Master->Worker Transport (TLS)",
+            "status": "warn",
+            "detail": f"{len(pinned_ids)}/{len(remote_ids)} remote node(s) on pinned TLS; " + "; ".join(tls_parts),
+            "fix": "Run `pc sync` to create and pin worker TLS certificates over SSH (needs openssl on each phone: "
+            "`pkg install openssl-tool` / `apt install openssl`), or re-pair. Then `pc tls deny-http --all`. "
+            "Phones without openssl: use a WireGuard/Tailscale overlay.",
+        })
+    else:
+        checks.append({
+            "name": "Encrypted Master->Worker Transport (TLS)",
+            "status": "ok",
+            "detail": (
+                f"All {len(remote_ids)} remote node(s) use TLS pinned to each worker's certificate, with HMAC signing on top"
+                + (
+                    "; workers refuse plain HTTP."
+                    if config.network.require_worker_tls
+                    else "; workers still accept legacy plain HTTP (`pc tls require on` to stop)."
+                )
+                if remote_ids
+                else "No remote workers: all nodes are on this machine (no network)."
+            ),
+            "fix": "",
+        })
+
+    # 10. Dual-Plane Transport (USB Control + Wi-Fi Data) posture
     t_mgr = getattr(controller, "transport", None)
     if t_mgr is not None:
         t_stat = t_mgr.status(event_limit=5)
@@ -935,6 +992,7 @@ def audit_cluster_network(
                     "fix": "Set usb_host + wifi_host in Tab 1 -> Tier/Pool editor or run `pc transport set-node <id> --usb-host ... --wifi-host ...`.",
                 })
 
+    score = min(100, round(score * 100 / _AUDIT_RAW_MAX_POINTS))
     grade = "Strong" if score >= 80 else ("Good" if score >= 55 else "Basic")
 
     return {
@@ -947,6 +1005,7 @@ def audit_cluster_network(
             "dashboard_require_auth": config.dashboard_require_auth,
             "enforce_worker_source_ip": config.network.enforce_worker_source_ip,
             "require_signed_requests": config.network.require_signed_requests,
+            "require_worker_tls": config.network.require_worker_tls,
             "allowed_master_ips": list(config.network.allowed_master_ips),
             "adguard_url": config.network.adguard_url,
             "lan_subnet": host_info["lan_subnet"],

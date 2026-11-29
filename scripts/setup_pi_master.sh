@@ -96,7 +96,7 @@ echo "============================================================"
 
 # 1. Core packages (lightweight, zero Docker bloat)
 apt-get update -qq
-PKGS=(python3 openssh-client curl ca-certificates)
+PKGS=(python3 openssh-client curl ca-certificates openssl)  # openssl: the local worker's pinned TLS certificate
 if [[ "${WITH_FIREWALL}" -eq 1 ]]; then
   PKGS+=(nftables)
 fi

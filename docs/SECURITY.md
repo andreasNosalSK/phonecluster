@@ -29,6 +29,8 @@ Every pairing handshake uses pure Python 3 standard-library cryptography (zero p
    - The Master returns `server_proof = HMAC-SHA256(k_auth, "server"|session_id|A|B|metadata)`. The new phone **verifies `server_proof` BEFORE writing any config or SSH key**, blocking fake/rogue Master spoofing.
 4. **Encrypted Token Delivery (Encrypt-then-MAC):**
    - The onboarding bundle is encrypted using `HMAC-SHA256` counter-mode (`k_enc`) and authenticated with `HMAC-SHA256` (`k_mac`) over `(AAD || nonce || ciphertext)`. Decryption verifies the MAC in constant time before decrypting.
+5. **Worker TLS Certificate Pinning:**
+   - The joining phone creates its worker TLS certificate first and sends the SHA-256 fingerprint in its pairing `metadata`. `client_proof` covers that metadata, so an attacker who swaps in their own fingerprint breaks the proof and the pairing fails. The Master stores the fingerprint as the node's `tls_fingerprint` and echoes it inside the encrypted bundle. See [section 8](#8-encrypted-master-to-worker-control-api-pinned-tls).
 
 ---
 
@@ -137,5 +139,51 @@ Catalog apps that open a network port no longer ship anonymous access or a share
 - Postgres and Grafana read their password env only when their data directory is first initialized, so existing data keeps the old password. Change it inside the app (`ALTER USER ... PASSWORD`, Grafana admin settings) or pin the old value with `--env POSTGRES_PASSWORD=...` until you do.
 
 ### Known limitations
-- Master ↔ worker traffic is HMAC-signed and replay-protected but not encrypted.
+- Master ↔ worker control traffic is encrypted only for nodes with a pinned TLS certificate ([section 8](#8-encrypted-master-to-worker-control-api-pinned-tls)). Nodes on the explicit `legacy_http` fallback, and phones without the `openssl` command, still use plain HTTP. The dashboard (`8080`), the pairing port (`8767`), and service ports such as llama.cpp RPC and MQTT are not encrypted by PhoneCluster.
 - The control APIs of the other bundled Python services (air-quality hub, print-farm watcher, CAN/DSP/vibration labs, SDS011 bridge), the Node-RED editor, and the go2rtc API have no login yet. Several third-party apps (Uptime Kuma, Open WebUI, Forgejo) make the first visitor the admin, so finish their setup right after deploying. Keep these on a trusted network until they are hardened.
+
+---
+
+## 8. Encrypted Master-to-Worker Control API (Pinned TLS)
+
+Every Master → worker call runs over TLS pinned to that worker's own certificate: `/health`, `/exec`, `/jobs`, `/cancel`, `/config`, `/config/thermal`, `/services/*`, and `/workloads/*`. This covers commands, job output, and deploy env, which now carries generated app passwords. HMAC-SHA256 request signing and replay protection stay on top, so a copied certificate alone cannot command a worker. Everything uses the Python standard library plus the `openssl` command; there are no pip dependencies.
+
+### How it works
+- **Worker certificate.** The first time a worker starts (or during `pc join` / `pc sync`), it creates a self-signed certificate and key with the `openssl` command: Termux `pkg install openssl-tool`, Debian/Ubuntu `apt install openssl`. It uses EC P-256, falls back to RSA 2048 on old OpenSSL builds, and is valid for 10 years. The files live in `~/.phonecluster/tls/` (directory `0700`, key `0600`); override the folder with `PHONECLUSTER_TLS_DIR` or `pc worker --tls-dir`. The worker serves TLS 1.2+ with forward-secret ciphers on its usual port `8765`. It reports the certificate's SHA-256 fingerprint in its log, in `GET /health` (`tls.fingerprint_sha256`), and with `pc tls show`.
+- **Pin delivery.** The Master stores each node's fingerprint as `tls_fingerprint` in `cluster.json`. It arrives one of three ways:
+  1. **Pairing** (`pc pair` + `pc join`): the fingerprint travels inside the PIN-authenticated metadata ([section 2](#2-how-secure-one-tap-pairing-works-pc-pair--pc-join)).
+  2. **`pc sync`**: over SSH, which your SSH host keys authenticate, sync runs `python3 -m phonecluster.workertls ensure` on each phone. That creates the certificate if needed, and sync pins the reported fingerprint before it restarts the worker. Run sync again after a phone was reset; it prints when a certificate changed and re-pins it.
+  3. **By hand**: run `pc tls show` on the phone, compare, then run `pc tls pin <node-id> <fingerprint>` on the Master. `pc tls pin <id> --local` pins the Master's own worker. `pc tls pin <id> --from-probe` reads the certificate over the network and asks you to confirm it against the phone's screen.
+- **Verification.** The Master connects with `check_hostname=False` and no CA, because the certificates are self-signed. It then compares the SHA-256 of the presented certificate (DER) with the pin before it writes a single request byte. On a mismatch it refuses the connection:
+  ```text
+  TLS certificate fingerprint mismatch for node2 at 192.168.1.203:8765: pinned 79FE:7FC9:ED2D:2CDC..., worker presented 12AB:34CD:56EF:7890... Refusing to send commands (possible interception). ...
+  ```
+  A refused job is reported as not delivered, never as "may have run".
+- **USB hubs and dual-plane.** The pin belongs to the node, not to an address. ADB-forwarded `127.0.0.1:1876x` endpoints, RNDIS `10.77.x.2` USB planes, and Wi-Fi all check the same certificate. A plane that presents a different certificate counts as down, and failover moves control to the other plane, where the pin is checked again.
+- **Plain HTTP only when explicit.** The Master refuses a node without a pin (`no pinned TLS certificate ... Run pc sync`), with two exceptions:
+  - The node has `legacy_http: true` (set with `pc tls allow-http <id>`). This is the migration fallback; `pc doctor` and `pc net-audit` flag it.
+  - The endpoint is on the Master's own machine: loopback, or one of its own addresses, such as the Master phone's own worker. That traffic never leaves the device. ADB forwards never count as same-host. If you forward a remote worker to a local port yourself (socat, iptables DNAT), pin it.
+
+  A pinned node never falls back to plain HTTP.
+- **Workers during migration.** A TLS-enabled worker still answers legacy plain-HTTP requests on the same port; it inspects the first byte of each connection. So a Master that has not migrated yet keeps working. With `pc tls require on` (`network.require_worker_tls`), workers answer plain HTTP with `HTTP 426`, and a worker with that setting refuses to start without a certificate.
+
+### Setting up a new cluster
+`install.sh`, `02_termux_node_setup.sh`, and `setup_pi_master.sh` install the `openssl` command, and `04_debian13_chroot_setup.sh` lists it. Pairing and `pc sync` then pin each phone automatically. Check the result with `pc tls status --probe`.
+
+### Migrating an existing cluster
+1. Update the Master (`pc update`), then run `pc sync`. For a non-default config path, use `pc --config PATH sync`. Sync pushes the new code, creates each phone's certificate, pins it, and restarts the workers. Until a node is pinned, the updated Master refuses it, so update and sync together.
+2. Run `pc tls status --probe`. It lists each node's transport and checks the certificate each worker presents. `pc doctor` and `pc net-audit` also flag nodes that still use plain HTTP.
+3. For a phone you cannot sync yet, re-pair it, pin it by hand, or allow plain HTTP for now with `pc tls allow-http <id>`. Anyone on the same Wi-Fi can read that phone's traffic.
+4. If the dashboard runs during the migration, click **Reload Config from Disk** after `pc sync`, or restart it.
+5. When every node is pinned, run `pc tls deny-http --all` and `pc tls require on`, then `pc push-config` (or `pc sync`) so workers refuse plain HTTP. This includes the Master's own worker: if `pc sync` skipped it, pin it with `pc tls pin <id> --local` first, or it will refuse the Master too. `pc tls require on` checks this for you.
+
+### Phones without the `openssl` command
+Some Ubuntu Touch images (read-only rootfs) and minimal ROMs lack it. Such a worker can only serve plain HTTP. Choose one:
+- Install it (`pkg install openssl-tool` or `apt install openssl`), then run `pc sync`.
+- Run the cluster over an encrypted **WireGuard** or **Tailscale** overlay. Put each phone's overlay address (`10.x.y.z` or `100.x.y.z`, or its `*.ts.net` name) in its `host`, and keep it on `pc tls allow-http <id>`. The overlay encrypts and authenticates the traffic, and HMAC request signing still applies. Also turn on `network.enforce_worker_source_ip` with the Master's overlay address, so the worker accepts only the Master.
+- Keep control traffic off Wi-Fi with USB-hub mode (ADB or RNDIS), and still pin where you can: `adb tcpip` (ADB over Wi-Fi) and shared USB hosts are not private.
+
+### What this does not cover
+- Other service ports, such as llama.cpp RPC `50052`, MQTT `1883`, distcc, and app web UIs, are separate protocols. See [section 7](#7-secure-by-default-app-services-generated-logins--guarded-ports); on shared Wi-Fi, prefer USB-hub mode or a VPN overlay for them.
+- The dashboard (`8080`) and the pairing port (`8767`) still use plain HTTP on the LAN. Pairing protects its secrets with DH + PIN. For the dashboard, use `pc dashboard --require-auth` on shared Wi-Fi and a VPN overlay for remote access.
+- A pin is only as trustworthy as the channel that delivered it: the pairing PIN, your SSH host keys, or your own comparison of `pc tls show`.

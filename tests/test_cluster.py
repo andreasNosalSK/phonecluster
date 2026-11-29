@@ -825,6 +825,7 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
                     config_out=worker_cfg_path,
                     worker_port=0,
                     trust_ssh_key=False,
+                    enable_tls=False,  # Token pairing only; TLS pinning is covered in test_worker_tls.py
                 )
                 self.assertEqual(res["node_id"], "node1")
 
@@ -904,7 +905,7 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
                 # 5 failed PIN attempts must destroy the session
                 for _ in range(5):
                     with self.assertRaises(RuntimeError):
-                        join_cluster_via_pairing("127.0.0.1", port, wrong_pin, out)
+                        join_cluster_via_pairing("127.0.0.1", port, wrong_pin, out, enable_tls=False)
                 self.assertFalse(mgr.admin_status()["active"])
                 # Even the real PIN must fail now because the window self-destructed!
                 with self.assertRaises(RuntimeError):

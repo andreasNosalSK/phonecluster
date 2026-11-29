@@ -74,6 +74,7 @@ from .telemetry import (
     is_battery_health_hazardous,
     is_ubuntu_touch_os,
 )
+from .workertls import TLSSniffingServerMixin, format_fingerprint
 
 LOG = logging.getLogger("phonecluster.worker")
 _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -117,6 +118,8 @@ class WorkerState:
     supervisor_dir: Path | None = None
     chroot_path: str = ""
     load_persisted_supervisor: bool = False
+    tls_fingerprint: str = ""  # SHA-256 of the certificate this worker serves ("" = plain HTTP only)
+    require_worker_tls: bool = False  # Refuse plain-HTTP connections (only effective while TLS is served)
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -345,6 +348,8 @@ class WorkerState:
             max_concurrency = self.max_concurrency
             enforce_source_ip = bool(self.allowed_client_ips)
             require_signed_requests = bool(self.require_signed_requests)
+            tls_fp = self.tls_fingerprint
+            tls_required = bool(self.require_worker_tls and tls_fp)
             shutting_down = bool(self._shutting_down)
             gate_overheated = bool(self.thermal_gate.is_overheated)
         active_count = len(active_list)
@@ -367,6 +372,12 @@ class WorkerState:
             max_concurrency=max_concurrency,
             source_ip_allowlist_active=enforce_source_ip,
             require_signed_requests=require_signed_requests,
+            # Informational: the Master trusts only its pinned fingerprint, never this field.
+            tls={
+                "enabled": bool(tls_fp),
+                "fingerprint_sha256": tls_fp,
+                "plain_http_allowed": not tls_required,
+            },
         )
         raw_reasons = health.get("not_ready_reasons")
         reasons = [r for r in raw_reasons if not str(r).startswith("busy")] if isinstance(raw_reasons, list) else []
@@ -624,6 +635,7 @@ class WorkerState:
             with self.lock:
                 cur_enforce = bool(self.allowed_client_ips)
                 cur_signed = bool(self.require_signed_requests)
+                cur_req_tls = bool(self.require_worker_tls)
                 cur_allowed = sorted(self.allowed_client_ips - {"127.0.0.1", "::1"})
             merged_n = {
                 "enforce_worker_source_ip": (
@@ -635,6 +647,11 @@ class WorkerState:
                     cur_signed
                     if raw_n.get("require_signed_requests") is None
                     else raw_n.get("require_signed_requests")
+                ),
+                "require_worker_tls": (
+                    cur_req_tls
+                    if raw_n.get("require_worker_tls") is None
+                    else raw_n.get("require_worker_tls")
                 ),
                 "allowed_master_ips": (
                     cur_allowed
@@ -679,11 +696,21 @@ class WorkerState:
                 self._last_dns_refresh = time.monotonic()
             if new_net_cfg is not None:
                 self.require_signed_requests = bool(new_net_cfg.require_signed_requests)
+                self.require_worker_tls = bool(new_net_cfg.require_worker_tls)
             cfg_path = self.config_path
             cur_mc = self.max_concurrency
             cur_temp = self.safety.max_temp_c
             cur_ip_lock = bool(self.allowed_client_ips)
             cur_signed_only = bool(self.require_signed_requests)
+            tls_served = bool(self.tls_fingerprint)
+            cur_tls_only = bool(self.require_worker_tls and tls_served)
+        tls_warning = ""
+        if new_net_cfg is not None and new_net_cfg.require_worker_tls and not tls_served:
+            tls_warning = (
+                "require_worker_tls requested, but this worker serves no TLS certificate (openssl missing?), so it "
+                "keeps answering plain HTTP for now. Once the setting is on disk, it refuses to start without TLS."
+            )
+            LOG.warning("[%s] %s", self.node_id, tls_warning)
         if new_safety is not None:
             self._health_wakeup.set()
             try:
@@ -720,6 +747,7 @@ class WorkerState:
                 if new_net_cfg is not None:
                     disk_cfg.network.enforce_worker_source_ip = new_net_cfg.enforce_worker_source_ip
                     disk_cfg.network.require_signed_requests = new_net_cfg.require_signed_requests
+                    disk_cfg.network.require_worker_tls = new_net_cfg.require_worker_tls
                     # Avoid rewriting Master's shared cluster.json when only synthesized/reordered
                     # allowed_master_ips differ from what Master Dashboard just saved.
                     if explicit_allowed_ips or new_net_cfg.enforce_worker_source_ip or new_net_cfg.allowed_master_ips:
@@ -738,15 +766,17 @@ class WorkerState:
                 LOG.warning("Live config applied in memory but disk save failed: %s", exc)
 
         LOG.info(
-            "[%s] Applied live Master config push (max_conc=%d, max_temp=%.1fC, ip_lock=%s, signed_only=%s, persisted=%s)",
+            "[%s] Applied live Master config push (max_conc=%d, max_temp=%.1fC, ip_lock=%s, signed_only=%s, "
+            "tls_only=%s, persisted=%s)",
             self.node_id,
             cur_mc,
             cur_temp,
             cur_ip_lock,
             cur_signed_only,
+            cur_tls_only,
             persisted,
         )
-        return HTTPStatus.OK, {
+        receipt: dict[str, Any] = {
             "updated": True,
             "node_id": self.node_id,
             "max_concurrency": self.max_concurrency,
@@ -754,8 +784,12 @@ class WorkerState:
             "resume_temp_c": self.safety.resume_temp_c,
             "source_ip_allowlist_active": bool(self.allowed_client_ips),
             "require_signed_requests": bool(self.require_signed_requests),
+            "require_worker_tls": cur_tls_only,
             "persisted": persisted,
         }
+        if tls_warning:
+            receipt["tls_warning"] = tls_warning
+        return HTTPStatus.OK, receipt
 
     def is_cancelled(self, job_id: str) -> bool:
         with self.lock:
@@ -1640,8 +1674,12 @@ class BatteryGuardLoop(threading.Thread):
             self.stop_event.wait(interval)
 
 
-class WorkerHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer carrying a WorkerState reference with bounded concurrency."""
+class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
+    """ThreadingHTTPServer carrying a WorkerState reference with bounded concurrency.
+
+    With a `tls_context` the port serves TLS (pinned by the Master) and, unless
+    `state.require_worker_tls`, legacy plain HTTP for nodes still migrating.
+    """
 
     allow_reuse_address = True
     daemon_threads = True
@@ -1650,8 +1688,10 @@ class WorkerHTTPServer(ThreadingHTTPServer):
         self,
         server_address: tuple[str, int],
         state: WorkerState,
+        tls_context: Any = None,
     ) -> None:
         self.state = state
+        self.tls_context = tls_context
         self._conn_sem = threading.BoundedSemaphore(max(64, int(state.max_concurrency) * 2 + 16))
         self._ip_conns_lock = threading.Lock()
         self._ip_conns: dict[str, int] = {}
@@ -1661,6 +1701,9 @@ class WorkerHTTPServer(ThreadingHTTPServer):
         if ":" in clean_host:
             self.address_family = socket.AF_INET6
         super().__init__((clean_host, server_address[1]), WorkerRequestHandler)
+
+    def plain_http_allowed(self) -> bool:
+        return not bool(self.state.require_worker_tls)
 
     def _acquire_ip_slot(self, client_ip: str) -> str | None:
         key = AuthRateLimiter._norm_ip(client_ip)
@@ -2037,9 +2080,10 @@ def create_worker_server(
     bind_host: str,
     port: int,
     state: WorkerState,
+    tls_context: Any = None,
 ) -> tuple[WorkerHTTPServer, BatteryGuardLoop, threading.Event]:
     """Instantiate the worker server and its background battery/thermal guard."""
-    server = WorkerHTTPServer((bind_host, port), state)
+    server = WorkerHTTPServer((bind_host, port), state, tls_context=tls_context)
     stop_event = threading.Event()
     guard = BatteryGuardLoop(state, stop_event)
     return server, guard, stop_event
@@ -2053,9 +2097,10 @@ def serve_worker(
     ssh_user: str = "",
     enable_discovery: bool = False,
     discovery_port: int = DISCOVERY_PORT,
+    tls_context: Any = None,
 ) -> None:
-    """Run the worker HTTP daemon (stealth on UDP by default) until interrupted."""
-    server, guard, stop_event = create_worker_server(bind_host, port, state)
+    """Run the worker daemon (pinned TLS when `tls_context` is set; stealth on UDP by default)."""
+    server, guard, stop_event = create_worker_server(bind_host, port, state, tls_context=tls_context)
     state.start_health_sampler(stop_event)
     state.supervisor.start()
     guard.start()
@@ -2101,11 +2146,19 @@ def serve_worker(
     except ValueError:
         pass  # Not on main thread
 
+    if tls_context is not None and state.tls_fingerprint:
+        transport_desc = (
+            f"https (TLS certificate SHA-256 {format_fingerprint(state.tls_fingerprint)}; "
+            + ("plain HTTP refused)" if state.require_worker_tls else "legacy plain HTTP still accepted)")
+        )
+    else:
+        transport_desc = "http only (no TLS certificate; see docs/SECURITY.md)"
     LOG.info(
-        "PhoneCluster worker '%s' (%s) listening on http://%s (max_concurrency=%d, max_temp=%.1fC)",
+        "PhoneCluster worker '%s' (%s) listening on %s via %s (max_concurrency=%d, max_temp=%.1fC)",
         state.node_id,
         state.role,
         format_host_port(normalize_host(bind_host) or "0.0.0.0", server.server_address[1]),
+        transport_desc,
         state.max_concurrency,
         state.safety.max_temp_c,
     )

@@ -152,7 +152,7 @@ echo "Enter Debian 13 with:"
 echo "  su -mm -c /data/local/linux/enter_debian13.sh"
 echo
 echo "Inside Debian 13, install standard cluster & app packages:"
-echo "  apt update && apt install -y openssh-server python3 python3-venv git tmux htop clang cmake distcc openmpi-bin"
+echo "  apt update && apt install -y openssh-server python3 python3-venv git tmux htop clang cmake distcc openmpi-bin openssl"
 echo "  # PhoneCluster auto-detects Debian 13 and reads /sys/class/power_supply/* directly!"
 echo "  # Remember to configure SSH on port 22 or 8022 and apply ACC battery limits on Android:"
 echo "  #   acc -s pc=60 rc=55 mcv=3900 mcc=500"

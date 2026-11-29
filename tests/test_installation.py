@@ -94,7 +94,8 @@ class SyncRolloutTests(unittest.TestCase):
             self.assertFalse(trace.exists())
             subprocess.run(cmd + ["--node-id", "node1", "--node-id", "node1"], env=env,
                            capture_output=True, text=True, check=True, timeout=10)
-            self.assertEqual([line.rsplit("@", 1)[-1] for line in trace.read_text().splitlines()], ["192.0.2.11"] * 3)
+            # One sync of node1: unpack code, read/create its TLS certificate, write config, restart.
+            self.assertEqual([line.rsplit("@", 1)[-1] for line in trace.read_text().splitlines()], ["192.0.2.11"] * 4)
 
     def test_interrupted_sync_archive_is_verified_before_live_code_is_extracted(self):
         with tempfile.TemporaryDirectory() as tmp:
