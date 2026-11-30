@@ -23,6 +23,7 @@ from phonecluster import cli, workertls
 from phonecluster.config import (
     AdbNodeConfig,
     ClusterConfig,
+    NetworkHardeningConfig,
     NodeConfig,
     SafetyConfig,
     config_revision,
@@ -31,6 +32,7 @@ from phonecluster.config import (
     save_config,
     validate_tls_fingerprint,
 )
+from phonecluster.dashboard import DASHBOARD_HTML, DashboardHTTPServer, _collect_live
 from phonecluster.doctor import _live_tls_checks, run_doctor
 from phonecluster.master import JobSpec, MasterController, NodeSnapshot
 from phonecluster.netguard import audit_cluster_network
@@ -638,6 +640,265 @@ class TestDoctorAuditAndCli(unittest.TestCase):
                 self.assertEqual(workertls.main(["record", "--config", str(path), "--node-id", "node2", "--fingerprint", FP_B]), 0)
             self.assertEqual(json.loads(out.getvalue())["status"], "changed")
             self.assertEqual(load_config(path).get_node("node2").tls_fingerprint, FP_B)
+
+
+class TestSharedTLSRules(unittest.TestCase):
+    """The helpers `pc tls` and the Web Control Center share."""
+
+    def test_pin_fallback_and_require_rules(self) -> None:
+        node = _node(host="192.0.2.10", legacy_http=True)
+        res = workertls.pin_node(node, ":".join(["AB"] * 32))
+        self.assertEqual((res["status"], res["previous"], res["legacy_http_cleared"]), ("pinned", "", True))
+        self.assertEqual((node.tls_fingerprint, node.legacy_http), (FP_A, False))
+        self.assertEqual(workertls.pin_node(node, FP_A)["status"], "unchanged")
+        self.assertEqual(workertls.pin_node(node, FP_B)["status"], "changed")
+        with self.assertRaises(ValueError):
+            workertls.pin_node(node, "")
+
+        local = _node(id="node0", host="127.0.0.1")
+        pinned = _node(id="node1", host="192.0.2.11", tls_fingerprint=FP_A)
+        legacy = _node(id="node2", host="192.0.2.12", legacy_http=True)
+        unpinned = _node(id="node3", host="192.0.2.13")
+        nodes = [local, pinned, legacy, unpinned]
+        self.assertEqual([n.id for n in workertls.http_fallback_targets(nodes, True)], ["node3"])
+        self.assertEqual([n.id for n in workertls.http_fallback_targets(nodes, False)], ["node2"])
+        self.assertEqual(workertls.set_http_fallback([pinned, unpinned], True), (["node3"], ["node1"]))
+        self.assertFalse(pinned.legacy_http)
+        self.assertEqual(workertls.set_http_fallback([legacy, unpinned], False), (["node2", "node3"], []))
+        self.assertEqual(
+            workertls.require_tls_blockers(nodes),
+            {"node0": MODE_LOCAL_HTTP, "node2": MODE_UNPINNED, "node3": MODE_UNPINNED},
+        )
+
+
+class TestDashboardWorkerTLS(unittest.TestCase):
+    """Web Control Center view and controls for the pinned-TLS Master -> worker transport."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "cluster.json"
+        cfg = ClusterConfig(
+            cluster_name="dash-tls",
+            auth_token=ADMIN,
+            nodes=[
+                NodeConfig("node0", "127.0.0.1", role="master"),
+                NodeConfig("node1", "192.0.2.21", tls_fingerprint=FP_A, auth_token="t1-0123456789abcdef"),
+                NodeConfig("node2", "192.0.2.22", legacy_http=True, auth_token="t2-0123456789abcdef"),
+                NodeConfig("node3", "192.0.2.23", auth_token="t3-0123456789abcdef"),
+            ],
+            network=NetworkHardeningConfig(llama_rpc_clients=["192.0.2.99"]),
+        )
+        save_config(cfg, self.path, expected_revision=config_revision(self.path))
+        self.ctrl = MasterController(load_config(self.path))
+        # Offline snapshots and a no-op push keep the tests off the network (192.0.2.0/24 is TEST-NET-1).
+        for name, kwargs in (
+            ("poll_health", {"side_effect": lambda tags=None: [
+                NodeSnapshot(node=n, online=False, error="offline") for n in self.ctrl.config.nodes]}),
+            ("push_config_to_all", {"return_value": {"total": 0, "ok_count": 0, "persisted_count": 0, "results": []}}),
+        ):
+            patcher = mock.patch.object(self.ctrl, name, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.dash = DashboardHTTPServer(
+            ("127.0.0.1", 0), self.ctrl, config_path=self.path, enable_pairing_beacon=False,
+            pairing_fail_delay_sec=0.0, enable_usb_watchdog=False, enable_transport_prober=False, enable_ingress=False,
+        )
+        self.port = self.dash.server_address[1]
+        thread = threading.Thread(target=self.dash.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2.0)
+        self.addCleanup(self.dash.server_close)
+        self.addCleanup(self.dash.shutdown)
+
+    def _request(self, path: str, body: dict[str, Any] | None = None, token: str | None = ADMIN) -> tuple[int, dict[str, Any]]:
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
+            headers=headers,
+            method="POST" if body is not None else "GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8")
+            exc.close()
+            return exc.code, json.loads(raw)
+
+    def _disk_node(self, node_id: str) -> NodeConfig:
+        return load_config(self.path).get_node(node_id)
+
+    def test_status_and_live_show_each_nodes_transport(self) -> None:
+        code, summary = self._request("/api/status", token=None)
+        self.assertEqual(code, 200)
+        tls = {n["id"]: n["worker_tls"] for n in summary["nodes"]}
+        self.assertEqual({k: v["mode"] for k, v in tls.items()},
+                         {"node0": MODE_LOCAL_HTTP, "node1": MODE_TLS, "node2": MODE_LEGACY_HTTP, "node3": MODE_UNPINNED})
+        self.assertTrue(tls["node1"]["encrypted"])
+        self.assertEqual(tls["node1"]["fingerprint_short"], "ABAB:ABAB:ABAB:ABAB")
+        self.assertEqual(tls["node1"]["fingerprint_display"], ":".join(["AB"] * 32))
+        self.assertTrue(tls["node0"]["same_host"])
+        self.assertFalse(tls["node3"]["same_host"])
+        # Not-pinned nodes carry the Master's own actionable refusal.
+        self.assertEqual(tls["node3"]["error"], workertls.unpinned_error_message("node3", "192.0.2.23:8765"))
+        self.assertIn("readable by anyone on the same Wi-Fi", tls["node2"]["warning"])
+        self.assertNotIn("error", tls["node1"])
+        self.assertNotIn("warning", tls["node0"])
+        self.assertEqual(summary["worker_tls"]["not_pinned"], ["node3"])
+        self.assertEqual(summary["worker_tls"]["legacy_http"], ["node2"])
+        self.assertEqual(summary["worker_tls"]["require_blockers"], ["node0", "node2", "node3"])
+        self.assertEqual(summary["worker_tls"]["counts"], {MODE_TLS: 1, MODE_LEGACY_HTTP: 1, MODE_LOCAL_HTTP: 1, MODE_UNPINNED: 1})
+        self.assertFalse(summary["worker_tls"]["require_worker_tls"])
+        live = _collect_live(self.ctrl)["summary"]
+        self.assertEqual(live["nodes"][3]["worker_tls"]["mode"], MODE_UNPINNED)
+
+    def test_pin_takes_only_a_typed_fingerprint_or_this_machines_certificate(self) -> None:
+        colon_b = ":".join(["CD"] * 32)
+        self.assertEqual(self._request("/api/tls/pin", {"node_id": "node3", "fingerprint": colon_b}, token=None)[0], 401)
+        code, data = self._request("/api/tls/pin", {"node_id": "node3"})
+        self.assertEqual(code, 400)
+        self.assertIn("pc tls show", data["error"])
+        self.assertEqual(self._request("/api/tls/pin", {"node_id": "node3", "fingerprint": "nope"})[0], 400)
+        self.assertEqual(self._request("/api/tls/pin", {"node_id": "node9", "fingerprint": colon_b})[0], 404)
+        self.assertEqual(self._request("/api/tls/pin", {"fingerprint": colon_b})[0], 400)
+        self.assertEqual(self._disk_node("node3").tls_fingerprint, "")
+
+        with mock.patch.object(workertls, "_handshake") as handshake:  # Pinning never asks the network.
+            code, data = self._request("/api/tls/pin", {"node_id": "node3", "fingerprint": f"sha256:{colon_b}"})
+        handshake.assert_not_called()
+        self.assertEqual(code, 200, data)
+        self.assertEqual((data["status"], data["fingerprint"], data["source"]), ("pinned", FP_B, "typed"))
+        self.assertEqual(data["worker_tls"]["mode"], MODE_TLS)
+        self.assertEqual(self._disk_node("node3").tls_fingerprint, FP_B)
+        self.assertEqual(self.ctrl.config.get_node("node3").tls_fingerprint, FP_B)
+
+        code, data = self._request("/api/tls/pin", {"node_id": "node2", "fingerprint": FP_A})
+        self.assertEqual((code, data["status"], data["legacy_http_cleared"]), (200, "pinned", True))
+        self.assertFalse(self._disk_node("node2").legacy_http)
+        code, data = self._request("/api/tls/pin", {"node_id": "node1", "fingerprint": FP_B})
+        self.assertEqual((code, data["status"], data["previous"]), (200, "changed", FP_A))
+
+        identity = WorkerTLSIdentity(Path("worker-cert.pem"), Path("worker-key.pem"), FP_B)
+        with mock.patch("phonecluster.dashboard.load_worker_identity", return_value=identity):
+            code, data = self._request("/api/tls/pin", {"node_id": "node1", "local": True})
+            self.assertEqual(code, 400)  # node1 is a remote phone: its certificate is not on this machine
+            self.assertIn("not on this machine", data["error"])
+            self.assertEqual(self._request("/api/tls/pin", {"node_id": "node0", "local": True, "fingerprint": FP_A})[0], 400)
+            code, data = self._request("/api/tls/pin", {"node_id": "node0", "local": True})
+        self.assertEqual((code, data["fingerprint"], data["source"]), (200, FP_B, "local"))
+        self.assertEqual(self._disk_node("node0").tls_fingerprint, FP_B)
+        with mock.patch("phonecluster.dashboard.load_worker_identity", return_value=None):
+            self.assertEqual(self._request("/api/tls/pin", {"node_id": "node0", "local": True})[0], 409)
+
+    def test_unpin_and_http_fallback_endpoints(self) -> None:
+        code, data = self._request("/api/tls/unpin", {"node_id": "node1"})
+        self.assertEqual((code, data["status"], data["previous"]), (200, "unpinned", FP_A))
+        self.assertEqual(data["worker_tls"]["mode"], MODE_UNPINNED)
+        self.assertNotIn("warning", data)
+        self.assertEqual(self._disk_node("node1").tls_fingerprint, "")
+        self.assertEqual(self._request("/api/tls/unpin", {"node_id": "node1"})[1]["status"], "unchanged")
+
+        for bad in ({}, {"node_ids": ["node1"], "unpinned": True}, {"node_ids": "node1"}, {"unpinned": "yes"}):
+            self.assertEqual(self._request("/api/tls/allow-http", bad)[0], 400, bad)
+        code, data = self._request("/api/tls/allow-http", {"node_ids": ["node1", "node9"]})
+        self.assertEqual(code, 404)
+        self.assertFalse(self._disk_node("node1").legacy_http)  # nothing applied on a partial failure
+
+        code, data = self._request("/api/tls/allow-http", {"unpinned": True})
+        self.assertEqual((code, sorted(data["changed"])), (200, ["node1", "node3"]))
+        self.assertIn("readable by anyone on the same Wi-Fi", data["warning"])
+        self.assertTrue(self._disk_node("node3").legacy_http)
+        self.assertEqual(data["nodes"]["node3"]["mode"], MODE_LEGACY_HTTP)
+        self._request("/api/tls/pin", {"node_id": "node1", "fingerprint": FP_A})
+        code, data = self._request("/api/tls/allow-http", {"node_ids": ["node1"]})
+        self.assertEqual((data["changed"], data["skipped_pinned"]), ([], ["node1"]))
+        self.assertNotIn("warning", data)
+
+        code, data = self._request("/api/tls/deny-http", {"node_ids": ["node3"]})
+        self.assertEqual((code, data["changed"], data["now_refused"]), (200, ["node3"], ["node3"]))
+        code, data = self._request("/api/tls/deny-http", {"all": True})
+        self.assertEqual(data["changed"], ["node2"])
+        self.assertEqual([n.id for n in load_config(self.path).nodes if n.legacy_http], [])
+
+    def test_edits_roll_back_when_cluster_json_changed_on_disk(self) -> None:
+        other = load_config(self.path)
+        other.cluster_name = "edited-by-cli"
+        save_config(other, self.path)
+        with self.assertLogs("phonecluster.dashboard", level="ERROR"):
+            code, data = self._request("/api/tls/pin", {"node_id": "node3", "fingerprint": FP_B})
+            self.assertEqual(code, 409, data)
+            self.assertIn("Reload Config from Disk", data["error"])
+            self.assertEqual(self.ctrl.config.get_node("node3").tls_fingerprint, "")
+            code, _ = self._request("/api/tls/allow-http", {"node_ids": ["node3"]})
+            self.assertEqual(code, 409)
+            self.assertFalse(self.ctrl.config.get_node("node3").legacy_http)
+            self.assertEqual(self._request("/api/tls/unpin", {"node_id": "node1"})[0], 409)
+            self.assertEqual(self.ctrl.config.get_node("node1").tls_fingerprint, FP_A)
+            self.assertEqual(self._request("/api/network/hardening", {"require_worker_tls": False, "lan_subnet": "192.0.2.0/24"})[0], 409)
+            self.assertEqual(self.ctrl.config.network.llama_rpc_clients, ["192.0.2.99"])
+
+    def test_hardening_require_worker_tls_needs_every_node_pinned(self) -> None:
+        code, data = self._request("/api/network/hardening", {"require_worker_tls": True})
+        self.assertEqual(code, 409, data)
+        self.assertEqual(data["not_pinned"], ["node0", "node2", "node3"])
+        self.assertIn("pc tls pin node0 --local", data["error"])
+        self.assertFalse(load_config(self.path).network.require_worker_tls)
+        self.assertEqual(self._request("/api/network/hardening", {"require_worker_tls": "on"})[0], 400)
+
+        for nid in ("node0", "node2", "node3"):
+            self.assertEqual(self._request("/api/tls/pin", {"node_id": nid, "fingerprint": FP_B})[0], 200)
+        code, data = self._request("/api/network/hardening", {"require_worker_tls": True})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["require_worker_tls"])
+        disk = load_config(self.path).network
+        self.assertTrue(disk.require_worker_tls)
+        self.assertEqual(disk.llama_rpc_clients, ["192.0.2.99"])  # fields the form does not edit survive
+        self.assertEqual(self._request("/api/status")[1]["worker_tls"]["require_worker_tls"], True)
+
+        # Saving other hardening fields keeps it on, even after a node is unpinned again.
+        code, data = self._request("/api/tls/unpin", {"node_id": "node0"})
+        self.assertIn("refuses the Master", data["warning"])
+        node0_tls = self._request("/api/status")[1]["nodes"][0]["worker_tls"]
+        self.assertEqual(node0_tls["mode"], MODE_LOCAL_HTTP)
+        self.assertIn("pc tls pin node0 --local", node0_tls["warning"])
+        code, data = self._request("/api/network/hardening", {"enforce_worker_source_ip": True})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(load_config(self.path).network.require_worker_tls)
+        self.assertEqual(self._request("/api/network/hardening", {"require_worker_tls": True})[0], 200)  # already on
+        code, data = self._request("/api/network/hardening", {"require_worker_tls": False})
+        self.assertEqual(code, 200, data)
+        self.assertFalse(load_config(self.path).network.require_worker_tls)
+
+    def test_added_node_is_reported_unpinned_with_the_next_step(self) -> None:
+        code, data = self._request("/api/nodes/add", {"host": "192.0.2.40"})
+        self.assertEqual(code, 200, data)
+        node_id = data["node"]["id"]
+        self.assertEqual(data["worker_tls"]["mode"], MODE_UNPINNED)
+        self.assertIn(f"pc sync --node-id {node_id}", data["next_step"])
+        self.assertIn("Reload Config from Disk", data["next_step"])
+        self.assertIn("pc tls show", data["next_step"])
+        self.assertEqual(self._disk_node(node_id).tls_fingerprint, "")
+
+    def test_dashboard_page_has_the_tls_controls(self) -> None:
+        for needle in (
+            'id="node-tls-editor"',
+            "function openNodeTlsEditor(nodeId)",
+            "authPost('/api/tls/pin', payload)",
+            "'/api/tls/allow-http' : '/api/tls/deny-http'",
+            "authPost('/api/tls/unpin', { node_id: nodeId })",
+            'id="hard-require-tls"',
+            "payload.require_worker_tls = reqTlsBox.checked",
+            "TLS_LEGACY_WARNING",
+            "readable by anyone on the same Wi-Fi",
+            'id="add-node-next"',
+            "showAddedNodeNextStep(data)",
+            'data-action="tls"',
+        ):
+            self.assertIn(needle, DASHBOARD_HTML)
 
 
 if __name__ == "__main__":

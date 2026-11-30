@@ -123,7 +123,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `GET /` | None | Accessible btop-inspired HTML/CSS/JS Control Center + Web Terminal |
 | `GET /api/live` | None | Single-request combined `summary`, `jobs`, and `history` (sparklines) payload |
 | `GET /api/metrics` | None | Time-series ring buffer (last 60 samples) for cluster & per-node CPU/RAM/Temp/Net |
-| `GET /api/status` | None | Unified cluster summary + per-node health + non-secret safety thresholds |
+| `GET /api/status` | None | Unified cluster summary + per-node health + non-secret safety thresholds + per-node Master→worker transport (`worker_tls`, see [Master→worker TLS controls](#masterworker-tls-controls)) |
 | `GET /api/jobs` | None | Live active & recent jobs across every configured phone |
 | `GET /api/doctor` | None* | Live local + remote diagnostic & battery safety audit |
 | `GET /api/workloads` | None* | Live `distcc_hosts`, `llama_rpc`, `mpi_hostfile`, Home Assistant URLs, Docker nodes, plus `services_info` |
@@ -146,12 +146,16 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `POST /api/gateway/logs/clear` | Bearer | Clear Network Guard traffic audit counters and log ring buffer |
 | `POST /api/gateway/check-isolation` | Bearer | Probe workers directly (bypassing proxy) to verify router WAN firewall blocking |
 | `POST /api/network/profile` | Bearer | Apply a 1-click security profile (`standard`, `airgap_workers`, or `lockdown`) |
-| `POST /api/network/hardening` | Bearer | Configure `dashboard_require_auth`, `enforce_worker_source_ip`, `lan_subnet`, and `adguard_url` |
+| `POST /api/network/hardening` | Bearer | Configure `dashboard_require_auth`, `enforce_worker_source_ip`, `require_signed_requests`, `require_worker_tls`, `lan_subnet`, and `adguard_url`. Turning `require_worker_tls` on returns `409` with `not_pinned` while any node, same-host ones included, has no pinned certificate. Fields not sent keep their values |
 | `POST /api/jobs/cancel` | Bearer | Cancel a running job on a specific `node_id` |
 | `POST /api/workloads/action` | Bearer | Start/stop `distcc` or `llama-rpc` across all ready phones (RPC workers bind `127.0.0.1` behind a guard that admits only cluster nodes and `network.llama_rpc_clients`) |
-| `POST /api/nodes/add` | Bearer | Add a discovered or manual worker phone (with optional `tier` & `pool`) into `config/cluster.json` |
+| `POST /api/nodes/add` | Bearer | Add a discovered or manual worker phone (with optional `tier` & `pool`) into `config/cluster.json`. The response's `worker_tls` shows it as not pinned and `next_step` says how to pin it (`pc sync`, pairing, or the TLS panel) |
 | `POST /api/nodes/update` | Bearer | Update a phone's `tier` (`0..3`), `pool`, `max_concurrency`, `weight`, `notes`, or Dual-Plane `usb_host`/`wifi_host`/ports in `config/cluster.json` |
 | `POST /api/nodes/remove` | Bearer | Remove a worker phone from `config/cluster.json` (Master protected) |
+| `POST /api/tls/pin` | Bearer | Pin a node's worker certificate (`pc tls pin`): `{"node_id", "fingerprint"}` typed from `pc tls show` on the phone, or `{"node_id", "local": true}` for a worker on the Master's own machine. Clears `legacy_http` |
+| `POST /api/tls/unpin` | Bearer | Forget a node's pinned certificate (`pc tls unpin`); the Master then refuses it |
+| `POST /api/tls/allow-http` | Bearer | Plain-HTTP legacy fallback (`pc tls allow-http`): `{"node_ids": [...]}` or `{"unpinned": true}`. Pinned nodes are skipped. The response carries a `warning` |
+| `POST /api/tls/deny-http` | Bearer | Remove the plain-HTTP fallback (`pc tls deny-http`): `{"node_ids": [...]}` or `{"all": true}` |
 | `GET /api/transport` | Bearer | Live Dual-Plane transport mode, hysteresis thresholds, per-phone USB/Wi-Fi health & latency, and failover/recovery event log |
 | `POST /api/transport/config` | Bearer | Switch transport `mode` (`dual_plane`/`auto`/`usb_only`/`wifi_only`) and configure hysteresis thresholds (`probe_interval_sec`, `failover_threshold`, `recovery_threshold`, `probe_timeout_sec`, `auto_failover`, `auto_recover`) |
 | `POST /api/transport/probe` | Bearer | Actively probe both USB & Wi-Fi planes across all nodes (or one `node_id`) |
@@ -178,6 +182,36 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `POST /api/ingress/unexpose` | Bearer | Stop & remove a Master TCP/UDP Ingress route (`listen_port`, `proto`) |
 | `GET /api/gateway/presets` | Bearer | List built-in Tab 5 domain allowlist presets (GitHub, PyPI, Docker, Snap, PaperMC/Minecraft, Home Assistant, etc.) |
 | `POST /api/gateway/presets` | Bearer | One-click `add` or `remove` a domain allowlist preset in `config/cluster.json` |
+
+### Master→worker TLS controls
+
+The Web Control Center shows and manages the [pinned-TLS transport](#transport-and-authentication) the way `pc tls` does. Each node in `GET /api/status` and `GET /api/live` (`summary.nodes[]`) has a `worker_tls` object:
+```json
+{
+  "mode": "tls",
+  "label": "pinned TLS",
+  "encrypted": true,
+  "planes": {"wifi": "tls"},
+  "fingerprint": "79fe7fc9ed2d2cdc70924ff2caf76e613eb94cef7a8965d1c20e1470cf11c083",
+  "fingerprint_short": "79FE:7FC9:ED2D:2CDC",
+  "fingerprint_display": "79:FE:7F:C9:...",
+  "legacy_http": false,
+  "same_host": false
+}
+```
+- `mode` is `tls` (pinned), `legacy-http` (explicit plain-HTTP fallback), `local-http` (same machine as the Master, never an ADB forward), or `unpinned` (the Master refuses it). When a node has several planes, the least secure one wins.
+- `unpinned` nodes carry `error`, the message the Master gives when it refuses them (`... Run pc sync (or re-pair the phone) to pin it ...`). `legacy-http` nodes, and `local-http` nodes while `network.require_worker_tls` is on, carry a `warning`.
+- `summary.worker_tls` holds `require_worker_tls`, `counts` per mode, and the node IDs in `not_pinned`, `legacy_http`, and `require_blockers` (every node without a pin).
+
+The `POST /api/tls/*` endpoints save `cluster.json` atomically under the config lock and roll back on failure. If the file changed on disk (for example after `pc sync`), they return `409`; click **Reload Config from Disk** and retry. They never read a certificate over the network: `pin` takes only a fingerprint the user typed after checking `pc tls show` on the phone, or with `local: true` this machine's own worker certificate from `~/.phonecluster/tls/` (refused with `400` for nodes that are not on this machine). Responses:
+
+| Endpoint | Response |
+| :--- | :--- |
+| `pin` | `{"node_id", "status": "pinned" \| "changed" \| "unchanged", "fingerprint", "fingerprint_display", "previous", "legacy_http_cleared", "source": "typed" \| "local", "worker_tls"}` |
+| `unpin` | `{"node_id", "status": "unpinned" \| "unchanged", "previous", "worker_tls"}`, plus `warning` when `network.require_worker_tls` is on |
+| `allow-http`, `deny-http` | `{"legacy_http", "changed": [...], "skipped_pinned": [...], "now_refused": [...], "nodes": {"<id>": <worker_tls>}}`; `allow-http` adds a `warning` that plain HTTP is readable by anyone on the same Wi-Fi |
+
+Errors: `400` for a missing `node_id`, an invalid fingerprint, or both `fingerprint` and `local`; `404` for an unknown node (nothing is changed); `409` for `local: true` without a certificate on this machine, or a config conflict.
 
 ---
 
@@ -215,4 +249,4 @@ A stdlib-only helper that `pc sync` runs on phones over SSH. It does not load th
 | `show [--tls-dir DIR]` | Prints the fingerprint as `AB:CD:...`; exits `1` if there is no certificate yet. |
 | `record --config PATH --node-id ID --fingerprint FP` | On the Master: pins `FP` for `ID` in `cluster.json` and clears `legacy_http`. Prints `{"status": "pinned" \| "changed" \| "unchanged", "previous": "..."}`. |
 
-The same operations are available as `pc tls show`, `pc tls pin`, `pc tls status [--probe]`, `pc tls allow-http` / `deny-http`, and `pc tls require on|off`.
+The same operations are available as `pc tls show`, `pc tls pin`, `pc tls status [--probe]`, `pc tls allow-http` / `deny-http`, and `pc tls require on|off`, and in the Web Control Center ([Master→worker TLS controls](#masterworker-tls-controls)).

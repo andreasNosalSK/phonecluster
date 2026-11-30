@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import http.client
 import ipaddress
 import json
@@ -59,6 +60,7 @@ from .config import (
     validate_pool_name,
     validate_ssh_user,
     validate_thermal_policy,
+    validate_tls_fingerprint,
 )
 from .discovery import detect_local_ip, discover_lan_nodes
 from .doctor import run_doctor
@@ -81,6 +83,26 @@ from .usbhub import (
     sync_usb_hub_into_config,
     validate_subnet_prefix,
     verify_usb_hub_connectivity,
+)
+from .workertls import (
+    MODE_LEGACY_HTTP,
+    MODE_LOCAL_HTTP,
+    MODE_TLS,
+    MODE_UNPINNED,
+    TRANSPORT_MODE_LABELS,
+    TLSIdentityError,
+    format_fingerprint,
+    http_fallback_targets,
+    is_adb_forwarded,
+    is_same_host_endpoint,
+    load_worker_identity,
+    node_transport_modes,
+    node_transport_summary,
+    pin_node,
+    require_tls_blockers,
+    set_http_fallback,
+    short_fingerprint,
+    unpinned_error_message,
 )
 
 LOG = logging.getLogger("phonecluster.dashboard")
@@ -153,6 +175,93 @@ def _redact_unauthenticated_summary(summary: dict[str, Any]) -> dict[str, Any]:
             "recovery_threshold": raw_tr.get("recovery_threshold", 2),
         }
     return out
+
+
+_LEGACY_HTTP_WARNING = (
+    "Plain HTTP: commands, job output and deploy env (including generated app passwords) sent to this phone "
+    "are readable by anyone on the same Wi-Fi. Pin its certificate as soon as possible."
+)
+_PIN_NEXT_STEP = (
+    "Pin {node_id}'s TLS certificate before the Master will send it commands: run `pc sync --node-id {node_id}` "
+    "on the Master (it also provisions the worker token), then click 'Reload Config from Disk'. Or re-pair the "
+    "phone, or type the fingerprint that `pc tls show` prints on the phone into its TLS panel."
+)
+
+
+def _node_is_same_host(node: NodeConfig) -> bool:
+    """True when every endpoint of `node` is on this machine (never for ADB forwards, which cross USB)."""
+    if is_adb_forwarded(node):
+        return False
+    hosts = node.all_hosts()
+    return bool(hosts) and all(is_same_host_endpoint(h) for h in hosts)
+
+
+def _worker_tls_info(node: NodeConfig, require_worker_tls: bool) -> dict[str, Any]:
+    """Master -> worker transport of one node, as shown on node cards and in `/api/status`."""
+    planes = node_transport_modes(node)
+    mode = node_transport_summary(node)
+    fp = node.tls_fingerprint
+    info: dict[str, Any] = {
+        "mode": mode,
+        "label": TRANSPORT_MODE_LABELS.get(mode, mode),
+        "encrypted": mode == MODE_TLS,
+        "planes": planes,
+        "fingerprint": fp,
+        "fingerprint_short": short_fingerprint(fp) if fp else "",
+        "fingerprint_display": format_fingerprint(fp) if fp else "",
+        "legacy_http": bool(node.legacy_http),
+        "same_host": _node_is_same_host(node),
+    }
+    if mode == MODE_UNPINNED:
+        endpoint = format_host_port(node.host, node.worker_port)
+        for plane, plane_mode in planes.items():
+            if plane_mode == MODE_UNPINNED and plane in {"usb", "wifi"}:
+                p_host, p_port = node.plane_endpoint(plane)
+                if p_host and p_port:
+                    endpoint = format_host_port(p_host, p_port)
+                    break
+        info["error"] = unpinned_error_message(node.id, endpoint)
+    elif mode == MODE_LEGACY_HTTP:
+        info["warning"] = _LEGACY_HTTP_WARNING + (
+            " network.require_worker_tls is on, so this worker refuses plain HTTP until it is pinned."
+            if require_worker_tls
+            else ""
+        )
+    elif mode == MODE_LOCAL_HTTP and require_worker_tls:
+        info["warning"] = (
+            "network.require_worker_tls is on, so this same-host worker refuses the Master's plain HTTP. "
+            f"Pin it with this machine's certificate (`pc tls pin {node.id} --local`)."
+        )
+    return info
+
+
+def _attach_worker_tls(controller: MasterController, summary: dict[str, Any]) -> dict[str, Any]:
+    """Add per-node `worker_tls` and a cluster-wide `worker_tls` block to a fresh `cluster_summary()`."""
+    if not isinstance(summary, dict):
+        return summary
+    with controller.config_lock:
+        require = bool(controller.config.network.require_worker_tls)
+        infos = {n.id: _worker_tls_info(n, require) for n in controller.config.nodes}
+    counts = {mode: 0 for mode in (MODE_TLS, MODE_LEGACY_HTTP, MODE_LOCAL_HTTP, MODE_UNPINNED)}
+    for info in infos.values():
+        counts[info["mode"]] = counts.get(info["mode"], 0) + 1
+    raw_nodes = summary.get("nodes")
+    if isinstance(raw_nodes, list):
+        for nd in raw_nodes:
+            if isinstance(nd, dict) and nd.get("id") in infos:
+                nd["worker_tls"] = infos[nd["id"]]
+    summary["worker_tls"] = {
+        "require_worker_tls": require,
+        "counts": counts,
+        "not_pinned": [nid for nid, i in infos.items() if i["mode"] == MODE_UNPINNED],
+        "legacy_http": [nid for nid, i in infos.items() if i["mode"] == MODE_LEGACY_HTTP],
+        "require_blockers": [nid for nid, i in infos.items() if i["mode"] != MODE_TLS],
+    }
+    return summary
+
+
+def _cluster_summary_with_tls(controller: MasterController) -> dict[str, Any]:
+    return _attach_worker_tls(controller, controller.cluster_summary())
 
 
 def _host_with_default_port(netloc: str, scheme: str) -> str:
@@ -401,7 +510,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   .node-card.hot { border-color: var(--warn); }
   .node-card.offline { border-color: var(--bad); opacity: 0.88; }
   .node-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 10px; }
-  .node-title { font-weight: 800; font-size: 1.08rem; display: flex; align-items: center; gap: 6px; }
+  .node-head > :first-child { min-width: 0; }
+  .node-title { font-weight: 800; font-size: 1.08rem; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .node-meta { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
 
   .cpu-btop-box {
@@ -815,6 +925,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <span id="node-filter-count" class="hint mono" style="margin:0;"></span>
       </div>
       <div id="node-tier-editor" class="card" style="display:none" aria-live="polite"></div>
+      <div id="node-tls-editor" class="card" style="display:none" aria-live="polite"></div>
 
       <div id="nodes-grid" class="nodes-grid"></div>
 
@@ -1168,10 +1279,12 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
             </div>
             <div class="field"><label for="add-pool">Pool Name</label><input id="add-pool" value="auto" placeholder="auto / compute / services / docker" /></div>
           </div>
+          <p class="hint">New phones start <strong>not pinned</strong>: the Master refuses to send them commands until their TLS certificate is pinned. After adding one, run <code class="mono">pc sync --node-id &lt;id&gt;</code> on the Master (pins it over SSH and provisions its token), then click Reload Config. Pairing over Wi-Fi above pins it automatically.</p>
           <div class="row">
             <button class="small primary" onclick="addManualNode()">+ Add Phone Manually</button>
             <button class="small" onclick="scanLan()">Scan Opt-In Workers</button>
           </div>
+          <div id="add-node-next" aria-live="polite" class="hint" style="display:none;"></div>
           <div id="discover-list" aria-live="polite" class="hint"></div>
         </div>
 
@@ -1413,6 +1526,12 @@ pc usb-hub verify</pre>
               <input id="hard-signed-only" type="checkbox" style="width:auto; padding:0;" /> Strict replay-proof HMAC-SHA256 only on workers (disable legacy raw <code class="mono">Bearer</code> fallback)
             </label>
           </div>
+          <div class="row" style="margin-bottom:4px;">
+            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+              <input id="hard-require-tls" type="checkbox" style="width:auto; padding:0;" /> <span>Workers refuse plain HTTP on <code class="mono">:8765</code>, pinned TLS only (<code class="mono">network.require_worker_tls</code>)</span>
+            </label>
+          </div>
+          <div id="hard-tls-status" class="hint" style="margin:0 0 10px;"></div>
           <div class="row">
             <button id="btn-save-hardening" class="primary small" onclick="saveHardeningSettings()">Save &amp; Push Hardening</button>
             <button class="small" onclick="pushLivePolicyToWorkers()">📡 Push Live Policy to All Workers</button>
@@ -1841,6 +1960,142 @@ async function saveNodeTier(nodeId) {
   });
 }
 
+/* ---------------- Master -> Worker pinned TLS (mirrors `pc tls pin|unpin|allow-http|deny-http`) ---------------- */
+const TLS_LEGACY_WARNING = 'Plain HTTP is readable by anyone on the same Wi-Fi: commands, job output and deploy env (including generated app passwords).';
+
+function workerTlsPill(wt) {
+  if (!wt || typeof wt !== 'object') return '';
+  const mode = String(wt.mode || '');
+  if (mode === 'tls') {
+    const fpTitle = wt.fingerprint_display ? ('Pinned TLS · SHA-256 ' + wt.fingerprint_display) : 'Pinned TLS';
+    return ' <span class="pill ok" title="' + esc(fpTitle) + '">🔒 TLS</span>';
+  }
+  if (mode === 'legacy-http') {
+    return ' <span class="pill warn" title="' + esc(TLS_LEGACY_WARNING) + '">⚠ PLAIN HTTP</span>';
+  }
+  if (mode === 'local-http') {
+    return ' <span class="pill neutral" title="Same machine as the Master: control traffic never leaves this machine">⌂ SAME HOST</span>';
+  }
+  return ' <span class="pill bad" title="' + esc(wt.error || 'No pinned TLS certificate: the Master refuses to send it commands') + '">✕ NOT PINNED</span>';
+}
+
+function findLiveNode(nodeId) {
+  if (!lastLive || !lastLive.summary) return null;
+  return (lastLive.summary.nodes || []).find(x => x.id === nodeId) || null;
+}
+
+function openNodeTlsEditor(nodeId) {
+  const n = findLiveNode(nodeId);
+  const ed = document.getElementById('node-tls-editor');
+  if (!n || !ed) return;
+  const wt = (n.worker_tls && typeof n.worker_tls === 'object') ? n.worker_tls : {};
+  const mode = String(wt.mode || 'unpinned');
+  let html = '<div class="row" style="justify-content:space-between; margin-bottom:8px;">'
+    + '<h3 style="margin:0;">Master→Worker TLS for <span class="mono">' + esc(n.id) + '</span> (' + esc(n.host) + ')</h3>'
+    + '<button class="small ghost" onclick="closeNodeTlsEditor()">✕ Close</button></div>'
+    + '<p class="hint" style="margin:0 0 6px;">Transport:' + workerTlsPill(wt) + ' ' + esc(wt.label || mode) + '</p>';
+  if (wt.fingerprint_display) {
+    html += '<p class="hint mono" style="margin:0 0 6px; overflow-wrap:anywhere;">Pinned SHA-256: ' + esc(wt.fingerprint_display) + '</p>';
+  }
+  if (wt.error) html += '<p class="hint" style="color:var(--bad); margin:0 0 6px;">' + esc(wt.error) + '</p>';
+  if (wt.warning) html += '<p class="hint" style="color:var(--warn); margin:0 0 6px;">⚠ ' + esc(wt.warning) + '</p>';
+  html += '<div class="field"><label for="tls-fp-input">SHA-256 fingerprint shown by <code class="mono">pc tls show</code> on the phone itself</label>'
+    + '<input id="tls-fp-input" class="mono" autocomplete="off" spellcheck="false" placeholder="AB:CD:EF:… (64 hex characters, colons optional)" /></div>'
+    + '<p class="hint" style="margin:0 0 8px;">Run <code class="mono">pc tls show</code> in Termux on that phone and type what it prints. '
+    + 'Never copy a fingerprint from what the network presents: only the phone itself proves which certificate is genuine. '
+    + 'Easier: <code class="mono">pc sync --node-id ' + esc(n.id) + '</code> on the Master pins it over SSH (then click Reload Config from Disk).</p>'
+    + '<div class="row" style="margin:0;">'
+    + '<button id="btn-tls-pin" class="small primary" onclick="pinNodeTls(' + jsArg(n.id) + ', false)">' + (wt.fingerprint ? 'Replace Pinned Certificate' : 'Pin Certificate') + '</button>';
+  if (wt.same_host) {
+    html += '<button id="btn-tls-pin-local" class="small" onclick="pinNodeTls(' + jsArg(n.id) + ', true)" title="Reads this machine’s own worker certificate from disk (pc tls pin --local)">Pin This Machine’s Certificate</button>';
+  }
+  if (wt.fingerprint) {
+    html += '<button id="btn-tls-unpin" class="small danger" onclick="unpinNodeTls(' + jsArg(n.id) + ')">Unpin</button>';
+  }
+  if (wt.legacy_http) {
+    html += '<button id="btn-tls-deny-http" class="small" onclick="setNodeHttpFallback(' + jsArg(n.id) + ', false)">Remove Plain-HTTP Fallback</button>';
+  } else if (mode === 'unpinned') {
+    html += '<button id="btn-tls-allow-http" class="small danger" onclick="setNodeHttpFallback(' + jsArg(n.id) + ', true)">Allow Plain HTTP (Legacy)</button>';
+  }
+  html += '</div>';
+  if (mode === 'unpinned') {
+    html += '<p class="hint" style="color:var(--warn); margin:8px 0 0;">⚠ Allow plain HTTP only as a short stopgap for a phone without openssl. ' + esc(TLS_LEGACY_WARNING) + '</p>';
+  }
+  ed.style.display = 'block';
+  ed.innerHTML = html;
+}
+
+function closeNodeTlsEditor() {
+  const ed = document.getElementById('node-tls-editor');
+  if (ed) {
+    ed.style.display = 'none';
+    ed.innerHTML = '';
+  }
+}
+
+function _normTlsFingerprint(raw) {
+  return String(raw || '').trim().toLowerCase().replace(/^sha256( fingerprint)?\s*[:=]\s*/, '').replace(/[:\s]/g, '');
+}
+
+async function pinNodeTls(nodeId, useLocal) {
+  const n = findLiveNode(nodeId);
+  const wt = (n && n.worker_tls && typeof n.worker_tls === 'object') ? n.worker_tls : {};
+  let payload;
+  if (useLocal) {
+    payload = { node_id: nodeId, local: true };
+  } else {
+    const raw = (document.getElementById('tls-fp-input')?.value || '').trim();
+    if (!raw) { showToast('Type the fingerprint that pc tls show prints on the phone first.', 'warn'); return; }
+    const clean = _normTlsFingerprint(raw);
+    if (wt.fingerprint && clean !== wt.fingerprint
+        && !confirmAction('Replace the pinned certificate of ' + nodeId + '? Do this only if the phone was reinstalled or its ~/.phonecluster/tls was reset, and the new fingerprint came from pc tls show on the phone itself.')) return;
+    payload = { node_id: nodeId, fingerprint: raw };
+  }
+  await withBusyAction('tls-pin:' + nodeId, useLocal ? 'btn-tls-pin-local' : 'btn-tls-pin', 'Pinning...', async () => {
+    const data = await authPost('/api/tls/pin', payload);
+    if (data.error) { showToast('Pin failed: ' + data.error, 'bad'); return; }
+    closeNodeTlsEditor();
+    const verb = data.status === 'changed' ? 'Re-pinned' : (data.status === 'unchanged' ? 'Already pinned' : 'Pinned');
+    showToast(verb + ' ' + nodeId + ': SHA-256 ' + (data.fingerprint_display || ''), 'ok');
+    refreshLive({ fresh: true });
+  });
+}
+
+async function unpinNodeTls(nodeId) {
+  const requireOn = Boolean(lastLive && lastLive.summary && lastLive.summary.worker_tls && lastLive.summary.worker_tls.require_worker_tls);
+  if (!confirmAction('Unpin ' + nodeId + '? The Master refuses to send it commands until it is pinned again'
+      + (requireOn ? ', and its worker refuses plain HTTP.' : '.'))) return;
+  await withBusyAction('tls-unpin:' + nodeId, 'btn-tls-unpin', 'Unpinning...', async () => {
+    const data = await authPost('/api/tls/unpin', { node_id: nodeId });
+    if (data.error) { showToast('Unpin failed: ' + data.error, 'bad'); return; }
+    closeNodeTlsEditor();
+    showToast('Unpinned ' + nodeId + '. ' + (data.warning || 'The Master refuses it until it is pinned again.'), 'warn');
+    refreshLive({ fresh: true });
+  });
+}
+
+async function setNodeHttpFallback(nodeId, allow) {
+  const n = findLiveNode(nodeId);
+  const pinned = Boolean(n && n.worker_tls && n.worker_tls.fingerprint);
+  if (allow) {
+    if (!confirmAction('Allow PLAIN HTTP to ' + nodeId + '? ' + TLS_LEGACY_WARNING + ' Use it only until the phone can be pinned.')) return;
+  } else if (!pinned && !confirmAction('Remove the plain-HTTP fallback for ' + nodeId + '? Without a pinned certificate the Master refuses it.')) {
+    return;
+  }
+  await withBusyAction('tls-http:' + nodeId, allow ? 'btn-tls-allow-http' : 'btn-tls-deny-http', 'Saving...', async () => {
+    const data = await authPost(allow ? '/api/tls/allow-http' : '/api/tls/deny-http', { node_ids: [nodeId] });
+    if (data.error) { showToast('Update failed: ' + data.error, 'bad'); return; }
+    closeNodeTlsEditor();
+    if (allow) {
+      showToast(data.warning || ('Plain HTTP allowed for ' + nodeId + '.'), 'warn');
+    } else {
+      const refused = Array.isArray(data.now_refused) && data.now_refused.length > 0;
+      showToast('Plain-HTTP fallback removed for ' + nodeId + '.' + (refused ? ' The Master refuses it until it is pinned.' : ''), refused ? 'warn' : 'ok');
+    }
+    refreshLive({ fresh: true });
+  });
+}
+
 // Interactive Web Terminal state
 const termCwds = {};
 const termHistory = [];
@@ -2192,7 +2447,7 @@ function initPreferences() {
       el.addEventListener('change', markGwDirty);
     }
   }
-  for (const id of ['hard-subnet', 'hard-ag-url', 'hard-req-auth', 'hard-src-ip', 'hard-signed-only']) {
+  for (const id of ['hard-subnet', 'hard-ag-url', 'hard-req-auth', 'hard-src-ip', 'hard-signed-only', 'hard-require-tls']) {
     const el = document.getElementById(id);
     if (el) {
       const markHardDirty = () => {
@@ -2835,8 +3090,12 @@ function renderNodesGrid(live) {
         cardCls = 'node-card hot';
       }
 
+      const wt = (n.worker_tls && typeof n.worker_tls === 'object') ? n.worker_tls : null;
       let bodyHtml = '';
-      if (!n.online) {
+      if (!n.online && wt && wt.mode === 'unpinned') {
+        bodyHtml = '<p class="hint" style="color:var(--bad);">' + esc(wt.error || 'No pinned TLS certificate: the Master refuses it.') + '</p>'
+          + '<p class="hint mono" style="font-size:0.78rem; margin-top:4px;">Pin it: <code>' + esc('pc sync --node-id ' + n.id) + '</code>, then Reload Config from Disk; or click TLS and type the fingerprint from <code>pc tls show</code> on the phone.</p>';
+      } else if (!n.online) {
         const fixCmd = isUsbNode ? ('pc usb-hub verify && pc sync --node-id ' + n.id) : ('pc sync --node-id ' + n.id);
         bodyHtml = '<p class="hint">Unreachable: ' + esc(n.error || 'connection refused') + '</p>'
           + '<p class="hint mono" style="font-size:0.78rem; margin-top:4px;">Tip: start worker via <code>' + esc(fixCmd) + '</code></p>';
@@ -2908,9 +3167,14 @@ function renderNodesGrid(live) {
           + '</div>';
       }
 
+      if (wt && wt.warning) {
+        bodyHtml += '<p class="hint" style="color:var(--warn);">⚠ ' + esc(wt.warning) + '</p>';
+      }
+
       const rolePill = n.role === 'master'
         ? '<span class="pill purple">MASTER</span>'
         : '<span class="pill neutral">WORKER</span>';
+      const tlsPill = workerTlsPill(wt);
       const usbPill = isUsbNode ? ' <span class="pill accent">🔌 USB</span>' : '';
       const tr = (n.transport && typeof n.transport === 'object') ? n.transport : null;
       let trPill = '';
@@ -2935,12 +3199,16 @@ function renderNodesGrid(live) {
           + ' · DATA:' + (tr.data_plane || 'wifi').toUpperCase() + ' ' + (tr.data_host || n.host);
       }
       const noteHtml = n.notes ? '<div class="node-note">' + esc(n.notes) + '</div>' : '';
+      const tlsMetaHtml = (wt && wt.fingerprint_short)
+        ? '<div class="node-meta mono" title="' + esc('Pinned TLS certificate, SHA-256 ' + (wt.fingerprint_display || '')) + '">🔒 ' + esc(wt.fingerprint_short) + '…</div>'
+        : '';
 
       let actionsHtml = '<div class="node-actions">'
         + '<button class="small primary" data-action="terminal" onclick="openNodeTerminal(' + jsArg(n.id) + ')">Terminal</button>'
         + '<button class="small" data-action="edit" onclick="openNodeTierEditor(' + jsArg(n.id) + ')">Tier / Pool</button>'
         + '<button class="small" data-action="ssh" onclick="copyNodeSsh(' + jsArg(n.id) + ')" title="Copy SSH command">Copy SSH</button>'
-        + '<button class="small" data-action="push" onclick="pushSingleNodePolicy(' + jsArg(n.id) + ')" title="Push live config to this phone">Sync</button>';
+        + '<button class="small" data-action="push" onclick="pushSingleNodePolicy(' + jsArg(n.id) + ')" title="Push live config to this phone">Sync</button>'
+        + '<button class="small" data-action="tls" onclick="openNodeTlsEditor(' + jsArg(n.id) + ')" title="Pinned TLS certificate &amp; plain-HTTP fallback">TLS</button>';
       if (n.role !== 'master') {
         actionsHtml += n.quarantined
           ? '<button class="small primary" data-action="quarantine" onclick="toggleQuarantine(' + jsArg(n.id) + ', false)">Unblock</button>'
@@ -2953,8 +3221,8 @@ function renderNodesGrid(live) {
       card.className = cardCls;
       card.dataset.nodeId = n.id;
       card.innerHTML = '<div><div class="node-head">'
-        + '<div><div class="node-title">' + esc(n.id) + ' ' + rolePill + ' ' + tierPillHtml(n.tier, n.pool) + usbPill + trPill + '</div>'
-        + '<div class="node-meta mono">' + esc(hostDisp) + '</div>' + noteHtml + '</div>'
+        + '<div><div class="node-title">' + esc(n.id) + ' ' + rolePill + ' ' + tierPillHtml(n.tier, n.pool) + usbPill + trPill + tlsPill + '</div>'
+        + '<div class="node-meta mono">' + esc(hostDisp) + '</div>' + tlsMetaHtml + noteHtml + '</div>'
         + badge + '</div>' + bodyHtml + '</div>' + actionsHtml;
       grid.appendChild(card);
       if (focusedNode === n.id) {
@@ -4199,11 +4467,25 @@ async function scanLan() {
   });
 }
 
+function showAddedNodeNextStep(data) {
+  const nodeId = String((data.node && data.node.id) || '');
+  const box = document.getElementById('add-node-next');
+  if (box) {
+    box.style.display = data.next_step ? '' : 'none';
+    box.innerHTML = data.next_step
+      ? '<span class="pill bad">✕ NOT PINNED</span> <strong>' + esc(nodeId) + '</strong>: ' + esc(data.next_step)
+      : '';
+  }
+  showToast(data.next_step
+    ? ('Added ' + nodeId + '. Next: pin its TLS certificate (pc sync --node-id ' + nodeId + ', then Reload Config).')
+    : ('Added ' + nodeId + '.'), data.next_step ? 'warn' : 'ok');
+}
+
 async function addDiscoveredNode(host, worker_port, ssh_port, ssh_user) {
   await withBusyAction('add-disc:' + host, null, '', async () => {
     const data = await authPost('/api/nodes/add', { host, worker_port, ssh_port, ssh_user });
     if (data.error) { showToast('Could not add node: ' + data.error, 'bad'); return; }
-    showToast('Added ' + data.node.id + '. Run pc sync on the Master to provision its worker token.', 'ok');
+    showAddedNodeNextStep(data);
     scanLan();
     refreshLive();
   });
@@ -4222,7 +4504,7 @@ async function addManualNode() {
     const data = await authPost('/api/nodes/add', { host, ssh_user, ssh_port, max_concurrency, tier, pool });
     if (data.error) { showToast('Could not add phone: ' + data.error, 'bad'); return; }
     document.getElementById('add-host').value = '';
-    showToast('Added ' + data.node.id + '. Run pc sync on the Master to provision its worker token.', 'ok');
+    showAddedNodeNextStep(data);
     refreshLive();
   });
 }
@@ -4591,7 +4873,7 @@ async function loadNetworkAudit() {
       if (!nodes.length) {
         nb.innerHTML = '<p class="hint">No phones configured yet.</p>';
       } else {
-        nb.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr><th>Phone</th><th>Tier</th><th>Token Isolation</th><th>Master-IP Lock</th><th>Open Ports</th><th>Proxy Traffic</th><th>Action</th></tr></thead><tbody>'
+        nb.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr><th>Phone</th><th>Tier</th><th>Token Isolation</th><th>Master→Worker</th><th>Master-IP Lock</th><th>Open Ports</th><th>Proxy Traffic</th><th>Action</th></tr></thead><tbody>'
           + nodes.map(n => {
               const tokPill = n.token_isolated ? '<span class="pill ok">✓ Unique</span>' : '<span class="pill warn">⚠ Shared</span>';
               const ipPill = n.role === 'master'
@@ -4615,7 +4897,7 @@ async function loadNetworkAudit() {
                 ? '<strong>' + esc(n.id) + '</strong> <span class="pill bad">QUARANTINED</span>'
                 : '<strong>' + esc(n.id) + '</strong>';
               return '<tr><td>' + nameBadge + '<div class="hint mono" style="margin:0;">' + esc(n.host) + '</div></td>'
-                + '<td>' + tierPillHtml(n.tier, n.pool) + '</td><td>' + tokPill + '</td><td>' + ipPill + '</td>'
+                + '<td>' + tierPillHtml(n.tier, n.pool) + '</td><td>' + tokPill + '</td><td>' + workerTlsPill({ mode: n.transport }) + '</td><td>' + ipPill + '</td>'
                 + '<td>' + portCell + '</td><td>' + traf + '</td><td>' + act + '</td></tr>';
             }).join('')
           + '</tbody></table></div>';
@@ -4651,6 +4933,15 @@ async function loadNetworkAudit() {
       document.getElementById('hard-src-ip').checked = Boolean(hd.enforce_worker_source_ip);
       const signedEl = document.getElementById('hard-signed-only');
       if (signedEl) signedEl.checked = Boolean(hd.require_signed_requests);
+      const reqTlsEl = document.getElementById('hard-require-tls');
+      if (reqTlsEl) reqTlsEl.checked = Boolean(hd.require_worker_tls);
+    }
+    const tlsStatusEl = document.getElementById('hard-tls-status');
+    if (tlsStatusEl) {
+      const notPinned = nodes.filter(x => x && x.transport !== 'tls').map(x => String(x.id));
+      tlsStatusEl.textContent = notPinned.length
+        ? ('Pin every phone first, including the Master’s own. Not pinned yet: ' + notPinned.join(', ') + ' (TLS button on each card in Tab 1, or pc sync).')
+        : (nodes.length ? 'Every phone is pinned, so workers can refuse plain HTTP.' : '');
     }
 
     if (cb) {
@@ -5122,9 +5413,15 @@ async function saveHardeningSettings() {
     showToast('Custom AdGuard URL must be a valid http:// or https:// URL without spaces or credentials.', 'warn');
     return;
   }
+  const reqTlsBox = document.getElementById('hard-require-tls');
+  if (reqTlsBox) payload.require_worker_tls = reqTlsBox.checked;
   const prevSigned = Boolean(lastNetAudit && lastNetAudit.hardening && lastNetAudit.hardening.require_signed_requests);
   if (payload.require_signed_requests && !prevSigned) {
     if (!confirmAction('Require HMAC-SHA256 signed requests on all workers? Legacy scripts using raw Bearer tokens will be rejected until upgraded.')) return;
+  }
+  const prevReqTls = Boolean(lastNetAudit && lastNetAudit.hardening && lastNetAudit.hardening.require_worker_tls);
+  if (payload.require_worker_tls && !prevReqTls) {
+    if (!confirmAction('Make every worker refuse plain HTTP on :8765? Only a Master holding each phone’s pinned certificate can control it afterwards.')) return;
   }
   await withBusyAction('save-hardening', 'btn-save-hardening', 'Saving...', async () => {
     const data = await authPost('/api/network/hardening', payload);
@@ -6425,6 +6722,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             raise ValueError(f"'{key}' must be a boolean")
         return val
 
+    def _tls_node_id_arg(self, body: dict[str, Any]) -> str | None:
+        """Return the request's `node_id`, or send 400 and return None."""
+        raw = body.get("node_id")
+        if not isinstance(raw, str) or not raw.strip():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing node_id"})
+            return None
+        return raw.strip()
+
     def _require_auth(self) -> bool:
         client_ip = normalize_host(str(self.client_address[0]))
         blocked, retry_after = self.server.rate_limiter.is_blocked(client_ip)
@@ -6680,7 +6985,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             is_authed = verify_token(self.headers, self.server.controller.config.auth_token)
             if path == "/api/status":
-                summary = self.server.controller.cluster_summary()
+                summary = _cluster_summary_with_tls(self.server.controller)
                 if not is_authed:
                     summary = _redact_unauthenticated_summary(summary)
                 self._send_json(HTTPStatus.OK, summary)
@@ -6816,6 +7121,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/nodes/add",
             "/api/nodes/update",
             "/api/nodes/remove",
+            "/api/tls/pin",
+            "/api/tls/unpin",
+            "/api/tls/allow-http",
+            "/api/tls/deny-http",
             "/api/workloads/action",
             "/api/settings",
             "/api/settings/test-webhook",
@@ -7424,9 +7733,31 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     new_signed = self._parse_bool_arg(
                         body, "require_signed_requests", cur_net.require_signed_requests
                     )
+                    new_req_tls = self._parse_bool_arg(body, "require_worker_tls", cur_net.require_worker_tls)
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
+                if new_req_tls and not cur_net.require_worker_tls:
+                    # Same rule as `pc tls require on`: every node, same-host ones included, must be pinned first.
+                    tls_blockers = require_tls_blockers(ctrl.config.nodes)
+                    if tls_blockers:
+                        local_ids = [nid for nid, mode in tls_blockers.items() if mode == MODE_LOCAL_HTTP]
+                        local_hint = (
+                            f" For this machine's own worker ({local_ids[0]}), use 'Pin This Machine's Certificate' "
+                            f"in its TLS panel (`pc tls pin {local_ids[0]} --local`)."
+                            if local_ids
+                            else ""
+                        )
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {
+                                "error": f"Not pinned yet: {', '.join(tls_blockers)}. Their workers would refuse the "
+                                f"Master once they refuse plain HTTP. Pin them first (`pc sync`, re-pairing, or each "
+                                f"phone's TLS panel).{local_hint}",
+                                "not_pinned": list(tls_blockers),
+                            },
+                        )
+                        return
                 master_node = next(
                     (n for n in ctrl.config.nodes if n.role == "master"),
                     ctrl.config.nodes[0] if ctrl.config.nodes else None,
@@ -7505,9 +7836,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 prev_req_auth = ctrl.config.dashboard_require_auth
                 prev_net_obj = ctrl.config.network
                 ctrl.config.dashboard_require_auth = new_req_auth
-                ctrl.config.network = NetworkHardeningConfig(
+                # replace() keeps fields this form does not edit (llama_rpc_clients) instead of resetting them.
+                ctrl.config.network = dataclasses.replace(
+                    cur_net,
                     enforce_worker_source_ip=new_src_ip,
                     require_signed_requests=new_signed,
+                    require_worker_tls=new_req_tls,
                     allowed_master_ips=ips,
                     adguard_url=ag_url,
                     lan_subnet=lan_sub,
@@ -7524,6 +7858,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "dashboard_require_auth": ctrl.config.dashboard_require_auth,
                     "enforce_worker_source_ip": ctrl.config.network.enforce_worker_source_ip,
                     "require_signed_requests": ctrl.config.network.require_signed_requests,
+                    "require_worker_tls": ctrl.config.network.require_worker_tls,
                     "allowed_master_ips": list(ctrl.config.network.allowed_master_ips),
                 }
             resp_hardening["pushed"] = ctrl.push_config_to_all()
@@ -7700,10 +8035,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 ctrl.config.nodes.append(new_node)
                 if not self._save_config_or_rollback(lambda: ctrl.config.nodes.pop()):
                     return
-            self._send_json(
-                HTTPStatus.OK,
-                {"node": {"id": new_node.id, "host": new_node.host, "tier": new_node.tier, "pool": new_node.pool}},
-            )
+                new_tls = _worker_tls_info(new_node, ctrl.config.network.require_worker_tls)
+            add_resp: dict[str, Any] = {
+                "node": {"id": new_node.id, "host": new_node.host, "tier": new_node.tier, "pool": new_node.pool},
+                "worker_tls": new_tls,
+            }
+            if new_tls["mode"] != MODE_TLS:
+                # A new phone has no pinned certificate, so the Master refuses it until `pc sync` or pairing pins it.
+                add_resp["next_step"] = _PIN_NEXT_STEP.format(node_id=new_node.id)
+            self._send_json(HTTPStatus.OK, add_resp)
 
         elif path == "/api/nodes/update":
             node_id = str(body.get("id") or "").strip()
@@ -7915,6 +8255,169 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     return
             self.server.gateway_manager.disconnect_node(node_id)
             self._send_json(HTTPStatus.OK, {"removed": node_id})
+
+        elif path == "/api/tls/pin":
+            # Mirrors `pc tls pin`. The fingerprint is one the operator typed after reading `pc tls show` on the
+            # phone itself, or (`local: true`) this machine's own worker certificate read from disk. The dashboard
+            # never pins whatever certificate the network presents.
+            node_id = self._tls_node_id_arg(body)
+            if node_id is None:
+                return
+            try:
+                use_local = self._parse_bool_arg(body, "local", False)
+                fingerprint = validate_tls_fingerprint(body.get("fingerprint"))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if use_local and fingerprint:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Pass either a fingerprint or \"local\": true, not both."})
+                return
+            if use_local:
+                try:
+                    identity = load_worker_identity()
+                except TLSIdentityError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
+                if identity is None:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": "This machine has no worker TLS certificate yet. Start its worker first (it creates one with openssl)."},
+                    )
+                    return
+                fingerprint = identity.fingerprint
+            elif not fingerprint:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Type the SHA-256 fingerprint that `pc tls show` prints on the phone itself (64 hex characters, colons optional)."},
+                )
+                return
+            with ctrl.config_lock:
+                pin_target = next((n for n in ctrl.config.nodes if n.id == node_id), None)
+                if pin_target is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"node '{node_id}' not found"})
+                    return
+                if use_local and not _node_is_same_host(pin_target):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"'{node_id}' is not on this machine, so its certificate cannot be read here. "
+                                  "Type the fingerprint that `pc tls show` prints on that phone."},
+                    )
+                    return
+                prev_pin = (pin_target.tls_fingerprint, pin_target.legacy_http)
+                pin_result = pin_node(pin_target, fingerprint)
+                if pin_result["status"] != "unchanged" or pin_result["legacy_http_cleared"]:
+
+                    def _rb_pin() -> None:
+                        pin_target.tls_fingerprint, pin_target.legacy_http = prev_pin
+
+                    if not self._save_config_or_rollback(_rb_pin):
+                        return
+                pin_info = _worker_tls_info(pin_target, ctrl.config.network.require_worker_tls)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    **pin_result,
+                    "fingerprint_display": format_fingerprint(fingerprint),
+                    "source": "local" if use_local else "typed",
+                    "worker_tls": pin_info,
+                },
+            )
+
+        elif path == "/api/tls/unpin":
+            node_id = self._tls_node_id_arg(body)
+            if node_id is None:
+                return
+            with ctrl.config_lock:
+                unpin_target = next((n for n in ctrl.config.nodes if n.id == node_id), None)
+                if unpin_target is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"node '{node_id}' not found"})
+                    return
+                prev_fp = unpin_target.tls_fingerprint
+                if prev_fp:
+                    unpin_target.tls_fingerprint = ""
+
+                    def _rb_unpin() -> None:
+                        unpin_target.tls_fingerprint = prev_fp
+
+                    if not self._save_config_or_rollback(_rb_unpin):
+                        return
+                require_tls_now = ctrl.config.network.require_worker_tls
+                unpin_info = _worker_tls_info(unpin_target, require_tls_now)
+            unpin_resp: dict[str, Any] = {
+                "node_id": node_id,
+                "status": "unpinned" if prev_fp else "unchanged",
+                "previous": prev_fp,
+                "worker_tls": unpin_info,
+            }
+            if prev_fp and require_tls_now:
+                unpin_resp["warning"] = (
+                    "network.require_worker_tls is on, so this phone's worker refuses the Master until it is pinned again."
+                )
+            self._send_json(HTTPStatus.OK, unpin_resp)
+
+        elif path in {"/api/tls/allow-http", "/api/tls/deny-http"}:
+            # Mirrors `pc tls allow-http [--unpinned]` and `pc tls deny-http [--all]`.
+            allow_http = path == "/api/tls/allow-http"
+            flag = "unpinned" if allow_http else "all"
+            try:
+                use_flag = self._parse_bool_arg(body, flag, False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            raw_ids = body.get("node_ids")
+            http_ids: list[str] = []
+            if raw_ids is not None:
+                if (
+                    not isinstance(raw_ids, list)
+                    or len(raw_ids) > MAX_CLUSTER_NODES
+                    or not all(isinstance(x, str) for x in raw_ids)
+                ):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "node_ids must be a list of node ID strings"})
+                    return
+                http_ids = list(dict.fromkeys(x.strip() for x in raw_ids if x.strip()))
+            if use_flag == bool(http_ids):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Pass either node_ids or \"{flag}\": true."})
+                return
+            with ctrl.config_lock:
+                if use_flag:
+                    http_targets = http_fallback_targets(ctrl.config.nodes, allow_http)
+                else:
+                    by_id = {n.id: n for n in ctrl.config.nodes}
+                    missing = [nid for nid in http_ids if nid not in by_id]
+                    if missing:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown node(s): {', '.join(missing)}"})
+                        return
+                    http_targets = [by_id[nid] for nid in http_ids]
+                prev_http = [(n, n.legacy_http) for n in http_targets]
+                changed_ids, skipped_ids = set_http_fallback(http_targets, allow_http)
+                if changed_ids:
+
+                    def _rb_http() -> None:
+                        for n_prev, was_http in prev_http:
+                            n_prev.legacy_http = was_http
+
+                    if not self._save_config_or_rollback(_rb_http):
+                        return
+                require_tls_now = ctrl.config.network.require_worker_tls
+                http_infos = {n.id: _worker_tls_info(n, require_tls_now) for n in http_targets}
+            http_resp: dict[str, Any] = {
+                "legacy_http": allow_http,
+                "changed": changed_ids,
+                "skipped_pinned": skipped_ids,
+                "now_refused": [nid for nid, i in http_infos.items() if i["mode"] == MODE_UNPINNED],
+                "nodes": http_infos,
+            }
+            if allow_http and changed_ids:
+                http_resp["warning"] = (
+                    "Commands, job output and deploy env (including generated app passwords) sent to "
+                    f"{', '.join(changed_ids)} are readable by anyone on the same Wi-Fi. Pin them as soon as possible."
+                    + (
+                        " network.require_worker_tls is on, so their workers refuse plain HTTP anyway until pinned."
+                        if require_tls_now
+                        else ""
+                    )
+                )
+            self._send_json(HTTPStatus.OK, http_resp)
 
         elif path == "/api/settings":
             with ctrl.config_lock:
@@ -8601,7 +9104,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:
     return {
-        "summary": controller.cluster_summary(),
+        "summary": _cluster_summary_with_tls(controller),
         "jobs": controller.get_all_jobs(),
         "history": controller.metrics_history.snapshot(),
     }

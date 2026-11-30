@@ -83,16 +83,20 @@ from .worker import WorkerState, serve_worker
 from .workertls import (
     MODE_LEGACY_HTTP,
     MODE_LOCAL_HTTP,
-    MODE_TLS,
     MODE_UNPINNED,
+    TRANSPORT_MODE_LABELS,
     TLSIdentityError,
     ensure_worker_identity,
     format_fingerprint,
+    http_fallback_targets,
     load_worker_identity,
     node_transport_modes,
     node_transport_summary,
     normalize_fingerprint,
+    pin_node,
     probe_worker_certificate,
+    require_tls_blockers,
+    set_http_fallback,
     setup_worker_tls,
     short_fingerprint,
 )
@@ -2006,12 +2010,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return subprocess.call(cmd, env={**os.environ, "PHONECLUSTER_MODULE_ROOT": str(REPO_ROOT)})
 
 
-_TLS_MODE_LABELS = {
-    MODE_TLS: "pinned TLS",
-    MODE_LEGACY_HTTP: "PLAIN HTTP (legacy fallback)",
-    MODE_LOCAL_HTTP: "same host (no network)",
-    MODE_UNPINNED: "NOT PINNED (refused)",
-}
+_TLS_MODE_LABELS = TRANSPORT_MODE_LABELS
 _TLS_RELOAD_HINT = "If the dashboard is running, click 'Reload Config from Disk' (or restart it) to apply."
 
 
@@ -2141,11 +2140,10 @@ def _tls_pin(cfg: Any, cfg_path: Path, args: argparse.Namespace) -> int:
         if not fingerprint:
             print("Error: pass the fingerprint (from `pc tls show` on the phone), --local, or --from-probe.", file=sys.stderr)
             return 2
-    previous = node.tls_fingerprint
-    node.tls_fingerprint = fingerprint
-    node.legacy_http = False
+    result = pin_node(node, fingerprint)
     save_config(cfg, cfg_path)
-    note = f" (replaced {short_fingerprint(previous)}...)" if previous and previous != fingerprint else ""
+    previous = result["previous"]
+    note = f" (replaced {short_fingerprint(previous)}...)" if result["status"] == "changed" else ""
     print(f"Pinned {node.id}: {format_fingerprint(fingerprint)}{note}")
     print(_TLS_RELOAD_HINT)
     return 0
@@ -2174,10 +2172,8 @@ def _cmd_tls(args: argparse.Namespace) -> int:
         return 2
     if action in {"allow-http", "deny-http"}:
         allow = action == "allow-http"
-        if allow and args.unpinned:
-            targets = [n for n in cfg.nodes if node_transport_summary(n) == MODE_UNPINNED]
-        elif not allow and args.all:
-            targets = [n for n in cfg.nodes if n.legacy_http]
+        if (allow and args.unpinned) or (not allow and args.all):
+            targets = http_fallback_targets(cfg.nodes, allow)
         else:
             if not args.node_ids:
                 print(f"Error: name node IDs or pass {'--unpinned' if allow else '--all'}.", file=sys.stderr)
@@ -2187,14 +2183,9 @@ def _cmd_tls(args: argparse.Namespace) -> int:
             except KeyError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 2
-        changed: list[str] = []
-        for n in targets:
-            if allow and n.tls_fingerprint:
-                print(f"{n.id} has a pinned certificate, so it always uses TLS; legacy_http left unchanged.")
-                continue
-            if n.legacy_http != allow:
-                n.legacy_http = allow
-                changed.append(n.id)
+        changed, skipped = set_http_fallback(targets, allow)
+        for nid in skipped:
+            print(f"{nid} has a pinned certificate, so it always uses TLS; legacy_http left unchanged.")
         if changed:
             save_config(cfg, cfg_path)
         if allow:
@@ -2213,9 +2204,10 @@ def _cmd_tls(args: argparse.Namespace) -> int:
         want = args.state == "on"
         if want:
             # Same-host nodes count too: once workers refuse plain HTTP, the Master's own worker needs a pin.
-            weak = [n.id for n in cfg.nodes if node_transport_summary(n) != MODE_TLS]
+            blockers = require_tls_blockers(cfg.nodes)
+            weak = list(blockers)
             if weak and not args.force:
-                local = [n.id for n in cfg.nodes if node_transport_summary(n) == MODE_LOCAL_HTTP]
+                local = [nid for nid, mode in blockers.items() if mode == MODE_LOCAL_HTTP]
                 local_hint = f" For this machine's own worker: pc tls pin {local[0]} --local." if local else ""
                 print(
                     f"Not pinned yet: {', '.join(weak)}. Their workers would refuse the Master. Pin them first "

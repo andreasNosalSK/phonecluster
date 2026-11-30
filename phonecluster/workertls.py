@@ -781,6 +781,73 @@ def probe_worker_certificate(host: str, port: int, timeout: float = 3.0) -> str:
 # Master config helpers (used by `pc sync`, pairing, and `pc tls`)
 # ---------------------------------------------------------------------------
 
+TRANSPORT_MODE_LABELS = {
+    MODE_TLS: "pinned TLS",
+    MODE_LEGACY_HTTP: "PLAIN HTTP (legacy fallback)",
+    MODE_LOCAL_HTTP: "same host (no network)",
+    MODE_UNPINNED: "NOT PINNED (refused)",
+}
+
+
+def pin_node(node: Any, fingerprint: str) -> dict[str, Any]:
+    """Pin `fingerprint` on an in-memory node and clear its plain-HTTP fallback; the caller saves the config.
+
+    `status` is "pinned" (no earlier pin), "changed" (a different pin was replaced) or "unchanged".
+    """
+    clean = normalize_fingerprint(fingerprint)
+    if not clean:
+        raise ValueError("A TLS fingerprint is required.")
+    previous = str(getattr(node, "tls_fingerprint", "") or "")
+    cleared_http = bool(getattr(node, "legacy_http", False))
+    node.tls_fingerprint = clean
+    node.legacy_http = False
+    status = "pinned" if not previous else ("changed" if previous != clean else "unchanged")
+    return {
+        "node_id": str(node.id),
+        "status": status,
+        "fingerprint": clean,
+        "previous": previous,
+        "legacy_http_cleared": cleared_http,
+    }
+
+
+def http_fallback_targets(nodes: Any, allow: bool) -> list[Any]:
+    """`pc tls allow-http --unpinned` (nodes the Master refuses) or `deny-http --all` (nodes on plain HTTP)."""
+    if allow:
+        return [n for n in nodes if node_transport_summary(n) == MODE_UNPINNED]
+    return [n for n in nodes if bool(getattr(n, "legacy_http", False))]
+
+
+def set_http_fallback(nodes: Any, allow: bool) -> tuple[list[str], list[str]]:
+    """Turn the explicit plain-HTTP fallback on or off for `nodes`; the caller saves the config.
+
+    A pinned node always uses TLS, so allowing HTTP skips it. Returns `(changed_ids, skipped_pinned_ids)`.
+    """
+    changed: list[str] = []
+    skipped: list[str] = []
+    for n in nodes:
+        if allow and getattr(n, "tls_fingerprint", ""):
+            skipped.append(str(n.id))
+            continue
+        if bool(n.legacy_http) != allow:
+            n.legacy_http = allow
+            changed.append(str(n.id))
+    return changed, skipped
+
+
+def require_tls_blockers(nodes: Any) -> dict[str, str]:
+    """Return `{node_id: mode}` for every node that keeps `network.require_worker_tls` from being turned on.
+
+    Same-host nodes count too: once workers refuse plain HTTP, the Master's own worker needs a pin.
+    """
+    blockers: dict[str, str] = {}
+    for n in nodes:
+        mode = node_transport_summary(n)
+        if mode != MODE_TLS:
+            blockers[str(n.id)] = mode
+    return blockers
+
+
 def pin_node_fingerprint(config_path: str | Path, node_id: str, fingerprint: str) -> dict[str, Any]:
     """Pin `fingerprint` for `node_id` in the Master's cluster.json and clear its HTTP fallback."""
     clean = normalize_fingerprint(fingerprint)
@@ -788,20 +855,17 @@ def pin_node_fingerprint(config_path: str | Path, node_id: str, fingerprint: str
         raise ValueError("A TLS fingerprint is required.")
     for attempt in range(3):
         cfg = load_config(config_path)
-        node = cfg.get_node(node_id)
-        previous = node.tls_fingerprint
-        if previous == clean and not node.legacy_http:
-            return {"node_id": node_id, "status": "unchanged", "fingerprint": clean, "previous": previous}
-        node.tls_fingerprint = clean
-        node.legacy_http = False
+        result = pin_node(cfg.get_node(node_id), clean)
+        cleared_http = result.pop("legacy_http_cleared")
+        if result["status"] == "unchanged" and not cleared_http:
+            return result
         try:
             save_config(cfg, config_path)
         except ConfigConflictError:
             if attempt == 2:
                 raise
             continue
-        status = "pinned" if not previous else ("changed" if previous != clean else "unchanged")
-        return {"node_id": node_id, "status": status, "fingerprint": clean, "previous": previous}
+        return result
     raise ConfigConflictError(f"Config '{config_path}' kept changing; retry.")  # pragma: no cover
 
 

@@ -154,6 +154,7 @@ Every Master → worker call runs over TLS pinned to that worker's own certifica
   1. **Pairing** (`pc pair` + `pc join`): the fingerprint travels inside the PIN-authenticated metadata ([section 2](#2-how-secure-one-tap-pairing-works-pc-pair--pc-join)).
   2. **`pc sync`**: over SSH, which your SSH host keys authenticate, sync runs `python3 -m phonecluster.workertls ensure` on each phone. That creates the certificate if needed, and sync pins the reported fingerprint before it restarts the worker. Run sync again after a phone was reset; it prints when a certificate changed and re-pins it.
   3. **By hand**: run `pc tls show` on the phone, compare, then run `pc tls pin <node-id> <fingerprint>` on the Master. `pc tls pin <id> --local` pins the Master's own worker. `pc tls pin <id> --from-probe` reads the certificate over the network and asks you to confirm it against the phone's screen.
+     In the Web Control Center, each phone card has a **TLS** button that does the same: type the fingerprint that `pc tls show` prints on the phone, or use **Pin This Machine's Certificate** for the Master's own worker. The dashboard never pins the certificate the network presents. Its own port `8080` is plain HTTP, so on shared Wi-Fi pin from the Master itself (`localhost`) or over a VPN overlay.
 - **Verification.** The Master connects with `check_hostname=False` and no CA, because the certificates are self-signed. It then compares the SHA-256 of the presented certificate (DER) with the pin before it writes a single request byte. On a mismatch it refuses the connection:
   ```text
   TLS certificate fingerprint mismatch for node2 at 192.168.1.203:8765: pinned 79FE:7FC9:ED2D:2CDC..., worker presented 12AB:34CD:56EF:7890... Refusing to send commands (possible interception). ...
@@ -175,7 +176,7 @@ Every Master → worker call runs over TLS pinned to that worker's own certifica
 2. Run `pc tls status --probe`. It lists each node's transport and checks the certificate each worker presents. `pc doctor` and `pc net-audit` also flag nodes that still use plain HTTP.
 3. For a phone you cannot sync yet, re-pair it, pin it by hand, or allow plain HTTP for now with `pc tls allow-http <id>`. Anyone on the same Wi-Fi can read that phone's traffic.
 4. If the dashboard runs during the migration, click **Reload Config from Disk** after `pc sync`, or restart it.
-5. When every node is pinned, run `pc tls deny-http --all` and `pc tls require on`, then `pc push-config` (or `pc sync`) so workers refuse plain HTTP. This includes the Master's own worker: if `pc sync` skipped it, pin it with `pc tls pin <id> --local` first, or it will refuse the Master too. `pc tls require on` checks this for you.
+5. When every node is pinned, run `pc tls deny-http --all` and `pc tls require on`, then `pc push-config` (or `pc sync`) so workers refuse plain HTTP. In the dashboard, tick **Workers refuse plain HTTP** under *Tab 5 → Master & Worker Hardening* and save; it pushes the setting to the workers. This includes the Master's own worker: if `pc sync` skipped it, pin it with `pc tls pin <id> --local` first, or it will refuse the Master too. `pc tls require on` checks this for you.
 
 ### Phones without the `openssl` command
 Some Ubuntu Touch images (read-only rootfs) and minimal ROMs lack it. Such a worker can only serve plain HTTP. Choose one:
