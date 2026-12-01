@@ -906,6 +906,10 @@ DASHBOARD_HTML = r"""<!doctype html>
             <option value="primes">Prime Benchmark (Python)</option>
             <option value="audit">Hardware Audit (Shell)</option>
             <option value="squares">Quick Square Test (Python)</option>
+            <option value="pid_tuning">Mechatronics · PID Motor Tuning Sweep</option>
+            <option value="enclosure_sim">Print Farm · Enclosure Thermal &amp; VOC Purge</option>
+            <option value="tmr_reliability">FRI UNIZA · 2oo3 TMR Reliability Monte Carlo</option>
+            <option value="solar_sweep">Electrical · Solar + Battery Microgrid Sweep</option>
           </select>
         </div>
 
@@ -982,7 +986,11 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
           <select id="pipe-template" onchange="applyPipeTemplate(this.value)" aria-label="Cross-tier pipeline template">
             <option value="">Load a starter workflow...</option>
             <option value="tiers">Tier 1 Compute → Tier 2 Debian Services → Tier 3 Docker</option>
-            <option value="mqtt">Tier 1 AI / Metric → Tier 2 Mosquitto MQTT Publish</option>
+            <option value="mqtt">Tier 1 AI / Metric → Tier 2 Authenticated Mosquitto MQTT</option>
+            <option value="printfarm">Print Farm · Fleet &amp; Air-Quality Audit → MQTT</option>
+            <option value="mechatronics">Mechatronics · Vibration FFT Shaper → PLC / MQTT</option>
+            <option value="embedded">Embedded / FRI · DSP Filter &amp; CAN-Bus ECU Check</option>
+            <option value="security_tls">Security · Worker TLS Certs &amp; Listening Ports Audit</option>
             <option value="mesh">Inspect Live Cross-Tier Service Mesh</option>
             <option value="health">Quick Check Across All Ready Phones</option>
           </select>
@@ -3229,6 +3237,71 @@ function applyMapTemplate(name) {
     document.getElementById('map-script').value =
       "import os, sys\nn = int(sys.argv[1])\nprint(f\"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}\")";
     document.getElementById('map-args').value = "10\n20\n30\n40\n50\n60";
+  } else if (name === 'pid_tuning') {
+    document.getElementById('map-mode').value = 'script';
+    document.getElementById('map-target').value = 'auto';
+    toggleMapMode();
+    document.getElementById('map-interp').value = 'python3';
+    document.getElementById('map-script').value =
+      "import json, os, sys\n"
+      + "kp, ki, kd = map(float, sys.argv[1:4])\n"
+      + "dt, y, v, integ, prev_e, peak, itae = 0.005, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0\n"
+      + "for k in range(600):\n"
+      + "    t = k * dt\n"
+      + "    e = 1.0 - y\n"
+      + "    integ += e * dt\n"
+      + "    u = max(-24.0, min(24.0, kp*e + ki*integ + kd*(e - prev_e)/dt))\n"
+      + "    prev_e = e\n"
+      + "    v += (u - 0.8*v) * dt / 0.05\n"
+      + "    y += v * dt\n"
+      + "    peak = max(peak, y)\n"
+      + "    itae += t * abs(e) * dt\n"
+      + "print(json.dumps({'node': os.environ.get('PHONECLUSTER_NODE_ID'), 'kp': kp, 'ki': ki, 'kd': kd, 'overshoot_pct': round(max(0.0, (peak-1.0)*100), 2), 'itae': round(itae, 4)}))";
+    document.getElementById('map-args').value = "4.0 1.5 0.15\n6.0 2.0 0.25\n8.0 3.0 0.35\n10.0 4.0 0.45";
+  } else if (name === 'enclosure_sim') {
+    document.getElementById('map-mode').value = 'script';
+    document.getElementById('map-target').value = 'auto';
+    toggleMapMode();
+    document.getElementById('map-interp').value = 'python3';
+    document.getElementById('map-script').value =
+      "import json, math, os, sys\n"
+      + "cfm = float(sys.argv[1]); voc_mg_hr = float(sys.argv[2])\n"
+      + "flow_m3_s = max(1e-4, cfm * 0.000471947); vol_m3 = 0.22\n"
+      + "steady_voc = (voc_mg_hr / 3600.0) / flow_m3_s\n"
+      + "purge_min = (vol_m3 / flow_m3_s) * math.log(max(1.01, steady_voc / 0.5)) / 60.0\n"
+      + "print(json.dumps({'node': os.environ.get('PHONECLUSTER_NODE_ID'), 'exhaust_cfm': cfm, 'steady_voc_mg_m3': round(steady_voc, 3), 'purge_to_safe_min': round(purge_min, 2)}))";
+    document.getElementById('map-args').value = "10 120\n20 120\n35 120\n50 120";
+  } else if (name === 'tmr_reliability') {
+    document.getElementById('map-mode').value = 'script';
+    document.getElementById('map-target').value = 'auto';
+    toggleMapMode();
+    document.getElementById('map-interp').value = 'python3';
+    document.getElementById('map-script').value =
+      "import json, math, os, random, sys\n"
+      + "lam, hrs = float(sys.argv[1]), float(sys.argv[2])\n"
+      + "rng = random.Random(42); n = 4000; ok_s = ok_tmr = 0\n"
+      + "for _ in range(n):\n"
+      + "    ts = [rng.expovariate(lam) > hrs for _ in range(3)]\n"
+      + "    ok_s += int(ts[0]); ok_tmr += int(sum(ts) >= 2)\n"
+      + "print(json.dumps({'node': os.environ.get('PHONECLUSTER_NODE_ID'), 'lambda': lam, 'hours': hrs, 'simplex': round(ok_s/n, 4), 'tmr_2oo3': round(ok_tmr/n, 4)}))";
+    document.getElementById('map-args').value = "0.0002 500\n0.0005 500\n0.001 500\n0.002 500";
+  } else if (name === 'solar_sweep') {
+    document.getElementById('map-mode').value = 'script';
+    document.getElementById('map-target').value = 'auto';
+    toggleMapMode();
+    document.getElementById('map-interp').value = 'python3';
+    document.getElementById('map-script').value =
+      "import json, math, os, sys\n"
+      + "kwp, kwh = float(sys.argv[1]), float(sys.argv[2])\n"
+      + "soc = kwh * 0.5; imp = load = 0.0\n"
+      + "for h in range(8760):\n"
+      + "    pv = kwp * (0.55 + 0.45*math.sin(2*math.pi*(h/24-80)/365)) * max(0.0, math.sin(math.pi*(h%24-6)/12)) * 0.85\n"
+      + "    ld = (0.65 + 0.35*math.sin(2*math.pi*(h%24-14)/24)) * 0.5\n"
+      + "    load += ld; net = pv - ld\n"
+      + "    if net >= 0: soc = min(kwh, soc + net*0.92)\n"
+      + "    else: d = min(-net, soc*0.92); soc -= d/0.92; imp += max(0.0, -net - d)\n"
+      + "print(json.dumps({'node': os.environ.get('PHONECLUSTER_NODE_ID'), 'kwp': kwp, 'kwh': kwh, 'self_sufficiency_pct': round((1-imp/load)*100, 1)}))";
+    document.getElementById('map-args').value = "3.0 5.0\n5.0 10.0\n6.0 15.0\n8.0 20.0";
   }
   showToast('Loaded template: ' + name, 'ok');
   document.getElementById('map-template').value = '';
@@ -3474,6 +3547,12 @@ function getAvailableMeshVars(stepIdx) {
     if (hasOwn(svcToVar, s.name) && !seen.has(s.name)) {
       seen.add(s.name);
       vars.push(svcToVar[s.name]);
+      if (s.name === 'mqtt') {
+        vars.push({
+          label: '+ MQTT Auth Flags',
+          val: '${PHONECLUSTER_MQTT_PASSWORD:+-u "$PHONECLUSTER_MQTT_USERNAME" -P "$PHONECLUSTER_MQTT_PASSWORD"}'
+        });
+      }
     } else if (s.source === 'config' && !seen.has('cfg:' + s.name)) {
       seen.add('cfg:' + s.name);
       const k = String(s.name).toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
@@ -3722,10 +3801,60 @@ function applyPipeTemplate(name) {
         continue_on_error: false
       },
       {
-        name: 'Publish via Tier 2 Mosquitto',
+        name: 'Publish via Tier 2 Authenticated Mosquitto',
         target: 'tier:2',
-        command: 'if command -v mosquitto_pub >/dev/null 2>&1 && [ -n "$PHONECLUSTER_MQTT_HOST" ]; then mosquitto_pub -h "$PHONECLUSTER_MQTT_HOST" -p "${PHONECLUSTER_MQTT_PORT:-1883}" -t phonecluster/events -m "$PHONECLUSTER_PREV_STDOUT" && echo "Published to $PHONECLUSTER_MQTT_URL"; else echo "Dry-run payload -> $PHONECLUSTER_PREV_STDOUT (start Mosquitto on Tier 2 to publish)"; fi',
+        command: 'if command -v mosquitto_pub >/dev/null 2>&1 && [ -n "$PHONECLUSTER_MQTT_HOST" ]; then mosquitto_pub -h "$PHONECLUSTER_MQTT_HOST" -p "${PHONECLUSTER_MQTT_PORT:-1883}" ${PHONECLUSTER_MQTT_PASSWORD:+-u "$PHONECLUSTER_MQTT_USERNAME" -P "$PHONECLUSTER_MQTT_PASSWORD"} -t phonecluster/events -m "$PHONECLUSTER_PREV_STDOUT" && echo "Published to $PHONECLUSTER_MQTT_URL"; else echo "Dry-run payload -> $PHONECLUSTER_PREV_STDOUT (deploy mosquitto to publish)"; fi',
         continue_on_error: false
+      }
+    ],
+    printfarm: [
+      {
+        name: 'Query Print-Lab Air Hub & Fleet Status',
+        target: 'auto',
+        command: 'python3 -c "import json, os, urllib.request; svcs=json.loads(os.environ.get(\'PHONECLUSTER_SERVICES\',\'{}\')); aq=svcs.get(\'air-quality-ai-guardian\',\'http://127.0.0.1:8182\'); st=json.loads(urllib.request.urlopen(aq+\'/api/status\',timeout=4).read()); print(json.dumps({\'severity\':st.get(\'severity\'),\'target_pct\':st.get(\'target_pct\'),\'safe_to_enter\':st.get(\'safe_to_enter\'),\'dominant\':st.get(\'dominant_pollutant\')}))"',
+        continue_on_error: false
+      },
+      {
+        name: 'Publish Print-Lab Audit via Authenticated MQTT',
+        target: 'tier:2',
+        command: 'if command -v mosquitto_pub >/dev/null 2>&1 && [ -n "$PHONECLUSTER_MQTT_HOST" ]; then mosquitto_pub -h "$PHONECLUSTER_MQTT_HOST" -p "${PHONECLUSTER_MQTT_PORT:-1883}" ${PHONECLUSTER_MQTT_PASSWORD:+-u "$PHONECLUSTER_MQTT_USERNAME" -P "$PHONECLUSTER_MQTT_PASSWORD"} -t phonecluster/printlab/audit -m "$PHONECLUSTER_PREV_STDOUT" && echo "Published audit: $PHONECLUSTER_PREV_STDOUT"; else echo "Print-Lab audit -> $PHONECLUSTER_PREV_STDOUT"; fi',
+        continue_on_error: false
+      }
+    ],
+    mechatronics: [
+      {
+        name: 'Submit 3-Axis Vibration FFT Burst',
+        target: 'auto',
+        command: 'python3 -c "import json, math, os, urllib.request; svcs=json.loads(os.environ.get(\'PHONECLUSTER_SERVICES\',\'{}\')); u=svcs.get(\'vibration-fft-analyzer\',\'http://127.0.0.1:8184\')+\'/api/ingest\'; fs=512.0; body=json.dumps({\'sample_rate_hz\':fs,\'x\':[math.sin(2*math.pi*46*i/fs) for i in range(256)],\'y\':[math.sin(2*math.pi*53*i/fs) for i in range(256)]}).encode(); req=urllib.request.Request(u,data=body,headers={\'Content-Type\':\'application/json\'}); res=json.loads(urllib.request.urlopen(req,timeout=5).read()); print(json.dumps(res.get(\'klipper_suggestion\',{})))"',
+        continue_on_error: false
+      },
+      {
+        name: 'Broadcast Klipper Shaper Tuning to PLC / MQTT',
+        target: 'tier:2',
+        command: 'if command -v mosquitto_pub >/dev/null 2>&1 && [ -n "$PHONECLUSTER_MQTT_HOST" ]; then mosquitto_pub -h "$PHONECLUSTER_MQTT_HOST" -p "${PHONECLUSTER_MQTT_PORT:-1883}" ${PHONECLUSTER_MQTT_PASSWORD:+-u "$PHONECLUSTER_MQTT_USERNAME" -P "$PHONECLUSTER_MQTT_PASSWORD"} -t phonecluster/mechatronics/vibration -m "$PHONECLUSTER_PREV_STDOUT" && echo "Sent to PLC MQTT: $PHONECLUSTER_PREV_STDOUT"; else echo "Shaper recommendation -> $PHONECLUSTER_PREV_STDOUT"; fi',
+        continue_on_error: false
+      }
+    ],
+    embedded: [
+      {
+        name: 'Design Butterworth IIR Filter (DSP Workbench)',
+        target: 'auto',
+        command: 'python3 -c "import json, os, urllib.request; svcs=json.loads(os.environ.get(\'PHONECLUSTER_SERVICES\',\'{}\')); u=svcs.get(\'dsp-signal-workbench\',\'http://127.0.0.1:8188\')+\'/api/design\'; body=json.dumps({\'filter_type\':\'iir\',\'mode\':\'lowpass\',\'sample_rate_hz\':1000,\'cutoff_hz\':120}).encode(); req=urllib.request.Request(u,data=body,headers={\'Content-Type\':\'application/json\'}); d=json.loads(urllib.request.urlopen(req,timeout=5).read()); print(json.dumps({\'b\':d[\'b\'],\'a\':d[\'a\'],\'dc_db\':d[\'response\'][\'mag_db\'][0],\'nyq_db\':d[\'response\'][\'mag_db\'][-1]}))"',
+        continue_on_error: false
+      },
+      {
+        name: 'Verify CAN-Bus ECU Signal Decoder',
+        target: 'auto',
+        command: 'python3 -c "import json, os, urllib.request; svcs=json.loads(os.environ.get(\'PHONECLUSTER_SERVICES\',\'{}\')); base=svcs.get(\'canbus-automotive-lab\',\'http://127.0.0.1:8186\'); urllib.request.urlopen(urllib.request.Request(base+\'/api/signals\',data=json.dumps({\'id_hex\':\'123\',\'name\':\'EngineRPM\',\'start_bit\':0,\'bit_len\':16,\'scale\':0.25,\'unit\':\'rpm\'}).encode(),headers={\'Content-Type\':\'application/json\'}),timeout=5).read(); r=json.loads(urllib.request.urlopen(urllib.request.Request(base+\'/api/ingest\',data=json.dumps({\'lines\':[\'(1700000000.100) vcan0 123#401F0000\']}).encode(),headers={\'Content-Type\':\'application/json\'}),timeout=5).read()); print(json.dumps({\'dsp\':os.environ.get(\'PHONECLUSTER_PREV_STDOUT\'),\'can_decoded\':r.get(\'decoded\')}))"',
+        continue_on_error: false
+      }
+    ],
+    security_tls: [
+      {
+        name: 'Verify Worker TLS Certs & OpenSSL Across Cluster',
+        target: 'all',
+        command: 'python3 -c "import os, pathlib, shutil; cert=pathlib.Path(os.environ.get(\'PHONECLUSTER_TLS_DIR\', os.path.expanduser(\'~/.phonecluster/tls\')))/\'worker.crt\'; print(os.environ.get(\'PHONECLUSTER_NODE_ID\'), \'openssl=\'+str(bool(shutil.which(\'openssl\'))), \'cert_present=\'+str(cert.is_file()))"',
+        continue_on_error: true
       }
     ],
     mesh: [

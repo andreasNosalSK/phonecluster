@@ -1,0 +1,24 @@
+{
+  "name": "Embedded & Automotive DSP Filter + CAN-Bus ECU Verification Pipeline",
+  "description": "Designs a 2nd-order Butterworth IIR filter on dsp-signal-workbench (:8188), registers and decodes an automotive EngineRPM CAN frame on canbus-automotive-lab (:8186), and logs the pass/fail result to authenticated MQTT.",
+  "steps": [
+    {
+      "name": "Step 1 · Design Butterworth IIR Filter via DSP Signal Workbench",
+      "target": "auto",
+      "workload": "compute",
+      "command": "python3 -c \"import json, os, urllib.request; svcs=json.loads(os.environ.get('PHONECLUSTER_SERVICES','{}')); u=svcs.get('dsp-signal-workbench','http://127.0.0.1:8188')+'/api/design'; req=urllib.request.Request(u,data=json.dumps({'filter_type':'iir','mode':'lowpass','sample_rate_hz':1000,'cutoff_hz':120}).encode(),headers={'Content-Type':'application/json'}); d=json.loads(urllib.request.urlopen(req,timeout=5).read()); print(json.dumps({'filter':'iir-lp-120hz','b':d['b'],'a':d['a'],'dc_db':d['response']['mag_db'][0],'nyquist_db':d['response']['mag_db'][-1]}))\""
+    },
+    {
+      "name": "Step 2 · Decode ECU Telemetry on CAN-Bus Automotive Lab",
+      "target": "auto",
+      "workload": "compute",
+      "command": "python3 -c \"import json, os, urllib.request; svcs=json.loads(os.environ.get('PHONECLUSTER_SERVICES','{}')); base=svcs.get('canbus-automotive-lab','http://127.0.0.1:8186'); urllib.request.urlopen(urllib.request.Request(base+'/api/signals',data=json.dumps({'id_hex':'123','name':'EngineRPM','start_bit':0,'bit_len':16,'scale':0.25,'unit':'rpm'}).encode(),headers={'Content-Type':'application/json'}),timeout=5).read(); urllib.request.urlopen(urllib.request.Request(base+'/api/signals',data=json.dumps({'id_hex':'123','name':'CoolantTemp','start_bit':16,'bit_len':8,'scale':1.0,'offset':-40.0,'unit':'C'}).encode(),headers={'Content-Type':'application/json'}),timeout=5).read(); res=json.loads(urllib.request.urlopen(urllib.request.Request(base+'/api/ingest',data=json.dumps({'lines':['(1700000000.100) vcan0 123#401F8200']}).encode(),headers={'Content-Type':'application/json'}),timeout=5).read()); print(json.dumps({'dsp':json.loads(os.environ.get('PHONECLUSTER_PREV_STDOUT','{}')),'can_decoded':res.get('decoded',{})} ))\""
+    },
+    {
+      "name": "Step 3 · Publish Embedded Lab Verification via Authenticated MQTT",
+      "target": "tier:2",
+      "workload": "service",
+      "command": "if command -v mosquitto_pub >/dev/null 2>&1 && [ -n \"$PHONECLUSTER_MQTT_HOST\" ]; then mosquitto_pub -h \"$PHONECLUSTER_MQTT_HOST\" -p \"${PHONECLUSTER_MQTT_PORT:-1883}\" ${PHONECLUSTER_MQTT_PASSWORD:+-u \"$PHONECLUSTER_MQTT_USERNAME\" -P \"$PHONECLUSTER_MQTT_PASSWORD\"} -t phonecluster/embedded/verification -m \"$PHONECLUSTER_PREV_STDOUT\" && echo \"Published embedded verification\"; else echo \"Embedded verification -> $PHONECLUSTER_PREV_STDOUT\"; fi"
+    }
+  ]
+}

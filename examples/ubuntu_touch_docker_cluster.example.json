@@ -6,12 +6,29 @@
   "safety": {
     "max_temp_c": 40.0,
     "resume_temp_c": 37.0,
+    "pause_running_at_c": 45.0,
     "min_free_ram_mb": 256,
     "battery_low_pct": 45,
     "battery_high_pct": 60,
     "battery_poll_sec": 60,
     "webhook_cooldown_sec": 900,
     "battery_webhook_url": ""
+  },
+  "network": {
+    "enforce_worker_source_ip": false,
+    "require_signed_requests": false,
+    "require_worker_tls": false,
+    "allowed_master_ips": [],
+    "llama_rpc_clients": []
+  },
+  "transport": {
+    "mode": "auto",
+    "probe_interval_sec": 10,
+    "failover_threshold": 2,
+    "recovery_threshold": 2,
+    "probe_timeout_sec": 2.0,
+    "auto_failover": true,
+    "auto_recover": true
   },
   "custom_services": {},
   "nodes": [

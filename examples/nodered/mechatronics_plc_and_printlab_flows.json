@@ -1,0 +1,166 @@
+[
+  {
+    "id": "pc-tab-printlab-plc",
+    "type": "tab",
+    "label": "PhoneCluster Print-Lab & Mechatronics PLC",
+    "disabled": false,
+    "info": "Import into PhoneCluster `nodered-plc-lab` (:1880). Uses PhoneCluster-injected environment variables (`${MQTT_HOST}`, `${MQTT_PORT}`, `${MQTT_USERNAME}`, `${MQTT_PASSWORD}`, `${TUYA_BRIDGE_TOKEN}`) with zero hardcoded secrets. View logins with `pc apps credentials nodered-plc-lab`."
+  },
+  {
+    "id": "pc-mqtt-broker",
+    "type": "mqtt-broker",
+    "name": "PhoneCluster Authenticated Mosquitto",
+    "broker": "${MQTT_HOST}",
+    "port": "${MQTT_PORT}",
+    "clientid": "",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "credentials": {
+      "user": "${MQTT_USERNAME}",
+      "password": "${MQTT_PASSWORD}"
+    }
+  },
+  {
+    "id": "pc-aq-sub",
+    "type": "mqtt in",
+    "z": "pc-tab-printlab-plc",
+    "name": "Air Quality Hub Status",
+    "topic": "phonecluster/aq/status",
+    "qos": "0",
+    "datatype": "json",
+    "broker": "pc-mqtt-broker",
+    "x": 160,
+    "y": 100,
+    "wires": [["pc-aq-eval"]]
+  },
+  {
+    "id": "pc-aq-eval",
+    "type": "function",
+    "z": "pc-tab-printlab-plc",
+    "name": "Evaluate Air Safety & Fume Alarm",
+    "func": "const st = msg.payload || {};\nconst sev = Number(st.severity || 0);\nconst safe = st.safe_to_enter !== false;\nconst alert = (!safe || sev >= 0.8);\nmsg.payload = {\n  alert,\n  severity: sev,\n  target_pct: st.target_pct || 0,\n  dominant: st.dominant_pollutant || 'none',\n  safe_to_enter: safe\n};\nreturn alert ? [msg, null] : [null, msg];",
+    "outputs": 2,
+    "x": 430,
+    "y": 100,
+    "wires": [["pc-plc-alarm-pub", "pc-debug-out"], ["pc-debug-out"]]
+  },
+  {
+    "id": "pc-plc-alarm-pub",
+    "type": "mqtt out",
+    "z": "pc-tab-printlab-plc",
+    "name": "Publish PLC Safety Alarm",
+    "topic": "phonecluster/plc/alarms",
+    "qos": "1",
+    "retain": false,
+    "broker": "pc-mqtt-broker",
+    "x": 720,
+    "y": 80,
+    "wires": []
+  },
+  {
+    "id": "pc-tuya-inject",
+    "type": "inject",
+    "z": "pc-tab-printlab-plc",
+    "name": "Manual Tuya Purifier Boost (60%)",
+    "props": [
+      {
+        "p": "payload",
+        "v": "{\"dps\":{\"1\":true,\"3\":60}}",
+        "vt": "json"
+      }
+    ],
+    "repeat": "",
+    "once": false,
+    "x": 190,
+    "y": 200,
+    "wires": [["pc-tuya-auth-fn"]]
+  },
+  {
+    "id": "pc-tuya-auth-fn",
+    "type": "function",
+    "z": "pc-tab-printlab-plc",
+    "name": "Attach Tuya Bridge Bearer Token",
+    "func": "const token = env.get('TUYA_BRIDGE_TOKEN') || '';\nconst base = (env.get('TUYA_BRIDGE_URL') || 'http://127.0.0.1:8196').replace(/\\/+$/, '');\nconst devId = env.get('TUYA_DEVICE_ID') || 'purifier1';\nmsg.url = `${base}/device/${encodeURIComponent(devId)}/dps`;\nmsg.headers = {\n  'Content-Type': 'application/json',\n  'Authorization': `Bearer ${token}`\n};\nreturn msg;",
+    "outputs": 1,
+    "x": 440,
+    "y": 200,
+    "wires": [["pc-tuya-http"]]
+  },
+  {
+    "id": "pc-tuya-http",
+    "type": "http request",
+    "z": "pc-tab-printlab-plc",
+    "name": "POST Tuya Bridge /dps",
+    "method": "POST",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "x": 700,
+    "y": 200,
+    "wires": [["pc-debug-out"]]
+  },
+  {
+    "id": "pc-vib-poll",
+    "type": "inject",
+    "z": "pc-tab-printlab-plc",
+    "name": "Poll Vibration FFT & CAN-Bus (15s)",
+    "props": [{ "p": "payload" }],
+    "repeat": "15",
+    "once": false,
+    "x": 190,
+    "y": 320,
+    "wires": [["pc-vib-req", "pc-can-req"]]
+  },
+  {
+    "id": "pc-vib-req",
+    "type": "http request",
+    "z": "pc-tab-printlab-plc",
+    "name": "GET Vibration FFT /api/latest",
+    "method": "GET",
+    "ret": "obj",
+    "url": "http://127.0.0.1:8184/api/latest",
+    "x": 450,
+    "y": 290,
+    "wires": [["pc-mechatronics-guard"]]
+  },
+  {
+    "id": "pc-can-req",
+    "type": "http request",
+    "z": "pc-tab-printlab-plc",
+    "name": "GET CAN-Bus /api/frames",
+    "method": "GET",
+    "ret": "obj",
+    "url": "http://127.0.0.1:8186/api/frames",
+    "x": 440,
+    "y": 350,
+    "wires": [["pc-mechatronics-guard"]]
+  },
+  {
+    "id": "pc-mechatronics-guard",
+    "type": "function",
+    "z": "pc-tab-printlab-plc",
+    "name": "Check Resonance & ECU Over-Temp Thresholds",
+    "func": "const d = msg.payload || {};\nconst alarms = [];\nif (Array.isArray(d.top_peaks) && d.top_peaks.length && Number(d.top_peaks[0].magnitude || 0) > 1.5) {\n  alarms.push({ source: 'vibration-fft', peak_hz: d.top_peaks[0].freq_hz, mag: d.top_peaks[0].magnitude });\n}\nconst sigs = d.decoded_signals || {};\nif (sigs.CoolantTemp && Number(sigs.CoolantTemp.value) >= 105) {\n  alarms.push({ source: 'canbus-ecu', signal: 'CoolantTemp', value: sigs.CoolantTemp.value });\n}\nif (!alarms.length) return null;\nmsg.payload = { ts: Date.now(), alarms };\nreturn msg;",
+    "outputs": 1,
+    "x": 720,
+    "y": 320,
+    "wires": [["pc-plc-alarm-pub", "pc-debug-out"]]
+  },
+  {
+    "id": "pc-debug-out",
+    "type": "debug",
+    "z": "pc-tab-printlab-plc",
+    "name": "PLC / Print-Lab Telemetry",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "x": 960,
+    "y": 200,
+    "wires": []
+  }
+]

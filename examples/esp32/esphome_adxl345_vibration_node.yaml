@@ -1,0 +1,160 @@
+# Generic ESPHome Mechatronics & 3D Printer Vibration / Motor Thermal Telemetry Node
+# Hardware: ESP32-C3 + MPU6050 / ADXL345 3-axis accelerometer over I2C + optional NTC motor thermistor
+#
+# 100% generic & configurable via `substitutions:`.
+# Publishes RMS acceleration & motor/driver temperature over authenticated MQTT to
+# PhoneCluster Mosquitto (for Node-RED PLC `nodered-plc-lab` and Home Assistant), and works
+# alongside `vibration-fft-analyzer` (:8184) for high-rate Klipper Input Shaper FFT bursts.
+
+substitutions:
+  device_name: "mechatronics-vib-node"
+  friendly_name: "Mechatronics Vibration & Thermal Node"
+  zone_id: "gantry_1"
+  mqtt_topic_prefix: "phonecluster/mechatronics"
+  i2c_sda_gpio: "GPIO8"
+  i2c_scl_gpio: "GPIO9"
+  ntc_adc_gpio: "GPIO2"
+
+esphome:
+  name: "${device_name}"
+  friendly_name: "${friendly_name}"
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  output_power: 8.5dB
+  ap:
+    ssid: "${device_name}-fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# Authenticated MQTT bridge to PhoneCluster Mosquitto (`nodered-plc-lab` subscribes to `phonecluster/mechatronics/#`)
+# Copy `MQTT_USERNAME` and `MQTT_PASSWORD` from `pc apps credentials mosquitto` into secrets.yaml.
+mqtt:
+  broker: !secret mqtt_broker_host
+  port: 1883
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  discovery: false
+  topic_prefix: "esphome/${device_name}"
+
+i2c:
+  sda: "${i2c_sda_gpio}"
+  scl: "${i2c_scl_gpio}"
+  scan: true
+  frequency: 400kHz
+
+sensor:
+  # 3-Axis IMU (MPU6050 over I2C; swap for SPI ADXL345 + Klipper MCU for >1 kHz input-shaper bursts)
+  - platform: mpu6050
+    address: 0x68
+    update_interval: 1s
+    accel_x:
+      id: accel_x
+      name: "Acceleration X"
+      unit_of_measurement: "m/s²"
+      state_class: measurement
+    accel_y:
+      id: accel_y
+      name: "Acceleration Y"
+      unit_of_measurement: "m/s²"
+      state_class: measurement
+    accel_z:
+      id: accel_z
+      name: "Acceleration Z"
+      unit_of_measurement: "m/s²"
+      state_class: measurement
+    temperature:
+      id: imu_temp_c
+      name: "Gantry IMU Temperature"
+      unit_of_measurement: "°C"
+      device_class: temperature
+      state_class: measurement
+
+  # Vibration magnitude deviation from 1g gravity baseline
+  - platform: template
+    id: vibration_delta_g
+    name: "Dynamic Vibration Magnitude"
+    unit_of_measurement: "m/s²"
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: 1s
+    lambda: |-
+      if (!std::isfinite(id(accel_x).state) || !std::isfinite(id(accel_y).state) || !std::isfinite(id(accel_z).state)) {
+        return NAN;
+      }
+      float mag = sqrtf(
+        id(accel_x).state * id(accel_x).state +
+        id(accel_y).state * id(accel_y).state +
+        id(accel_z).state * id(accel_z).state
+      );
+      return fabsf(mag - 9.80665f);
+
+  # Optional 10k NTC thermistor on stepper motor / linear actuator housing
+  - platform: adc
+    id: motor_ntc_v
+    pin: "${ntc_adc_gpio}"
+    attenuation: 12db
+    update_interval: 10s
+    internal: true
+
+  - platform: resistance
+    id: motor_ntc_r
+    sensor: motor_ntc_v
+    configuration: DOWNSTREAM
+    resistor: 10kOhm
+    internal: true
+
+  - platform: ntc
+    id: motor_temp_c
+    sensor: motor_ntc_r
+    name: "Stepper Motor Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    calibration:
+      b_constant: 3950
+      reference_temperature: 25°C
+      reference_resistance: 10kOhm
+
+interval:
+  - interval: 5s
+    then:
+      - mqtt.publish:
+          topic: "${mqtt_topic_prefix}/${zone_id}/telemetry"
+          payload: !lambda |-
+            auto fmt_num = [](float v, const char *fmt) -> std::string {
+              if (!std::isfinite(v)) return "null";
+              char nb[32];
+              snprintf(nb, sizeof(nb), fmt, v);
+              return std::string(nb);
+            };
+            std::string sx = fmt_num(id(accel_x).state, "%.3f");
+            std::string sy = fmt_num(id(accel_y).state, "%.3f");
+            std::string sz = fmt_num(id(accel_z).state, "%.3f");
+            std::string sv = fmt_num(id(vibration_delta_g).state, "%.3f");
+            std::string sm = fmt_num(id(motor_temp_c).state, "%.1f");
+            char buf[320];
+            snprintf(
+              buf, sizeof(buf),
+              "{\"zone\":\"%s\",\"accel_x\":%s,\"accel_y\":%s,\"accel_z\":%s,\"vib_delta_ms2\":%s,\"motor_temp_c\":%s}",
+              "${zone_id}", sx.c_str(), sy.c_str(), sz.c_str(), sv.c_str(), sm.c_str()
+            );
+            return std::string(buf);

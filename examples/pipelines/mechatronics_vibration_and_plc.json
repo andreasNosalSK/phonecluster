@@ -1,0 +1,25 @@
+{
+  "name": "Mechatronics Vibration FFT -> Klipper Shaper -> PLC MQTT Pipeline",
+  "description": "Submits a 3-axis accelerometer burst to vibration-fft-analyzer (:8184), broadcasts the resulting Klipper Input Shaper tuning recommendation to authenticated Mosquitto MQTT for Node-RED PLC, and verifies ROS 2 / Foxglove container status.",
+  "steps": [
+    {
+      "name": "Step 1 · Run 3-Axis Vibration FFT Burst & Input Shaper Analysis",
+      "target": "auto",
+      "workload": "compute",
+      "command": "python3 -c \"import json, math, os, urllib.request; svcs=json.loads(os.environ.get('PHONECLUSTER_SERVICES','{}')); url=svcs.get('vibration-fft-analyzer','http://127.0.0.1:8184')+'/api/ingest'; fs=512.0; payload={'sample_rate_hz':fs,'x':[math.sin(2*math.pi*46.0*i/fs)+0.15*math.sin(2*math.pi*92.0*i/fs) for i in range(256)],'y':[math.sin(2*math.pi*53.0*i/fs) for i in range(256)]}; req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'}); res=json.loads(urllib.request.urlopen(req,timeout=5).read()); print(json.dumps({'node':os.environ.get('PHONECLUSTER_NODE_ID'),'top_peaks':res.get('top_peaks',[])[:3],'klipper':res.get('klipper_suggestion',{})}))\""
+    },
+    {
+      "name": "Step 2 · Publish Shaper Tuning to Node-RED PLC via Authenticated MQTT",
+      "target": "tier:2",
+      "workload": "service",
+      "command": "if command -v mosquitto_pub >/dev/null 2>&1 && [ -n \"$PHONECLUSTER_MQTT_HOST\" ]; then mosquitto_pub -h \"$PHONECLUSTER_MQTT_HOST\" -p \"${PHONECLUSTER_MQTT_PORT:-1883}\" ${PHONECLUSTER_MQTT_PASSWORD:+-u \"$PHONECLUSTER_MQTT_USERNAME\" -P \"$PHONECLUSTER_MQTT_PASSWORD\"} -t phonecluster/mechatronics/vibration -m \"$PHONECLUSTER_PREV_STDOUT\" && echo \"Published vibration tuning to $PHONECLUSTER_MQTT_URL\"; else echo \"Vibration tuning -> $PHONECLUSTER_PREV_STDOUT\"; fi"
+    },
+    {
+      "name": "Step 3 · Inspect ROS 2 Foxglove & Node-RED Containers on Tier 3",
+      "target": "tier:3",
+      "workload": "docker",
+      "continue_on_error": true,
+      "command": "echo \"Vibration FFT result: $PHONECLUSTER_STEP_1_STDOUT\" && docker ps --filter name=pc-app- --format '{{.Names}}: {{.Status}}' 2>&1 || true"
+    }
+  ]
+}

@@ -1,0 +1,150 @@
+# Generic ESPHome Smart Print-Lab Filament Drybox & Printer Enclosure Monitor
+# Hardware: ESP32-C3 + Sensirion SHT40 (I2C Temp/RH) + Enclosure Door Reed Switch
+#           + Optional Thermal-Runaway-Guarded Filament Dryer Heater SSR Relay
+#
+# 100% generic & configurable via `substitutions:`.
+# Publishes `enclosure_temp_c`, `temp_c`, and `humidity_pct` over authenticated MQTT
+# to PhoneCluster `air_quality_hub` (:8182) for the Filament Moisture Guard (>55% RH / >12.5 g/m³).
+
+substitutions:
+  device_name: "printlab-enclosure-dryer"
+  friendly_name: "Print-Lab Enclosure & Filament Dryer"
+  zone_id: "drybox_1"
+  mqtt_topic_prefix: "printfarm/air"
+  i2c_sda_gpio: "GPIO8"
+  i2c_scl_gpio: "GPIO9"
+  door_reed_gpio: "GPIO3"
+  dryer_ssr_gpio: "GPIO4"
+  max_safe_dryer_temp_c: "70.0"
+
+esphome:
+  name: "${device_name}"
+  friendly_name: "${friendly_name}"
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+# ESP32-C3 RF stability fix (8.5 dB avoids brownouts on compact C3 boards)
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  output_power: 8.5dB
+  ap:
+    ssid: "${device_name}-fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# Authenticated MQTT bridge to PhoneCluster Mosquitto (`air_quality_hub` subscribes to `printfarm/air/#`)
+# Copy `MQTT_USERNAME` and `MQTT_PASSWORD` from `pc apps credentials mosquitto` into secrets.yaml.
+mqtt:
+  broker: !secret mqtt_broker_host
+  port: 1883
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  discovery: false
+  topic_prefix: "esphome/${device_name}"
+
+i2c:
+  sda: "${i2c_sda_gpio}"
+  scl: "${i2c_scl_gpio}"
+  scan: true
+  frequency: 100kHz
+
+sensor:
+  - platform: sht4x
+    address: 0x44
+    update_interval: 20s
+    temperature:
+      id: enclosure_temp_c
+      name: "Enclosure Temperature"
+      unit_of_measurement: "°C"
+      device_class: temperature
+      state_class: measurement
+      on_value_range:
+        # Hardware fail-safe thermal runaway cutoff for filament dryer heater
+        - above: ${max_safe_dryer_temp_c}
+          then:
+            - switch.turn_off: dryer_heater_relay
+            - logger.log:
+                level: ERROR
+                format: "Thermal runaway guard triggered (> ${max_safe_dryer_temp_c} C) — heater OFF!"
+    humidity:
+      id: drybox_humidity_pct
+      name: "Drybox Humidity"
+      unit_of_measurement: "%"
+      device_class: humidity
+      state_class: measurement
+
+  # Derived Absolute Humidity (g/m³) for filament hygroscopicity tracking
+  - platform: template
+    id: drybox_abs_humidity
+    name: "Drybox Absolute Humidity"
+    unit_of_measurement: "g/m³"
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 20s
+    lambda: |-
+      if (!std::isfinite(id(enclosure_temp_c).state) || !std::isfinite(id(drybox_humidity_pct).state)) return NAN;
+      float t = id(enclosure_temp_c).state;
+      float rh = std::max(0.0f, std::min(100.0f, id(drybox_humidity_pct).state));
+      float sat_vp = 6.112f * expf((17.67f * t) / (t + 243.5f));
+      return (sat_vp * rh * 2.1674f) / (273.15f + t);
+
+binary_sensor:
+  - platform: gpio
+    id: enclosure_door_open
+    name: "Enclosure Door"
+    device_class: door
+    pin:
+      number: "${door_reed_gpio}"
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on_off: 200ms
+
+switch:
+  - platform: gpio
+    id: dryer_heater_relay
+    name: "Filament Dryer Heater"
+    pin: "${dryer_ssr_gpio}"
+    restore_mode: ALWAYS_OFF
+
+# Periodic compact JSON telemetry for PhoneCluster `air_quality_hub`
+interval:
+  - interval: 30s
+    then:
+      - mqtt.publish:
+          topic: "${mqtt_topic_prefix}/${zone_id}"
+          payload: !lambda |-
+            auto fmt_num = [](float v, const char *fmt) -> std::string {
+              if (!std::isfinite(v)) return "null";
+              char nb[32];
+              snprintf(nb, sizeof(nb), fmt, v);
+              return std::string(nb);
+            };
+            std::string s_t = fmt_num(id(enclosure_temp_c).state, "%.2f");
+            std::string s_rh = fmt_num(id(drybox_humidity_pct).state, "%.1f");
+            char buf[256];
+            snprintf(
+              buf, sizeof(buf),
+              "{\"zone\":\"%s\",\"enclosure_temp_c\":%s,\"temp_c\":%s,\"humidity_pct\":%s,\"door_open\":%s}",
+              "${zone_id}",
+              s_t.c_str(), s_t.c_str(), s_rh.c_str(),
+              id(enclosure_door_open).state ? "true" : "false"
+            );
+            return std::string(buf);

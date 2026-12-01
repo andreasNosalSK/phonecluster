@@ -1,0 +1,24 @@
+{
+  "name": "Materials & Mechanical Engineering Solver Readiness & Sweep Pipeline",
+  "description": "Audits installed ARM64 engineering toolchains (CalculiX, GHDL, ngspice, LAMMPS, OpenFOAM) on Tier 2 Debian, runs a zero-dep PID/thermal verification sweep on Tier 1, and summarizes thermal headroom across all phones.",
+  "steps": [
+    {
+      "name": "Step 1 · Audit Engineering Solver Toolchains on Tier 2 Debian",
+      "target": "tier:2",
+      "workload": "service",
+      "command": "python3 -c \"import json, os, shutil; tools=['ccx','ghdl','ngspice','lmp','simpleFoam','prusa-slicer','arm-none-eabi-gcc']; print(json.dumps({'node':os.environ.get('PHONECLUSTER_NODE_ID'),'installed':{t:bool(shutil.which(t)) for t in tools}}))\""
+    },
+    {
+      "name": "Step 2 · Run Quick Mechanical / Reliability Benchmark on Tier 1",
+      "target": "tier:1",
+      "workload": "compute",
+      "command": "python3 -c \"import json, math, os; L,W,T,F,E=100.0,10.0,5.0,50.0,210000.0; I=W*(T**3)/12.0; d=F*(L**3)/(3.0*E*I); s=F*L*(T/2.0)/I; print(json.dumps({'compute_node':os.environ.get('PHONECLUSTER_NODE_ID'),'euler_bernoulli_deflection_mm':round(d,6),'root_stress_mpa':round(s,2),'tier2_tools':json.loads(os.environ.get('PHONECLUSTER_PREV_STDOUT','{}'))}))\""
+    },
+    {
+      "name": "Step 3 · Report Thermal & Memory Headroom Across All Phones",
+      "target": "all",
+      "workload": "compute",
+      "command": "python3 -c \"import os, pathlib; mem=[l for l in pathlib.Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')]; print(os.environ.get('PHONECLUSTER_NODE_ID'), mem[0] if mem else 'mem=unknown')\""
+    }
+  ]
+}

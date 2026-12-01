@@ -1,0 +1,25 @@
+{
+  "name": "Smart Print-Lab Fleet & Air-Quality Audit Pipeline",
+  "description": "Queries PrintFarm Fleet AI (:8180) and Air Quality Hub (:8182), publishes a structured audit over authenticated Mosquitto MQTT, and verifies Tier 3 go2rtc camera container health.",
+  "steps": [
+    {
+      "name": "Step 1 · Query Air Quality Hub & PrintFarm Fleet Status",
+      "target": "auto",
+      "workload": "compute",
+      "command": "python3 -c \"import json, os, urllib.request; svcs=json.loads(os.environ.get('PHONECLUSTER_SERVICES','{}')); aq=svcs.get('air-quality-ai-guardian','http://127.0.0.1:8182'); pf=svcs.get('printfarm-ai-watcher','http://127.0.0.1:8180'); out={'node':os.environ.get('PHONECLUSTER_NODE_ID')}; \ntry:\n  st=json.loads(urllib.request.urlopen(aq+'/api/status',timeout=4).read()); out['air']={'severity':st.get('severity'),'target_pct':st.get('target_pct'),'safe_to_enter':st.get('safe_to_enter'),'dominant':st.get('dominant_pollutant')}\nexcept Exception as e:\n  out['air_error']=str(e)\ntry:\n  fs=json.loads(urllib.request.urlopen(pf+'/status',timeout=4).read()); out['fleet']={'printers':len(fs.get('printers') or {}),'failure_streak':fs.get('failure_streak')}\nexcept Exception as e:\n  out['fleet_error']=str(e)\nprint(json.dumps(out))\""
+    },
+    {
+      "name": "Step 2 · Publish Print-Lab Audit via Authenticated MQTT",
+      "target": "tier:2",
+      "workload": "service",
+      "command": "if command -v mosquitto_pub >/dev/null 2>&1 && [ -n \"$PHONECLUSTER_MQTT_HOST\" ]; then mosquitto_pub -h \"$PHONECLUSTER_MQTT_HOST\" -p \"${PHONECLUSTER_MQTT_PORT:-1883}\" ${PHONECLUSTER_MQTT_PASSWORD:+-u \"$PHONECLUSTER_MQTT_USERNAME\" -P \"$PHONECLUSTER_MQTT_PASSWORD\"} -t phonecluster/printlab/audit -m \"$PHONECLUSTER_PREV_STDOUT\" && echo \"Published Print-Lab audit to $PHONECLUSTER_MQTT_URL\"; else echo \"Dry-run Print-Lab audit -> $PHONECLUSTER_PREV_STDOUT\"; fi"
+    },
+    {
+      "name": "Step 3 · Verify Tier 3 go2rtc / Print-Lab Containers",
+      "target": "tier:3",
+      "workload": "docker",
+      "continue_on_error": true,
+      "command": "echo \"Step 1 summary: $PHONECLUSTER_STEP_1_STDOUT\" && docker ps --filter name=pc-app- --format '{{.Names}}: {{.Status}}' 2>&1 || true"
+    }
+  ]
+}

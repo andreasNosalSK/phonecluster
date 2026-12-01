@@ -1,0 +1,14 @@
+{
+  "name": "mechatronics-robotics-lab-stack",
+  "type": "stack",
+  "category": "mechatronics",
+  "tags": ["mechatronics", "robotics", "plc", "nodered", "fft", "ros2", "mqtt", "stack"],
+  "hardware_notes": "1-Click Mechatronics & Robotics Lab across your cluster: Mosquitto MQTT (password auth) -> Node-RED PLC Lab -> Vibration FFT Analyzer -> ROS 2 / Foxglove Edge. View shared logins with `pc apps credentials mechatronics-robotics-lab-stack`.",
+  "description": "1-Click Mechatronics & Robotics Stack: Mosquitto MQTT -> Node-RED PLC -> Vibration FFT -> ROS 2 Foxglove",
+  "services": [
+    { "app": "mosquitto", "env": {}, "node": null, "tier": null },
+    { "app": "nodered-plc-lab", "env": {}, "node": null, "tier": null },
+    { "app": "vibration-fft-analyzer", "env": {}, "node": null, "tier": null },
+    { "app": "ros2-foxglove-edge", "env": {}, "node": null, "tier": null }
+  ]
+}

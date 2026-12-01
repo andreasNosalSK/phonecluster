@@ -1,0 +1,19 @@
+{
+  "name": "Cluster Pinned-TLS & Secure Service Defaults Audit Pipeline",
+  "description": "Verifies worker OpenSSL & TLS certificate presence (~/.phonecluster/tls/worker.crt), inspects service-mesh discovery across all phones, and checks Mosquitto authentication status.",
+  "steps": [
+    {
+      "name": "Step 1 · Verify OpenSSL & Worker TLS Certificate on Every Phone",
+      "target": "all",
+      "workload": "compute",
+      "command": "python3 -c \"import json, os, pathlib, shutil; d=pathlib.Path(os.environ.get('PHONECLUSTER_TLS_DIR', os.path.expanduser('~/.phonecluster/tls'))); cert=d/'worker.crt'; key=d/'worker.key'; print(json.dumps({'node':os.environ.get('PHONECLUSTER_NODE_ID'),'openssl':bool(shutil.which('openssl')),'cert_exists':cert.is_file(),'key_mode':oct(key.stat().st_mode & 0o777) if key.is_file() else None}))\""
+    },
+    {
+      "name": "Step 2 · Verify Authenticated Mosquitto Connectivity from Tier 2",
+      "target": "tier:2",
+      "workload": "service",
+      "continue_on_error": true,
+      "command": "if command -v mosquitto_pub >/dev/null 2>&1 && [ -n \"$PHONECLUSTER_MQTT_HOST\" ]; then mosquitto_pub -h \"$PHONECLUSTER_MQTT_HOST\" -p \"${PHONECLUSTER_MQTT_PORT:-1883}\" ${PHONECLUSTER_MQTT_PASSWORD:+-u \"$PHONECLUSTER_MQTT_USERNAME\" -P \"$PHONECLUSTER_MQTT_PASSWORD\"} -t phonecluster/security/heartbeat -m \"ok from $PHONECLUSTER_NODE_ID\" && echo \"Authenticated MQTT publish OK ($PHONECLUSTER_MQTT_HOST)\"; else echo \"No Mosquitto broker discovered (deploy mosquitto or homestack first)\"; fi"
+    }
+  ]
+}

@@ -8,6 +8,12 @@
 # - `tuya-local` / `localtuya` / HA air purifiers & fans -> Manual Override Yield (`/api/override`)
 #   so Home Assistant and PhoneCluster NEVER fight in competing fan control loops!
 # - Room occupancy sensor -> PhoneCluster `/api/occupancy` (enforces safe air-sanitizer interlock)
+#
+# Credentials (PhoneCluster secure-by-default services):
+# - Home Assistant MQTT Integration: run `pc apps credentials mosquitto` on the Master and
+#   enter `MQTT_USERNAME` (`phonecluster`) + generated `MQTT_PASSWORD` (anonymous logins are disabled).
+# - Direct calls to `tuya-local-bridge` (:8196): send `Authorization: Bearer <TUYA_BRIDGE_TOKEN>`
+#   from `pc apps credentials tuya-local-bridge` (`air_quality_hub` receives it automatically).
 
 input_text:
   printlab_air_hub_url:

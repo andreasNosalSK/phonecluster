@@ -1,0 +1,35 @@
+# Generic Prometheus Scrape Config for PhoneCluster `observability-stack` (:9090)
+#
+# Copy into `~/phonecluster/docker-data/prometheus/data/prometheus.yml` (or mount into `/etc/prometheus/prometheus.yml`).
+# Pairs with `grafana` (:3002 — get password with `pc apps credentials observability-stack`)
+# and `air-quality-ai-guardian` (:8182/metrics).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+
+  # PhoneCluster Smart Print-Lab Air Quality Hub Prometheus exporter (:8182/metrics)
+  - job_name: "phonecluster_air_quality"
+    metrics_path: "/metrics"
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - "192.168.1.50:8182"
+        labels:
+          cluster: "phonecluster"
+          role: "printlab-air-hub"
+
+  # Optional: Linux node_exporter targets on Tier 2 / Tier 3 phones or Raspberry Pi Master
+  - job_name: "phonecluster_nodes"
+    scrape_interval: 30s
+    static_configs:
+      - targets:
+          - "192.168.1.201:9100"
+          - "192.168.1.202:9100"
+        labels:
+          cluster: "phonecluster"

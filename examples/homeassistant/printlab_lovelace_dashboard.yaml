@@ -1,0 +1,100 @@
+# Generic Home Assistant Lovelace Dashboard: PhoneCluster Smart Print-Lab
+#
+# Paste into a Home Assistant Dashboard view (Raw Configuration Editor).
+# Entities are auto-discovered by PhoneCluster `air_quality_hub` (`HA_MQTT_DISCOVERY=TRUE`)
+# once your Home Assistant MQTT integration logs in using `pc apps credentials mosquitto`.
+# Combine with `examples/homeassistant/printlab_bridge_automations.yaml` for bidirectional fleet & override sync.
+
+title: Smart Print-Lab
+views:
+  - title: Print-Lab Air & Fleet
+    path: printlab
+    icon: mdi:printer-3d
+    cards:
+      - type: vertical-stack
+        cards:
+          - type: markdown
+            title: PhoneCluster Smart Print-Lab
+            content: >-
+              Automated multi-pollutant extraction, filament moisture guard, and open-sanitizer
+              safety interlock driven by PhoneCluster `air_quality_hub` (:8182).
+
+          - type: entities
+            title: Safety & Ventilation Control
+            show_header_toggle: false
+            entities:
+              - entity: binary_sensor.phonecluster_aq_ventilation_needed
+                name: Ventilation Needed
+              - entity: fan.phonecluster_aq_exhaust
+                name: Lab Exhaust Fan Target
+              - entity: input_select.printlab_room_occupancy
+                name: Room Occupancy (Sanitizer Interlock)
+              - entity: input_boolean.printlab_auto_sync_enabled
+                name: Bidirectional Hub Sync
+
+      - type: vertical-stack
+        cards:
+          - type: grid
+            columns: 2
+            square: false
+            cards:
+              - type: gauge
+                entity: sensor.phonecluster_aq_severity
+                name: Air Severity Index
+                min: 0
+                max: 1.5
+                needle: true
+                severity:
+                  green: 0
+                  yellow: 0.42
+                  red: 0.8
+              - type: gauge
+                entity: sensor.phonecluster_aq_hcho_ppb
+                name: Formaldehyde (HCHO)
+                unit: ppb
+                min: 0
+                max: 120
+                severity:
+                  green: 0
+                  yellow: 40
+                  red: 80
+
+          - type: entities
+            title: Fused Air-Quality Sensors
+            entities:
+              - entity: sensor.phonecluster_aq_hcho_ppb
+                name: Formaldehyde (HCHO)
+              - entity: sensor.phonecluster_aq_tvoc_ppb
+                name: TVOC
+              - entity: sensor.phonecluster_aq_co2_ppm
+                name: True CO2 (SCD41)
+              - entity: sensor.phonecluster_aq_chemical_fume_anomaly
+                name: Chemical Fume Anomaly (eCO2 - CO2)
+              - entity: sensor.phonecluster_aq_pm2_5
+                name: PM2.5 Particulate
+              - entity: sensor.phonecluster_aq_pm10_0
+                name: PM10 Particulate
+
+      - type: vertical-stack
+        cards:
+          - type: entities
+            title: Live Threshold Tuning (Persisted to Hub)
+            entities:
+              - entity: number.phonecluster_aq_thr_hcho_ppb
+                name: HCHO Limit (ppb)
+              - entity: number.phonecluster_aq_thr_tvoc_ppb
+                name: TVOC Limit (ppb)
+              - entity: number.phonecluster_aq_thr_co2_ppm
+                name: CO2 Limit (ppm)
+              - entity: number.phonecluster_aq_thr_pm2_5
+                name: PM2.5 Limit (µg/m³)
+
+          - type: entities
+            title: Fleet & Filament Configuration
+            entities:
+              - entity: input_text.printlab_air_hub_url
+                name: PhoneCluster Air Hub URL
+              - entity: input_text.printlab_active_materials
+                name: Active Print Materials (CSV)
+              - entity: input_text.printlab_phonecluster_user_id
+                name: PhoneCluster HA Service User ID

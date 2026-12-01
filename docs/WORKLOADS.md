@@ -68,7 +68,7 @@ You can also target any group explicitly:
 ```bash
 pc pools                                            # Inspect all Tier/Pool capacities
 pc run --target tier:1 "python3 benchmark.py"       # Tier 1 Termux pool only
-pc run --target tier:2 "mosquitto_pub -h $PHONECLUSTER_MQTT_HOST -t test -m hi"
+pc run --target tier:2 'mosquitto_pub -h "$PHONECLUSTER_MQTT_HOST" -p "${PHONECLUSTER_MQTT_PORT:-1883}" ${PHONECLUSTER_MQTT_PASSWORD:+-u "$PHONECLUSTER_MQTT_USERNAME" -P "$PHONECLUSTER_MQTT_PASSWORD"} -t test -m hi'
 pc run --target tier:3 "docker ps"                  # Tier 3 Docker pool only
 pc run --target pool:docker "docker compose ps"     # Target by pool name
 ```
@@ -255,3 +255,45 @@ pc thermal set --node node1 --clear-override
 # Tier 2 Magisk boot persistence (rooted Android/LineageOS)
 sudo bash scripts/install_tier2_boot_hook.sh --node-id node2 --dry-run
 ```
+
+---
+
+## 7. Ready-to-Use Templates (Print Farm, Mechatronics, Embedded, Electrical & Observability)
+
+All templates work with PhoneCluster's secure-by-default services (generated app logins via `pc apps credentials <app|stack>`, password-authenticated Mosquitto, `TUYA_BRIDGE_TOKEN` bearer auth, and pinned worker TLS via `pc tls status --probe`):
+
+### 1-Click Engineering & Lab Stacks (`apps/`)
+- **Smart Print-Lab**: `pc apps deploy printlab-smart-home-stack` (or `printfarm-ai-stack`) — Mosquitto + go2rtc + Air Quality Hub + PrintFarm Fleet AI + Spoolman.
+- **Mechatronics & Robotics Lab**: `pc apps deploy mechatronics-robotics-lab-stack` — Mosquitto + Node-RED PLC Lab + 3-Axis Vibration FFT + ROS 2 / Foxglove Edge.
+- **Electrical & Embedded Lab**: `pc apps deploy electrical-embedded-lab-stack` — Mosquitto + DSP Signal Workbench + CAN-Bus Automotive Lab + Engineering JupyterLab.
+- **FRI Student DevKit / DB / Observability / AI**: `fri-student-devkit-stack`, `db-student-stack`, `observability-stack`, `ai-workshop-stack`.
+- Retrieve every generated login in one command: `pc apps credentials <stack-name>`.
+
+### Cross-Tier Pipeline Templates (`examples/pipelines/` & Web Dashboard Tab 3)
+Run with `pc pipeline <file>` or load directly in **Web Control Center → Tab 3 (Starter Templates)**:
+- [`examples/cross_tier_pipeline.json`](../examples/cross_tier_pipeline.json) — Tier 1 Compute → Tier 2 Authenticated MQTT → Tier 3 Docker.
+- [`examples/pipelines/printfarm_health_and_air_audit.json`](../examples/pipelines/printfarm_health_and_air_audit.json) — Print-Lab Fleet & Air-Quality Hub check → Authenticated MQTT audit + Tier 3 `go2rtc` status.
+- [`examples/pipelines/mechatronics_vibration_and_plc.json`](../examples/pipelines/mechatronics_vibration_and_plc.json) — 3-Axis Vibration FFT burst → Klipper Input Shaper recommendation → Authenticated MQTT for Node-RED PLC.
+- [`examples/pipelines/embedded_can_dsp_regression.json`](../examples/pipelines/embedded_can_dsp_regression.json) — DSP Butterworth IIR design + CAN-Bus ECU bitfield decode verification.
+- [`examples/pipelines/materials_fea_and_thermal_report.json`](../examples/pipelines/materials_fea_and_thermal_report.json) — Tier 2 solver toolchain readiness + Tier 1 simulation sweep + thermal audit.
+- [`examples/pipelines/cluster_tls_and_security_audit.json`](../examples/pipelines/cluster_tls_and_security_audit.json) — Verify worker `openssl`/TLS cert readiness and service auth across every node.
+
+### Hardware, PLC, Smart-Home, Camera & Metrics Templates (`examples/`)
+- **ESPHome (`examples/esp32/`)**:
+  - `esphome_air_monitor_scd41_ens160_sfa40.yaml` — Fused SCD41 + ENS160 + SFA40 air monitor (`pc apps credentials mosquitto`).
+  - `esphome_fan_pwm_and_slowpwm.yaml` — 25 kHz EC/DC PWM & slow-PWM SSR exhaust fan controller.
+  - `esphome_filament_dryer_and_enclosure.yaml` — Filament drybox & printer enclosure SHT40/door/heater monitor with thermal runaway cutoff.
+  - `esphome_adxl345_vibration_node.yaml` — Mechatronics & 3D printer ADXL345 vibration RMS + stepper-motor temperature telemetry node.
+- **Node-RED PLC (`examples/nodered/`)**:
+  - `mechatronics_plc_and_printlab_flows.json` — Importable flows wired to `${MQTT_USERNAME}` / `${MQTT_PASSWORD}` and `Authorization: Bearer ${TUYA_BRIDGE_TOKEN}` for Print-Lab air alerts/override, Tuya DPS control, Vibration FFT monitoring, and CAN-Bus ECU alarms.
+- **Home Assistant (`examples/homeassistant/`)**:
+  - `printlab_bridge_automations.yaml` — Bidirectional fleet, occupancy, and manual-override yield bridge.
+  - `printlab_lovelace_dashboard.yaml` — Generic Lovelace dashboard card layout for Print-Lab air quality, fume anomaly, filament moisture, exhaust control, and sanitizer safety.
+- **Cameras & Observability (`examples/go2rtc/`, `examples/prometheus/`)**:
+  - `examples/go2rtc/go2rtc.example.yaml` — Multi-printer MJPEG/RTSP/Bambu/USB camera config for `go2rtc-camera-hub` + `printfarm-ai-watcher`.
+  - `examples/prometheus/prometheus.example.yml` — Prometheus scrape config targeting `air-quality-ai-guardian` (`:8182/metrics`) and cluster exporters.
+
+### Parallel Simulation Templates (`examples/simulations/` & `pc map`)
+- `pid_motor_tuning_sweep.py` (Mechatronics DC motor / robotic joint PID tuning sweep, zero external deps)
+- `thermal_enclosure_pid_sim.py` (Print Farm enclosure thermal & VOC purge mass-balance sweep, zero external deps)
+- `reliability_tmr_mc.py`, `discrete_event_queue.py`, `solar_microgrid_sweep.py`, `fea_cantilever_sweep.py`, `vhdl_regression_sweep.py`, `spice_monte_carlo.py`, `lammps_sweep.py`.

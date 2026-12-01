@@ -1,0 +1,32 @@
+# Generic go2rtc Multi-Camera Configuration for PhoneCluster `go2rtc-camera-hub` (:1984 / :8554)
+#
+# Copy into `~/phonecluster/docker-data/go2rtc-camera-hub/config/go2rtc.yaml` (Tier 3 Snap Docker)
+# or `/srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml` (Tier 2 Debian chroot).
+#
+# Snapshot URL for `printfarm-ai-watcher` (`CAMERA_URL` env var):
+#   http://<go2rtc-node-ip>:1984/api/frame.jpeg?src=printer1
+# WebRTC / MJPEG live preview UI:
+#   http://<go2rtc-node-ip>:1984/
+
+api:
+  listen: ":1984"
+
+rtsp:
+  listen: ":8554"
+
+streams:
+  # 1) Klipper / Mainsail / Fluidd / Crowsnest MJPEG webcam (zero transcoding overhead)
+  printer1:
+    - "http://192.168.1.101/webcam/?action=stream"
+
+  # 2) Generic LAN RTSP IP camera (replace user, pass, and camera LAN IP)
+  printer2:
+    - "rtsp://camera_user:REPLACE_PASSWORD@192.168.1.102:554/stream1"
+
+  # 3) Bambu Lab LAN-only camera stream (replace LAN access code and printer IP)
+  # printer_bambu:
+  #   - "rtsps://bblp:REPLACE_ACCESS_CODE@192.168.1.103:322/streaming/live/1"
+
+  # 4) Direct USB UVC webcam attached to a Tier 2 Debian phone (requires /dev/video0)
+  # usb_bench_cam:
+  #   - "ffmpeg:device?video=/dev/video0&input_format=mjpeg&video_size=1280x720#video=copy"
