@@ -631,6 +631,143 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                             f"{len(usb_nodes_cfg)} USB node(s) configured (ADB ready={topo.get('adb_ready_count', 0)}, USB-Net={topo.get('usb_net_count', 0)})",
                         )
                     )
+
+                # 5b-ii. Mode-Aware USB Security & Link Health Audit
+                from .usb_hardening import collect_usb_security_audit
+
+                usb_sec = collect_usb_security_audit(cfg)
+                udev_a = usb_sec["udev"]
+                if rndis_cfg_nodes:
+                    if udev_a.get("present") and udev_a.get("ok"):
+                        checks.append(
+                            CheckResult(
+                                "USB Serial Pinning (75-udev)",
+                                "ok",
+                                f"75-phonecluster-usb.rules active (NM_UNMANAGED=1, {len(udev_a.get('pinned_serials') or [])} serial(s) pinned)",
+                            )
+                        )
+                    else:
+                        u_why = (
+                            "uses unsafe %k template"
+                            if udev_a.get("uses_bad_kernel_var")
+                            else (
+                                f"missing Layer-3 node(s): {', '.join(udev_a.get('missing_l3_nodes') or [])}"
+                                if udev_a.get("present")
+                                else "75-phonecluster-usb.rules not installed"
+                            )
+                        )
+                        checks.append(
+                            CheckResult(
+                                "USB Serial Pinning (75-udev)",
+                                "warn",
+                                f"Layer-3 USB nodes not deterministically pinned ({u_why})",
+                                "Run `pc usb-hub pin-udev --dry-run` then `sudo pc usb-hub pin-udev --apply`.",
+                            )
+                        )
+
+                # Driver badge & link error spike telemetry
+                drv_summaries = [
+                    f"{r.get('node_id', '?')}:{r.get('driver', 'unknown')}@{r.get('speed_mbps') or '?'}M"
+                    for r in (usb_sec.get("nodes") or [])
+                ]
+                if usb_sec.get("error_spike_nodes"):
+                    checks.append(
+                        CheckResult(
+                            "USB Driver & Cable Health",
+                            "warn",
+                            f"RX/TX link errors or drops detected on {', '.join(usb_sec['error_spike_nodes'])} ({', '.join(drv_summaries)})",
+                            "Replace USB cable/port or verify powered USB 3.0 hub PSU (12V/3A+).",
+                        )
+                    )
+                else:
+                    checks.append(
+                        CheckResult(
+                            "USB Driver & Cable Health",
+                            "ok",
+                            f"Links clean ({', '.join(drv_summaries) or 'no live USB links'})",
+                        )
+                    )
+
+                # IPv4 + IPv6 nftables isolation check (+ air-gapped NTP warning)
+                iso_a = usb_sec["isolation"]
+                if rndis_cfg_nodes:
+                    if iso_a.get("active") and iso_a.get("ipv6_blocked"):
+                        if usb_sec.get("airgapped_l3_without_ntp"):
+                            checks.append(
+                                CheckResult(
+                                    "USB IPv4/IPv6 Isolation",
+                                    "warn",
+                                    f"{iso_a['backend']} isolation active (IPv6 blocked, Master :8080/:22 protected), "
+                                    "but NTP (123/udp) is blocked for air-gapped USB phones — clock drift can break pinned TLS & ±300s HMAC",
+                                    "Re-apply with `sudo pc usb-hub isolate --apply --allow-ntp`.",
+                                )
+                            )
+                        else:
+                            checks.append(
+                                CheckResult(
+                                    "USB IPv4/IPv6 Isolation",
+                                    "ok",
+                                    f"{iso_a['backend']} table '{iso_a['table']}' active (IPv6 blocked, Master :8080/:22 & lateral phone traffic isolated)",
+                                )
+                            )
+                    else:
+                        checks.append(
+                            CheckResult(
+                                "USB IPv4/IPv6 Isolation",
+                                "warn",
+                                "Dedicated `table inet phonecluster_usb` IPv4/IPv6 isolation is not active — USB workers may reach Master :8080/:22 or IPv6 fe80::",
+                                "Run `pc usb-hub isolate --allow-ntp --dry-run` then `sudo pc usb-hub isolate --apply --allow-ntp`.",
+                            )
+                        )
+
+                # USBGuard BadUSB policy check
+                ug_a = usb_sec["usbguard"]
+                if ug_a.get("active") and ug_a.get("precedence_ok"):
+                    checks.append(
+                        CheckResult(
+                            "USBGuard BadUSB Policy",
+                            "ok",
+                            f"usbguard active with BadUSB HID/Mass-Storage reject rules preceding phone allows ({ug_a.get('rule_count', 0)} rules)",
+                        )
+                    )
+                else:
+                    checks.append(
+                        CheckResult(
+                            "USBGuard BadUSB Policy",
+                            "warn",
+                            "USBGuard is not active or missing top-priority HID (03:*:*) / Mass-Storage (08:*:*) BadUSB reject rules",
+                            "Generate & test safely: `pc usb-hub usbguard generate --dry-run` then `sudo pc usb-hub usbguard generate --apply --test-seconds 60`.",
+                        )
+                    )
+
+                # ~/.android/adbkey 0600 check + mode-aware ADB advice
+                adbkey_a = usb_sec["adbkey"]
+                if adbkey_a.get("present") and not adbkey_a.get("ok"):
+                    checks.append(
+                        CheckResult(
+                            "ADB Private Key Permissions",
+                            "warn",
+                            f"{adbkey_a['path']} has loose permissions ({adbkey_a['mode_octal']})",
+                            f"Tighten permissions: `chmod 600 {adbkey_a['path']}`.",
+                        )
+                    )
+                if usb_sec.get("l3_with_adb_enabled"):
+                    checks.append(
+                        CheckResult(
+                            "USB Mode-Aware ADB Posture",
+                            "warn",
+                            f"Layer-3 /30 node(s) still expose ADB (ff:42:01): {', '.join(usb_sec['l3_with_adb_enabled'])}",
+                            "Disable USB debugging in production on Layer-3 phones (deploy persistent /30 reconciler via `pc usb-hub persist-phone <node>` first).",
+                        )
+                    )
+                elif adb_cfg_nodes:
+                    checks.append(
+                        CheckResult(
+                            "USB Mode-Aware ADB Posture",
+                            "ok",
+                            f"ADB Peer Mesh enabled cleanly for {len(adb_cfg_nodes)} adb-mode node(s).",
+                        )
+                    )
             # 5c. Dual-Plane Transport diagnostics
             dp_nodes_cfg = [n for n in cfg.nodes if n.has_dual_plane()]
             if dp_nodes_cfg or cfg.transport.mode != "auto":

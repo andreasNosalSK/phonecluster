@@ -381,6 +381,10 @@ class NodeConfig:
     legacy_http: bool = False
     # Optional per-node worker backup directory override (validated by state_vault.validate_backup_path).
     backup_dir: str = ""
+    # Optional USB hardening metadata (serial, 4-hex idVendor, pinned interface e.g. pcusb1).
+    usb_serial: str = ""
+    usb_vendor_id: str = ""
+    usb_iface: str = ""
 
     def effective_thermal_policy(self, safety: "SafetyConfig") -> dict[str, float]:
         """Return effective `{block_temp_c, resume_temp_c, pause_running_at_c}` merging per-node override."""
@@ -564,6 +568,24 @@ class NodeConfig:
         backup_dir = (raw_bdir or "").strip()
         if "\x00" in backup_dir or "\n" in backup_dir or "\r" in backup_dir:
             raise ValueError(f"backup_dir for node '{node_id}' contains invalid control characters")
+        raw_userial = data.get("usb_serial")
+        if raw_userial is not None and not isinstance(raw_userial, str):
+            raise ValueError(f"usb_serial for node '{node_id}' must be a string")
+        usb_serial = (raw_userial or "").strip()
+        if usb_serial and not re.fullmatch(r"[A-Za-z0-9._:@-]{4,64}", usb_serial):
+            raise ValueError(f"Invalid usb_serial for node '{node_id}': {usb_serial!r}")
+        raw_uvid = data.get("usb_vendor_id")
+        if raw_uvid is not None and not isinstance(raw_uvid, str):
+            raise ValueError(f"usb_vendor_id for node '{node_id}' must be a string")
+        usb_vendor_id = (raw_uvid or "").strip().lower()
+        if usb_vendor_id and not re.fullmatch(r"[0-9a-f]{4}", usb_vendor_id):
+            raise ValueError(f"Invalid usb_vendor_id for node '{node_id}' (expected 4 hex chars): {usb_vendor_id!r}")
+        raw_uif = data.get("usb_iface")
+        if raw_uif is not None and not isinstance(raw_uif, str):
+            raise ValueError(f"usb_iface for node '{node_id}' must be a string")
+        usb_iface = (raw_uif or "").strip()
+        if usb_iface and (usb_iface.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", usb_iface)):
+            raise ValueError(f"Invalid usb_iface for node '{node_id}': {usb_iface!r}")
         return cls(
             id=node_id,
             host=host,
@@ -589,6 +611,9 @@ class NodeConfig:
             tls_fingerprint=tls_fingerprint,
             legacy_http=legacy_http,
             backup_dir=backup_dir,
+            usb_serial=usb_serial,
+            usb_vendor_id=usb_vendor_id,
+            usb_iface=usb_iface,
         )
 
 
@@ -1181,6 +1206,81 @@ class AutoUpdateConfig:
         )
 
 
+DEFAULT_USB_RECOVER_SOCKET = "/run/phonecluster/usb-recover.sock"
+
+
+@dataclass
+class UsbWatchdogConfig:
+    """Opt-in, rate-limited USB freeze watchdog & socket-isolated recovery policy."""
+
+    enabled: bool = False
+    usb_fail_threshold: int = 4
+    cooldown_sec: int = 300
+    max_resets_per_hour: int = 3
+    allow_uhubctl: bool = False
+    socket_path: str = DEFAULT_USB_RECOVER_SOCKET
+    poll_interval_sec: int = 15
+    dual_plane_wifi_reconcile: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("usb_watchdog.enabled must be true or false")
+        if not isinstance(self.allow_uhubctl, bool):
+            raise ValueError("usb_watchdog.allow_uhubctl must be true or false")
+        if not isinstance(self.dual_plane_wifi_reconcile, bool):
+            raise ValueError("usb_watchdog.dual_plane_wifi_reconcile must be true or false")
+        fail_th = _parse_int_field(self.usb_fail_threshold, 4, "usb_watchdog.usb_fail_threshold")
+        if not (1 <= fail_th <= 20):
+            raise ValueError("usb_watchdog.usb_fail_threshold must be between 1 and 20")
+        self.usb_fail_threshold = fail_th
+        cd = _parse_int_field(self.cooldown_sec, 300, "usb_watchdog.cooldown_sec")
+        if not (10 <= cd <= 86400):
+            raise ValueError("usb_watchdog.cooldown_sec must be between 10 and 86400")
+        self.cooldown_sec = cd
+        mrh = _parse_int_field(self.max_resets_per_hour, 3, "usb_watchdog.max_resets_per_hour")
+        if not (1 <= mrh <= 20):
+            raise ValueError("usb_watchdog.max_resets_per_hour must be between 1 and 20")
+        self.max_resets_per_hour = mrh
+        poll = _parse_int_field(self.poll_interval_sec, 15, "usb_watchdog.poll_interval_sec")
+        if not (5 <= poll <= 300):
+            raise ValueError("usb_watchdog.poll_interval_sec must be between 5 and 300")
+        self.poll_interval_sec = poll
+        if not isinstance(self.socket_path, str):
+            raise ValueError("usb_watchdog.socket_path must be a string")
+        sp = self.socket_path.strip() or DEFAULT_USB_RECOVER_SOCKET
+        if not sp.startswith("/") or ".." in sp.split("/") or any(c in sp for c in "\x00\n\r"):
+            raise ValueError(f"usb_watchdog.socket_path must be a clean absolute path: {sp!r}")
+        self.socket_path = sp
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "UsbWatchdogConfig":
+        if not isinstance(data, dict):
+            return cls()
+
+        def _b(key: str, default: bool) -> bool:
+            val = data.get(key, default)
+            if not isinstance(val, bool):
+                raise ValueError(f"usb_watchdog.{key} must be true or false")
+            return val
+
+        raw_sp = data.get("socket_path", DEFAULT_USB_RECOVER_SOCKET)
+        if raw_sp is not None and not isinstance(raw_sp, str):
+            raise ValueError("usb_watchdog.socket_path must be a string")
+        return cls(
+            enabled=_b("enabled", False),
+            usb_fail_threshold=_parse_int_field(data.get("usb_fail_threshold"), 4, "usb_watchdog.usb_fail_threshold"),
+            cooldown_sec=_parse_int_field(data.get("cooldown_sec"), 300, "usb_watchdog.cooldown_sec"),
+            max_resets_per_hour=_parse_int_field(data.get("max_resets_per_hour"), 3, "usb_watchdog.max_resets_per_hour"),
+            allow_uhubctl=_b("allow_uhubctl", False),
+            socket_path=(raw_sp or DEFAULT_USB_RECOVER_SOCKET).strip(),
+            poll_interval_sec=_parse_int_field(data.get("poll_interval_sec"), 15, "usb_watchdog.poll_interval_sec"),
+            dual_plane_wifi_reconcile=_b("dual_plane_wifi_reconcile", True),
+        )
+
+
 @dataclass
 class ClusterConfig:
     """Top-level PhoneCluster configuration."""
@@ -1202,6 +1302,7 @@ class ClusterConfig:
     # Generated on the first deploy that needs it; never copied to workers by `pc sync`.
     app_secret_key: str = ""
     auto_update: AutoUpdateConfig = field(default_factory=AutoUpdateConfig)
+    usb_watchdog: UsbWatchdogConfig = field(default_factory=UsbWatchdogConfig)
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1227,6 +1328,7 @@ class ClusterConfig:
         network = NetworkHardeningConfig.from_dict(data.get("network"))
         transport = TransportConfig.from_dict(data.get("transport"))
         auto_update = AutoUpdateConfig.from_dict(data.get("auto_update"))
+        usb_watchdog = UsbWatchdogConfig.from_dict(data.get("usb_watchdog"))
         raw_ingress = data.get("ingress_routes")
         ingress_routes: list[IngressRouteConfig] = []
         if isinstance(raw_ingress, list):
@@ -1272,6 +1374,7 @@ class ClusterConfig:
             ingress_routes=ingress_routes,
             app_secret_key=validate_app_secret_key(data.get("app_secret_key")),
             auto_update=auto_update,
+            usb_watchdog=usb_watchdog,
         )
 
     def to_dict(self) -> dict[str, Any]:

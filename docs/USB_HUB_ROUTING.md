@@ -154,3 +154,121 @@ pc transport status
 - **Wi-Fi drops (`failover_usb_only`):** After `failover_threshold` consecutive failed Wi-Fi probes (default `2`), data traffic fails over to **USB** automatically (no flapping on single dropped packets).
 - **USB drops (`failover_wifi_only`):** After `failover_threshold` consecutive failed USB probes, control traffic fails over to **Wi-Fi** automatically.
 - **Auto-Recovery (`dual_plane`):** Once the recovered plane passes `recovery_threshold` consecutive healthy probes (default `2`), PhoneCluster automatically restores **Dual-Plane Split** and logs the transition in **Tab 5 → 6. Dual-Plane Transport & Automatic Failover** (and `pc transport status` / `pc top`).
+
+---
+
+## Mode-Aware USB Hardening, Isolation & Freeze Recovery
+
+PhoneCluster includes defense-in-depth USB security and reliability tooling that automatically adapts to each phone's topology (`rndis`/`ncm` Layer-3 `/30` vs `adb` Peer Mesh) while keeping the Master daemon **non-root (`NoNewPrivileges=yes`)** with zero `sudo`.
+
+### 1. Deterministic Serial-Pinned Interfaces (`75-phonecluster-usb.rules`)
+USB network interface names (`usb0`, `usb1`, `enp0s...`) can shuffle on hub reconnect or reboot if not pinned by hardware USB serial.
+
+```bash
+# Preview the generated rules and systemd template unit (safe, no root required):
+pc usb-hub pin-udev --dry-run
+
+# Apply /etc/udev/rules.d/75-phonecluster-usb.rules + phonecluster-usb@.service:
+sudo pc usb-hub pin-udev --apply
+```
+
+**How it works safely:**
+- Numbered **`75-phonecluster-usb.rules`** so it executes strictly *before* systemd's `80-net-setup-link.rules` predictable-naming rule.
+- Emits **two distinct udev rules** per Layer-3 phone:
+  1. `ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="...", ATTR{serial}=="...", TEST=="power/control", ATTR{power/control}="on"` (disables USB autosuspend on the USB device node).
+  2. `ACTION=="add", SUBSYSTEM=="net", SUBSYSTEMS=="usb", ATTRS{idVendor}=="...", ATTRS{serial}=="...", NAME="pcusb<idx>", ENV{NM_UNMANAGED}="1", TAG+="systemd", ENV{SYSTEMD_WANTS}="phonecluster-usb@pcusb<idx>.service"` (uses the explicit pinned name — never `%k` — so `phonecluster-usb@.service` always configures the renamed interface).
+- For **`adb`-mode** nodes, PhoneCluster applies only the USB autosuspend-off rule and never creates unused `pcusb*` network rules.
+- Every vendor ID (`^[0-9a-fA-F]{4}$`) and USB serial (`^[A-Za-z0-9._:-]{4,64}$`) is strictly validated before writing any udev or USBGuard rule.
+
+### 2. Persistent Phone-Side `/30` IPs Without ADB
+When a Layer-3 phone's USB gadget resets or reboots, the phone's `usb0`/`rndis0` interface can revert to its default IP (`10.15.19.82` or `192.168.42.129`) even while the Master keeps `10.77.<k>.1/30`.
+
+Install a persistent phone-side reconciler so the phone re-applies its `/30` address automatically on every USB reconnect **without needing ADB enabled**:
+```bash
+# On each Ubuntu Touch / Tier-2 Linux phone (one-time):
+sudo bash ~/phonecluster/scripts/07_usb_hub_router.sh phone-setup 1 --persist
+
+# Or generate/push from Master (supports --dual-plane & Wi-Fi fallback):
+pc usb-hub persist-phone usb1 --dry-run
+pc usb-hub persist-phone usb1 --apply
+```
+- **Ubuntu Touch / Linux:** installs `/etc/udev/rules.d/85-phonecluster-phone-usb.rules` + `/usr/local/libexec/phonecluster-phone-usb-reconcile.sh`.
+- **Rooted Android (Tier 2 Magisk/KernelSU):** installs `/data/adb/service.d/99-phonecluster-usb.sh` and triggers a non-blocking reconciler.
+- **Dual-Plane Wi-Fi Fallback:** if a Dual-Plane node's USB `/30` drops while Wi-Fi is still healthy, Master can send an authenticated, pinned-TLS `POST /usb/reconcile-ip` over Wi-Fi to recover the phone's USB IP without touching the cable.
+
+### 3. Strict IPv4 + IPv6 USB Isolation (`table inet phonecluster_usb`)
+By default, Linux assigns IPv6 link-local (`fe80::/64`) addresses to every `pcusb*` interface — allowing an unhardened worker to bypass IPv4-only `iptables` rules over IPv6 and reach Master's Dashboard (`:8080`) or SSH (`:22`).
+
+```bash
+# Preview the nftables ruleset (strictly scoped to pcusb*):
+pc usb-hub isolate --dry-run --allow-ntp
+
+# Apply IPv4 + IPv6 isolation (recommended for air-gapped USB phones — includes NTP):
+sudo pc usb-hub isolate --apply --allow-ntp
+
+# Optional allowances:
+#   --allow-ntp        Master UDP/123 (CRITICAL on air-gapped USB phones for TLS/HMAC clock sync!)
+#   --allow-dns        Master UDP+TCP/53 (if Master runs AdGuard Home / local DNS)
+#   --allow-mqtt       Master TCP/1883 (if Master hosts Mosquitto broker)
+#   --allow-discovery  Master UDP/8766
+#   --allow-swarm      Allow lateral pcusb* <-> pcusb* Docker Swarm ports (2377/7946/4789)
+sudo pc usb-hub isolate --status
+sudo pc usb-hub isolate --remove
+```
+- Lives in its own dedicated **`table inet phonecluster_usb`** — never flushes host, `ufw`, or Docker tables, and never touches `eth0`, `wlan0`, `docker0`, or VPN interfaces.
+- Drops **all IPv6** traffic on `pcusb*` (`meta nfproto ipv6 ... drop`).
+- Preserves `ct state established,related accept` so Master-initiated requests to workers always work.
+- Automatically permits Master's Tab 5 **Network Guard proxy port** (only when `gateway.enabled` is true) and drops all other unsolicited phone→Master inbound traffic (`:22`, `:8080`, etc.).
+- Blocks lateral `pcusb* -> pcusb*` traffic by default unless `--allow-swarm` is explicitly enabled.
+- Automatically falls back to dedicated `PHONECLUSTER_USB_IN` / `PHONECLUSTER_USB_FWD` chains in `iptables` + `ip6tables` if `nft` is unavailable.
+
+> **Air-Gapped Clock Sync Note:** Worker HMAC-SHA256 request signing enforces a strict `±60s` replay window and TLS verifies certificate validity. On phones with Wi-Fi OFF, pass **`--allow-ntp`** and run `chrony` or `systemd-timesyncd` on the Master so phones stay time-synced over USB.
+
+### 4. Mode-Switch-Safe USBGuard BadUSB Policy
+Protect the Master host against a compromised phone re-enumerating as a rogue USB keyboard (**BadUSB HID**) or malicious USB flash drive (**Mass Storage**), while remaining resilient to Android/Ubuntu Touch PID changes across charging / RNDIS / NCM / ADB mode switches:
+
+```bash
+# Preview generated /etc/usbguard/rules.conf and inspect preserved devices:
+pc usb-hub usbguard generate --dry-run
+
+# Audit active policy rule ordering:
+pc usb-hub usbguard audit
+
+# Apply with mandatory lockout-safe timed rollback (auto-reverts after 60s unless confirmed):
+sudo pc usb-hub usbguard generate --apply --test-seconds 60
+```
+**Strict Rule Precedence:**
+1. **Top-priority BadUSB rejects** for every enrolled phone serial: explicitly rejects `03:*:*` (HID keyboards/mice) and `08:*:*` (Mass Storage) *before* any allow rule.
+2. **Host hardware preservation:** preserves root hubs, external USB hubs, attached host USB Ethernet adapters, attached interactive USB keyboards (printing a prominent console-lockout warning), and attached **mounted USB backup/storage drives** (itemized by mountpoint and serial).
+3. **Mode-switch-safe phone allows:** matches `id <vid>:* serial "<serial>"` (wildcarding product ID across mode switches) with network gadget interfaces (`02:0d:*`, `02:06:*`, `0a:00:*`, `e0:01:03`, `ef:04:01`). ADB (`ff:42:01`) is always allowed for `adb`-mode nodes and excluded for Layer-3 nodes unless `--allow-adb` is passed.
+4. **Default-reject** at the end blocks unknown plugged devices.
+
+### 5. Socket-Isolated, Lock-Aware USB Freeze Watchdog (`NoNewPrivileges=yes`)
+USB gadgets on older phones can occasionally wedge after days of uptime. PhoneCluster's opt-in USB Freeze Watchdog (`"usb_watchdog": {"enabled": false}` by default) recovers hung USB links **without running the Master daemon as root and without `sudo`**:
+
+```bash
+# Inspect live USB driver/cable telemetry and watchdog status:
+pc usb-hub watchdog status
+
+# Preview systemd socket-activated privileged helper units:
+pc usb-hub watchdog install-helper --dry-run
+
+# Install /etc/systemd/system/phonecluster-usb-recover.{socket,service}:
+sudo pc usb-hub watchdog install-helper --apply
+
+# Enable opt-in watchdog policy (or configure via Tab 5 → Section 7 with --require-auth):
+pc usb-hub watchdog config --enable --fail-threshold 4 --cooldown 300 --max-resets-per-hour 3
+```
+**Safety & Privilege-Separation Guarantees:**
+- **Update Lock Deferral:** Automatically pauses all recovery while `.phonecluster/update.lock` is held by `pc auto-update`, rollback, or Profile Vault backup/restore.
+- **Unplugged Detection (`device_absent`):** Checks `/sys/bus/usb/devices/` first; if a phone's USB serial is physically absent, logs `device_absent` and never attempts blind resets.
+- **Zero `sudo` (`SO_PEERCRED`):** The unprivileged Master connects to `/run/phonecluster/usb-recover.sock` (`SocketMode=0660`, `SocketGroup=phonecluster`). `scripts/phonecluster-usb-recover.py` inspects the kernel-verified peer UID/GID via `SO_PEERCRED`, enforces a `4096`-byte JSON cap, and **re-validates `{node_id, serial}` against `cluster.json`** before running any whitelisted action (`shell=False`).
+- **Mode-Aware 3-Stage Escalation:**
+  - *Stage 1:* `adb` nodes run `adb reconnect` + forward/reverse tunnel re-apply; Layer-3 `/30` nodes attempt pinned-TLS Wi-Fi `POST /usb/reconcile-ip` (Dual-Plane) or bounce `pcusb<idx>` via `ip link` + `/30` re-apply.
+  - *Stage 2:* Sysfs soft re-enumeration (`authorized` `0` → `1`) only after verifying the sysfs device serial still matches the enrolled phone.
+  - *Stage 3 (Opt-in `allow_uhubctl: true` ONLY):* Hub port power cycle via `uhubctl`.
+- **Raspberry Pi & Storage Safety Guard for `uhubctl`:** Before running Stage 3, PhoneCluster inspects the USB hub topology and **hard-refuses** any hub that is ganged/non-PPPS, shares a host USB Ethernet chip (`smsc95xx`, `lan78xx`, `r8152`, `asix`, `ax88179_178a` — common on Raspberry Pi 3/4), or shares a mounted USB root/backup drive! Verify your external powered hub supports per-port power switching (`uhubctl` lists `ppps`) before enabling `allow_uhubctl`.
+
+### 6. Dashboard Tab 5 & `pc doctor` Audits
+- Open **Tab 5 → 7. USB Hardening, Health & Watchdog** for live USB driver badges (`cdc_ncm`/`cdc_ether` preferred; `rndis_host` informational), USB speed, `power/control`, RX/TX error spikes, one-click previews of `75-udev` / `nftables` / `USBGuard` / `Socket Helper`, and Watchdog policy controls (mutating controls return **`HTTP 403`** unless the dashboard runs with `--require-auth`).
+- Run **`pc doctor`** to audit `75-phonecluster-usb.rules`, USB driver/cable error spikes, IPv4/IPv6 isolation (plus air-gapped NTP check), USBGuard BadUSB rule precedence, `~/.android/adbkey` permissions (`0600`), and mode-aware ADB posture.

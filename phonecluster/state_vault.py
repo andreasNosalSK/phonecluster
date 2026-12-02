@@ -15,6 +15,7 @@ Zero pip dependencies — Python 3.9+ stdlib only.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import io
@@ -26,9 +27,15 @@ import secrets
 import shutil
 import tarfile
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None  # type: ignore[assignment]
 
 from .config import (
     DEFAULT_MASTER_BACKUP_DIR,
@@ -1079,6 +1086,26 @@ class StateVault:
         app_filter: str = "",
     ) -> dict[str, Any]:
         """Create coordinated pre-update snapshot across Master and Workers per `backup_target`."""
+        with update_operation_lock(self.state_dir, reason="vault_snapshot"):
+            return self._create_pre_update_snapshot_locked(
+                from_ref=from_ref,
+                to_ref=to_ref,
+                nodes=nodes,
+                running_profiles_by_node=running_profiles_by_node,
+                current_version=current_version,
+                app_filter=app_filter,
+            )
+
+    def _create_pre_update_snapshot_locked(
+        self,
+        *,
+        from_ref: str = "",
+        to_ref: str = "",
+        nodes: list[Any] | None = None,
+        running_profiles_by_node: dict[str, list[str]] | None = None,
+        current_version: str = "",
+        app_filter: str = "",
+    ) -> dict[str, Any]:
         au = self._au_cfg()
         target_mode = au.backup_target
         if target_mode not in VALID_BACKUP_TARGETS:
@@ -1279,6 +1306,24 @@ class StateVault:
         node_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """Restore Master and/or Worker profile state from a verified snapshot."""
+        with update_operation_lock(self.state_dir, reason="vault_restore"):
+            return self._restore_snapshot_locked(
+                snapshot_id,
+                source=source,
+                restore_master=restore_master,
+                restore_workers=restore_workers,
+                node_ids=node_ids,
+            )
+
+    def _restore_snapshot_locked(
+        self,
+        snapshot_id: str,
+        *,
+        source: str = "auto",
+        restore_master: bool = True,
+        restore_workers: bool = True,
+        node_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         if source not in {"auto", "master", "worker"}:
             raise ValueError("source must be 'auto', 'master', or 'worker'")
         rec = self.get_snapshot(snapshot_id)
@@ -1681,3 +1726,137 @@ def store_received_backup_archive(
         "snapshot_id": manifest.get("snapshot_id", ""),
         "pruned": pruned,
     }
+
+
+# ---------------------------------------------------------------------------
+# Cross-Process Advisory Update / Backup Lock (`.phonecluster/update.lock`)
+# ---------------------------------------------------------------------------
+
+_INPROC_LOCK_GUARD = threading.Lock()
+_INPROC_LOCK_COUNTS: dict[str, int] = {}
+_INPROC_LOCK_META: dict[str, dict[str, Any]] = {}
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def is_update_lock_held(state_dir: Path) -> tuple[bool, dict[str, Any]]:
+    """Return `(held, info)` for `<state_dir>/update.lock` (used by USB Watchdog to defer resets)."""
+    lock_path = Path(state_dir).resolve() / "update.lock"
+    key = str(lock_path)
+    with _INPROC_LOCK_GUARD:
+        if _INPROC_LOCK_COUNTS.get(key, 0) > 0:
+            return True, dict(_INPROC_LOCK_META.get(key) or {"reason": "in_process", "pid": os.getpid()})
+    if not lock_path.exists() or lock_path.is_symlink():
+        return False, {}
+    meta: dict[str, Any] = {}
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="ignore").strip()
+        if raw.startswith("{"):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                meta = parsed
+        elif raw:
+            meta = {"reason": raw[:120]}
+    except (OSError, ValueError):
+        pass
+
+    # Check POSIX flock first if available
+    if _fcntl is not None:
+        fd: int | None = None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(lock_path), flags)
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            except BlockingIOError:
+                return True, meta or {"reason": "active_flock"}
+        except OSError:
+            return False, {}
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # If file exists without flock (e.g. external script/test), trust it unless it records a dead PID
+    raw_pid = meta.get("pid")
+    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+        if not _pid_alive(raw_pid):
+            return False, {"stale_pid": raw_pid}
+        return True, meta
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+        if age <= 3600.0:
+            return True, meta or {"reason": "lock_file_present"}
+    except OSError:
+        return False, {}
+    return False, {}
+
+
+@contextlib.contextmanager
+def update_operation_lock(state_dir: Path, reason: str = "auto_update") -> Iterator[Path]:
+    """Re-entrant cross-process advisory lock at `<state_dir>/update.lock` (`0600`)."""
+    sdir = Path(state_dir).resolve()
+    ensure_secure_dir(sdir)
+    lock_path = sdir / "update.lock"
+    key = str(lock_path)
+    meta = {"pid": os.getpid(), "reason": str(reason or "auto_update")[:80], "started_at": int(time.time())}
+    is_outer = False
+    fd: int | None = None
+    with _INPROC_LOCK_GUARD:
+        cur = _INPROC_LOCK_COUNTS.get(key, 0)
+        _INPROC_LOCK_COUNTS[key] = cur + 1
+        if cur == 0:
+            is_outer = True
+            _INPROC_LOCK_META[key] = meta
+    try:
+        if is_outer:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, (json.dumps(meta) + "\n").encode("utf-8"))
+        yield lock_path
+    finally:
+        if is_outer:
+            if fd is not None:
+                if _fcntl is not None:
+                    try:
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        with _INPROC_LOCK_GUARD:
+            rem = _INPROC_LOCK_COUNTS.get(key, 1) - 1
+            if rem <= 0:
+                _INPROC_LOCK_COUNTS.pop(key, None)
+                _INPROC_LOCK_META.pop(key, None)
+            else:
+                _INPROC_LOCK_COUNTS[key] = rem

@@ -1101,6 +1101,236 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
             wd.join(timeout=2.0)
         return 0
 
+    if action == "pin-udev":
+        from .usb_hardening import apply_udev_pin_artifacts, generate_udev_pin_artifacts
+
+        cfg_path = resolve_config_path(args.config).resolve()
+        cfg = load_config(cfg_path)
+        do_apply = bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+        try:
+            artifacts = generate_udev_pin_artifacts(
+                cfg,
+                default_prefix=str(getattr(args, "subnet_prefix", DEFAULT_USB_SUBNET_PREFIX) or DEFAULT_USB_SUBNET_PREFIX),
+                config_path=str(cfg_path),
+            )
+            res = apply_udev_pin_artifacts(artifacts, dry_run=not do_apply)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        if not do_apply:
+            print(f"=== {artifacts['udev_rules_path']} (preview — pass --apply as root to install) ===")
+            print(artifacts["udev_rules"])
+            print(f"=== {artifacts['systemd_unit_path']} ===")
+            print(artifacts["systemd_unit"])
+        else:
+            print(f"Installed pinned udev rules and systemd template ({len(res.get('entries') or [])} node(s)).")
+            for f in res.get("files_written") or []:
+                print(f"  wrote: {f}")
+        for w in artifacts.get("warnings") or []:
+            print(f"  WARN: {w}", file=sys.stderr)
+        return 0
+
+    if action == "persist-phone":
+        from .usb_hardening import generate_phone_persist_bundle, reconcile_phone_ip_via_wifi
+
+        node_id = str(getattr(args, "subaction", "") or getattr(args, "node", "") or "").strip()
+        if not node_id:
+            print("Error: `pc usb-hub persist-phone <node_id>` requires a node ID.", file=sys.stderr)
+            return 2
+        cfg_path = resolve_config_path(args.config).resolve()
+        cfg = load_config(cfg_path)
+        try:
+            node = cfg.get_node(node_id)
+        except KeyError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "via_wifi", False):
+            ctrl = MasterController(cfg)
+            res = reconcile_phone_ip_via_wifi(
+                ctrl,
+                node,
+                default_prefix=str(getattr(args, "subnet_prefix", DEFAULT_USB_SUBNET_PREFIX) or DEFAULT_USB_SUBNET_PREFIX),
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            elif res.get("ok"):
+                print(f"Reconciled '{node_id}' USB /30 IP ({res.get('phone_ip')}) over pinned-TLS Wi-Fi ({res.get('via')}).")
+            else:
+                print(f"Error: {res.get('error')}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
+        bundle = generate_phone_persist_bundle(
+            node,
+            default_prefix=str(getattr(args, "subnet_prefix", DEFAULT_USB_SUBNET_PREFIX) or DEFAULT_USB_SUBNET_PREFIX),
+        )
+        if args.json:
+            print(json.dumps(bundle, indent=2))
+            return 0
+        print(f"=== Persistent Phone-Side /30 Reconciler for {bundle['node_id']} ({bundle['phone_ip']}/30 -> {bundle['host_ip']}) ===")
+        print("# Quick phone-side install (Ubuntu Touch / Tier 2 Debian):")
+        dp_s = " --dual-plane" if bundle["dual_plane"] else ""
+        print(f"sudo bash ~/phonecluster/scripts/07_usb_hub_router.sh phone-setup {bundle['index']} --prefix {bundle['prefix']}{dp_s} --persist")
+        print("\n# Reconciler script:")
+        print(bundle["reconciler_script"])
+        return 0
+
+    if action == "isolate":
+        from .usb_hardening import (
+            apply_usb_isolation,
+            generate_usb_isolation_rules,
+            inspect_usb_isolation_status,
+            remove_usb_isolation,
+        )
+
+        cfg_path = resolve_config_path(args.config).resolve()
+        cfg = load_config(cfg_path)
+        if getattr(args, "status", False):
+            st = inspect_usb_isolation_status()
+            if args.json:
+                print(json.dumps(st, indent=2))
+            else:
+                print(
+                    f"USB IPv4/IPv6 Isolation: {'ACTIVE' if st['active'] else 'INACTIVE'} "
+                    f"(backend={st['backend']}, table={st['table']}, ipv6_blocked={st['ipv6_blocked']}, "
+                    f"lateral_blocked={st['lateral_blocked']}, ntp_allowed={st['ntp_allowed']})"
+                )
+            return 0
+        if getattr(args, "remove", False):
+            do_rm = not bool(getattr(args, "dry_run", False))
+            res = remove_usb_isolation(dry_run=not do_rm)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print("Removed dedicated table inet phonecluster_usb." if do_rm else res.get("command", ""))
+            return 0
+        try:
+            spec = generate_usb_isolation_rules(
+                cfg,
+                allow_ntp=bool(getattr(args, "allow_ntp", False)),
+                allow_dns=bool(getattr(args, "allow_dns", False)),
+                allow_mqtt=bool(getattr(args, "allow_mqtt", False)),
+                mqtt_port=int(getattr(args, "mqtt_port", 1883) or 1883),
+                allow_discovery=bool(getattr(args, "allow_discovery", False)),
+                allow_swarm=bool(getattr(args, "allow_swarm", False)),
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        do_apply = bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+        res = apply_usb_isolation(spec, dry_run=not do_apply)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0 if (not do_apply or res.get("applied")) else 1
+        if not do_apply:
+            print(spec["nft_ruleset"])
+        elif res.get("applied"):
+            print(f"Applied IPv4+IPv6 USB isolation via {res.get('backend')} (table={res.get('table')}).")
+        else:
+            print(f"Error: {res.get('error')}", file=sys.stderr)
+            return 1
+        return 0
+
+    if action == "usbguard":
+        from .usb_hardening import apply_usbguard_policy, audit_usbguard_policy, generate_usbguard_policy
+
+        sub_act = str(getattr(args, "subaction", "") or "generate").strip().lower()
+        if sub_act not in {"generate", "status", "audit"}:
+            print(f"Error: usbguard subcommand must be generate, status, or audit (got {sub_act!r})", file=sys.stderr)
+            return 2
+        if sub_act in {"status", "audit"}:
+            aud = audit_usbguard_policy()
+            if args.json:
+                print(json.dumps(aud, indent=2))
+            else:
+                print(
+                    f"USBGuard: installed={aud['installed']} active={aud['active']} "
+                    f"badusb_blocks={aud['badusb_blocks_present']} precedence_ok={aud['precedence_ok']} "
+                    f"default_reject={aud['default_reject']} rules={aud['rule_count']}"
+                )
+            return 0 if (aud["active"] and aud["precedence_ok"]) or sub_act == "status" else 1
+
+        cfg_path = resolve_config_path(args.config).resolve()
+        cfg = load_config(cfg_path)
+        try:
+            pol = generate_usbguard_policy(cfg, allow_adb=bool(getattr(args, "allow_adb", False)))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        do_apply = bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+        test_secs = int(getattr(args, "test_seconds", 0) or 0)
+        res = apply_usbguard_policy(pol, dry_run=not do_apply, test_seconds=test_secs)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0 if (not do_apply or res.get("applied")) else 1
+        for w in pol.get("warnings") or []:
+            print(f"WARNING: {w}", file=sys.stderr)
+        if pol.get("preserved_drives"):
+            print("Preserved mounted USB storage/backup drives:")
+            for drv in pol["preserved_drives"]:
+                print(f"  - {drv['id']} ({drv['product']}) mounted at {', '.join(drv['mountpoints'])}")
+        if not do_apply:
+            print(pol["rules_conf"])
+        elif res.get("applied"):
+            print(f"Applied USBGuard policy to {res['rules_path']}.")
+            if res.get("confirm_hint"):
+                print(f"  {res['confirm_hint']}")
+        else:
+            print(f"Error: {res.get('error')}", file=sys.stderr)
+            return 1
+        return 0
+
+    if action == "watchdog":
+        from .usb_watchdog import UsbFreezeWatchdog, generate_socket_helper_units
+
+        sub_act = str(getattr(args, "subaction", "") or "status").strip().lower()
+        if sub_act not in {"status", "run-once", "install-helper"}:
+            print(f"Error: watchdog subcommand must be status, run-once, or install-helper (got {sub_act!r})", file=sys.stderr)
+            return 2
+        cfg_path = resolve_config_path(args.config).resolve()
+        if sub_act == "install-helper":
+            units = generate_socket_helper_units(
+                config_path=str(cfg_path),
+                socket_group=str(getattr(args, "socket_group", "phonecluster") or "phonecluster"),
+            )
+            if args.json:
+                print(json.dumps(units, indent=2))
+                return 0
+            print(f"=== {units['socket_unit_path']} ===")
+            print(units["socket_unit"])
+            print(f"=== {units['service_unit_path']} ===")
+            print(units["service_unit"])
+            print(f"# Copy scripts/phonecluster-usb-recover.py -> {units['helper_install_path']} (root:root 0755)")
+            print("# Then run: sudo systemctl daemon-reload && sudo systemctl enable --now phonecluster-usb-recover.socket")
+            return 0
+
+        cfg = load_config(cfg_path)
+        ctrl = MasterController(cfg)
+        wd = UsbFreezeWatchdog(ctrl)
+        if sub_act == "run-once":
+            events = wd.run_once()
+            if args.json:
+                print(json.dumps({"events": events}, indent=2))
+            else:
+                for ev in events:
+                    print(f"  [{ev.get('node_id')}] {ev.get('action')}: {ev.get('detail', '')}")
+            return 0
+        st = wd.status()
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            wc = st["config"]
+            print(
+                f"USB Freeze Watchdog: {'ENABLED' if wc['enabled'] else 'DISABLED (opt-in)'} "
+                f"(fail_threshold={wc['usb_fail_threshold']}, cooldown={wc['cooldown_sec']}s, "
+                f"max_resets/hr={wc['max_resets_per_hour']}, allow_uhubctl={wc['allow_uhubctl']})"
+            )
+            print(f"  Socket Helper   : {wc['socket_path']} ({'READY' if st['socket_available'] else 'NOT INSTALLED'})")
+            print(f"  Update Lock     : {'ACTIVE (deferred)' if st['update_lock_active'] else 'clear'}")
+            print(f"  Recent Events   : {len(st['events'])}")
+        return 0
+
     print(f"Unknown usb-hub action: {action}", file=sys.stderr)
     return 2
 
@@ -3817,14 +4047,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_node.add_argument("--json", action="store_true", help="Output raw JSON")
     p_tr.set_defaults(func=_cmd_transport)
 
-    # usb-hub (Zero-Wi-Fi powered USB 3.0 hub routing for 2-6+ phones)
-    p_usb = sub.add_parser("usb-hub", help="Discover, configure, and verify zero-Wi-Fi USB 3.0 hub routing (ADB mesh or RNDIS /30 router)")
-    p_usb.add_argument("action", nargs="?", default="scan", choices=["scan", "setup", "serve", "verify", "systemd-unit"], help="USB hub action")
+    # usb-hub (Zero-Wi-Fi powered USB 3.0 hub routing & hardening for 2-6+ phones)
+    p_usb = sub.add_parser("usb-hub", help="Discover, harden, isolate, and verify USB 3.0 hub routing (ADB mesh or RNDIS /30 router)")
+    p_usb.add_argument(
+        "action",
+        nargs="?",
+        default="scan",
+        choices=["scan", "setup", "serve", "verify", "systemd-unit", "pin-udev", "persist-phone", "isolate", "usbguard", "watchdog"],
+        help="USB hub action",
+    )
+    p_usb.add_argument("subaction", nargs="?", default="", help="Sub-action or node ID (e.g. usbguard generate|status|audit, persist-phone <node>, watchdog status|run-once|install-helper)")
     p_usb.add_argument("--mode", default="auto", choices=["auto", "adb", "rndis"], help="Routing mode: auto, adb (zero-root), or rndis (L3 /30)")
     p_usb.add_argument("--auto-detect", action="store_true", help="Probe each ADB phone for OS (Ubuntu Touch vs Termux), SSH port (22 vs 8022), and SSH user (default ON when adb is present)")
     p_usb.add_argument("--no-auto-detect", action="store_true", help="Skip ADB OS/SSH probing during setup")
     p_usb.add_argument("--probe-devices", action="store_true", help="During `scan`, probe attached ADB phones for OS, SSH port, and USB charging power")
-    p_usb.add_argument("--subnet-prefix", default=DEFAULT_USB_SUBNET_PREFIX, help="Private /16 prefix for rndis /30 subnets (default: 10.77)")
+    p_usb.add_argument("--subnet-prefix", "--prefix", dest="subnet_prefix", default=DEFAULT_USB_SUBNET_PREFIX, help="Private /16 prefix for rndis /30 subnets (default: 10.77)")
     p_usb.add_argument("--worker-base-port", type=int, default=DEFAULT_ADB_WORKER_BASE_PORT, help="Base local port for ADB worker forwards (default: 18760)")
     p_usb.add_argument("--ssh-base-port", type=int, default=DEFAULT_ADB_SSH_BASE_PORT, help="Base local port for ADB SSH forwards (default: 18020)")
     p_usb.add_argument("--remote-worker-port", type=int, default=8765, help="New ADB phones' worker listener port (default: 8765)")
@@ -3835,7 +4072,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_usb.add_argument("--nat-wan", action="store_true", help="Include optional WAN NAT rules in rndis router output")
     p_usb.add_argument("--wan-iface", default="", help="WAN interface name for --nat-wan (e.g. eth0, wlan0)")
     p_usb.add_argument("--write-config", action="store_true", help="Save discovered USB hub phones into cluster.json")
-    p_usb.add_argument("--dry-run", action="store_true", help="Print plan without modifying tunnels or cluster.json")
+    p_usb.add_argument("--apply", action="store_true", help="Apply udev rules, nftables isolation, or USBGuard policy")
+    p_usb.add_argument("--remove", action="store_true", help="Remove dedicated table inet phonecluster_usb isolation rules")
+    p_usb.add_argument("--status", action="store_true", help="Show live isolation status")
+    p_usb.add_argument("--allow-ntp", action="store_true", help="Allow 123/udp NTP from pcusb* (recommended for air-gapped TLS/HMAC)")
+    p_usb.add_argument("--allow-dns", action="store_true", help="Allow 53/udp,tcp DNS from pcusb*")
+    p_usb.add_argument("--allow-mqtt", action="store_true", help="Allow configured MQTT port from pcusb*")
+    p_usb.add_argument("--mqtt-port", type=int, default=1883, help="MQTT port for --allow-mqtt (default: 1883)")
+    p_usb.add_argument("--allow-discovery", action="store_true", help="Allow 8766/udp discovery from pcusb*")
+    p_usb.add_argument("--allow-swarm", action="store_true", help="Allow Docker Swarm overlay ports between pcusb* phones")
+    p_usb.add_argument("--allow-adb", action="store_true", help="Include ff:42:01 ADB interface for Layer-3 phones in USBGuard policy")
+    p_usb.add_argument("--test-seconds", type=int, default=0, help="Dead-man's rollback timer in seconds when applying USBGuard over SSH")
+    p_usb.add_argument("--via-wifi", action="store_true", help="With `persist-phone`: trigger phone-side /30 reconcile over pinned-TLS Wi-Fi")
+    p_usb.add_argument("--socket-group", default="phonecluster", help="Unix group for phonecluster-usb-recover.socket (default: phonecluster)")
+    p_usb.add_argument("--dry-run", action="store_true", help="Print plan without modifying tunnels, system files, or cluster.json")
     p_usb.add_argument("--interval", type=float, default=5.0, help="Watchdog poll interval in seconds for `serve`")
     p_usb.add_argument("--json", action="store_true", help="Output raw JSON")
     p_usb.set_defaults(func=_cmd_usb_hub)

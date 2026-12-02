@@ -47,6 +47,7 @@ from .config import (
     NodeConfig,
     SafetyConfig,
     TransportConfig,
+    UsbWatchdogConfig,
     format_host_port,
     generate_auth_token,
     is_loopback_or_unspecified_host,
@@ -70,6 +71,13 @@ from .master import JobSpec, MasterController
 from .netguard import apply_security_profile, audit_cluster_network, infer_lan_subnet
 from .pairing import PairingManager
 from .routing import resolve_node_tier_and_pool
+from .usb_hardening import (
+    collect_usb_security_audit,
+    generate_udev_pin_artifacts,
+    generate_usb_isolation_rules,
+    generate_usbguard_policy,
+)
+from .usb_watchdog import UsbFreezeWatchdog, generate_socket_helper_units
 from .usbhub import (
     DEFAULT_USB_SUBNET_PREFIX,
     UsbHubWatchdog,
@@ -1675,6 +1683,88 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
         <h3 style="margin:10px 0 6px;">Failover &amp; Auto-Recovery Event Log</h3>
         <div id="tr-events-table" class="hint">No failover or recovery transitions recorded yet.</div>
       </div>
+
+      <div id="usb-hardening-card" class="card">
+        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div>
+            <h2 style="margin:0;">7. USB Hardening, Link Health &amp; Socket-Isolated Watchdog</h2>
+            <p class="hint" style="margin:2px 0 0;">Serial-pinned <code class="mono">pcusb*</code> interfaces (<code class="mono">75-phonecluster-usb.rules</code>), dedicated IPv4/IPv6 <code class="mono">nftables</code> isolation, BadUSB USBGuard protection, and zero-<code class="mono">sudo</code> rate-limited freeze recovery.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <span id="usbh-wd-pill" class="pill neutral">WATCHDOG: OFF</span>
+            <button id="btn-usbh-refresh" class="small primary" onclick="loadUsbHardening()">Refresh USB Security</button>
+          </div>
+        </div>
+
+        <div id="usbh-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Mutating USB Watchdog Controls Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to modify USB freeze watchdog settings or trigger manual recovery checks from the Web UI. Read-only link telemetry and policy previews remain available.</div>
+        </div>
+
+        <div id="usbh-status-chips" class="chips" style="margin-bottom:10px;"></div>
+
+        <h3 style="margin:8px 0 6px;">Enrolled USB Nodes — Mode, Serial, Driver &amp; Cable Telemetry</h3>
+        <div id="usbh-nodes-table" class="hint" style="margin-bottom:12px;">Unlock with Master token to inspect USB link health and hardening posture.</div>
+
+        <h3 style="margin:10px 0 6px;">Opt-In Socket-Isolated USB Freeze Watchdog (<code class="mono">SO_PEERCRED</code>, zero <code class="mono">sudo</code>)</h3>
+        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); align-items:end;">
+          <div class="field">
+            <label for="usbh-wd-enabled">USB Freeze Watchdog</label>
+            <select id="usbh-wd-enabled">
+              <option value="false">OFF — Disabled (Default)</option>
+              <option value="true">ON — Rate-Limited 3-Stage Recovery</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="usbh-wd-threshold">Consecutive USB Fail Threshold</label>
+            <input id="usbh-wd-threshold" type="number" min="1" max="20" value="4" />
+          </div>
+          <div class="field">
+            <label for="usbh-wd-cooldown">Per-Node Cooldown (sec)</label>
+            <input id="usbh-wd-cooldown" type="number" min="10" max="86400" value="300" />
+          </div>
+          <div class="field">
+            <label for="usbh-wd-max-hr">Max Resets / Hour / Node</label>
+            <input id="usbh-wd-max-hr" type="number" min="1" max="20" value="3" />
+          </div>
+          <div class="field">
+            <label for="usbh-wd-poll">Poll Interval (sec)</label>
+            <input id="usbh-wd-poll" type="number" min="5" max="300" value="15" />
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="usbh-wd-wifi-rec" type="checkbox" checked style="width:auto; padding:0;" /> Reconcile phone <code class="mono">/30</code> IP over pinned-TLS Wi-Fi after USB reset
+          </label>
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="usbh-wd-uhubctl" type="checkbox" style="width:auto; padding:0;" /> Allow Stage 3 per-port <code class="mono">uhubctl</code> (strictly refuses ganged hubs &amp; shared NIC/disks)
+          </label>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-usbh-save" class="primary small" onclick="saveUsbWatchdogConfig()">Save Watchdog Policy</button>
+          <button id="btn-usbh-run-wd" class="small" onclick="runUsbWatchdogNow()">Run Watchdog Check Now</button>
+          <button id="btn-usbh-preview-udev" class="small" onclick="previewUsbHardeningArtifact('udev')">Preview 75-udev</button>
+          <button id="btn-usbh-preview-nft" class="small" onclick="previewUsbHardeningArtifact('nft')">Preview nftables</button>
+          <button id="btn-usbh-preview-ug" class="small" onclick="previewUsbHardeningArtifact('usbguard')">Preview USBGuard</button>
+          <button id="btn-usbh-preview-helper" class="small" onclick="previewUsbHardeningArtifact('helper')">Preview Socket Helper</button>
+          <span id="usbh-unsaved-pill" class="pill warn" style="display:none">Unsaved edits</span>
+        </div>
+
+        <div id="usbh-preview-wrap" style="display:none; margin-bottom:10px;">
+          <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+            <strong id="usbh-preview-title">Generated Policy Preview</strong>
+            <div class="row" style="margin:0;">
+              <button id="btn-usbh-copy-preview" class="small" onclick="copyEl('usbh-preview-code')">Copy</button>
+              <button class="small ghost" onclick="closeUsbHardeningPreview()">Close</button>
+            </div>
+          </div>
+          <pre id="usbh-preview-code" class="code" style="max-height:260px;"></pre>
+        </div>
+
+        <h3 style="margin:10px 0 6px;">Recent USB Watchdog Events</h3>
+        <div id="usbh-events-table" class="hint">No USB freeze watchdog events recorded yet.</div>
+      </div>
     </section>
 
     <!-- TAB 7: UNIFIED APPS, SERVICE SUPERVISOR, CUSTOM IMPORT & MASTER INGRESS -->
@@ -1819,6 +1909,7 @@ let hardFormDirty = false;
 let trFormDirty = false;
 let auFormDirty = false;
 let auAuthLockout = false;
+let usbhFormDirty = false;
 const inFlightActions = new Set();
 const MAX_UPLOAD_BYTES = 1024 * 1024;
 const MAX_TERM_DOM_ENTRIES = 150;
@@ -2177,6 +2268,14 @@ function scrubSensitiveDom(scrubFleet) {
   if (auRunOut) { auRunOut.innerHTML = ''; auRunOut.style.display = 'none'; }
   const auProbe = document.getElementById('au-probe-feedback');
   if (auProbe) { auProbe.innerHTML = ''; auProbe.style.display = 'none'; }
+  const usbhNodes = document.getElementById('usbh-nodes-table');
+  if (usbhNodes) { usbhNodes.replaceChildren(); usbhNodes.textContent = 'Unlock with Master token to inspect USB link health and hardening posture.'; }
+  const usbhEvents = document.getElementById('usbh-events-table');
+  if (usbhEvents) { usbhEvents.replaceChildren(); usbhEvents.textContent = 'No USB freeze watchdog events recorded yet.'; }
+  const usbhPrevWrap = document.getElementById('usbh-preview-wrap');
+  if (usbhPrevWrap) usbhPrevWrap.style.display = 'none';
+  const usbhPrevCode = document.getElementById('usbh-preview-code');
+  if (usbhPrevCode) usbhPrevCode.textContent = '';
 
   closeNodeTierEditor();
   lastDoctorChecks = [];
@@ -2381,6 +2480,18 @@ function initPreferences() {
       };
       el.addEventListener('input', markTrDirty);
       el.addEventListener('change', markTrDirty);
+    }
+  }
+  for (const id of ['usbh-wd-enabled', 'usbh-wd-threshold', 'usbh-wd-cooldown', 'usbh-wd-max-hr', 'usbh-wd-poll', 'usbh-wd-wifi-rec', 'usbh-wd-uhubctl']) {
+    const el = document.getElementById(id);
+    if (el) {
+      const markUsbhDirty = () => {
+        usbhFormDirty = true;
+        const p = document.getElementById('usbh-unsaved-pill');
+        if (p) p.style.display = 'inline-flex';
+      };
+      el.addEventListener('input', markUsbhDirty);
+      el.addEventListener('change', markUsbhDirty);
     }
   }
   for (const id of ['au-enabled', 'au-schedule', 'au-window', 'au-canary-node', 'au-signers-file', 'au-health-timeout', 'au-signed-tags', 'au-defer-jobs', 'au-verify-profiles', 'au-rollback-fail', 'au-backup-target', 'au-master-dir', 'au-worker-dir', 'au-storage-node', 'au-keep-backups', 'au-min-disk-mb', 'au-max-app-mb', 'au-backup-appdata']) {
@@ -4972,6 +5083,7 @@ async function loadNetworkAudit() {
     highlightActiveProfile();
     loadUsbHub();
     loadTransportStatus();
+    loadUsbHardening();
   } catch (e) {
     if (nb) nb.innerHTML = '<p class="hint">Could not load network audit: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
   }
@@ -6538,6 +6650,268 @@ async function unblockAuRef(ref) {
   });
 }
 
+/* ---------------- Tab 5: USB Hardening, Link Health & Watchdog (STRICT ZERO-innerHTML) ---------------- */
+
+function _usbhEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  return el;
+}
+
+function _usbhPill(tone, label) {
+  return _usbhEl('span', 'pill ' + (tone || 'neutral'), label);
+}
+
+function renderUsbHardeningPanel(data) {
+  const audit = (data && data.audit) ? data.audit : {};
+  const wd = (data && data.watchdog) ? data.watchdog : {};
+  const wdCfg = (wd && wd.config) ? wd.config : {};
+
+  const lockBanner = document.getElementById('usbh-lockout-banner');
+  if (lockBanner) lockBanner.classList.toggle('hidden', Boolean(data && data.dashboard_require_auth));
+
+  const pill = document.getElementById('usbh-wd-pill');
+  if (pill) {
+    pill.textContent = wdCfg.enabled ? (wd.running ? 'WATCHDOG: LIVE' : 'WATCHDOG: ENABLED') : 'WATCHDOG: OFF';
+    pill.className = 'pill ' + (wdCfg.enabled ? 'ok' : 'neutral');
+  }
+
+  const chips = document.getElementById('usbh-status-chips');
+  if (chips) {
+    chips.replaceChildren();
+    const iso = audit.isolation || {};
+    const ug = audit.usbguard || {};
+    const udev = audit.udev || {};
+    const sock = audit.socket_helper || {};
+    chips.appendChild(_usbhPill(
+      iso.active && iso.ipv6_blocked ? 'ok' : 'warn',
+      iso.active ? ('IPv4/IPv6 Isolation: ' + String(iso.backend || 'nft').toUpperCase() + (iso.ipv6_blocked ? ' (IPv6 Drop)' : '')) : 'IPv4/IPv6 Isolation: OFF'
+    ));
+    chips.appendChild(_usbhPill(
+      ug.active && ug.precedence_ok ? 'ok' : 'warn',
+      ug.active ? ('USBGuard: ACTIVE (' + String(ug.rule_count || 0) + ' rules)') : 'USBGuard: OFF'
+    ));
+    chips.appendChild(_usbhPill(
+      udev.present && udev.ok ? 'ok' : 'warn',
+      udev.present && udev.ok ? ('75-udev Pinning: OK (' + String((udev.pinned_serials || []).length) + ')') : '75-udev Pinning: MISSING'
+    ));
+    chips.appendChild(_usbhPill(
+      sock.available ? 'ok' : 'neutral',
+      sock.available ? 'Socket Helper: READY (SO_PEERCRED)' : 'Socket Helper: NOT INSTALLED'
+    ));
+    if (wd.update_lock_active) {
+      chips.appendChild(_usbhPill('warn', 'Update Lock: ACTIVE (Watchdog Deferred)'));
+    }
+    if (audit.airgapped_l3_without_ntp) {
+      chips.appendChild(_usbhPill('warn', 'Air-Gapped USB: Enable --allow-ntp for TLS/HMAC'));
+    }
+  }
+
+  if (!usbhFormDirty) {
+    const setV = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+    const setC = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+    setV('usbh-wd-enabled', wdCfg.enabled ? 'true' : 'false');
+    setV('usbh-wd-threshold', String(wdCfg.usb_fail_threshold ?? 4));
+    setV('usbh-wd-cooldown', String(wdCfg.cooldown_sec ?? 300));
+    setV('usbh-wd-max-hr', String(wdCfg.max_resets_per_hour ?? 3));
+    setV('usbh-wd-poll', String(wdCfg.poll_interval_sec ?? 15));
+    setC('usbh-wd-wifi-rec', wdCfg.dual_plane_wifi_reconcile !== false);
+    setC('usbh-wd-uhubctl', Boolean(wdCfg.allow_uhubctl));
+  }
+
+  // Per-node USB link health table (zero innerHTML)
+  const nodesWrap = document.getElementById('usbh-nodes-table');
+  if (nodesWrap) {
+    nodesWrap.replaceChildren();
+    const rows = Array.isArray(audit.nodes) ? audit.nodes : [];
+    if (!rows.length) {
+      nodesWrap.appendChild(_usbhEl('p', 'hint', 'No USB hub phones configured in cluster.json yet.'));
+    } else {
+      const scroller = _usbhEl('div');
+      scroller.style.overflowX = 'auto';
+      const tbl = _usbhEl('table');
+      const thead = _usbhEl('thead');
+      const htr = _usbhEl('tr');
+      for (const h of ['Node', 'Mode', 'Serial / VID', 'Pinned Iface', 'Driver', 'Speed / Power', 'RX/TX Errors & Drops']) {
+        htr.appendChild(_usbhEl('th', '', h));
+      }
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+
+      const tbody = _usbhEl('tbody');
+      for (const r of rows) {
+        const tr = _usbhEl('tr');
+        const tdNode = _usbhEl('td', 'mono');
+        tdNode.appendChild(_usbhEl('strong', '', r.node_id || '?'));
+        tr.appendChild(tdNode);
+
+        const tdMode = _usbhEl('td');
+        tdMode.appendChild(_usbhPill(r.mode === 'rndis' ? 'accent' : 'purple', r.mode === 'rndis' ? 'L3 /30' : 'ADB MESH'));
+        tr.appendChild(tdMode);
+
+        const serTxt = (r.serial || 'unassigned') + (r.id_vendor ? (' (' + r.id_vendor + ')') : '');
+        tr.appendChild(_usbhEl('td', 'mono', serTxt));
+
+        const tdIf = _usbhEl('td', 'mono');
+        tdIf.appendChild(_usbhEl('span', '', r.iface || '-'));
+        if (r.pinned && r.mode === 'rndis') {
+          tdIf.appendChild(document.createTextNode(' '));
+          tdIf.appendChild(_usbhPill('ok', 'PINNED'));
+        }
+        tr.appendChild(tdIf);
+
+        const tdDrv = _usbhEl('td');
+        const drvTone = r.driver_tier === 'preferred' ? 'ok' : (r.driver === 'offline' ? 'bad' : 'neutral');
+        tdDrv.appendChild(_usbhPill(drvTone, r.driver || 'unknown'));
+        tr.appendChild(tdDrv);
+
+        const spd = r.speed_mbps ? (r.speed_mbps + ' Mbps') : 'n/a';
+        const pwr = r.power_control || 'unknown';
+        tr.appendChild(_usbhEl('td', 'mono', spd + ' · power=' + pwr));
+
+        const tdErr = _usbhEl('td', 'mono');
+        const errTxt = 'err ' + String(r.rx_errors || 0) + '/' + String(r.tx_errors || 0) + ' · drop ' + String(r.rx_dropped || 0) + '/' + String(r.tx_dropped || 0);
+        tdErr.appendChild(_usbhPill(r.error_spike ? 'warn' : 'ok', errTxt));
+        tr.appendChild(tdErr);
+
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      scroller.appendChild(tbl);
+      nodesWrap.appendChild(scroller);
+    }
+  }
+
+  // Watchdog events table (zero innerHTML)
+  const evWrap = document.getElementById('usbh-events-table');
+  if (evWrap) {
+    evWrap.replaceChildren();
+    const events = Array.isArray(wd.events) ? wd.events : [];
+    if (!events.length) {
+      evWrap.appendChild(_usbhEl('p', 'hint', 'No USB freeze watchdog events recorded yet.'));
+    } else {
+      const scroller = _usbhEl('div');
+      scroller.style.overflowX = 'auto';
+      const tbl = _usbhEl('table');
+      const thead = _usbhEl('thead');
+      const htr = _usbhEl('tr');
+      for (const h of ['Time', 'Node', 'Action', 'Stage', 'Detail']) {
+        htr.appendChild(_usbhEl('th', '', h));
+      }
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+
+      const tbody = _usbhEl('tbody');
+      for (const ev of events.slice(0, 20)) {
+        const tr = _usbhEl('tr');
+        const dt = ev.ts ? new Date(Number(ev.ts) * 1000).toLocaleTimeString() : '-';
+        tr.appendChild(_usbhEl('td', 'mono', dt));
+        tr.appendChild(_usbhEl('td', 'mono', ev.node_id || '-'));
+        const tdAct = _usbhEl('td');
+        const actStr = String(ev.action || 'event');
+        const actTone = actStr.includes('absent') || actStr.includes('deferred') ? 'neutral' : (ev.ok ? 'ok' : 'bad');
+        tdAct.appendChild(_usbhPill(actTone, actStr));
+        tr.appendChild(tdAct);
+        tr.appendChild(_usbhEl('td', 'mono', ev.stage != null ? ('S' + String(ev.stage)) : '-'));
+        tr.appendChild(_usbhEl('td', '', ev.detail || ''));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      scroller.appendChild(tbl);
+      evWrap.appendChild(scroller);
+    }
+  }
+}
+
+async function loadUsbHardening() {
+  if (!getToken()) return;
+  const wrap = document.getElementById('usbh-nodes-table');
+  try {
+    const r = await apiFetch('/api/usb-hardening/status', { timeoutMs: 10000 });
+    if (r.status === 401 || r.status === 429) {
+      const b = await readJsonSafe(r);
+      handleAuthFailure(r.status, b && b.retry_after_sec);
+      return;
+    }
+    const data = await readJsonSafe(r);
+    if (!r.ok || !data || data.error) {
+      if (wrap) {
+        wrap.replaceChildren(_usbhEl('p', 'hint', 'USB hardening status error: ' + String((data && data.error) || ('HTTP ' + r.status))));
+      }
+      return;
+    }
+    renderUsbHardeningPanel(data);
+  } catch (e) {
+    if (wrap) {
+      wrap.replaceChildren(_usbhEl('p', 'hint', 'USB hardening error: ' + String(e && e.message ? e.message : e)));
+    }
+  }
+}
+
+async function previewUsbHardeningArtifact(kind) {
+  const wrap = document.getElementById('usbh-preview-wrap');
+  const title = document.getElementById('usbh-preview-title');
+  const code = document.getElementById('usbh-preview-code');
+  if (!wrap || !code) return;
+  try {
+    const r = await apiFetch('/api/usb-hardening/preview?kind=' + encodeURIComponent(kind), { timeoutMs: 10000 });
+    const data = await readJsonSafe(r);
+    if (!r.ok || !data || data.error) {
+      showToast('Preview failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
+      return;
+    }
+    const labels = {
+      udev: '75-phonecluster-usb.rules + phonecluster-usb@.service Preview',
+      nft: 'table inet phonecluster_usb (IPv4 + IPv6 Isolation) Preview',
+      usbguard: '/etc/usbguard/rules.conf (BadUSB Protected) Preview',
+      helper: 'phonecluster-usb-recover.socket + .service (SO_PEERCRED) Preview'
+    };
+    if (title) title.textContent = labels[kind] || 'Generated Policy Preview';
+    code.textContent = String(data.text || '');
+    wrap.style.display = 'block';
+  } catch (e) {
+    showToast('Preview error: ' + (e && e.message ? e.message : String(e)), 'bad');
+  }
+}
+
+function closeUsbHardeningPreview() {
+  const wrap = document.getElementById('usbh-preview-wrap');
+  const code = document.getElementById('usbh-preview-code');
+  if (wrap) wrap.style.display = 'none';
+  if (code) code.textContent = '';
+}
+
+async function saveUsbWatchdogConfig() {
+  await withBusyAction('usbh-save', 'btn-usbh-save', 'Saving...', async () => {
+    const payload = {
+      enabled: document.getElementById('usbh-wd-enabled')?.value === 'true',
+      usb_fail_threshold: Number(document.getElementById('usbh-wd-threshold')?.value || 4),
+      cooldown_sec: Number(document.getElementById('usbh-wd-cooldown')?.value || 300),
+      max_resets_per_hour: Number(document.getElementById('usbh-wd-max-hr')?.value || 3),
+      poll_interval_sec: Number(document.getElementById('usbh-wd-poll')?.value || 15),
+      dual_plane_wifi_reconcile: Boolean(document.getElementById('usbh-wd-wifi-rec')?.checked),
+      allow_uhubctl: Boolean(document.getElementById('usbh-wd-uhubctl')?.checked),
+    };
+    const data = await authPost('/api/usb-hardening/watchdog/config', payload);
+    if (data.error) { showToast('Save failed: ' + data.error, 'bad'); return; }
+    usbhFormDirty = false;
+    const p = document.getElementById('usbh-unsaved-pill');
+    if (p) p.style.display = 'none';
+    showToast('Saved USB Freeze Watchdog policy!', 'ok');
+    loadUsbHardening();
+  });
+}
+
+async function runUsbWatchdogNow() {
+  await withBusyAction('usbh-run', 'btn-usbh-run-wd', 'Checking...', async () => {
+    const data = await authPost('/api/usb-hardening/watchdog/run', {});
+    if (data.error) { showToast('Watchdog check failed: ' + data.error, 'bad'); return; }
+    showToast('USB freeze watchdog check completed (' + String((data.events || []).length) + ' node(s)).', 'ok');
+    loadUsbHardening();
+  });
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
@@ -6635,6 +7009,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             controller,
             config_path=config_path or DEFAULT_CONFIG_PATH,
         )
+        self.usb_freeze_watchdog = UsbFreezeWatchdog(controller)
+        if enable_usb_watchdog and controller.config.usb_watchdog.enabled:
+            self.usb_freeze_watchdog.start()
 
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
@@ -6762,6 +7139,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self.ingress_manager.stop_all()
             self.controller.transport.stop_background_prober()
             self.stop_usb_watchdog()
+            self.usb_freeze_watchdog.stop()
             self.pairing_manager.close_session()
             self.gateway_manager.stop()
         finally:
@@ -7156,11 +7534,62 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/thermal",
             "/api/autoupdate/status",
             "/api/autoupdate/backups",
+            "/api/usb-hardening/status",
+            "/api/usb-hardening/preview",
         }:
             # Always require Master auth for active local/LAN scans, audit logs, apps, ingress & thermal controls
             if not self._require_auth():
                 return
-            if path == "/api/autoupdate/status":
+            if path == "/api/usb-hardening/status":
+                with self.server.controller.config_lock:
+                    cfg_snap = self.server.controller.config
+                    req_auth = bool(cfg_snap.dashboard_require_auth)
+                audit = collect_usb_security_audit(cfg_snap)
+                wd_stat = self.server.usb_freeze_watchdog.status()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "audit": audit,
+                        "watchdog": wd_stat,
+                        "dashboard_require_auth": req_auth,
+                    },
+                )
+            elif path == "/api/usb-hardening/preview":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                kind = (qs.get("kind") or ["udev"])[0].strip().lower()
+                with self.server.controller.config_lock:
+                    cfg_snap = self.server.controller.config
+                try:
+                    if kind == "udev":
+                        art = generate_udev_pin_artifacts(
+                            cfg_snap,
+                            config_path=str(self.server.config_path or DEFAULT_CONFIG_PATH),
+                        )
+                        txt = (
+                            f"# {art['udev_rules_path']}\n{art['udev_rules']}\n"
+                            f"# {art['systemd_unit_path']}\n{art['systemd_unit']}"
+                        )
+                        self._send_json(HTTPStatus.OK, {"kind": kind, "text": txt, "warnings": art.get("warnings", [])})
+                    elif kind == "nft":
+                        spec = generate_usb_isolation_rules(cfg_snap, allow_ntp=True)
+                        self._send_json(HTTPStatus.OK, {"kind": kind, "text": spec["nft_ruleset"], "warnings": []})
+                    elif kind == "usbguard":
+                        pol = generate_usbguard_policy(cfg_snap)
+                        self._send_json(HTTPStatus.OK, {"kind": kind, "text": pol["rules_conf"], "warnings": pol.get("warnings", [])})
+                    elif kind == "helper":
+                        units = generate_socket_helper_units(
+                            config_path=str(self.server.config_path or DEFAULT_CONFIG_PATH),
+                        )
+                        txt = (
+                            f"# {units['socket_unit_path']}\n{units['socket_unit']}\n"
+                            f"# {units['service_unit_path']}\n{units['service_unit']}"
+                        )
+                        self._send_json(HTTPStatus.OK, {"kind": kind, "text": txt, "warnings": []})
+                    else:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "kind must be udev, nft, usbguard, or helper"})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            elif path == "/api/autoupdate/status":
                 st = self.server.autoupdate_engine.status()
                 st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
                 self._send_json(HTTPStatus.OK, st)
@@ -7471,6 +7900,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/autoupdate/backup",
             "/api/autoupdate/restore",
             "/api/autoupdate/unblock",
+            "/api/usb-hardening/watchdog/config",
+            "/api/usb-hardening/watchdog/run",
         }
         if path not in valid_paths:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -9364,6 +9795,47 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             res = self.server.autoupdate_engine.unblock_ref(ref)
             self._send_json(HTTPStatus.OK, res)
+
+        elif path == "/api/usb-hardening/watchdog/config":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            with ctrl.config_lock:
+                prev_wd = copy.deepcopy(ctrl.config.usb_watchdog)
+                merged = prev_wd.to_dict()
+                for key in (
+                    "enabled",
+                    "usb_fail_threshold",
+                    "cooldown_sec",
+                    "max_resets_per_hour",
+                    "allow_uhubctl",
+                    "poll_interval_sec",
+                    "dual_plane_wifi_reconcile",
+                ):
+                    if key in body:
+                        merged[key] = body[key]
+                try:
+                    new_wd = UsbWatchdogConfig.from_dict(merged)
+                except (TypeError, ValueError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                ctrl.config.usb_watchdog = new_wd
+
+                def _rb_wd() -> None:
+                    ctrl.config.usb_watchdog = prev_wd
+
+                if not self._save_config_or_rollback(_rb_wd):
+                    return
+            if new_wd.enabled:
+                self.server.usb_freeze_watchdog.start()
+            else:
+                self.server.usb_freeze_watchdog.stop()
+            self._send_json(HTTPStatus.OK, {"saved": True, "usb_watchdog": new_wd.to_dict()})
+
+        elif path == "/api/usb-hardening/watchdog/run":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            events = self.server.usb_freeze_watchdog.run_once()
+            self._send_json(HTTPStatus.OK, {"ok": True, "events": events, "watchdog": self.server.usb_freeze_watchdog.status()})
 
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:

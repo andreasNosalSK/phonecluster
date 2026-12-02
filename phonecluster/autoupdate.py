@@ -48,6 +48,7 @@ from .state_vault import (
     _atomic_write_bytes,
     build_signed_update_manifest,
     ensure_secure_dir,
+    update_operation_lock,
 )
 from .workertls import (
     WorkerTLSPolicyError,
@@ -864,6 +865,27 @@ class AutoUpdateEngine:
             return {"ok": False, "status": "busy", "message": "Another auto-update run is already in progress"}
 
         try:
+            with update_operation_lock(self.state_dir, reason=f"auto_update:{trigger}"):
+                return self._run_locked(
+                    trigger=trigger,
+                    target_ref=target_ref,
+                    dry_run=dry_run,
+                    force=force,
+                    skip_fetch=skip_fetch,
+                )
+        finally:
+            self._run_lock.release()
+
+    def _run_locked(
+        self,
+        *,
+        trigger: str = "manual",
+        target_ref: str = "",
+        dry_run: bool = False,
+        force: bool = False,
+        skip_fetch: bool = False,
+    ) -> dict[str, Any]:
+        if True:
             au = self._au_cfg()
             state = self.load_state()
             unattended = trigger in {"timer", "apt"}
@@ -1111,8 +1133,6 @@ class AutoUpdateEngine:
             state["history"].append(state["last_run"])
             self._save_state(state)
             return out
-        finally:
-            self._run_lock.release()
 
     def rollback(
         self,
@@ -1125,6 +1145,23 @@ class AutoUpdateEngine:
         if not self._run_lock.acquire(blocking=False):
             return {"ok": False, "status": "busy", "message": "Another auto-update operation is in progress"}
         try:
+            with update_operation_lock(self.state_dir, reason="auto_update_rollback"):
+                return self._rollback_locked(
+                    snapshot_id=snapshot_id,
+                    to_ref=to_ref,
+                    restore_state=restore_state,
+                )
+        finally:
+            self._run_lock.release()
+
+    def _rollback_locked(
+        self,
+        *,
+        snapshot_id: str = "",
+        to_ref: str = "",
+        restore_state: bool = False,
+    ) -> dict[str, Any]:
+        if True:
             au = self._au_cfg()
             state = self.load_state()
             snap_rec: dict[str, Any] | None = None
@@ -1194,5 +1231,3 @@ class AutoUpdateEngine:
             state["history"].append(state["last_run"])
             self._save_state(state)
             return out
-        finally:
-            self._run_lock.release()

@@ -238,3 +238,15 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 - `POST /api/autoupdate/rollback` *(403 unless `--require-auth`)* — Roll back Master and Workers to a previous version (and optionally restore snapshot state).
 - `POST /api/autoupdate/restore` *(403 unless `--require-auth`)* — Restore Master & Worker profiles from a recorded snapshot ID.
 - `POST /api/autoupdate/unblock` *(403 unless `--require-auth`)* — Remove a previously rolled-back tag from `blocked_refs`.
+
+## Mode-Aware USB Hardening & Watchdog Endpoints
+
+### Worker API (Pinned TLS + HMAC-SHA256)
+- `POST /usb/reconcile-ip` — Re-applies the phone's dedicated Layer-3 `/30` USB interface IP and routes locally (used by Dual-Plane Wi-Fi fallback and `pc usb-hub persist-phone` when USB drops without ADB). Validates CIDR/gateway arguments strictly (`shell=False`).
+
+### Dashboard API (`/api/usb-hardening/*`)
+Read-only routes require a valid Master Bearer token; **all mutating routes require Same-Origin + Bearer token AND `dashboard_require_auth=true` (`--require-auth`), otherwise returning `HTTP 403 Forbidden`**:
+- `GET /api/usb-hardening/status` — Live USB security audit (per-node mode, serial/VID, pinned `pcusb*` interface, sysfs driver/speed/`power/control`/RX-TX error counters, `75-udev`, `nftables` IPv4/IPv6 isolation, `USBGuard` BadUSB precedence, socket helper readiness) plus Freeze Watchdog config, update-lock state, and recent recovery events.
+- `GET /api/usb-hardening/preview?kind=udev|nft|usbguard|helper` — Generates read-only preview artifacts (`75-phonecluster-usb.rules` + `phonecluster-usb@.service`, `table inet phonecluster_usb`, `/etc/usbguard/rules.conf`, or `phonecluster-usb-recover.{socket,service}`).
+- `POST /api/usb-hardening/watchdog/config` *(403 unless `--require-auth`)* — Validates and atomically persists `usb_watchdog` policy (`enabled`, `usb_fail_threshold`, `cooldown_sec`, `max_resets_per_hour`, `allow_uhubctl`, `poll_interval_sec`, `dual_plane_wifi_reconcile`) and starts/stops the watchdog.
+- `POST /api/usb-hardening/watchdog/run` *(403 unless `--require-auth`)* — Runs a single immediate USB freeze watchdog pass (respects `update.lock`, `device_absent`, cooldown, and hourly reset caps).

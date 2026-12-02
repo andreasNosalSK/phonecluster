@@ -136,6 +136,7 @@ class WorkerState:
     home_dir: Path | None = None
     extra_backup_roots: list[str] = field(default_factory=list)
     reload_handler: Callable[[], dict[str, Any] | None] | None = None
+    usb_reconcile_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -2306,6 +2307,71 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"restored": False, "error": str(exc)})
             except OSError as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"restored": False, "error": str(exc)})
+        elif path == "/usb/reconcile-ip":
+            if self.server.state._shutting_down:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "node_shutting_down"})
+                return
+            raw_idx = payload.get("index")
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or not (1 <= raw_idx <= 62):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "index must be integer 1..62"})
+                return
+            from .usbhub import DEFAULT_USB_SUBNET_PREFIX, validate_iface_name, validate_subnet_prefix
+
+            try:
+                prefix = validate_subnet_prefix(str(payload.get("prefix") or DEFAULT_USB_SUBNET_PREFIX))
+                iface = str(payload.get("iface") or "auto").strip()
+                if iface != "auto":
+                    iface = validate_iface_name(iface)
+                dual_plane = bool(payload.get("dual_plane", False))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            clean_req = {"index": int(raw_idx), "prefix": prefix, "iface": iface, "dual_plane": dual_plane}
+            if self.server.state.usb_reconcile_handler is not None:
+                try:
+                    res = self.server.state.usb_reconcile_handler(clean_req)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "node_id": self.server.state.node_id, **(res if isinstance(res, dict) else {})})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+
+            script = self.server.state._repo_root / "scripts" / "07_usb_hub_router.sh"
+            if not script.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "07_usb_hub_router.sh missing on worker"})
+                return
+            argv = ["bash", str(script), "phone-setup", str(raw_idx), "--prefix", prefix, "--iface", iface]
+            if dual_plane:
+                argv.append("--dual-plane")
+            try:
+                proc = subprocess.run(
+                    argv,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=15.0,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+            if proc.returncode != 0:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"ok": False, "error": (proc.stderr or proc.stdout or "phone-setup failed").strip()[:300]},
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "node_id": self.server.state.node_id,
+                    "phone_ip": f"{prefix}.{raw_idx}.2",
+                    "host_ip": f"{prefix}.{raw_idx}.1",
+                    "detail": (proc.stdout or "Reconciled phone USB /30 IP").strip()[:300],
+                },
+            )
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 

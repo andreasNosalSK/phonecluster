@@ -24,6 +24,7 @@ PEER_MESH=1
 GW_PORT="8888"
 PHONE_IFACE="auto"
 DUAL_PLANE=0
+PERSIST_PHONE=0
 
 usage() {
   cat <<'EOF'
@@ -34,7 +35,7 @@ Usage:
   bash scripts/07_usb_hub_router.sh status
   bash scripts/07_usb_hub_router.sh setup-adb [--config <path>] [--no-peer-mesh] [--gateway-port 8888]
   sudo bash scripts/07_usb_hub_router.sh setup-rndis [--prefix 10.77] [--gateway-port 8888] [--dual-plane] [--nat-wan --wan-iface <if>] [--dry-run]
-  sudo bash scripts/07_usb_hub_router.sh phone-setup <index 1..62> [--prefix 10.77] [--iface auto|rndis0|usb0] [--dual-plane] [--dry-run]
+  sudo bash scripts/07_usb_hub_router.sh phone-setup <index 1..62> [--prefix 10.77] [--iface auto|rndis0|usb0] [--dual-plane] [--persist] [--dry-run]
   sudo bash scripts/07_usb_hub_router.sh teardown [--prefix 10.77]
 
 Dual-Plane Mode (--dual-plane):
@@ -90,6 +91,15 @@ case "${CMD}" in
     echo "=== USB 3.0 Hub Router Live Status ==="
     echo "IPv4 forwarding : $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo unknown)"
     python3 "${REPO_ROOT}/phonecluster_cli.py" --config "${CONFIG_PATH}" usb-hub scan || true
+    if command -v nft >/dev/null 2>&1; then
+      if nft list table inet phonecluster_usb >/dev/null 2>&1; then
+        echo
+        echo "nftables table inet phonecluster_usb (IPv4+IPv6): ACTIVE"
+      else
+        echo
+        echo "nftables table inet phonecluster_usb (IPv4+IPv6): not installed (run: pc usb-hub isolate --apply)"
+      fi
+    fi
     if command -v iptables >/dev/null 2>&1; then
       if iptables -S PHONECLUSTER_USB_FWD >/dev/null 2>&1; then
         echo
@@ -144,6 +154,7 @@ case "${CMD}" in
           [[ $# -ge 2 ]] || { echo "Error: --gateway-port requires a port" >&2; exit 2; }
           GW_PORT="$2"; shift 2 ;;
         --dual-plane) DUAL_PLANE=1; shift ;;
+        --persist) PERSIST_PHONE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
@@ -312,6 +323,7 @@ PY
           [[ $# -ge 2 ]] || { echo "Error: --iface requires an interface name" >&2; exit 2; }
           PHONE_IFACE="$2"; shift 2 ;;
         --dual-plane) DUAL_PLANE=1; shift ;;
+        --persist) PERSIST_PHONE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
@@ -364,6 +376,59 @@ PY
       run_cmd ip route replace "${CLUSTER_CIDR}" via "${HOST_IP}" dev "${PHONE_IFACE}"
       echo "Ready! This phone is ${PHONE_IP} and can reach Master (${HOST_IP}) and all sibling USB phones (${CLUSTER_CIDR}) with Wi-Fi OFF."
     fi
+
+    if [[ "${PERSIST_PHONE}" -eq 1 ]]; then
+      RECON_PATH="/usr/local/libexec/phonecluster-usb-phone-reconcile.sh"
+      [[ -d "/data/adb/service.d" ]] && RECON_PATH="/data/local/phonecluster-usb-phone-reconcile.sh"
+      ROUTE_METRIC=""
+      RP_VAL="1"
+      if [[ "${DUAL_PLANE}" -eq 1 ]]; then
+        ROUTE_METRIC=" metric 200"
+        RP_VAL="2"
+      fi
+      RECON_BODY="#!/bin/sh
+set -eu
+PHONE_IP='${PHONE_IP}'
+HOST_IP='${HOST_IP}'
+CLUSTER_CIDR='${CLUSTER_CIDR}'
+apply_once() {
+  for c in rndis0 usb0 ncm0; do
+    if [ -d \"/sys/class/net/\${c}\" ]; then
+      if ! ip -4 -o addr show dev \"\${c}\" 2>/dev/null | grep -Fq \"\${PHONE_IP}/30\"; then
+        command -v nmcli >/dev/null 2>&1 && nmcli dev set \"\${c}\" managed no >/dev/null 2>&1 || true
+        ip addr flush dev \"\${c}\" 2>/dev/null || true
+        ip addr add \"\${PHONE_IP}/30\" dev \"\${c}\" 2>/dev/null || true
+        ip link set \"\${c}\" up 2>/dev/null || true
+      fi
+      sysctl -w \"net.ipv4.conf.\${c}.rp_filter=${RP_VAL}\" >/dev/null 2>&1 || true
+      ip route replace \"\${CLUSTER_CIDR}\" via \"\${HOST_IP}\" dev \"\${c}\"${ROUTE_METRIC} 2>/dev/null || true
+      break
+    fi
+  done
+}
+if [ \"\${1:-}\" = '--watch' ]; then
+  while true; do apply_once; sleep 5; done
+else
+  apply_once
+fi
+"
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "[dry-run] Would install persistent phone-side /30 reconciler at ${RECON_PATH}"
+      else
+        mkdir -p "$(dirname "${RECON_PATH}")"
+        printf '%s' "${RECON_BODY}" > "${RECON_PATH}"
+        chmod 0755 "${RECON_PATH}"
+        if [[ -d "/data/adb/service.d" ]]; then
+          printf '#!/system/bin/sh\nsleep 15\nnohup sh %s --watch >/dev/null 2>&1 &\n' "${RECON_PATH}" > /data/adb/service.d/99-phonecluster-usb.sh
+          chmod 0755 /data/adb/service.d/99-phonecluster-usb.sh
+          echo "Installed Tier 2 Magisk boot reconciler: /data/adb/service.d/99-phonecluster-usb.sh"
+        elif [[ -d "/etc/udev/rules.d" ]]; then
+          printf 'ACTION=="add|change", SUBSYSTEM=="net", KERNEL=="rndis0|usb0|ncm0", RUN+="%s"\n' "${RECON_PATH}" > /etc/udev/rules.d/85-phonecluster-phone-usb.rules
+          udevadm control --reload-rules >/dev/null 2>&1 || true
+          echo "Installed Ubuntu Touch / Linux persistent USB /30 udev hook: /etc/udev/rules.d/85-phonecluster-phone-usb.rules"
+        fi
+      fi
+    fi
     ;;
 
   teardown)
@@ -383,6 +448,13 @@ PY
       exit 1
     fi
     CLUSTER_CIDR="${PREFIX}.0.0/16"
+    if command -v nft >/dev/null 2>&1; then
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "[dry-run] nft delete table inet phonecluster_usb"
+      else
+        nft delete table inet phonecluster_usb 2>/dev/null || true
+      fi
+    fi
     if command -v iptables >/dev/null 2>&1; then
       if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "[dry-run] iptables -D FORWARD -j PHONECLUSTER_USB_FWD; iptables -F/X PHONECLUSTER_USB_FWD"
