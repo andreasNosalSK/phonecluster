@@ -1104,3 +1104,61 @@ class AppManager:
         if code != 200:
             return {"ok": False, "node_id": node.id, "name": clean_name, "error": resp.get("error") or f"HTTP {code}"}
         return {"ok": True, "node_id": node.id, **resp}
+
+    # ------------------------------------------------------------------
+    # Profile Vault Backup & Restore (`pc apps backup` / `backups` / `restore`)
+    # ------------------------------------------------------------------
+
+    def _build_vault(self, config_path: Path | str | None = None) -> Any:
+        from .config import DEFAULT_CONFIG_PATH
+        from .state_vault import StateVault
+
+        cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+        return StateVault(self.controller, config_path=cfg_p, repo_root=self.repo_root)
+
+    def backup_app(
+        self,
+        app_name: str = "",
+        *,
+        node_id: str | None = None,
+        config_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Snapshot running profile(s) & Master state into the configured Profile Backup Vault."""
+        vault = self._build_vault(config_path=config_path)
+        nodes: list[NodeConfig] | None = None
+        clean_filter = ""
+        if app_name:
+            clean_filter = validate_app_name(app_name)
+            nodes = [self._find_service_node(clean_filter, node_id=node_id)]
+        elif node_id:
+            with self.controller.config_lock:
+                nodes = [self.controller.config.get_node(node_id)]
+        return vault.create_pre_update_snapshot(
+            from_ref="manual-backup",
+            to_ref=clean_filter or "all-profiles",
+            nodes=nodes,
+            app_filter=clean_filter,
+        )
+
+    def list_backups(self, *, config_path: Path | str | None = None) -> list[dict[str, Any]]:
+        """List all recorded Profile Vault snapshots newest-first."""
+        return self._build_vault(config_path=config_path).list_snapshots()
+
+    def restore_backup(
+        self,
+        snapshot_id: str,
+        *,
+        source: str = "auto",
+        restore_master: bool = True,
+        restore_workers: bool = True,
+        node_ids: list[str] | None = None,
+        config_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Verify SHA-256 manifest and restore Master & Worker profiles from `snapshot_id`."""
+        return self._build_vault(config_path=config_path).restore_snapshot(
+            snapshot_id,
+            source=source,
+            restore_master=restore_master,
+            restore_workers=restore_workers,
+            node_ids=node_ids,
+        )

@@ -379,6 +379,8 @@ class NodeConfig:
     tls_fingerprint: str = ""
     # Explicit migration fallback: plain HTTP to this node while no certificate is pinned.
     legacy_http: bool = False
+    # Optional per-node worker backup directory override (validated by state_vault.validate_backup_path).
+    backup_dir: str = ""
 
     def effective_thermal_policy(self, safety: "SafetyConfig") -> dict[str, float]:
         """Return effective `{block_temp_c, resume_temp_c, pause_running_at_c}` merging per-node override."""
@@ -556,6 +558,12 @@ class NodeConfig:
         legacy_http = data.get("legacy_http", False)
         if not isinstance(legacy_http, bool):
             raise ValueError(f"legacy_http for node '{node_id}' must be true or false")
+        raw_bdir = data.get("backup_dir")
+        if raw_bdir is not None and not isinstance(raw_bdir, str):
+            raise ValueError(f"backup_dir for node '{node_id}' must be a string")
+        backup_dir = (raw_bdir or "").strip()
+        if "\x00" in backup_dir or "\n" in backup_dir or "\r" in backup_dir:
+            raise ValueError(f"backup_dir for node '{node_id}' contains invalid control characters")
         return cls(
             id=node_id,
             host=host,
@@ -580,6 +588,7 @@ class NodeConfig:
             thermal_override=thermal_override,
             tls_fingerprint=tls_fingerprint,
             legacy_http=legacy_http,
+            backup_dir=backup_dir,
         )
 
 
@@ -994,6 +1003,184 @@ class IngressRouteConfig:
         )
 
 
+VALID_BACKUP_TARGETS = ("both", "master", "worker", "storage_node")
+VALID_AUTOUPDATE_SCHEDULES = ("hourly", "daily", "weekly", "manual")
+_MAINT_WINDOW_RE = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])-([01][0-9]|2[0-3]):([0-5][0-9])$")
+DEFAULT_ALLOWED_REMOTE_URL = "https://github.com/andreasNosalSK/phonecluster.git"
+DEFAULT_MASTER_BACKUP_DIR = "~/.local/share/phonecluster/backups/pre-update"
+DEFAULT_WORKER_BACKUP_DIR = "~/.phonecluster/backups/pre-update"
+
+
+def validate_maintenance_window(raw: Any) -> str:
+    """Validate optional `HH:MM-HH:MM` 24-hour maintenance window (empty disables window gating)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("auto_update.maintenance_window must be a string 'HH:MM-HH:MM' or empty")
+    clean = raw.strip()
+    if not clean:
+        return ""
+    if not _MAINT_WINDOW_RE.fullmatch(clean):
+        raise ValueError(
+            f"auto_update.maintenance_window must match 'HH:MM-HH:MM' (24-hour UTC/local, got {raw!r})"
+        )
+    return clean
+
+
+def validate_allowed_remote_url(raw: Any) -> str:
+    """Validate pinned HTTPS git remote URL for zero-trust unattended updates."""
+    if raw is None:
+        return DEFAULT_ALLOWED_REMOTE_URL
+    if not isinstance(raw, str):
+        raise ValueError("auto_update.allowed_remote_url must be an https:// URL string")
+    clean = raw.strip()
+    if not clean:
+        return DEFAULT_ALLOWED_REMOTE_URL
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in clean):
+        raise ValueError("auto_update.allowed_remote_url contains invalid whitespace or control characters")
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("auto_update.allowed_remote_url must be a clean https:// URL without embedded credentials")
+    return clean
+
+
+@dataclass
+class AutoUpdateConfig:
+    """Opt-in zero-trust canary auto-update and persistent Profile Backup Vault configuration."""
+
+    enabled: bool = False
+    schedule: str = "daily"  # "hourly" | "daily" | "weekly" | "manual"
+    maintenance_window: str = "03:00-05:00"
+    require_signed_tags: bool = True
+    allowed_signers_file: str = ""
+    allowed_remote_url: str = DEFAULT_ALLOWED_REMOTE_URL
+    canary_node: str = ""
+    defer_if_active_jobs: bool = True
+    run_checks_before_sync: bool = True
+    sync_workers: bool = True
+    restart_workers: bool = True
+    verify_profiles_after_update: bool = True
+    backup_target: str = "both"  # "both" | "master" | "worker" | "storage_node"
+    master_backup_dir: str = DEFAULT_MASTER_BACKUP_DIR
+    worker_backup_dir: str = DEFAULT_WORKER_BACKUP_DIR
+    backup_storage_node: str = ""
+    backup_app_data: bool = True
+    max_app_backup_mb: int = 256
+    keep_backups: int = 7
+    min_free_disk_mb: int = 256
+    rollback_on_health_failure: bool = True
+    health_timeout_sec: int = 45
+    extra_backup_roots: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("auto_update.enabled must be true or false")
+        sched = str(self.schedule or "daily").strip().lower()
+        if sched not in VALID_AUTOUPDATE_SCHEDULES:
+            raise ValueError(f"auto_update.schedule must be one of {', '.join(VALID_AUTOUPDATE_SCHEDULES)}")
+        self.schedule = sched
+        self.maintenance_window = validate_maintenance_window(self.maintenance_window)
+        self.allowed_remote_url = validate_allowed_remote_url(self.allowed_remote_url)
+        b_target = str(self.backup_target or "both").strip().lower()
+        if b_target not in VALID_BACKUP_TARGETS:
+            raise ValueError(f"auto_update.backup_target must be one of {', '.join(VALID_BACKUP_TARGETS)}")
+        self.backup_target = b_target
+        if self.canary_node:
+            self.canary_node = validate_node_id(self.canary_node)
+        if self.backup_storage_node:
+            self.backup_storage_node = validate_node_id(self.backup_storage_node)
+        for field_name in ("allowed_signers_file", "master_backup_dir", "worker_backup_dir"):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or any(c in val for c in ("\x00", "\n", "\r")):
+                raise ValueError(f"auto_update.{field_name} contains invalid characters")
+            setattr(self, field_name, val.strip())
+        if not self.master_backup_dir:
+            self.master_backup_dir = DEFAULT_MASTER_BACKUP_DIR
+        if not self.worker_backup_dir:
+            self.worker_backup_dir = DEFAULT_WORKER_BACKUP_DIR
+        max_app = _parse_int_field(self.max_app_backup_mb, 256, "auto_update.max_app_backup_mb")
+        if not (1 <= max_app <= 16384):
+            raise ValueError("auto_update.max_app_backup_mb must be between 1 and 16384")
+        self.max_app_backup_mb = max_app
+        keep_b = _parse_int_field(self.keep_backups, 7, "auto_update.keep_backups")
+        if not (1 <= keep_b <= 100):
+            raise ValueError("auto_update.keep_backups must be between 1 and 100")
+        self.keep_backups = keep_b
+        min_free = _parse_int_field(self.min_free_disk_mb, 256, "auto_update.min_free_disk_mb")
+        if not (1 <= min_free <= 1048576):
+            raise ValueError("auto_update.min_free_disk_mb must be between 1 and 1048576")
+        self.min_free_disk_mb = min_free
+        h_to = _parse_int_field(self.health_timeout_sec, 45, "auto_update.health_timeout_sec")
+        if not (5 <= h_to <= 600):
+            raise ValueError("auto_update.health_timeout_sec must be between 5 and 600")
+        self.health_timeout_sec = h_to
+        if not isinstance(self.extra_backup_roots, list):
+            self.extra_backup_roots = []
+        clean_roots: list[str] = []
+        for item in self.extra_backup_roots[:16]:
+            if isinstance(item, str):
+                s = item.strip()
+                if s and "\x00" not in s and "\n" not in s and "\r" not in s and s not in clean_roots:
+                    clean_roots.append(s)
+        self.extra_backup_roots = clean_roots
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "AutoUpdateConfig":
+        if not isinstance(data, dict):
+            return cls()
+
+        def _b(key: str, default: bool) -> bool:
+            val = data.get(key, default)
+            if not isinstance(val, bool):
+                raise ValueError(f"auto_update.{key} must be true or false")
+            return val
+
+        raw_sched = data.get("schedule", "daily")
+        if raw_sched is not None and not isinstance(raw_sched, str):
+            raise ValueError("auto_update.schedule must be a string")
+        raw_bt = data.get("backup_target", "both")
+        if raw_bt is not None and not isinstance(raw_bt, str):
+            raise ValueError("auto_update.backup_target must be a string")
+        raw_cn = data.get("canary_node", "")
+        if raw_cn is not None and not isinstance(raw_cn, str):
+            raise ValueError("auto_update.canary_node must be a string")
+        raw_sn = data.get("backup_storage_node", "")
+        if raw_sn is not None and not isinstance(raw_sn, str):
+            raise ValueError("auto_update.backup_storage_node must be a string")
+        raw_roots = data.get("extra_backup_roots")
+        if raw_roots is not None and not isinstance(raw_roots, list):
+            raise ValueError("auto_update.extra_backup_roots must be a list of strings")
+
+        return cls(
+            enabled=_b("enabled", False),
+            schedule=(raw_sched or "daily").strip().lower(),
+            maintenance_window=validate_maintenance_window(data.get("maintenance_window", "03:00-05:00")),
+            require_signed_tags=_b("require_signed_tags", True),
+            allowed_signers_file=str(data.get("allowed_signers_file") or "").strip(),
+            allowed_remote_url=validate_allowed_remote_url(data.get("allowed_remote_url")),
+            canary_node=(raw_cn or "").strip(),
+            defer_if_active_jobs=_b("defer_if_active_jobs", True),
+            run_checks_before_sync=_b("run_checks_before_sync", True),
+            sync_workers=_b("sync_workers", True),
+            restart_workers=_b("restart_workers", True),
+            verify_profiles_after_update=_b("verify_profiles_after_update", True),
+            backup_target=(raw_bt or "both").strip().lower(),
+            master_backup_dir=str(data.get("master_backup_dir") or DEFAULT_MASTER_BACKUP_DIR).strip(),
+            worker_backup_dir=str(data.get("worker_backup_dir") or DEFAULT_WORKER_BACKUP_DIR).strip(),
+            backup_storage_node=(raw_sn or "").strip(),
+            backup_app_data=_b("backup_app_data", True),
+            max_app_backup_mb=_parse_int_field(data.get("max_app_backup_mb"), 256, "auto_update.max_app_backup_mb"),
+            keep_backups=_parse_int_field(data.get("keep_backups"), 7, "auto_update.keep_backups"),
+            min_free_disk_mb=_parse_int_field(data.get("min_free_disk_mb"), 256, "auto_update.min_free_disk_mb"),
+            rollback_on_health_failure=_b("rollback_on_health_failure", True),
+            health_timeout_sec=_parse_int_field(data.get("health_timeout_sec"), 45, "auto_update.health_timeout_sec"),
+            extra_backup_roots=list(raw_roots) if isinstance(raw_roots, list) else [],
+        )
+
+
 @dataclass
 class ClusterConfig:
     """Top-level PhoneCluster configuration."""
@@ -1014,6 +1201,7 @@ class ClusterConfig:
     # Master-only key that app credentials are derived from (see phonecluster/appsecrets.py).
     # Generated on the first deploy that needs it; never copied to workers by `pc sync`.
     app_secret_key: str = ""
+    auto_update: AutoUpdateConfig = field(default_factory=AutoUpdateConfig)
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1038,6 +1226,7 @@ class ClusterConfig:
         gateway = GatewayConfig.from_dict(data.get("gateway"))
         network = NetworkHardeningConfig.from_dict(data.get("network"))
         transport = TransportConfig.from_dict(data.get("transport"))
+        auto_update = AutoUpdateConfig.from_dict(data.get("auto_update"))
         raw_ingress = data.get("ingress_routes")
         ingress_routes: list[IngressRouteConfig] = []
         if isinstance(raw_ingress, list):
@@ -1082,6 +1271,7 @@ class ClusterConfig:
             transport=transport,
             ingress_routes=ingress_routes,
             app_secret_key=validate_app_secret_key(data.get("app_secret_key")),
+            auto_update=auto_update,
         )
 
     def to_dict(self) -> dict[str, Any]:

@@ -5,6 +5,7 @@ config/.cluster.json.lock
 logs/
 *.jsonl
 .venv/
+dist/
 apks/
 apps/custom/*
 !apps/custom/.gitkeep

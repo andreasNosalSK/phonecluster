@@ -169,3 +169,53 @@ pc sync
 | Update refused: `could not be verified against a trusted key` | The release is signed by a key this phone does not trust, or no key is configured | Import the maintainer's key ([section 6](#6-updating-safely)). Do not work around the check. |
 | Update refused: `origin moved a release tag` | A published tag was changed on GitHub | Ask the maintainer. Delete the local tag (`git -C ~/phonecluster tag -d <tag>`) only once you trust the new one. |
 | Update refused: `has local changes to tracked files` | Files in `~/phonecluster` were edited, or a Master on another version synced its code over this checkout | Discard the edits (`git -C ~/phonecluster checkout -- .`) or keep updating this phone from the Master with `pc sync`. |
+
+## Zero-Trust Auto-Updates & Profile Backup Save Locations
+
+PhoneCluster includes an opt-in **Zero-Trust Canary Auto-Updater** and **Persistent Profile Vault** so updates never break running apps like `homestack`, `minecraft-paper`, or custom profiles in `apps/custom/`.
+
+### 1. Choose Your Profile Save Location
+Configure where pre-update and manual snapshots are stored (`both` default, `master`, `worker`, or `storage_node`):
+
+```bash
+# Default: store snapshots on BOTH Master and each Worker phone
+pc auto-update config --backup-target both \
+  --master-backup-dir ~/.phonecluster/backups \
+  --worker-backup-dir ~/.phonecluster/backups
+
+# Test path safety, writability, and free disk space before enabling
+pc auto-update probe-backup ~/.phonecluster/backups --role master
+
+# Optional: store on a dedicated cluster storage worker
+pc auto-update config --backup-target storage_node --backup-storage-node node2
+
+# Manual backup, listing, and verified restore anytime
+pc apps backup
+pc apps backups
+pc apps restore <snapshot_id>
+```
+
+### 2. Enable Signed-Tag Canary Auto-Updates (Opt-In)
+```bash
+# Point to an external OpenSSH allowed_signers file (chmod 600, outside repo)
+pc auto-update config --enable --schedule daily --window 02:00-05:00 \
+  --require-signed-tags --allowed-signers /etc/phonecluster/allowed_signers \
+  --canary-node node1
+
+# Preview without applying changes
+pc auto-update run --dry-run
+
+# Install rootless user systemd timer (recommended)
+pc auto-update install-timer --schedule daily
+
+# Or hardened non-root system timer + APT post-upgrade hook (Raspberry Pi / Debian Master)
+sudo bash scripts/install_autoupdate_timer.sh --system --user-account pi --schedule daily
+sudo bash scripts/install_apt_hook.sh --user-account pi
+```
+
+### 3. Manage in the Web Control Center
+Start the dashboard with `--require-auth` to unlock Auto-Update & Profile Backup Vault controls in **Tab 6 (Setup → Section 4)**:
+
+```bash
+pc dashboard --require-auth
+```

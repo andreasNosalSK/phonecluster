@@ -1896,3 +1896,218 @@ class ServiceSupervisor:
                     svc.last_error = f"exited rc={rc}, restarting in {delay:g}s"
             if stop_ev.wait(delay):
                 return
+
+    # ------------------------------------------------------------------
+    # Persistent Profile Vault Helpers & Non-Destructive Reload Reconcile
+    # ------------------------------------------------------------------
+
+    def collect_app_backup_entries(
+        self,
+        name: str,
+        *,
+        max_bytes: int = 256 * 1024 * 1024,
+    ) -> tuple[dict[str, bytes], bool, str]:
+        """Collect bounded persistent config/data for a registered service without stopping it.
+
+        Returns `(entries_dict, truncated, warning_str)`. Keys are under `appdata/<name>/...`.
+        """
+        clean = validate_app_name(name)
+        with self._lock:
+            svc = self._services.get(clean)
+            if svc is None:
+                return {}, False, ""
+            meta_dict = svc.to_persisted_dict()
+            mf = meta_dict.get("manifest")
+            if isinstance(mf, dict) and "_install_script_content" in mf:
+                mf_clean = dict(mf)
+                mf_clean.pop("_install_script_content", None)
+                meta_dict["manifest"] = mf_clean
+            adapter = svc.adapter
+            persistent_dir = svc.persistent_dir
+
+        cap = max(64 * 1024, int(max_bytes))
+        entries: dict[str, bytes] = {}
+        meta_bytes = (json.dumps(meta_dict, indent=2) + "\n").encode("utf-8")
+        entries[f"appdata/{clean}/meta.json"] = meta_bytes
+        used = len(meta_bytes)
+        truncated = False
+        warning = ""
+
+        def _scan_dir(src_dir: Path, prefix: str) -> None:
+            nonlocal used, truncated
+            if not src_dir.is_dir() or src_dir.is_symlink():
+                return
+            root_real = src_dir.resolve()
+            for p in sorted(src_dir.rglob("*")):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                try:
+                    rel = p.resolve().relative_to(root_real).as_posix()
+                except ValueError:
+                    continue
+                # Skip transient caches/sockets/large temporary swap files
+                if rel.endswith((".tmp", ".lock", ".sock")) or "/__pycache__/" in f"/{rel}/":
+                    continue
+                try:
+                    sz = p.stat().st_size
+                except OSError:
+                    continue
+                if used + sz > cap:
+                    truncated = True
+                    continue
+                try:
+                    data = p.read_bytes()
+                except OSError:
+                    continue
+                entries[f"{prefix}/{rel}"] = data
+                used += len(data)
+
+        if adapter == "tier3_docker" and persistent_dir:
+            try:
+                data_dir = resolve_snap_safe_data_dir(persistent_dir, base_root=self.docker_data_root, create=False)
+                _scan_dir(data_dir, f"appdata/{clean}/docker-data")
+            except ValueError as exc:
+                warning = f"Skipped docker-data backup for '{clean}': {exc}"
+        else:
+            svc_home = self.state_dir / "services" / clean
+            _scan_dir(svc_home, f"appdata/{clean}/service-home")
+
+        return entries, truncated, warning
+
+    def restore_app_backup_entries(self, app_files: dict[str, bytes]) -> list[str]:
+        """Atomically restore `appdata/<name>/(docker-data|service-home)/...` files within confined dirs."""
+        restored: list[str] = []
+        if not isinstance(app_files, dict):
+            return restored
+
+        # Map service name -> persistent_dir from current services.json / metadata
+        pdir_map: dict[str, str] = {}
+        with self._lock:
+            for sname, svc in self._services.items():
+                pdir_map[sname] = svc.persistent_dir or sname
+        for key, raw in app_files.items():
+            parts = key.split("/")
+            if len(parts) == 3 and parts[0] == "appdata" and parts[2] == "meta.json":
+                try:
+                    sname = validate_app_name(parts[1])
+                    meta = json.loads(raw.decode("utf-8"))
+                    if isinstance(meta, dict) and meta.get("persistent_dir"):
+                        pdir_map[sname] = validate_relative_subpath(str(meta["persistent_dir"]), field_name="persistent_dir")
+                except (ValueError, UnicodeDecodeError):
+                    pass
+
+        for key, raw in sorted(app_files.items()):
+            parts = key.split("/")
+            if len(parts) < 4 or parts[0] != "appdata":
+                continue
+            try:
+                sname = validate_app_name(parts[1])
+            except ValueError:
+                continue
+            bucket = parts[2]
+            rel_sub = "/".join(parts[3:])
+            if not rel_sub or ".." in parts[3:] or any(p in {"", "."} for p in parts[3:]):
+                continue
+
+            if bucket == "docker-data":
+                pdir = pdir_map.get(sname) or sname
+                base_dir = resolve_snap_safe_data_dir(pdir, base_root=self.docker_data_root, create=True)
+            elif bucket == "service-home":
+                base_dir = (self.state_dir / "services" / sname).resolve()
+                base_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                continue
+
+            # Reject symlinks along destination path
+            cur = base_dir
+            symlink_hit = False
+            for seg in parts[3:]:
+                cur = cur / seg
+                if cur.is_symlink():
+                    symlink_hit = True
+                    break
+            if symlink_hit:
+                continue
+            target = cur.resolve()
+            try:
+                target.relative_to(base_dir.resolve())
+            except ValueError:
+                continue
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    try:
+                        os.fchmod(fh.fileno(), 0o600)
+                    except OSError:
+                        pass
+                    fh.write(raw)
+                    fh.flush()
+                os.replace(tmp, target)
+                restored.append(key)
+            except OSError:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return restored
+
+    def reconcile_from_disk(self) -> dict[str, Any]:
+        """Reload `thermal.json` and `services.json` non-destructively (keeps running apps & Docker alive)."""
+        self._load_persisted_thermal()
+        if self.services_file.is_file():
+            try:
+                data = json.loads(self.services_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("services"), list):
+                with self._lock:
+                    for item in data["services"]:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            name = validate_app_name(str(item.get("name") or ""))
+                            adapter = str(item.get("adapter") or "")
+                            if adapter not in {"tier3_docker", "tier2_debian", "tier1_termux"}:
+                                continue
+                            desired_state = str(item.get("desired_state") or "running")
+                            existing = self._services.get(name)
+                            if existing is not None:
+                                # Preserve live running status/PID while refreshing persisted metadata
+                                existing.desired_state = desired_state
+                                existing.autostart = bool(item.get("autostart", existing.autostart))
+                                existing.env = validate_env_map(item.get("env"))
+                                existing.ports = validate_ports_spec(item.get("ports"))
+                                continue
+                            initial_status = "thermal_paused" if desired_state == "thermal_paused" else "stopped"
+                            self._services[name] = ManagedService(
+                                name=name,
+                                adapter=adapter,
+                                manifest=item.get("manifest") if isinstance(item.get("manifest"), dict) else {},
+                                status=initial_status,
+                                ports=validate_ports_spec(item.get("ports")),
+                                persistent_dir=str(item.get("persistent_dir") or name),
+                                autostart=bool(item.get("autostart", True)),
+                                ram_mb_reserved=max(0, int(item.get("ram_mb_reserved") or 0)),
+                                max_cpus=float(item["max_cpus"]) if item.get("max_cpus") is not None else None,
+                                thermal_pausable=bool(item.get("thermal_pausable", False)),
+                                desired_state=desired_state,
+                                chroot_path=str(item.get("chroot_path") or ""),
+                                env=validate_env_map(item.get("env")),
+                            )
+                        except (ValueError, TypeError):
+                            continue
+        # Ensure any autostart + desired running service that isn't running yet gets started
+        with self._lock:
+            to_start = [
+                s.name
+                for s in self._services.values()
+                if s.autostart and s.desired_state == "running" and s.status == "stopped"
+            ]
+        for name in to_start:
+            try:
+                self._start_service_internal(name)
+            except Exception as exc:
+                LOG.warning("Post-reload reconcile start failed for '%s': %s", name, exc)
+        return {"reconciled": True, "services": self.list_services()}

@@ -610,15 +610,25 @@ def worker_request(
     data: bytes | None = None,
     headers: dict[str, str] | None = None,
     method: str = "GET",
+    require_tls: bool = False,
 ) -> urllib.request.Request:
     """Build a Master -> Worker request carrying the node's transport policy.
 
     Send it with :func:`build_worker_opener`; that opener refuses requests built any other way.
+    When ``require_tls=True``, any plaintext fallback (``legacy_http`` or same-host plain HTTP)
+    and any unpinned node are refused immediately with :class:`WorkerTLSPolicyError`.
     """
     policy = worker_transport_policy(node, host)
-    url = f"{policy.scheme}://{format_host_port(host, int(port))}{path}"
+    endpoint = format_host_port(host, int(port))
+    if require_tls and (policy.mode != MODE_TLS or not policy.fingerprint):
+        raise WorkerTLSPolicyError(
+            f"{policy.node_id} ({endpoint}): pinned TLS is strictly required for this operation "
+            f"(current transport mode: {policy.mode}). Run `pc sync` or `pc tls pin {policy.node_id}` first."
+        )
+    url = f"{policy.scheme}://{endpoint}{path}"
     req = urllib.request.Request(url, data=data, headers=dict(headers or {}), method=method)
     req.pc_worker_policy = policy  # type: ignore[attr-defined]
+    req.pc_require_tls = bool(require_tls)  # type: ignore[attr-defined]
     return req
 
 
@@ -720,11 +730,20 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _WorkerHTTPHandler(urllib.request.HTTPHandler):
-    """Plain HTTP only for explicit `legacy_http` nodes and same-host endpoints."""
+    """Plain HTTP only for explicit `legacy_http` nodes and same-host endpoints (when allowed)."""
+
+    def __init__(self, *, allow_plaintext: bool = True) -> None:
+        super().__init__()
+        self._allow_plaintext = bool(allow_plaintext)
 
     def http_open(self, req: Any) -> Any:
         policy = _policy_of(req)
-        if policy is None or policy.mode not in PLAINTEXT_MODES:
+        if (
+            not self._allow_plaintext
+            or getattr(req, "pc_require_tls", False)
+            or policy is None
+            or policy.mode not in PLAINTEXT_MODES
+        ):
             raise _refusal(req, policy)
         return super().http_open(req)
 
@@ -749,12 +768,12 @@ class _PinnedWorkerHTTPSHandler(_HTTPSBase):  # type: ignore[misc, valid-type]
         return self.do_open(_connection, req)
 
 
-def build_worker_opener() -> urllib.request.OpenerDirector:
+def build_worker_opener(*, allow_plaintext: bool = True) -> urllib.request.OpenerDirector:
     """Opener for Master -> Worker calls: no proxies, no redirects, pinned TLS, fail-closed plain HTTP."""
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _NoRedirectHandler(),
-        _WorkerHTTPHandler(),
+        _WorkerHTTPHandler(allow_plaintext=allow_plaintext),
         _PinnedWorkerHTTPSHandler(),
     )
 

@@ -2667,7 +2667,300 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         print(res.get("logs") or "(no log output yet)", end="" if str(res.get("logs") or "").endswith("\n") else "\n")
         return 0
 
+    if action == "backup":
+        try:
+            rec = ctrl.apps.backup_app(
+                str(getattr(args, "name", "") or ""),
+                node_id=(str(getattr(args, "node", "") or "") or None),
+                config_path=cfg_path,
+            )
+        except (KeyError, ValueError, OSError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps(rec, indent=2))
+            return 0
+        print(f"Created profile snapshot: {rec['snapshot_id']} (target={rec['backup_target']})")
+        if rec.get("running_profiles"):
+            print(f"  Profiles : {', '.join(rec['running_profiles'])}")
+        for loc in rec.get("locations") or []:
+            print(f"  Saved at : {loc}")
+        for w in rec.get("warnings") or []:
+            print(f"  WARN     : {w}", file=sys.stderr)
+        return 0
+
+    if action == "backups":
+        snaps = ctrl.apps.list_backups(config_path=cfg_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"snapshots": snaps, "count": len(snaps)}, indent=2))
+            return 0
+        if not snaps:
+            print("No Profile Vault snapshots recorded yet. Run `pc apps backup` to create one.")
+            return 0
+        rows = [
+            [
+                str(s.get("snapshot_id", "?")),
+                str(s.get("backup_target", "?")),
+                f"{s.get('from_ref') or '-'} -> {s.get('to_ref') or '-'}",
+                ", ".join(s.get("running_profiles") or [])[:32] or "-",
+                str(len(s.get("locations") or [])),
+            ]
+            for s in snaps
+        ]
+        print(_fmt_table(["SNAPSHOT ID", "TARGET", "REFS", "PROFILES", "COPIES"], rows))
+        return 0
+
+    if action == "restore":
+        try:
+            res = ctrl.apps.restore_backup(
+                args.snapshot_id,
+                source=str(getattr(args, "source", "auto") or "auto"),
+                restore_master=not bool(getattr(args, "workers_only", False)),
+                restore_workers=not bool(getattr(args, "master_only", False)),
+                node_ids=list(getattr(args, "node", None) or []) or None,
+                config_path=cfg_path,
+            )
+        except (KeyError, ValueError, OSError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        print(f"Restore '{res['snapshot_id']}' ({'OK' if res.get('ok') else 'PARTIAL/ERROR'})")
+        if res.get("master"):
+            print(f"  Master : {res['master']}")
+        for nid, wres in (res.get("workers") or {}).items():
+            print(f"  {nid:7s}: {'OK' if wres.get('restored') else wres.get('error', 'FAILED')}")
+        return 0 if res.get("ok") else 1
+
     print(f"Unknown apps action: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_auto_update(args: argparse.Namespace) -> int:
+    from .autoupdate import AutoUpdateEngine
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    action = getattr(args, "au_action", None) or "status"
+
+    if action == "install-timer":
+        script = REPO_ROOT / "scripts" / "install_autoupdate_timer.sh"
+        if not script.is_file():
+            print(f"Error: installer script not found: {script}", file=sys.stderr)
+            return 1
+        cmd = ["bash", str(script), "--config", str(cfg_path)]
+        if getattr(args, "system", False):
+            cmd.append("--system")
+        if getattr(args, "user_account", ""):
+            cmd.extend(["--user-account", str(args.user_account)])
+        if getattr(args, "schedule", ""):
+            cmd.extend(["--schedule", str(args.schedule)])
+        if getattr(args, "dry_run", False):
+            cmd.append("--dry-run")
+        return subprocess.call(cmd, cwd=str(REPO_ROOT))
+
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    engine = AutoUpdateEngine(ctrl, config_path=cfg_path, repo_root=REPO_ROOT)
+
+    if action == "status":
+        st = engine.status()
+        if getattr(args, "json", False):
+            print(json.dumps(st, indent=2))
+            return 0
+        c = st["config"]
+        s = st["state"]
+        print(f"Zero-Trust Auto-Update : {'ENABLED' if c['enabled'] else 'DISABLED (opt-in)'}")
+        print(f"  Schedule / Window    : {c['schedule']} ({c['maintenance_window'] or 'anytime'}) [in_window={st['in_maintenance_window']}]")
+        print(f"  Signed Tags Required : {c['require_signed_tags']} (allowed_signers={c['allowed_signers_file'] or 'GPG keyring'})")
+        print(f"  Current / Floor      : {s.get('current_version')} (min_allowed={s.get('min_allowed_version')})")
+        print(f"  Canary Node          : {c['canary_node'] or 'auto (first online pinned worker)'}")
+        print(f"  Backup Save Target   : {c['backup_target']}")
+        print(f"  Master Backup Dir    : {c['master_backup_dir']}")
+        print(f"  Worker Backup Dir    : {c['worker_backup_dir']}")
+        if c["backup_target"] == "storage_node":
+            print(f"  Storage Node         : {c['backup_storage_node']}")
+        print(f"  Snapshots Recorded   : {st['snapshots_count']}")
+        if s.get("blocked_refs"):
+            print(f"  Blocked Refs         : {', '.join(s['blocked_refs'])}")
+        if s.get("last_run"):
+            lr = s["last_run"]
+            print(f"  Last Run             : {lr.get('status')} ({lr.get('message', '')})")
+        return 0
+
+    if action == "config":
+        updates: dict[str, Any] = {}
+        if getattr(args, "enable", False):
+            updates["enabled"] = True
+        elif getattr(args, "disable", False):
+            updates["enabled"] = False
+        if getattr(args, "schedule", None):
+            updates["schedule"] = args.schedule
+        if getattr(args, "window", None) is not None:
+            updates["maintenance_window"] = args.window
+        if getattr(args, "require_signed_tags", None) is not None:
+            updates["require_signed_tags"] = bool(args.require_signed_tags)
+        if getattr(args, "allowed_signers", None) is not None:
+            updates["allowed_signers_file"] = args.allowed_signers
+        if getattr(args, "remote_url", None):
+            updates["allowed_remote_url"] = args.remote_url
+        if getattr(args, "canary_node", None) is not None:
+            updates["canary_node"] = args.canary_node
+        if getattr(args, "backup_target", None):
+            updates["backup_target"] = args.backup_target
+        if getattr(args, "master_backup_dir", None):
+            updates["master_backup_dir"] = args.master_backup_dir
+        if getattr(args, "worker_backup_dir", None):
+            updates["worker_backup_dir"] = args.worker_backup_dir
+        if getattr(args, "backup_storage_node", None) is not None:
+            updates["backup_storage_node"] = args.backup_storage_node
+        if getattr(args, "backup_app_data", None) is not None:
+            updates["backup_app_data"] = bool(args.backup_app_data)
+        if getattr(args, "max_app_backup_mb", None) is not None:
+            updates["max_app_backup_mb"] = int(args.max_app_backup_mb)
+        if getattr(args, "keep_backups", None) is not None:
+            updates["keep_backups"] = int(args.keep_backups)
+        if getattr(args, "min_free_disk_mb", None) is not None:
+            updates["min_free_disk_mb"] = int(args.min_free_disk_mb)
+        if getattr(args, "health_timeout", None) is not None:
+            updates["health_timeout_sec"] = int(args.health_timeout)
+        if getattr(args, "defer_active_jobs", None) is not None:
+            updates["defer_if_active_jobs"] = bool(args.defer_active_jobs)
+        if getattr(args, "verify_profiles", None) is not None:
+            updates["verify_profiles_after_update"] = bool(args.verify_profiles)
+        if getattr(args, "rollback_on_failure", None) is not None:
+            updates["rollback_on_health_failure"] = bool(args.rollback_on_failure)
+        if getattr(args, "node_backup_dir", None):
+            nbd: dict[str, str] = {}
+            for item in args.node_backup_dir:
+                if "=" not in item:
+                    print(f"Error: --node-backup-dir expects NODE_ID=PATH (got {item!r})", file=sys.stderr)
+                    return 2
+                nid, bpath = item.split("=", 1)
+                nbd[nid.strip()] = bpath.strip()
+            updates["node_backup_dirs"] = nbd
+        try:
+            saved = engine.update_config(updates)
+        except (KeyError, ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "auto_update": saved}, indent=2))
+            return 0
+        print("Saved auto_update configuration to", cfg_path)
+        print(f"  enabled={saved['enabled']}  backup_target={saved['backup_target']}  master_dir={saved['master_backup_dir']}")
+        return 0
+
+    if action == "run":
+        try:
+            res = engine.run(
+                trigger=str(getattr(args, "trigger", "manual") or "manual"),
+                target_ref=str(getattr(args, "ref", "") or ""),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                force=bool(getattr(args, "force", False)),
+                skip_fetch=bool(getattr(args, "skip_fetch", False)),
+            )
+        except (KeyError, ValueError, OSError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Auto-Update [{res.get('status')}]: {res.get('message', '')}")
+            if res.get("snapshot_id"):
+                print(f"  Snapshot : {res['snapshot_id']}")
+            if res.get("updated_nodes"):
+                print(f"  Workers  : {', '.join(res['updated_nodes'])}")
+        return 0 if res.get("ok") else 1
+
+    if action == "rollback":
+        try:
+            res = engine.rollback(
+                snapshot_id=str(getattr(args, "snapshot", "") or ""),
+                to_ref=str(getattr(args, "to_ref", "") or ""),
+                restore_state=bool(getattr(args, "restore_state", False)),
+            )
+        except (KeyError, ValueError, OSError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Rollback [{res.get('status')}] -> {res.get('to_ref')} (ok={res.get('ok')})")
+        return 0 if res.get("ok") else 1
+
+    if action == "backups":
+        snaps = engine.vault.list_snapshots()
+        if getattr(args, "json", False):
+            print(json.dumps({"snapshots": snaps, "count": len(snaps)}, indent=2))
+            return 0
+        if not snaps:
+            print("No Profile Vault snapshots recorded yet.")
+            return 0
+        rows = [
+            [
+                str(s.get("snapshot_id", "?")),
+                str(s.get("backup_target", "?")),
+                f"{s.get('from_ref') or '-'} -> {s.get('to_ref') or '-'}",
+                ", ".join(s.get("running_profiles") or [])[:32] or "-",
+                str(len(s.get("locations") or [])),
+            ]
+            for s in snaps
+        ]
+        print(_fmt_table(["SNAPSHOT ID", "TARGET", "REFS", "PROFILES", "COPIES"], rows))
+        return 0
+
+    if action == "restore":
+        try:
+            res = engine.vault.restore_snapshot(
+                args.snapshot_id,
+                source=str(getattr(args, "source", "auto") or "auto"),
+                restore_master=not bool(getattr(args, "workers_only", False)),
+                restore_workers=not bool(getattr(args, "master_only", False)),
+                node_ids=list(getattr(args, "node", None) or []) or None,
+            )
+        except (KeyError, ValueError, OSError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Restore '{res['snapshot_id']}' ({'OK' if res.get('ok') else 'PARTIAL/ERROR'})")
+        return 0 if res.get("ok") else 1
+
+    if action == "probe-backup":
+        try:
+            res = engine.vault.probe_location(
+                args.path,
+                role=str(getattr(args, "role", "master") or "master"),
+                node_id=str(getattr(args, "node", "") or ""),
+            )
+        except (KeyError, ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("valid") else 1
+        if res.get("valid"):
+            print(
+                f"VALID: {res.get('resolved_path')} (writable={res.get('writable')}, "
+                f"free={res.get('free_mb')} MB / {res.get('total_mb')} MB)"
+            )
+            if res.get("warning"):
+                print(f"  WARN: {res['warning']}")
+            return 0
+        print(f"INVALID: {res.get('error')}", file=sys.stderr)
+        return 1
+
+    if action == "unblock":
+        res = engine.unblock_ref(args.ref)
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Unblocked '{args.ref}' (removed={res['removed']}).")
+        return 0
+
+    print(f"Unknown auto-update action: {action}", file=sys.stderr)
     return 2
 
 
@@ -3188,6 +3481,87 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--sync", action="store_true", help="Also sync the update to all worker phones")
     p_upd.set_defaults(func=_cmd_update)
 
+    # auto-update (Zero-Trust Canary Auto-Updates & Profile Backup Vault)
+    p_au = sub.add_parser(
+        "auto-update",
+        help="Zero-trust signed-tag canary auto-updates, Profile Vault backups & rollback",
+    )
+    au_sub = p_au.add_subparsers(dest="au_action")
+    p_au_st = au_sub.add_parser("status", help="Show auto-update policy, version floor, alerts & snapshots")
+    p_au_st.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_au_cfg = au_sub.add_parser("config", help="Configure auto-update schedule, signing & Profile Save Locations")
+    p_au_cfg_en = p_au_cfg.add_mutually_exclusive_group()
+    p_au_cfg_en.add_argument("--enable", action="store_true", help="Enable unattended signed-tag auto-updates")
+    p_au_cfg_en.add_argument("--disable", action="store_true", help="Disable unattended auto-updates")
+    p_au_cfg.add_argument("--schedule", choices=["hourly", "daily", "weekly", "manual"], default=None)
+    p_au_cfg.add_argument("--window", default=None, help="Maintenance window HH:MM-HH:MM (empty string for anytime)")
+    p_au_cfg.add_argument("--require-signed-tags", dest="require_signed_tags", action="store_true", default=None)
+    p_au_cfg.add_argument("--no-require-signed-tags", dest="require_signed_tags", action="store_false")
+    p_au_cfg.add_argument("--allowed-signers", default=None, help="Absolute path to OpenSSH allowed_signers file outside repo")
+    p_au_cfg.add_argument("--remote-url", default=None, help="Allowed HTTPS git origin URL")
+    p_au_cfg.add_argument("--canary-node", default=None, help="Preferred canary worker node ID (empty for auto)")
+    p_au_cfg.add_argument("--backup-target", choices=["both", "master", "worker", "storage_node"], default=None)
+    p_au_cfg.add_argument("--master-backup-dir", default=None, help="Master snapshot directory")
+    p_au_cfg.add_argument("--worker-backup-dir", default=None, help="Default worker snapshot directory")
+    p_au_cfg.add_argument("--backup-storage-node", default=None, help="Dedicated storage node ID for backup_target=storage_node")
+    p_au_cfg.add_argument("--node-backup-dir", action="append", default=[], help="Per-node override NODE_ID=PATH (repeatable)")
+    p_au_cfg.add_argument("--backup-app-data", dest="backup_app_data", action="store_true", default=None)
+    p_au_cfg.add_argument("--no-backup-app-data", dest="backup_app_data", action="store_false")
+    p_au_cfg.add_argument("--max-app-backup-mb", type=int, default=None)
+    p_au_cfg.add_argument("--keep-backups", type=int, default=None)
+    p_au_cfg.add_argument("--min-free-disk-mb", type=int, default=None)
+    p_au_cfg.add_argument("--health-timeout", type=int, default=None)
+    p_au_cfg.add_argument("--defer-active-jobs", dest="defer_active_jobs", action="store_true", default=None)
+    p_au_cfg.add_argument("--no-defer-active-jobs", dest="defer_active_jobs", action="store_false")
+    p_au_cfg.add_argument("--verify-profiles", dest="verify_profiles", action="store_true", default=None)
+    p_au_cfg.add_argument("--no-verify-profiles", dest="verify_profiles", action="store_false")
+    p_au_cfg.add_argument("--rollback-on-failure", dest="rollback_on_failure", action="store_true", default=None)
+    p_au_cfg.add_argument("--no-rollback-on-failure", dest="rollback_on_failure", action="store_false")
+    p_au_cfg.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_au_run = au_sub.add_parser("run", help="Run a zero-trust canary update (verified tag + backup + rollout)")
+    p_au_run.add_argument("--trigger", choices=["manual", "timer", "apt", "api"], default="manual")
+    p_au_run.add_argument("--ref", default="", help="Optional specific semver tag (e.g. v0.2.0)")
+    p_au_run.add_argument("--dry-run", action="store_true", help="Verify signature & plan rollout without applying")
+    p_au_run.add_argument("--force", action="store_true", help="Bypass maintenance window & active-job deferral")
+    p_au_run.add_argument("--skip-fetch", action="store_true", help="Use already-fetched local git tags")
+    p_au_run.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_au_rb = au_sub.add_parser("rollback", help="Roll back Master + Workers to a previous tag or snapshot")
+    p_au_rb.add_argument("--to-ref", default="", help="Git tag/commit to roll back to")
+    p_au_rb.add_argument("--snapshot", default="", help="Optional snapshot ID to identify ref / restore state")
+    p_au_rb.add_argument("--restore-state", action="store_true", help="Also restore Master & Worker profile data from snapshot")
+    p_au_rb.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_au_baks = au_sub.add_parser("backups", help="List recorded Profile Vault snapshots")
+    p_au_baks.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_au_rest = au_sub.add_parser("restore", help="Restore profiles & config from a verified snapshot")
+    p_au_rest.add_argument("snapshot_id", help="Snapshot ID (from `pc auto-update backups`)")
+    p_au_rest.add_argument("--source", choices=["auto", "master", "worker"], default="auto")
+    p_au_rest.add_argument("--master-only", action="store_true")
+    p_au_rest.add_argument("--workers-only", action="store_true")
+    p_au_rest.add_argument("--node", action="append", default=[], help="Restrict worker restore to node ID (repeatable)")
+    p_au_rest.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_au_prb = au_sub.add_parser("probe-backup", help="Validate backup path safety, writability & free disk space")
+    p_au_prb.add_argument("path", help="Directory path to test")
+    p_au_prb.add_argument("--role", choices=["master", "worker"], default="master")
+    p_au_prb.add_argument("--node", default="", help="Worker node ID when --role=worker")
+    p_au_prb.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_au_ub = au_sub.add_parser("unblock", help="Remove a failed tag from blocked_refs so it can be retried")
+    p_au_ub.add_argument("ref", help="Tag name (e.g. v0.2.0)")
+    p_au_ub.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_au_tmr = au_sub.add_parser("install-timer", help="Install hardened rootless (or non-root system) systemd timer")
+    p_au_tmr.add_argument("--system", action="store_true", help="Install hardened system unit (requires non-root --user-account)")
+    p_au_tmr.add_argument("--user-account", default="", help="Non-root user account for --system mode")
+    p_au_tmr.add_argument("--schedule", choices=["hourly", "daily", "weekly"], default="daily")
+    p_au_tmr.add_argument("--dry-run", action="store_true", help="Preview generated unit files without installing")
+    p_au.set_defaults(func=_cmd_auto_update)
+
     # pools, services, pipeline (heterogeneous multi-tier orchestration)
     p_pools = sub.add_parser("pools", help="Show Tier 1/2/3 device pools and aggregated cores/RAM")
     p_pools.add_argument("--json", action="store_true", help="Output raw JSON")
@@ -3323,6 +3697,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_del = apps_sub.add_parser("delete-profile", help="Delete a user-imported custom profile from apps/custom/")
     p_apps_del.add_argument("name", help="Custom profile name")
     p_apps_del.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_bak = apps_sub.add_parser("backup", help="Snapshot running app/profile state into the Profile Vault")
+    p_apps_bak.add_argument("name", nargs="?", default="", help="Optional single app name (omit for all active profiles)")
+    p_apps_bak.add_argument("--node", default="", help="Optional node ID filter")
+    p_apps_bak.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_baks = apps_sub.add_parser("backups", help="List recorded Profile Vault snapshots")
+    p_apps_baks.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_rest = apps_sub.add_parser("restore", help="Restore app/profile state from a verified snapshot")
+    p_apps_rest.add_argument("snapshot_id", help="Snapshot ID (from `pc apps backups`)")
+    p_apps_rest.add_argument("--source", choices=["auto", "master", "worker"], default="auto")
+    p_apps_rest.add_argument("--master-only", action="store_true")
+    p_apps_rest.add_argument("--workers-only", action="store_true")
+    p_apps_rest.add_argument("--node", action="append", default=[], help="Restrict worker restore to node ID (repeatable)")
+    p_apps_rest.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps.set_defaults(func=_cmd_apps)
 
     # expose / unexpose / ingress (Zero-Pip Master Dynamic TCP & UDP Ingress Router)

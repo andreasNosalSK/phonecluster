@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import hmac
 import http.client
@@ -55,6 +56,16 @@ from .config import (
     save_config,
 )
 from .discovery import DISCOVERY_PORT, DiscoveryResponder
+from .state_vault import (
+    DEFAULT_WORKER_BACKUP_DIR,
+    MAX_REMOTE_ARCHIVE_BYTES,
+    create_worker_state_snapshot,
+    probe_backup_location,
+    restore_worker_state_snapshot,
+    store_received_backup_archive,
+    validate_backup_path,
+    verify_and_apply_update_manifest,
+)
 from .supervisor import (
     ServiceSupervisor,
     bootstrap_script_requires,
@@ -81,6 +92,7 @@ _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 MAX_OUTPUT_BYTES = 512 * 1024  # 512 KiB per stream to protect 4 GB phones from OOM
 MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB max JSON payload (allows inline scripts)
+MAX_UPDATE_REQUEST_BYTES = 24 * 1024 * 1024  # 24 MiB ceiling ONLY for /update/apply & /backup/* transfers
 WEBHOOK_RETRY_SEC = 30
 HEALTH_SAMPLE_INTERVAL_SEC = 3.0
 HEALTH_SAMPLE_MAX_AGE_SEC = 20.0
@@ -120,9 +132,23 @@ class WorkerState:
     load_persisted_supervisor: bool = False
     tls_fingerprint: str = ""  # SHA-256 of the certificate this worker serves ("" = plain HTTP only)
     require_worker_tls: bool = False  # Refuse plain-HTTP connections (only effective while TLS is served)
+    repo_root: Path | None = None
+    home_dir: Path | None = None
+    extra_backup_roots: list[str] = field(default_factory=list)
+    reload_handler: Callable[[], dict[str, Any] | None] | None = None
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
+        self._repo_root = (
+            Path(self.repo_root).resolve()
+            if self.repo_root is not None
+            else Path(__file__).resolve().parent.parent
+        )
+        self._home_dir = (
+            Path(self.home_dir).resolve()
+            if self.home_dir is not None
+            else Path.home().resolve()
+        )
         self.thermal_gate = ThermalGate(
             max_temp_c=self.safety.max_temp_c,
             resume_temp_c=self.safety.resume_temp_c,
@@ -131,8 +157,10 @@ class WorkerState:
         self.net_sampler = NetSampler()
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
         self.replay_cache = ReplayCache(ttl_sec=150.0, max_entries=4096)
+        self._update_replay_cache = ReplayCache(ttl_sec=600.0, max_entries=1024)
         self.lock = threading.Lock()
         self._config_update_lock = threading.Lock()
+        self._update_lock = threading.Lock()
         self._rpc_stop_lock = threading.Lock()
         self._shutting_down = False
         self.active_jobs: dict[str, ActiveJob] = {}
@@ -156,6 +184,17 @@ class WorkerState:
             chroot_path=self.chroot_path,
             load_persisted=bool(self.load_persisted_supervisor or self.supervisor_dir is not None),
         )
+        self._code_version = ""
+        self._code_sha = ""
+        ver_file = self.supervisor.state_dir / "worker_code_version.json"
+        if ver_file.is_file() and not ver_file.is_symlink():
+            try:
+                vmeta = json.loads(ver_file.read_text(encoding="utf-8"))
+                if isinstance(vmeta, dict):
+                    self._code_version = str(vmeta.get("version") or "")
+                    self._code_sha = str(vmeta.get("commit_sha") or "")
+            except (OSError, ValueError):
+                pass
 
     @staticmethod
     def _entries_contain_hostnames(raw_entries: set[str] | list[str]) -> bool:
@@ -1778,8 +1817,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def _read_raw_body(self, deadline_sec: float = 10.0) -> bytes | None:
-        length, err_status, err_msg = parse_strict_content_length(self.headers, MAX_REQUEST_BYTES)
+    def _read_raw_body(self, deadline_sec: float = 10.0, max_bytes: int = MAX_REQUEST_BYTES) -> bytes | None:
+        length, err_status, err_msg = parse_strict_content_length(self.headers, max_bytes)
         if length is None:
             self._send_json(err_status, {"error": err_msg})
             return None
@@ -1814,7 +1853,15 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return None
         return bytes(buf)
 
-    def _authenticate(self, method: str, path: str, read_body: bool) -> tuple[bool, bytes]:
+    def _authenticate(
+        self,
+        method: str,
+        path: str,
+        read_body: bool,
+        *,
+        max_body_bytes: int = MAX_REQUEST_BYTES,
+        body_deadline_sec: float = 10.0,
+    ) -> tuple[bool, bytes]:
         # Workers are strictly machine-to-machine (Master -> Worker); reject browser CSRF & DNS-rebinding calls.
         if not is_allowed_http_host(self.headers, extra_allowed_hosts=self.server.state.allowed_hosts):
             self._send_json(
@@ -1863,7 +1910,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             self.server.state.rate_limiter.record_success(norm_ip)
             if not read_body:
                 return True, b""
-            raw_body = self._read_raw_body()
+            raw_body = self._read_raw_body(deadline_sec=body_deadline_sec, max_bytes=max_body_bytes)
             return (raw_body is not None), (raw_body or b"")
 
         if scheme == HMAC_AUTH_SCHEME.lower():
@@ -1883,7 +1930,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     self.server.state.rate_limiter.record_failure(norm_ip)
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized: invalid or expired HMAC header"})
                     return False, b""
-                raw_body = self._read_raw_body() if read_body else b""
+                raw_body = self._read_raw_body(deadline_sec=body_deadline_sec, max_bytes=max_body_bytes) if read_body else b""
                 if raw_body is None:
                     self.server.state.rate_limiter.record_failure(norm_ip)
                     return False, b""
@@ -1905,7 +1952,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self.server.state.rate_limiter.record_failure(norm_ip)
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": f"unauthorized: {reason}"})
                 return False, b""
-            raw_body = self._read_raw_body() if read_body else b""
+            raw_body = self._read_raw_body(deadline_sec=body_deadline_sec, max_bytes=max_body_bytes) if read_body else b""
             if raw_body is None:
                 self.server.state.rate_limiter.record_failure(norm_ip)
                 return False, b""
@@ -1966,6 +2013,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 }
             health["ram_reserved_mb"] = self.server.state.supervisor.total_reserved_ram_mb()
             health["managed_services_count"] = self.server.state.supervisor.service_count()
+            health["code_version"] = self.server.state._code_version
+            health["code_sha"] = self.server.state._code_sha
             self._send_json(HTTPStatus.OK, health)
         elif path == "/jobs":
             self._send_json(HTTPStatus.OK, self.server.state.list_jobs())
@@ -2003,7 +2052,14 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_post(self) -> None:
         path = self.path.split("?", 1)[0]
-        ok, raw_body = self._authenticate("POST", path, read_body=True)
+        is_large_transfer = path in {"/update/apply", "/backup/receive", "/backup/restore"}
+        ok, raw_body = self._authenticate(
+            "POST",
+            path,
+            read_body=True,
+            max_body_bytes=MAX_UPDATE_REQUEST_BYTES if is_large_transfer else MAX_REQUEST_BYTES,
+            body_deadline_sec=60.0 if is_large_transfer else 10.0,
+        )
         if not ok:
             return
         payload = self._parse_json_body(raw_body)
@@ -2072,6 +2128,184 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 payload, requester_ip=str(self.client_address[0])
             )
             self._send_json(status, body)
+        elif path == "/update/apply":
+            if self.server.state._shutting_down:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "node_shutting_down"})
+                return
+            with self.server.state._update_lock:
+                try:
+                    res = verify_and_apply_update_manifest(
+                        payload,
+                        node_token=self.server.state.auth_token,
+                        repo_root=self.server.state._repo_root,
+                        state_dir=self.server.state.supervisor.state_dir,
+                        replay_cache=self.server.state._update_replay_cache,
+                    )
+                    self.server.state._code_version = str(res.get("version") or "")
+                    self.server.state._code_sha = str(res.get("commit_sha") or "")
+                    res["node_id"] = self.server.state.node_id
+                    self._send_json(HTTPStatus.OK, res)
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except OSError as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+        elif path == "/update/reload":
+            if self.server.state._shutting_down:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "node_shutting_down"})
+                return
+            with self.server.state._update_lock:
+                rec = self.server.state.supervisor.reconcile_from_disk()
+                handler_info: dict[str, Any] = {}
+                if self.server.state.reload_handler is not None:
+                    try:
+                        extra = self.server.state.reload_handler()
+                        if isinstance(extra, dict):
+                            handler_info = extra
+                    except Exception as exc:
+                        self._send_json(
+                            HTTPStatus.INTERNAL_SERVER_ERROR,
+                            {"ok": False, "reloaded": False, "error": f"Worker reload hook failed: {exc}"},
+                        )
+                        return
+                out = {
+                    "ok": True,
+                    "reloaded": True,
+                    "node_id": self.server.state.node_id,
+                    "code_version": self.server.state._code_version,
+                    "code_sha": self.server.state._code_sha,
+                    "services": rec.get("services", []),
+                }
+                out.update(handler_info)
+                self._send_json(HTTPStatus.OK, out)
+        elif path == "/backup/probe":
+            raw_p = str(payload.get("path") or DEFAULT_WORKER_BACKUP_DIR)
+            min_mb = int(payload.get("min_free_mb") or 256)
+            tier_val = int(payload.get("tier") or 0)
+            if tier_val == 0 and is_ubuntu_touch_os(detect_os_environment()):
+                tier_val = 3
+            res = probe_backup_location(
+                raw_p,
+                role="worker",
+                tier=tier_val,
+                min_free_mb=min_mb,
+                repo_root=self.server.state._repo_root,
+                home_dir=self.server.state._home_dir,
+                extra_allowed_roots=self.server.state.extra_backup_roots,
+            )
+            res["node_id"] = self.server.state.node_id
+            self._send_json(HTTPStatus.OK, res)
+        elif path == "/backup/snapshot":
+            try:
+                snap_id = str(payload.get("snapshot_id") or "")
+                store_local = bool(payload.get("store_local", True))
+                tier_val = int(payload.get("tier") or 0)
+                if tier_val == 0 and is_ubuntu_touch_os(detect_os_environment()):
+                    tier_val = 3
+                bdir: Path | None = None
+                if store_local:
+                    bdir = validate_backup_path(
+                        str(payload.get("backup_dir") or DEFAULT_WORKER_BACKUP_DIR),
+                        role="worker",
+                        tier=tier_val,
+                        repo_root=self.server.state._repo_root,
+                        home_dir=self.server.state._home_dir,
+                        extra_allowed_roots=self.server.state.extra_backup_roots,
+                    )
+                res = create_worker_state_snapshot(
+                    snapshot_id=snap_id,
+                    node_id=self.server.state.node_id,
+                    supervisor=self.server.state.supervisor,
+                    backup_dir=bdir,
+                    from_ref=str(payload.get("from_ref") or ""),
+                    to_ref=str(payload.get("to_ref") or ""),
+                    backup_app_data=bool(payload.get("backup_app_data", True)),
+                    max_app_backup_mb=int(payload.get("max_app_backup_mb") or 256),
+                    min_free_disk_mb=int(payload.get("min_free_disk_mb") or 256),
+                    keep_backups=int(payload.get("keep_backups") or 7),
+                    store_local=store_local,
+                    return_archive_b64=bool(payload.get("return_archive_b64", False)),
+                    app_filter=str(payload.get("app_filter") or ""),
+                )
+                res["ok"] = True
+                res["node_id"] = self.server.state.node_id
+                self._send_json(HTTPStatus.OK, res)
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except OSError as exc:
+                self._send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"ok": False, "error": str(exc)})
+        elif path == "/backup/receive":
+            try:
+                tier_val = int(payload.get("tier") or 0)
+                if tier_val == 0 and is_ubuntu_touch_os(detect_os_environment()):
+                    tier_val = 3
+                bdir = validate_backup_path(
+                    str(payload.get("backup_dir") or DEFAULT_WORKER_BACKUP_DIR),
+                    role="worker",
+                    tier=tier_val,
+                    repo_root=self.server.state._repo_root,
+                    home_dir=self.server.state._home_dir,
+                    extra_allowed_roots=self.server.state.extra_backup_roots,
+                )
+                res = store_received_backup_archive(
+                    filename=str(payload.get("filename") or ""),
+                    archive_b64=str(payload.get("archive_b64") or ""),
+                    backup_dir=bdir,
+                    min_free_disk_mb=int(payload.get("min_free_disk_mb") or 256),
+                    keep_backups=int(payload.get("keep_backups") or 7),
+                )
+                res["node_id"] = self.server.state.node_id
+                self._send_json(HTTPStatus.OK, res)
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"stored": False, "error": str(exc)})
+            except OSError as exc:
+                self._send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"stored": False, "error": str(exc)})
+        elif path == "/backup/restore":
+            try:
+                restore_app_data = bool(payload.get("restore_app_data", True))
+                arc_b64 = payload.get("archive_b64")
+                arc_path_str = str(payload.get("archive_path") or "").strip()
+                if isinstance(arc_b64, str) and arc_b64:
+                    raw = base64.b64decode(arc_b64.encode("ascii"), validate=True)
+                    if len(raw) > MAX_REMOTE_ARCHIVE_BYTES:
+                        raise ValueError("Restore archive exceeds maximum transfer size")
+                    with tempfile.TemporaryDirectory(prefix="pc-wrest-") as td:
+                        tmp_arc = Path(td) / "restore.tar.gz"
+                        tmp_arc.write_bytes(raw)
+                        res = restore_worker_state_snapshot(
+                            tmp_arc,
+                            supervisor=self.server.state.supervisor,
+                            restore_app_data=restore_app_data,
+                        )
+                elif arc_path_str:
+                    cand = Path(arc_path_str).expanduser()
+                    if cand.is_symlink() or not cand.is_file() or not cand.name.endswith(".tar.gz"):
+                        raise ValueError(f"Invalid worker snapshot archive path: {arc_path_str!r}")
+                    tier_val = int(payload.get("tier") or 0)
+                    if tier_val == 0 and is_ubuntu_touch_os(detect_os_environment()):
+                        tier_val = 3
+                    validate_backup_path(
+                        str(cand.parent),
+                        role="worker",
+                        tier=tier_val,
+                        repo_root=self.server.state._repo_root,
+                        home_dir=self.server.state._home_dir,
+                        extra_allowed_roots=self.server.state.extra_backup_roots,
+                    )
+                    res = restore_worker_state_snapshot(
+                        cand.resolve(),
+                        supervisor=self.server.state.supervisor,
+                        restore_app_data=restore_app_data,
+                    )
+                else:
+                    raise ValueError("Provide either 'archive_b64' or 'archive_path' for backup restore")
+                res["node_id"] = self.server.state.node_id
+                self._send_json(HTTPStatus.OK, res)
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"restored": False, "error": str(exc)})
+            except OSError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"restored": False, "error": str(exc)})
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 

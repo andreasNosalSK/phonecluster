@@ -107,8 +107,12 @@ print(digest.hexdigest())'
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   SYNC_ARCHIVE="$(mktemp "${TMPDIR:-/tmp}/phonecluster-sync.XXXXXX")"
   trap 'rm -f -- "${SYNC_ARCHIVE}"' EXIT
+  APPS_TAR_ARGS=()
+  if [[ -d "${REPO_ROOT}/apps" ]]; then
+    APPS_TAR_ARGS=(--exclude='apps/custom' --exclude='apps/custom/*' apps)
+  fi
   tar --exclude='__pycache__' --exclude='*.pyc' -cf "${SYNC_ARCHIVE}" -C "${MODULE_ROOT}" phonecluster \
-    -C "${REPO_ROOT}" phonecluster_cli.py scripts examples
+    -C "${REPO_ROOT}" phonecluster_cli.py scripts examples "${APPS_TAR_ARGS[@]}"
   ARCHIVE_SHA="$(python3 -c "${ARCHIVE_HASH_CODE}" "${SYNC_ARCHIVE}")"
 fi
 
@@ -152,6 +156,9 @@ with tarfile.open(archive, "r") as tf:
         p = pathlib.PurePosixPath(m.name)
         if p.is_absolute() or ".." in p.parts:
             raise SystemExit(f"Unsafe tar member path rejected: {m.name}")
+        norm = p.as_posix().lstrip("./")
+        if norm == "apps/custom" or norm.startswith("apps/custom/") or norm == "config" or norm.startswith("config/"):
+            raise SystemExit(f"Protected user state path rejected in sync archive: {m.name}")
         cur = dest
         for part in p.parts:
             cur = cur / part
@@ -263,6 +270,7 @@ else:
                 s.close()
         except OSError:
             pass
+    # Master-only sections (auto_update, gateway, ingress, other nodes' tokens) are intentionally excluded
     out = {
         "cluster_name": cfg.get("cluster_name", "phonecluster"),
         "auth_token": tok,

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .apps import MAX_PROFILE_BYTES
+from .autoupdate import AutoUpdateEngine
 from .auth import (
     AuthRateLimiter,
     _is_webhook_ip_disallowed,
@@ -36,6 +37,7 @@ from .auth import (
 )
 from .bundled import bundled_script
 from .config import (
+    DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
     DEFAULT_WORKER_PORT,
     ConfigConflictError,
@@ -1253,6 +1255,150 @@ pc usb-hub verify</pre>
           <div id="doctor-list" aria-live="polite" class="hint">Click "Run Doctor Now" to inspect SSH, Termux:API, thermal, and battery safety.</div>
         </div>
       </div>
+
+      <div id="autoupdate-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div>
+            <h2 style="margin:0;">4. Zero-Trust Auto-Update &amp; Profile Backup Vault</h2>
+            <p class="hint" style="margin:2px 0 0;">Opt-in, signed-tag canary updates with automatic pre-update snapshots across <strong>Master</strong>, <strong>Worker / Slave</strong>, <strong>Both</strong>, or a <strong>Storage Node</strong> — active apps (<code class="mono">homestack</code>, <code class="mono">apps/custom/</code>, volumes, TLS keys) are never deleted or overwritten.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <span id="au-mode-pill" class="pill neutral">DISABLED</span>
+            <button class="small" onclick="loadAutoUpdateSection()">Refresh Vault</button>
+          </div>
+        </div>
+
+        <div id="au-auth-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Mutating Auto-Update &amp; Backup Controls Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> (or enable <code class="mono">dashboard_require_auth</code> in Tab 5 → Hardening) to modify auto-update settings, run updates, create snapshots, or restore backups from the Web UI. Read-only status and path probing remain available.</div>
+        </div>
+
+        <div id="au-status-chips" class="chips" style="margin-bottom:10px;"></div>
+
+        <h3 style="margin:8px 0 6px;">Zero-Trust Canary Policy</h3>
+        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
+          <div class="field">
+            <label for="au-enabled">Unattended Auto-Updates</label>
+            <select id="au-enabled">
+              <option value="false">OFF — Manual Only (Default)</option>
+              <option value="true">ON — Signed Semver Tags Only (vX.Y.Z)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-schedule">Schedule</label>
+            <select id="au-schedule">
+              <option value="daily">Daily</option>
+              <option value="hourly">Hourly</option>
+              <option value="weekly">Weekly</option>
+              <option value="manual">Manual Only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-window">Maintenance Window (<code class="mono">HH:MM-HH:MM</code>)</label>
+            <input id="au-window" placeholder="02:00-05:00 (blank = anytime)" />
+          </div>
+          <div class="field">
+            <label for="au-canary-node">Canary Worker Node</label>
+            <select id="au-canary-node">
+              <option value="">Auto (First Online Pinned Worker)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-signers-file">OpenSSH <code class="mono">allowed_signers</code> File (outside repo)</label>
+            <input id="au-signers-file" placeholder="/etc/phonecluster/allowed_signers (blank = GPG)" />
+          </div>
+          <div class="field">
+            <label for="au-health-timeout">Worker Health Timeout (sec)</label>
+            <input id="au-health-timeout" type="number" min="10" max="600" value="45" />
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-signed-tags" type="checkbox" checked style="width:auto; padding:0;" /> Require cryptographic tag signatures (Zero-Trust)
+          </label>
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-defer-jobs" type="checkbox" checked style="width:auto; padding:0;" /> Defer if active cluster jobs are running
+          </label>
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-verify-profiles" type="checkbox" checked style="width:auto; padding:0;" /> Verify running profiles (<code class="mono">/services</code>) after reload
+          </label>
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-rollback-fail" type="checkbox" checked style="width:auto; padding:0;" /> Auto-rollback Master &amp; Workers on canary failure
+          </label>
+        </div>
+
+        <h3 style="margin:12px 0 6px;">Profile Backup Save Location (Master / Worker / Both / Storage Node)</h3>
+        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
+          <div class="field">
+            <label for="au-backup-target">Profile Save Location</label>
+            <select id="au-backup-target" onchange="onAuBackupTargetChange()">
+              <option value="both">Both Master &amp; Workers (Recommended)</option>
+              <option value="master">Master Only (Centralized)</option>
+              <option value="worker">Worker / Slave Local Storage Only</option>
+              <option value="storage_node">Dedicated Storage Node</option>
+            </select>
+          </div>
+          <div id="au-master-dir-wrap" class="field">
+            <label for="au-master-dir">Master Backup Directory</label>
+            <input id="au-master-dir" placeholder="~/.phonecluster/backups" />
+          </div>
+          <div id="au-worker-dir-wrap" class="field">
+            <label for="au-worker-dir">Worker / Slave Backup Directory</label>
+            <input id="au-worker-dir" placeholder="~/.phonecluster/backups" />
+          </div>
+          <div id="au-storage-node-wrap" class="field" style="display:none;">
+            <label for="au-storage-node">Dedicated Storage Node</label>
+            <select id="au-storage-node">
+              <option value="">Select storage worker...</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-probe-node">Worker for Path Probe (optional)</label>
+            <select id="au-probe-node">
+              <option value="">Master Host (Local)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-keep-backups">Keep Last N Snapshots</label>
+            <input id="au-keep-backups" type="number" min="1" max="100" value="7" />
+          </div>
+          <div class="field">
+            <label for="au-min-disk-mb">Min Free Disk Space (MB)</label>
+            <input id="au-min-disk-mb" type="number" min="32" max="102400" value="256" />
+          </div>
+          <div class="field">
+            <label for="au-max-app-mb">Max App Data Per Backup (MB)</label>
+            <input id="au-max-app-mb" type="number" min="1" max="16384" value="256" />
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:8px;">
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-backup-appdata" type="checkbox" checked style="width:auto; padding:0;" /> Include persistent app data volumes (<code class="mono">docker-data</code> / service configs)
+          </label>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-au-probe-master" class="small" onclick="probeAuBackupPath('master')">Test Master Path &amp; Free Space</button>
+          <button id="btn-au-probe-worker" class="small" onclick="probeAuBackupPath('worker')">Test Worker Path &amp; Free Space</button>
+        </div>
+        <div id="au-probe-feedback" class="check-item" style="display:none; margin-bottom:10px;" aria-live="polite"></div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-au-save" class="primary small" onclick="saveAutoUpdateConfig()">Save Auto-Update &amp; Backup Settings</button>
+          <button id="btn-au-snapshot" class="small" onclick="createProfileSnapshotNow()">Create Profile Snapshot Now</button>
+          <button id="btn-au-dryrun" class="small" onclick="runAutoUpdateUi(true)">Check / Dry-Run Update</button>
+          <button id="btn-au-run" class="small" onclick="runAutoUpdateUi(false)">Run Canary Update Now</button>
+          <button id="btn-au-rollback" class="small danger" onclick="rollbackAutoUpdateUi()">Rollback Previous Version</button>
+          <span id="au-unsaved-pill" class="pill warn" style="display:none">Unsaved edits</span>
+        </div>
+
+        <div id="au-run-output" class="check-item" style="display:none; margin-bottom:10px;" aria-live="polite"></div>
+        <div id="au-alerts-box" style="margin-bottom:10px;"></div>
+
+        <h3 style="margin:10px 0 6px;">Recorded Profile Vault Snapshots</h3>
+        <div id="au-snapshots-table" class="hint">Unlock with Master token to inspect Auto-Update status and Profile Backup Vault snapshots.</div>
+      </div>
     </section>
 
     <!-- TAB 5: NETWORK & PI GUARD (MASTER/WORKER HARDENING, ADGUARD HOME, WATCHGUARD PROXY) -->
@@ -1581,7 +1727,10 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
           <h2 style="margin:0;">2. Deployed Supervised Services &amp; Rolling Logs</h2>
-          <button class="small" onclick="loadDeployedServices()">Refresh Services</button>
+          <div class="row" style="margin:0;">
+            <button class="small" onclick="openAutoUpdateVaultTab()">Backup Vault &amp; Auto-Update →</button>
+            <button class="small" onclick="loadDeployedServices()">Refresh Services</button>
+          </div>
         </div>
         <p class="hint" style="margin-top:0;">Supervised daemons auto-restart with exponential backoff, persist across reboots, and auto-pause heavy (<code class="mono">thermal_pausable</code>) workloads when a phone exceeds its thermal pause limit.</p>
         <div id="apps-deployed-table" class="hint" style="margin-bottom:10px;">Unlock with Master token to inspect and manage supervised services.</div>
@@ -1668,6 +1817,8 @@ let lastGwEvents = [];
 let gwFormDirty = false;
 let hardFormDirty = false;
 let trFormDirty = false;
+let auFormDirty = false;
+let auAuthLockout = false;
 const inFlightActions = new Set();
 const MAX_UPLOAD_BYTES = 1024 * 1024;
 const MAX_TERM_DOM_ENTRIES = 150;
@@ -2018,6 +2169,14 @@ function scrubSensitiveDom(scrubFleet) {
   if (ingTbl) ingTbl.innerHTML = '<p class="hint">Unlock with your Master token to manage Master Ingress routes.</p>';
   const thTbl = document.getElementById('thermal-nodes-table');
   if (thTbl) thTbl.innerHTML = '<p class="hint">Unlock with your Master token to configure per-phone thermal limits.</p>';
+  const auSnaps = document.getElementById('au-snapshots-table');
+  if (auSnaps) auSnaps.innerHTML = '<p class="hint">Unlock with Master token to inspect Auto-Update status and Profile Backup Vault snapshots.</p>';
+  const auAlerts = document.getElementById('au-alerts-box');
+  if (auAlerts) auAlerts.innerHTML = '';
+  const auRunOut = document.getElementById('au-run-output');
+  if (auRunOut) { auRunOut.innerHTML = ''; auRunOut.style.display = 'none'; }
+  const auProbe = document.getElementById('au-probe-feedback');
+  if (auProbe) { auProbe.innerHTML = ''; auProbe.style.display = 'none'; }
 
   closeNodeTierEditor();
   lastDoctorChecks = [];
@@ -2224,6 +2383,18 @@ function initPreferences() {
       el.addEventListener('change', markTrDirty);
     }
   }
+  for (const id of ['au-enabled', 'au-schedule', 'au-window', 'au-canary-node', 'au-signers-file', 'au-health-timeout', 'au-signed-tags', 'au-defer-jobs', 'au-verify-profiles', 'au-rollback-fail', 'au-backup-target', 'au-master-dir', 'au-worker-dir', 'au-storage-node', 'au-keep-backups', 'au-min-disk-mb', 'au-max-app-mb', 'au-backup-appdata']) {
+    const el = document.getElementById(id);
+    if (el) {
+      const markAuDirty = () => {
+        auFormDirty = true;
+        const p = document.getElementById('au-unsaved-pill');
+        if (p) p.style.display = 'inline-flex';
+      };
+      el.addEventListener('input', markAuDirty);
+      el.addEventListener('change', markAuDirty);
+    }
+  }
 
   // Terminal keyboard shortcuts (Enter, Up/Down history preserving draft, Ctrl+L clear, Ctrl+C cancel)
   const termInp = document.getElementById('term-input');
@@ -2341,6 +2512,7 @@ function selectTab(name) {
     if (getToken()) {
       loadSafetySettings();
       loadThermalControls();
+      loadAutoUpdateSection();
       pollPairingStatus();
       const usbCard = document.getElementById('setup-usb-card');
       if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -6076,6 +6248,296 @@ async function unexposeIngressPort(listenPort, proto) {
   });
 }
 
+/* ---------------- Zero-Trust Auto-Update & Profile Backup Vault ---------------- */
+
+function openAutoUpdateVaultTab() {
+  selectTab('setup');
+  const card = document.getElementById('autoupdate-card');
+  if (card && typeof card.scrollIntoView === 'function') {
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function onAuBackupTargetChange() {
+  const mode = document.getElementById('au-backup-target')?.value || 'both';
+  const mWrap = document.getElementById('au-master-dir-wrap');
+  const wWrap = document.getElementById('au-worker-dir-wrap');
+  const sWrap = document.getElementById('au-storage-node-wrap');
+  if (mWrap) mWrap.style.display = '';
+  if (wWrap) wWrap.style.display = (mode === 'master') ? 'none' : '';
+  if (sWrap) sWrap.style.display = (mode === 'storage_node') ? '' : 'none';
+}
+
+function _populateAuWorkerSelects(workers, cfg) {
+  const list = Array.isArray(workers) ? workers : [];
+  const canarySel = document.getElementById('au-canary-node');
+  const storageSel = document.getElementById('au-storage-node');
+  const probeSel = document.getElementById('au-probe-node');
+  if (canarySel) {
+    const cur = (cfg && cfg.canary_node) ? cfg.canary_node : canarySel.value;
+    canarySel.innerHTML = '<option value="">Auto (First Online Pinned Worker)</option>'
+      + list.map(w => '<option value="' + esc(w.id) + '">' + esc(w.id) + ' (T' + esc(w.tier || 0) + (w.tls_pinned ? ' · TLS' : ' · unpinned') + ')</option>').join('');
+    canarySel.value = cur || '';
+  }
+  if (storageSel) {
+    const curS = (cfg && cfg.backup_storage_node) ? cfg.backup_storage_node : storageSel.value;
+    storageSel.innerHTML = '<option value="">Select storage worker...</option>'
+      + list.map(w => '<option value="' + esc(w.id) + '">' + esc(w.id) + ' (T' + esc(w.tier || 0) + ')</option>').join('');
+    storageSel.value = curS || '';
+  }
+  if (probeSel) {
+    const curP = probeSel.value;
+    probeSel.innerHTML = '<option value="">Master Host (Local)</option>'
+      + list.map(w => '<option value="' + esc(w.id) + '">Worker: ' + esc(w.id) + '</option>').join('');
+    if (curP && list.some(w => w.id === curP)) probeSel.value = curP;
+  }
+}
+
+async function loadAutoUpdateSection() {
+  if (!getToken()) return;
+  const tbl = document.getElementById('au-snapshots-table');
+  try {
+    const r = await apiFetch('/api/autoupdate/status', { timeoutMs: 10000 });
+    if (r.status === 401 || r.status === 429) {
+      const b = await readJsonSafe(r);
+      handleAuthFailure(r.status, b && b.retry_after_sec);
+      return;
+    }
+    const data = await readJsonSafe(r);
+    if (!r.ok || !data || data.error) {
+      if (tbl) tbl.innerHTML = '<p class="hint">Auto-Update status error: ' + esc((data && data.error) || ('HTTP ' + r.status)) + '</p>';
+      return;
+    }
+    auAuthLockout = !Boolean(data.dashboard_require_auth);
+    const lockBanner = document.getElementById('au-auth-lockout-banner');
+    if (lockBanner) lockBanner.classList.toggle('hidden', !auAuthLockout);
+
+    const cfg = data.config || {};
+    const st = data.state || {};
+    const pill = document.getElementById('au-mode-pill');
+    if (pill) {
+      pill.textContent = cfg.enabled ? ('ENABLED · ' + String(cfg.schedule || 'daily').toUpperCase()) : 'DISABLED (OPT-IN)';
+      pill.className = 'pill ' + (cfg.enabled ? 'ok' : 'neutral');
+    }
+
+    const chips = document.getElementById('au-status-chips');
+    if (chips) {
+      const lr = st.last_run || null;
+      chips.innerHTML = '<span class="pill neutral mono">Current: ' + esc(st.current_version || 'v0.1.0') + '</span>'
+        + '<span class="pill accent mono">Anti-Downgrade Floor: ' + esc(st.min_allowed_version || 'v0.1.0') + '</span>'
+        + '<span class="pill ' + (cfg.require_signed_tags ? 'ok' : 'warn') + '">' + (cfg.require_signed_tags ? '✓ Signed Tags Enforced' : '⚠ Unsigned Allowed') + '</span>'
+        + '<span class="pill neutral">Save Target: ' + esc(String(cfg.backup_target || 'both').toUpperCase()) + '</span>'
+        + '<span class="pill neutral">Snapshots: ' + esc(data.snapshots_count || 0) + '</span>'
+        + (lr ? '<span class="pill ' + (lr.ok ? 'ok' : 'bad') + '">Last Run: ' + esc(lr.status || '?') + '</span>' : '');
+    }
+
+    _populateAuWorkerSelects(data.workers || [], cfg);
+
+    if (!auFormDirty) {
+      const setV = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+      const setC = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+      setV('au-enabled', cfg.enabled ? 'true' : 'false');
+      setV('au-schedule', cfg.schedule || 'daily');
+      setV('au-window', cfg.maintenance_window || '');
+      setV('au-signers-file', cfg.allowed_signers_file || '');
+      setV('au-health-timeout', String(cfg.health_timeout_sec ?? 45));
+      setC('au-signed-tags', cfg.require_signed_tags !== false);
+      setC('au-defer-jobs', cfg.defer_if_active_jobs !== false);
+      setC('au-verify-profiles', cfg.verify_profiles_after_update !== false);
+      setC('au-rollback-fail', cfg.rollback_on_health_failure !== false);
+      setV('au-backup-target', cfg.backup_target || 'both');
+      setV('au-master-dir', cfg.master_backup_dir || '~/.phonecluster/backups');
+      setV('au-worker-dir', cfg.worker_backup_dir || '~/.phonecluster/backups');
+      setV('au-keep-backups', String(cfg.keep_backups ?? 7));
+      setV('au-min-disk-mb', String(cfg.min_free_disk_mb ?? 256));
+      setV('au-max-app-mb', String(cfg.max_app_backup_mb ?? 256));
+      setC('au-backup-appdata', cfg.backup_app_data !== false);
+      onAuBackupTargetChange();
+    }
+
+    // Render alerts & blocked refs
+    const alertsBox = document.getElementById('au-alerts-box');
+    if (alertsBox) {
+      const blocked = Array.isArray(st.blocked_refs) ? st.blocked_refs : [];
+      const alerts = Array.isArray(st.alerts) ? st.alerts.slice(-5).reverse() : [];
+      let html = '';
+      if (blocked.length) {
+        html += '<div class="check-item" style="border-color:var(--warn); margin-bottom:6px;"><strong>Blocked Release Tags (skipped after rollback):</strong> '
+          + blocked.map(ref => '<span class="pill bad mono">' + esc(ref) + '</span> <button class="small ghost" onclick="unblockAuRef(' + jsArg(ref) + ')">Unblock</button>').join(' ')
+          + '</div>';
+      }
+      if (alerts.length) {
+        html += '<div class="check-item" style="border-color:var(--bad);"><strong>Recent Auto-Update Security &amp; Rollback Alerts:</strong><ul style="margin:6px 0 0 18px;">'
+          + alerts.map(a => '<li><span class="pill bad">' + esc(a.kind) + '</span> ' + esc(a.message) + '</li>').join('')
+          + '</ul></div>';
+      }
+      alertsBox.innerHTML = html;
+    }
+
+    await loadAutoUpdateBackups();
+  } catch (e) {
+    if (tbl) tbl.innerHTML = '<p class="hint">Auto-Update error: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
+  }
+}
+
+async function loadAutoUpdateBackups() {
+  const tbl = document.getElementById('au-snapshots-table');
+  if (!tbl || !getToken()) return;
+  try {
+    const r = await apiFetch('/api/autoupdate/backups', { timeoutMs: 10000 });
+    const d = await readJsonSafe(r);
+    if (!r.ok || !d) {
+      tbl.innerHTML = '<p class="hint">Snapshots error: ' + esc((d && d.error) || ('HTTP ' + r.status)) + '</p>';
+      return;
+    }
+    const snaps = Array.isArray(d.snapshots) ? d.snapshots : [];
+    if (!snaps.length) {
+      tbl.innerHTML = '<p class="hint">No Profile Vault snapshots recorded yet. Click "Create Profile Snapshot Now" or run a canary update.</p>';
+      return;
+    }
+    tbl.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr>'
+      + '<th>Snapshot ID</th><th>Save Target</th><th>Refs</th><th>Running Profiles</th><th>Stored Copies</th><th>Action</th>'
+      + '</tr></thead><tbody>'
+      + snaps.map(s => {
+          const profs = Array.isArray(s.running_profiles) && s.running_profiles.length ? s.running_profiles.join(', ') : '-';
+          const locs = Array.isArray(s.locations) ? s.locations : [];
+          const locsShort = locs.map(l => '<div class="mono" style="font-size:0.78rem;">' + esc(l) + '</div>').join('');
+          return '<tr>'
+            + '<td class="mono"><strong>' + esc(s.snapshot_id) + '</strong></td>'
+            + '<td><span class="pill accent">' + esc(s.backup_target || 'both') + '</span></td>'
+            + '<td class="mono">' + esc((s.from_ref || '-') + ' → ' + (s.to_ref || '-')) + '</td>'
+            + '<td class="mono">' + esc(profs) + '</td>'
+            + '<td>' + (locsShort || '<span class="hint">-</span>') + '</td>'
+            + '<td><button class="small" onclick="restoreAuSnapshot(' + jsArg(s.snapshot_id) + ')">Restore</button></td>'
+            + '</tr>';
+        }).join('')
+      + '</tbody></table></div>';
+  } catch (e) {
+    tbl.innerHTML = '<p class="hint">Snapshots error: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
+  }
+}
+
+async function probeAuBackupPath(role) {
+  const box = document.getElementById('au-probe-feedback');
+  const rawPath = role === 'worker'
+    ? (document.getElementById('au-worker-dir')?.value || '').trim()
+    : (document.getElementById('au-master-dir')?.value || '').trim();
+  const nodeId = role === 'worker' ? (document.getElementById('au-probe-node')?.value || '').trim() : '';
+  const btnId = role === 'worker' ? 'btn-au-probe-worker' : 'btn-au-probe-master';
+  await withBusyAction('au-probe:' + role, btnId, 'Probing...', async () => {
+    const data = await authPost('/api/autoupdate/probe-path', {
+      path: rawPath,
+      role: (role === 'worker' && nodeId) ? 'worker' : 'master',
+      node_id: nodeId,
+    });
+    if (!box) return;
+    box.style.display = 'block';
+    if (data && data.valid) {
+      box.style.borderColor = 'var(--ok)';
+      box.innerHTML = '<span class="pill ok">✓ VALID PATH</span> <code class="mono">' + esc(data.resolved_path || rawPath) + '</code>'
+        + ' · Free: <strong class="mono">' + esc(data.free_mb) + ' MB</strong> / ' + esc(data.total_mb) + ' MB'
+        + ' · Writable: <strong>' + (data.writable ? 'YES' : 'NO') + '</strong>'
+        + (data.warning ? '<div class="hint" style="margin-top:4px; color:var(--warn);">⚠ ' + esc(data.warning) + '</div>' : '');
+      showToast('Backup path validated (' + data.free_mb + ' MB free).', 'ok');
+    } else {
+      box.style.borderColor = 'var(--bad)';
+      box.innerHTML = '<span class="pill bad">✕ BLOCKED / INVALID</span> <span>' + esc((data && data.error) || 'Path rejected by safety validator') + '</span>';
+      showToast('Path validation failed: ' + ((data && data.error) || 'invalid path'), 'bad');
+    }
+  });
+}
+
+async function saveAutoUpdateConfig() {
+  await withBusyAction('au-save', 'btn-au-save', 'Saving...', async () => {
+    const payload = {
+      enabled: document.getElementById('au-enabled')?.value === 'true',
+      schedule: document.getElementById('au-schedule')?.value || 'daily',
+      maintenance_window: (document.getElementById('au-window')?.value || '').trim(),
+      canary_node: document.getElementById('au-canary-node')?.value || '',
+      allowed_signers_file: (document.getElementById('au-signers-file')?.value || '').trim(),
+      health_timeout_sec: Number(document.getElementById('au-health-timeout')?.value || 45),
+      require_signed_tags: Boolean(document.getElementById('au-signed-tags')?.checked),
+      defer_if_active_jobs: Boolean(document.getElementById('au-defer-jobs')?.checked),
+      verify_profiles_after_update: Boolean(document.getElementById('au-verify-profiles')?.checked),
+      rollback_on_health_failure: Boolean(document.getElementById('au-rollback-fail')?.checked),
+      backup_target: document.getElementById('au-backup-target')?.value || 'both',
+      master_backup_dir: (document.getElementById('au-master-dir')?.value || '').trim(),
+      worker_backup_dir: (document.getElementById('au-worker-dir')?.value || '').trim(),
+      backup_storage_node: document.getElementById('au-storage-node')?.value || '',
+      keep_backups: Number(document.getElementById('au-keep-backups')?.value || 7),
+      min_free_disk_mb: Number(document.getElementById('au-min-disk-mb')?.value || 256),
+      max_app_backup_mb: Number(document.getElementById('au-max-app-mb')?.value || 256),
+      backup_app_data: Boolean(document.getElementById('au-backup-appdata')?.checked),
+    };
+    const data = await authPost('/api/autoupdate/config', payload);
+    if (data.error) { showToast('Save failed: ' + data.error, 'bad'); return; }
+    auFormDirty = false;
+    const p = document.getElementById('au-unsaved-pill');
+    if (p) p.style.display = 'none';
+    showToast('Saved Zero-Trust Auto-Update & Profile Vault settings!', 'ok');
+    loadAutoUpdateSection();
+  });
+}
+
+async function createProfileSnapshotNow() {
+  await withBusyAction('au-snapshot', 'btn-au-snapshot', 'Snapshotting...', async () => {
+    const data = await authPost('/api/autoupdate/backup', {});
+    if (data.error) { showToast('Snapshot failed: ' + data.error, 'bad'); return; }
+    showToast('Created Profile Vault snapshot ' + (data.snapshot_id || '') + '!', 'ok');
+    loadAutoUpdateSection();
+  });
+}
+
+async function runAutoUpdateUi(dryRun) {
+  if (!dryRun && !confirmAction('Run Zero-Trust Canary Auto-Update now? A pre-update Profile Vault snapshot will be taken first.')) return;
+  const btnId = dryRun ? 'btn-au-dryrun' : 'btn-au-run';
+  await withBusyAction('au-run:' + (dryRun ? 'dry' : 'live'), btnId, dryRun ? 'Checking...' : 'Updating...', async () => {
+    const data = await authPost('/api/autoupdate/run', { trigger: 'manual', dry_run: Boolean(dryRun) });
+    const outBox = document.getElementById('au-run-output');
+    if (outBox) {
+      outBox.style.display = 'block';
+      outBox.style.borderColor = (data && data.ok) ? 'var(--ok)' : 'var(--bad)';
+      outBox.innerHTML = '<span class="pill ' + ((data && data.ok) ? 'ok' : 'bad') + '">' + esc((data && data.status) || 'ERROR') + '</span> '
+        + '<span>' + esc((data && (data.message || data.error)) || 'Done') + '</span>';
+    }
+    if (data.error || !data.ok) {
+      showToast('Update: ' + ((data && (data.message || data.error)) || 'failed'), 'bad');
+    } else {
+      showToast(data.message || ('Status: ' + data.status), 'ok');
+    }
+    loadAutoUpdateSection();
+  });
+}
+
+async function rollbackAutoUpdateUi() {
+  if (!confirmAction('Roll back Master and online Workers to the previous version?')) return;
+  await withBusyAction('au-rollback', 'btn-au-rollback', 'Rolling back...', async () => {
+    const data = await authPost('/api/autoupdate/rollback', {});
+    if (data.error || !data.ok) { showToast('Rollback failed: ' + (data.error || data.message || 'unknown'), 'bad'); return; }
+    showToast('Rolled back to ' + (data.to_ref || 'previous version') + '!', 'warn');
+    loadAutoUpdateSection();
+  });
+}
+
+async function restoreAuSnapshot(snapshotId) {
+  if (!confirmAction('Restore Master configs and Worker running profiles from snapshot "' + snapshotId + '"?')) return;
+  await withBusyAction('au-restore:' + snapshotId, null, '', async () => {
+    const data = await authPost('/api/autoupdate/restore', { snapshot_id: snapshotId, source: 'auto' });
+    if (data.error || !data.ok) { showToast('Restore failed: ' + (data.error || 'partial failure'), 'bad'); return; }
+    showToast('Restored profile snapshot ' + snapshotId + '!', 'ok');
+    loadAutoUpdateSection();
+  });
+}
+
+async function unblockAuRef(ref) {
+  await withBusyAction('au-unblock:' + ref, null, '', async () => {
+    const data = await authPost('/api/autoupdate/unblock', { ref });
+    if (data.error) { showToast('Unblock failed: ' + data.error, 'bad'); return; }
+    showToast('Unblocked release tag ' + ref + '.', 'ok');
+    loadAutoUpdateSection();
+  });
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
@@ -6084,6 +6546,7 @@ function refreshAll() {
   if (document.getElementById('panel-setup').classList.contains('active') && getToken()) {
     loadSafetySettings();
     loadThermalControls();
+    loadAutoUpdateSection();
     pollPairingStatus();
     const usbCard = document.getElementById('setup-usb-card');
     if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -6168,6 +6631,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         )
         if enable_ingress:
             self.ingress_manager.start_configured_routes()
+        self.autoupdate_engine = AutoUpdateEngine(
+            controller,
+            config_path=config_path or DEFAULT_CONFIG_PATH,
+        )
 
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
@@ -6575,6 +7042,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return self._require_auth()
         return True
 
+    def _require_strict_dashboard_auth_lock(self) -> bool:
+        """Enforce HTTP 403 lockout on sensitive mutating routes unless `--require-auth` is enabled."""
+        if not self.server.controller.config.dashboard_require_auth:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "error": (
+                        "forbidden: auto-update and backup mutations require starting the dashboard "
+                        "with --require-auth (dashboard_require_auth=true)"
+                    )
+                },
+            )
+            return False
+        return True
+
     def _check_host(self) -> bool:
         """Defend against browser DNS rebinding & duplicate-Host smuggling."""
         with self.server.controller.config_lock:
@@ -6630,6 +7112,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if path in {"/", "/index.html"}:
             self._send(HTTPStatus.OK, "text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8"))
             return
+        if path == "/favicon.ico":
+            self._send(HTTPStatus.NO_CONTENT, "image/x-icon", b"")
+            return
         if path.startswith("/api/") and not self._check_same_origin(allow_direct_nav=True):
             return
         if path == "/api/pair/hello":
@@ -6669,11 +7154,25 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/logs",
             "/api/ingress",
             "/api/thermal",
+            "/api/autoupdate/status",
+            "/api/autoupdate/backups",
         }:
             # Always require Master auth for active local/LAN scans, audit logs, apps, ingress & thermal controls
             if not self._require_auth():
                 return
-            if path == "/api/gateway/status":
+            if path == "/api/autoupdate/status":
+                st = self.server.autoupdate_engine.status()
+                st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
+                self._send_json(HTTPStatus.OK, st)
+            elif path == "/api/autoupdate/backups":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "snapshots": self.server.autoupdate_engine.vault.list_snapshots(),
+                        "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
+                    },
+                )
+            elif path == "/api/gateway/status":
                 self._send_json(HTTPStatus.OK, self.server.gateway_manager.status())
             elif path == "/api/gateway/presets":
                 with self.server.controller.config_lock:
@@ -6965,6 +7464,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/transport/probe",
             "/api/transport/failover",
             "/api/config/reload",
+            "/api/autoupdate/probe-path",
+            "/api/autoupdate/config",
+            "/api/autoupdate/run",
+            "/api/autoupdate/rollback",
+            "/api/autoupdate/backup",
+            "/api/autoupdate/restore",
+            "/api/autoupdate/unblock",
         }
         if path not in valid_paths:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -8726,6 +9232,138 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             self.server.invalidate_live()
             self._send_json(HTTPStatus.OK, {"removed": True, "listen_port": listen_port, "proto": proto})
+
+        elif path == "/api/autoupdate/probe-path":
+            raw_p = body.get("path")
+            if not isinstance(raw_p, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"valid": False, "error": "path must be a string"})
+                return
+            role = str(body.get("role") or "master").strip().lower()
+            if role not in {"master", "worker"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"valid": False, "error": "role must be 'master' or 'worker'"})
+                return
+            node_id = str(body.get("node_id") or "").strip()
+            try:
+                res = self.server.autoupdate_engine.vault.probe_location(raw_p, role=role, node_id=node_id)
+            except (KeyError, ValueError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"valid": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, res)
+
+        elif path == "/api/autoupdate/config":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            try:
+                saved = self.server.autoupdate_engine.update_config(body)
+            except ConfigConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"{exc} Click 'Reload Config from Disk' or restart the dashboard."})
+                return
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"saved": True, "auto_update": saved})
+
+        elif path == "/api/autoupdate/backup":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            app_name = str(body.get("app_name") or "").strip()
+            node_id = str(body.get("node_id") or "").strip()
+            try:
+                nodes_filter = None
+                if node_id:
+                    with ctrl.config_lock:
+                        nodes_filter = [ctrl.config.get_node(node_id)]
+                rec = self.server.autoupdate_engine.vault.create_pre_update_snapshot(
+                    from_ref="manual-backup",
+                    to_ref=app_name or "all-profiles",
+                    nodes=nodes_filter,
+                    app_filter=validate_app_name(app_name) if app_name else "",
+                )
+            except (KeyError, ValueError, OSError, RuntimeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, rec)
+
+        elif path == "/api/autoupdate/run":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            try:
+                dry_run = self._parse_bool_arg(body, "dry_run", False)
+                force = self._parse_bool_arg(body, "force", False)
+                skip_fetch = self._parse_bool_arg(body, "skip_fetch", False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            target_ref = str(body.get("ref") or "").strip()
+            try:
+                res = self.server.autoupdate_engine.run(
+                    trigger="api",
+                    target_ref=target_ref,
+                    dry_run=dry_run,
+                    force=force,
+                    skip_fetch=skip_fetch,
+                )
+            except (KeyError, ValueError, OSError, RuntimeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+
+        elif path == "/api/autoupdate/rollback":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            try:
+                restore_state = self._parse_bool_arg(body, "restore_state", False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            try:
+                res = self.server.autoupdate_engine.rollback(
+                    snapshot_id=str(body.get("snapshot_id") or "").strip(),
+                    to_ref=str(body.get("to_ref") or "").strip(),
+                    restore_state=restore_state,
+                )
+            except (KeyError, ValueError, OSError, RuntimeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+
+        elif path == "/api/autoupdate/restore":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            snap_id = str(body.get("snapshot_id") or "").strip()
+            source = str(body.get("source") or "auto").strip().lower()
+            if not snap_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing snapshot_id"})
+                return
+            try:
+                restore_master = self._parse_bool_arg(body, "restore_master", True)
+                restore_workers = self._parse_bool_arg(body, "restore_workers", True)
+                res = self.server.autoupdate_engine.vault.restore_snapshot(
+                    snap_id,
+                    source=source,
+                    restore_master=restore_master,
+                    restore_workers=restore_workers,
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except (ValueError, OSError, RuntimeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+
+        elif path == "/api/autoupdate/unblock":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            ref = str(body.get("ref") or "").strip()
+            if not ref:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing ref"})
+                return
+            res = self.server.autoupdate_engine.unblock_ref(ref)
+            self._send_json(HTTPStatus.OK, res)
 
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:

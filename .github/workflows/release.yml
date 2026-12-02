@@ -126,6 +126,18 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       TAG_EXISTS: ${{ needs.plan.outputs.tag_exists }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build Architecture:all .deb package and SHA256SUMS (zero CI signing keys)
+        run: |
+          set -euo pipefail
+          bash scripts/build_deb.sh
+          cat dist/SHA256SUMS
       - name: Create the tag and GitHub release
         run: |
           set -euo pipefail
@@ -136,7 +148,14 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/${TAG}/install.sh | PHONECLUSTER_REF=${TAG} bash
           \`\`\`
 
-          Update a phone that is already installed: \`pc update --ref ${TAG}\` (or \`pc update\` for the newest release).
+          Or install the Debian/Raspberry Pi package directly (verify against \`SHA256SUMS\`):
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          sudo apt install ./phonecluster_${VERSION}_all.deb
+          \`\`\`
+
+          Update a phone that is already installed: \`pc update --ref ${TAG}\` (or \`pc auto-update run\` for signed-tag canary updates).
 
           Commit: \`${GITHUB_SHA}\`
           EOF
@@ -147,4 +166,5 @@ jobs:
           else
             where=(--target "$GITHUB_SHA")
           fi
-          gh release create "$TAG" "${where[@]}" --title "PhoneCluster $VERSION" --notes "$notes" --generate-notes
+          gh release create "$TAG" "${where[@]}" --title "PhoneCluster $VERSION" --notes "$notes" --generate-notes \
+            "dist/phonecluster_${VERSION}_all.deb" "dist/SHA256SUMS"

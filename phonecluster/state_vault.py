@@ -1,0 +1,1683 @@
+"""Persistent Profile Vault, Code-vs-State Boundary & Configurable Safe Backup Storage.
+
+Guarantees that PhoneCluster updates, syncs, and rollbacks NEVER delete or overwrite
+active user profiles (`homestack`, `minecraft-paper`, `apps/custom/`, persistent data
+volumes, `services.json`, `thermal.json`, TLS keys, or Bearer tokens), while safely
+backing up Master + Worker profiles to the user's chosen destination:
+- `both` (default): Master backup dir + each Worker's local backup dir
+- `master`: centralized in Master's `master_backup_dir`
+- `worker`: stored locally on each Worker phone (+ lightweight Master config backup)
+- `storage_node`: streamed to a designated cluster storage node
+
+Zero pip dependencies — Python 3.9+ stdlib only.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import (
+    DEFAULT_MASTER_BACKUP_DIR,
+    DEFAULT_WORKER_BACKUP_DIR,
+    VALID_BACKUP_TARGETS,
+    validate_app_name,
+    validate_node_id,
+)
+
+# ---------------------------------------------------------------------------
+# Strict Code-vs-State Boundary
+# ---------------------------------------------------------------------------
+
+_CODE_ALLOWLIST_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^phonecluster/[A-Za-z0-9_]+\.py$"),
+    re.compile(r"^phonecluster_cli\.py$"),
+    re.compile(r"^scripts/[A-Za-z0-9._-]+\.sh$"),
+    re.compile(r"^scripts/apps/[A-Za-z0-9._-]+\.(?:py|sh)$"),
+    re.compile(r"^apps/[a-z0-9][a-z0-9_-]{0,47}\.json$"),
+)
+
+# Protected paths that updates, syncs, and rollbacks MUST NEVER delete, truncate, or overwrite.
+PROTECTED_MASTER_PATHS: tuple[str, ...] = (
+    "config/cluster.json",
+    "config/apps_state.json",
+    "config/ingress.json",
+    "apps/custom/",
+    ".phonecluster/",
+    "allowed_signers",
+)
+
+PROTECTED_WORKER_PATHS: tuple[str, ...] = (
+    "~/.phonecluster/services.json",
+    "~/.phonecluster/thermal.json",
+    "~/.phonecluster/logs/",
+    "~/.phonecluster/tls/",
+    "~/.phonecluster/backups/",
+    "apps/custom/",
+    "~/phonecluster/docker-data/",
+    "/srv/phonecluster/",
+)
+
+_PROTECTED_REL_PREFIXES: tuple[str, ...] = (
+    "config/",
+    "apps/custom/",
+    ".phonecluster/",
+    "docker-data/",
+    "backups/",
+    "logs/",
+    "tls/",
+    ".git/",
+)
+
+_PROTECTED_REL_NAMES = frozenset(
+    {
+        "cluster.json",
+        "apps_state.json",
+        "ingress.json",
+        "services.json",
+        "thermal.json",
+        "update_state.json",
+        "allowed_signers",
+    }
+)
+
+_SYSTEM_BLOCKED_DIRS: tuple[Path, ...] = (
+    Path("/"),
+    Path("/etc"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/boot"),
+    Path("/root"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+    Path("/run"),
+    Path("/var/lib/systemd"),
+    Path("/system"),
+    Path("/vendor"),
+    Path("/apex"),
+    Path("/product"),
+)
+
+_SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,95}$")
+MAX_REMOTE_ARCHIVE_BYTES = 16 * 1024 * 1024  # 16 MiB transfer cap per HTTP snapshot call
+MAX_CODE_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB max single code file
+
+
+def normalize_relpath(raw: str) -> str:
+    """Normalize a repository-relative POSIX path and reject traversal/absolute/NUL paths."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s or "\\" in s or s.startswith("/"):
+        raise ValueError(f"Unsafe relative path: {raw!r}")
+    parts = s.split("/")
+    if any(p in {"", ".", ".."} for p in parts):
+        raise ValueError(f"Path traversal or empty segment rejected: {raw!r}")
+    return "/".join(parts)
+
+
+def is_protected_relpath(rel_path: str) -> bool:
+    """Return True if `rel_path` belongs to protected user/runtime state that code sync must never touch."""
+    try:
+        norm = normalize_relpath(rel_path)
+    except ValueError:
+        return True
+    low = norm.lower()
+    if any(low.startswith(pref) for pref in _PROTECTED_REL_PREFIXES):
+        return True
+    base = norm.rsplit("/", 1)[-1].lower()
+    if base in _PROTECTED_REL_NAMES or base.endswith((".key", ".pem", ".crt")):
+        return True
+    return False
+
+
+def is_code_only_relpath(rel_path: str) -> bool:
+    """Strict allowlist check: True ONLY for PhoneCluster code & built-in catalog files (never custom/state)."""
+    try:
+        norm = normalize_relpath(rel_path)
+    except ValueError:
+        return False
+    if is_protected_relpath(norm):
+        return False
+    return any(pat.fullmatch(norm) for pat in _CODE_ALLOWLIST_PATTERNS)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def collect_code_only_files(repo_root: Path) -> dict[str, Path]:
+    """Return sorted `{rel_path: abs_path}` strictly matching the code-only sync allowlist (no symlinks)."""
+    root = repo_root.resolve()
+    found: dict[str, Path] = {}
+    scan_specs: tuple[tuple[Path, str], ...] = (
+        (root / "phonecluster", "phonecluster"),
+        (root / "scripts", "scripts"),
+        (root / "scripts" / "apps", "scripts/apps"),
+        (root / "apps", "apps"),
+    )
+    cli_p = root / "phonecluster_cli.py"
+    if cli_p.is_file() and not cli_p.is_symlink():
+        found["phonecluster_cli.py"] = cli_p
+
+    for directory, prefix in scan_specs:
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            rel = f"{prefix}/{entry.name}"
+            if is_code_only_relpath(rel):
+                # Double-check resolution stays strictly inside repo_root
+                try:
+                    entry.resolve().relative_to(root)
+                except ValueError:
+                    continue
+                found[rel] = entry
+    return dict(sorted(found.items()))
+
+
+# ---------------------------------------------------------------------------
+# Strict Backup Path Validation & Probing
+# ---------------------------------------------------------------------------
+
+def _is_under_strict_subdir(target: Path, prefix: Path) -> bool:
+    """Return True iff `target` is strictly INSIDE `prefix` (not equal to `prefix` itself)."""
+    try:
+        rel = target.relative_to(prefix)
+    except ValueError:
+        return False
+    return bool(rel.parts)
+
+
+def _is_same_or_under(target: Path, prefix: Path) -> bool:
+    try:
+        target.relative_to(prefix)
+        return True
+    except ValueError:
+        return False
+
+
+def _default_repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def validate_backup_path(
+    raw_path: str,
+    *,
+    role: str = "master",
+    tier: int | None = None,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+    extra_allowed_roots: list[str] | tuple[str, ...] | None = None,
+) -> Path:
+    """Validate and normalize a backup directory path.
+
+    Hard-blocks relative paths, `..`, null bytes, symlinks escaping safe roots,
+    system directories, and any overlap with the PhoneCluster git repository.
+    """
+    if not isinstance(raw_path, str):
+        raise ValueError("Backup path must be a string")
+    raw = raw_path.strip()
+    if not raw or any(c in raw for c in ("\x00", "\n", "\r")):
+        raise ValueError("Backup path must be non-empty and free of control characters")
+    if role not in {"master", "worker"}:
+        raise ValueError(f"Invalid backup role: {role!r}")
+
+    # Reject relative paths and any raw `..` traversal components BEFORE expanding/resolving
+    if not (raw.startswith("/") or raw == "~" or raw.startswith("~/")):
+        raise ValueError(f"Backup path must be absolute or start with '~/' (got {raw!r})")
+    if "\\" in raw:
+        raise ValueError(f"Backslashes are not allowed in backup path: {raw!r}")
+    raw_parts = raw.split("/")
+    if ".." in raw_parts:
+        raise ValueError(f"Path traversal ('..') is not allowed in backup path: {raw!r}")
+
+    home_p = (home_dir if home_dir is not None else Path.home()).resolve()
+    if raw == "~":
+        raise ValueError("Backup path must be a subdirectory under $HOME, not $HOME itself")
+    expanded = (home_p / raw[2:]) if raw.startswith("~/") else Path(raw)
+
+    # Check symlink components along existing ancestors BEFORE resolving
+    # (allows system symlinks like /var/run -> /run only if final target is still inside safe roots)
+    resolved = Path(os.path.realpath(str(expanded)))
+
+    # 1. Hard-block system directories (always block /root even if resolved under /root)
+    for sys_dir in _SYSTEM_BLOCKED_DIRS:
+        if sys_dir == Path("/"):
+            if resolved == sys_dir:
+                raise ValueError("Backup path cannot be root directory '/'")
+        elif _is_same_or_under(resolved, sys_dir):
+            # Allow /var/backups/phonecluster/... explicitly even though /var/lib/systemd is blocked
+            raise ValueError(f"Backup path cannot reside inside system directory '{sys_dir}': {resolved}")
+
+    # 2. Hard-block overlap with PhoneCluster git repository or its config/ directory
+    repo_p = Path(os.path.realpath(str(repo_root if repo_root is not None else _default_repo_root())))
+    if _is_same_or_under(resolved, repo_p) or _is_same_or_under(repo_p, resolved):
+        raise ValueError(
+            f"Backup path '{resolved}' cannot be inside or enclose the PhoneCluster repository '{repo_p}'"
+        )
+
+    # 3. Build approved safe root prefixes for this role & tier
+    safe_roots: list[Path] = [home_p]
+    if role == "master":
+        safe_roots.extend(
+            [
+                Path("/mnt"),
+                Path("/media"),
+                Path("/srv/phonecluster"),
+                Path("/var/backups/phonecluster"),
+            ]
+        )
+    else:
+        # Tier 3 Ubuntu Touch workers MUST remain strictly under $HOME (read-only rootfs & Snap safe)
+        if tier != 3:
+            safe_roots.extend(
+                [
+                    Path("/srv/phonecluster"),
+                    Path("/sdcard/phonecluster-backups"),
+                    Path("/mnt"),
+                ]
+            )
+
+    if extra_allowed_roots and not (role == "worker" and tier == 3):
+        for extra in extra_allowed_roots:
+            es = str(extra or "").strip()
+            if not es or ".." in es.split("/") or not es.startswith("/"):
+                continue
+            ep = Path(os.path.realpath(es))
+            if ep != Path("/") and not any(_is_same_or_under(ep, sd) for sd in _SYSTEM_BLOCKED_DIRS if sd != Path("/")):
+                safe_roots.append(ep)
+
+    # Enforce that resolved path is strictly a subdirectory inside an approved prefix
+    # (for /srv/phonecluster and /var/backups/phonecluster and /sdcard/phonecluster-backups, exact match is also safe)
+    dedicated_exact = {
+        Path("/srv/phonecluster"),
+        Path("/var/backups/phonecluster"),
+        Path("/sdcard/phonecluster-backups"),
+    }
+    in_approved = False
+    for root_p in safe_roots:
+        rp = Path(os.path.realpath(str(root_p)))
+        if root_p in dedicated_exact and resolved == rp:
+            in_approved = True
+            break
+        if _is_under_strict_subdir(resolved, rp):
+            in_approved = True
+            break
+
+    if not in_approved:
+        if role == "worker" and tier == 3:
+            raise ValueError(
+                f"Tier 3 Ubuntu Touch worker backup path must reside strictly under $HOME ({home_p}): {resolved}"
+            )
+        raise ValueError(
+            f"Backup path '{resolved}' is outside approved storage prefixes for {role}"
+        )
+
+    # 4. Reject any symlink component inside the existing path that points outside approved safe roots or into repo
+    cur = Path("/")
+    for part in expanded.parts[1:]:
+        cur = cur / part
+        if cur.is_symlink():
+            link_target = Path(os.path.realpath(str(cur)))
+            if _is_same_or_under(link_target, repo_p):
+                raise ValueError(f"Symlink '{cur}' resolves inside PhoneCluster repository (blocked)")
+            if not any(_is_same_or_under(link_target, Path(os.path.realpath(str(r)))) for r in safe_roots):
+                raise ValueError(f"Symlink '{cur}' escapes approved backup prefixes -> {link_target}")
+
+    return resolved
+
+
+def ensure_secure_dir(path: Path) -> Path:
+    """Create directory if needed and tighten permissions to `0700`."""
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(path), 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def _nearest_existing_dir(path: Path) -> Path:
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return cur
+
+
+def check_disk_space(path: Path, min_free_mb: int = 256) -> tuple[bool, int, int]:
+    """Return `(ok, free_mb, total_mb)` for `path` (or its nearest existing ancestor)."""
+    probe_dir = _nearest_existing_dir(path)
+    usage = shutil.disk_usage(str(probe_dir))
+    free_mb = int(usage.free // (1024 * 1024))
+    total_mb = int(usage.total // (1024 * 1024))
+    return free_mb >= int(min_free_mb), free_mb, total_mb
+
+
+def probe_backup_location(
+    raw_path: str,
+    *,
+    role: str = "master",
+    tier: int | None = None,
+    min_free_mb: int = 256,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+    extra_allowed_roots: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Read-only probe validating a backup path, writability, and free disk space."""
+    try:
+        resolved = validate_backup_path(
+            raw_path,
+            role=role,
+            tier=tier,
+            repo_root=repo_root,
+            home_dir=home_dir,
+            extra_allowed_roots=extra_allowed_roots,
+        )
+    except ValueError as exc:
+        return {
+            "valid": False,
+            "path": raw_path,
+            "resolved_path": "",
+            "writable": False,
+            "free_mb": 0,
+            "total_mb": 0,
+            "warning": "",
+            "error": str(exc),
+        }
+
+    existing_parent = _nearest_existing_dir(resolved)
+    writable = bool(existing_parent.is_dir() and os.access(str(existing_parent), os.W_OK | os.X_OK))
+    try:
+        ok_space, free_mb, total_mb = check_disk_space(resolved, min_free_mb=min_free_mb)
+    except OSError as exc:
+        return {
+            "valid": True,
+            "path": raw_path,
+            "resolved_path": str(resolved),
+            "writable": False,
+            "free_mb": 0,
+            "total_mb": 0,
+            "warning": "",
+            "error": f"Cannot inspect disk usage at {existing_parent}: {exc}",
+        }
+
+    warnings: list[str] = []
+    if not writable:
+        warnings.append(f"Directory (or nearest ancestor {existing_parent}) is not writable by current user.")
+    if not ok_space:
+        warnings.append(f"Low free disk space: {free_mb} MB available < {min_free_mb} MB minimum.")
+    if not resolved.exists():
+        warnings.append("Directory does not exist yet (will be created with mode 0700 on first snapshot).")
+
+    return {
+        "valid": True,
+        "path": raw_path,
+        "resolved_path": str(resolved),
+        "writable": writable,
+        "free_mb": free_mb,
+        "total_mb": total_mb,
+        "min_free_mb": int(min_free_mb),
+        "space_ok": ok_space,
+        "warning": " ".join(warnings),
+        "error": "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Secure Archive Creation, Verification & Atomic Restore
+# ---------------------------------------------------------------------------
+
+def validate_snapshot_id(snapshot_id: str) -> str:
+    clean = str(snapshot_id or "").strip()
+    if not _SNAPSHOT_ID_RE.fullmatch(clean) or ".." in clean or "/" in clean or "\\" in clean:
+        raise ValueError(f"Invalid snapshot_id: {snapshot_id!r}")
+    return clean
+
+
+def generate_snapshot_id(from_ref: str = "", to_ref: str = "") -> str:
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    safe_from = re.sub(r"[^A-Za-z0-9._-]+", "_", str(from_ref or "cur"))[:24].strip("_") or "cur"
+    safe_to = re.sub(r"[^A-Za-z0-9._-]+", "_", str(to_ref or "upd"))[:24].strip("_") or "upd"
+    return f"snap-{ts}-{safe_from}-to-{safe_to}"
+
+
+def _write_tar_gz_atomically(
+    dest_file: Path,
+    entries: dict[str, bytes],
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """Create a mode `0600` `.tar.gz` containing `manifest.json` + all `entries` with SHA-256 checksums."""
+    ensure_secure_dir(dest_file.parent)
+    file_hashes: dict[str, str] = {}
+    for rel, raw in sorted(entries.items()):
+        norm = normalize_relpath(rel)
+        if norm == "manifest.json":
+            raise ValueError("Archive entry cannot overwrite manifest.json")
+        file_hashes[norm] = sha256_bytes(raw)
+
+    full_manifest = {
+        **manifest,
+        "schema_version": 1,
+        "files": file_hashes,
+        "file_count": len(file_hashes),
+        "total_uncompressed_bytes": sum(len(b) for b in entries.values()),
+    }
+    manifest_bytes = (json.dumps(full_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_file.name}.", suffix=".tmp", dir=str(dest_file.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as raw_fh:
+            with tarfile.open(fileobj=raw_fh, mode="w:gz") as tf:
+                def _add_bytes(arcname: str, data: bytes) -> None:
+                    ti = tarfile.TarInfo(name=arcname)
+                    ti.size = len(data)
+                    ti.mtime = int(time.time())
+                    ti.mode = 0o600
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ""
+                    ti.gname = ""
+                    tf.addfile(ti, io.BytesIO(data))
+
+                _add_bytes("manifest.json", manifest_bytes)
+                for rel, raw in sorted(entries.items()):
+                    _add_bytes(normalize_relpath(rel), raw)
+            raw_fh.flush()
+            os.fsync(raw_fh.fileno())
+        os.replace(str(tmp_path), str(dest_file))
+        try:
+            os.chmod(str(dest_file), 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "archive_path": str(dest_file),
+        "archive_sha256": sha256_file(dest_file),
+        "size_bytes": dest_file.stat().st_size,
+        "manifest": full_manifest,
+    }
+
+
+def read_and_verify_snapshot_archive(
+    archive_path: Path,
+    *,
+    max_total_bytes: int = 512 * 1024 * 1024,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Inspect and SHA-256-verify a vault `.tar.gz` before extraction.
+
+    Hard-rejects absolute paths, `..` traversal, symlinks, hardlinks, device nodes,
+    unexpected members, size bombs, and SHA-256 mismatches.
+    """
+    if not archive_path.is_file() or archive_path.is_symlink():
+        raise ValueError(f"Snapshot archive not found or is a symlink: {archive_path}")
+
+    extracted: dict[str, bytes] = {}
+    total_read = 0
+    with tarfile.open(str(archive_path), mode="r:gz") as tf:
+        members = tf.getmembers()
+        if len(members) > 5000:
+            raise ValueError(f"Snapshot archive has too many entries ({len(members)})")
+        for m in members:
+            # Strict member type defense: reject symlinks, hardlinks, FIFOs, devices
+            if m.issym() or m.islnk() or m.isdev() or m.isfifo() or m.ischr() or m.isblk():
+                raise ValueError(f"Unsafe tar member type rejected: {m.name!r}")
+            if m.isdir():
+                normalize_relpath(m.name.rstrip("/"))
+                continue
+            if not m.isreg():
+                raise ValueError(f"Unsupported tar member type rejected: {m.name!r}")
+            norm = normalize_relpath(m.name)
+            if m.size < 0 or total_read + m.size > max_total_bytes:
+                raise ValueError("Snapshot archive exceeds maximum allowed extraction size")
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                raise ValueError(f"Cannot read tar member: {norm!r}")
+            data = fobj.read(m.size + 1)
+            if len(data) != m.size:
+                raise ValueError(f"Tar member size mismatch for {norm!r}")
+            total_read += len(data)
+            if norm in extracted:
+                raise ValueError(f"Duplicate tar member rejected: {norm!r}")
+            extracted[norm] = data
+
+    if "manifest.json" not in extracted:
+        raise ValueError("Snapshot archive missing manifest.json")
+    try:
+        manifest = json.loads(extracted.pop("manifest.json").decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupt manifest.json in snapshot archive: {exc}") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        raise ValueError("Malformed manifest.json in snapshot archive")
+
+    expected_files: dict[str, str] = manifest["files"]
+    if set(expected_files.keys()) != set(extracted.keys()):
+        raise ValueError("Snapshot archive file list does not match manifest.json")
+    for rel, expected_sha in expected_files.items():
+        actual_sha = sha256_bytes(extracted[rel])
+        if actual_sha != str(expected_sha).lower():
+            raise ValueError(f"SHA-256 mismatch for '{rel}' in snapshot archive")
+    return manifest, extracted
+
+
+def _atomic_write_bytes(dest: Path, data: bytes, *, mode: int = 0o600) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink at {dest}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(dest))
+        try:
+            os.chmod(str(dest), mode)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _collect_dir_files(base_dir: Path, arc_prefix: str, *, max_bytes: int) -> tuple[dict[str, bytes], int, bool]:
+    """Collect regular non-symlink files under `base_dir` up to `max_bytes`. Returns (entries, used_bytes, truncated)."""
+    entries: dict[str, bytes] = {}
+    used = 0
+    truncated = False
+    if not base_dir.is_dir() or base_dir.is_symlink():
+        return entries, 0, False
+    root_real = base_dir.resolve()
+    for p in sorted(base_dir.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            rel = p.resolve().relative_to(root_real).as_posix()
+        except ValueError:
+            continue
+        sz = p.stat().st_size
+        if used + sz > max_bytes:
+            truncated = True
+            continue
+        try:
+            data = p.read_bytes()
+        except OSError:
+            continue
+        entries[f"{arc_prefix}/{rel}"] = data
+        used += len(data)
+    return entries, used, truncated
+
+
+# ---------------------------------------------------------------------------
+# Master & Worker Snapshot Builders + Retention Pruning
+# ---------------------------------------------------------------------------
+
+def prune_old_snapshots(
+    backup_dir: Path,
+    *,
+    keep_backups: int = 7,
+    protected_refs: set[str] | None = None,
+    protected_snapshot_ids: set[str] | None = None,
+) -> list[str]:
+    """Prune old `.tar.gz` snapshots beyond `keep_backups`, never deleting protected/current ones."""
+    if not backup_dir.is_dir():
+        return []
+    keep = max(1, int(keep_backups))
+    prot_refs = {str(r).strip() for r in (protected_refs or set()) if str(r).strip()}
+    prot_ids = {str(s).strip() for s in (protected_snapshot_ids or set()) if str(s).strip()}
+
+    archives = sorted(
+        (p for p in backup_dir.glob("snap-*.tar.gz") if p.is_file() and not p.is_symlink()),
+        key=lambda p: (p.stat().st_mtime, p.name),
+        reverse=True,
+    )
+    removed: list[str] = []
+    kept = 0
+    for arc in archives:
+        snap_id = arc.name[: -len(".tar.gz")]
+        is_protected = snap_id in prot_ids
+        if not is_protected and prot_refs:
+            try:
+                with tarfile.open(str(arc), mode="r:gz") as tf:
+                    m_info = tf.getmember("manifest.json")
+                    mf = tf.extractfile(m_info)
+                    if mf is not None:
+                        meta = json.loads(mf.read(65536).decode("utf-8"))
+                        if str(meta.get("from_ref") or "") in prot_refs or str(meta.get("to_ref") or "") in prot_refs:
+                            is_protected = True
+            except Exception:
+                pass
+        if is_protected:
+            kept += 1
+            continue
+        if kept < keep:
+            kept += 1
+            continue
+        try:
+            arc.unlink()
+            removed.append(arc.name)
+        except OSError:
+            pass
+    return removed
+
+
+def create_master_state_snapshot(
+    *,
+    snapshot_id: str,
+    backup_dir: Path,
+    config_path: Path,
+    repo_root: Path,
+    state_dir: Path,
+    from_ref: str = "",
+    to_ref: str = "",
+    running_profiles: list[str] | None = None,
+    min_free_disk_mb: int = 256,
+    keep_backups: int = 7,
+    current_version: str = "",
+) -> dict[str, Any]:
+    """Archive Master configs, custom profiles, ingress/app state, and update state into `backup_dir`."""
+    clean_id = validate_snapshot_id(snapshot_id)
+    ok_space, free_mb, _total_mb = check_disk_space(backup_dir, min_free_mb=min_free_disk_mb)
+    if not ok_space:
+        raise OSError(
+            f"Insufficient free disk space on Master backup directory '{backup_dir}': "
+            f"{free_mb} MB available < {min_free_disk_mb} MB required."
+        )
+
+    entries: dict[str, bytes] = {}
+    if config_path.is_file() and not config_path.is_symlink():
+        entries["config/cluster.json"] = config_path.read_bytes()
+    cfg_dir = config_path.parent
+    for extra_cfg in ("apps_state.json", "ingress.json"):
+        p = cfg_dir / extra_cfg
+        if p.is_file() and not p.is_symlink():
+            entries[f"config/{extra_cfg}"] = p.read_bytes()
+
+    custom_dir = repo_root / "apps" / "custom"
+    custom_entries, _, _ = _collect_dir_files(custom_dir, "apps/custom", max_bytes=16 * 1024 * 1024)
+    entries.update(custom_entries)
+
+    upd_state = state_dir / "update_state.json"
+    if upd_state.is_file() and not upd_state.is_symlink():
+        entries["state/update_state.json"] = upd_state.read_bytes()
+
+    # Record pinned TLS fingerprints summary (never exports private keys from Master unless needed)
+    tls_cert = state_dir / "tls" / "worker.crt"
+    if tls_cert.is_file() and not tls_cert.is_symlink():
+        entries["tls/worker.crt"] = tls_cert.read_bytes()
+
+    archive_file = backup_dir / f"{clean_id}-master.tar.gz"
+    meta = _write_tar_gz_atomically(
+        archive_file,
+        entries,
+        manifest={
+            "snapshot_id": clean_id,
+            "scope": "master",
+            "created_at": int(time.time()),
+            "from_ref": from_ref,
+            "to_ref": to_ref,
+            "running_profiles": sorted(set(running_profiles or [])),
+        },
+    )
+    pruned = prune_old_snapshots(
+        backup_dir,
+        keep_backups=keep_backups,
+        protected_refs={current_version} if current_version else None,
+        protected_snapshot_ids={f"{clean_id}-master"},
+    )
+    meta["pruned"] = pruned
+    return meta
+
+
+def restore_master_state_snapshot(
+    archive_path: Path,
+    *,
+    config_path: Path,
+    repo_root: Path,
+    state_dir: Path,
+) -> dict[str, Any]:
+    """Verify SHA-256 manifest and atomically restore Master configs and `apps/custom/` profiles."""
+    manifest, entries = read_and_verify_snapshot_archive(archive_path)
+    restored: list[str] = []
+    cfg_dir = config_path.parent
+    custom_root = (repo_root / "apps" / "custom").resolve()
+
+    for rel, data in sorted(entries.items()):
+        if rel == "config/cluster.json":
+            _atomic_write_bytes(config_path, data, mode=0o600)
+            restored.append(rel)
+        elif rel in {"config/apps_state.json", "config/ingress.json"}:
+            _atomic_write_bytes(cfg_dir / rel.split("/", 1)[1], data, mode=0o600)
+            restored.append(rel)
+        elif rel.startswith("apps/custom/"):
+            sub = rel[len("apps/custom/") :]
+            target = (custom_root / sub).resolve()
+            try:
+                target.relative_to(custom_root)
+            except ValueError as exc:
+                raise ValueError(f"Custom profile restore escapes apps/custom: {rel}") from exc
+            _atomic_write_bytes(target, data, mode=0o600)
+            restored.append(rel)
+        elif rel == "state/update_state.json":
+            _atomic_write_bytes(state_dir / "update_state.json", data, mode=0o600)
+            restored.append(rel)
+
+    return {
+        "restored": True,
+        "snapshot_id": manifest.get("snapshot_id", ""),
+        "files_restored": restored,
+    }
+
+
+def create_worker_state_snapshot(
+    *,
+    snapshot_id: str,
+    node_id: str,
+    supervisor: Any,
+    backup_dir: Path | None,
+    from_ref: str = "",
+    to_ref: str = "",
+    backup_app_data: bool = True,
+    max_app_backup_mb: int = 256,
+    min_free_disk_mb: int = 256,
+    keep_backups: int = 7,
+    store_local: bool = True,
+    return_archive_b64: bool = False,
+    app_filter: str = "",
+) -> dict[str, Any]:
+    """Create a worker-side running-profile & app-data backup archive.
+
+    Captures `~/.phonecluster/services.json`, `~/.phonecluster/thermal.json`, active profile
+    manifests, and (when `backup_app_data=True`) bounded persistent config/data for each active app.
+    """
+    clean_id = validate_snapshot_id(snapshot_id)
+    entries: dict[str, bytes] = {}
+    warnings: list[str] = []
+
+    if supervisor.services_file.is_file() and not supervisor.services_file.is_symlink():
+        entries["worker/services.json"] = supervisor.services_file.read_bytes()
+    if supervisor.thermal_file.is_file() and not supervisor.thermal_file.is_symlink():
+        entries["worker/thermal.json"] = supervisor.thermal_file.read_bytes()
+
+    active_services = supervisor.list_services()
+    running_profiles = sorted(
+        str(s.get("name"))
+        for s in active_services
+        if isinstance(s, dict) and s.get("name") and (not app_filter or s.get("name") == app_filter)
+    )
+
+    if backup_app_data and hasattr(supervisor, "collect_app_backup_entries"):
+        per_app_cap = max(1, int(max_app_backup_mb)) * 1024 * 1024
+        for svc_name in running_profiles:
+            app_entries, truncated, app_warn = supervisor.collect_app_backup_entries(
+                svc_name, max_bytes=per_app_cap
+            )
+            entries.update(app_entries)
+            if truncated:
+                warnings.append(f"App '{svc_name}' persistent data exceeded {max_app_backup_mb} MB cap (partially archived).")
+            if app_warn:
+                warnings.append(app_warn)
+
+    manifest_meta = {
+        "snapshot_id": clean_id,
+        "scope": "worker",
+        "node_id": node_id,
+        "created_at": int(time.time()),
+        "from_ref": from_ref,
+        "to_ref": to_ref,
+        "running_profiles": running_profiles,
+        "backup_app_data": bool(backup_app_data),
+        "warnings": warnings,
+    }
+
+    if store_local:
+        if backup_dir is None:
+            raise ValueError("backup_dir is required when store_local=True")
+        ok_space, free_mb, _ = check_disk_space(backup_dir, min_free_mb=min_free_disk_mb)
+        if not ok_space:
+            raise OSError(
+                f"Insufficient free disk space on worker '{node_id}' backup dir '{backup_dir}': "
+                f"{free_mb} MB < {min_free_disk_mb} MB required."
+            )
+        archive_file = backup_dir / f"{clean_id}-{node_id}.tar.gz"
+        result = _write_tar_gz_atomically(archive_file, entries, manifest=manifest_meta)
+        result["pruned"] = prune_old_snapshots(
+            backup_dir,
+            keep_backups=keep_backups,
+            protected_snapshot_ids={f"{clean_id}-{node_id}"},
+        )
+        result["stored_local"] = True
+        if return_archive_b64:
+            raw_bytes = archive_file.read_bytes()
+            if len(raw_bytes) <= MAX_REMOTE_ARCHIVE_BYTES:
+                result["archive_b64"] = base64.b64encode(raw_bytes).decode("ascii")
+            else:
+                warnings.append(
+                    f"Archive ({len(raw_bytes)} bytes) exceeds HTTP transfer limit ({MAX_REMOTE_ARCHIVE_BYTES} bytes); kept locally on worker."
+                )
+        result["warnings"] = warnings
+        return result
+
+    # Not storing locally on worker — build in temp dir and return base64 to Master
+    with tempfile.TemporaryDirectory(prefix="pc-wbak-") as td:
+        tmp_arc = Path(td) / f"{clean_id}-{node_id}.tar.gz"
+        result = _write_tar_gz_atomically(tmp_arc, entries, manifest=manifest_meta)
+        raw_bytes = tmp_arc.read_bytes()
+        if len(raw_bytes) > MAX_REMOTE_ARCHIVE_BYTES:
+            raise ValueError(
+                f"Worker snapshot for '{node_id}' ({len(raw_bytes)} bytes) exceeds {MAX_REMOTE_ARCHIVE_BYTES} byte transfer limit; "
+                "lower auto_update.max_app_backup_mb or use backup_target='worker'/'both'."
+            )
+        result["archive_path"] = ""
+        result["stored_local"] = False
+        result["archive_b64"] = base64.b64encode(raw_bytes).decode("ascii")
+        result["warnings"] = warnings
+        return result
+
+
+def restore_worker_state_snapshot(
+    archive_path: Path,
+    *,
+    supervisor: Any,
+    restore_app_data: bool = True,
+) -> dict[str, Any]:
+    """Verify SHA-256 manifest and safely restore worker `services.json`, `thermal.json`, and app data."""
+    manifest, entries = read_and_verify_snapshot_archive(archive_path)
+    restored: list[str] = []
+
+    if "worker/services.json" in entries:
+        _atomic_write_bytes(supervisor.services_file, entries["worker/services.json"], mode=0o600)
+        restored.append("worker/services.json")
+    if "worker/thermal.json" in entries:
+        _atomic_write_bytes(supervisor.thermal_file, entries["worker/thermal.json"], mode=0o600)
+        restored.append("worker/thermal.json")
+
+    if restore_app_data and hasattr(supervisor, "restore_app_backup_entries"):
+        app_files = {k: v for k, v in entries.items() if k.startswith("appdata/")}
+        if app_files:
+            restored.extend(supervisor.restore_app_backup_entries(app_files))
+
+    if hasattr(supervisor, "reconcile_from_disk"):
+        supervisor.reconcile_from_disk()
+
+    return {
+        "restored": True,
+        "snapshot_id": manifest.get("snapshot_id", ""),
+        "running_profiles": manifest.get("running_profiles", []),
+        "files_restored": restored,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Master Vault Index & Multi-Target Orchestrator (`both` / `master` / `worker` / `storage_node`)
+# ---------------------------------------------------------------------------
+
+class StateVault:
+    """Master-side Profile Vault managing snapshots across Master, Workers, Both, or a Storage Node."""
+
+    def __init__(
+        self,
+        controller: Any,
+        *,
+        config_path: Path,
+        repo_root: Path | None = None,
+        state_dir: Path | None = None,
+        home_dir: Path | None = None,
+        worker_call_fn: Callable[[Any, str, dict[str, Any], float], tuple[int, dict[str, Any]]] | None = None,
+    ) -> None:
+        self.controller = controller
+        self.config_path = Path(config_path).resolve()
+        self.repo_root = (repo_root if repo_root is not None else _default_repo_root()).resolve()
+        self.home_dir = (home_dir if home_dir is not None else Path.home()).resolve()
+        self.state_dir = (state_dir if state_dir is not None else (self.home_dir / ".phonecluster")).resolve()
+        self._worker_call_fn = worker_call_fn
+
+    def _index_path(self) -> Path:
+        return self.state_dir / "snapshots_index.json"
+
+    def _load_index(self) -> list[dict[str, Any]]:
+        p = self._index_path()
+        if not p.is_file():
+            return []
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [item for item in raw if isinstance(item, dict)]
+        except (OSError, ValueError):
+            pass
+        return []
+
+    def _save_index(self, records: list[dict[str, Any]]) -> None:
+        ensure_secure_dir(self.state_dir)
+        data = (json.dumps(records[-200:], indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(self._index_path(), data, mode=0o600)
+
+    def _au_cfg(self) -> Any:
+        with self.controller.config_lock:
+            return self.controller.config.auto_update
+
+    def resolve_master_backup_dir(self, override: str | None = None) -> Path:
+        au = self._au_cfg()
+        raw = override if override is not None else au.master_backup_dir
+        return validate_backup_path(
+            raw or DEFAULT_MASTER_BACKUP_DIR,
+            role="master",
+            repo_root=self.repo_root,
+            home_dir=self.home_dir,
+            extra_allowed_roots=au.extra_backup_roots,
+        )
+
+    def resolve_worker_backup_dir_str(self, node: Any) -> str:
+        au = self._au_cfg()
+        return (getattr(node, "backup_dir", "") or "").strip() or au.worker_backup_dir or DEFAULT_WORKER_BACKUP_DIR
+
+    def _call_worker(
+        self,
+        node: Any,
+        path: str,
+        payload: dict[str, Any],
+        timeout_sec: float = 90.0,
+    ) -> tuple[int, dict[str, Any]]:
+        if self._worker_call_fn is not None:
+            return self._worker_call_fn(node, path, payload, timeout_sec)
+        # Default: send through AppManager's authenticated pinned-TLS transport
+        return self.controller.apps._worker_request(node, "POST", path, payload=payload, timeout_sec=timeout_sec)
+
+    def probe_location(
+        self,
+        raw_path: str,
+        *,
+        role: str = "master",
+        node_id: str = "",
+    ) -> dict[str, Any]:
+        """Probe Master or a specific Worker's backup path for validity, writability & free space."""
+        au = self._au_cfg()
+        if role == "master" or not node_id:
+            return probe_backup_location(
+                raw_path,
+                role="master",
+                min_free_mb=au.min_free_disk_mb,
+                repo_root=self.repo_root,
+                home_dir=self.home_dir,
+                extra_allowed_roots=au.extra_backup_roots,
+            )
+        with self.controller.config_lock:
+            node = self.controller.config.get_node(validate_node_id(node_id))
+        code, resp = self._call_worker(
+            node,
+            "/backup/probe",
+            {"path": raw_path, "min_free_mb": au.min_free_disk_mb, "tier": int(node.tier or 0)},
+            timeout_sec=10.0,
+        )
+        if code != 200:
+            return {
+                "valid": False,
+                "path": raw_path,
+                "resolved_path": "",
+                "writable": False,
+                "free_mb": 0,
+                "total_mb": 0,
+                "warning": "",
+                "error": resp.get("error") or f"Worker '{node.id}' probe failed (HTTP {code})",
+            }
+        return resp
+
+    def create_pre_update_snapshot(
+        self,
+        *,
+        from_ref: str = "",
+        to_ref: str = "",
+        nodes: list[Any] | None = None,
+        running_profiles_by_node: dict[str, list[str]] | None = None,
+        current_version: str = "",
+        app_filter: str = "",
+    ) -> dict[str, Any]:
+        """Create coordinated pre-update snapshot across Master and Workers per `backup_target`."""
+        au = self._au_cfg()
+        target_mode = au.backup_target
+        if target_mode not in VALID_BACKUP_TARGETS:
+            raise ValueError(f"Unsupported backup_target: {target_mode!r}")
+
+        snap_id = generate_snapshot_id(from_ref, to_ref)
+        master_dir = self.resolve_master_backup_dir()
+
+        with self.controller.config_lock:
+            all_nodes = list(self.controller.config.nodes)
+            storage_node_obj = None
+            if target_mode == "storage_node":
+                if not au.backup_storage_node:
+                    raise ValueError("backup_target='storage_node' requires auto_update.backup_storage_node")
+                storage_node_obj = self.controller.config.get_node(au.backup_storage_node)
+
+        target_nodes = list(nodes) if nodes is not None else [n for n in all_nodes if n.role == "worker"]
+
+        # 1. Pre-flight disk space check on Master (always stores Master-only configs locally)
+        ok_m_space, m_free, _ = check_disk_space(master_dir, min_free_mb=au.min_free_disk_mb)
+        if not ok_m_space:
+            raise OSError(
+                f"Master backup path '{master_dir}' has only {m_free} MB free (< {au.min_free_disk_mb} MB minimum)."
+            )
+
+        all_running_profiles: list[str] = []
+        if running_profiles_by_node:
+            for plist in running_profiles_by_node.values():
+                all_running_profiles.extend(plist)
+
+        # 2. Create Master state snapshot
+        master_meta = create_master_state_snapshot(
+            snapshot_id=snap_id,
+            backup_dir=master_dir,
+            config_path=self.config_path,
+            repo_root=self.repo_root,
+            state_dir=self.state_dir,
+            from_ref=from_ref,
+            to_ref=to_ref,
+            running_profiles=all_running_profiles,
+            min_free_disk_mb=au.min_free_disk_mb,
+            keep_backups=au.keep_backups,
+            current_version=current_version,
+        )
+        locations: list[str] = [f"master:{master_meta['archive_path']}"]
+        worker_results: dict[str, dict[str, Any]] = {}
+        warnings: list[str] = []
+
+        # Also stream Master snapshot to dedicated storage_node if configured
+        if target_mode == "storage_node" and storage_node_obj is not None:
+            m_b64 = base64.b64encode(Path(master_meta["archive_path"]).read_bytes()).decode("ascii")
+            sc, sresp = self._call_worker(
+                storage_node_obj,
+                "/backup/receive",
+                {
+                    "snapshot_id": snap_id,
+                    "filename": f"{snap_id}-master.tar.gz",
+                    "archive_b64": m_b64,
+                    "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
+                    "min_free_disk_mb": au.min_free_disk_mb,
+                    "keep_backups": au.keep_backups,
+                    "tier": int(storage_node_obj.tier or 0),
+                },
+                timeout_sec=60.0,
+            )
+            if sc != 200 or not sresp.get("stored"):
+                raise RuntimeError(
+                    f"Storage node '{storage_node_obj.id}' failed storing Master snapshot: {sresp.get('error', f'HTTP {sc}')}"
+                )
+            locations.append(f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}")
+
+        # 3. Capture Worker snapshots according to `backup_target`
+        store_on_worker = target_mode in {"both", "worker"}
+        fetch_to_master = target_mode in {"both", "master", "storage_node"}
+
+        for node in target_nodes:
+            w_bdir = self.resolve_worker_backup_dir_str(node)
+            code, wresp = self._call_worker(
+                node,
+                "/backup/snapshot",
+                {
+                    "snapshot_id": snap_id,
+                    "from_ref": from_ref,
+                    "to_ref": to_ref,
+                    "backup_dir": w_bdir,
+                    "backup_app_data": bool(au.backup_app_data),
+                    "max_app_backup_mb": int(au.max_app_backup_mb),
+                    "min_free_disk_mb": int(au.min_free_disk_mb),
+                    "keep_backups": int(au.keep_backups),
+                    "store_local": store_on_worker,
+                    "return_archive_b64": fetch_to_master,
+                    "tier": int(node.tier or 0),
+                    "app_filter": app_filter,
+                },
+                timeout_sec=120.0,
+            )
+            if code != 200 or not wresp.get("ok"):
+                err = wresp.get("error") or f"HTTP {code}"
+                raise RuntimeError(f"Pre-update backup failed on worker '{node.id}': {err}")
+
+            w_profiles = list((wresp.get("manifest") or {}).get("running_profiles") or [])
+            for p in w_profiles:
+                if p not in all_running_profiles:
+                    all_running_profiles.append(p)
+            for w in wresp.get("warnings") or []:
+                warnings.append(f"{node.id}: {w}")
+
+            node_locs: list[str] = []
+            if store_on_worker and wresp.get("archive_path"):
+                loc = f"worker:{node.id}:{wresp['archive_path']}"
+                locations.append(loc)
+                node_locs.append(loc)
+
+            arc_b64 = wresp.get("archive_b64")
+            if arc_b64 and target_mode in {"both", "master"}:
+                raw_arc = base64.b64decode(arc_b64)
+                dest_arc = master_dir / f"{snap_id}-{node.id}.tar.gz"
+                _atomic_write_bytes(dest_arc, raw_arc, mode=0o600)
+                loc = f"master:{dest_arc}"
+                locations.append(loc)
+                node_locs.append(loc)
+                prune_old_snapshots(
+                    master_dir,
+                    keep_backups=au.keep_backups,
+                    protected_refs={current_version} if current_version else None,
+                    protected_snapshot_ids={f"{snap_id}-{node.id}", f"{snap_id}-master"},
+                )
+            elif arc_b64 and target_mode == "storage_node" and storage_node_obj is not None:
+                sc, sresp = self._call_worker(
+                    storage_node_obj,
+                    "/backup/receive",
+                    {
+                        "snapshot_id": snap_id,
+                        "filename": f"{snap_id}-{node.id}.tar.gz",
+                        "archive_b64": arc_b64,
+                        "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
+                        "min_free_disk_mb": au.min_free_disk_mb,
+                        "keep_backups": au.keep_backups,
+                        "tier": int(storage_node_obj.tier or 0),
+                    },
+                    timeout_sec=60.0,
+                )
+                if sc != 200 or not sresp.get("stored"):
+                    raise RuntimeError(
+                        f"Storage node '{storage_node_obj.id}' failed storing '{node.id}' snapshot: {sresp.get('error', f'HTTP {sc}')}"
+                    )
+                loc = f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}"
+                locations.append(loc)
+                node_locs.append(loc)
+
+            worker_results[node.id] = {
+                "ok": True,
+                "running_profiles": w_profiles,
+                "size_bytes": int(wresp.get("size_bytes") or 0),
+                "archive_sha256": str(wresp.get("archive_sha256") or ""),
+                "locations": node_locs,
+            }
+
+        record = {
+            "snapshot_id": snap_id,
+            "created_at": int(time.time()),
+            "from_ref": from_ref,
+            "to_ref": to_ref,
+            "backup_target": target_mode,
+            "running_profiles": sorted(set(all_running_profiles)),
+            "locations": locations,
+            "master": {
+                "archive_path": master_meta["archive_path"],
+                "archive_sha256": master_meta["archive_sha256"],
+                "size_bytes": master_meta["size_bytes"],
+            },
+            "workers": worker_results,
+            "warnings": warnings,
+        }
+        idx = self._load_index()
+        idx.append(record)
+        self._save_index(idx)
+        return record
+
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        """List recorded snapshots newest-first."""
+        return list(reversed(self._load_index()))
+
+    def get_snapshot(self, snapshot_id: str) -> dict[str, Any]:
+        clean_id = validate_snapshot_id(snapshot_id)
+        for item in self._load_index():
+            if item.get("snapshot_id") == clean_id:
+                return item
+        raise KeyError(f"Snapshot '{clean_id}' not found in vault index")
+
+    def restore_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        source: str = "auto",
+        restore_master: bool = True,
+        restore_workers: bool = True,
+        node_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Restore Master and/or Worker profile state from a verified snapshot."""
+        if source not in {"auto", "master", "worker"}:
+            raise ValueError("source must be 'auto', 'master', or 'worker'")
+        rec = self.get_snapshot(snapshot_id)
+        out: dict[str, Any] = {
+            "snapshot_id": rec["snapshot_id"],
+            "source": source,
+            "master": None,
+            "workers": {},
+            "ok": True,
+        }
+
+        if restore_master:
+            m_arc_str = str((rec.get("master") or {}).get("archive_path") or "")
+            if m_arc_str and Path(m_arc_str).is_file():
+                out["master"] = restore_master_state_snapshot(
+                    Path(m_arc_str),
+                    config_path=self.config_path,
+                    repo_root=self.repo_root,
+                    state_dir=self.state_dir,
+                )
+            else:
+                out["master"] = {"restored": False, "error": f"Master snapshot archive missing: {m_arc_str}"}
+                out["ok"] = False
+
+        if restore_workers:
+            wanted = set(node_ids) if node_ids else set((rec.get("workers") or {}).keys())
+            with self.controller.config_lock:
+                node_map = {n.id: n for n in self.controller.config.nodes}
+            for nid in sorted(wanted):
+                node = node_map.get(nid)
+                if node is None:
+                    out["workers"][nid] = {"restored": False, "error": f"Node '{nid}' not in cluster.json"}
+                    out["ok"] = False
+                    continue
+                w_meta = (rec.get("workers") or {}).get(nid) or {}
+                locs = list(w_meta.get("locations") or [])
+                master_copy = ""
+                worker_copy = ""
+                for loc in locs:
+                    if loc.startswith("master:"):
+                        master_copy = loc[len("master:") :]
+                    elif loc.startswith(f"worker:{nid}:"):
+                        worker_copy = loc[len(f"worker:{nid}:") :]
+
+                payload: dict[str, Any] = {
+                    "snapshot_id": rec["snapshot_id"],
+                    "restore_app_data": True,
+                }
+                if source == "worker" or (source == "auto" and worker_copy and not master_copy):
+                    if not worker_copy:
+                        out["workers"][nid] = {"restored": False, "error": "No worker-local snapshot path recorded"}
+                        out["ok"] = False
+                        continue
+                    payload["archive_path"] = worker_copy
+                else:
+                    if master_copy and Path(master_copy).is_file():
+                        # Verify archive on Master first, then transmit to worker
+                        read_and_verify_snapshot_archive(Path(master_copy))
+                        payload["archive_b64"] = base64.b64encode(Path(master_copy).read_bytes()).decode("ascii")
+                    elif worker_copy:
+                        payload["archive_path"] = worker_copy
+                    else:
+                        out["workers"][nid] = {"restored": False, "error": "No readable snapshot archive available"}
+                        out["ok"] = False
+                        continue
+
+                code, resp = self._call_worker(node, "/backup/restore", payload, timeout_sec=120.0)
+                if code == 200 and resp.get("restored"):
+                    out["workers"][nid] = resp
+                else:
+                    out["workers"][nid] = {"restored": False, "error": resp.get("error") or f"HTTP {code}"}
+                    out["ok"] = False
+
+        return out
+
+
+# ---------------------------------------------------------------------------
+# HMAC-Signed Code-Only Worker Update Manifests & Atomic Staging Swap
+# ---------------------------------------------------------------------------
+
+UPDATE_MANIFEST_MAX_SKEW_SEC = 300.0
+MAX_UPDATE_MANIFEST_FILES = 512
+MAX_UPDATE_MANIFEST_TOTAL_BYTES = 18 * 1024 * 1024
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_NONCE_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+_ARCHIVE_FILENAME_RE = re.compile(r"^snap-[A-Za-z0-9._-]{4,140}\.tar\.gz$")
+
+
+def _canonical_update_signature_bytes(
+    *,
+    version: str,
+    commit_sha: str,
+    timestamp: int,
+    nonce: str,
+    file_hashes: dict[str, str],
+) -> bytes:
+    """Compute canonical JSON signing input covering version, commit, anti-replay fields, and every file hash."""
+    doc = {
+        "version": str(version),
+        "commit_sha": str(commit_sha).lower(),
+        "timestamp": int(timestamp),
+        "nonce": str(nonce),
+        "files": {k: str(file_hashes[k]).lower() for k in sorted(file_hashes.keys())},
+    }
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _sign_update_manifest_bytes(node_token: str, canonical_bytes: bytes) -> str:
+    return hmac.new(node_token.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
+
+
+def build_signed_update_manifest(
+    repo_root: Path,
+    *,
+    version: str,
+    commit_sha: str,
+    node_token: str,
+    timestamp: int | None = None,
+    nonce: str | None = None,
+) -> dict[str, Any]:
+    """Build an HMAC-SHA256-signed code-only update manifest for atomic worker deployment."""
+    root = Path(repo_root).resolve()
+    clean_sha = str(commit_sha or "").strip().lower()
+    if not _HEX_SHA_RE.fullmatch(clean_sha):
+        raise ValueError(f"Invalid commit_sha for update manifest: {commit_sha!r}")
+    clean_ver = str(version or "").strip()
+    if not clean_ver or len(clean_ver) > 64 or any(c in clean_ver for c in "\x00\r\n"):
+        raise ValueError(f"Invalid version string for update manifest: {version!r}")
+    if not node_token:
+        raise ValueError("node_token is required to sign update manifest")
+
+    ts = int(time.time() if timestamp is None else timestamp)
+    nc = str(nonce or secrets.token_hex(16))
+    if not _NONCE_RE.fullmatch(nc):
+        raise ValueError(f"Invalid nonce: {nc!r}")
+
+    code_files = collect_code_only_files(root)
+    if len(code_files) > MAX_UPDATE_MANIFEST_FILES:
+        raise ValueError(f"Too many code files ({len(code_files)} > {MAX_UPDATE_MANIFEST_FILES})")
+
+    files_payload: dict[str, dict[str, Any]] = {}
+    file_hashes: dict[str, str] = {}
+    total_bytes = 0
+    for rel, file_path in sorted(code_files.items()):
+        raw = file_path.read_bytes()
+        total_bytes += len(raw)
+        if total_bytes > MAX_UPDATE_MANIFEST_TOTAL_BYTES:
+            raise ValueError("Code-only manifest exceeds maximum total byte budget")
+        digest = sha256_bytes(raw)
+        file_hashes[rel] = digest
+        is_exec = rel == "phonecluster_cli.py" or rel.endswith(".sh")
+        files_payload[rel] = {
+            "sha256": digest,
+            "mode": 0o755 if is_exec else 0o644,
+            "content_b64": base64.b64encode(raw).decode("ascii"),
+        }
+
+    canonical = _canonical_update_signature_bytes(
+        version=clean_ver,
+        commit_sha=clean_sha,
+        timestamp=ts,
+        nonce=nc,
+        file_hashes=file_hashes,
+    )
+    signature = _sign_update_manifest_bytes(node_token, canonical)
+    return {
+        "version": clean_ver,
+        "commit_sha": clean_sha,
+        "timestamp": ts,
+        "nonce": nc,
+        "signature": signature,
+        "files": files_payload,
+    }
+
+
+def _assert_no_symlink_components(root: Path, relpath: str) -> Path:
+    """Resolve `root / relpath` while rejecting any symlink along parent or target components."""
+    root_real = root.resolve()
+    cur = root_real
+    parts = normalize_relpath(relpath).split("/")
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to traverse or overwrite symlink: {cur}")
+    target = cur.resolve()
+    try:
+        target.relative_to(root_real)
+    except ValueError as exc:
+        raise ValueError(f"Target path escapes repository root: {relpath}") from exc
+    return target
+
+
+def verify_and_apply_update_manifest(
+    payload: dict[str, Any],
+    *,
+    node_token: str,
+    repo_root: Path,
+    state_dir: Path,
+    replay_cache: Any,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Verify HMAC signature, anti-replay nonce, code-only allowlist & SHA-256, stage, and atomically swap.
+
+    Strictly preserves ALL protected state (`config/`, `apps/custom/`, `services.json`, `thermal.json`,
+    `logs/`, `docker-data/`, `/srv/phonecluster/`, TLS keys, and backup vaults).
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Update payload must be a JSON object")
+    if not node_token:
+        raise ValueError("Worker auth token is not configured")
+
+    version = str(payload.get("version") or "").strip()
+    commit_sha = str(payload.get("commit_sha") or "").strip().lower()
+    raw_ts = payload.get("timestamp")
+    nonce = str(payload.get("nonce") or "").strip()
+    signature = str(payload.get("signature") or "").strip().lower()
+    raw_files = payload.get("files")
+
+    if not version or len(version) > 64 or any(c in version for c in "\x00\r\n"):
+        raise ValueError("Invalid update manifest version")
+    if not _HEX_SHA_RE.fullmatch(commit_sha):
+        raise ValueError("Invalid update manifest commit_sha")
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)) or not math.isfinite(float(raw_ts)):
+        raise ValueError("Invalid update manifest timestamp")
+    ts = int(raw_ts)
+    cur_now = float(time.time() if now is None else now)
+    if abs(cur_now - float(ts)) > UPDATE_MANIFEST_MAX_SKEW_SEC:
+        raise ValueError(f"Update manifest timestamp outside +/-{int(UPDATE_MANIFEST_MAX_SKEW_SEC)}s window")
+    if not _NONCE_RE.fullmatch(nonce):
+        raise ValueError("Invalid update manifest nonce")
+    if not _SHA256_HEX_RE.fullmatch(signature):
+        raise ValueError("Invalid update manifest signature format")
+    if not isinstance(raw_files, dict) or not raw_files:
+        raise ValueError("Update manifest must include a non-empty 'files' object")
+    if len(raw_files) > MAX_UPDATE_MANIFEST_FILES:
+        raise ValueError(f"Update manifest exceeds maximum file count ({MAX_UPDATE_MANIFEST_FILES})")
+
+    # Step 1: Validate every path against the strict code-only allowlist BEFORE decoding or touching disk
+    file_hashes: dict[str, str] = {}
+    decoded_files: dict[str, tuple[bytes, int, str]] = {}
+    total_bytes = 0
+    for raw_rel, entry in sorted(raw_files.items()):
+        if not isinstance(raw_rel, str) or not isinstance(entry, dict):
+            raise ValueError("Malformed entry in update manifest 'files'")
+        rel = normalize_relpath(raw_rel)
+        if is_protected_relpath(rel) or not is_code_only_relpath(rel):
+            raise ValueError(f"Update manifest rejected non-code or protected path: {rel!r}")
+        exp_sha = str(entry.get("sha256") or "").strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(exp_sha):
+            raise ValueError(f"Invalid SHA-256 digest for '{rel}'")
+        file_hashes[rel] = exp_sha
+
+    # Step 2: Verify HMAC signature BEFORE touching replay cache or decoding base64 blobs
+    canonical = _canonical_update_signature_bytes(
+        version=version,
+        commit_sha=commit_sha,
+        timestamp=ts,
+        nonce=nonce,
+        file_hashes=file_hashes,
+    )
+    expected_sig = _sign_update_manifest_bytes(node_token, canonical)
+    if not hmac.compare_digest(signature, expected_sig):
+        raise PermissionError("Update manifest HMAC signature verification failed")
+
+    # Step 3: Anti-replay check
+    if replay_cache is not None:
+        if not replay_cache.check_and_record(f"upd:{nonce}"):
+            raise PermissionError("Replayed update manifest nonce rejected")
+
+    # Step 4: Decode & verify every file's exact SHA-256
+    for rel, exp_sha in sorted(file_hashes.items()):
+        entry = raw_files[rel]
+        b64 = entry.get("content_b64")
+        if not isinstance(b64, str):
+            raise ValueError(f"Missing content_b64 for '{rel}'")
+        try:
+            raw_bytes = base64.b64decode(b64.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 payload for '{rel}': {exc}") from exc
+        if len(raw_bytes) > MAX_CODE_FILE_BYTES:
+            raise ValueError(f"File '{rel}' exceeds max code file size ({MAX_CODE_FILE_BYTES} bytes)")
+        total_bytes += len(raw_bytes)
+        if total_bytes > MAX_UPDATE_MANIFEST_TOTAL_BYTES:
+            raise ValueError("Update manifest total decoded payload exceeds limit")
+        actual_sha = sha256_bytes(raw_bytes)
+        if actual_sha != exp_sha:
+            raise ValueError(f"SHA-256 mismatch for '{rel}' in update manifest")
+        raw_mode = entry.get("mode", 0o644)
+        mode = 0o755 if (isinstance(raw_mode, int) and (raw_mode & 0o111) and (rel.endswith(".sh") or rel == "phonecluster_cli.py")) else 0o644
+        decoded_files[rel] = (raw_bytes, mode, exp_sha)
+
+    # Step 5: Stage all files under ~/.phonecluster/staging/<sha>/ & verify on disk
+    root = Path(repo_root).resolve()
+    sdir = Path(state_dir).resolve()
+    ensure_secure_dir(sdir)
+    staging_root = sdir / "staging"
+    ensure_secure_dir(staging_root)
+    stage_dir = staging_root / f"{commit_sha[:16]}-{secrets.token_hex(4)}"
+    ensure_secure_dir(stage_dir)
+
+    prev_backup_dir = sdir / "backups" / "prev-code"
+    ensure_secure_dir(prev_backup_dir)
+
+    applied: list[str] = []
+    try:
+        staged_paths: dict[str, tuple[Path, int]] = {}
+        for rel, (raw_bytes, mode, exp_sha) in sorted(decoded_files.items()):
+            staged = stage_dir / rel
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(staged, raw_bytes, mode=mode)
+            if sha256_file(staged) != exp_sha:
+                raise OSError(f"Staged file integrity check failed for '{rel}'")
+            staged_paths[rel] = (staged, mode)
+
+        # Verify destination paths contain no symlinks BEFORE mutating anything
+        dest_map: dict[str, Path] = {}
+        for rel in sorted(staged_paths.keys()):
+            dest_map[rel] = _assert_no_symlink_components(root, rel)
+
+        # Backup previous code files into ~/.phonecluster/backups/prev-code/
+        for rel, dest in sorted(dest_map.items()):
+            if dest.is_file() and not dest.is_symlink():
+                bak = prev_backup_dir / rel
+                bak.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(bak, dest.read_bytes(), mode=0o600)
+
+        # Atomic per-file swap into repo_root (across filesystems safely via temp-in-dest-dir + os.replace)
+        for rel, (staged, mode) in sorted(staged_paths.items()):
+            dest = dest_map[rel]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(dest, staged.read_bytes(), mode=mode)
+            applied.append(rel)
+
+        meta = {
+            "version": version,
+            "commit_sha": commit_sha,
+            "applied_at": int(time.time()),
+            "files_applied": len(applied),
+        }
+        _atomic_write_bytes(
+            sdir / "worker_code_version.json",
+            (json.dumps(meta, indent=2) + "\n").encode("utf-8"),
+            mode=0o600,
+        )
+        return {
+            "ok": True,
+            "applied": True,
+            "version": version,
+            "commit_sha": commit_sha,
+            "files_applied": applied,
+        }
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def store_received_backup_archive(
+    *,
+    filename: str,
+    archive_b64: str,
+    backup_dir: Path,
+    min_free_disk_mb: int = 256,
+    keep_backups: int = 7,
+) -> dict[str, Any]:
+    """Verify an incoming snapshot archive (for `storage_node`) and store it atomically with `0600`."""
+    clean_name = str(filename or "").strip()
+    if not _ARCHIVE_FILENAME_RE.fullmatch(clean_name) or "/" in clean_name or "\\" in clean_name or ".." in clean_name:
+        raise ValueError(f"Unsafe backup archive filename: {filename!r}")
+    if not isinstance(archive_b64, str) or not archive_b64:
+        raise ValueError("Missing archive_b64 payload")
+    try:
+        raw = base64.b64decode(archive_b64.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError(f"Invalid base64 archive payload: {exc}") from exc
+    if len(raw) > MAX_REMOTE_ARCHIVE_BYTES:
+        raise ValueError(f"Received archive exceeds max transfer limit ({MAX_REMOTE_ARCHIVE_BYTES} bytes)")
+
+    ok_space, free_mb, _ = check_disk_space(backup_dir, min_free_mb=min_free_disk_mb)
+    if not ok_space:
+        raise OSError(f"Insufficient free disk space in '{backup_dir}': {free_mb} MB < {min_free_disk_mb} MB required")
+
+    ensure_secure_dir(backup_dir)
+    with tempfile.TemporaryDirectory(prefix="pc-recv-") as td:
+        tmp_verify = Path(td) / clean_name
+        tmp_verify.write_bytes(raw)
+        manifest, _entries = read_and_verify_snapshot_archive(tmp_verify)
+
+    dest = backup_dir / clean_name
+    _atomic_write_bytes(dest, raw, mode=0o600)
+    pruned = prune_old_snapshots(
+        backup_dir,
+        keep_backups=keep_backups,
+        protected_snapshot_ids={clean_name[: -len(".tar.gz")]},
+    )
+    return {
+        "stored": True,
+        "archive_path": str(dest),
+        "archive_sha256": sha256_bytes(raw),
+        "size_bytes": len(raw),
+        "snapshot_id": manifest.get("snapshot_id", ""),
+        "pruned": pruned,
+    }
