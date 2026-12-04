@@ -27,7 +27,10 @@
     "tier3_docker": {
       "image": "vaultwarden/server:latest",
       "network_mode": "bridge",
-      "cap_drop": ["ALL"],
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
       "no_new_privileges": true,
       "pids_limit": 256,
       "mounts": [{ "subpath": "data", "container": "/data" }],

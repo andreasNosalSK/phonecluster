@@ -66,7 +66,7 @@ The installer:
 curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/v1.2.3/install.sh | PHONECLUSTER_REF=v1.2.3 bash
 ```
 
-`PHONECLUSTER_REF` (or `--ref`) also accepts a commit id. Until the first release is published, the plain one-liner uses the tip of `main` and prints a `WARNING`; pin a commit you have reviewed with `PHONECLUSTER_REF=<commit>` to avoid that.
+`PHONECLUSTER_REF` (or `--ref`) also accepts a commit id. A ref of 7 to 64 hex digits is always read as a commit id, never as a tag or branch of that name. Until the first release is published, the plain one-liner uses the tip of `main` and prints a `WARNING`; pin a commit you have reviewed with `PHONECLUSTER_REF=<commit>` to avoid that.
 
 ---
 
@@ -167,6 +167,7 @@ pc sync
 | `WARNING: No PhoneCluster release tags (vX.Y.Z) exist yet` | No release has been published, so the installer used the tip of `main` | Expected until the first release. Pin a commit you reviewed with `PHONECLUSTER_REF=<commit>`. |
 | Update refused: `not a fast-forward of the current checkout` | `origin`'s history was rewritten, or the ref is an older unsigned release | Ask the maintainer what changed. To go back on purpose, see **Rolling back** in [section 6](#6-updating-safely). |
 | Update refused: `could not be verified against a trusted key` | The release is signed by a key this phone does not trust, or no key is configured | Import the maintainer's key ([section 6](#6-updating-safely)). Do not work around the check. |
+| Update refused: `refusing the ambiguous ref` | A tag or branch named like the commit id you pinned points to a different commit | Treat it as tampering and ask the maintainer. Do not delete the tag to get past the check; pin a commit or signed release you have reviewed. |
 | Update refused: `origin moved a release tag` | A published tag was changed on GitHub | Ask the maintainer. Delete the local tag (`git -C ~/phonecluster tag -d <tag>`) only once you trust the new one. |
 | Update refused: `has local changes to tracked files` | Files in `~/phonecluster` were edited, or a Master on another version synced its code over this checkout | Discard the edits (`git -C ~/phonecluster checkout -- .`) or keep updating this phone from the Master with `pc sync`. |
 
@@ -235,6 +236,8 @@ pc alerts enable \
 pc alerts test
 pc alerts history
 ```
+
+With the self-hosted `ntfy-alerts` app, alerts need its publish token: `pc alerts config --ntfy-url http://<phone>:8094/<ALERTS_TOPIC> --ntfy-token <NTFY_ALERTS_TOKEN>`, both from `pc apps credentials ntfy-alerts`. Subscribe in the ntfy phone app with the `NTFY_ADMIN_USER` login.
 
 Alerts automatically trigger on node offline/recovered transitions, thermal throttle/auto-pause, battery swell-risk / critical discharge, USB freeze watchdog actions, and canary auto-update failures/rollbacks.
 

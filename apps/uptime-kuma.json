@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "it",
   "tags": ["monitoring", "uptime", "alerts", "observability"],
-  "hardware_notes": "Lightweight status monitor on Tier 3 Snap Docker (3001/tcp) with Snap-safe /app/data mount.",
+  "hardware_notes": "Status monitor on Tier 3 Snap Docker (3001/tcp) with Snap-safe /app/data mount. The admin is created on first start from `pc apps credentials uptime-kuma`, so the setup page is never left open for the first visitor.",
   "description": "Uptime Kuma Self-Hosted Uptime & Service Alerting Dashboard (3001/tcp)",
   "arch": "arm64",
   "min_ram_mb": 256,
@@ -18,13 +18,21 @@
   ],
   "healthcheck": { "tcp": 3001, "interval_sec": 30 },
   "env_defaults": {
-    "TZ": "UTC"
+    "TZ": "UTC",
+    "UPTIME_KUMA_DB_TYPE": "sqlite",
+    "UPTIME_KUMA_ADMIN_USER": "phonecluster",
+    "UPTIME_KUMA_ADMIN_PASSWORD": "{{secret:uptime-kuma}}"
   },
   "adapters": {
     "tier3_docker": {
       "image": "louislam/uptime-kuma:1",
       "network_mode": "bridge",
-      "mounts": [{ "subpath": "data", "container": "/app/data" }],
+      "install_script": "scripts/apps/uptime_kuma_start.sh",
+      "command": ["sh", "/opt/phonecluster/uptime_kuma_start.sh", "node", "server/server.js"],
+      "mounts": [
+        { "subpath": "launcher", "container": "/opt/phonecluster" },
+        { "subpath": "data", "container": "/app/data" }
+      ],
       "env": {}
     }
   }

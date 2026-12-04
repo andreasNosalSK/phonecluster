@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "homelab",
   "tags": ["memos", "notes", "markdown", "knowledge", "homelab"],
-  "hardware_notes": "Lightweight Go/SQLite self-hosted Markdown notes server (5230/tcp, non-root uid 10001).",
+  "hardware_notes": "Go/SQLite Markdown notes server (5230/tcp, runs as uid 10001). The admin is declared at startup (Memos 26.10+) from `pc apps credentials memos-notes`, so the first sign-up can't claim it. Keeps only the CHOWN/SETUID/SETGID caps the image needs to drop to uid 10001.",
   "description": "Memos Privacy-First Self-Hosted Markdown Note-Taking Server (5230/tcp, ARM64)",
   "arch": "arm64",
   "min_ram_mb": 128,
@@ -19,16 +19,27 @@
   "healthcheck": { "tcp": 5230, "interval_sec": 30 },
   "env_defaults": {
     "MEMOS_MODE": "prod",
-    "MEMOS_PORT": "5230"
+    "MEMOS_PORT": "5230",
+    "MEMOS_ADMIN_USER": "phonecluster",
+    "MEMOS_ADMIN_PASSWORD": "{{secret:memos-notes}}"
   },
   "adapters": {
     "tier3_docker": {
       "image": "neosmemo/memos:stable",
       "network_mode": "bridge",
-      "cap_drop": ["ALL"],
+      "cap_drop": [
+        "AUDIT_WRITE", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
+        "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"
+      ],
       "no_new_privileges": true,
       "pids_limit": 256,
-      "mounts": [{ "subpath": "data", "container": "/var/opt/memos" }],
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/memos_start.sh",
+      "command": ["/opt/phonecluster/memos_start.sh", "/etc/memos/config", "/usr/local/memos/entrypoint.sh", "/usr/local/memos/memos"],
+      "mounts": [
+        { "subpath": "launcher", "container": "/opt/phonecluster" },
+        { "subpath": "data", "container": "/var/opt/memos" }
+      ],
       "env": {}
     }
   }

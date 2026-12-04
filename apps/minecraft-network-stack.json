@@ -3,7 +3,7 @@
   "type": "stack",
   "category": "gaming",
   "tags": ["minecraft", "papermc", "velocity", "redis", "gaming", "stack"],
-  "hardware_notes": "Multi-phone Minecraft network: Redis Cache (6379) -> PaperMC backend (25566/tcp) -> Velocity public proxy (25565/tcp). The backend keeps Mojang online mode so players can join it directly; to route them through Velocity, configure Velocity's server list and modern forwarding secret plus Paper's proxies.velocity settings, then set ONLINE_MODE=FALSE.",
+  "hardware_notes": "Redis (6379) -> PaperMC backend (25566/tcp) -> Velocity proxy (25565/tcp). The backend stays in Mojang online mode. To route players through Velocity, set up Velocity modern forwarding and Paper's proxies.velocity first, then ONLINE_MODE=FALSE; never offline mode without the secret.",
   "description": "Multi-Phone Minecraft Network Stack: Redis Cache -> PaperMC Backend (25566) -> Velocity Proxy (25565)",
   "services": [
     {

@@ -298,6 +298,43 @@ class _UpdateScenarios:
         self.assertEqual(fx.head(phone), c2)
         self.assertIn("WARNING: 'edge' is a branch", outcome.output)
 
+    def test_tag_named_like_a_pinned_commit_cannot_redirect_it(self):
+        fx = self.fx
+        c1 = fx.commit("first")
+        reviewed = fx.commit("reviewed")
+        tampered = fx.commit("tampered")
+        fx.tag(reviewed[:12], tampered)  # pushed by whoever controls origin
+        fx.tag(tampered[:12], tampered)  # a same-named tag on the same commit is harmless
+        fx.push()
+        phone = fx.clone(at=c1)
+
+        outcome = self.update(phone, reviewed[:12])
+
+        self.assertRefused(
+            outcome,
+            f"'{reviewed[:12]}' is commit {reviewed[:12]}, but refs/tags/{reviewed[:12]} points to {tampered[:12]};"
+            " refusing the ambiguous ref",
+        )
+        self.assertEqual(fx.head(phone), c1)
+
+        outcome = self.update(phone, tampered[:12])
+        self.assertTrue(outcome.ok, outcome.output)
+        self.assertIn(f"Selected commit {tampered[:12]}", outcome.output)
+        self.assertEqual(fx.head(phone), tampered)
+
+    def test_hex_ref_never_falls_back_to_a_tag(self):
+        fx = self.fx
+        c1 = fx.commit("first")
+        c2 = fx.commit("second")
+        fx.tag("0badc0de", c2)
+        fx.push()
+        phone = fx.clone(at=c1)
+
+        outcome = self.update(phone, "0badc0de")
+
+        self.assertRefused(outcome, "unknown PhoneCluster commit '0badc0de'")
+        self.assertEqual(fx.head(phone), c1)
+
     def test_checkout_already_ahead_of_newest_release_is_left_alone(self):
         fx = self.fx
         c1 = fx.commit("first")
@@ -625,6 +662,21 @@ class InstallerUpdateTests(_UpdateScenarios, unittest.TestCase):
         self.assertEqual(tracking.returncode, 0, tracking.stdout + tracking.stderr)
         self.assertEqual(fx.head(fx.root / "tracking"), c2)
         self.assertIn("WARNING: No PhoneCluster release tags (vX.Y.Z) exist yet", tracking.stderr)
+
+    def test_fresh_install_pin_is_not_redirected_by_a_same_named_tag(self):
+        fx = self.fx
+        reviewed = fx.commit("reviewed")
+        tampered = fx.commit("tampered")
+        fx.tag(reviewed[:10], tampered)
+        fx.push()
+        fx.env["PHONECLUSTER_REPO_URL"] = str(fx.origin)
+        target = fx.root / "phone"
+
+        proc = _run_installer(fx, target, reviewed[:10])
+
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(f"but refs/tags/{reviewed[:10]} points to {tampered[:12]}; refusing the ambiguous ref", proc.stderr)
+        self.assertFalse(target.exists())
 
     def test_failed_fresh_install_leaves_no_unverified_code_behind(self):
         fx = self.fx

@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "it",
   "tags": ["ntfy", "alerts", "notifications", "push", "ops", "it"],
-  "hardware_notes": "Self-hosted push notification server (8094/tcp); integrates directly with `pc alerts` for zero-cloud phone alerts. Anonymous by default, so anyone who knows a topic can read it: publish alerts to the unguessable ALERTS_TOPIC from `pc apps credentials ntfy-alerts`.",
+  "hardware_notes": "Self-hosted push server (8094/tcp) for `pc alerts`. Accounts required (ntfy v2.14+): `pc apps credentials ntfy-alerts` shows the admin login for the ntfy app and NTFY_ALERTS_TOKEN, which can only publish to ALERTS_TOPIC. Use both in `pc alerts config --ntfy-url ... --ntfy-token ...`.",
   "description": "ntfy Self-Hosted HTTP Pub-Sub Push Notification Server (8094/tcp, integrates natively with `pc alerts`)",
   "arch": "arm64",
   "min_ram_mb": 96,
@@ -20,19 +20,29 @@
   "env_defaults": {
     "TZ": "UTC",
     "NTFY_CACHE_FILE": "/var/cache/ntfy/cache.db",
+    "NTFY_AUTH_FILE": "/var/cache/ntfy/user.db",
+    "NTFY_AUTH_DEFAULT_ACCESS": "deny-all",
+    "NTFY_ADMIN_USER": "phonecluster",
+    "NTFY_ADMIN_PASSWORD": "{{secret:ntfy-alerts-admin}}",
+    "NTFY_ALERTS_TOKEN": "{{secret:ntfy-alerts-token:ntfy-token}}",
     "ALERTS_TOPIC": "{{secret:ntfy-alerts-topic}}"
   },
   "adapters": {
     "tier3_docker": {
       "image": "binwiederhier/ntfy:latest",
       "network_mode": "bridge",
-      "cap_drop": ["ALL"],
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
       "no_new_privileges": true,
       "pids_limit": 128,
-      "command": ["serve"],
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/ntfy_start.sh",
+      "command": ["/etc/ntfy/ntfy_start.sh"],
       "mounts": [
-        { "subpath": "cache", "container": "/var/cache/ntfy" },
-        { "subpath": "config", "container": "/etc/ntfy" }
+        { "subpath": "config", "container": "/etc/ntfy" },
+        { "subpath": "cache", "container": "/var/cache/ntfy" }
       ],
       "env": {}
     }

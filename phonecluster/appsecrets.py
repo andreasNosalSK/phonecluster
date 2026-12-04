@@ -17,7 +17,11 @@ never leaves the Master (workers only receive the derived values for the apps th
 independent of ``auth_token``, so ``pc token --rotate`` does not invalidate app logins.
 
 Values are lowercase hex on purpose: they are safe inside shell double quotes, YAML, docker
-``-e`` flags, and ``mosquitto_passwd`` arguments without any escaping.
+env files, and ``mosquitto_passwd`` input without any escaping.
+
+An app that needs a fixed token shape names a format after the label, for example
+``{{secret:ntfy-alerts-token:ntfy-token}}`` -> ``tk_`` + the first 29 characters of that label's value
+(ntfy access tokens are exactly 32 characters).
 """
 
 from __future__ import annotations
@@ -30,7 +34,8 @@ import secrets
 from collections.abc import Callable, Mapping
 from typing import Any
 
-SECRET_REF_RE = re.compile(r"^\{\{secret:([a-z0-9][a-z0-9._-]{0,63})\}\}$")
+# `{{secret:<label>}}` or `{{secret:<label>:<format>}}`; see SECRET_FORMATS.
+SECRET_REF_RE = re.compile(r"^\{\{secret:([a-z0-9][a-z0-9._-]{0,63}(?::ntfy-token)?)\}\}$")
 # Publicly known defaults that older profiles (and copies of them in apps/custom/) shipped.
 LEGACY_DEFAULT_PASSWORDS = frozenset({"change-me-phonecluster"})
 APP_SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -68,8 +73,21 @@ def derive_app_secret(key: str, label: str) -> str:
     ).hexdigest()[:32]
 
 
+# Token shapes some apps require, applied to the label's 32-hex value.
+SECRET_FORMATS: dict[str, Callable[[str], str]] = {
+    "ntfy-token": lambda raw: "tk_" + raw[:29],
+}
+
+
+def derive_secret_value(key: str, ref: str) -> str:
+    """Derive the value of a placeholder reference: `<label>` or `<label>:<format>`."""
+    label, _, fmt = ref.partition(":")
+    raw = derive_app_secret(key, label)
+    return SECRET_FORMATS[fmt](raw) if fmt else raw
+
+
 def secret_label_for(app_name: str, env_key: str, value: Any) -> str | None:
-    """Return the secret label an env value refers to, or None for an ordinary literal value."""
+    """Return the secret reference (`<label>` or `<label>:<format>`) of an env value, or None for a literal."""
     if not isinstance(value, str):
         return None
     match = SECRET_REF_RE.fullmatch(value)
@@ -111,8 +129,8 @@ def resolve_secret_refs(
     if not refs:
         return resolved, []
     key = key_provider()
-    for env_key, label in refs.items():
-        resolved[env_key] = derive_app_secret(key, label)
+    for env_key, ref in refs.items():
+        resolved[env_key] = derive_secret_value(key, ref)
     return resolved, sorted(refs)
 
 
@@ -140,7 +158,7 @@ def describe_app_credentials(profile: Mapping[str, Any], key: str) -> dict[str, 
     out: dict[str, str] = {}
     for env_key, value in sorted(env.items()):
         if env_key in refs:
-            out[env_key] = derive_app_secret(key, refs[env_key])
+            out[env_key] = derive_secret_value(key, refs[env_key])
         elif _USERNAME_KEY_RE.search(env_key) and value and not value.startswith("{{"):
             out[env_key] = value
     return out

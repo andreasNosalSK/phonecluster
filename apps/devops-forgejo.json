@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "it",
   "tags": ["git", "forgejo", "devops", "ci", "uniza-fri"],
-  "hardware_notes": "Lightweight self-hosted Git forge on Tier 3 Snap Docker (3000/tcp web + 2222/tcp SSH) with Snap-safe /data mount.",
+  "hardware_notes": "Self-hosted Git forge on Tier 3 Snap Docker (3000/tcp web, 2222/tcp SSH). No open install page: the generated SECRET_KEY locks it, sign-up starts closed, and the admin is created from `pc apps credentials devops-forgejo`. Applies to a new data folder only.",
   "description": "Forgejo Self-Hosted Git Server & Student Team Repository Hub (3000/tcp & 2222/tcp)",
   "arch": "arm64",
   "min_ram_mb": 384,
@@ -21,13 +21,24 @@
   "env_defaults": {
     "TZ": "UTC",
     "USER_UID": "1000",
-    "USER_GID": "1000"
+    "USER_GID": "1000",
+    "SECRET_KEY": "{{secret:devops-forgejo-secret-key}}",
+    "DISABLE_REGISTRATION": "true",
+    "FORGEJO_ADMIN_USER": "phonecluster",
+    "FORGEJO_ADMIN_EMAIL": "admin@phonecluster.lan",
+    "FORGEJO_ADMIN_PASSWORD": "{{secret:devops-forgejo}}"
   },
   "adapters": {
     "tier3_docker": {
       "image": "codeberg.org/forgejo/forgejo:9",
       "network_mode": "bridge",
-      "mounts": [{ "subpath": "data", "container": "/data" }],
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/forgejo_start.sh",
+      "command": ["/opt/phonecluster/forgejo_start.sh", "/usr/bin/entrypoint"],
+      "mounts": [
+        { "subpath": "launcher", "container": "/opt/phonecluster" },
+        { "subpath": "data", "container": "/data" }
+      ],
       "env": {}
     }
   }

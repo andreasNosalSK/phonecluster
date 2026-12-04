@@ -8,7 +8,8 @@
 # see `pc apps credentials go2rtc-camera-hub`) and restricts `exec:` sources to ffmpeg. That file is
 # loaded after your own go2rtc.yaml, so your streams stay untouched. Without a usable password the
 # launcher refuses to start: an open go2rtc API lets anyone add `exec:` sources and run commands.
-# go2rtc itself still skips auth for requests from localhost.
+# `local_auth: true` makes the API ask localhost callers too (older go2rtc versions ignore it); go2rtc's
+# RTSP server has no such option and still trusts localhost.
 set -eu
 
 CONF_DIR="${1:-.}"
@@ -38,6 +39,7 @@ AUTH_FILE="${CONF_DIR}/phonecluster-auth.yaml"
     echo "api:"
     echo "  username: \"${USER_NAME}\""
     echo "  password: \"${PASSWORD}\""
+    echo "  local_auth: true"
     echo "rtsp:"
     echo "  username: \"${USER_NAME}\""
     echo "  password: \"${PASSWORD}\""

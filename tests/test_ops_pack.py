@@ -660,7 +660,10 @@ class CatalogHardeningCliAndDashboardTests(unittest.TestCase):
         dk_beszel = validate_docker_adapter(by_name["beszel-hub"]["adapters"]["tier3_docker"])
         self.assertTrue(dk_beszel["no_new_privileges"])
         self.assertTrue(dk_beszel["read_only"])
-        self.assertEqual(dk_beszel["cap_drop"], ["ALL"])
+        # Every default capability is dropped except DAC_OVERRIDE: Beszel runs as root and has to create its
+        # database in the data folder, which belongs to the worker's user (with ALL dropped it never starts).
+        self.assertNotIn("DAC_OVERRIDE", dk_beszel["cap_drop"])
+        self.assertTrue({"CHOWN", "SETUID", "SETGID", "NET_RAW", "MKNOD", "NET_BIND_SERVICE"} <= set(dk_beszel["cap_drop"]))
         self.assertEqual(dk_beszel["pids_limit"], 128)
 
     def test_supervisor_emits_docker_hardening_flags_and_audit(self) -> None:

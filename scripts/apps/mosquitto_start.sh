@@ -38,6 +38,13 @@ case "${MQTT_USER}" in
     exit 2
     ;;
 esac
+case "${MQTT_USER}${MQTT_PASS}" in
+  *"
+"*|*"$(printf '\r')"*)
+    echo "Error: MQTT_USERNAME / MQTT_PASSWORD must not contain line breaks." >&2
+    exit 2
+    ;;
+esac
 if [ -n "${MQTT_PASS}" ] && ! command -v mosquitto_passwd >/dev/null 2>&1; then
   echo "WARN: mosquitto_passwd not found; cannot enable authentication." >&2
   MQTT_PASS=""
@@ -62,7 +69,14 @@ if [ -n "${MQTT_PASS}" ]; then
   (
     umask 077
     rm -f "${PASSWD_FILE}.tmp"
-    mosquitto_passwd -b -c "${PASSWD_FILE}.tmp" "${MQTT_USER}" "${MQTT_PASS}" >/dev/null
+    # Write "user:password" to a private file and hash it in place (-U), so the password never
+    # shows up in a process list the way `mosquitto_passwd -b ... <password>` would.
+    printf '%s:%s\n' "${MQTT_USER}" "${MQTT_PASS}" > "${PASSWD_FILE}.tmp"
+    if ! mosquitto_passwd -U "${PASSWD_FILE}.tmp" >/dev/null; then
+      rm -f "${PASSWD_FILE}.tmp"
+      echo "Error: mosquitto_passwd could not hash the MQTT password." >&2
+      exit 1
+    fi
     mv -f "${PASSWD_FILE}.tmp" "${PASSWD_FILE}"
   )
   chmod 600 "${PASSWD_FILE}"

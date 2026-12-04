@@ -6,7 +6,9 @@ repository code runs. ``tests/test_release_pinning.py`` runs both through the
 same scenarios, so change their rules and messages together.
 
 * ``ref`` (``--ref`` / ``PHONECLUSTER_REF``) names a tag, a commit id or a branch
-  of ``origin``. Branches move, so they print a warning.
+  of ``origin``. Branches move, so they print a warning. A ref of 7 to 64 hex
+  digits always means a commit id: a tag or branch with that name that points
+  elsewhere makes the ref ambiguous and is refused, so it cannot redirect a pin.
 * Without a ref the newest ``vMAJOR.MINOR.PATCH`` tag is used. While no release
   tag exists, the tip of ``origin/main`` is used with a warning.
 * A signed tag must pass ``git tag -v`` and a signed commit ``git verify-commit``.
@@ -139,17 +141,51 @@ def release_tags(repo: Path) -> list[str]:
     return [name for _, name in sorted(versions, reverse=True)]
 
 
+def _commit_by_id(repo: Path, commit_id: str) -> str | None:
+    """Resolve a full or abbreviated commit id as an object name only, never as a tag or branch name.
+
+    `git rev-parse <hex>` prefers a ref of that name over an abbreviated object id, so a tag named
+    like a pinned commit would win; `--disambiguate` only lists objects.
+    """
+    prefix = commit_id.lower()
+    listed = _git(repo, "rev-parse", f"--disambiguate={prefix}", check=False).stdout.split()
+    commits = [
+        oid for oid in listed
+        if oid.startswith(prefix) and _git(repo, "cat-file", "-t", oid, check=False).stdout.strip() == "commit"
+    ]
+    if len(commits) > 1:
+        raise UpdateError(f"commit id '{commit_id}' matches {len(commits)} commits; use more digits.")
+    return commits[0] if commits else None
+
+
+def _select_commit(repo: Path, ref: str) -> Target:
+    commit = _commit_by_id(repo, ref)
+    if not commit:
+        raise UpdateError(
+            f"unknown PhoneCluster commit '{ref}': no commit has that id"
+            " (a ref of 7 to 64 hex digits always names a commit)."
+        )
+    for other in (f"refs/tags/{ref}", f"refs/remotes/{REMOTE}/{ref}"):
+        other_commit = _commit_of(repo, other)
+        if other_commit and other_commit != commit:
+            raise UpdateError(
+                f"'{ref}' is commit {commit[:12]}, but {other} points to {other_commit[:12]};"
+                " refusing the ambiguous ref.\n"
+                "  A tag or branch named like a commit id could redirect a pinned install."
+                " Ask the maintainer why it exists."
+            )
+    return Target(ref, "commit", commit, explicit=True)
+
+
 def select_target(repo: Path, ref: str | None = None) -> Target:
-    """Resolve ``ref`` (tag, then commit id, then origin branch), or pick the default release."""
+    """Resolve ``ref`` (commit id if it is 7-64 hex digits, else tag, then origin branch), or pick the default release."""
     if ref:
         validate_ref(ref)
+        if _COMMIT_ID_RE.fullmatch(ref):
+            return _select_commit(repo, ref)
         commit = _commit_of(repo, f"refs/tags/{ref}")
         if commit:
             return Target(ref, "tag", commit, explicit=True)
-        if _COMMIT_ID_RE.fullmatch(ref):
-            commit = _commit_of(repo, ref)
-            if commit and commit.startswith(ref.lower()):
-                return Target(ref, "commit", commit, explicit=True)
         commit = _commit_of(repo, f"refs/remotes/{REMOTE}/{ref}")
         if commit:
             return Target(ref, "branch", commit, explicit=True)

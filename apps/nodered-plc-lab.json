@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "mechatronics",
   "tags": ["nodered", "plc", "modbus", "mqtt", "automation"],
-  "hardware_notes": "Runs on Tier 3 Snap Docker (Snap-safe `/data` mount) or Tier 2 Debian; exposes Flow Editor on 1880/tcp behind a generated login. Receives authenticated MQTT & Tuya Bridge env vars (`pc apps credentials nodered-plc-lab`); import starter flows from `examples/nodered/mechatronics_plc_and_printlab_flows.json`.",
+  "hardware_notes": "Tier 3 Snap Docker (Snap-safe `/data` mount) or Tier 2 Debian; Flow Editor on 1880/tcp behind a generated login. Gets authenticated MQTT & Tuya Bridge env vars (`pc apps credentials nodered-plc-lab`); import starter flows from `examples/nodered/mechatronics_plc_and_printlab_flows.json`.",
   "description": "Node-RED Visual PLC, MQTT & Industrial Automation Lab (1880/tcp)",
   "arch": "arm64",
   "min_ram_mb": 384,

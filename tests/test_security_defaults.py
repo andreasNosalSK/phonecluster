@@ -570,8 +570,11 @@ class TestMosquittoLauncher(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         fake_bin = self.tmp / "bin"
         fake_bin.mkdir()
+        # Like the real `mosquitto_passwd -U FILE`: hash the plain "user:password" lines in place.
         (fake_bin / "mosquitto_passwd").write_text(
-            '#!/bin/sh\n[ "$1" = "-b" ] && [ "$2" = "-c" ] || exit 9\nprintf \'%s:$7$fakehash\\n\' "$4" > "$3"\n',
+            '#!/bin/sh\n[ "$1" = "-U" ] && [ "$#" -eq 2 ] || exit 9\n'
+            'echo "$(id -u) $(stat -c %a "$2") $(cat "$2")" > "$2.seen"\n'
+            'sed -i "s/:.*/:\\$7\\$fakehash/" "$2"\n',
             encoding="utf-8",
         )
         (fake_bin / "mosquitto").write_text('#!/bin/sh\necho "MOSQUITTO $*"\n', encoding="utf-8")
@@ -601,9 +604,18 @@ class TestMosquittoLauncher(unittest.TestCase):
         self.assertIn(f"password_file {self.conf_dir}/passwd", conf)
         self.assertIn(f"persistence_location {self.tmp / 'data'}/", conf)
         passwd = self.conf_dir / "passwd"
-        self.assertEqual(passwd.read_text().split(":")[0], "phonecluster")
+        self.assertEqual(passwd.read_text(), "phonecluster:$7$fakehash\n")
         self.assertEqual(stat.S_IMODE(passwd.stat().st_mode), 0o600)
         self.assertIn(f"MOSQUITTO -c {self.conf_dir}/mosquitto.conf -v", res.stdout)
+        # The plain password reached mosquitto_passwd in a private file, never as an argument.
+        seen = (self.conf_dir / "passwd.tmp.seen").read_text().split()
+        self.assertEqual(seen[1:], ["600", "phonecluster:" + "f" * 32])
+
+    def test_password_with_a_line_break_is_refused(self) -> None:
+        res = self._run("abc\ndef")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("must not contain line breaks", res.stderr)
+        self.assertFalse((self.conf_dir / "passwd").exists())
 
     def test_missing_or_unresolved_password_fails_closed_to_localhost(self) -> None:
         for pw in (None, "", "{{secret:mqtt}}", "change-me-phonecluster"):

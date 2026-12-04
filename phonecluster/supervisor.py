@@ -14,6 +14,7 @@ Zero external dependencies (Python 3.9+ stdlib only). Supports:
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import math
@@ -57,6 +58,8 @@ _SAFE_SCRIPT_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_DOCKER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,200}$")
 _SAFE_ENTRYPOINT_RE = re.compile(r"^(?:/[A-Za-z0-9._/-]{1,127}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$")
 _SAFE_REL_SUBPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+# Holds the short-lived `docker run --env-file` files; no app volume may live in or mount it.
+DOCKER_ENV_FILE_DIR = ".phonecluster-env"
 _SAFE_CONTAINER_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*$")
 _SAFE_CAP_NAME_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
 _SAFE_TMPFS_SPEC_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*(?::[A-Za-z0-9=,._-]+)?$")
@@ -174,6 +177,8 @@ def resolve_snap_safe_data_dir(
     clean_pdir = validate_relative_subpath(persistent_dir, field_name="persistent_dir")
     root = (base_root if base_root is not None else (Path.home() / "phonecluster" / "docker-data")).resolve()
     rel = Path(clean_pdir)
+    if rel.parts[0] == DOCKER_ENV_FILE_DIR:
+        raise ValueError(f"persistent_dir {persistent_dir!r} is reserved for PhoneCluster's container env files")
     if subpath:
         rel = rel / validate_relative_subpath(subpath, field_name="mount subpath")
     candidate = root / rel
@@ -1653,8 +1658,24 @@ class ServiceSupervisor:
                 expose = int(p["expose"]) if p.get("expose") else internal
                 proto = p["proto"]
                 cmd.extend(["-p", f"{expose}:{internal}/{proto}"])
+        # Env values (generated passwords among them) go through a private, short-lived --env-file so
+        # they never appear in the host's process list. A value with a line break cannot be written
+        # to an env file and stays a `-e` argument.
+        file_env = {k: str(v) for k, v in merged_env.items() if "\n" not in str(v) and "\r" not in str(v)}
+        env_file: Path | None = None
+        if file_env:
+            try:
+                env_file = self._write_docker_env_file(file_env)
+            except (OSError, ValueError) as exc:
+                err = f"could not write the container env file: {exc}"
+                with self._lock:
+                    svc.status = "failed"
+                    svc.last_error = err
+                return False, err
+            cmd.extend(["--env-file", str(env_file)])
         for k, v in sorted(merged_env.items()):
-            cmd.extend(["-e", f"{k}={v}"])
+            if k not in file_env:
+                cmd.extend(["-e", f"{k}={v}"])
         cmd.extend(mount_args)
         if adapter_cfg.get("entrypoint"):
             cmd.extend(["--entrypoint", adapter_cfg["entrypoint"]])
@@ -1676,6 +1697,10 @@ class ServiceSupervisor:
                 svc.status = "failed"
                 svc.last_error = err
             return False, err
+        finally:
+            if env_file is not None:
+                with contextlib.suppress(OSError):
+                    env_file.unlink()
 
         if res.returncode != 0:
             err = (res.stderr or res.stdout or f"docker run exited {res.returncode}").strip()[:300]
@@ -1692,6 +1717,36 @@ class ServiceSupervisor:
             svc.last_error = ""
             self._save_services_locked()
         return True, ""
+
+    _ENV_FILE_MAX_AGE_SEC = 600.0
+
+    def _write_docker_env_file(self, env: dict[str, str]) -> Path:
+        """Write `KEY=VALUE` lines to a new 0600 file for `docker run --env-file`; the caller deletes it.
+
+        It lives under the docker data root because Snap-confined Docker (Ubuntu Touch) cannot read
+        hidden top-level folders of $HOME such as ~/.phonecluster.
+        """
+        env_dir = self.docker_data_root / DOCKER_ENV_FILE_DIR
+        if env_dir.is_symlink():
+            raise ValueError(f"Refusing symlinked env-file directory {env_dir}")
+        env_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(env_dir, 0o700)
+        now = time.time()
+        for stale in env_dir.glob("run-*.env"):  # Left behind only if a worker died mid-start
+            with contextlib.suppress(OSError):
+                if now - stale.lstat().st_mtime > self._ENV_FILE_MAX_AGE_SEC:
+                    stale.unlink()
+        fd, tmp = tempfile.mkstemp(prefix="run-", suffix=".env", dir=str(env_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                for key, value in sorted(env.items()):
+                    fh.write(f"{key}={value}\n")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return Path(tmp)
 
     def _docker_action(self, name: str, subcmd: str) -> bool:
         dk = find_executable("docker")

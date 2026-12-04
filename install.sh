@@ -72,6 +72,8 @@ ask() {
 # tests/test_release_pinning.py runs both through the same scenarios, so change
 # their rules and messages together.
 #   * RELEASE_REF (PHONECLUSTER_REF / --ref) names a tag, commit id or origin branch.
+#     7-64 hex digits always mean a commit id; a tag or branch of that name that
+#     points elsewhere is refused, so it cannot redirect a pinned install.
 #   * Otherwise the newest vMAJOR.MINOR.PATCH tag is used, or origin/main with a
 #     warning while no release tag exists.
 #   * Signed tags must pass `git tag -v` and signed commits `git verify-commit`.
@@ -106,18 +108,46 @@ pc_commit_of() {
   pc_git rev-parse --verify --quiet "$1^{commit}" 2>/dev/null
 }
 
+# Sets PC_COMMIT to the commit whose id starts with $1 and PC_ID_MATCHES to the number of such
+# commits. Object ids only: `git rev-parse <hex>` would prefer a tag or branch of that name.
+pc_commit_by_id() {
+  local prefix oid
+  prefix="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  PC_COMMIT="" PC_ID_MATCHES=0
+  while read -r oid; do
+    [[ "${oid}" == "${prefix}"* && "$(pc_git cat-file -t "${oid}" 2>/dev/null)" == "commit" ]] || continue
+    PC_COMMIT="${oid}"
+    PC_ID_MATCHES=$(( PC_ID_MATCHES + 1 ))
+  done < <(pc_git rev-parse --disambiguate="${prefix}" 2>/dev/null)
+}
+
 # Sets PC_KIND (tag, commit or branch), PC_NAME and PC_COMMIT.
 pc_select_ref() {
   PC_KIND="" PC_NAME="" PC_COMMIT=""
   if [[ -n "${RELEASE_REF}" ]]; then
-    local lower
-    lower="$(printf '%s' "${RELEASE_REF}" | tr '[:upper:]' '[:lower:]')"
     PC_NAME="${RELEASE_REF}"
+    if [[ "${RELEASE_REF}" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
+      local other other_commit
+      pc_commit_by_id "${RELEASE_REF}"
+      if (( PC_ID_MATCHES > 1 )); then
+        echo "Error: commit id '${RELEASE_REF}' matches ${PC_ID_MATCHES} commits; use more digits." >&2
+        return 1
+      elif [[ -z "${PC_COMMIT}" ]]; then
+        echo "Error: unknown PhoneCluster commit '${RELEASE_REF}': no commit has that id (a ref of 7 to 64 hex digits always names a commit)." >&2
+        return 1
+      fi
+      for other in "refs/tags/${RELEASE_REF}" "refs/remotes/origin/${RELEASE_REF}"; do
+        if other_commit="$(pc_commit_of "${other}")" && [[ "${other_commit}" != "${PC_COMMIT}" ]]; then
+          echo "Error: '${RELEASE_REF}' is commit ${PC_COMMIT:0:12}, but ${other} points to ${other_commit:0:12}; refusing the ambiguous ref." >&2
+          echo "  A tag or branch named like a commit id could redirect a pinned install. Ask the maintainer why it exists." >&2
+          return 1
+        fi
+      done
+      PC_KIND="commit"
+      return 0
+    fi
     if PC_COMMIT="$(pc_commit_of "refs/tags/${RELEASE_REF}")"; then
       PC_KIND="tag"
-    elif [[ "${RELEASE_REF}" =~ ^[0-9a-fA-F]{7,64}$ ]] && PC_COMMIT="$(pc_commit_of "${RELEASE_REF}")" \
-        && [[ "${PC_COMMIT}" == "${lower}"* ]]; then
-      PC_KIND="commit"
     elif PC_COMMIT="$(pc_commit_of "refs/remotes/origin/${RELEASE_REF}")"; then
       PC_KIND="branch"
     else

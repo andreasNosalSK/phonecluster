@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -315,6 +316,64 @@ class TestDockerEntrypointOption(unittest.TestCase):
             self.assertTrue(staged.is_file())
 
 
+class TestDockerEnvFile(unittest.TestCase):
+    """Generated passwords reach containers through a private --env-file, not `ps`-visible arguments."""
+
+    def _start(self, td: Path, env: dict[str, str], persistent_dir: str = "redis-cache"):
+        seen: dict[str, object] = {}
+
+        def _fake_run(argv, **_kw):
+            argv = [str(a) for a in argv]
+            if "run" in argv:
+                seen["argv"] = argv
+                if "--env-file" in argv:
+                    path = Path(argv[argv.index("--env-file") + 1])
+                    seen["path"] = path
+                    seen["mode"] = stat.S_IMODE(path.stat().st_mode)
+                    seen["dir_mode"] = stat.S_IMODE(path.parent.stat().st_mode)
+                    seen["content"] = path.read_text(encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, stdout="cid\n", stderr="")
+
+        sup = ServiceSupervisor(
+            type("_WS", (), {"node_id": "node1"})(),
+            state_dir=td / "state",
+            docker_data_root=td / "docker-data",
+            cmd_runner=_fake_run,
+            load_persisted=False,
+        )
+        prof = validate_profile(json.loads((APPS_DIR / "redis-cache.json").read_text(encoding="utf-8")))
+        sup._services["redis-cache"] = ManagedService(
+            name="redis-cache", adapter="tier3_docker", manifest=prof, ports=prof["ports"],
+            persistent_dir=persistent_dir, env=env,
+        )
+        with mock.patch("phonecluster.supervisor.shutil.which", return_value="/usr/bin/docker"):
+            ok, err = sup._start_docker_service("redis-cache")
+        return ok, err, seen
+
+    def test_secrets_go_through_a_private_env_file_that_is_removed_afterwards(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            secret = "c" * 32
+            ok, err, seen = self._start(Path(raw), {"REDIS_PASSWORD": secret, "MULTI": "line1\nline2"})
+            self.assertTrue(ok, err)
+            argv = seen["argv"]
+            self.assertFalse(any(secret in a for a in argv), argv)
+            self.assertEqual(seen["mode"], 0o600)
+            self.assertEqual(seen["dir_mode"], 0o700)
+            self.assertIn(f"REDIS_PASSWORD={secret}\n", seen["content"])
+            self.assertFalse(seen["path"].exists())
+            self.assertLess(argv.index("--env-file"), argv.index("redis:7-alpine"))
+            # A value with a line break cannot live in an env file and stays an argument.
+            self.assertIn("MULTI=line1\nline2", argv)
+            self.assertNotIn("MULTI", seen["content"])
+
+    def test_the_env_file_folder_cannot_be_used_as_an_app_volume(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            ok, err, seen = self._start(Path(raw), {"REDIS_PASSWORD": "d" * 32}, persistent_dir=".phonecluster-env")
+            self.assertFalse(ok)
+            self.assertIn("reserved", err)
+            self.assertNotIn("argv", seen)
+
+
 class _LauncherCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="pc-launch-"))
@@ -329,7 +388,9 @@ class _LauncherCase(unittest.TestCase):
         return exe
 
     def run_launcher(self, script: str, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
-        full = {k: v for k, v in os.environ.items() if not k.startswith(("GO2RTC_", "SYNCTHING_"))}
+        prefixes = ("GO2RTC_", "SYNCTHING_", "NTFY_", "FORGEJO_", "UPTIME_KUMA_", "MEMOS_", "PHONECLUSTER_BOOTSTRAP")
+        drop = {"ALERTS_TOPIC", "SECRET_KEY", "DISABLE_REGISTRATION", "USER", "HTTP_PORT"}
+        full = {k: v for k, v in os.environ.items() if not k.startswith(prefixes) and k not in drop}
         full["PATH"] = f"{self.bin}:{full['PATH']}"
         full.update(env)
         return subprocess.run(["sh", str(EDGE_DIR / script), *args], env=full, capture_output=True, text=True, timeout=20)
@@ -343,7 +404,7 @@ class TestGo2rtcLauncher(_LauncherCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(f"ARGS -config {conf}/go2rtc.yaml -config {conf}/phonecluster-auth.yaml", res.stdout)
         auth = (conf / "phonecluster-auth.yaml").read_text(encoding="utf-8")
-        self.assertIn('api:\n  username: "phonecluster"\n  password: "' + "a" * 32 + '"', auth)
+        self.assertIn('api:\n  username: "phonecluster"\n  password: "' + "a" * 32 + '"\n  local_auth: true\n', auth)
         self.assertIn('rtsp:\n  username: "phonecluster"', auth)
         self.assertIn("allow_paths: [ffmpeg]", auth)
         self.assertEqual((conf / "phonecluster-auth.yaml").stat().st_mode & 0o077, 0)
@@ -379,6 +440,182 @@ class TestSyncthingLauncher(_LauncherCase):
             self.assertNotIn("RAN", res.stdout)
 
 
+class TestNtfyLauncher(_LauncherCase):
+    TOKEN = "tk_" + "a1b2c3d4e5" * 2 + "f6g7h8i9j"
+    TOPIC = "f" * 32
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.log = self.tmp / "ntfy.log"
+        # `ntfy user hash` reads the password twice from stdin; `serve` reports what it was given.
+        self.fake(
+            "ntfy",
+            f'if [ "$1 $2" = "user hash" ]; then read -r a; read -r b; [ "$a" = "$b" ] || exit 3;\n'
+            f'  echo "HASH argv=[$*]" >> "{self.log}"; echo "\\$2a\\$10\\$fakehashfor${{#a}}chars"; exit 0; fi\n'
+            f'echo "SERVE $* USERS=$NTFY_AUTH_USERS ACCESS=$NTFY_AUTH_ACCESS TOKENS=$NTFY_AUTH_TOKENS '
+            f'FILE=$NTFY_AUTH_FILE DEFAULT=$NTFY_AUTH_DEFAULT_ACCESS ADMINPW=${{NTFY_ADMIN_PASSWORD:-unset}}" >> "{self.log}"\n',
+        )
+
+    def test_provisions_admin_and_publish_only_alerts_token(self) -> None:
+        res = self.run_launcher(
+            "ntfy_start.sh", ["--listen-http", ":80"],
+            {"NTFY_ADMIN_PASSWORD": "p" * 32, "NTFY_ALERTS_TOKEN": self.TOKEN, "ALERTS_TOPIC": self.TOPIC},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([ln for ln in lines if ln.startswith("HASH")], ["HASH argv=[user hash]"] * 2)
+        serve = lines[-1]
+        self.assertTrue(serve.startswith("SERVE serve --listen-http :80 "), serve)
+        self.assertIn("USERS=phonecluster:$2a$10$fakehashfor32chars:admin,phonecluster-alerts:$2a$10$fakehashfor48chars:user", serve)
+        self.assertIn(f"ACCESS=phonecluster-alerts:{self.TOPIC}:wo ", serve)
+        self.assertIn(f"TOKENS=phonecluster-alerts:{self.TOKEN}:phonecluster-alerts ", serve)
+        self.assertIn("FILE=/var/cache/ntfy/user.db DEFAULT=deny-all ADMINPW=unset", serve)
+        self.assertNotIn("p" * 32, self.log.read_text(encoding="utf-8"))
+
+    def test_refuses_to_start_without_accounts_or_with_a_bad_token(self) -> None:
+        good = {"NTFY_ADMIN_PASSWORD": "p" * 32, "NTFY_ALERTS_TOKEN": self.TOKEN, "ALERTS_TOPIC": self.TOPIC}
+        for change in (
+            {"NTFY_ADMIN_PASSWORD": ""},
+            {"NTFY_ADMIN_PASSWORD": "{{secret:ntfy-alerts-admin}}"},
+            {"NTFY_ADMIN_USER": "bad user"},
+            {"NTFY_ADMIN_USER": "phonecluster-alerts"},
+            {"NTFY_ALERTS_TOKEN": "tk_short"},
+            {"NTFY_ALERTS_TOKEN": "xx" + self.TOKEN[2:]},
+            {"ALERTS_TOPIC": "{{secret:ntfy-alerts-topic}}"},
+        ):
+            res = self.run_launcher("ntfy_start.sh", [], {**good, **change})
+            self.assertEqual(res.returncode, 1, change)
+            self.assertFalse(self.log.exists() and "SERVE" in self.log.read_text(encoding="utf-8"), change)
+
+
+class TestForgejoLauncher(_LauncherCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.log = self.tmp / "forgejo.log"
+        self.fake("wget", "exit 0\n")
+        self.fake("su-exec", f'echo "SUEXEC $*" >> "{self.log}"\n')
+        self.entry = self.fake("entrypoint", f'echo "ENTRY $* REG=$DISABLE_REGISTRATION" >> "{self.log}"; sleep 1\n')
+        self.env = {
+            "SECRET_KEY": "k" * 32, "FORGEJO_ADMIN_PASSWORD": "q" * 32,
+            "USER": "git", "PHONECLUSTER_BOOTSTRAP_TRIES": "2",
+        }
+
+    def _wait_for(self, needle: str) -> str:
+        for _ in range(50):
+            text = self.log.read_text(encoding="utf-8") if self.log.exists() else ""
+            if needle in text:
+                return text
+            threading.Event().wait(0.1)
+        self.fail(f"{needle!r} never appeared in {self.log}")
+
+    def test_hands_over_to_the_image_and_creates_the_admin(self) -> None:
+        res = self.run_launcher("forgejo_start.sh", [str(self.entry)], self.env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        text = self._wait_for("SUEXEC")
+        self.assertIn("ENTRY  REG=true", text)
+        self.assertIn(
+            "SUEXEC git forgejo admin user create --admin --username phonecluster --password " + "q" * 32
+            + " --email admin@phonecluster.lan --must-change-password=false",
+            text,
+        )
+
+    def test_refuses_an_open_install_page_or_missing_admin(self) -> None:
+        for change in (
+            {"SECRET_KEY": ""},
+            {"SECRET_KEY": "{{secret:devops-forgejo-secret-key}}"},
+            {"FORGEJO_ADMIN_PASSWORD": ""},
+            {"FORGEJO_ADMIN_USER": "-rf"},
+            {"FORGEJO_ADMIN_EMAIL": "not-an-email"},
+        ):
+            res = self.run_launcher("forgejo_start.sh", [str(self.entry)], {**self.env, **change})
+            self.assertEqual(res.returncode, 1, change)
+        self.assertFalse(self.log.exists())
+
+
+class TestUptimeKumaLauncher(_LauncherCase):
+    def test_runs_the_setup_bootstrap_then_the_server(self) -> None:
+        log = self.tmp / "node.log"
+        script = self.tmp / "bootstrap.js"
+        self.fake(
+            "node",
+            f'if [ "$1" = "-e" ]; then printf "%s" "$2" > "{script}"; echo "BOOT pw=${{#UPTIME_KUMA_ADMIN_PASSWORD}}" >> "{log}";\n'
+            f'else sleep 0.5; echo "SERVER $*" >> "{log}"; fi\n',
+        )
+        res = self.run_launcher("uptime_kuma_start.sh", ["node", "server/server.js"], {"UPTIME_KUMA_ADMIN_PASSWORD": "u" * 32})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("BOOT pw=32", calls)
+        self.assertIn("SERVER server/server.js", calls)
+        js = script.read_text(encoding="utf-8")
+        launcher = (EDGE_DIR / "uptime_kuma_start.sh").read_text(encoding="utf-8")
+        self.assertIn(js.strip(), launcher)  # an apostrophe in the JS would end the shell quote early
+        node = shutil.which("node")
+        if node:
+            chk = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertIn('socket.emit("needSetup"', js)
+        self.assertIn('socket.emit("setup", user, pass', js)
+        self.assertNotIn("u" * 32, js)
+
+    def test_a_rejected_setup_stops_the_server(self) -> None:
+        log = self.tmp / "node.log"
+        # The bootstrap's setup is rejected (exit 2); the "server" would run for 30 s unless stopped.
+        self.fake("node", f'if [ "$1" = "-e" ]; then sleep 0.3; exit 2; fi\necho "SERVER up" >> "{log}"; exec sleep 30\n')
+        res = self.run_launcher("uptime_kuma_start.sh", ["node", "server/server.js"], {"UPTIME_KUMA_ADMIN_PASSWORD": "u" * 32})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(log.read_text(encoding="utf-8"), "SERVER up\n")
+
+    def test_refuses_to_start_with_an_open_setup_page(self) -> None:
+        self.fake("node", 'echo "RAN $*"\n')
+        for pw in ("", "{{secret:uptime-kuma}}"):
+            res = self.run_launcher("uptime_kuma_start.sh", ["node", "server/server.js"], {"UPTIME_KUMA_ADMIN_PASSWORD": pw})
+            self.assertEqual(res.returncode, 1)
+            self.assertNotIn("RAN", res.stdout)
+
+
+class TestMemosLauncher(_LauncherCase):
+    def test_declares_the_admin_without_writing_the_password(self) -> None:
+        conf = self.tmp / "config"
+        entry = self.fake("entrypoint", 'echo "ENTRY $* CONFIG_DIR=$MEMOS_CONFIG_DIR"\n')
+        res = self.run_launcher("memos_start.sh", [str(conf), str(entry), "/usr/local/memos/memos"], {"MEMOS_ADMIN_PASSWORD": "m" * 32})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f"ENTRY /usr/local/memos/memos CONFIG_DIR={conf}", res.stdout)
+        declared = json.loads((conf / "phonecluster-admin.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            declared,
+            {"users": [{"name": "users/phonecluster", "username": "phonecluster", "role": "ADMIN",
+                        "password": "${env:MEMOS_ADMIN_PASSWORD}"}]},
+        )
+
+    def test_refuses_to_start_with_a_first_visitor_admin(self) -> None:
+        entry = self.fake("entrypoint", 'echo "RAN"\n')
+        for change in ({"MEMOS_ADMIN_PASSWORD": ""}, {"MEMOS_ADMIN_PASSWORD": "{{secret:memos-notes}}"},
+                       {"MEMOS_ADMIN_USER": "Bad_Name"}):
+            env = {"MEMOS_ADMIN_PASSWORD": "m" * 32, **change}
+            res = self.run_launcher("memos_start.sh", [str(self.tmp / "c"), str(entry)], env)
+            self.assertEqual(res.returncode, 1, change)
+            self.assertNotIn("RAN", res.stdout)
+
+
+class TestFormattedSecrets(unittest.TestCase):
+    def test_ntfy_token_format_derives_a_valid_ntfy_token(self) -> None:
+        from phonecluster.appsecrets import describe_app_credentials, is_unresolved_secret_ref, resolve_secret_refs
+
+        env = {"NTFY_ALERTS_TOKEN": "{{secret:ntfy-alerts-token:ntfy-token}}", "TOPIC": "{{secret:ntfy-alerts-token}}"}
+        resolved, keys = resolve_secret_refs("ntfy-alerts", env, lambda: KEY)
+        self.assertEqual(keys, ["NTFY_ALERTS_TOKEN", "TOPIC"])
+        raw = derive_app_secret(KEY, "ntfy-alerts-token")
+        self.assertEqual(resolved["NTFY_ALERTS_TOKEN"], "tk_" + raw[:29])
+        self.assertEqual(len(resolved["NTFY_ALERTS_TOKEN"]), 32)
+        self.assertEqual(resolved["TOPIC"], raw)
+        self.assertTrue(is_unresolved_secret_ref("{{secret:x:ntfy-token}}"))
+        self.assertFalse(is_unresolved_secret_ref("{{secret:x:unknown-format}}"))
+        prof = json.loads((APPS_DIR / "ntfy-alerts.json").read_text(encoding="utf-8"))
+        creds = describe_app_credentials(prof, KEY)
+        self.assertTrue(creds["NTFY_ALERTS_TOKEN"].startswith("tk_"))
+        self.assertEqual(creds["NTFY_ADMIN_USER"], "phonecluster")
+
+
 class TestHardenedThirdPartyProfiles(unittest.TestCase):
     def _env(self, name: str) -> dict:
         return validate_profile(json.loads((APPS_DIR / f"{name}.json").read_text(encoding="utf-8")))["env_defaults"]
@@ -391,7 +628,10 @@ class TestHardenedThirdPartyProfiles(unittest.TestCase):
             "stirling-pdf": ("SECURITY_INITIALLOGIN_PASSWORD", "stirling-pdf"),
             "open-webui": ("WEBUI_ADMIN_PASSWORD", "open-webui"),
             "beszel-hub": ("USER_PASSWORD", "beszel-hub"),
-            "ntfy-alerts": ("ALERTS_TOPIC", "ntfy-alerts-topic"),
+            "ntfy-alerts": ("NTFY_ADMIN_PASSWORD", "ntfy-alerts-admin"),
+            "devops-forgejo": ("FORGEJO_ADMIN_PASSWORD", "devops-forgejo"),
+            "uptime-kuma": ("UPTIME_KUMA_ADMIN_PASSWORD", "uptime-kuma"),
+            "memos-notes": ("MEMOS_ADMIN_PASSWORD", "memos-notes"),
         }
         for name, (key, label) in expected.items():
             self.assertEqual(self._env(name)[key], f"{{{{secret:{label}}}}}", name)
@@ -400,6 +640,50 @@ class TestHardenedThirdPartyProfiles(unittest.TestCase):
         go2rtc = validate_profile(json.loads((APPS_DIR / "go2rtc-camera-hub.json").read_text(encoding="utf-8")))
         self.assertEqual(go2rtc["adapters"]["tier3_docker"]["command"], ["sh", "/config/go2rtc_start.sh", "/config"])
         self.assertIn("go2rtc_start.sh", go2rtc["adapters"]["tier2_debian"]["start_cmd"])
+        ntfy = self._env("ntfy-alerts")
+        self.assertEqual(ntfy["NTFY_ALERTS_TOKEN"], "{{secret:ntfy-alerts-token:ntfy-token}}")
+        self.assertEqual(ntfy["ALERTS_TOPIC"], "{{secret:ntfy-alerts-topic}}")
+        self.assertEqual(ntfy["NTFY_AUTH_DEFAULT_ACCESS"], "deny-all")
+        self.assertEqual(self._env("devops-forgejo")["SECRET_KEY"], "{{secret:devops-forgejo-secret-key}}")
+
+    def test_launchers_are_staged_outside_folders_the_image_takes_over(self) -> None:
+        # Each launcher lands in the first mount; images that chown their data folder get a separate one.
+        launchers = {
+            "ntfy-alerts": ("ntfy_start.sh", "/etc/ntfy", ["/etc/ntfy/ntfy_start.sh"]),
+            "devops-forgejo": ("forgejo_start.sh", "/opt/phonecluster",
+                               ["/opt/phonecluster/forgejo_start.sh", "/usr/bin/entrypoint"]),
+            "uptime-kuma": ("uptime_kuma_start.sh", "/opt/phonecluster",
+                            ["sh", "/opt/phonecluster/uptime_kuma_start.sh", "node", "server/server.js"]),
+            "memos-notes": ("memos_start.sh", "/opt/phonecluster",
+                            ["/opt/phonecluster/memos_start.sh", "/etc/memos/config",
+                             "/usr/local/memos/entrypoint.sh", "/usr/local/memos/memos"]),
+        }
+        for name, (script, first_mount, command) in launchers.items():
+            ad = validate_profile(json.loads((APPS_DIR / f"{name}.json").read_text(encoding="utf-8")))["adapters"]["tier3_docker"]
+            self.assertEqual(ad["install_script"], f"scripts/apps/{script}", name)
+            self.assertEqual(ad["mounts"][0]["container"], first_mount, name)
+            self.assertEqual(ad["command"], command, name)
+            self.assertTrue((EDGE_DIR / script).is_file(), script)
+        memos = validate_profile(json.loads((APPS_DIR / "memos-notes.json").read_text(encoding="utf-8")))
+        dropped = set(memos["adapters"]["tier3_docker"]["cap_drop"])
+        self.assertFalse({"CHOWN", "SETUID", "SETGID", "ALL"} & dropped)
+        self.assertIn("DAC_OVERRIDE", dropped)
+
+    def test_root_apps_that_write_their_data_folder_keep_dac_override(self) -> None:
+        # Seen with the real ntfy, Vaultwarden and Beszel images: with every capability dropped, the
+        # container's root cannot create its database in a data folder owned by the worker's user
+        # (rootful Docker, non-root worker), so the app never starts.
+        for name in ("ntfy-alerts", "vaultwarden", "beszel-hub"):
+            dropped = set(validate_profile(json.loads((APPS_DIR / f"{name}.json").read_text(encoding="utf-8")))
+                          ["adapters"]["tier3_docker"]["cap_drop"])
+            self.assertNotIn("ALL", dropped, name)
+            self.assertNotIn("DAC_OVERRIDE", dropped, name)
+            self.assertTrue({"SETUID", "SETGID", "CHOWN", "NET_RAW", "MKNOD"} <= dropped, name)
+
+    def test_hardware_notes_fit_the_catalog_limit(self) -> None:
+        for path in sorted(APPS_DIR.glob("*.json")):
+            notes = json.loads(path.read_text(encoding="utf-8")).get("hardware_notes", "")
+            self.assertLessEqual(len(notes), 300, f"{path.name}: hardware_notes is cut off at 300 characters")
 
     def test_minecraft_backend_no_longer_runs_in_offline_mode(self) -> None:
         stack = json.loads((APPS_DIR / "minecraft-network-stack.json").read_text(encoding="utf-8"))

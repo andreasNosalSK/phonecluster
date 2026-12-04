@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "printfarm",
   "tags": ["go2rtc", "camera", "rtsp", "webrtc", "mjpeg", "3dprinting", "printfarm"],
-  "hardware_notes": "Low-overhead ARM64 RTSP/WebRTC/MJPEG restreamer (1984 HTTP/UI, 8554 RTSP) feeding printfarm-ai-watcher and Home Assistant. API, WebUI and RTSP need the generated login (`pc apps credentials go2rtc-camera-hub`); point CAMERA_URL at http://phonecluster:<password>@<host>:1984/api/frame.jpeg?src=<stream>.",
+  "hardware_notes": "ARM64 RTSP/WebRTC/MJPEG restreamer (1984 HTTP/UI, 8554 RTSP) for printfarm-ai-watcher and Home Assistant. API, WebUI and RTSP need the login from `pc apps credentials go2rtc-camera-hub`; set CAMERA_URL to http://phonecluster:<password>@<host>:1984/api/frame.jpeg?src=<stream>.",
   "description": "go2rtc Multi-Camera RTSP/WebRTC/MJPEG Restreaming Hub for 3D Printers & Print-Lab Cameras",
   "arch": "arm64",
   "min_ram_mb": 128,
