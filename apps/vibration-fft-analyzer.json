@@ -18,7 +18,8 @@
   ],
   "healthcheck": { "tcp": 8184, "interval_sec": 20 },
   "env_defaults": {
-    "PORT": "8184"
+    "PORT": "8184",
+    "APP_API_TOKEN": "{{secret:vibration-fft-analyzer}}"
   },
   "adapters": {
     "tier3_docker": {

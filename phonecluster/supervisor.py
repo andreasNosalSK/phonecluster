@@ -55,6 +55,7 @@ MAX_LOG_TAIL_BYTES = 256 * 1024  # 256 KiB DoS cap
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_SCRIPT_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_DOCKER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,200}$")
+_SAFE_ENTRYPOINT_RE = re.compile(r"^(?:/[A-Za-z0-9._/-]{1,127}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$")
 _SAFE_REL_SUBPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _SAFE_CONTAINER_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*$")
 _SAFE_CAP_NAME_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
@@ -340,6 +341,15 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"tier3_docker.pids_limit must be an integer between 16 and 8192 (got {raw_pids!r})")
         clean_pids = int(raw_pids)
 
+    # Optional entrypoint override for images whose ENTRYPOINT already names the program (Syncthing,
+    # ntfy), so a profile can run a one-line setup step before it. A single executable path or name.
+    raw_entry = adapter.get("entrypoint")
+    clean_entry = ""
+    if raw_entry is not None:
+        clean_entry = str(raw_entry).strip()
+        if not _SAFE_ENTRYPOINT_RE.fullmatch(clean_entry) or ".." in clean_entry.split("/"):
+            raise ValueError(f"Invalid tier3_docker.entrypoint (one executable path or name): {raw_entry!r}")
+
     out: dict[str, Any] = {
         "image": raw_img,
         "network_mode": net_mode,
@@ -353,6 +363,8 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
     }
     if clean_pids is not None:
         out["pids_limit"] = clean_pids
+    if clean_entry:
+        out["entrypoint"] = clean_entry
     if clean_install_script:
         out["install_script"] = clean_install_script
     return out
@@ -1644,6 +1656,8 @@ class ServiceSupervisor:
         for k, v in sorted(merged_env.items()):
             cmd.extend(["-e", f"{k}={v}"])
         cmd.extend(mount_args)
+        if adapter_cfg.get("entrypoint"):
+            cmd.extend(["--entrypoint", adapter_cfg["entrypoint"]])
         cmd.append(adapter_cfg["image"])
         cmd.extend(adapter_cfg["command"])
 

@@ -14,6 +14,9 @@
 #   enter `MQTT_USERNAME` (`phonecluster`) + generated `MQTT_PASSWORD` (anonymous logins are disabled).
 # - Direct calls to `tuya-local-bridge` (:8196): send `Authorization: Bearer <TUYA_BRIDGE_TOKEN>`
 #   from `pc apps credentials tuya-local-bridge` (`air_quality_hub` receives it automatically).
+# - The hub's write API (`/api/fleet`, `/api/override`, `/api/occupancy`) needs its `APP_API_TOKEN`
+#   from `pc apps credentials air-quality-ai-guardian`. Add it to HA `secrets.yaml` as:
+#     phonecluster_air_hub_auth: "Bearer <APP_API_TOKEN>"
 
 input_text:
   printlab_air_hub_url:
@@ -51,6 +54,8 @@ rest_command:
   phonecluster_push_fleet:
     url: "{{ states('input_text.printlab_air_hub_url') | trim | regex_replace('/+$', '') }}/api/fleet"
     method: POST
+    headers:
+      Authorization: !secret phonecluster_air_hub_auth
     content_type: "application/json"
     payload: >-
       {
@@ -63,6 +68,8 @@ rest_command:
   phonecluster_manual_override:
     url: "{{ states('input_text.printlab_air_hub_url') | trim | regex_replace('/+$', '') }}/api/override"
     method: POST
+    headers:
+      Authorization: !secret phonecluster_air_hub_auth
     content_type: "application/json"
     payload: >-
       {
@@ -74,6 +81,8 @@ rest_command:
   phonecluster_push_occupancy:
     url: "{{ states('input_text.printlab_air_hub_url') | trim | regex_replace('/+$', '') }}/api/occupancy"
     method: POST
+    headers:
+      Authorization: !secret phonecluster_air_hub_auth
     content_type: "application/json"
     payload: >-
       {

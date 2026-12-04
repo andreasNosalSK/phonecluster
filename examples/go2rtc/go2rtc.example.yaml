@@ -3,8 +3,12 @@
 # Copy into `~/phonecluster/docker-data/go2rtc-camera-hub/config/go2rtc.yaml` (Tier 3 Snap Docker)
 # or `/srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml` (Tier 2 Debian chroot).
 #
-# Snapshot URL for `printfarm-ai-watcher` (`CAMERA_URL` env var):
-#   http://<go2rtc-node-ip>:1984/api/frame.jpeg?src=printer1
+# Login: PhoneCluster's go2rtc launcher adds `phonecluster-auth.yaml` after this file, so the API, WebUI
+# and RTSP require the generated login (`pc apps credentials go2rtc-camera-hub`). Don't add `api.username` /
+# `api.password` here. Requests from localhost skip the login.
+#
+# Snapshot URL for `printfarm-ai-watcher` (`CAMERA_URL` env var, credentials become HTTP Basic auth):
+#   http://phonecluster:<GO2RTC_PASSWORD>@<go2rtc-node-ip>:1984/api/frame.jpeg?src=printer1
 # WebRTC / MJPEG live preview UI:
 #   http://<go2rtc-node-ip>:1984/
 

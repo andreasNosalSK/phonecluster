@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from .alerts import AlertManager
 from .apps import AppManager
-from .appsecrets import mqtt_client_env
+from .appsecrets import app_tokens_env, mqtt_client_env
 from .battery_guard import BatteryHealthGuard
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
@@ -609,6 +609,8 @@ class MasterController:
             # Jobs (e.g. pipeline `mosquitto_pub` steps) need the broker login. Added here, never in
             # build_cross_tier_env, because that env is also served by the dashboard's public /api/services.
             merged.update(mqtt_client_env(app_key))
+        # Same reasoning for the bundled services' write-API tokens (usage templates and pipelines).
+        merged.update(app_tokens_env(app_key))
         if spec.env:
             for k, v in spec.env.items():
                 if not isinstance(k, str):

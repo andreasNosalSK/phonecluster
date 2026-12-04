@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "it",
   "tags": ["beszel", "monitoring", "metrics", "lightweight", "it"],
-  "hardware_notes": "Ultra-lightweight ~48 MB distroless rootless ARM64 monitoring hub (8092/tcp) ideal for 4 GB phones.",
+  "hardware_notes": "Ultra-lightweight ~48 MB distroless rootless ARM64 monitoring hub (8092/tcp) ideal for 4 GB phones. A new install creates the first user from the generated login (`pc apps credentials beszel-hub`).",
   "description": "Beszel Lightweight ARM64 Server & Container Monitoring Hub (8092/tcp, read-only distroless container)",
   "arch": "arm64",
   "min_ram_mb": 96,
@@ -17,7 +17,10 @@
     { "proto": "tcp", "internal": 8090, "expose": 8092 }
   ],
   "healthcheck": { "tcp": 8090, "interval_sec": 30 },
-  "env_defaults": {},
+  "env_defaults": {
+    "USER_EMAIL": "admin@phonecluster.lan",
+    "USER_PASSWORD": "{{secret:beszel-hub}}"
+  },
   "adapters": {
     "tier3_docker": {
       "image": "henrygd/beszel:latest",

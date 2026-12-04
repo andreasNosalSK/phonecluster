@@ -4521,7 +4521,7 @@ function applyPipeTemplate(name) {
       {
         name: 'Submit 3-Axis Vibration FFT Burst',
         target: 'auto',
-        command: 'python3 -c "import json, math, os, urllib.request; svcs=json.loads(os.environ.get(\'PHONECLUSTER_SERVICES\',\'{}\')); u=svcs.get(\'vibration-fft-analyzer\',\'http://127.0.0.1:8184\')+\'/api/ingest\'; fs=512.0; body=json.dumps({\'sample_rate_hz\':fs,\'x\':[math.sin(2*math.pi*46*i/fs) for i in range(256)],\'y\':[math.sin(2*math.pi*53*i/fs) for i in range(256)]}).encode(); req=urllib.request.Request(u,data=body,headers={\'Content-Type\':\'application/json\'}); res=json.loads(urllib.request.urlopen(req,timeout=5).read()); print(json.dumps(res.get(\'klipper_suggestion\',{})))"',
+        command: 'python3 -c "import json, math, os, urllib.request; svcs=json.loads(os.environ.get(\'PHONECLUSTER_SERVICES\',\'{}\')); u=svcs.get(\'vibration-fft-analyzer\',\'http://127.0.0.1:8184\')+\'/api/ingest\'; fs=512.0; body=json.dumps({\'sample_rate_hz\':fs,\'x\':[math.sin(2*math.pi*46*i/fs) for i in range(256)],\'y\':[math.sin(2*math.pi*53*i/fs) for i in range(256)]}).encode(); req=urllib.request.Request(u,data=body,headers={\'Content-Type\':\'application/json\',\'Authorization\':\'Bearer \'+json.loads(os.environ.get(\'PHONECLUSTER_APP_TOKENS\',\'{}\')).get(\'vibration-fft-analyzer\',\'\')}); res=json.loads(urllib.request.urlopen(req,timeout=5).read()); print(json.dumps(res.get(\'klipper_suggestion\',{})))"',
         continue_on_error: false
       },
       {
@@ -4541,7 +4541,7 @@ function applyPipeTemplate(name) {
       {
         name: 'Verify CAN-Bus ECU Signal Decoder',
         target: 'auto',
-        command: 'python3 -c "import json, os, urllib.request; svcs=json.loads(os.environ.get(\'PHONECLUSTER_SERVICES\',\'{}\')); base=svcs.get(\'canbus-automotive-lab\',\'http://127.0.0.1:8186\'); urllib.request.urlopen(urllib.request.Request(base+\'/api/signals\',data=json.dumps({\'id_hex\':\'123\',\'name\':\'EngineRPM\',\'start_bit\':0,\'bit_len\':16,\'scale\':0.25,\'unit\':\'rpm\'}).encode(),headers={\'Content-Type\':\'application/json\'}),timeout=5).read(); r=json.loads(urllib.request.urlopen(urllib.request.Request(base+\'/api/ingest\',data=json.dumps({\'lines\':[\'(1700000000.100) vcan0 123#401F0000\']}).encode(),headers={\'Content-Type\':\'application/json\'}),timeout=5).read()); print(json.dumps({\'dsp\':os.environ.get(\'PHONECLUSTER_PREV_STDOUT\'),\'can_decoded\':r.get(\'decoded\')}))"',
+        command: 'python3 -c "import json, os, urllib.request; svcs=json.loads(os.environ.get(\'PHONECLUSTER_SERVICES\',\'{}\')); base=svcs.get(\'canbus-automotive-lab\',\'http://127.0.0.1:8186\'); h={\'Content-Type\':\'application/json\',\'Authorization\':\'Bearer \'+json.loads(os.environ.get(\'PHONECLUSTER_APP_TOKENS\',\'{}\')).get(\'canbus-automotive-lab\',\'\')}; urllib.request.urlopen(urllib.request.Request(base+\'/api/signals\',data=json.dumps({\'id_hex\':\'123\',\'name\':\'EngineRPM\',\'start_bit\':0,\'bit_len\':16,\'scale\':0.25,\'unit\':\'rpm\'}).encode(),headers=h),timeout=5).read(); r=json.loads(urllib.request.urlopen(urllib.request.Request(base+\'/api/ingest\',data=json.dumps({\'lines\':[\'(1700000000.100) vcan0 123#401F0000\']}).encode(),headers=h),timeout=5).read()); print(json.dumps({\'dsp\':os.environ.get(\'PHONECLUSTER_PREV_STDOUT\'),\'can_decoded\':r.get(\'decoded\')}))"',
         continue_on_error: false
       }
     ],

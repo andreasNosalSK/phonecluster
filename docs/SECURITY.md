@@ -123,6 +123,14 @@ Catalog apps that open a network port no longer ship anonymous access or a share
 | Linkding (`9092`) | Initial superuser created on first start | `LD_SUPERUSER_NAME` / `LD_SUPERUSER_PASSWORD` |
 | Tuya LAN bridge (`8196`) | Device registration, DPS writes, deletes, and live status need `Authorization: Bearer` | `TUYA_BRIDGE_TOKEN` (shared with the air-quality hub) |
 | llama.cpp RPC (`50052`) | `rpc-server` binds `127.0.0.1`; an allowlisting guard owns the public port | Allowlist (no secret) |
+| Air-quality hub (`8182` HTTP, `8183` TCP) | Every write (`POST`/`DELETE`; TCP `OVERRIDE`/`AUTO`/`OCCUPANCY`/`INGEST` after `AUTH <token>`) needs the token; fans, plugs and sanitizers can't be switched anonymously | `APP_API_TOKEN` |
+| Print-farm watcher (`8180`), CAN lab (`8186`), vibration analyzer (`8184`) | `POST` needs `Authorization: Bearer` | `APP_API_TOKEN` (one per app) |
+| SDS011 bridge, print-farm watcher → hub | Send the hub's token automatically | `AIR_QUALITY_HUB_TOKEN` |
+| go2rtc (`1984` API/WebUI, `8554` RTSP) | Basic auth on the API and RTSP; `exec:` sources limited to ffmpeg; refuses to start without a password ([`go2rtc_start.sh`](../scripts/apps/go2rtc_start.sh)) | `GO2RTC_USERNAME` / `GO2RTC_PASSWORD` |
+| Syncthing (`8384` GUI) | GUI login set with `syncthing generate` before serving; refuses to start without a password ([`syncthing_start.sh`](../scripts/apps/syncthing_start.sh)) | `SYNCTHING_GUI_USER` / `SYNCTHING_GUI_PASSWORD` |
+| MediaMTX (`8555` RTSP, `8886` HLS, `8887` WebRTC) | Publishing and reading need a login (the API stays localhost-only) | `MTX_AUTHINTERNALUSERS_0_USER` / `_PASS` |
+| Stirling-PDF (`8096`) | Login enabled with a generated initial admin | `SECURITY_INITIALLOGIN_USERNAME` / `_PASSWORD` |
+| Open WebUI (`3008`), Beszel (`8092`) | First admin created headlessly on a fresh install, so the first visitor can't claim it | `WEBUI_ADMIN_EMAIL` / `WEBUI_ADMIN_PASSWORD`, `USER_EMAIL` / `USER_PASSWORD` |
 
 ### How generated credentials work
 - Profiles reference a secret with a full-value placeholder such as `"PASSWORD": "{{secret:code-server}}"`. The first deploy that needs one creates `app_secret_key` in the **Master's** `cluster.json`; each value is `HMAC-SHA256(app_secret_key, label)`, so apps that share a label (the broker and its clients) always agree.
@@ -143,10 +151,13 @@ Catalog apps that open a network port no longer ship anonymous access or a share
 
 ### Known limitations
 - Master ↔ worker control traffic is encrypted only for nodes with a pinned TLS certificate ([section 8](#8-encrypted-master-to-worker-control-api-pinned-tls)). Nodes on the explicit `legacy_http` fallback, and phones without the `openssl` command, still use plain HTTP. The dashboard (`8080`), the pairing port (`8767`), and service ports such as llama.cpp RPC and MQTT are not encrypted by PhoneCluster.
-- The control APIs of the other bundled Python services (air-quality hub, print-farm watcher, CAN/DSP/vibration labs, SDS011 bridge) and the go2rtc API have no login yet. Keep these on a trusted network until they are hardened.
-- Several third-party apps make the first visitor the admin (Uptime Kuma, Open WebUI, Forgejo, Memos, Beszel), so finish their setup right after deploying.
-- Some third-party apps start with anonymous access: the Syncthing web GUI (set a GUI password on first open), ntfy (`auth-default-access` is read-write until you configure users), MediaMTX (any client may publish or read streams), and Stirling-PDF (`DOCKER_ENABLE_SECURITY=false`).
-- `minecraft-network-stack` runs the Paper backend in offline mode and publishes it on `25566`. Until you configure Velocity's server list and modern forwarding secret (and the matching Paper `proxies.velocity` settings), players cannot be routed through the proxy, and anyone who reaches `25566` can join under any name. Keep `25566` off untrusted networks.
+- Read-only pages of the bundled services (status, metrics, live streams) stay open on the LAN, and the DSP workbench (`8188`) stays fully open because `/api/design` only computes a filter and changes nothing.
+- ntfy stays anonymous because declarative ntfy users need bcrypt hashes. Anyone who knows a topic can read or publish to it, so send `pc alerts` to the unguessable `ALERTS_TOPIC` from `pc apps credentials ntfy-alerts`. For full accounts, set `NTFY_AUTH_FILE` and `NTFY_AUTH_DEFAULT_ACCESS=deny-all`, then create users inside the container with `ntfy user add`.
+- Uptime Kuma, Forgejo and Memos have no setting for a pre-created admin, so the first visitor becomes the admin. Finish their setup right after deploying.
+- Generated logins that an app reads only when its database is first created (Open WebUI, Beszel, Stirling-PDF, Grafana, Postgres) don't change an existing install. Change those passwords inside the app.
+- Stirling-PDF's login needs an image with its security module. If no login page appears, switch the profile to `stirlingtools/stirling-pdf:latest-fat`.
+- go2rtc skips its login for requests from localhost (go2rtc's own behavior).
+- `minecraft-network-stack` keeps the Paper backend in Mojang online mode, so players can join it directly on `25566`. Routing them through Velocity needs Velocity's server list and modern forwarding secret, Paper's `proxies.velocity` settings, and then `ONLINE_MODE=FALSE` on the backend; never use offline mode without the forwarding secret.
 
 ---
 

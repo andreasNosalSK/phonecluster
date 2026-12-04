@@ -7,11 +7,15 @@ pure-Python Cooley-Tukey radix-2 FFT):
 - Computes magnitude spectrum, top 5 resonant peak frequencies (Hz), and Klipper
   Input Shaper recommendations (`mzv` / `ei`).
 - Serves an inline SVG spectrum analyzer & peak table at `GET /` and `GET /api/latest`.
+
+Auth: `POST` requests require `Authorization: Bearer $APP_API_TOKEN` (generated per cluster by the
+PhoneCluster Master; `pc apps credentials vibration-fft-analyzer`). Without a token the write API is disabled.
 """
 
 from __future__ import annotations
 
 import cmath
+import hmac
 import html
 import json
 import math
@@ -247,13 +251,30 @@ class VibrationAnalyzerState:
         )
 
 
+def resolve_api_token(explicit: str | None = None) -> str:
+    """Token guarding this service's write API: `explicit`, else `$APP_API_TOKEN` ("" disables writes)."""
+    raw = os.environ.get("APP_API_TOKEN", "") if explicit is None else explicit
+    token = str(raw or "").strip()
+    return "" if token.startswith("{{") else token
+
+
+def bearer_matches(header_value: str | None, expected: str) -> bool:
+    """Constant-time `Authorization: Bearer <token>` check; an unset expected token never matches."""
+    scheme, _, supplied = str(header_value or "").strip().partition(" ")
+    if not expected or scheme.lower() != "bearer":
+        return False
+    return hmac.compare_digest(supplied.strip().encode("utf-8"), expected.encode("utf-8"))
+
+
 class _HardenedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 32
 
 
-def make_handler(state: VibrationAnalyzerState) -> type[BaseHTTPRequestHandler]:
+def make_handler(state: VibrationAnalyzerState, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
+    write_token = resolve_api_token(api_token)
+
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
             super().setup()
@@ -290,6 +311,15 @@ def make_handler(state: VibrationAnalyzerState) -> type[BaseHTTPRequestHandler]:
             if path != "/api/ingest":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
+            if not write_token:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "write API disabled: set APP_API_TOKEN (PhoneCluster generates it at deploy time)"},
+                )
+                return
+            if not bearer_matches(self.headers.get("Authorization"), write_token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized: send Authorization: Bearer <APP_API_TOKEN>"})
+                return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -319,6 +349,8 @@ def make_handler(state: VibrationAnalyzerState) -> type[BaseHTTPRequestHandler]:
 def main() -> None:
     port = int(os.environ.get("PORT", "8184"))
     state = VibrationAnalyzerState()
+    if not resolve_api_token():
+        print("WARN: APP_API_TOKEN is not set; the write API is disabled.", flush=True)
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(state))
     print(f"vibration_fft_service listening on 0.0.0.0:{port}", flush=True)
     try:

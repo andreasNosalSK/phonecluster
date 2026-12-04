@@ -27,6 +27,7 @@
     "MQTT_USERNAME": "phonecluster",
     "MQTT_PASSWORD": "{{secret:mqtt}}",
     "TUYA_BRIDGE_TOKEN": "{{secret:tuya-bridge}}",
+    "APP_API_TOKEN": "{{secret:air-quality-hub}}",
     "HA_MQTT_DISCOVERY": "FALSE",
     "LOGGING_ENABLED": "TRUE"
   },

@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "homelab",
   "tags": ["mediamtx", "rtsp", "hls", "webrtc", "camera", "homelab"],
-  "hardware_notes": "Ultra-lightweight ~30 MB ARM64 RTSP/HLS/WebRTC media router (8555 RTSP, 8886 HLS, 8887 WebRTC — zero collision with go2rtc/Jupyter/Network Guard).",
+  "hardware_notes": "Ultra-lightweight ~30 MB ARM64 RTSP/HLS/WebRTC media router (8555 RTSP, 8886 HLS, 8887 WebRTC — zero collision with go2rtc/Jupyter/Network Guard). Publishing and viewing need the generated login (`pc apps credentials mediamtx-cam-hub`).",
   "description": "MediaMTX Zero-Dependency ARM64 RTSP/HLS/WebRTC Camera Streaming Hub (8555/8886/8887 tcp, read-only container)",
   "arch": "arm64",
   "min_ram_mb": 96,
@@ -22,7 +22,9 @@
   "env_defaults": {
     "MTX_RTSPADDRESS": ":8554",
     "MTX_HLSADDRESS": ":8888",
-    "MTX_WEBRTCADDRESS": ":8889"
+    "MTX_WEBRTCADDRESS": ":8889",
+    "MTX_AUTHINTERNALUSERS_0_USER": "phonecluster",
+    "MTX_AUTHINTERNALUSERS_0_PASS": "{{secret:mediamtx-cam-hub}}"
   },
   "adapters": {
     "tier3_docker": {

@@ -18,7 +18,8 @@
   ],
   "healthcheck": { "tcp": 8186, "interval_sec": 20 },
   "env_defaults": {
-    "PORT": "8186"
+    "PORT": "8186",
+    "APP_API_TOKEN": "{{secret:canbus-automotive-lab}}"
   },
   "adapters": {
     "tier3_docker": {

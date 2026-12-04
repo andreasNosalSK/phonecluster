@@ -29,6 +29,7 @@
     "MQTT_HOST": "",
     "MQTT_USERNAME": "phonecluster",
     "MQTT_PASSWORD": "{{secret:mqtt}}",
+    "AIR_QUALITY_HUB_TOKEN": "{{secret:air-quality-hub}}",
     "HA_MQTT_DISCOVERY": "TRUE"
   },
   "adapters": {

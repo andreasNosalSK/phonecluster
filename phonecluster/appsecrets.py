@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import secrets
 from collections.abc import Callable, Mapping
@@ -33,7 +34,7 @@ SECRET_REF_RE = re.compile(r"^\{\{secret:([a-z0-9][a-z0-9._-]{0,63})\}\}$")
 # Publicly known defaults that older profiles (and copies of them in apps/custom/) shipped.
 LEGACY_DEFAULT_PASSWORDS = frozenset({"change-me-phonecluster"})
 APP_SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
-_USERNAME_KEY_RE = re.compile(r"(?:^|_)(?:USER|USERNAME|USER_NAME|SUPERUSER_NAME)$")
+_USERNAME_KEY_RE = re.compile(r"(?:^|_)(?:USER|USERNAME|USER_NAME|SUPERUSER_NAME|EMAIL)$")
 
 MQTT_SECRET_LABEL = "mqtt"
 MQTT_USERNAME = "phonecluster"
@@ -143,6 +144,26 @@ def describe_app_credentials(profile: Mapping[str, Any], key: str) -> dict[str, 
         elif _USERNAME_KEY_RE.search(env_key) and value and not value.startswith("{{"):
             out[env_key] = value
     return out
+
+
+# Bundled services whose write API requires `APP_API_TOKEN`: app name -> secret label of that token.
+BUNDLED_APP_TOKEN_LABELS: dict[str, str] = {
+    "air-quality-ai-guardian": "air-quality-hub",
+    "canbus-automotive-lab": "canbus-automotive-lab",
+    "printfarm-ai-watcher": "printfarm-ai-watcher",
+    "vibration-fft-analyzer": "vibration-fft-analyzer",
+}
+
+
+def app_tokens_env(key: str) -> dict[str, str]:
+    """`PHONECLUSTER_APP_TOKENS` JSON for jobs that call the bundled services' write APIs.
+
+    Injected only when a job is dispatched (never into the dashboard's public `/api/services`).
+    """
+    if not key:
+        return {}
+    tokens = {app: derive_app_secret(key, label) for app, label in sorted(BUNDLED_APP_TOKEN_LABELS.items())}
+    return {"PHONECLUSTER_APP_TOKENS": json.dumps(tokens, separators=(",", ":"), sort_keys=True)}
 
 
 def mqtt_client_env(key: str) -> dict[str, str]:

@@ -24,7 +24,7 @@ from typing import Any
 
 from . import __version__
 from .apps import MAX_PROFILE_BYTES
-from .appsecrets import mqtt_client_env
+from .appsecrets import app_tokens_env, mqtt_client_env
 from .bundled import bundled_script
 from .config import (
     DEFAULT_CONFIG_PATH,
@@ -2504,6 +2504,7 @@ def _cmd_services(args: argparse.Namespace) -> int:
         if env_out.get("PHONECLUSTER_MQTT_HOST"):
             # Local Master shell only: the dashboard's /api/services never includes the broker login.
             env_out.update(mqtt_client_env(cfg.app_secret_key))
+        env_out.update(app_tokens_env(cfg.app_secret_key))
         for k, v in sorted(env_out.items()):
             print(f'export {k}={shlex.quote(str(v))}')
         return 0

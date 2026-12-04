@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "ai",
   "tags": ["open-webui", "llm", "chat", "ai", "openai"],
-  "hardware_notes": "Tier 3 Docker UI on 3008/tcp; connects automatically to llama-server via OPENAI_API_BASE_URL / $PHONECLUSTER_LLAMA_API_URL.",
+  "hardware_notes": "Tier 3 Docker UI on 3008/tcp; connects automatically to llama-server via OPENAI_API_BASE_URL / $PHONECLUSTER_LLAMA_API_URL. A fresh install creates the admin from the generated login (`pc apps credentials open-webui`).",
   "description": "Open WebUI Self-Hosted Local AI Chat Interface (3008/tcp, wired to cluster llama-server)",
   "arch": "arm64",
   "min_ram_mb": 768,
@@ -20,7 +20,9 @@
   "env_defaults": {
     "OPENAI_API_BASE_URL": "http://llama-server.cluster:8081/v1",
     "OPENAI_API_KEY": "phonecluster-local",
-    "ENABLE_OLLAMA_API": "false"
+    "ENABLE_OLLAMA_API": "false",
+    "WEBUI_ADMIN_EMAIL": "admin@phonecluster.lan",
+    "WEBUI_ADMIN_PASSWORD": "{{secret:open-webui}}"
   },
   "adapters": {
     "tier3_docker": {

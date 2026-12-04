@@ -26,6 +26,8 @@
     "MQTT_HOST": "",
     "MQTT_USERNAME": "phonecluster",
     "MQTT_PASSWORD": "{{secret:mqtt}}",
+    "APP_API_TOKEN": "{{secret:printfarm-ai-watcher}}",
+    "AIR_QUALITY_HUB_TOKEN": "{{secret:air-quality-hub}}",
     "AIR_QUALITY_HUB_URL": "",
     "AI_SUPERVISOR_URL": "",
     "AI_SUPERVISOR_MODEL": "local-model",

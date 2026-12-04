@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "printfarm",
   "tags": ["go2rtc", "camera", "rtsp", "webrtc", "mjpeg", "3dprinting", "printfarm"],
-  "hardware_notes": "Low-overhead ARM64 RTSP/WebRTC/MJPEG restreamer (1984 HTTP/UI, 8554 RTSP) feeding printfarm-ai-watcher and Home Assistant.",
+  "hardware_notes": "Low-overhead ARM64 RTSP/WebRTC/MJPEG restreamer (1984 HTTP/UI, 8554 RTSP) feeding printfarm-ai-watcher and Home Assistant. API, WebUI and RTSP need the generated login (`pc apps credentials go2rtc-camera-hub`); point CAMERA_URL at http://phonecluster:<password>@<host>:1984/api/frame.jpeg?src=<stream>.",
   "description": "go2rtc Multi-Camera RTSP/WebRTC/MJPEG Restreaming Hub for 3D Printers & Print-Lab Cameras",
   "arch": "arm64",
   "min_ram_mb": 128,
@@ -18,18 +18,24 @@
     { "proto": "tcp", "internal": 8554, "expose": 8554 }
   ],
   "healthcheck": { "tcp": 1984, "interval_sec": 20 },
-  "env_defaults": {},
+  "env_defaults": {
+    "GO2RTC_USERNAME": "phonecluster",
+    "GO2RTC_PASSWORD": "{{secret:go2rtc-camera-hub}}"
+  },
   "adapters": {
     "tier3_docker": {
       "image": "alexxit/go2rtc:latest",
       "network_mode": "bridge",
-      "mounts": [{ "subpath": "config", "container": "/config" }]
+      "install_script": "scripts/apps/go2rtc_start.sh",
+      "mounts": [{ "subpath": "config", "container": "/config" }],
+      "command": ["sh", "/config/go2rtc_start.sh", "/config"]
     },
     "tier2_debian": {
       "apt": ["curl", "ca-certificates"],
       "workdir": "/srv/phonecluster/go2rtc-camera-hub",
       "install_cmd": "mkdir -p /srv/phonecluster/go2rtc-camera-hub && (test -f /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml || printf 'streams: {}\\n' > /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml) && (test -x /srv/phonecluster/go2rtc-camera-hub/go2rtc || (curl -fsSL https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_linux_arm64 -o /srv/phonecluster/go2rtc-camera-hub/go2rtc && chmod 755 /srv/phonecluster/go2rtc-camera-hub/go2rtc))",
-      "start_cmd": "(test -f /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml || printf 'streams: {}\\n' > /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml) && exec /srv/phonecluster/go2rtc-camera-hub/go2rtc -config /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml"
+      "install_script": "scripts/apps/go2rtc_start.sh",
+      "start_cmd": "exec sh /srv/phonecluster/go2rtc-camera-hub/go2rtc_start.sh /srv/phonecluster/go2rtc-camera-hub /srv/phonecluster/go2rtc-camera-hub/go2rtc"
     }
   }
 }

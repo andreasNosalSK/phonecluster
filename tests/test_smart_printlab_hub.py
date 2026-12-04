@@ -41,8 +41,11 @@ def _http_req(
     *,
     method: str = "GET",
     body: dict | None = None,
+    token: str | None = None,
 ) -> tuple[int, str]:
     headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     raw: bytes | None = None
     if body is not None:
         raw = json.dumps(body).encode("utf-8")
@@ -354,9 +357,9 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
                 http_dispatch_fn=lambda *a: (200, '{"ok":true}'),
                 async_dispatch=True,
             )
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), self.mod.make_handler(hub))
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), self.mod.make_handler(hub, api_token="hub-test-token"))
             http_port = srv.server_address[1]
-            tcp_srv = self.mod.AirQualityTcpServer(hub, "127.0.0.1", 0)
+            tcp_srv = self.mod.AirQualityTcpServer(hub, "127.0.0.1", 0, api_token="hub-test-token")
             tcp_srv.start()
             threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
             try:
@@ -366,6 +369,7 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
                 code, raw = _http_req(
                     f"http://127.0.0.1:{http_port}/api/devices",
                     method="POST",
+                    token="hub-test-token",
                     body={
                         "id": "ha_purifier",
                         "type": "air_purifier",
@@ -393,6 +397,7 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
                 c_meta, _ = _http_req(
                     f"http://127.0.0.1:{http_port}/api/devices",
                     method="POST",
+                    token="hub-test-token",
                     body={
                         "id": "bad_meta",
                         "type": "wled_hud",
@@ -405,6 +410,7 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
                 c_pub, _ = _http_req(
                     f"http://127.0.0.1:{http_port}/api/devices",
                     method="POST",
+                    token="hub-test-token",
                     body={
                         "id": "bad_pub",
                         "type": "wled_hud",
@@ -439,19 +445,20 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
 
                 # TCP :8183 control socket smoke test
                 with socket.create_connection(("127.0.0.1", tcp_srv.bound_port), timeout=5.0) as s:
-                    s.sendall(b"PING\nOVERRIDE 60 15\nAUTO\n")
+                    s.sendall(b"PING\nAUTH hub-test-token\nOVERRIDE 60 15\nAUTO\n")
                     lines = b""
                     s.settimeout(2.0)
-                    while lines.count(b"\n") < 3:
+                    while lines.count(b"\n") < 4:
                         chunk = s.recv(4096)
                         if not chunk:
                             break
                         lines += chunk
                     decoded = [json.loads(l) for l in lines.decode("utf-8").splitlines() if l.strip()]
                     self.assertTrue(decoded[0]["pong"])
-                    self.assertEqual(decoded[1]["target_pct"], 60)
-                    self.assertTrue(decoded[1]["override"]["active"])
-                    self.assertFalse(decoded[2]["override"]["active"])
+                    self.assertEqual(decoded[1], {"auth": "ok"})
+                    self.assertEqual(decoded[2]["target_pct"], 60)
+                    self.assertTrue(decoded[2]["override"]["active"])
+                    self.assertFalse(decoded[3]["override"]["active"])
             finally:
                 tcp_srv.stop()
                 srv.shutdown()

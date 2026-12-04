@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "it",
   "tags": ["pdf", "stirling-pdf", "ocr", "documents", "it"],
-  "hardware_notes": "Best on 6+ GB Tier 3 phone; sets JAVA_TOOL_OPTIONS=-XX:UseSVE=0 for ARM64 JDK stability and enables thermal_pausable.",
+  "hardware_notes": "Best on 6+ GB Tier 3 phone; sets JAVA_TOOL_OPTIONS=-XX:UseSVE=0 for ARM64 JDK stability and enables thermal_pausable. Login uses the generated initial admin (`pc apps credentials stirling-pdf`).",
   "description": "Stirling-PDF Locally Hosted All-in-One PDF Toolkit (8096/tcp, ARM64, thermal-pausable)",
   "arch": "arm64",
   "min_ram_mb": 768,
@@ -19,7 +19,10 @@
   "healthcheck": { "tcp": 8080, "interval_sec": 30 },
   "env_defaults": {
     "JAVA_TOOL_OPTIONS": "-XX:UseSVE=0",
-    "DOCKER_ENABLE_SECURITY": "false",
+    "DOCKER_ENABLE_SECURITY": "true",
+    "SECURITY_ENABLELOGIN": "true",
+    "SECURITY_INITIALLOGIN_USERNAME": "phonecluster",
+    "SECURITY_INITIALLOGIN_PASSWORD": "{{secret:stirling-pdf}}",
     "INSTALL_BOOK_AND_ADVANCED_HTML_OPS": "false"
   },
   "adapters": {

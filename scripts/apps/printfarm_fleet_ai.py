@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import hmac
 import html
 import http.client
 import ipaddress
@@ -108,6 +109,37 @@ _RFC1918_V4_NETS = (
 )
 _DISALLOWED_V6_NETS = (ipaddress.IPv6Network("fd00:ec2::254/128"),)
 _NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def resolve_api_token(explicit: str | None = None) -> str:
+    """Token guarding this service's write API: `explicit`, else `$APP_API_TOKEN` ("" disables writes)."""
+    raw = os.environ.get("APP_API_TOKEN", "") if explicit is None else explicit
+    token = str(raw or "").strip()
+    return "" if token.startswith("{{") else token
+
+
+def bearer_matches(header_value: str | None, expected: str) -> bool:
+    """Constant-time `Authorization: Bearer <token>` check; an unset expected token never matches."""
+    scheme, _, supplied = str(header_value or "").strip().partition(" ")
+    if not expected or scheme.lower() != "bearer":
+        return False
+    return hmac.compare_digest(supplied.strip().encode("utf-8"), expected.encode("utf-8"))
+
+
+def split_basic_auth(url: str) -> tuple[str, str]:
+    """Move `user:pass@` out of a URL into a Basic `Authorization` header (urllib ignores URL credentials)."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.username is None and parts.password is None:
+        return url, ""
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    clean = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    user = urllib.parse.unquote(parts.username or "")
+    password = urllib.parse.unquote(parts.password or "")
+    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    return clean, f"Basic {token}"
 
 
 def is_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, str]:
@@ -408,9 +440,11 @@ class PrintFarmFleetAI:
         http_client_fn: Callable[[str, str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
         mqtt_username: str = "",
         mqtt_password: str = "",
+        air_quality_hub_token: str = "",
     ) -> None:
         self.mqtt_username = str(mqtt_username or "").strip()
         self.mqtt_password = str(mqtt_password or "")
+        self.air_quality_hub_token = resolve_api_token(air_quality_hub_token)
         self.camera_url = camera_url.strip()
         self.moonraker_url = moonraker_url.strip().rstrip("/")
         self.octoprint_url = octoprint_url.strip().rstrip("/")
@@ -614,10 +648,13 @@ class PrintFarmFleetAI:
             # Always push the latest fleet snapshot so concurrent updates never arrive out of order
             with self._lock:
                 latest_summary = dict(self._last_fleet_summary)
+            hub_headers = {"Content-Type": "application/json"}
+            if self.air_quality_hub_token:
+                hub_headers["Authorization"] = f"Bearer {self.air_quality_hub_token}"
             ok, code, txt = self._http_call(
                 f"{self.air_quality_hub_url}/api/fleet",
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers=hub_headers,
                 body=json.dumps(latest_summary).encode("utf-8"),
                 timeout=4.0,
             )
@@ -1000,7 +1037,11 @@ class PrintFarmFleetAI:
         ok_u, err_u = is_url_safe(url, allow_public=self.allow_public_urls)
         if not ok_u:
             raise ValueError(f"Camera URL rejected by SSRF guard: {err_u}")
-        req = urllib.request.Request(url, headers={"User-Agent": "PhoneCluster-PrintWatcher/2.0"})
+        fetch_url, auth_header = split_basic_auth(url)
+        req_headers = {"User-Agent": "PhoneCluster-PrintWatcher/2.0"}
+        if auth_header:
+            req_headers["Authorization"] = auth_header
+        req = urllib.request.Request(fetch_url, headers=req_headers)
         with _DIRECT_HTTP_OPENER.open(req, timeout=8.0) as resp:
             raw = resp.read(MAX_SNAPSHOT_BYTES + 1)
             if len(raw) > MAX_SNAPSHOT_BYTES:
@@ -1115,7 +1156,9 @@ class _HardenedHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(watcher: PrintFarmFleetAI) -> type[BaseHTTPRequestHandler]:
+def make_handler(watcher: PrintFarmFleetAI, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
+    write_token = resolve_api_token(api_token)
+
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
             self.request.settimeout(10.0)
@@ -1147,6 +1190,21 @@ def make_handler(watcher: PrintFarmFleetAI) -> type[BaseHTTPRequestHandler]:
             path = self.path.split("?", 1)[0]
             if path not in {"/api/analyze", "/api/printers", "/api/fleet/update", "/api/materials/usage", "/api/ai/briefing"}:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                return
+            # Printer registration (URLs, API keys), fleet state, analysis and LLM calls: require the token.
+            if not write_token:
+                self._send(
+                    HTTPStatus.FORBIDDEN,
+                    "application/json",
+                    b'{"error":"write API disabled: set APP_API_TOKEN (PhoneCluster generates it at deploy time)"}',
+                )
+                return
+            if not bearer_matches(self.headers.get("Authorization"), write_token):
+                self._send(
+                    HTTPStatus.UNAUTHORIZED,
+                    "application/json",
+                    b'{"error":"unauthorized: send Authorization: Bearer <APP_API_TOKEN>"}',
+                )
                 return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
@@ -1212,6 +1270,7 @@ def main() -> None:
         mqtt_port=int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT", "1883")),
         mqtt_username=os.environ.get("MQTT_USERNAME") or os.environ.get("PHONECLUSTER_MQTT_USERNAME", ""),
         mqtt_password=os.environ.get("MQTT_PASSWORD") or os.environ.get("PHONECLUSTER_MQTT_PASSWORD", ""),
+        air_quality_hub_token=os.environ.get("AIR_QUALITY_HUB_TOKEN", ""),
         model_path=os.environ.get("MODEL_PATH", ""),
         auto_pause=os.environ.get("AUTO_PAUSE", "FALSE").strip().upper() in {"1", "TRUE", "YES"},
         streak_threshold=int(os.environ.get("FAILURE_STREAK_THRESHOLD", "3")),
@@ -1227,6 +1286,8 @@ def main() -> None:
         data_dir=data_dir,
     )
     watcher.start_background_poll()
+    if not resolve_api_token():
+        print("WARN: APP_API_TOKEN is not set; the write API is disabled.", flush=True)
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(watcher))
     print(
         f"printfarm_fleet_ai listening on 0.0.0.0:{port} (AUTO_PAUSE={watcher.auto_pause}, air_hub={bool(watcher.air_quality_hub_url)})",

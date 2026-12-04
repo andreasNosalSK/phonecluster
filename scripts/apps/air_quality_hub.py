@@ -22,12 +22,19 @@ Endpoints (`:8182`):
 - `POST /api/logging`                 — Toggle persistent SQLite logging vs. RAM-only mode
 
 TCP Stream & Control Socket (`:8183`, optional `TCP_PORT=0` to disable):
-- Line commands: `STATUS`, `OVERRIDE <pct> [min]`, `AUTO`, `OCCUPANCY <state>`, `INGEST <json>`, `STREAM`, `PING`.
+- Line commands: `STATUS`, `OVERRIDE <pct> [min]`, `AUTO`, `OCCUPANCY <state>`, `INGEST <json>`, `STREAM`, `PING`,
+  `AUTH <token>`.
+
+Auth: every write (HTTP `POST`/`DELETE`, TCP `OVERRIDE`/`AUTO`/`OCCUPANCY`/`INGEST`) requires the service
+token `APP_API_TOKEN` (generated per cluster by the PhoneCluster Master; `pc apps credentials
+air-quality-ai-guardian`), sent as `Authorization: Bearer <token>` or a prior TCP `AUTH <token>` line.
+Without a configured token the write API stays disabled. Read-only pages, metrics and streams stay open.
 """
 
 from __future__ import annotations
 
 import collections
+import hmac
 import csv
 import html
 import http.client
@@ -54,6 +61,7 @@ from typing import Any, Callable
 
 MAX_BODY_BYTES = 128 * 1024
 MAX_TCP_LINE_BYTES = 4096
+TCP_WRITE_COMMANDS = frozenset({"OVERRIDE", "AUTO", "OCCUPANCY", "INGEST"})
 MAX_TCP_CLIENTS = 32
 MAX_SSE_CLIENTS = 32
 MAX_ZONES = 64
@@ -2365,8 +2373,28 @@ class _HardenedHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
+def resolve_api_token(explicit: str | None = None) -> str:
+    """Token guarding this service's write API: `explicit`, else `$APP_API_TOKEN` ("" disables writes)."""
+    raw = os.environ.get("APP_API_TOKEN", "") if explicit is None else explicit
+    token = str(raw or "").strip()
+    return "" if token.startswith("{{") else token
+
+
+def token_matches(supplied: str, expected: str) -> bool:
+    """Constant-time token comparison; an unset expected token never matches."""
+    if not expected:
+        return False
+    return hmac.compare_digest(str(supplied or "").strip().encode("utf-8"), expected.encode("utf-8"))
+
+
+def bearer_matches(header_value: str | None, expected: str) -> bool:
+    scheme, _, supplied = str(header_value or "").strip().partition(" ")
+    return scheme.lower() == "bearer" and token_matches(supplied, expected)
+
+
+def make_handler(hub: AirQualityHub, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
     sse_sem = threading.BoundedSemaphore(MAX_SSE_CLIENTS)
+    write_token = resolve_api_token(api_token)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -2383,6 +2411,24 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(raw)
+
+        def _authorized_write(self) -> bool:
+            """Fans, plugs, sanitizers and safety interlocks change state: require the service token."""
+            if not write_token:
+                self._send(
+                    HTTPStatus.FORBIDDEN,
+                    "application/json",
+                    b'{"error":"write API disabled: set APP_API_TOKEN (PhoneCluster generates it at deploy time)"}',
+                )
+                return False
+            if not bearer_matches(self.headers.get("Authorization"), write_token):
+                self._send(
+                    HTTPStatus.UNAUTHORIZED,
+                    "application/json",
+                    b'{"error":"unauthorized: send Authorization: Bearer <APP_API_TOKEN>"}',
+                )
+                return False
+            return True
 
         def _read_json_body(self) -> dict[str, Any] | None:
             raw_cl = self.headers.get("Content-Length")
@@ -2490,6 +2536,8 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
             if not known:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
                 return
+            if not self._authorized_write():
+                return
             obj = self._read_json_body()
             if obj is None:
                 return
@@ -2533,6 +2581,11 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
 
         def do_DELETE(self) -> None:  # noqa: N802
             path = urllib.parse.urlsplit(self.path).path
+            if path != "/api/override" and not path.startswith("/api/devices/"):
+                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+                return
+            if not self._authorized_write():
+                return
             if path == "/api/override":
                 res = hub.clear_manual_override()
                 self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
@@ -2556,10 +2609,17 @@ def make_handler(hub: AirQualityHub) -> type[BaseHTTPRequestHandler]:
 class AirQualityTcpServer:
     """Bounded line-oriented TCP stream & control server (`:8183`)."""
 
-    def __init__(self, hub: AirQualityHub, host: str = "0.0.0.0", port: int = 8183) -> None:
+    def __init__(
+        self,
+        hub: AirQualityHub,
+        host: str = "0.0.0.0",
+        port: int = 8183,
+        api_token: str | None = None,
+    ) -> None:
         self.hub = hub
         self.host = host
         self.port = int(port)
+        self.api_token = resolve_api_token(api_token)
         self._sock: socket.socket | None = None
         self._stop = threading.Event()
         self._sem = threading.BoundedSemaphore(MAX_TCP_CLIENTS)
@@ -2622,6 +2682,7 @@ class AirQualityTcpServer:
         stream_q: collections.deque[bytes] = collections.deque(maxlen=16)
         send_lock = threading.Lock()
         streaming = False
+        authed = False
         idle_deadline = time.monotonic() + 60.0
         try:
             conn.settimeout(1.0)
@@ -2651,7 +2712,19 @@ class AirQualityTcpServer:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
-                    resp, start_stream = self._process_command(line)
+                    cmd_word = line.split(None, 1)[0].upper()
+                    start_stream = False
+                    if cmd_word == "AUTH":
+                        authed = token_matches(line[len("AUTH"):].strip(), self.api_token)
+                        resp = {"auth": "ok"} if authed else {"error": "unauthorized"}
+                    elif cmd_word in TCP_WRITE_COMMANDS and not authed:
+                        resp = {
+                            "error": "unauthorized: send AUTH <APP_API_TOKEN> first"
+                            if self.api_token
+                            else "write commands disabled: set APP_API_TOKEN"
+                        }
+                    else:
+                        resp, start_stream = self._process_command(line)
                     with send_lock:
                         conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                     if start_stream and sub_cb is None:
@@ -2722,6 +2795,8 @@ def main() -> None:
     )
     hub.start_mqtt_listener()
 
+    if not resolve_api_token():
+        print("WARN: APP_API_TOKEN is not set; the HTTP/TCP write API is disabled.", flush=True)
     tcp_srv: AirQualityTcpServer | None = None
     if tcp_port > 0:
         tcp_srv = AirQualityTcpServer(hub, "0.0.0.0", tcp_port)

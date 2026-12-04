@@ -183,17 +183,24 @@ class TestCustomEdgeServices(unittest.TestCase):
         self.assertEqual(watcher.pause_triggered_count, 0)
 
         # Live HTTP smoke test
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(watcher))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(watcher, api_token="watcher-test-token"))
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
         try:
             c1, html_body = _http_req(f"http://127.0.0.1:{port}/")
             self.assertEqual(c1, 200)
             self.assertIn("Print Farm AI Failure Watcher", html_body)
+            c_anon, _ = _http_req(
+                f"http://127.0.0.1:{port}/api/analyze",
+                method="POST",
+                body={"image_b64": base64.b64encode(calm_frame).decode("ascii")},
+            )
+            self.assertEqual(c_anon, 401)
             c2, res_txt = _http_req(
                 f"http://127.0.0.1:{port}/api/analyze",
                 method="POST",
                 body={"image_b64": base64.b64encode(calm_frame).decode("ascii")},
+                headers={"Authorization": "Bearer watcher-test-token"},
             )
             self.assertEqual(c2, 200)
             self.assertFalse(json.loads(res_txt)["is_failure"])
@@ -205,7 +212,7 @@ class TestCustomEdgeServices(unittest.TestCase):
         mod = _load_script_module("air_quality_guardian", EDGE_DIR / "air_quality_guardian.py")
         with tempfile.TemporaryDirectory() as td:
             guardian = mod.AirQualityGuardian(Path(td) / "air_quality.db")
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(guardian))
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(guardian, api_token="hub-test-token"))
             port = srv.server_address[1]
             threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
             try:
@@ -230,6 +237,7 @@ class TestCustomEdgeServices(unittest.TestCase):
                 c_in, raw_in = _http_req(
                     f"http://127.0.0.1:{port}/api/ingest",
                     method="POST",
+                    headers={"Authorization": "Bearer hub-test-token"},
                     body={
                         "ts": base_ts + 420.0,
                         "voc_index": 380.0,
@@ -270,7 +278,7 @@ class TestCustomEdgeServices(unittest.TestCase):
         self.assertLessEqual(abs(res["klipper_suggestion"]["shaper_freq_x"] - 45.0), 1.0)
 
         state = mod.VibrationAnalyzerState()
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(state))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(state, api_token="vib-test-token"))
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
         try:
@@ -278,6 +286,7 @@ class TestCustomEdgeServices(unittest.TestCase):
                 f"http://127.0.0.1:{port}/api/ingest",
                 method="POST",
                 body={"sample_rate_hz": fs, "x": x_sig},
+                headers={"Authorization": "Bearer vib-test-token"},
             )
             self.assertEqual(c_post, 200)
             self.assertLessEqual(abs(json.loads(body_p)["top_peaks"][0]["freq_hz"] - 45.0), 1.0)

@@ -209,9 +209,12 @@ class Sds011Bridge:
         ha_discovery: bool = True,
         mqtt_username: str = "",
         mqtt_password: str = "",
+        air_hub_token: str = "",
     ) -> None:
         self.mqtt_username = str(mqtt_username or "").strip()
         self.mqtt_password = str(mqtt_password or "")
+        hub_tok = str(air_hub_token or "").strip()
+        self.air_hub_token = "" if hub_tok.startswith("{{") else hub_tok
         self.serial_port = serial_port.strip()
         self.tcp_host = tcp_host.strip()
         self.tcp_port = int(tcp_port)
@@ -280,10 +283,13 @@ class Sds011Bridge:
             ok_u, err_u = is_lan_url_safe(self.air_hub_url)
             if ok_u:
                 try:
+                    hub_headers = {"Content-Type": "application/json"}
+                    if self.air_hub_token:
+                        hub_headers["Authorization"] = f"Bearer {self.air_hub_token}"
                     req = urllib.request.Request(
                         f"{self.air_hub_url}/api/ingest",
                         data=json.dumps(payload, allow_nan=False).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
+                        headers=hub_headers,
                         method="POST",
                     )
                     with _DIRECT_HTTP_OPENER.open(req, timeout=5.0):
@@ -526,6 +532,7 @@ def main() -> None:
         warmup_sec=float(os.environ.get("WARMUP_SEC", "30")),
         poll_interval_sec=float(os.environ.get("POLL_INTERVAL_SEC", "300")),
         air_hub_url=os.environ.get("AIR_QUALITY_HUB_URL", ""),
+        air_hub_token=os.environ.get("AIR_QUALITY_HUB_TOKEN", ""),
         mqtt_host=os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", ""),
         mqtt_port=int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT") or "1883"),
         ha_discovery=os.environ.get("HA_MQTT_DISCOVERY", "TRUE").strip().upper() in {"1", "TRUE", "YES"},

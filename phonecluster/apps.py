@@ -371,6 +371,9 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
         if dk.get("network_mode") == "host":
             warnings.append("Docker adapter requests network_mode='host' (shares the host phone's network namespace).")
         warnings.append(f"Docker adapter pulls external image '{dk['image']}' — verify you trust its publisher.")
+        if dk.get("entrypoint"):
+            warnings.append(f"Docker adapter replaces the image entrypoint with '{dk['entrypoint']}' — inspect command below.")
+            commands_review.append(f"[tier3_docker entrypoint] {dk['entrypoint']}")
         if dk.get("command"):
             cmd_txt = " ".join(str(a) for a in dk["command"])
             preview = cmd_txt[:600] + (f" ... (+{len(cmd_txt) - 600} chars)" if len(cmd_txt) > 600 else "")
