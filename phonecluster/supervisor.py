@@ -57,6 +57,9 @@ _SAFE_SCRIPT_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_DOCKER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,200}$")
 _SAFE_REL_SUBPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _SAFE_CONTAINER_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*$")
+_SAFE_CAP_NAME_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
+_SAFE_TMPFS_SPEC_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*(?::[A-Za-z0-9=,._-]+)?$")
+
 _FORBIDDEN_DOCKER_CAPS = frozenset({"ALL", "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE", "NET_ADMIN"})
 _FORBIDDEN_MOUNT_TOKENS = ("docker.sock", "/var/run/docker", "/run/docker")
 _BOOTSTRAP_LOCK = threading.Lock()
@@ -287,13 +290,69 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
         if not rel_s.startswith("scripts/"):
             raise ValueError("tier3_docker.install_script must be a relative path under scripts/")
         clean_install_script = rel_s
+
+    # Container security hardening defaults & validated options
+    raw_cap_drop = adapter.get("cap_drop")
+    clean_cap_drop: list[str] = []
+    if raw_cap_drop is not None:
+        if not isinstance(raw_cap_drop, list) or len(raw_cap_drop) > 16:
+            raise ValueError("tier3_docker.cap_drop must be a list of at most 16 capabilities")
+        for cap in raw_cap_drop:
+            c_up = str(cap or "").strip().upper()
+            c_norm = c_up[4:] if c_up.startswith("CAP_") else c_up
+            if not _SAFE_CAP_NAME_RE.fullmatch(c_norm):
+                raise ValueError(f"Invalid tier3_docker.cap_drop capability: {cap!r}")
+            if c_norm not in clean_cap_drop:
+                clean_cap_drop.append(c_norm)
+
+    raw_nnp = adapter.get("no_new_privileges", True)
+    if not isinstance(raw_nnp, bool):
+        raise ValueError("tier3_docker.no_new_privileges must be true or false")
+
+    raw_ro = adapter.get("read_only", False)
+    if not isinstance(raw_ro, bool):
+        raise ValueError("tier3_docker.read_only must be true or false")
+
+    raw_tmpfs = adapter.get("tmpfs")
+    clean_tmpfs: list[str] = []
+    if raw_tmpfs is not None:
+        if not isinstance(raw_tmpfs, list) or len(raw_tmpfs) > 8:
+            raise ValueError("tier3_docker.tmpfs must be a list of at most 8 tmpfs specs")
+        for item in raw_tmpfs:
+            ts = str(item or "").strip()
+            if (
+                not ts
+                or "\x00" in ts
+                or ".." in ts.split(":")[0].split("/")
+                or ts.split(":")[0] == "/"
+                or not _SAFE_TMPFS_SPEC_RE.fullmatch(ts)
+            ):
+                raise ValueError(f"Invalid tier3_docker.tmpfs spec: {item!r}")
+            opts = ts.split(":", 1)[1].lower() if ":" in ts else ""
+            if "suid" in opts and "nosuid" not in opts:
+                raise ValueError(f"Disallowed suid option in tier3_docker.tmpfs: {item!r}")
+            clean_tmpfs.append(ts)
+
+    raw_pids = adapter.get("pids_limit")
+    clean_pids: int | None = None
+    if raw_pids is not None:
+        if isinstance(raw_pids, bool) or not isinstance(raw_pids, int) or not (16 <= raw_pids <= 8192):
+            raise ValueError(f"tier3_docker.pids_limit must be an integer between 16 and 8192 (got {raw_pids!r})")
+        clean_pids = int(raw_pids)
+
     out: dict[str, Any] = {
         "image": raw_img,
         "network_mode": net_mode,
         "mounts": clean_mounts,
         "env": clean_env,
         "command": clean_cmd,
+        "cap_drop": clean_cap_drop,
+        "no_new_privileges": bool(raw_nnp),
+        "read_only": bool(raw_ro),
+        "tmpfs": clean_tmpfs,
     }
+    if clean_pids is not None:
+        out["pids_limit"] = clean_pids
     if clean_install_script:
         out["install_script"] = clean_install_script
     return out
@@ -1360,6 +1419,118 @@ class ServiceSupervisor:
         log_path = self.logs_dir / f"{clean_name}.log"
         return 200, {"name": clean_name, "adapter": svc.adapter, "logs": read_tail_bounded(log_path, tail=n_lines)}
 
+    def audit_containers(self) -> dict[str, Any]:
+        """Audit running Tier 3 Docker containers for `no-new-privileges`, memory cap, and PIDs limit."""
+        findings: list[dict[str, Any]] = []
+        dk = find_executable("docker")
+        live_inspected: set[str] = set()
+
+        if dk:
+            try:
+                ps_res = self._cmd_runner(
+                    [dk, "ps", "--format", "{{.Names}}"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=8.0,
+                )
+                cnames = [ln.strip() for ln in (ps_res.stdout or "").splitlines() if ln.strip()]
+            except (OSError, subprocess.SubprocessError):
+                cnames = []
+            for cname in cnames[:64]:
+                try:
+                    ins = self._cmd_runner(
+                        [dk, "inspect", cname],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=8.0,
+                    )
+                    if ins.returncode != 0:
+                        continue
+                    arr = json.loads(ins.stdout or "[]")
+                    if not isinstance(arr, list) or not arr:
+                        continue
+                    hc = (arr[0] or {}).get("HostConfig") or {}
+                    sec_opts = [str(s).lower() for s in (hc.get("SecurityOpt") or [])]
+                    has_nnp = any("no-new-privileges" in s and not s.endswith("false") for s in sec_opts)
+                    mem_lim = int(hc.get("Memory") or 0)
+                    pids_lim = int(hc.get("PidsLimit") or 0)
+                    cap_drop = list(hc.get("CapDrop") or [])
+                    read_only = bool(hc.get("ReadonlyRootfs", False))
+                    issues: list[str] = []
+                    if bool(hc.get("Privileged")):
+                        issues.append("running privileged")
+                    if not has_nnp:
+                        issues.append("missing no-new-privileges")
+                    if mem_lim <= 0:
+                        issues.append("missing memory limit")
+                    if pids_lim <= 0:
+                        issues.append("missing pids_limit")
+                    live_inspected.add(cname)
+                    findings.append(
+                        {
+                            "name": cname,
+                            "container": cname,
+                            "status": str(((arr[0] or {}).get("State") or {}).get("Status") or "running"),
+                            "source": "docker_live",
+                            "no_new_privileges": has_nnp,
+                            "memory_bytes": mem_lim,
+                            "pids_limit": pids_lim,
+                            "cap_drop": cap_drop,
+                            "read_only": read_only,
+                            "issues": issues,
+                            "hardened": len(issues) == 0,
+                        }
+                    )
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    continue
+
+        # Also audit managed `tier3_docker` services recorded in supervisor state if not live-inspected
+        with self._lock:
+            svcs_copy = list(self._services.values())
+        for svc in svcs_copy:
+            if svc.adapter != "tier3_docker":
+                continue
+            cname = f"pc-app-{svc.name}"
+            if cname in live_inspected:
+                continue
+            ad = (svc.manifest.get("adapters") or {}).get("tier3_docker") or {}
+            has_nnp = bool(ad.get("no_new_privileges", True))
+            mem_mb = int(svc.ram_mb_reserved or 0)
+            pids_lim = int(ad.get("pids_limit") or 0)
+            issues = []
+            if not has_nnp:
+                issues.append("missing no-new-privileges")
+            if mem_mb <= 0:
+                issues.append("missing memory limit")
+            if pids_lim <= 0:
+                issues.append("missing pids_limit")
+            findings.append(
+                {
+                    "name": cname,
+                    "container": cname,
+                    "status": svc.status,
+                    "service": svc.name,
+                    "source": "manifest",
+                    "no_new_privileges": has_nnp,
+                    "memory_bytes": mem_mb * 1024 * 1024,
+                    "pids_limit": pids_lim,
+                    "cap_drop": list(ad.get("cap_drop") or []),
+                    "read_only": bool(ad.get("read_only", False)),
+                    "issues": issues,
+                    "hardened": len(issues) == 0,
+                }
+            )
+
+        flagged = [f for f in findings if f["issues"]]
+        return {
+            "node_id": self.worker_state.node_id,
+            "containers_checked": len(findings),
+            "flagged_count": len(flagged),
+            "containers": findings,
+        }
+
     # ------------------------------------------------------------------
     # Internal Adapter Implementations
     # ------------------------------------------------------------------
@@ -1448,6 +1619,16 @@ class ServiceSupervisor:
             pass
 
         cmd: list[str] = [dk, "run", "-d", "--name", cname, "--restart", "unless-stopped"]
+        if adapter_cfg.get("no_new_privileges", True):
+            cmd.extend(["--security-opt", "no-new-privileges:true"])
+        for cap in adapter_cfg.get("cap_drop") or []:
+            cmd.extend(["--cap-drop", str(cap)])
+        if adapter_cfg.get("read_only"):
+            cmd.append("--read-only")
+        for tf_spec in adapter_cfg.get("tmpfs") or []:
+            cmd.extend(["--tmpfs", str(tf_spec)])
+        if adapter_cfg.get("pids_limit"):
+            cmd.extend(["--pids-limit", str(int(adapter_cfg["pids_limit"]))])
         if max_cpus is not None and max_cpus > 0:
             cmd.extend(["--cpus", f"{max_cpus:g}"])
         if ram_mb > 0:

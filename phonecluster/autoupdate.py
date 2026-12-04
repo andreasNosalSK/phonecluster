@@ -368,6 +368,20 @@ class AutoUpdateEngine:
             }
         )
         state["alerts"] = alerts[-50:]
+        alerts_mgr = getattr(self.controller, "alerts", None)
+        if alerts_mgr is not None:
+            sev = "critical" if kind in {"signature_verification_failed", "downgrade_blocked", "tls_policy_blocked", "canary_rollback", "master_update_failed"} else "warning"
+            try:
+                alerts_mgr.dispatch(
+                    f"autoupdate:{kind}:{ref or node_id or 'cluster'}",
+                    f"Auto-Update: {kind.replace('_', ' ').title()}",
+                    message,
+                    severity=sev,
+                    node_id=node_id,
+                    metadata={"kind": kind, "ref": ref},
+                )
+            except Exception:
+                pass
 
     def _git_head_sha(self) -> str:
         try:
@@ -531,6 +545,17 @@ class AutoUpdateEngine:
             # Validate allowed_signers_file if provided and non-empty
             if new_au.allowed_signers_file:
                 validate_allowed_signers_file(new_au.allowed_signers_file, repo_root=self.repo_root)
+
+            # Validate encrypted vault backup keyfile when at-rest encryption is enabled (or path supplied)
+            if new_au.encrypt_backups or new_au.backup_key_file:
+                from .state_vault import validate_vault_keyfile
+
+                if new_au.encrypt_backups and not new_au.backup_key_file:
+                    raise ValueError(
+                        "encrypt_backups=true requires backup_key_file (initialize via `pc auto-update backups init-key <external-path>`)"
+                    )
+                if new_au.backup_key_file:
+                    validate_vault_keyfile(new_au.backup_key_file, repo_root=self.repo_root)
 
             # Validate optional per-node backup_dir overrides
             if isinstance(node_backup_dirs, dict):

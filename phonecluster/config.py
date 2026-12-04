@@ -385,6 +385,9 @@ class NodeConfig:
     usb_serial: str = ""
     usb_vendor_id: str = ""
     usb_iface: str = ""
+    # Maintenance / battery-guard scheduling cordon (skips new jobs & app placements while keeping existing workloads alive).
+    cordoned: bool = False
+    cordon_reason: str = ""
 
     def effective_thermal_policy(self, safety: "SafetyConfig") -> dict[str, float]:
         """Return effective `{block_temp_c, resume_temp_c, pause_running_at_c}` merging per-node override."""
@@ -586,6 +589,13 @@ class NodeConfig:
         usb_iface = (raw_uif or "").strip()
         if usb_iface and (usb_iface.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", usb_iface)):
             raise ValueError(f"Invalid usb_iface for node '{node_id}': {usb_iface!r}")
+        cordoned = data.get("cordoned", False)
+        if not isinstance(cordoned, bool):
+            raise ValueError(f"cordoned for node '{node_id}' must be true or false")
+        raw_cr = data.get("cordon_reason", "")
+        if raw_cr is not None and not isinstance(raw_cr, str):
+            raise ValueError(f"cordon_reason for node '{node_id}' must be a string")
+        cordon_reason = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(raw_cr or "")).strip()[:200]
         return cls(
             id=node_id,
             host=host,
@@ -614,6 +624,8 @@ class NodeConfig:
             usb_serial=usb_serial,
             usb_vendor_id=usb_vendor_id,
             usb_iface=usb_iface,
+            cordoned=cordoned,
+            cordon_reason=cordon_reason,
         )
 
 
@@ -630,12 +642,20 @@ class SafetyConfig:
     webhook_cooldown_sec: int = 900
     battery_webhook_url: str = ""
     pause_running_at_c: float = 45.0
+    auto_cordon_on_battery_critical: bool = True
+    auto_drain_on_critical: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SafetyConfig":
         raw_wb = data.get("battery_webhook_url")
         if raw_wb is not None and not isinstance(raw_wb, str):
             raise ValueError("safety.battery_webhook_url must be a string")
+        raw_ac = data.get("auto_cordon_on_battery_critical", True)
+        if not isinstance(raw_ac, bool):
+            raise ValueError("safety.auto_cordon_on_battery_critical must be true or false")
+        raw_ad = data.get("auto_drain_on_critical", False)
+        if not isinstance(raw_ad, bool):
+            raise ValueError("safety.auto_drain_on_critical must be true or false")
         max_t = _parse_float_field(data.get("max_temp_c"), 40.0, "safety.max_temp_c")
         res_t = _parse_float_field(data.get("resume_temp_c"), 37.0, "safety.resume_temp_c")
         default_pause = max(45.0, max_t)
@@ -650,6 +670,8 @@ class SafetyConfig:
             webhook_cooldown_sec=_parse_int_field(data.get("webhook_cooldown_sec"), 900, "safety.webhook_cooldown_sec"),
             battery_webhook_url=(raw_wb or ""),
             pause_running_at_c=pause_t,
+            auto_cordon_on_battery_critical=raw_ac,
+            auto_drain_on_critical=raw_ad,
         )
         if not (10.0 <= cfg.resume_temp_c <= cfg.max_temp_c <= 100.0):
             raise ValueError(
@@ -1096,10 +1118,14 @@ class AutoUpdateConfig:
     rollback_on_health_failure: bool = True
     health_timeout_sec: int = 45
     extra_backup_roots: list[str] = field(default_factory=list)
+    encrypt_backups: bool = False
+    backup_key_file: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
             raise ValueError("auto_update.enabled must be true or false")
+        if not isinstance(self.encrypt_backups, bool):
+            raise ValueError("auto_update.encrypt_backups must be true or false")
         sched = str(self.schedule or "daily").strip().lower()
         if sched not in VALID_AUTOUPDATE_SCHEDULES:
             raise ValueError(f"auto_update.schedule must be one of {', '.join(VALID_AUTOUPDATE_SCHEDULES)}")
@@ -1114,7 +1140,7 @@ class AutoUpdateConfig:
             self.canary_node = validate_node_id(self.canary_node)
         if self.backup_storage_node:
             self.backup_storage_node = validate_node_id(self.backup_storage_node)
-        for field_name in ("allowed_signers_file", "master_backup_dir", "worker_backup_dir"):
+        for field_name in ("allowed_signers_file", "master_backup_dir", "worker_backup_dir", "backup_key_file"):
             val = getattr(self, field_name)
             if not isinstance(val, str) or any(c in val for c in ("\x00", "\n", "\r")):
                 raise ValueError(f"auto_update.{field_name} contains invalid characters")
@@ -1203,6 +1229,8 @@ class AutoUpdateConfig:
             rollback_on_health_failure=_b("rollback_on_health_failure", True),
             health_timeout_sec=_parse_int_field(data.get("health_timeout_sec"), 45, "auto_update.health_timeout_sec"),
             extra_backup_roots=list(raw_roots) if isinstance(raw_roots, list) else [],
+            encrypt_backups=_b("encrypt_backups", False),
+            backup_key_file=str(data.get("backup_key_file") or "").strip(),
         )
 
 
@@ -1281,6 +1309,91 @@ class UsbWatchdogConfig:
         )
 
 
+VALID_ALERT_SEVERITIES: tuple[str, ...] = ("info", "warning", "critical")
+
+
+@dataclass
+class AlertsConfig:
+    """Opt-in zero-dependency Master alerting channels & dead-man's switch heartbeat."""
+
+    enabled: bool = False
+    min_severity: str = "warning"  # "info" | "warning" | "critical"
+    cooldown_sec: int = 300
+    ntfy_url: str = ""
+    ntfy_token: str = ""
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    discord_webhook_url: str = ""
+    webhook_url: str = ""
+    webhook_hmac_secret: str = ""
+    deadman_ping_url: str = ""
+    deadman_interval_sec: int = 300
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("alerts.enabled must be true or false")
+        sev = str(self.min_severity or "warning").strip().lower()
+        if sev not in VALID_ALERT_SEVERITIES:
+            raise ValueError(f"alerts.min_severity must be one of {', '.join(VALID_ALERT_SEVERITIES)}")
+        self.min_severity = sev
+        cd = _parse_int_field(self.cooldown_sec, 300, "alerts.cooldown_sec")
+        if not (0 <= cd <= 86400):
+            raise ValueError("alerts.cooldown_sec must be between 0 and 86400")
+        self.cooldown_sec = cd
+        dm_iv = _parse_int_field(self.deadman_interval_sec, 300, "alerts.deadman_interval_sec")
+        if not (30 <= dm_iv <= 86400):
+            raise ValueError("alerts.deadman_interval_sec must be between 30 and 86400")
+        self.deadman_interval_sec = dm_iv
+        for fname in (
+            "ntfy_url",
+            "ntfy_token",
+            "telegram_bot_token",
+            "telegram_chat_id",
+            "discord_webhook_url",
+            "webhook_url",
+            "webhook_hmac_secret",
+            "deadman_ping_url",
+        ):
+            val = getattr(self, fname)
+            if not isinstance(val, str):
+                raise ValueError(f"alerts.{fname} must be a string")
+            if any(c in val for c in ("\x00", "\n", "\r")):
+                raise ValueError(f"alerts.{fname} contains disallowed control characters")
+            setattr(self, fname, val.strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "AlertsConfig":
+        if not isinstance(data, dict):
+            return cls()
+        en = data.get("enabled", False)
+        if not isinstance(en, bool):
+            raise ValueError("alerts.enabled must be true or false")
+
+        def _s(key: str) -> str:
+            v = data.get(key, "")
+            if v is not None and not isinstance(v, str):
+                raise ValueError(f"alerts.{key} must be a string")
+            return str(v or "").strip()
+
+        return cls(
+            enabled=en,
+            min_severity=_s("min_severity") or "warning",
+            cooldown_sec=_parse_int_field(data.get("cooldown_sec"), 300, "alerts.cooldown_sec"),
+            ntfy_url=_s("ntfy_url"),
+            ntfy_token=_s("ntfy_token"),
+            telegram_bot_token=_s("telegram_bot_token"),
+            telegram_chat_id=_s("telegram_chat_id"),
+            discord_webhook_url=_s("discord_webhook_url"),
+            webhook_url=_s("webhook_url"),
+            webhook_hmac_secret=_s("webhook_hmac_secret"),
+            deadman_ping_url=_s("deadman_ping_url"),
+            deadman_interval_sec=_parse_int_field(data.get("deadman_interval_sec"), 300, "alerts.deadman_interval_sec"),
+        )
+
+
 @dataclass
 class ClusterConfig:
     """Top-level PhoneCluster configuration."""
@@ -1303,6 +1416,7 @@ class ClusterConfig:
     app_secret_key: str = ""
     auto_update: AutoUpdateConfig = field(default_factory=AutoUpdateConfig)
     usb_watchdog: UsbWatchdogConfig = field(default_factory=UsbWatchdogConfig)
+    alerts: AlertsConfig = field(default_factory=AlertsConfig)
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1329,6 +1443,7 @@ class ClusterConfig:
         transport = TransportConfig.from_dict(data.get("transport"))
         auto_update = AutoUpdateConfig.from_dict(data.get("auto_update"))
         usb_watchdog = UsbWatchdogConfig.from_dict(data.get("usb_watchdog"))
+        alerts = AlertsConfig.from_dict(data.get("alerts"))
         raw_ingress = data.get("ingress_routes")
         ingress_routes: list[IngressRouteConfig] = []
         if isinstance(raw_ingress, list):
@@ -1375,6 +1490,7 @@ class ClusterConfig:
             app_secret_key=validate_app_secret_key(data.get("app_secret_key")),
             auto_update=auto_update,
             usb_watchdog=usb_watchdog,
+            alerts=alerts,
         )
 
     def to_dict(self) -> dict[str, Any]:

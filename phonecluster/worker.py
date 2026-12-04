@@ -2027,6 +2027,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "services": self.server.state.supervisor.list_services(),
                 },
             )
+        elif path == "/services/audit":
+            self._send_json(HTTPStatus.OK, self.server.state.supervisor.audit_containers())
         elif path.startswith("/services/") and path.endswith("/logs"):
             svc_name = path[len("/services/") : -len("/logs")]
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)

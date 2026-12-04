@@ -18,8 +18,10 @@ from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from typing import Any, Callable
 
+from .alerts import AlertManager
 from .apps import AppManager
 from .appsecrets import mqtt_client_env
+from .battery_guard import BatteryHealthGuard
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
     build_auth_headers,
@@ -400,6 +402,10 @@ class MasterController:
         self.gateway_port_override: int | None = None
         self.transport = TransportManager(self)
         self.apps = AppManager(self)
+        self.alerts = AlertManager(self)
+        self.battery_guard = BatteryHealthGuard(self)
+        self._node_online_state: dict[str, bool] = {}
+        self._node_overheated_state: dict[str, bool] = {}
 
     def _headers_for(
         self, node: NodeConfig, method: str = "GET", path: str = "/", body: bytes = b""
@@ -412,6 +418,13 @@ class MasterController:
     def _quarantined_ids(self) -> set[str]:
         with self.config_lock:
             return set(self.config.gateway.quarantined_nodes)
+
+    def _cordoned_ids(self) -> set[str]:
+        with self.config_lock:
+            return {n.id for n in self.config.nodes if getattr(n, "cordoned", False)}
+
+    def _unschedulable_ids(self) -> set[str]:
+        return self._quarantined_ids() | self._cordoned_ids()
 
     @staticmethod
     def _is_remote_port_loopback_only(snap: NodeSnapshot, port: int) -> bool:
@@ -648,7 +661,10 @@ class MasterController:
             chosen = [
                 s
                 for s in snapshots
-                if s.online and (s.ready_for_jobs or spec.force) and s.node.id not in quarantined
+                if s.online
+                and (s.ready_for_jobs or spec.force)
+                and s.node.id not in quarantined
+                and (not getattr(s.node, "cordoned", False) or spec.force)
             ]
             if not chosen:
                 return [
@@ -698,12 +714,13 @@ class MasterController:
                 if target == "auto"
                 else None
             )
+            unsched = self._unschedulable_ids()
             candidates, reason = select_snapshots_for_target(
                 snapshots,
                 target=target,
                 route=route,
                 force=spec.force,
-                excluded_node_ids=quarantined,
+                excluded_node_ids=unsched,
             )
             if not candidates:
                 return [
@@ -731,7 +748,7 @@ class MasterController:
                     if s.node.id not in seen_cand_ids
                     and s.online
                     and (s.ready_for_jobs or spec.force)
-                    and s.node.id not in quarantined
+                    and s.node.id not in unsched
                 ]
                 spillover.sort(
                     key=lambda s: score_node(s, max_temp_c=self.config.safety.max_temp_c),
@@ -1000,7 +1017,7 @@ class MasterController:
                     _refresh_health()
 
                 dispatched_any = False
-                quarantined = self._quarantined_ids()
+                quarantined = self._unschedulable_ids()
                 # Dispatch as many pending jobs as there are free compatible healthy slots
                 deferred: list[tuple[int, JobSpec, int, set[str]]] = []
                 while pending:
@@ -1484,12 +1501,12 @@ class MasterController:
     def build_distcc_hosts(
         self, include_stopped: bool = False, snapshots: list[NodeSnapshot] | None = None
     ) -> str:
-        """Build a `DISTCC_HOSTS` string from currently healthy, non-quarantined cluster nodes."""
+        """Build a `DISTCC_HOSTS` string from currently healthy, non-quarantined, non-cordoned cluster nodes."""
         snaps = snapshots if snapshots is not None else self.poll_health()
-        quarantined = self._quarantined_ids()
+        unsched = self._unschedulable_ids()
         entries: list[str] = []
         for snap in snaps:
-            if not snap.ready_for_jobs or snap.node.id in quarantined:
+            if not snap.ready_for_jobs or snap.node.id in unsched:
                 continue
             raw_svcs = snap.health.get("services")
             services = raw_svcs if isinstance(raw_svcs, dict) else {}
@@ -1544,10 +1561,10 @@ class MasterController:
 
     def start_llama_rpc(self, spec: JobSpec) -> list[JobOutcome]:
         snapshots = self.poll_health()
-        quarantined = self._quarantined_ids()
+        unsched = self._unschedulable_ids()
         workers = [
             s for s in snapshots
-            if s.ready_for_jobs and s.node.role != "master" and s.node.id not in quarantined
+            if s.ready_for_jobs and s.node.role != "master" and s.node.id not in unsched
         ]
         if not workers:
             return [JobOutcome(
@@ -1625,12 +1642,12 @@ class MasterController:
         include_master: bool = False,
         snapshots: list[NodeSnapshot] | None = None,
     ) -> str:
-        """Build a comma-separated `--rpc` endpoint list for healthy, non-quarantined llama.cpp workers."""
+        """Build a comma-separated `--rpc` endpoint list for healthy, non-quarantined, non-cordoned llama.cpp workers."""
         snaps = snapshots if snapshots is not None else self.poll_health()
-        quarantined = self._quarantined_ids()
+        unsched = self._unschedulable_ids()
         endpoints: list[str] = []
         for snap in snaps:
-            if not snap.ready_for_jobs or snap.node.id in quarantined:
+            if not snap.ready_for_jobs or snap.node.id in unsched:
                 continue
             if not include_master and snap.node.role == "master":
                 continue
@@ -1657,12 +1674,12 @@ class MasterController:
         return ",".join(dict.fromkeys(endpoints))
 
     def build_mpi_hostfile(self, snapshots: list[NodeSnapshot] | None = None) -> str:
-        """Generate an OpenMPI hostfile containing healthy, non-quarantined nodes (prefers mpirun-capable)."""
+        """Generate an OpenMPI hostfile containing healthy, non-quarantined, non-cordoned nodes (prefers mpirun-capable)."""
         snaps = snapshots if snapshots is not None else self.poll_health()
-        quarantined = self._quarantined_ids()
+        unsched = self._unschedulable_ids()
         ready_snaps: list[tuple[NodeSnapshot, str]] = []
         for s in snaps:
-            if not s.ready_for_jobs or s.node.id in quarantined:
+            if not s.ready_for_jobs or s.node.id in unsched:
                 continue
             d_host = self.transport.data_host(s.node)
             if (s.node.adb is not None or "usb-mode:adb" in (s.node.tags or [])) and is_loopback_or_unspecified_host(d_host):
@@ -1685,6 +1702,44 @@ class MasterController:
         with self.config_lock:
             quarantined = set(self.config.gateway.quarantined_nodes)
             s_cfg = replace(self.config.safety)
+        # Evaluate Master-side battery swell-risk guard & node offline/recovered + thermal alerts
+        try:
+            bat_reports = self.battery_guard.process_snapshots(snapshots)
+        except Exception as exc:
+            LOG.debug("Battery guard evaluation error: %s", exc)
+            bat_reports = {}
+        for snap in snapshots:
+            nid = snap.node.id
+            prev_on = self._node_online_state.get(nid)
+            self._node_online_state[nid] = bool(snap.online)
+            if prev_on is True and not snap.online:
+                self.alerts.dispatch(
+                    f"node:{nid}:offline",
+                    f"Node '{nid}' Offline",
+                    f"Worker '{nid}' became unreachable: {snap.error or 'connection failed'}",
+                    severity="critical",
+                    node_id=nid,
+                )
+            elif prev_on is False and snap.online:
+                self.alerts.dispatch(
+                    f"node:{nid}:recovered",
+                    f"Node '{nid}' Recovered",
+                    f"Worker '{nid}' is back online ({snap.latency_ms:.1f} ms).",
+                    severity="info",
+                    node_id=nid,
+                )
+            if snap.online:
+                is_hot = bool(snap.health.get("overheated"))
+                prev_hot = self._node_overheated_state.get(nid, False)
+                self._node_overheated_state[nid] = is_hot
+                if is_hot and not prev_hot:
+                    self.alerts.dispatch(
+                        f"thermal:{nid}:overheated",
+                        f"Thermal Throttle / Pause on '{nid}'",
+                        f"Node '{nid}' reached {snap.health.get('temp_c')}C; jobs and thermal-pausable services paused.",
+                        severity="warning",
+                        node_id=nid,
+                    )
         total_cores = 0
         cpu_weight_total = 0
         total_ram_mb = 0
@@ -1701,6 +1756,7 @@ class MasterController:
 
         for snap in snapshots:
             is_q = snap.node.id in quarantined
+            is_c = bool(getattr(snap.node, "cordoned", False))
             if snap.online:
                 online_count += 1
                 cores = max(0, min(_MAX_WORKER_CPU_CORES, _safe_int(snap.health.get("cpu_cores", 0), 0)))
@@ -1709,7 +1765,7 @@ class MasterController:
                 avail_ram_mb += max(0, min(_MAX_WORKER_RAM_MB, _safe_int(snap.health.get("mem_available_mb", 0), 0)))
                 total_active_jobs += max(0, min(256, _safe_int(snap.health.get("active_jobs", 0), 0)))
                 latencies.append(max(0.0, _safe_float(snap.latency_ms, 0.0)))
-                if snap.ready_for_jobs and not is_q:
+                if snap.ready_for_jobs and not is_q and not is_c:
                     ready_count += 1
                 cpu_raw = snap.health.get("cpu_pct")
                 cpu_pct = _safe_float(cpu_raw, -1.0) if cpu_raw is not None else -1.0
@@ -1752,10 +1808,13 @@ class MasterController:
                     "notes": snap.node.notes,
                     "online": snap.online,
                     "quarantined": is_q,
-                    "ready_for_jobs": snap.ready_for_jobs and not is_q,
+                    "cordoned": is_c,
+                    "cordon_reason": getattr(snap.node, "cordon_reason", "") or "",
+                    "ready_for_jobs": snap.ready_for_jobs and not is_q and not is_c,
                     "latency_ms": snap.latency_ms,
                     "error": snap.error,
                     "health": snap.health,
+                    "battery_guard": bat_reports.get(snap.node.id) or self.battery_guard.last_status(snap.node.id),
                     "transport": self.transport.compact_node_status(snap.node),
                     "chroot_path": snap.node.chroot_path,
                     "thermal_override": dict(snap.node.thermal_override),

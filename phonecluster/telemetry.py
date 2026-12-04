@@ -44,7 +44,7 @@ PODMAN_SOCKET_PATH = Path("/run/podman/podman.sock")
 
 @dataclass
 class BatteryInfo:
-    """Normalized battery and thermal reading."""
+    """Normalized battery and thermal reading (including Linux sysfs cell health & wear)."""
 
     percentage: int | None = None
     temperature_c: float | None = None
@@ -52,6 +52,26 @@ class BatteryInfo:
     health: str = "UNKNOWN"
     plugged: str = "UNKNOWN"
     source: str = "none"
+    voltage_mv: int | None = None
+    current_ma: int | None = None
+    cycle_count: int | None = None
+    charge_full_uah: int | None = None
+    charge_full_design_uah: int | None = None
+    wear_pct: float | None = None
+
+    def to_details_dict(self) -> dict[str, Any]:
+        """Return structured battery telemetry object for `/health` (`battery_details`)."""
+        return {
+            "voltage_mv": self.voltage_mv,
+            "current_ma": self.current_ma,
+            "temp_c": self.temperature_c,
+            "status": self.status,
+            "health": self.health,
+            "cycle_count": self.cycle_count,
+            "charge_full_uah": self.charge_full_uah,
+            "charge_full_design_uah": self.charge_full_design_uah,
+            "wear_pct": self.wear_pct,
+        }
 
 
 class ThermalGate:
@@ -369,6 +389,38 @@ def read_battery_via_sysfs(base_dir: Path = POWER_SUPPLY_DIR) -> BatteryInfo | N
     else:
         plugged = "UNPLUGGED"
 
+    def _parse_sysfs_int(fname: str) -> int | None:
+        raw = _read_text_safe(battery_dir / fname)
+        if raw is None:
+            return None
+        try:
+            return int(float(raw))
+        except (ValueError, OverflowError):
+            return None
+
+    volt_raw = _parse_sysfs_int("voltage_now")
+    voltage_mv: int | None = None
+    if volt_raw is not None and volt_raw > 0:
+        # Linux power_supply reports microvolts (e.g. 4180000 -> 4180 mV); guard millivolts too
+        voltage_mv = int(round(volt_raw / 1000.0)) if volt_raw > 20000 else int(volt_raw)
+
+    curr_raw = _parse_sysfs_int("current_now")
+    current_ma: int | None = None
+    if curr_raw is not None:
+        current_ma = int(round(curr_raw / 1000.0)) if abs(curr_raw) > 20000 else int(curr_raw)
+
+    cycle_raw = _parse_sysfs_int("cycle_count")
+    cycle_count = cycle_raw if (cycle_raw is not None and cycle_raw >= 0) else None
+
+    cf_raw = _parse_sysfs_int("charge_full")
+    cfd_raw = _parse_sysfs_int("charge_full_design")
+    charge_full_uah = cf_raw if (cf_raw is not None and cf_raw > 0) else None
+    charge_full_design_uah = cfd_raw if (cfd_raw is not None and cfd_raw > 0) else None
+    wear_pct: float | None = None
+    if charge_full_uah is not None and charge_full_design_uah is not None and charge_full_design_uah > 0:
+        wear = (1.0 - (float(charge_full_uah) / float(charge_full_design_uah))) * 100.0
+        wear_pct = round(max(0.0, min(100.0, wear)), 1)
+
     return BatteryInfo(
         percentage=pct,
         temperature_c=temp_c,
@@ -376,6 +428,12 @@ def read_battery_via_sysfs(base_dir: Path = POWER_SUPPLY_DIR) -> BatteryInfo | N
         health=health_norm,
         plugged=plugged,
         source=f"sysfs:{battery_dir.name}",
+        voltage_mv=voltage_mv,
+        current_ma=current_ma,
+        cycle_count=cycle_count,
+        charge_full_uah=charge_full_uah,
+        charge_full_design_uah=charge_full_design_uah,
+        wear_pct=wear_pct,
     )
 
 
@@ -1014,6 +1072,22 @@ def collect_node_health(
         and (active_jobs < max_concurrency)
     )
 
+    bat_details = (
+        battery.to_details_dict()
+        if hasattr(battery, "to_details_dict")
+        else {
+            "voltage_mv": getattr(battery, "voltage_mv", None),
+            "current_ma": getattr(battery, "current_ma", None),
+            "temp_c": getattr(battery, "temperature_c", None),
+            "status": getattr(battery, "status", "UNKNOWN"),
+            "health": getattr(battery, "health", "UNKNOWN"),
+            "cycle_count": getattr(battery, "cycle_count", None),
+            "charge_full_uah": getattr(battery, "charge_full_uah", None),
+            "charge_full_design_uah": getattr(battery, "charge_full_design_uah", None),
+            "wear_pct": getattr(battery, "wear_pct", None),
+        }
+    )
+
     if safety_only:
         return {
             "node_id": node_id,
@@ -1025,6 +1099,7 @@ def collect_node_health(
             "temp_c": battery.temperature_c,
             "battery_status": battery.status,
             "battery_health": battery.health,
+            "battery_details": bat_details,
             "battery_hazard": battery_hazard,
             "overheated": overheated,
             "ready_for_jobs": ready_for_jobs,
@@ -1097,6 +1172,7 @@ def collect_node_health(
         "temp_c": battery.temperature_c,
         "battery_status": battery.status,
         "battery_health": battery.health,
+        "battery_details": bat_details,
         "battery_hazard": battery_hazard,
         "battery_source": battery.source,
         "overheated": overheated,

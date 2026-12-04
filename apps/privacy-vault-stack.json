@@ -1,0 +1,12 @@
+{
+  "name": "privacy-vault-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": ["vaultwarden", "syncthing", "passwords", "backup", "homelab", "stack"],
+  "hardware_notes": "Deploys Vaultwarden (8222) followed by Syncthing (8384) for replicated self-hosted password storage.",
+  "description": "Self-Hosted Replicated Password Vault Stack: Vaultwarden -> Syncthing",
+  "services": [
+    { "app": "vaultwarden", "env": {}, "node": null, "tier": null },
+    { "app": "syncthing", "env": {}, "node": null, "tier": null }
+  ]
+}

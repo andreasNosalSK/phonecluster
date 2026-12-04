@@ -128,6 +128,19 @@ pc docker status                      # Ubuntu Touch / Snap Docker: inspect cont
 pc docker swarm-init                  # Optional: unite Tier 3 Docker phones into a Docker Swarm
 pc usb-hub scan                       # Zero-Wi-Fi USB 3.0 Hub: scan ADB & USB-Ethernet phones
 pc usb-hub setup --mode adb --write-config  # Or: sudo bash scripts/07_usb_hub_router.sh setup-rndis
+
+# 24/7 Operations Pack (Alerts, Battery Guard, Cordon/Drain, Cluster-as-Code, Encrypted Vault, Router/VPN)
+pc alerts enable --ntfy-url https://ntfy.sh/my-cluster --min-severity warning
+pc alerts test                        # Send a test alert across configured channels
+pc node cordon node1 --reason "fan swap"   # Skip node in scheduler & app placement
+pc node drain node1 --target node2    # Gracefully migrate managed apps & re-point Ingress
+pc apps audit                         # Audit running Tier 3 Docker containers for security hardening
+pc stack export -o cluster-stack.json # Export secret-free declarative cluster state
+pc stack plan -f cluster-stack.json   # Diff desired stack vs. live cluster
+pc stack apply -f cluster-stack.json --yes # Idempotently rebuild missing apps & Ingress
+pc auto-update backups init-key /etc/phonecluster/backup.key --enable-encryption
+pc net-config mikrotik --vlan-subnet 10.50.0.0/24  # Generate MikroTik isolation rules
+pc net-config wireguard --endpoint vpn.example.com:51820  # Generate WireGuard templates
 ```
 
 ---

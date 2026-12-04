@@ -1,0 +1,38 @@
+{
+  "name": "stirling-pdf",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["pdf", "stirling-pdf", "ocr", "documents", "it"],
+  "hardware_notes": "Best on 6+ GB Tier 3 phone; sets JAVA_TOOL_OPTIONS=-XX:UseSVE=0 for ARM64 JDK stability and enables thermal_pausable.",
+  "description": "Stirling-PDF Locally Hosted All-in-One PDF Toolkit (8096/tcp, ARM64, thermal-pausable)",
+  "arch": "arm64",
+  "min_ram_mb": 768,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [3],
+  "persistent_dir": "stirling-pdf",
+  "ports": [
+    { "proto": "tcp", "internal": 8080, "expose": 8096 }
+  ],
+  "healthcheck": { "tcp": 8080, "interval_sec": 30 },
+  "env_defaults": {
+    "JAVA_TOOL_OPTIONS": "-XX:UseSVE=0",
+    "DOCKER_ENABLE_SECURITY": "false",
+    "INSTALL_BOOK_AND_ADVANCED_HTML_OPS": "false"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "stirlingtools/stirling-pdf:latest",
+      "network_mode": "bridge",
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "configs", "container": "/configs" },
+        { "subpath": "logs", "container": "/logs" }
+      ],
+      "env": {}
+    }
+  }
+}

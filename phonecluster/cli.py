@@ -2831,6 +2831,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 ingress_manager=ingress_mgr,
                 save_config_fn=lambda: save_config(ctrl.config, cfg_path),
                 start_ingress_listener=False,
+                config_path=cfg_path,
             )
         except (KeyError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -2870,6 +2871,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 purge_data=bool(getattr(args, "purge_data", False)),
                 ingress_manager=ingress_mgr,
                 save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+                config_path=cfg_path,
             )
         except (KeyError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -2963,6 +2965,61 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print(f"  {nid:7s}: {'OK' if wres.get('restored') else wres.get('error', 'FAILED')}")
         return 0 if res.get("ok") else 1
 
+    if action == "move":
+        ingress_mgr = IngressManager(ctrl)
+        try:
+            res = ctrl.apps.move_app(
+                args.name,
+                from_node=str(getattr(args, "from_node", "") or "") or None,
+                target_node=str(getattr(args, "to", "") or "") or None,
+                target_tier=getattr(args, "tier", None),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                purge_source=bool(getattr(args, "purge_source", False)),
+                config_path=cfg_path,
+                ingress_manager=ingress_mgr,
+                save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+            )
+        except (KeyError, ValueError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"Move failed for '{args.name}': {res.get('error')}", file=sys.stderr)
+            return 1
+        verb = "Would move" if res.get("dry_run") else "Moved"
+        print(
+            f"{verb} '{res['app']}' from {res['from_node']} -> {res['to_node']} "
+            f"({res.get('adapter', '-')}: {res.get('placement_reason', '')})."
+        )
+        return 0
+
+    if action == "audit":
+        rep = ctrl.apps.audit_containers()
+        if getattr(args, "json", False):
+            print(json.dumps(rep, indent=2))
+            return 0 if int(rep.get("flagged_count", 0)) == 0 else 1
+        print(
+            f"Container Security Audit: {rep['containers_checked']} container(s) checked, "
+            f"{rep['flagged_count']} flagged."
+        )
+        rows: list[list[str]] = []
+        for nd in rep.get("nodes") or []:
+            nid = str(nd.get("node_id", "?"))
+            for c in nd.get("containers") or []:
+                issues = ", ".join(c.get("issues") or []) or "OK"
+                rows.append([
+                    nid,
+                    str(c.get("name", "?")),
+                    str(c.get("status", "-")),
+                    "HARDENED" if c.get("hardened") else "WARN",
+                    issues[:60],
+                ])
+        if rows:
+            print(_fmt_table(["NODE", "CONTAINER", "STATUS", "POSTURE", "FINDINGS"], rows))
+        return 0 if int(rep.get("flagged_count", 0)) == 0 else 1
+
     print(f"Unknown apps action: {action}", file=sys.stderr)
     return 2
 
@@ -3010,6 +3067,12 @@ def _cmd_auto_update(args: argparse.Namespace) -> int:
         print(f"  Worker Backup Dir    : {c['worker_backup_dir']}")
         if c["backup_target"] == "storage_node":
             print(f"  Storage Node         : {c['backup_storage_node']}")
+        enc_txt = (
+            f"ON (AES-256-CBC+HMAC-SHA256, key={c.get('backup_key_file') or 'unset'})"
+            if c.get("encrypt_backups")
+            else "off (opt-in)"
+        )
+        print(f"  Vault Encryption     : {enc_txt}")
         print(f"  Snapshots Recorded   : {st['snapshots_count']}")
         if s.get("blocked_refs"):
             print(f"  Blocked Refs         : {', '.join(s['blocked_refs'])}")
@@ -3060,6 +3123,10 @@ def _cmd_auto_update(args: argparse.Namespace) -> int:
             updates["verify_profiles_after_update"] = bool(args.verify_profiles)
         if getattr(args, "rollback_on_failure", None) is not None:
             updates["rollback_on_health_failure"] = bool(args.rollback_on_failure)
+        if getattr(args, "encrypt_backups", None) is not None:
+            updates["encrypt_backups"] = bool(args.encrypt_backups)
+        if getattr(args, "backup_key_file", None) is not None:
+            updates["backup_key_file"] = str(args.backup_key_file)
         if getattr(args, "node_backup_dir", None):
             nbd: dict[str, str] = {}
             for item in args.node_backup_dir:
@@ -3120,6 +3187,43 @@ def _cmd_auto_update(args: argparse.Namespace) -> int:
         return 0 if res.get("ok") else 1
 
     if action == "backups":
+        sub_act = str(getattr(args, "backups_action", "") or "").strip().lower()
+        if sub_act == "init-key":
+            from .state_vault import init_vault_keyfile
+
+            key_dest = str(getattr(args, "key_path", "") or "").strip()
+            if not key_dest:
+                print("Error: `pc auto-update backups init-key <external-path>` requires an absolute path.", file=sys.stderr)
+                return 2
+            try:
+                created_path = init_vault_keyfile(
+                    key_dest,
+                    repo_root=REPO_ROOT,
+                    overwrite=bool(getattr(args, "overwrite", False)),
+                )
+            except (ValueError, FileExistsError, OSError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            if getattr(args, "enable_encryption", False):
+                try:
+                    engine.update_config({"encrypt_backups": True, "backup_key_file": str(created_path)})
+                except (ValueError, OSError) as exc:
+                    print(f"Error enabling encryption in cluster.json: {exc}", file=sys.stderr)
+                    return 2
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "key_path": str(created_path), "mode": "0600"}, indent=2))
+                return 0
+            print(f"Created 32-byte Profile Vault encryption keyfile (mode 0600): {created_path}")
+            if not getattr(args, "enable_encryption", False):
+                print(
+                    f"Enable encrypted backups with:\n"
+                    f"  pc auto-update config --encrypt-backups --backup-key-file {shlex.quote(str(created_path))}"
+                )
+            return 0
+        if sub_act and sub_act != "list":
+            print(f"Error: unknown backups sub-action '{sub_act}' (expected 'list' or 'init-key <path>')", file=sys.stderr)
+            return 2
+
         snaps = engine.vault.list_snapshots()
         if getattr(args, "json", False):
             print(json.dumps({"snapshots": snaps, "count": len(snaps)}, indent=2))
@@ -3451,6 +3555,378 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_alerts(args: argparse.Namespace) -> int:
+    from .alerts import redact_alerts_config, validate_alert_url
+    from .config import VALID_ALERT_SEVERITIES
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "alerts_action", None) or "status"
+
+    if action == "status":
+        st = ctrl.alerts.status(history_limit=20)
+        if getattr(args, "json", False):
+            print(json.dumps(st, indent=2))
+            return 0
+        ac = st["config"]
+        print(f"Alerting Engine     : {'ENABLED' if ac['enabled'] else 'DISABLED (opt-in)'}")
+        print(f"  Min Severity      : {ac['min_severity']} · Cooldown: {ac['cooldown_sec']}s")
+        print(f"  ntfy              : {ac['ntfy_url'] or '-'} (token={'set' if ac['ntfy_token_set'] else 'none'})")
+        print(
+            f"  Telegram          : chat={ac['telegram_chat_id'] or '-'} "
+            f"(bot_token={'set' if ac['telegram_bot_token_set'] else 'none'})"
+        )
+        print(f"  Discord           : {ac['discord_webhook_url'] or '-'}")
+        print(
+            f"  Webhook           : {ac['webhook_url'] or '-'} "
+            f"(HMAC={'set' if ac['webhook_hmac_secret_set'] else 'none'})"
+        )
+        dm = st["deadman"]
+        dm_last = (
+            f"{'OK' if dm['last_ping_ok'] else 'ERR'} ({dm['last_ping_detail']})"
+            if dm.get("last_ping_ts")
+            else "never"
+        )
+        print(f"  Dead-Man's Switch : {ac['deadman_ping_url'] or '-'} (interval={ac['deadman_interval_sec']}s, last={dm_last})")
+        print(f"  History Recorded  : {st['history_count']} event(s)")
+        return 0
+
+    if action == "history":
+        limit = max(1, min(100, int(getattr(args, "limit", 25) or 25)))
+        hist = ctrl.alerts.history(limit=limit)
+        if getattr(args, "json", False):
+            print(json.dumps({"history": hist, "count": len(hist)}, indent=2))
+            return 0
+        if not hist:
+            print("No alert deliveries recorded yet.")
+            return 0
+        rows: list[list[str]] = []
+        for h in hist:
+            ts_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(h.get("ts", 0)))) if h.get("ts") else "-"
+            ch_s = ", ".join(
+                f"{k}:{'ok' if v.get('ok') else 'err'}"
+                for k, v in (h.get("channels") or {}).items()
+                if isinstance(v, dict)
+            ) or "none"
+            rows.append([
+                ts_s,
+                str(h.get("severity", "?")).upper(),
+                str(h.get("node_id") or "-"),
+                str(h.get("title") or "")[:36],
+                ch_s[:32],
+            ])
+        print(_fmt_table(["TIME", "SEV", "NODE", "TITLE", "CHANNELS"], rows))
+        return 0
+
+    if action == "test":
+        res = ctrl.alerts.send_test_alert(message=str(getattr(args, "message", "") or ""))
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            rec = res.get("record") or {}
+            ch = rec.get("channels") or {}
+            return 0 if (not ch or rec.get("delivered")) else 1
+        rec = res.get("record") or {}
+        ch = rec.get("channels") or {}
+        if not ch:
+            print("Test alert recorded locally (no outbound alert channels configured yet).")
+            return 0
+        print(f"Test alert dispatch ({'DELIVERED' if rec.get('delivered') else 'FAILED'}):")
+        for k, v in ch.items():
+            print(f"  - {k}: {'OK' if v.get('ok') else 'FAIL'} ({v.get('detail', '')})")
+        return 0 if rec.get("delivered") else 1
+
+    if action == "disable":
+        with ctrl.config_lock:
+            ctrl.config.alerts.enabled = False
+            save_config(ctrl.config, cfg_path)
+            red = redact_alerts_config(ctrl.config.alerts)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "alerts": red}, indent=2))
+        else:
+            print(f"Disabled alerting engine in {cfg_path}.")
+        return 0
+
+    if action in {"enable", "config"}:
+        try:
+            with ctrl.config_lock:
+                ac = ctrl.config.alerts
+                if action == "enable":
+                    ac.enabled = True
+                if getattr(args, "min_severity", None):
+                    ms = str(args.min_severity).strip().lower()
+                    if ms not in VALID_ALERT_SEVERITIES:
+                        raise ValueError(f"--min-severity must be one of {', '.join(VALID_ALERT_SEVERITIES)}")
+                    ac.min_severity = ms
+                if getattr(args, "cooldown", None) is not None:
+                    cd = int(args.cooldown)
+                    if not (0 <= cd <= 86400):
+                        raise ValueError("--cooldown must be between 0 and 86400 seconds")
+                    ac.cooldown_sec = cd
+                if getattr(args, "deadman_interval", None) is not None:
+                    dmi = int(args.deadman_interval)
+                    if not (30 <= dmi <= 86400):
+                        raise ValueError("--deadman-interval must be between 30 and 86400 seconds")
+                    ac.deadman_interval_sec = dmi
+                for attr, arg_name, ch_name in (
+                    ("ntfy_url", "ntfy_url", "ntfy"),
+                    ("discord_webhook_url", "discord_url", "discord"),
+                    ("webhook_url", "webhook_url", "webhook"),
+                    ("deadman_ping_url", "deadman_url", "deadman"),
+                ):
+                    raw_u = getattr(args, arg_name, None)
+                    if raw_u is not None:
+                        clean_u = str(raw_u).strip()
+                        if clean_u:
+                            validate_alert_url(clean_u, channel=ch_name, config=ctrl.config)
+                        setattr(ac, attr, clean_u)
+                for attr, arg_name in (
+                    ("ntfy_token", "ntfy_token"),
+                    ("telegram_bot_token", "telegram_token"),
+                    ("telegram_chat_id", "telegram_chat_id"),
+                    ("webhook_hmac_secret", "webhook_secret"),
+                ):
+                    raw_v = getattr(args, arg_name, None)
+                    if raw_v is not None:
+                        val = str(raw_v).strip()
+                        if any(c in val for c in ("\x00", "\r", "\n")):
+                            raise ValueError(f"Invalid control characters in --{arg_name.replace('_', '-')}")
+                        setattr(ac, attr, val)
+                save_config(ctrl.config, cfg_path)
+                red = redact_alerts_config(ac)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "alerts": red}, indent=2))
+        else:
+            print(f"Saved alerting configuration to {cfg_path} (enabled={red['enabled']}, min_severity={red['min_severity']}).")
+        return 0
+
+    print(f"Unknown alerts action: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_node(args: argparse.Namespace) -> int:
+    from .battery_guard import cordon_node, drain_node, uncordon_node
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "node_action", None) or ""
+
+    if action == "cordon":
+        try:
+            res = cordon_node(
+                ctrl,
+                args.node_id,
+                reason=str(getattr(args, "reason", "") or ""),
+                save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Cordoned node '{res['node_id']}': {res['cordon_reason']}")
+        return 0
+
+    if action == "uncordon":
+        try:
+            res = uncordon_node(
+                ctrl,
+                args.node_id,
+                save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Uncordoned node '{res['node_id']}' (scheduling re-enabled).")
+        return 0
+
+    if action == "drain":
+        ingress_mgr = IngressManager(ctrl)
+        try:
+            res = drain_node(
+                ctrl,
+                args.node_id,
+                target_node=str(getattr(args, "target", "") or "") or None,
+                dry_run=bool(getattr(args, "dry_run", False)),
+                config_path=cfg_path,
+                ingress_manager=ingress_mgr,
+                save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+            )
+        except (KeyError, ValueError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        prefix = "[DRY-RUN] " if res.get("dry_run") else ""
+        print(f"{prefix}Drain summary for '{res['node_id']}' (cordoned={res['cordoned']}):")
+        for m in res.get("migrated") or []:
+            print(f"  MOVED  : {m['app']} -> {m.get('to_node')} ({m.get('adapter', '-')})")
+        for u in res.get("unmigratable") or []:
+            print(f"  KEPT   : {u['app']} ({u.get('reason', 'no eligible target')})", file=sys.stderr)
+        for f in res.get("failed") or []:
+            print(f"  FAILED : {f['app']} ({f.get('error', 'error')})", file=sys.stderr)
+        if not (res.get("migrated") or res.get("unmigratable") or res.get("failed")):
+            print("  No managed apps running on this node.")
+        return 0 if res.get("ok") else 1
+
+    print("Error: specify a node action: cordon, uncordon, or drain.", file=sys.stderr)
+    return 2
+
+
+def _cmd_stack(args: argparse.Namespace) -> int:
+    from .stack_sync import apply_cluster_stack, export_cluster_stack, plan_cluster_stack, write_stack_file
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "stack_action", None) or "export"
+
+    if action == "export":
+        doc = export_cluster_stack(ctrl, config_path=cfg_path)
+        out_f = str(getattr(args, "output", "") or "").strip()
+        if out_f:
+            dest = write_stack_file(doc, Path(out_f))
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "path": str(dest), "apps_count": len(doc["apps"])}, indent=2))
+            else:
+                print(
+                    f"Exported secret-free cluster stack ({len(doc['apps'])} app(s), "
+                    f"{len(doc['ingress_routes'])} ingress route(s)) to {dest}"
+                )
+            return 0
+        print(json.dumps(doc, indent=2))
+        return 0
+
+    src_file = Path(str(getattr(args, "file", "") or ""))
+    if not src_file.is_file():
+        print(f"Error: stack file not found: {src_file}", file=sys.stderr)
+        return 2
+    try:
+        desired_raw = json.loads(src_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Error: cannot parse stack JSON: {exc}", file=sys.stderr)
+        return 2
+
+    if action == "plan":
+        try:
+            plan = plan_cluster_stack(ctrl, desired_raw, config_path=cfg_path)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(plan, indent=2))
+            return 0
+        c = plan["counts"]
+        print(
+            f"Cluster Stack Plan: +{c['deploy']} deploy · ~{c['update']} update/expose · "
+            f"={c['in_sync']} in-sync · !{c['missing_node']} missing-node"
+        )
+        for a in plan["apps"]:
+            print(f"  {a['symbol']} app/{a['app']}: {a['detail']}")
+        for r in plan["ingress_routes"]:
+            print(f"  {r['symbol']} ingress: {r['detail']}")
+        return 0
+
+    if action == "apply":
+        dry = bool(getattr(args, "dry_run", False))
+        if not dry and not bool(getattr(args, "yes", False)):
+            plan = plan_cluster_stack(ctrl, desired_raw, config_path=cfg_path)
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "requires_yes": True, "plan": plan}, indent=2))
+            else:
+                print("Dry preview (pass `--yes` to apply changes):")
+                for a in plan["apps"]:
+                    print(f"  {a['symbol']} app/{a['app']}: {a['detail']}")
+                for r in plan["ingress_routes"]:
+                    print(f"  {r['symbol']} ingress: {r['detail']}")
+            return 0
+        ingress_mgr = IngressManager(ctrl)
+        try:
+            res = apply_cluster_stack(
+                ctrl,
+                desired_raw,
+                config_path=cfg_path,
+                ingress_manager=ingress_mgr,
+                save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+                restore_latest_backup=bool(getattr(args, "restore_latest_backup", False)),
+                dry_run=dry,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        print(
+            f"Stack apply {'DRY-RUN' if dry else ('OK' if res.get('ok') else 'ERRORS')}: "
+            f"{len(res.get('deployed') or [])} deployed, {len(res.get('exposed') or [])} ingress updated."
+        )
+        for err in res.get("errors") or []:
+            print(f"  ERR: {err}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    print(f"Unknown stack action: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_net_config(args: argparse.Namespace) -> int:
+    from .net_config import generate_mikrotik_config, generate_wireguard_config
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    action = getattr(args, "net_config_action", None) or "mikrotik"
+
+    try:
+        if action == "mikrotik":
+            res = generate_mikrotik_config(
+                cfg,
+                vlan_subnet=str(getattr(args, "vlan_subnet", "10.50.0.0/24") or "10.50.0.0/24"),
+                master_ip=str(getattr(args, "master_ip", "") or ""),
+                allow_ingress=not bool(getattr(args, "no_allow_ingress", False)),
+                vlan_interface=str(getattr(args, "vlan_interface", "vlan50-cluster") or "vlan50-cluster"),
+                wan_interface_list=str(getattr(args, "wan_list", "WAN") or "WAN"),
+                main_lan_subnet=str(getattr(args, "main_lan", "192.168.88.0/24") or "192.168.88.0/24"),
+            )
+        elif action == "wireguard":
+            res = generate_wireguard_config(
+                cfg,
+                endpoint=str(getattr(args, "endpoint", "vpn.example.com:51820") or "vpn.example.com:51820"),
+                subnet=str(getattr(args, "subnet", "10.66.0.0/24") or "10.66.0.0/24"),
+                listen_port=int(getattr(args, "listen_port", 51820) or 51820),
+            )
+        else:
+            print(f"Unknown net-config action: {action}", file=sys.stderr)
+            return 2
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    out_f = str(getattr(args, "output", "") or "").strip()
+    if out_f:
+        dest = Path(out_f)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(res["config_text"], encoding="utf-8")
+        if getattr(args, "json", False):
+            print(json.dumps({**res, "output_path": str(dest)}, indent=2))
+        else:
+            print(f"Wrote {action} configuration template to {dest}")
+        return 0
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        print(res["config_text"], end="")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="phonecluster",
@@ -3748,6 +4224,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_au_cfg.add_argument("--no-verify-profiles", dest="verify_profiles", action="store_false")
     p_au_cfg.add_argument("--rollback-on-failure", dest="rollback_on_failure", action="store_true", default=None)
     p_au_cfg.add_argument("--no-rollback-on-failure", dest="rollback_on_failure", action="store_false")
+    p_au_cfg.add_argument("--encrypt-backups", dest="encrypt_backups", action="store_true", default=None, help="Enable authenticated Encrypt-then-MAC encryption for Profile Vault archives")
+    p_au_cfg.add_argument("--no-encrypt-backups", dest="encrypt_backups", action="store_false", help="Disable encryption for new Profile Vault archives")
+    p_au_cfg.add_argument("--backup-key-file", default=None, help="External 0600 keyfile path (outside repo) for encrypted Profile Vault backups")
     p_au_cfg.add_argument("--json", action="store_true", help="Output raw JSON")
 
     p_au_run = au_sub.add_parser("run", help="Run a zero-trust canary update (verified tag + backup + rollout)")
@@ -3764,7 +4243,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_au_rb.add_argument("--restore-state", action="store_true", help="Also restore Master & Worker profile data from snapshot")
     p_au_rb.add_argument("--json", action="store_true", help="Output raw JSON")
 
-    p_au_baks = au_sub.add_parser("backups", help="List recorded Profile Vault snapshots")
+    p_au_baks = au_sub.add_parser("backups", help="List Profile Vault snapshots or initialize an external encryption keyfile (`init-key <path>`)")
+    p_au_baks.add_argument("backups_action", nargs="?", default="", help="Optional sub-action: 'list' (default) or 'init-key'")
+    p_au_baks.add_argument("key_path", nargs="?", default="", help="With init-key: absolute path outside repo (e.g. /etc/phonecluster/backup.key)")
+    p_au_baks.add_argument("--overwrite", action="store_true", help="With init-key: replace an existing keyfile")
+    p_au_baks.add_argument("--enable-encryption", action="store_true", help="With init-key: also enable encrypt_backups in cluster.json")
     p_au_baks.add_argument("--json", action="store_true", help="Output raw JSON")
 
     p_au_rest = au_sub.add_parser("restore", help="Restore profiles & config from a verified snapshot")
@@ -3940,6 +4423,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_rest.add_argument("--workers-only", action="store_true")
     p_apps_rest.add_argument("--node", action="append", default=[], help="Restrict worker restore to node ID (repeatable)")
     p_apps_rest.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_move = apps_sub.add_parser("move", help="Migrate a running app to another uncordoned cluster node (re-points Ingress)")
+    p_apps_move.add_argument("name", help="App profile name")
+    p_apps_move.add_argument("--to", default="", help="Destination node ID (omit for smart placement)")
+    p_apps_move.add_argument("--from-node", default="", help="Source node ID override")
+    p_apps_move.add_argument("--tier", type=int, choices=[1, 2, 3], default=None, help="Optional destination tier override")
+    p_apps_move.add_argument("--dry-run", action="store_true", help="Plan destination node without migrating")
+    p_apps_move.add_argument("--purge-source", action="store_true", help="Also purge old data directory on source node")
+    p_apps_move.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_aud = apps_sub.add_parser("audit", help="Audit running Tier 3 Docker containers for security hardening posture")
+    p_apps_aud.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps.set_defaults(func=_cmd_apps)
 
     # expose / unexpose / ingress (Zero-Pip Master Dynamic TCP & UDP Ingress Router)
@@ -4133,6 +4626,95 @@ def build_parser() -> argparse.ArgumentParser:
     p_net.add_argument("--adguard", action="store_true", help="Print native AdGuard Home .cluster YAML rewrites & telemetry block rules")
     p_net.add_argument("--json", action="store_true", help="Output full audit as JSON")
     p_net.set_defaults(func=_cmd_net_audit)
+
+    # alerts (Zero-dependency push alerts & dead-man's switch)
+    p_al = sub.add_parser(
+        "alerts",
+        help="Configure and test push alerting (ntfy, Telegram, Discord, HMAC webhook) & dead-man's switch",
+    )
+    al_sub = p_al.add_subparsers(dest="alerts_action")
+    p_al_st = al_sub.add_parser("status", help="Show redacted alerting configuration, dead-man's switch & history count")
+    p_al_st.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_al_test = al_sub.add_parser("test", help="Send a test alert across all configured channels")
+    p_al_test.add_argument("--message", default="", help="Optional custom test message")
+    p_al_test.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_al_hist = al_sub.add_parser("history", help="Show recent alert delivery history")
+    p_al_hist.add_argument("--limit", type=int, default=25, help="Max entries to display (default: 25)")
+    p_al_hist.add_argument("--json", action="store_true", help="Output raw JSON")
+    for act_name, act_help in (
+        ("enable", "Enable alerting engine and optionally configure channels"),
+        ("config", "Update alerting channel settings without toggling enabled state"),
+    ):
+        p_al_cfg = al_sub.add_parser(act_name, help=act_help)
+        p_al_cfg.add_argument("--ntfy-url", default=None, help="ntfy topic URL (e.g. https://ntfy.sh/my-cluster or local ntfy-alerts)")
+        p_al_cfg.add_argument("--ntfy-token", default=None, help="Optional ntfy Bearer token")
+        p_al_cfg.add_argument("--telegram-token", default=None, help="Telegram Bot API token")
+        p_al_cfg.add_argument("--telegram-chat-id", default=None, help="Telegram target chat ID")
+        p_al_cfg.add_argument("--discord-url", default=None, help="Discord webhook URL")
+        p_al_cfg.add_argument("--webhook-url", default=None, help="Generic HTTPS JSON webhook URL")
+        p_al_cfg.add_argument("--webhook-secret", default=None, help="Optional HMAC-SHA256 signing secret for generic webhook")
+        p_al_cfg.add_argument("--deadman-url", default=None, help="Dead-man's switch heartbeat URL (e.g. Healthchecks.io / Uptime Kuma)")
+        p_al_cfg.add_argument("--deadman-interval", type=int, default=None, help="Dead-man's ping interval in seconds (30..86400)")
+        p_al_cfg.add_argument("--min-severity", choices=["info", "warning", "critical"], default=None, help="Minimum alert severity")
+        p_al_cfg.add_argument("--cooldown", type=int, default=None, help="Per-event deduplication cooldown in seconds (0..86400)")
+        p_al_cfg.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_al_dis = al_sub.add_parser("disable", help="Disable outbound alerting")
+    p_al_dis.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_al.set_defaults(func=_cmd_alerts)
+
+    # node (Cordon, Uncordon & App Drain for 24/7 maintenance & battery swell-risk protection)
+    p_nd = sub.add_parser("node", help="Cordon, uncordon, or gracefully drain managed apps off a cluster node")
+    nd_sub = p_nd.add_subparsers(dest="node_action")
+    p_nd_cor = nd_sub.add_parser("cordon", help="Mark node unschedulable (skipped by job scheduler & app smart placement)")
+    p_nd_cor.add_argument("node_id", help="Node ID from cluster.json")
+    p_nd_cor.add_argument("--reason", default="", help="Optional maintenance or safety reason")
+    p_nd_cor.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_nd_unc = nd_sub.add_parser("uncordon", help="Re-enable scheduling on a cordoned node")
+    p_nd_unc.add_argument("node_id", help="Node ID from cluster.json")
+    p_nd_unc.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_nd_drn = nd_sub.add_parser("drain", help="Cordon node and migrate its managed apps to compatible uncordoned nodes")
+    p_nd_drn.add_argument("node_id", help="Node ID to drain")
+    p_nd_drn.add_argument("--target", default="", help="Optional explicit destination node ID for migrated apps")
+    p_nd_drn.add_argument("--dry-run", action="store_true", help="Preview migration plan without cordoning or moving apps")
+    p_nd_drn.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_nd.set_defaults(func=_cmd_node)
+
+    # stack (Declarative Cluster-as-Code export, plan & idempotent apply)
+    p_stk = sub.add_parser("stack", help="Declarative Cluster-as-Code: export, plan, and apply secret-free cluster-stack.json")
+    stk_sub = p_stk.add_subparsers(dest="stack_action")
+    p_stk_exp = stk_sub.add_parser("export", help="Export secret-free cluster apps, ingress routes, thermal & backup config")
+    p_stk_exp.add_argument("-o", "--output", default="", help="Write JSON to file path instead of stdout")
+    p_stk_exp.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_stk_pln = stk_sub.add_parser("plan", help="Diff a cluster-stack.json file against live cluster state")
+    p_stk_pln.add_argument("-f", "--file", required=True, help="Path to cluster-stack.json")
+    p_stk_pln.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_stk_app = stk_sub.add_parser("apply", help="Idempotently deploy missing apps and reconcile Ingress routes from cluster-stack.json")
+    p_stk_app.add_argument("-f", "--file", required=True, help="Path to cluster-stack.json")
+    p_stk_app.add_argument("--restore-latest-backup", action="store_true", help="Restore newest verified Profile Vault snapshot onto rebuilt nodes")
+    p_stk_app.add_argument("--yes", action="store_true", help="Confirm and apply changes (without --yes, previews plan)")
+    p_stk_app.add_argument("--dry-run", action="store_true", help="Preview plan without applying")
+    p_stk_app.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_stk.set_defaults(func=_cmd_stack)
+
+    # net-config (MikroTik RouterOS & WireGuard VPN read-only config generator)
+    p_nc = sub.add_parser("net-config", help="Generate read-only MikroTik RouterOS isolation rules or WireGuard wg0.conf templates")
+    nc_sub = p_nc.add_subparsers(dest="net_config_action")
+    p_nc_mk = nc_sub.add_parser("mikrotik", help="Generate RouterOS /ip firewall filter rules isolating the Cluster VLAN")
+    p_nc_mk.add_argument("--vlan-subnet", default="10.50.0.0/24", help="Cluster VLAN CIDR (default: 10.50.0.0/24)")
+    p_nc_mk.add_argument("--master-ip", default="", help="Master LAN/VLAN IP override (auto-detected if omitted)")
+    p_nc_mk.add_argument("--vlan-interface", default="vlan50-cluster", help="RouterOS Cluster VLAN interface name")
+    p_nc_mk.add_argument("--wan-list", default="WAN", help="RouterOS WAN interface-list name (default: WAN)")
+    p_nc_mk.add_argument("--main-lan", default="192.168.88.0/24", help="Main LAN CIDR to isolate from Cluster VLAN")
+    p_nc_mk.add_argument("--no-allow-ingress", action="store_true", help="Do not generate Main LAN -> Ingress accept rules")
+    p_nc_mk.add_argument("-o", "--output", default="", help="Write RouterOS script to file path")
+    p_nc_mk.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_nc_wg = nc_sub.add_parser("wireguard", help="Generate WireGuard wg0.conf server + client templates exposing only Master + Ingress")
+    p_nc_wg.add_argument("--endpoint", default="vpn.example.com:51820", help="Public WireGuard endpoint host:port")
+    p_nc_wg.add_argument("--subnet", default="10.66.0.0/24", help="WireGuard tunnel CIDR (default: 10.66.0.0/24)")
+    p_nc_wg.add_argument("--listen-port", type=int, default=51820, help="Master WireGuard UDP listen port (default: 51820)")
+    p_nc_wg.add_argument("-o", "--output", default="", help="Write WireGuard config templates to file path")
+    p_nc_wg.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_nc.set_defaults(func=_cmd_net_config)
 
     # dashboard
     p_dash = sub.add_parser("dashboard", help="Start the Master web dashboard UI")

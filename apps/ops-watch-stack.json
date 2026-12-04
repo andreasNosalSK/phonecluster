@@ -1,0 +1,12 @@
+{
+  "name": "ops-watch-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": ["beszel", "ntfy", "monitoring", "alerts", "ops", "stack"],
+  "hardware_notes": "Ultra-lightweight (~150 MB combined) monitoring & alerting stack built for 4 GB 24/7 phones.",
+  "description": "24/7 Ops Watch Stack: Beszel Hub (8092) -> ntfy Alerts (8094)",
+  "services": [
+    { "app": "beszel-hub", "env": {}, "node": null, "tier": null },
+    { "app": "ntfy-alerts", "env": {}, "node": null, "tier": null }
+  ]
+}

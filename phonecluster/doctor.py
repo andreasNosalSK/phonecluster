@@ -794,6 +794,70 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
             tls_check = _master_tls_check(cfg)
             if tls_check is not None:
                 checks.append(tls_check)
+            # 5e. Cordoned nodes, Alerts engine & Encrypted Profile Vault keyfile audit
+            cordoned_ids = [n.id for n in cfg.nodes if getattr(n, "cordoned", False)]
+            if cordoned_ids:
+                checks.append(
+                    CheckResult(
+                        "Cordoned Nodes",
+                        "warn",
+                        f"{len(cordoned_ids)} node(s) currently cordoned (skipped by scheduler/apps): {', '.join(cordoned_ids)}",
+                        "Run `pc node uncordon <node_id>` when maintenance or battery inspection is complete.",
+                    )
+                )
+            if cfg.auto_update.encrypt_backups:
+                from .state_vault import validate_vault_keyfile
+
+                try:
+                    validate_vault_keyfile(cfg.auto_update.backup_key_file)
+                    checks.append(
+                        CheckResult(
+                            "Encrypted Profile Vault",
+                            "ok",
+                            f"Encrypt-then-MAC backups enabled with valid external 0600 keyfile ({cfg.auto_update.backup_key_file})",
+                        )
+                    )
+                except ValueError as kexc:
+                    checks.append(
+                        CheckResult(
+                            "Encrypted Profile Vault",
+                            "fail",
+                            f"Encrypted backups enabled, but backup_key_file is invalid: {kexc}",
+                            "Generate a 0600 external keyfile via `pc auto-update backups init-key ~/.config/phonecluster/vault.key`.",
+                        )
+                    )
+            if cfg.alerts.enabled:
+                from .alerts import validate_alert_url
+
+                bad_urls: list[str] = []
+                for ch_name, raw_u in (
+                    ("ntfy", cfg.alerts.ntfy_url),
+                    ("discord", cfg.alerts.discord_webhook_url),
+                    ("webhook", cfg.alerts.webhook_url),
+                    ("deadman", cfg.alerts.deadman_ping_url),
+                ):
+                    if raw_u:
+                        try:
+                            validate_alert_url(raw_u, channel=ch_name, config=cfg)
+                        except ValueError as uexc:
+                            bad_urls.append(f"{ch_name}: {uexc}")
+                if bad_urls:
+                    checks.append(
+                        CheckResult(
+                            "Alerting Engine",
+                            "warn",
+                            f"Invalid or SSRF-blocked alert channel URL(s): {'; '.join(bad_urls)}",
+                            "Update alert channel URLs in cluster.json or Tab 6 -> Alerts & Dead-Man's Switch.",
+                        )
+                    )
+                else:
+                    checks.append(
+                        CheckResult(
+                            "Alerting Engine",
+                            "ok",
+                            f"Enabled (min_severity={cfg.alerts.min_severity}, cooldown={cfg.alerts.cooldown_sec}s)",
+                        )
+                    )
         except Exception as exc:
             checks.append(
                 CheckResult(
@@ -1000,6 +1064,36 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                     f"No online phone charging above {cfg.safety.battery_high_pct}%",
                 )
             )
+
+        # Container security hardening audit (flags running containers lacking no-new-privileges/memory/PIDs caps)
+        try:
+            c_audit = ctrl.apps.audit_containers()
+            if c_audit.get("containers_checked", 0) > 0:
+                if c_audit.get("flagged_count", 0) > 0:
+                    bad_c = [
+                        f"{r['node_id']}:{c['container']} ({', '.join(c['issues'])})"
+                        for r in (c_audit.get("nodes") or [])
+                        for c in (r.get("containers") or [])
+                        if c.get("issues")
+                    ]
+                    checks.append(
+                        CheckResult(
+                            "Container Security Hardening",
+                            "warn",
+                            f"{c_audit['flagged_count']} container(s) missing hardening limits: {'; '.join(bad_c[:6])}",
+                            "Redeploy affected apps with `no_new_privileges: true`, memory cap, and `pids_limit` (`pc apps audit`).",
+                        )
+                    )
+                else:
+                    checks.append(
+                        CheckResult(
+                            "Container Security Hardening",
+                            "ok",
+                            f"All {c_audit['containers_checked']} audited Tier 3 container(s) enforce no-new-privileges, memory, and PIDs caps.",
+                        )
+                    )
+        except Exception:
+            pass
 
     ok_n = sum(1 for c in checks if c.status == "ok")
     warn_n = sum(1 for c in checks if c.status == "warn")

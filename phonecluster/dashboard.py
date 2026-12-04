@@ -23,8 +23,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .alerts import redact_alerts_config, validate_alert_url
 from .apps import MAX_PROFILE_BYTES
 from .autoupdate import AutoUpdateEngine
+from .battery_guard import cordon_node, drain_node, uncordon_node
 from .auth import (
     AuthRateLimiter,
     _is_webhook_ip_disallowed,
@@ -40,6 +42,8 @@ from .config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
     DEFAULT_WORKER_PORT,
+    VALID_ALERT_SEVERITIES,
+    AlertsConfig,
     ConfigConflictError,
     GatewayConfig,
     IngressRouteConfig,
@@ -71,6 +75,7 @@ from .master import JobSpec, MasterController
 from .netguard import apply_security_profile, audit_cluster_network, infer_lan_subnet
 from .pairing import PairingManager
 from .routing import resolve_node_tier_and_pool
+from .stack_sync import apply_cluster_stack, export_cluster_stack, plan_cluster_stack
 from .usb_hardening import (
     collect_usb_security_audit,
     generate_udev_pin_artifacts,
@@ -405,7 +410,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .node-card {
     background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
     display: flex; flex-direction: column; justify-content: space-between; box-shadow: var(--shadow);
-    transition: border-color .15s;
+    transition: border-color .15s; min-width: 0; overflow: hidden;
   }
   .node-card:hover { border-color: var(--border-hi); }
   .node-card.hot { border-color: var(--warn); }
@@ -448,7 +453,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .node-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
 
   .pill {
-    display: inline-flex; align-items: center; gap: 4px;
+    display: inline-flex; align-items: center; gap: 4px; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
     padding: 2px 9px; border-radius: 999px; font-size: 0.77rem; font-weight: 700; white-space: nowrap;
   }
   .pill.ok { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok); }
@@ -1407,6 +1412,102 @@ pc usb-hub verify</pre>
         <h3 style="margin:10px 0 6px;">Recorded Profile Vault Snapshots</h3>
         <div id="au-snapshots-table" class="hint">Unlock with Master token to inspect Auto-Update status and Profile Backup Vault snapshots.</div>
       </div>
+
+      <div id="ops-alerts-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div>
+            <h2 style="margin:0;">5. 24/7 Push Alerts, Dead-Man&#39;s Switch &amp; Cluster-as-Code Stack</h2>
+            <p class="hint" style="margin:2px 0 0;">Zero-dependency notifications (<code class="mono">ntfy</code>, Telegram, Discord, HMAC webhook) for node offline, battery swell-risk, thermal pause, USB watchdog, and canary updates — plus secret-free <code class="mono">cluster-stack.json</code> export &amp; diff.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <span id="ops-alerts-pill" class="pill neutral">ALERTS: OFF</span>
+            <button class="small" onclick="loadAlertsSection()">Refresh Alerts</button>
+          </div>
+        </div>
+
+        <div id="ops-alerts-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Mutating Alerts, Node Cordon/Drain &amp; Stack Apply Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to modify alert channels, send test alerts, cordon/drain nodes, or apply cluster stacks from the Web UI. Read-only status, history, and stack export/plan previews remain available.</div>
+        </div>
+
+        <div id="ops-alerts-chips" class="chips" style="margin-bottom:10px;"></div>
+
+        <h3 style="margin:8px 0 6px;">Push Channels &amp; Dead-Man&#39;s Switch (Secrets Redacted)</h3>
+        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
+          <div class="field">
+            <label for="al-enabled">Alerting Engine</label>
+            <select id="al-enabled">
+              <option value="false">OFF — Disabled (Default)</option>
+              <option value="true">ON — Async Push Alerts Active</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="al-severity">Minimum Severity</label>
+            <select id="al-severity">
+              <option value="info">info (all events + recoveries)</option>
+              <option value="warning">warning (default)</option>
+              <option value="critical">critical only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="al-cooldown">Per-Event Cooldown (sec)</label>
+            <input id="al-cooldown" type="number" min="0" max="86400" value="300" />
+          </div>
+          <div class="field">
+            <label for="al-ntfy-url">ntfy Topic URL (remote HTTPS or local <code class="mono">ntfy-alerts</code>)</label>
+            <input id="al-ntfy-url" type="url" placeholder="https://ntfy.sh/my-cluster" />
+          </div>
+          <div class="field">
+            <label for="al-ntfy-token">ntfy Bearer Token (optional)</label>
+            <input id="al-ntfy-token" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
+          </div>
+          <div class="field">
+            <label for="al-tg-token">Telegram Bot Token (optional)</label>
+            <input id="al-tg-token" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
+          </div>
+          <div class="field">
+            <label for="al-tg-chat">Telegram Chat ID</label>
+            <input id="al-tg-chat" type="text" placeholder="e.g. -1001234567890" />
+          </div>
+          <div class="field">
+            <label for="al-discord-url">Discord Webhook URL (optional)</label>
+            <input id="al-discord-url" type="url" placeholder="https://discord.com/api/webhooks/..." />
+          </div>
+          <div class="field">
+            <label for="al-webhook-url">Generic JSON Webhook URL (optional)</label>
+            <input id="al-webhook-url" type="url" placeholder="https://hooks.example.com/phonecluster" />
+          </div>
+          <div class="field">
+            <label for="al-webhook-secret">Webhook HMAC-SHA256 Secret (optional)</label>
+            <input id="al-webhook-secret" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
+          </div>
+          <div class="field">
+            <label for="al-deadman-url">Dead-Man&#39;s Switch Ping URL (Healthchecks / Uptime Kuma)</label>
+            <input id="al-deadman-url" type="url" placeholder="https://hc-ping.com/..." />
+          </div>
+          <div class="field">
+            <label for="al-deadman-interval">Dead-Man&#39;s Interval (sec)</label>
+            <input id="al-deadman-interval" type="number" min="30" max="86400" value="300" />
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-al-save" class="primary small" onclick="saveAlertsConfig()">Save Alerts Policy</button>
+          <button id="btn-al-test" class="small" onclick="sendTestAlertUi()">Send Test Alert</button>
+          <span id="al-unsaved-pill" class="pill warn" style="display:none">Unsaved edits</span>
+        </div>
+
+        <h3 style="margin:10px 0 6px;">Recent Alert Delivery History</h3>
+        <div id="al-history-table" class="hint" style="margin-bottom:12px;">Unlock with Master token to inspect alerting status and delivery history.</div>
+
+        <h3 style="margin:10px 0 6px;">Declarative Cluster-as-Code (<code class="mono">pc stack</code> — Secret-Free)</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <button id="btn-stack-export" class="small" onclick="exportClusterStackUi()">Export Stack JSON</button>
+          <button id="btn-stack-plan" class="small" onclick="planClusterStackUi()">Preview Plan Diff</button>
+          <button id="btn-stack-copy" class="small" onclick="copyEl('ops-stack-preview')">Copy</button>
+          <button id="btn-stack-dl" class="small" onclick="downloadClusterStackUi()">Download cluster-stack.json</button>
+        </div>
+        <pre id="ops-stack-preview" class="code" style="display:none; max-height:240px;"></pre>
+      </div>
     </section>
 
     <!-- TAB 5: NETWORK & PI GUARD (MASTER/WORKER HARDENING, ADGUARD HOME, WATCHGUARD PROXY) -->
@@ -1910,6 +2011,8 @@ let trFormDirty = false;
 let auFormDirty = false;
 let auAuthLockout = false;
 let usbhFormDirty = false;
+let alFormDirty = false;
+let lastExportedStack = null;
 const inFlightActions = new Set();
 const MAX_UPLOAD_BYTES = 1024 * 1024;
 const MAX_TERM_DOM_ENTRIES = 150;
@@ -2276,6 +2379,17 @@ function scrubSensitiveDom(scrubFleet) {
   if (usbhPrevWrap) usbhPrevWrap.style.display = 'none';
   const usbhPrevCode = document.getElementById('usbh-preview-code');
   if (usbhPrevCode) usbhPrevCode.textContent = '';
+  for (const alSecretId of ['al-ntfy-token', 'al-tg-token', 'al-webhook-secret', 'al-discord-url', 'al-deadman-url']) {
+    const alInp = document.getElementById(alSecretId);
+    if (alInp) alInp.value = '';
+  }
+  const alHist = document.getElementById('al-history-table');
+  if (alHist) { alHist.replaceChildren(); alHist.textContent = 'Unlock with Master token to inspect alerting status and delivery history.'; }
+  const alChips = document.getElementById('ops-alerts-chips');
+  if (alChips) alChips.replaceChildren();
+  lastExportedStack = null;
+  const stkPrev = document.getElementById('ops-stack-preview');
+  if (stkPrev) { stkPrev.textContent = ''; stkPrev.style.display = 'none'; }
 
   closeNodeTierEditor();
   lastDoctorChecks = [];
@@ -2506,6 +2620,18 @@ function initPreferences() {
       el.addEventListener('change', markAuDirty);
     }
   }
+  for (const id of ['al-enabled', 'al-severity', 'al-cooldown', 'al-ntfy-url', 'al-ntfy-token', 'al-tg-token', 'al-tg-chat', 'al-discord-url', 'al-webhook-url', 'al-webhook-secret', 'al-deadman-url', 'al-deadman-interval']) {
+    const el = document.getElementById(id);
+    if (el) {
+      const markAlDirty = () => {
+        alFormDirty = true;
+        const p = document.getElementById('al-unsaved-pill');
+        if (p) p.style.display = 'inline-flex';
+      };
+      el.addEventListener('input', markAlDirty);
+      el.addEventListener('change', markAlDirty);
+    }
+  }
 
   // Terminal keyboard shortcuts (Enter, Up/Down history preserving draft, Ctrl+L clear, Ctrl+C cancel)
   const termInp = document.getElementById('term-input');
@@ -2624,6 +2750,7 @@ function selectTab(name) {
       loadSafetySettings();
       loadThermalControls();
       loadAutoUpdateSection();
+      loadAlertsSection();
       pollPairingStatus();
       const usbCard = document.getElementById('setup-usb-card');
       if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -3161,11 +3288,17 @@ function renderNodesGrid(live) {
         const hasTemp = h.temp_c != null && Number.isFinite(tempNum);
         const tempTone = !hasTemp ? '' : (tempNum >= maxTemp ? 'bad' : (tempNum >= resTemp ? 'warn' : 'ok'));
         const bat = h.battery_pct;
-        const batTone = bat == null ? '' : (bat >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL') ? 'warn' : (bat < 20 ? 'bad' : 'ok'));
+        const bDet = (h.battery_details && typeof h.battery_details === 'object') ? h.battery_details : null;
+        const bGuard = (n.battery_guard && typeof n.battery_guard === 'object') ? n.battery_guard : null;
+        const batTone = (bGuard && bGuard.risk_level === 'critical')
+          ? 'bad'
+          : (bat == null ? '' : (bat >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL') ? 'warn' : (bat < 20 ? 'bad' : 'ok')));
+        const batMeta = (bDet && bDet.voltage_mv ? (' · ' + bDet.voltage_mv + 'mV') : '')
+          + (bDet && bDet.wear_pct != null ? (' · wear ' + bDet.wear_pct + '%') : '');
 
         bodyHtml += metricBar('Memory', ramUsedMb + ' / ' + memTotNum + ' MB (' + ramUsedPct.toFixed(0) + '%)', ramUsedPct, ramUsedPct > 85 ? 'bad' : '');
         bodyHtml += metricBar('Temperature', hasTemp ? tempNum.toFixed(1) + ' °C' : 'N/A', hasTemp ? (tempNum / 50) * 100 : 0, tempTone);
-        bodyHtml += metricBar('Battery', bat != null ? bat + '% · ' + (h.battery_status || '?') : 'N/A', bat ?? 0, batTone);
+        bodyHtml += metricBar('Battery', bat != null ? bat + '% · ' + (h.battery_status || '?') + batMeta : 'N/A', bat ?? 0, batTone);
 
         // Inline running tasks badge
         const activeJobs = Array.isArray(h.active_job_list) ? h.active_job_list.filter(j => j && typeof j === 'object') : [];
@@ -3190,11 +3323,17 @@ function renderNodesGrid(live) {
         const svcs = Object.entries(svcsObj).filter(([, v]) => v).map(([k]) => k.split('_')[0]);
         const netChip = (h.net_rx_kbps != null && h.net_tx_kbps != null)
           ? '<span class="pill neutral mono">↓' + esc(h.net_rx_kbps) + ' ↑' + esc(h.net_tx_kbps) + ' KB/s</span>' : '';
+        const wearChip = (bDet && bDet.wear_pct != null)
+          ? '<span class="pill ' + (Number(bDet.wear_pct) >= 25 ? 'warn' : 'neutral') + ' mono">Wear ' + esc(bDet.wear_pct) + '%</span>' : '';
+        const swellChip = (bGuard && bGuard.risk_level && bGuard.risk_level !== 'ok')
+          ? '<span class="pill ' + (bGuard.risk_level === 'critical' ? 'bad' : 'warn') + '" title="' + esc((bGuard.findings || []).map(f => f.message || '').join('; ')) + '">🔋 SWELL RISK: ' + esc(String(bGuard.risk_level).toUpperCase()) + '</span>' : '';
         bodyHtml += '<div class="chips">'
           + '<span class="pill neutral">' + esc(h.os_env || 'linux') + '</span>'
           + '<span class="pill neutral mono">up ' + esc(fmtUptime(h.uptime_sec)) + '</span>'
           + '<span class="pill neutral mono">' + esc(n.latency_ms) + ' ms</span>'
           + netChip
+          + wearChip
+          + swellChip
           + svcs.map(s => '<span class="pill ok">' + esc(s) + '</span>').join('')
           + '</div>';
       }
@@ -3203,6 +3342,8 @@ function renderNodesGrid(live) {
         ? '<span class="pill purple">MASTER</span>'
         : '<span class="pill neutral">WORKER</span>';
       const usbPill = isUsbNode ? ' <span class="pill accent">🔌 USB</span>' : '';
+      const cordonPill = n.cordoned
+        ? ' <span class="pill warn" title="' + esc(n.cordon_reason || 'Cordoned for maintenance') + '">🚧 CORDONED</span>' : '';
       const tr = (n.transport && typeof n.transport === 'object') ? n.transport : null;
       let trPill = '';
       if (tr && tr.has_dual_plane) {
@@ -3233,6 +3374,10 @@ function renderNodesGrid(live) {
         + '<button class="small" data-action="ssh" onclick="copyNodeSsh(' + jsArg(n.id) + ')" title="Copy SSH command">Copy SSH</button>'
         + '<button class="small" data-action="push" onclick="pushSingleNodePolicy(' + jsArg(n.id) + ')" title="Push live config to this phone">Sync</button>';
       if (n.role !== 'master') {
+        actionsHtml += n.cordoned
+          ? '<button class="small primary" data-action="cordon" onclick="toggleNodeCordon(' + jsArg(n.id) + ', false)">Uncordon</button>'
+          : '<button class="small" data-action="cordon" onclick="toggleNodeCordon(' + jsArg(n.id) + ', true)" title="Prevent new jobs &amp; app placements on this node">Cordon</button>';
+        actionsHtml += '<button class="small" data-action="drain" onclick="drainNodeApps(' + jsArg(n.id) + ')" title="Cordon and migrate managed apps to another node">Drain</button>';
         actionsHtml += n.quarantined
           ? '<button class="small primary" data-action="quarantine" onclick="toggleQuarantine(' + jsArg(n.id) + ', false)">Unblock</button>'
           : '<button class="small" data-action="quarantine" onclick="toggleQuarantine(' + jsArg(n.id) + ', true)">Quarantine</button>';
@@ -3244,7 +3389,7 @@ function renderNodesGrid(live) {
       card.className = cardCls;
       card.dataset.nodeId = n.id;
       card.innerHTML = '<div><div class="node-head">'
-        + '<div><div class="node-title">' + esc(n.id) + ' ' + rolePill + ' ' + tierPillHtml(n.tier, n.pool) + usbPill + trPill + '</div>'
+        + '<div><div class="node-title">' + esc(n.id) + ' ' + rolePill + ' ' + tierPillHtml(n.tier, n.pool) + usbPill + cordonPill + trPill + '</div>'
         + '<div class="node-meta mono">' + esc(hostDisp) + '</div>' + noteHtml + '</div>'
         + badge + '</div>' + bodyHtml + '</div>' + actionsHtml;
       grid.appendChild(card);
@@ -6439,6 +6584,7 @@ async function loadAutoUpdateSection() {
         + '<span class="pill accent mono">Anti-Downgrade Floor: ' + esc(st.min_allowed_version || 'v0.1.0') + '</span>'
         + '<span class="pill ' + (cfg.require_signed_tags ? 'ok' : 'warn') + '">' + (cfg.require_signed_tags ? '✓ Signed Tags Enforced' : '⚠ Unsigned Allowed') + '</span>'
         + '<span class="pill neutral">Save Target: ' + esc(String(cfg.backup_target || 'both').toUpperCase()) + '</span>'
+        + (cfg.encrypt_backups ? '<span class="pill ok">🔐 Vault Encrypted (AES-256+HMAC)</span>' : '')
         + '<span class="pill neutral">Snapshots: ' + esc(data.snapshots_count || 0) + '</span>'
         + (lr ? '<span class="pill ' + (lr.ok ? 'ok' : 'bad') + '">Last Run: ' + esc(lr.status || '?') + '</span>' : '');
     }
@@ -6912,6 +7058,258 @@ async function runUsbWatchdogNow() {
   });
 }
 
+/* ---------------- 24/7 Operations Pack: Alerts, Node Cordon/Drain & Stack Sync (Safe DOM-Only) ---------------- */
+
+function renderAlertsPanel(data) {
+  const cfg = (data && data.config) ? data.config : {};
+  const dm = (data && data.deadman) ? data.deadman : {};
+  const lockBanner = document.getElementById('ops-alerts-lockout-banner');
+  if (lockBanner) lockBanner.classList.toggle('hidden', Boolean(data && data.dashboard_require_auth));
+
+  const pill = document.getElementById('ops-alerts-pill');
+  if (pill) {
+    pill.textContent = cfg.enabled ? ('ALERTS: ON (' + String(cfg.min_severity || 'warning').toUpperCase() + ')') : 'ALERTS: OFF';
+    pill.className = 'pill ' + (cfg.enabled ? 'ok' : 'neutral');
+  }
+
+  const chips = document.getElementById('ops-alerts-chips');
+  if (chips) {
+    chips.replaceChildren();
+    chips.appendChild(_usbhPill(cfg.ntfy_url ? 'ok' : 'neutral', cfg.ntfy_url ? 'ntfy: CONFIGURED' : 'ntfy: off'));
+    chips.appendChild(_usbhPill(cfg.telegram_bot_token_set && cfg.telegram_chat_id ? 'ok' : 'neutral', cfg.telegram_bot_token_set ? 'Telegram: CONFIGURED' : 'Telegram: off'));
+    chips.appendChild(_usbhPill(cfg.discord_webhook_set ? 'ok' : 'neutral', cfg.discord_webhook_set ? 'Discord: CONFIGURED' : 'Discord: off'));
+    chips.appendChild(_usbhPill(cfg.webhook_url ? 'ok' : 'neutral', cfg.webhook_url ? ('Webhook' + (cfg.webhook_hmac_secret_set ? ' (HMAC)' : '')) : 'Webhook: off'));
+    const dmTone = dm.configured ? (dm.last_ping_ts ? (dm.last_ping_ok ? 'ok' : 'warn') : 'accent') : 'neutral';
+    const dmLabel = dm.configured
+      ? ('Dead-Man: ' + (dm.last_ping_ts ? (dm.last_ping_ok ? 'OK' : 'ERR') : 'ACTIVE'))
+      : 'Dead-Man: off';
+    chips.appendChild(_usbhPill(dmTone, dmLabel));
+  }
+
+  if (!alFormDirty) {
+    const setV = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+    const setPh = (id, ph) => { const el = document.getElementById(id); if (el) el.placeholder = ph; };
+    setV('al-enabled', cfg.enabled ? 'true' : 'false');
+    setV('al-severity', cfg.min_severity || 'warning');
+    setV('al-cooldown', String(cfg.cooldown_sec ?? 300));
+    setV('al-ntfy-url', cfg.ntfy_url || '');
+    setV('al-ntfy-token', '');
+    setPh('al-ntfy-token', cfg.ntfy_token_set ? 'Configured (leave blank to keep)' : 'Optional Bearer token');
+    setV('al-tg-token', '');
+    setPh('al-tg-token', cfg.telegram_bot_token_set ? 'Configured (leave blank to keep)' : 'Telegram Bot Token');
+    setV('al-tg-chat', cfg.telegram_chat_id || '');
+    setV('al-discord-url', '');
+    setPh('al-discord-url', cfg.discord_webhook_set ? 'Configured (redacted — leave blank to keep)' : 'https://discord.com/api/webhooks/...');
+    setV('al-webhook-url', cfg.webhook_url || '');
+    setV('al-webhook-secret', '');
+    setPh('al-webhook-secret', cfg.webhook_hmac_secret_set ? 'Configured (leave blank to keep)' : 'Optional HMAC-SHA256 secret');
+    setV('al-deadman-url', '');
+    setPh('al-deadman-url', cfg.deadman_ping_url_set ? 'Configured (redacted — leave blank to keep)' : 'https://hc-ping.com/...');
+    setV('al-deadman-interval', String(cfg.deadman_interval_sec ?? 300));
+  }
+
+  const histWrap = document.getElementById('al-history-table');
+  if (histWrap) {
+    histWrap.replaceChildren();
+    const rows = Array.isArray(data && data.history) ? data.history : [];
+    if (!rows.length) {
+      histWrap.appendChild(_usbhEl('p', 'hint', 'No alert deliveries recorded yet.'));
+    } else {
+      const scroller = _usbhEl('div');
+      scroller.style.overflowX = 'auto';
+      const tbl = _usbhEl('table');
+      const thead = _usbhEl('thead');
+      const htr = _usbhEl('tr');
+      for (const col of ['Time', 'Severity', 'Node', 'Title', 'Message', 'Status']) {
+        htr.appendChild(_usbhEl('th', '', col));
+      }
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+
+      const tbody = _usbhEl('tbody');
+      for (const item of rows.slice(0, 20)) {
+        const tr = _usbhEl('tr');
+        const dt = item.ts ? new Date(Number(item.ts) * 1000).toLocaleTimeString() : '-';
+        tr.appendChild(_usbhEl('td', 'mono', dt));
+        const sev = String(item.severity || 'info').toLowerCase();
+        const sevTone = sev === 'critical' ? 'bad' : (sev === 'warning' ? 'warn' : 'accent');
+        const tdSev = _usbhEl('td');
+        tdSev.appendChild(_usbhPill(sevTone, sev.toUpperCase()));
+        tr.appendChild(tdSev);
+        tr.appendChild(_usbhEl('td', 'mono', item.node_id || '-'));
+        tr.appendChild(_usbhEl('td', '', item.title || '-'));
+        tr.appendChild(_usbhEl('td', '', item.message || ''));
+        const tdSt = _usbhEl('td');
+        const chObj = (item.channels && typeof item.channels === 'object') ? item.channels : {};
+        const chKeys = Object.keys(chObj);
+        const stTone = chKeys.length ? (item.delivered ? 'ok' : 'bad') : 'neutral';
+        const stLbl = chKeys.length ? (item.delivered ? ('OK (' + chKeys.join(',') + ')') : ('FAIL (' + chKeys.join(',') + ')')) : 'LOCAL';
+        tdSt.appendChild(_usbhPill(stTone, stLbl));
+        tr.appendChild(tdSt);
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      scroller.appendChild(tbl);
+      histWrap.appendChild(scroller);
+    }
+  }
+}
+
+async function loadAlertsSection() {
+  if (!getToken()) return;
+  const wrap = document.getElementById('al-history-table');
+  try {
+    const r = await apiFetch('/api/alerts', { timeoutMs: 10000 });
+    if (r.status === 401 || r.status === 429) {
+      const b = await readJsonSafe(r);
+      handleAuthFailure(r.status, b && b.retry_after_sec);
+      return;
+    }
+    const data = await readJsonSafe(r);
+    if (!r.ok || !data || data.error) {
+      if (wrap) {
+        wrap.replaceChildren(_usbhEl('p', 'hint', 'Alerts error: ' + String((data && data.error) || ('HTTP ' + r.status))));
+      }
+      return;
+    }
+    renderAlertsPanel(data);
+  } catch (e) {
+    if (wrap) {
+      wrap.replaceChildren(_usbhEl('p', 'hint', 'Alerts error: ' + String(e && e.message ? e.message : e)));
+    }
+  }
+}
+
+async function saveAlertsConfig() {
+  await withBusyAction('al-save', 'btn-al-save', 'Saving...', async () => {
+    const payload = {
+      enabled: document.getElementById('al-enabled')?.value === 'true',
+      min_severity: document.getElementById('al-severity')?.value || 'warning',
+      cooldown_sec: Number(document.getElementById('al-cooldown')?.value || 300),
+      ntfy_url: (document.getElementById('al-ntfy-url')?.value || '').trim(),
+      telegram_chat_id: (document.getElementById('al-tg-chat')?.value || '').trim(),
+      webhook_url: (document.getElementById('al-webhook-url')?.value || '').trim(),
+      deadman_interval_sec: Number(document.getElementById('al-deadman-interval')?.value || 300),
+    };
+    const secretFields = [
+      ['al-ntfy-token', 'ntfy_token'],
+      ['al-tg-token', 'telegram_bot_token'],
+      ['al-discord-url', 'discord_webhook_url'],
+      ['al-webhook-secret', 'webhook_hmac_secret'],
+      ['al-deadman-url', 'deadman_ping_url'],
+    ];
+    for (const pair of secretFields) {
+      const val = (document.getElementById(pair[0])?.value || '').trim();
+      if (val) payload[pair[1]] = val;
+    }
+    const data = await authPost('/api/alerts/config', payload);
+    if (data.error) { showToast('Save alerts failed: ' + data.error, 'bad'); return; }
+    alFormDirty = false;
+    const p = document.getElementById('al-unsaved-pill');
+    if (p) p.style.display = 'none';
+    showToast('Saved 24/7 Push Alerts configuration!', 'ok');
+    loadAlertsSection();
+  });
+}
+
+async function sendTestAlertUi() {
+  await withBusyAction('al-test', 'btn-al-test', 'Sending...', async () => {
+    const data = await authPost('/api/alerts/test', {});
+    if (data.error) { showToast('Test alert failed: ' + data.error, 'bad'); return; }
+    const rec = data.record || {};
+    const hasCh = rec.channels && Object.keys(rec.channels).length > 0;
+    showToast(hasCh ? (rec.delivered ? 'Test alert delivered!' : 'Test alert failed — inspect history table.') : 'Test alert recorded locally (no channels configured yet).', (!hasCh || rec.delivered) ? 'ok' : 'warn');
+    loadAlertsSection();
+  });
+}
+
+async function toggleNodeCordon(nodeId, cordoned) {
+  const actLabel = cordoned ? 'Cordon' : 'Uncordon';
+  if (cordoned && !confirmAction('Cordon ' + nodeId + '? New jobs and app deployments will skip this phone until uncordoned.')) return;
+  await withBusyAction('cordon:' + nodeId, null, '', async () => {
+    const data = await authPost('/api/nodes/cordon', {
+      node_id: nodeId,
+      cordoned: Boolean(cordoned),
+      reason: cordoned ? 'Manual maintenance cordon from Web UI' : '',
+    });
+    if (data.error) { showToast(actLabel + ' failed: ' + data.error, 'bad'); return; }
+    showToast(actLabel + 'ed ' + nodeId + '.', cordoned ? 'warn' : 'ok');
+    refreshLive({ fresh: true });
+  });
+}
+
+async function drainNodeApps(nodeId) {
+  if (!confirmAction('Drain ' + nodeId + '? This will cordon the phone and migrate its managed apps to other compatible phones.')) return;
+  await withBusyAction('drain:' + nodeId, null, '', async () => {
+    const data = await authPost('/api/nodes/drain', { node_id: nodeId });
+    if (data.error) { showToast('Drain failed: ' + data.error, 'bad'); return; }
+    const moved = Array.isArray(data.migrated) ? data.migrated.length : 0;
+    const unmig = Array.isArray(data.unmigratable) ? data.unmigratable.length : 0;
+    showToast('Drained ' + nodeId + ': ' + moved + ' migrated, ' + unmig + ' kept in place.', unmig ? 'warn' : 'ok');
+    refreshLive({ fresh: true });
+  });
+}
+
+async function exportClusterStackUi() {
+  await withBusyAction('stack-export', 'btn-stack-export', 'Exporting...', async () => {
+    const r = await apiFetch('/api/stack/export', { timeoutMs: 10000 });
+    const data = await readJsonSafe(r);
+    if (!r.ok || !data || data.error) {
+      showToast('Stack export failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
+      return;
+    }
+    lastExportedStack = data;
+    const pre = document.getElementById('ops-stack-preview');
+    if (pre) {
+      pre.textContent = JSON.stringify(data, null, 2);
+      pre.style.display = 'block';
+    }
+    showToast('Exported secret-free cluster-stack.json (' + String((data.apps || []).length) + ' app(s)).', 'ok');
+  });
+}
+
+async function planClusterStackUi() {
+  await withBusyAction('stack-plan', 'btn-stack-plan', 'Planning...', async () => {
+    const r = await apiFetch('/api/stack/plan', { timeoutMs: 10000 });
+    const data = await readJsonSafe(r);
+    if (!r.ok || !data || data.error) {
+      showToast('Stack plan failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
+      return;
+    }
+    const lines = [];
+    const c = data.counts || {};
+    lines.push('Plan: +' + String(c.deploy || 0) + ' deploy · ~' + String(c.update || 0) + ' update · =' + String(c.in_sync || 0) + ' in-sync · !' + String(c.missing_node || 0) + ' missing');
+    for (const a of (data.apps || [])) {
+      lines.push('  ' + String(a.symbol || '=') + ' app/' + String(a.app || '?') + ': ' + String(a.detail || ''));
+    }
+    for (const rt of (data.ingress_routes || [])) {
+      lines.push('  ' + String(rt.symbol || '=') + ' ingress: ' + String(rt.detail || ''));
+    }
+    const pre = document.getElementById('ops-stack-preview');
+    if (pre) {
+      pre.textContent = lines.join('\n');
+      pre.style.display = 'block';
+    }
+    showToast(data.in_sync ? 'Cluster stack is 100% in sync.' : 'Stack drift detected — see plan diff.', data.in_sync ? 'ok' : 'warn');
+  });
+}
+
+function downloadClusterStackUi() {
+  if (!lastExportedStack) {
+    exportClusterStackUi().then(() => {
+      if (lastExportedStack) downloadClusterStackUi();
+    });
+    return;
+  }
+  const blob = new Blob([JSON.stringify(lastExportedStack, null, 2) + '\n'], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'cluster-stack.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
@@ -6921,6 +7319,7 @@ function refreshAll() {
     loadSafetySettings();
     loadThermalControls();
     loadAutoUpdateSection();
+    loadAlertsSection();
     pollPairingStatus();
     const usbCard = document.getElementById('setup-usb-card');
     if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -6953,6 +7352,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         enable_usb_watchdog: bool = True,
         enable_transport_prober: bool = True,
         enable_ingress: bool = True,
+        enable_alerts: bool = True,
     ) -> None:
         self.controller = controller
         self.config_path = config_path
@@ -7012,6 +7412,8 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self.usb_freeze_watchdog = UsbFreezeWatchdog(controller)
         if enable_usb_watchdog and controller.config.usb_watchdog.enabled:
             self.usb_freeze_watchdog.start()
+        if enable_alerts and controller.config.alerts.enabled:
+            controller.alerts.start()
 
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
@@ -7138,6 +7540,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         try:
             self.ingress_manager.stop_all()
             self.controller.transport.stop_background_prober()
+            self.controller.alerts.stop()
             self.stop_usb_watchdog()
             self.usb_freeze_watchdog.stop()
             self.pairing_manager.close_session()
@@ -7536,11 +7939,25 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/autoupdate/backups",
             "/api/usb-hardening/status",
             "/api/usb-hardening/preview",
+            "/api/alerts",
+            "/api/stack/export",
+            "/api/stack/plan",
         }:
             # Always require Master auth for active local/LAN scans, audit logs, apps, ingress & thermal controls
             if not self._require_auth():
                 return
-            if path == "/api/usb-hardening/status":
+            if path == "/api/alerts":
+                st = self.server.controller.alerts.status(history_limit=25)
+                st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
+                self._send_json(HTTPStatus.OK, st)
+            elif path == "/api/stack/export":
+                doc = export_cluster_stack(self.server.controller, config_path=self.server.config_path)
+                self._send_json(HTTPStatus.OK, doc)
+            elif path == "/api/stack/plan":
+                doc = export_cluster_stack(self.server.controller, config_path=self.server.config_path)
+                plan = plan_cluster_stack(self.server.controller, doc, config_path=self.server.config_path)
+                self._send_json(HTTPStatus.OK, plan)
+            elif path == "/api/usb-hardening/status":
                 with self.server.controller.config_lock:
                     cfg_snap = self.server.controller.config
                     req_auth = bool(cfg_snap.dashboard_require_auth)
@@ -7902,6 +8319,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/autoupdate/unblock",
             "/api/usb-hardening/watchdog/config",
             "/api/usb-hardening/watchdog/run",
+            "/api/alerts/config",
+            "/api/alerts/test",
+            "/api/nodes/cordon",
+            "/api/nodes/drain",
+            "/api/stack/plan",
+            "/api/stack/apply",
         }
         if path not in valid_paths:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -9494,6 +9917,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     ingress_manager=self.server.ingress_manager,
                     save_config_fn=_save_if_disk,
                     start_ingress_listener=True,
+                    config_path=self.server.config_path,
                 )
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
@@ -9536,6 +9960,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     purge_data=purge_data,
                     ingress_manager=(self.server.ingress_manager if raw_act == "remove" else None),
                     save_config_fn=_save_if_disk_rm,
+                    config_path=self.server.config_path,
                 )
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
@@ -9836,6 +10261,177 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             events = self.server.usb_freeze_watchdog.run_once()
             self._send_json(HTTPStatus.OK, {"ok": True, "events": events, "watchdog": self.server.usb_freeze_watchdog.status()})
+
+        elif path == "/api/alerts/config":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            with ctrl.config_lock:
+                prev_al = copy.deepcopy(ctrl.config.alerts)
+                merged = prev_al.to_dict()
+                for key in ("enabled", "cooldown_sec", "min_severity", "deadman_interval_sec"):
+                    if key in body:
+                        merged[key] = body[key]
+                for key in ("ntfy_url", "telegram_chat_id", "webhook_url"):
+                    if key in body and isinstance(body[key], str):
+                        merged[key] = body[key].strip()
+                # Secret fields: empty string keeps saved value unless `clear_<key>=true` is explicitly passed
+                for skey in ("ntfy_token", "telegram_bot_token", "discord_webhook_url", "webhook_hmac_secret", "deadman_ping_url"):
+                    if body.get(f"clear_{skey}") is True:
+                        merged[skey] = ""
+                    elif skey in body and isinstance(body[skey], str) and body[skey].strip():
+                        merged[skey] = body[skey].strip()
+                try:
+                    new_al = AlertsConfig.from_dict(merged)
+                    for attr, ch_name in (
+                        ("ntfy_url", "ntfy"),
+                        ("discord_webhook_url", "discord"),
+                        ("webhook_url", "webhook"),
+                        ("deadman_ping_url", "deadman"),
+                    ):
+                        u = getattr(new_al, attr, "")
+                        if u:
+                            validate_alert_url(u, channel=ch_name, config=ctrl.config)
+                except (TypeError, ValueError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                ctrl.config.alerts = new_al
+
+                def _rb_al() -> None:
+                    ctrl.config.alerts = prev_al
+
+                if not self._save_config_or_rollback(_rb_al):
+                    return
+                redacted = redact_alerts_config(new_al)
+            if new_al.enabled:
+                ctrl.alerts.start()
+            else:
+                ctrl.alerts.stop()
+            self._send_json(HTTPStatus.OK, {"saved": True, "alerts": redacted})
+
+        elif path == "/api/alerts/test":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            msg = str(body.get("message") or "").strip()[:400]
+            res = ctrl.alerts.send_test_alert(message=msg)
+            self._send_json(HTTPStatus.OK, res)
+
+        elif path == "/api/nodes/cordon":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            raw_nid = str(body.get("node_id") or body.get("id") or "").strip()
+            if not raw_nid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing node_id"})
+                return
+            try:
+                want_cordon = self._parse_bool_arg(body, "cordoned", True)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            reason = str(body.get("reason") or "").strip()[:200]
+
+            def _save_cordon() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                if want_cordon:
+                    res = cordon_node(ctrl, raw_nid, reason=reason, save_config_fn=_save_cordon)
+                else:
+                    res = uncordon_node(ctrl, raw_nid, save_config_fn=_save_cordon)
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except ConfigConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"{exc} Click 'Reload Config from Disk' or restart the dashboard."})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK, res)
+
+        elif path == "/api/nodes/drain":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            raw_nid = str(body.get("node_id") or body.get("id") or "").strip()
+            if not raw_nid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing node_id"})
+                return
+            raw_target = str(body.get("target_node") or "").strip() or None
+            try:
+                dry_run = self._parse_bool_arg(body, "dry_run", False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            def _save_drain() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                res = drain_node(
+                    ctrl,
+                    raw_nid,
+                    target_node=raw_target,
+                    dry_run=dry_run,
+                    config_path=self.server.config_path,
+                    ingress_manager=self.server.ingress_manager,
+                    save_config_fn=_save_drain,
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except ConfigConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"{exc} Click 'Reload Config from Disk' or restart the dashboard."})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK, res)
+
+        elif path == "/api/stack/plan":
+            raw_stack = body.get("stack") if isinstance(body.get("stack"), dict) else body
+            try:
+                plan = plan_cluster_stack(ctrl, raw_stack, config_path=self.server.config_path)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, plan)
+
+        elif path == "/api/stack/apply":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            raw_stack = body.get("stack")
+            if not isinstance(raw_stack, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing 'stack' JSON object"})
+                return
+            try:
+                dry_run = self._parse_bool_arg(body, "dry_run", False)
+                restore_latest = self._parse_bool_arg(body, "restore_latest_backup", False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            def _save_stack() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                res = apply_cluster_stack(
+                    ctrl,
+                    raw_stack,
+                    config_path=self.server.config_path,
+                    ingress_manager=self.server.ingress_manager,
+                    save_config_fn=_save_stack,
+                    restore_latest_backup=restore_latest,
+                    dry_run=dry_run,
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
 
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:

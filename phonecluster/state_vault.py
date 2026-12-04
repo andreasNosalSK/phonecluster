@@ -25,6 +25,8 @@ import os
 import re
 import secrets
 import shutil
+import stat
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -125,6 +127,176 @@ _SYSTEM_BLOCKED_DIRS: tuple[Path, ...] = (
 _SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,95}$")
 MAX_REMOTE_ARCHIVE_BYTES = 16 * 1024 * 1024  # 16 MiB transfer cap per HTTP snapshot call
 MAX_CODE_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB max single code file
+
+VAULT_ENC_MAGIC = b"PCENC1\x00\x01"
+_VAULT_ENC_SALT_LEN = 16
+_VAULT_ENC_IV_LEN = 16
+_VAULT_ENC_MAC_LEN = 32
+_VAULT_ENC_PBKDF2_ITERS = 200_000
+
+
+def validate_vault_keyfile(raw_path: str, *, repo_root: Path | None = None) -> Path:
+    """Validate an external backup encryption keyfile (outside repo, non-symlink, mode 0600 or stricter)."""
+    raw = str(raw_path or "").strip()
+    if not raw or any(c in raw for c in ("\x00", "\n", "\r")):
+        raise ValueError("auto_update.backup_key_file is empty or contains invalid characters")
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        raise ValueError(f"backup_key_file must be an absolute path: {raw!r}")
+    if p.is_symlink():
+        raise ValueError(f"backup_key_file cannot be a symlink: {p}")
+    resolved = p.resolve()
+    repo_p = Path(os.path.realpath(str(repo_root if repo_root is not None else _default_repo_root())))
+    if _is_same_or_under(resolved, repo_p):
+        raise ValueError(f"backup_key_file ('{resolved}') MUST live outside the PhoneCluster git repository ('{repo_p}')")
+    if not resolved.is_file():
+        raise ValueError(f"backup_key_file does not exist or is not a regular file: {resolved}")
+    st = resolved.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"backup_key_file must be a regular file: {resolved}")
+    if os.name != "nt" and (st.st_mode & 0o077):
+        raise ValueError(
+            f"backup_key_file ('{resolved}') permissions are too open ({oct(st.st_mode & 0o777)}); must be 0600 or stricter"
+        )
+    if st.st_size < 32:
+        raise ValueError(f"backup_key_file ('{resolved}') must contain at least 32 bytes of key material")
+    return resolved
+
+
+def init_vault_keyfile(raw_path: str, *, repo_root: Path | None = None, overwrite: bool = False) -> Path:
+    """Create a 32-byte random backup encryption keyfile with strict `0600` permissions outside the repo."""
+    raw = str(raw_path or "").strip()
+    if not raw or any(c in raw for c in ("\x00", "\n", "\r")):
+        raise ValueError("Keyfile path must be non-empty and free of control characters")
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        raise ValueError(f"Keyfile path must be absolute: {raw!r}")
+    if p.is_symlink():
+        raise ValueError(f"Refusing to write keyfile over symlink: {p}")
+    resolved = Path(os.path.realpath(str(p.parent))) / p.name
+    repo_p = Path(os.path.realpath(str(repo_root if repo_root is not None else _default_repo_root())))
+    if _is_same_or_under(resolved, repo_p):
+        raise ValueError(f"Backup keyfile MUST live outside the PhoneCluster git repository ('{repo_p}')")
+    etc_pc = Path(os.path.realpath("/etc")) / "phonecluster"
+    for sys_dir in _SYSTEM_BLOCKED_DIRS:
+        if sys_dir == Path("/"):
+            continue
+        if sys_dir == Path("/etc") and _is_same_or_under(resolved, etc_pc):
+            continue
+        if _is_same_or_under(resolved, sys_dir):
+            raise ValueError(f"Backup keyfile cannot reside in system directory '{sys_dir}'")
+    if resolved.exists() and not overwrite:
+        raise FileExistsError(f"Backup keyfile already exists at {resolved} (pass overwrite=True to replace)")
+    ensure_secure_dir(resolved.parent)
+    raw_key = secrets.token_bytes(32)
+    _atomic_write_bytes(resolved, raw_key, mode=0o600)
+    return resolved
+
+
+def _derive_vault_keys(key_bytes: bytes, salt: bytes) -> tuple[bytes, bytes]:
+    derived = hashlib.pbkdf2_hmac("sha256", key_bytes, salt, _VAULT_ENC_PBKDF2_ITERS, dklen=64)
+    return derived[:32], derived[32:]
+
+
+def _run_openssl_enc_fd(
+    data: bytes,
+    *,
+    enc_key: bytes,
+    salt: bytes,
+    iv: bytes,
+    decrypt: bool,
+) -> bytes:
+    """Invoke `openssl enc -aes-256-cbc` passing the derived key via an anonymous pipe FD (NEVER on argv)."""
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        raise RuntimeError("openssl binary is required for encrypted Profile Vault backups")
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, enc_key.hex().encode("ascii") + b"\n")
+        os.close(w_fd)
+        w_fd = -1
+        argv = [
+            openssl_bin,
+            "enc",
+            *(["-d"] if decrypt else []),
+            "-aes-256-cbc",
+            "-pbkdf2",
+            "-iter",
+            "1",
+            "-S",
+            salt[:8].hex(),
+            "-iv",
+            iv.hex(),
+            "-pass",
+            f"fd:{r_fd}",
+        ]
+        res = subprocess.run(
+            argv,
+            input=data,
+            shell=False,
+            capture_output=True,
+            pass_fds=(r_fd,),
+            timeout=60.0,
+        )
+        if res.returncode != 0:
+            err = res.stderr.decode("utf-8", errors="replace").strip()[:200]
+            raise ValueError(f"openssl {'decryption' if decrypt else 'encryption'} failed: {err}")
+        return bytes(res.stdout)
+    finally:
+        if w_fd >= 0:
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+
+
+def encrypt_vault_bytes(plaintext: bytes, key_bytes: bytes) -> bytes:
+    """Encrypt-then-MAC `.tar.gz` bytes into an authenticated `.tar.gz.pcenc` envelope."""
+    if not isinstance(key_bytes, (bytes, bytearray)) or len(key_bytes) < 32:
+        raise ValueError("Vault encryption key must be at least 32 bytes")
+    salt = secrets.token_bytes(_VAULT_ENC_SALT_LEN)
+    iv = secrets.token_bytes(_VAULT_ENC_IV_LEN)
+    enc_key, mac_key = _derive_vault_keys(bytes(key_bytes), salt)
+    ciphertext = _run_openssl_enc_fd(plaintext, enc_key=enc_key, salt=salt, iv=iv, decrypt=False)
+    tag = hmac.new(mac_key, VAULT_ENC_MAGIC + salt + iv + ciphertext, hashlib.sha256).digest()
+    return VAULT_ENC_MAGIC + salt + iv + tag + ciphertext
+
+
+def decrypt_vault_bytes(envelope: bytes, key_bytes: bytes) -> bytes:
+    """Verify HMAC-SHA256 in constant time BEFORE decrypting an authenticated `.tar.gz.pcenc` envelope."""
+    min_len = len(VAULT_ENC_MAGIC) + _VAULT_ENC_SALT_LEN + _VAULT_ENC_IV_LEN + _VAULT_ENC_MAC_LEN + 16
+    if not isinstance(envelope, (bytes, bytearray)) or len(envelope) < min_len:
+        raise ValueError("Encrypted backup archive is truncated or malformed")
+    raw = bytes(envelope)
+    if not raw.startswith(VAULT_ENC_MAGIC):
+        raise ValueError("Encrypted backup archive has unrecognized magic header")
+    off = len(VAULT_ENC_MAGIC)
+    salt = raw[off : off + _VAULT_ENC_SALT_LEN]
+    off += _VAULT_ENC_SALT_LEN
+    iv = raw[off : off + _VAULT_ENC_IV_LEN]
+    off += _VAULT_ENC_IV_LEN
+    tag = raw[off : off + _VAULT_ENC_MAC_LEN]
+    off += _VAULT_ENC_MAC_LEN
+    ciphertext = raw[off:]
+
+    enc_key, mac_key = _derive_vault_keys(bytes(key_bytes), salt)
+    expected_tag = hmac.new(mac_key, VAULT_ENC_MAGIC + salt + iv + ciphertext, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise ValueError("Encrypted backup HMAC verification failed (tampered archive or wrong key)")
+    return _run_openssl_enc_fd(ciphertext, enc_key=enc_key, salt=salt, iv=iv, decrypt=True)
+
+
+def is_encrypted_vault_file(path: Path) -> bool:
+    """Return True if `path` starts with the `PCENC1` authenticated encryption envelope header."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(len(VAULT_ENC_MAGIC)) == VAULT_ENC_MAGIC
+    except OSError:
+        return False
 
 
 def normalize_relpath(raw: str) -> str:
@@ -480,8 +652,10 @@ def _write_tar_gz_atomically(
     dest_file: Path,
     entries: dict[str, bytes],
     manifest: dict[str, Any],
+    *,
+    key_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Create a mode `0600` `.tar.gz` containing `manifest.json` + all `entries` with SHA-256 checksums."""
+    """Create a mode `0600` `.tar.gz` (or Encrypt-then-MAC `.tar.gz.pcenc` when `key_bytes` set)."""
     ensure_secure_dir(dest_file.parent)
     file_hashes: dict[str, str] = {}
     for rel, raw in sorted(entries.items()):
@@ -493,53 +667,41 @@ def _write_tar_gz_atomically(
     full_manifest = {
         **manifest,
         "schema_version": 1,
+        "encrypted": bool(key_bytes is not None),
         "files": file_hashes,
         "file_count": len(file_hashes),
         "total_uncompressed_bytes": sum(len(b) for b in entries.values()),
     }
     manifest_bytes = (json.dumps(full_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_file.name}.", suffix=".tmp", dir=str(dest_file.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "wb") as raw_fh:
-            with tarfile.open(fileobj=raw_fh, mode="w:gz") as tf:
-                def _add_bytes(arcname: str, data: bytes) -> None:
-                    ti = tarfile.TarInfo(name=arcname)
-                    ti.size = len(data)
-                    ti.mtime = int(time.time())
-                    ti.mode = 0o600
-                    ti.uid = 0
-                    ti.gid = 0
-                    ti.uname = ""
-                    ti.gname = ""
-                    tf.addfile(ti, io.BytesIO(data))
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        def _add_bytes(arcname: str, data: bytes) -> None:
+            ti = tarfile.TarInfo(name=arcname)
+            ti.size = len(data)
+            ti.mtime = int(time.time())
+            ti.mode = 0o600
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = ""
+            ti.gname = ""
+            tf.addfile(ti, io.BytesIO(data))
 
-                _add_bytes("manifest.json", manifest_bytes)
-                for rel, raw in sorted(entries.items()):
-                    _add_bytes(normalize_relpath(rel), raw)
-            raw_fh.flush()
-            os.fsync(raw_fh.fileno())
-        os.replace(str(tmp_path), str(dest_file))
-        try:
-            os.chmod(str(dest_file), 0o600)
-        except OSError:
-            pass
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+        _add_bytes("manifest.json", manifest_bytes)
+        for rel, raw in sorted(entries.items()):
+            _add_bytes(normalize_relpath(rel), raw)
+
+    final_bytes = tar_buf.getvalue()
+    if key_bytes is not None:
+        final_bytes = encrypt_vault_bytes(final_bytes, key_bytes)
+
+    _atomic_write_bytes(dest_file, final_bytes, mode=0o600)
 
     return {
         "archive_path": str(dest_file),
         "archive_sha256": sha256_file(dest_file),
         "size_bytes": dest_file.stat().st_size,
+        "encrypted": bool(key_bytes is not None),
         "manifest": full_manifest,
     }
 
@@ -548,18 +710,31 @@ def read_and_verify_snapshot_archive(
     archive_path: Path,
     *,
     max_total_bytes: int = 512 * 1024 * 1024,
+    key_bytes: bytes | None = None,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
-    """Inspect and SHA-256-verify a vault `.tar.gz` before extraction.
+    """Inspect and SHA-256-verify a vault `.tar.gz` or Encrypt-then-MAC `.tar.gz.pcenc` before extraction.
 
     Hard-rejects absolute paths, `..` traversal, symlinks, hardlinks, device nodes,
-    unexpected members, size bombs, and SHA-256 mismatches.
+    unexpected members, size bombs, HMAC tampering, and SHA-256 mismatches.
     """
     if not archive_path.is_file() or archive_path.is_symlink():
         raise ValueError(f"Snapshot archive not found or is a symlink: {archive_path}")
 
+    tar_source: io.BytesIO | None = None
+    if is_encrypted_vault_file(archive_path) or archive_path.name.endswith(".pcenc"):
+        if key_bytes is None:
+            raise ValueError(f"Snapshot archive '{archive_path.name}' is encrypted; backup_key_file is required")
+        decrypted = decrypt_vault_bytes(archive_path.read_bytes(), key_bytes)
+        tar_source = io.BytesIO(decrypted)
+
     extracted: dict[str, bytes] = {}
     total_read = 0
-    with tarfile.open(str(archive_path), mode="r:gz") as tf:
+    tf_ctx = (
+        tarfile.open(fileobj=tar_source, mode="r:gz")
+        if tar_source is not None
+        else tarfile.open(str(archive_path), mode="r:gz")
+    )
+    with tf_ctx as tf:
         members = tf.getmembers()
         if len(members) > 5000:
             raise ValueError(f"Snapshot archive has too many entries ({len(members)})")
@@ -680,16 +855,24 @@ def prune_old_snapshots(
     prot_ids = {str(s).strip() for s in (protected_snapshot_ids or set()) if str(s).strip()}
 
     archives = sorted(
-        (p for p in backup_dir.glob("snap-*.tar.gz") if p.is_file() and not p.is_symlink()),
+        (
+            p
+            for pattern in ("snap-*.tar.gz", "snap-*.tar.gz.pcenc")
+            for p in backup_dir.glob(pattern)
+            if p.is_file() and not p.is_symlink()
+        ),
         key=lambda p: (p.stat().st_mtime, p.name),
         reverse=True,
     )
     removed: list[str] = []
     kept = 0
     for arc in archives:
-        snap_id = arc.name[: -len(".tar.gz")]
+        if arc.name.endswith(".tar.gz.pcenc"):
+            snap_id = arc.name[: -len(".tar.gz.pcenc")]
+        else:
+            snap_id = arc.name[: -len(".tar.gz")]
         is_protected = snap_id in prot_ids
-        if not is_protected and prot_refs:
+        if not is_protected and prot_refs and not arc.name.endswith(".pcenc"):
             try:
                 with tarfile.open(str(arc), mode="r:gz") as tf:
                     m_info = tf.getmember("manifest.json")
@@ -727,6 +910,7 @@ def create_master_state_snapshot(
     min_free_disk_mb: int = 256,
     keep_backups: int = 7,
     current_version: str = "",
+    key_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Archive Master configs, custom profiles, ingress/app state, and update state into `backup_dir`."""
     clean_id = validate_snapshot_id(snapshot_id)
@@ -759,7 +943,8 @@ def create_master_state_snapshot(
     if tls_cert.is_file() and not tls_cert.is_symlink():
         entries["tls/worker.crt"] = tls_cert.read_bytes()
 
-    archive_file = backup_dir / f"{clean_id}-master.tar.gz"
+    ext = ".tar.gz.pcenc" if key_bytes is not None else ".tar.gz"
+    archive_file = backup_dir / f"{clean_id}-master{ext}"
     meta = _write_tar_gz_atomically(
         archive_file,
         entries,
@@ -771,6 +956,7 @@ def create_master_state_snapshot(
             "to_ref": to_ref,
             "running_profiles": sorted(set(running_profiles or [])),
         },
+        key_bytes=key_bytes,
     )
     pruned = prune_old_snapshots(
         backup_dir,
@@ -788,9 +974,10 @@ def restore_master_state_snapshot(
     config_path: Path,
     repo_root: Path,
     state_dir: Path,
+    key_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Verify SHA-256 manifest and atomically restore Master configs and `apps/custom/` profiles."""
-    manifest, entries = read_and_verify_snapshot_archive(archive_path)
+    """Verify SHA-256 manifest (and HMAC when encrypted) and atomically restore Master configs and `apps/custom/`."""
+    manifest, entries = read_and_verify_snapshot_archive(archive_path, key_bytes=key_bytes)
     restored: list[str] = []
     cfg_dir = config_path.parent
     custom_root = (repo_root / "apps" / "custom").resolve()
@@ -1009,6 +1196,21 @@ class StateVault:
         with self.controller.config_lock:
             return self.controller.config.auto_update
 
+    def _load_encryption_key_bytes(self, *, require_if_configured: bool = False) -> bytes | None:
+        au = self._au_cfg()
+        if not bool(getattr(au, "encrypt_backups", False)) and not require_if_configured:
+            return None
+        raw_kf = str(getattr(au, "backup_key_file", "") or "").strip()
+        if not raw_kf:
+            if bool(getattr(au, "encrypt_backups", False)) or require_if_configured:
+                raise ValueError(
+                    "Encrypted backups require auto_update.backup_key_file pointing to an external 0600 keyfile "
+                    "(create one with `pc auto-update backups init-key <external-path>`)."
+                )
+            return None
+        kf = validate_vault_keyfile(raw_kf, repo_root=self.repo_root)
+        return kf.read_bytes()
+
     def resolve_master_backup_dir(self, override: str | None = None) -> Path:
         au = self._au_cfg()
         raw = override if override is not None else au.master_backup_dir
@@ -1136,6 +1338,9 @@ class StateVault:
             for plist in running_profiles_by_node.values():
                 all_running_profiles.extend(plist)
 
+        enc_key_bytes = self._load_encryption_key_bytes()
+        ext = ".tar.gz.pcenc" if enc_key_bytes is not None else ".tar.gz"
+
         # 2. Create Master state snapshot
         master_meta = create_master_state_snapshot(
             snapshot_id=snap_id,
@@ -1149,6 +1354,7 @@ class StateVault:
             min_free_disk_mb=au.min_free_disk_mb,
             keep_backups=au.keep_backups,
             current_version=current_version,
+            key_bytes=enc_key_bytes,
         )
         locations: list[str] = [f"master:{master_meta['archive_path']}"]
         worker_results: dict[str, dict[str, Any]] = {}
@@ -1162,7 +1368,7 @@ class StateVault:
                 "/backup/receive",
                 {
                     "snapshot_id": snap_id,
-                    "filename": f"{snap_id}-master.tar.gz",
+                    "filename": f"{snap_id}-master{ext}",
                     "archive_b64": m_b64,
                     "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
                     "min_free_disk_mb": au.min_free_disk_mb,
@@ -1222,7 +1428,9 @@ class StateVault:
             arc_b64 = wresp.get("archive_b64")
             if arc_b64 and target_mode in {"both", "master"}:
                 raw_arc = base64.b64decode(arc_b64)
-                dest_arc = master_dir / f"{snap_id}-{node.id}.tar.gz"
+                if enc_key_bytes is not None:
+                    raw_arc = encrypt_vault_bytes(raw_arc, enc_key_bytes)
+                dest_arc = master_dir / f"{snap_id}-{node.id}{ext}"
                 _atomic_write_bytes(dest_arc, raw_arc, mode=0o600)
                 loc = f"master:{dest_arc}"
                 locations.append(loc)
@@ -1234,13 +1442,16 @@ class StateVault:
                     protected_snapshot_ids={f"{snap_id}-{node.id}", f"{snap_id}-master"},
                 )
             elif arc_b64 and target_mode == "storage_node" and storage_node_obj is not None:
+                send_b64 = arc_b64
+                if enc_key_bytes is not None:
+                    send_b64 = base64.b64encode(encrypt_vault_bytes(base64.b64decode(arc_b64), enc_key_bytes)).decode("ascii")
                 sc, sresp = self._call_worker(
                     storage_node_obj,
                     "/backup/receive",
                     {
                         "snapshot_id": snap_id,
-                        "filename": f"{snap_id}-{node.id}.tar.gz",
-                        "archive_b64": arc_b64,
+                        "filename": f"{snap_id}-{node.id}{ext}",
+                        "archive_b64": send_b64,
                         "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
                         "min_free_disk_mb": au.min_free_disk_mb,
                         "keep_backups": au.keep_backups,
@@ -1337,12 +1548,19 @@ class StateVault:
 
         if restore_master:
             m_arc_str = str((rec.get("master") or {}).get("archive_path") or "")
-            if m_arc_str and Path(m_arc_str).is_file():
+            m_arc_p = Path(m_arc_str) if m_arc_str else None
+            if m_arc_p is not None and m_arc_p.is_file():
+                k_bytes = (
+                    self._load_encryption_key_bytes(require_if_configured=True)
+                    if (is_encrypted_vault_file(m_arc_p) or m_arc_p.name.endswith(".pcenc"))
+                    else None
+                )
                 out["master"] = restore_master_state_snapshot(
-                    Path(m_arc_str),
+                    m_arc_p,
                     config_path=self.config_path,
                     repo_root=self.repo_root,
                     state_dir=self.state_dir,
+                    key_bytes=k_bytes,
                 )
             else:
                 out["master"] = {"restored": False, "error": f"Master snapshot archive missing: {m_arc_str}"}
@@ -1380,9 +1598,16 @@ class StateVault:
                     payload["archive_path"] = worker_copy
                 else:
                     if master_copy and Path(master_copy).is_file():
-                        # Verify archive on Master first, then transmit to worker
-                        read_and_verify_snapshot_archive(Path(master_copy))
-                        payload["archive_b64"] = base64.b64encode(Path(master_copy).read_bytes()).decode("ascii")
+                        mc_p = Path(master_copy)
+                        if is_encrypted_vault_file(mc_p) or mc_p.name.endswith(".pcenc"):
+                            wk_bytes = self._load_encryption_key_bytes(require_if_configured=True)
+                            read_and_verify_snapshot_archive(mc_p, key_bytes=wk_bytes)
+                            plain_tar = decrypt_vault_bytes(mc_p.read_bytes(), wk_bytes)
+                            payload["archive_b64"] = base64.b64encode(plain_tar).decode("ascii")
+                        else:
+                            # Verify archive on Master first, then transmit to worker
+                            read_and_verify_snapshot_archive(mc_p)
+                            payload["archive_b64"] = base64.b64encode(mc_p.read_bytes()).decode("ascii")
                     elif worker_copy:
                         payload["archive_path"] = worker_copy
                     else:
@@ -1410,7 +1635,7 @@ MAX_UPDATE_MANIFEST_TOTAL_BYTES = 18 * 1024 * 1024
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _NONCE_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
-_ARCHIVE_FILENAME_RE = re.compile(r"^snap-[A-Za-z0-9._-]{4,140}\.tar\.gz$")
+_ARCHIVE_FILENAME_RE = re.compile(r"^snap-[A-Za-z0-9._-]{4,140}\.tar\.gz(?:\.pcenc)?$")
 
 
 def _canonical_update_signature_bytes(
@@ -1706,24 +1931,34 @@ def store_received_backup_archive(
         raise OSError(f"Insufficient free disk space in '{backup_dir}': {free_mb} MB < {min_free_disk_mb} MB required")
 
     ensure_secure_dir(backup_dir)
-    with tempfile.TemporaryDirectory(prefix="pc-recv-") as td:
-        tmp_verify = Path(td) / clean_name
-        tmp_verify.write_bytes(raw)
-        manifest, _entries = read_and_verify_snapshot_archive(tmp_verify)
+    snap_id_found = ""
+    if clean_name.endswith(".pcenc"):
+        min_len = len(VAULT_ENC_MAGIC) + _VAULT_ENC_SALT_LEN + _VAULT_ENC_IV_LEN + _VAULT_ENC_MAC_LEN + 16
+        if not raw.startswith(VAULT_ENC_MAGIC) or len(raw) < min_len:
+            raise ValueError("Invalid encrypted backup envelope header or truncated payload")
+        snap_id_found = clean_name[: -len(".tar.gz.pcenc")]
+    else:
+        with tempfile.TemporaryDirectory(prefix="pc-recv-") as td:
+            tmp_verify = Path(td) / clean_name
+            tmp_verify.write_bytes(raw)
+            manifest, _entries = read_and_verify_snapshot_archive(tmp_verify)
+            snap_id_found = str(manifest.get("snapshot_id", ""))
 
     dest = backup_dir / clean_name
     _atomic_write_bytes(dest, raw, mode=0o600)
+    prot_stem = clean_name[: -len(".tar.gz.pcenc")] if clean_name.endswith(".pcenc") else clean_name[: -len(".tar.gz")]
     pruned = prune_old_snapshots(
         backup_dir,
         keep_backups=keep_backups,
-        protected_snapshot_ids={clean_name[: -len(".tar.gz")]},
+        protected_snapshot_ids={prot_stem},
     )
     return {
         "stored": True,
         "archive_path": str(dest),
         "archive_sha256": sha256_bytes(raw),
         "size_bytes": len(raw),
-        "snapshot_id": manifest.get("snapshot_id", ""),
+        "encrypted": clean_name.endswith(".pcenc"),
+        "snapshot_id": snap_id_found,
         "pruned": pruned,
     }
 

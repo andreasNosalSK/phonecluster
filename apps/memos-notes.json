@@ -1,0 +1,35 @@
+{
+  "name": "memos-notes",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["memos", "notes", "markdown", "knowledge", "homelab"],
+  "hardware_notes": "Lightweight Go/SQLite self-hosted Markdown notes server (5230/tcp, non-root uid 10001).",
+  "description": "Memos Privacy-First Self-Hosted Markdown Note-Taking Server (5230/tcp, ARM64)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "memos-notes",
+  "ports": [
+    { "proto": "tcp", "internal": 5230, "expose": 5230 }
+  ],
+  "healthcheck": { "tcp": 5230, "interval_sec": 30 },
+  "env_defaults": {
+    "MEMOS_MODE": "prod",
+    "MEMOS_PORT": "5230"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "neosmemo/memos:stable",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [{ "subpath": "data", "container": "/var/opt/memos" }],
+      "env": {}
+    }
+  }
+}

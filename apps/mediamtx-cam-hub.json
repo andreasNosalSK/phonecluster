@@ -1,0 +1,40 @@
+{
+  "name": "mediamtx-cam-hub",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["mediamtx", "rtsp", "hls", "webrtc", "camera", "homelab"],
+  "hardware_notes": "Ultra-lightweight ~30 MB ARM64 RTSP/HLS/WebRTC media router (8555 RTSP, 8886 HLS, 8887 WebRTC — zero collision with go2rtc/Jupyter/Network Guard).",
+  "description": "MediaMTX Zero-Dependency ARM64 RTSP/HLS/WebRTC Camera Streaming Hub (8555/8886/8887 tcp, read-only container)",
+  "arch": "arm64",
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "mediamtx-cam-hub",
+  "ports": [
+    { "proto": "tcp", "internal": 8554, "expose": 8555 },
+    { "proto": "tcp", "internal": 8888, "expose": 8886 },
+    { "proto": "tcp", "internal": 8889, "expose": 8887 }
+  ],
+  "healthcheck": { "tcp": 8554, "interval_sec": 30 },
+  "env_defaults": {
+    "MTX_RTSPADDRESS": ":8554",
+    "MTX_HLSADDRESS": ":8888",
+    "MTX_WEBRTCADDRESS": ":8889"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "bluenviron/mediamtx:1",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "read_only": true,
+      "tmpfs": ["/tmp:size=64m"],
+      "pids_limit": 128,
+      "mounts": [{ "subpath": "config", "container": "/config" }],
+      "env": {}
+    }
+  }
+}

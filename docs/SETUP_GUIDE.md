@@ -214,8 +214,73 @@ sudo bash scripts/install_apt_hook.sh --user-account pi
 ```
 
 ### 3. Manage in the Web Control Center
-Start the dashboard with `--require-auth` to unlock Auto-Update & Profile Backup Vault controls in **Tab 6 (Setup → Section 4)**:
+Start the dashboard with `--require-auth` to unlock Auto-Update, Profile Backup Vault, Alerts, Node Cordon/Drain, and Stack controls in **Tab 6 (Setup)**:
 
 ```bash
 pc dashboard --require-auth
 ```
+
+---
+
+## 24/7 Operations Pack (Alerts, Battery Guard, Encrypted Vault, Cluster-as-Code & Router/VPN)
+
+### 1. Push Alerts & Dead-Man's Switch (`pc alerts`)
+PhoneCluster includes a zero-dependency alerting engine supporting `ntfy` (remote or self-hosted `ntfy-alerts` profile), Telegram Bot API, Discord webhooks, generic HMAC-SHA256 JSON webhooks, and a dead-man's switch heartbeat (`Healthchecks.io` / `Uptime Kuma`):
+
+```bash
+pc alerts enable \
+  --ntfy-url https://ntfy.sh/my-phonecluster \
+  --deadman-url https://hc-ping.com/<uuid> \
+  --min-severity warning --cooldown 300
+pc alerts test
+pc alerts history
+```
+
+Alerts automatically trigger on node offline/recovered transitions, thermal throttle/auto-pause, battery swell-risk / critical discharge, USB freeze watchdog actions, and canary auto-update failures/rollbacks.
+
+### 2. Battery Swell-Risk Guard & Node Cordon / Drain (`pc node`)
+Worker `/health` reports Linux `/sys/class/power_supply/battery/` voltage (`voltage_mv`), current (`current_ma`), cycle count, and capacity wear (`wear_pct`). The Master detects unhealthy kernel battery states, charging over-temperature (`>= 42°C` while `CHARGING`), sustained high float voltage (`>= 4250 mV` for `> 12h` at `>= 95%`), and critical discharge (`<= 15%` while discharging), firing alerts, triggering `safety.battery_webhook_url`, and optionally auto-cordoning the node.
+
+```bash
+pc node cordon node1 --reason "swapping cable"
+pc node drain node1 --dry-run          # preview managed app migrations
+pc node drain node1 --target node2     # cordon + move apps + re-point Ingress
+pc node uncordon node1
+```
+
+### 3. Declarative Cluster-as-Code (`pc stack`)
+Export a 100% secret-free `cluster-stack.json` suitable for Git, preview drift, and rebuild a cluster idempotently:
+
+```bash
+pc stack export -o cluster-stack.json
+pc stack plan -f cluster-stack.json
+pc stack apply -f cluster-stack.json --restore-latest-backup --yes
+```
+
+### 4. Authenticated At-Rest Encryption for Profile Vault Backups
+Protect snapshots with Encrypt-then-MAC (`PBKDF2-HMAC-SHA256` key derivation + `AES-256-CBC` via anonymous pipe FD + `HMAC-SHA256` verified before decryption, `.tar.gz.pcenc`):
+
+```bash
+# Keyfile MUST live outside the git repository with 0600 permissions
+pc auto-update backups init-key /etc/phonecluster/backup.key --enable-encryption
+pc apps backup
+```
+
+### 5. Router & VPN Isolation Templates (`pc net-config`)
+Generate copy-pasteable MikroTik RouterOS `/ip firewall filter` isolation rules or WireGuard `wg0.conf` server + client templates exposing only Master Dashboard + active Ingress ports:
+
+```bash
+pc net-config mikrotik --vlan-subnet 10.50.0.0/24 -o mikrotik-cluster.rsc
+pc net-config wireguard --endpoint vpn.example.com:51820 -o wireguard-cluster.conf
+```
+
+> **Important Android VLAN Reminder:** On a no-WAN Cluster VLAN, disable Android's captive portal drop check on worker phones with `adb shell settings put global captive_portal_mode 0`, and if Worker Source-IP Allowlist is enabled in Tab 5, allowlist **both** the Master's USB gateway IP and LAN IP.
+
+### 6. Container Hardening & New Curated ARM64 Stacks (`apps/`)
+Tier 3 Docker profiles enforce `--security-opt no-new-privileges:true` by default and support `cap_drop`, `read_only`, `tmpfs`, and `pids_limit`. Audit live containers anytime with `pc apps audit` or `pc doctor`.
+
+New curated 24/7 profiles and stacks (all ARM64-verified, zero port collisions):
+- **Privacy & Sync:** `vaultwarden` (`:8222`), `syncthing` (`:8384`, `:22000`, `:21027/udp`), `privacy-vault-stack`
+- **Lightweight Ops:** `beszel-hub` (`:8092`), `ntfy-alerts` (`:8094`), `ops-watch-stack`
+- **Knowledge & Docs:** `memos-notes` (`:5230`), `linkding-bookmarks` (`:9092`), `stirling-pdf` (`:8096`), `knowledge-stash-stack`
+- **Media & Gaming:** `mediamtx-cam-hub` (`:8555` RTSP / `:8886` HLS / `:8887` WebRTC), `minecraft-network-stack` (`redis-cache` + `minecraft-paper` `:25566` + `velocity-proxy` `:25565`)

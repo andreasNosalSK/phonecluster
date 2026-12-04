@@ -1,0 +1,37 @@
+{
+  "name": "minecraft-network-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": ["minecraft", "papermc", "velocity", "redis", "gaming", "stack"],
+  "hardware_notes": "Multi-phone Minecraft network: Redis Cache (6379) -> PaperMC backend (25566/tcp) -> Velocity public proxy (25565/tcp).",
+  "description": "Multi-Phone Minecraft Network Stack: Redis Cache -> PaperMC Backend (25566) -> Velocity Proxy (25565)",
+  "services": [
+    {
+      "app": "redis-cache",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "minecraft-paper",
+      "env": {
+        "SERVER_PORT": "25566",
+        "ONLINE_MODE": "FALSE"
+      },
+      "ports": [
+        { "proto": "tcp", "internal": 25566, "expose": 25566 }
+      ],
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "velocity-proxy",
+      "env": {},
+      "ports": [
+        { "proto": "tcp", "internal": 25577, "expose": 25565 }
+      ],
+      "node": null,
+      "tier": null
+    }
+  ]
+}

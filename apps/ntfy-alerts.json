@@ -1,0 +1,39 @@
+{
+  "name": "ntfy-alerts",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["ntfy", "alerts", "notifications", "push", "ops", "it"],
+  "hardware_notes": "Self-hosted push notification server (8094/tcp); integrates directly with `pc alerts` for zero-cloud phone alerts.",
+  "description": "ntfy Self-Hosted HTTP Pub-Sub Push Notification Server (8094/tcp, integrates natively with `pc alerts`)",
+  "arch": "arm64",
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "ntfy-alerts",
+  "ports": [
+    { "proto": "tcp", "internal": 80, "expose": 8094 }
+  ],
+  "healthcheck": { "tcp": 80, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "NTFY_CACHE_FILE": "/var/cache/ntfy/cache.db"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "binwiederhier/ntfy:latest",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "command": ["serve"],
+      "mounts": [
+        { "subpath": "cache", "container": "/var/cache/ntfy" },
+        { "subpath": "config", "container": "/etc/ntfy" }
+      ],
+      "env": {}
+    }
+  }
+}

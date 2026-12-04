@@ -1,0 +1,455 @@
+"""Declarative Cluster-as-Code (`pc stack export | plan | apply`).
+
+Enables full reproducible disaster recovery of a multi-phone PhoneCluster from a single
+version-controlled JSON file (`cluster-stack.json`) with ZERO secret leakage:
+- `export`: captures desired apps, node/tier placement hints, non-secret env overrides,
+  Ingress routes, thermal gates, and backup target config — NEVER exporting Bearer tokens,
+  TLS private keys, `app_secret_key`, or env passwords/tokens.
+- `plan`: diffs desired state against live `config/apps_state.json` + live workers +
+  Ingress routes (`+ deploy`, `~ expose/update`, `= in-sync`, `! missing_node`).
+- `apply`: idempotently deploys missing apps, reconciles Ingress routes, and optionally
+  restores the newest verified Profile Vault snapshot for newly rebuilt services.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import (
+    DEFAULT_CONFIG_PATH,
+    IngressRouteConfig,
+    validate_app_name,
+    validate_node_id,
+)
+
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API[_-]?KEY|PRIVATE[_-]?KEY|AUTH|CREDENTIAL|COOKIE|SIGNING)",
+    re.IGNORECASE,
+)
+
+
+def is_secret_env_key(key: str, val: Any = "") -> bool:
+    """Return True if an env key or placeholder value looks sensitive and must NEVER be exported."""
+    if _SECRET_ENV_KEY_RE.search(str(key or "")):
+        return True
+    sval = str(val or "")
+    if sval.startswith("{{secret:") and sval.endswith("}}"):
+        return True
+    return False
+
+
+def sanitize_env_for_export(raw_env: dict[str, Any] | None) -> dict[str, str]:
+    """Filter out all secret-bearing environment entries before writing `cluster-stack.json`."""
+    out: dict[str, str] = {}
+    if not isinstance(raw_env, dict):
+        return out
+    for k, v in sorted(raw_env.items()):
+        ks = str(k or "").strip()
+        if not ks or is_secret_env_key(ks, v):
+            continue
+        out[ks] = str("" if v is None else v)
+    return out
+
+
+def export_cluster_stack(
+    controller: Any,
+    *,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Export declarative, secret-free desired cluster state suitable for version control."""
+    cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    state_map = controller.apps.load_apps_state(config_path=cfg_p)
+    try:
+        live_svcs = controller.apps.list_deployed()
+    except Exception:
+        live_svcs = []
+
+    apps_by_name: dict[str, dict[str, Any]] = {}
+    for app_name, rec in sorted(state_map.items()):
+        if not isinstance(rec, dict):
+            continue
+        apps_by_name[app_name] = {
+            "app": app_name,
+            "node": rec.get("node_id") or None,
+            "tier": rec.get("tier") or None,
+            "env": sanitize_env_for_export(rec.get("env")),
+            "expose": bool(rec.get("expose", True)),
+        }
+    for svc in live_svcs:
+        nm = str(svc.get("name") or "").strip()
+        if not nm:
+            continue
+        if nm not in apps_by_name:
+            ad = str(svc.get("adapter") or "")
+            tier_guess = 3 if ad == "tier3_docker" else (2 if ad == "tier2_debian" else (1 if ad == "tier1_termux" else None))
+            apps_by_name[nm] = {
+                "app": nm,
+                "node": svc.get("node_id") or None,
+                "tier": tier_guess,
+                "env": {},
+                "expose": True,
+            }
+
+    with controller.config_lock:
+        cfg = controller.config
+        ingress_list = [
+            {
+                "listen_port": int(r.listen_port),
+                "target_node": r.target_node,
+                "target_port": int(r.target_port),
+                "proto": r.proto,
+                "app_name": r.app_name,
+                "enabled": bool(r.enabled),
+            }
+            for r in (cfg.ingress_routes or [])
+        ]
+        thermal_overrides = {
+            n.id: dict(n.thermal_override)
+            for n in cfg.nodes
+            if n.thermal_override
+        }
+        thermal_cfg = {
+            "max_temp_c": float(cfg.safety.max_temp_c),
+            "resume_temp_c": float(cfg.safety.resume_temp_c),
+            "pause_running_at_c": float(cfg.safety.pause_running_at_c),
+            "node_overrides": thermal_overrides,
+        }
+        backup_cfg = {
+            "backup_target": cfg.auto_update.backup_target,
+            "master_backup_dir": cfg.auto_update.master_backup_dir,
+            "worker_backup_dir": cfg.auto_update.worker_backup_dir,
+            "backup_storage_node": cfg.auto_update.backup_storage_node,
+            "keep_backups": int(cfg.auto_update.keep_backups),
+            "backup_app_data": bool(cfg.auto_update.backup_app_data),
+            "encrypt_backups": bool(cfg.auto_update.encrypt_backups),
+        }
+        cluster_name = cfg.cluster_name
+
+    return {
+        "schema_version": 1,
+        "cluster_name": cluster_name,
+        "exported_at": int(time.time()),
+        "apps": [apps_by_name[k] for k in sorted(apps_by_name.keys())],
+        "ingress_routes": ingress_list,
+        "thermal": thermal_cfg,
+        "backup": backup_cfg,
+    }
+
+
+def validate_stack_document(raw: Any) -> dict[str, Any]:
+    """Validate an imported `cluster-stack.json` document."""
+    if not isinstance(raw, dict):
+        raise ValueError("cluster-stack.json must be a JSON object")
+    raw_apps = raw.get("apps")
+    if raw_apps is None:
+        raw_apps = []
+    if not isinstance(raw_apps, list) or len(raw_apps) > 128:
+        raise ValueError("cluster-stack.json 'apps' must be a list of at most 128 entries")
+    clean_apps: list[dict[str, Any]] = []
+    seen_apps: set[str] = set()
+    for idx, item in enumerate(raw_apps):
+        if not isinstance(item, dict):
+            raise ValueError(f"apps[{idx}] must be an object")
+        app_name = validate_app_name(str(item.get("app") or ""))
+        if app_name in seen_apps:
+            raise ValueError(f"Duplicate app '{app_name}' in cluster-stack.json")
+        seen_apps.add(app_name)
+        node = str(item.get("node") or "").strip() or None
+        if node is not None:
+            node = validate_node_id(node)
+        raw_tier = item.get("tier")
+        tier: int | None = None
+        if raw_tier is not None:
+            if isinstance(raw_tier, bool) or not isinstance(raw_tier, int) or raw_tier not in {1, 2, 3}:
+                raise ValueError(f"apps[{idx}].tier must be 1, 2, or 3")
+            tier = int(raw_tier)
+        clean_apps.append(
+            {
+                "app": app_name,
+                "node": node,
+                "tier": tier,
+                "env": sanitize_env_for_export(item.get("env")),
+                "expose": bool(item.get("expose", True)),
+            }
+        )
+
+    raw_routes = raw.get("ingress_routes") or []
+    if not isinstance(raw_routes, list) or len(raw_routes) > 64:
+        raise ValueError("cluster-stack.json 'ingress_routes' must be a list of at most 64 entries")
+    clean_routes: list[dict[str, Any]] = []
+    for item in raw_routes:
+        if not isinstance(item, dict):
+            raise ValueError("Each ingress_routes entry must be an object")
+        rt = IngressRouteConfig.from_dict(item)
+        clean_routes.append(
+            {
+                "listen_port": rt.listen_port,
+                "target_node": rt.target_node,
+                "target_port": rt.target_port,
+                "proto": rt.proto,
+                "app_name": rt.app_name,
+                "enabled": rt.enabled,
+            }
+        )
+
+    return {
+        "schema_version": int(raw.get("schema_version") or 1),
+        "cluster_name": str(raw.get("cluster_name") or ""),
+        "apps": clean_apps,
+        "ingress_routes": clean_routes,
+        "thermal": raw.get("thermal") if isinstance(raw.get("thermal"), dict) else {},
+        "backup": raw.get("backup") if isinstance(raw.get("backup"), dict) else {},
+    }
+
+
+def plan_cluster_stack(
+    controller: Any,
+    desired_raw: dict[str, Any],
+    *,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Diff `desired_raw` against live `apps_state.json`, deployed workers, and configured Ingress routes."""
+    desired = validate_stack_document(desired_raw)
+    cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+
+    state_map = controller.apps.load_apps_state(config_path=cfg_p)
+    try:
+        live_svcs = controller.apps.list_deployed()
+    except Exception:
+        live_svcs = []
+
+    live_by_app: dict[str, dict[str, Any]] = {}
+    for app_name, rec in state_map.items():
+        if isinstance(rec, dict):
+            live_by_app[app_name] = {"node_id": rec.get("node_id"), "source": "apps_state"}
+    for svc in live_svcs:
+        nm = str(svc.get("name") or "")
+        if nm:
+            live_by_app[nm] = {"node_id": svc.get("node_id"), "status": svc.get("status"), "source": "live"}
+
+    with controller.config_lock:
+        known_nodes = {n.id for n in controller.config.nodes}
+        live_routes = {(r.proto, int(r.listen_port)): r for r in (controller.config.ingress_routes or [])}
+
+    app_actions: list[dict[str, Any]] = []
+    for spec in desired["apps"]:
+        app_name = spec["app"]
+        want_node = spec["node"]
+        cur = live_by_app.get(app_name)
+        if want_node and want_node not in known_nodes:
+            app_actions.append(
+                {
+                    "symbol": "!",
+                    "action": "missing_node",
+                    "app": app_name,
+                    "desired_node": want_node,
+                    "current_node": cur.get("node_id") if cur else None,
+                    "detail": f"Target node '{want_node}' is not in cluster.json (will auto-place if applied)",
+                }
+            )
+            continue
+        if cur is None:
+            app_actions.append(
+                {
+                    "symbol": "+",
+                    "action": "deploy",
+                    "app": app_name,
+                    "desired_node": want_node,
+                    "tier": spec["tier"],
+                    "current_node": None,
+                    "detail": f"Deploy '{app_name}'" + (f" -> {want_node}" if want_node else " (smart placement)"),
+                }
+            )
+        elif want_node and cur.get("node_id") and cur.get("node_id") != want_node:
+            app_actions.append(
+                {
+                    "symbol": "~",
+                    "action": "update",
+                    "app": app_name,
+                    "desired_node": want_node,
+                    "current_node": cur.get("node_id"),
+                    "detail": f"Currently on '{cur.get('node_id')}', desired '{want_node}'",
+                }
+            )
+        else:
+            app_actions.append(
+                {
+                    "symbol": "=",
+                    "action": "in_sync",
+                    "app": app_name,
+                    "desired_node": want_node or cur.get("node_id"),
+                    "current_node": cur.get("node_id"),
+                    "detail": f"In sync on '{cur.get('node_id') or '?'}'",
+                }
+            )
+
+    route_actions: list[dict[str, Any]] = []
+    for rspec in desired["ingress_routes"]:
+        key = (rspec["proto"], int(rspec["listen_port"]))
+        existing = live_routes.get(key)
+        if rspec["target_node"] not in known_nodes:
+            route_actions.append(
+                {
+                    "symbol": "!",
+                    "action": "missing_node",
+                    "route": rspec,
+                    "detail": f"{rspec['proto'].upper()}:{rspec['listen_port']} targets missing node '{rspec['target_node']}'",
+                }
+            )
+        elif existing is None:
+            route_actions.append(
+                {
+                    "symbol": "+",
+                    "action": "expose",
+                    "route": rspec,
+                    "detail": f"Expose {rspec['proto'].upper()}:{rspec['listen_port']} -> {rspec['target_node']}:{rspec['target_port']}",
+                }
+            )
+        elif existing.target_node != rspec["target_node"] or int(existing.target_port) != int(rspec["target_port"]):
+            route_actions.append(
+                {
+                    "symbol": "~",
+                    "action": "update",
+                    "route": rspec,
+                    "detail": f"Re-point {rspec['proto'].upper()}:{rspec['listen_port']} -> {rspec['target_node']}:{rspec['target_port']}",
+                }
+            )
+        else:
+            route_actions.append(
+                {
+                    "symbol": "=",
+                    "action": "in_sync",
+                    "route": rspec,
+                    "detail": f"In sync {rspec['proto'].upper()}:{rspec['listen_port']}",
+                }
+            )
+
+    counts = {
+        "deploy": sum(1 for a in app_actions if a["action"] == "deploy"),
+        "update": sum(1 for a in app_actions if a["action"] == "update") + sum(1 for r in route_actions if r["action"] in {"expose", "update"}),
+        "in_sync": sum(1 for a in app_actions if a["action"] == "in_sync") + sum(1 for r in route_actions if r["action"] == "in_sync"),
+        "missing_node": sum(1 for a in app_actions if a["action"] == "missing_node") + sum(1 for r in route_actions if r["action"] == "missing_node"),
+    }
+    return {
+        "ok": True,
+        "apps": app_actions,
+        "ingress_routes": route_actions,
+        "counts": counts,
+        "in_sync": counts["deploy"] == 0 and counts["update"] == 0 and counts["missing_node"] == 0,
+    }
+
+
+def apply_cluster_stack(
+    controller: Any,
+    desired_raw: dict[str, Any],
+    *,
+    config_path: Path | None = None,
+    ingress_manager: Any | None = None,
+    save_config_fn: Callable[[], None] | None = None,
+    restore_latest_backup: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently deploy missing apps, reconcile Ingress routes, and optionally restore latest Vault snapshot."""
+    desired = validate_stack_document(desired_raw)
+    cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    plan = plan_cluster_stack(controller, desired, config_path=cfg_p)
+    if dry_run:
+        return {"ok": True, "dry_run": True, "plan": plan, "deployed": [], "exposed": [], "restored": None}
+
+    with controller.config_lock:
+        known_nodes = {n.id for n in controller.config.nodes}
+
+    spec_by_app = {s["app"]: s for s in desired["apps"]}
+    deployed: list[dict[str, Any]] = []
+    errors: list[str] = []
+    rebuilt_nodes: set[str] = set()
+
+    for act in plan["apps"]:
+        if act["action"] not in {"deploy", "missing_node"}:
+            continue
+        spec = spec_by_app[act["app"]]
+        target_n = spec["node"] if (spec["node"] and spec["node"] in known_nodes) else None
+        try:
+            res = controller.apps.deploy(
+                spec["app"],
+                target_node=target_n,
+                target_tier=spec["tier"],
+                env_overrides=spec["env"],
+                expose=spec["expose"],
+                ingress_manager=ingress_manager,
+                save_config_fn=save_config_fn,
+                config_path=cfg_p,
+            )
+            deployed.append(res)
+            if res.get("ok") and res.get("node_id"):
+                rebuilt_nodes.add(str(res["node_id"]))
+            elif not res.get("ok"):
+                errors.append(f"{spec['app']}: {res.get('error') or 'deploy failed'}")
+        except Exception as exc:
+            errors.append(f"{spec['app']}: {exc}")
+
+    exposed: list[dict[str, Any]] = []
+    if ingress_manager is not None:
+        for ract in plan["ingress_routes"]:
+            if ract["action"] not in {"expose", "update"}:
+                continue
+            rs = ract["route"]
+            if rs["target_node"] not in known_nodes:
+                continue
+            try:
+                rt = IngressRouteConfig(
+                    listen_port=int(rs["listen_port"]),
+                    target_node=rs["target_node"],
+                    target_port=int(rs["target_port"]),
+                    proto=rs["proto"],
+                    app_name=rs.get("app_name") or "",
+                )
+                exposed.append(
+                    ingress_manager.expose(
+                        rt,
+                        start_listener=True,
+                        save_fn=save_config_fn,
+                        replace_for_app=bool(rt.app_name),
+                    )
+                )
+            except Exception as exc:
+                errors.append(f"ingress {rs['proto']}:{rs['listen_port']}: {exc}")
+
+    restored_res: dict[str, Any] | None = None
+    if restore_latest_backup and rebuilt_nodes:
+        snaps = controller.apps.list_backups(config_path=cfg_p)
+        if snaps:
+            newest_id = str(snaps[0].get("snapshot_id") or "")
+            if newest_id:
+                try:
+                    restored_res = controller.apps.restore_backup(
+                        newest_id,
+                        source="auto",
+                        restore_master=False,
+                        restore_workers=True,
+                        node_ids=sorted(rebuilt_nodes),
+                        config_path=cfg_p,
+                    )
+                except Exception as exc:
+                    errors.append(f"restore {newest_id}: {exc}")
+
+    return {
+        "ok": len(errors) == 0,
+        "dry_run": False,
+        "plan": plan,
+        "deployed": deployed,
+        "exposed": exposed,
+        "restored": restored_res,
+        "errors": errors,
+    }
+
+
+def write_stack_file(doc: dict[str, Any], out_path: Path) -> Path:
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return dest

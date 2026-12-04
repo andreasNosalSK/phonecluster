@@ -366,6 +366,22 @@ class UsbFreezeWatchdog:
             )
         except OSError as exc:
             LOG.warning("Failed persisting usb_watchdog_events.json: %s", exc)
+        alerts_mgr = getattr(self.controller, "alerts", None)
+        act = str(event.get("action") or "")
+        if alerts_mgr is not None and act and act not in {"deferred_update_lock", "healthy_or_below_threshold", "cooldown_active"}:
+            nid = str(event.get("node_id") or "")
+            sev = "critical" if act in {"rate_limited_hourly", "device_absent"} or not event.get("ok", True) else "warning"
+            try:
+                alerts_mgr.dispatch(
+                    f"usb_watchdog:{nid}:{act}",
+                    f"USB Watchdog ({act}) on {nid or 'node'}",
+                    str(event.get("detail") or act),
+                    severity=sev,
+                    node_id=nid,
+                    metadata={"action": act, "stage": event.get("stage")},
+                )
+            except Exception:
+                pass
         return entry
 
     def _wd_cfg(self) -> UsbWatchdogConfig:

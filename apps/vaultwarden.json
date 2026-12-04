@@ -1,0 +1,36 @@
+{
+  "name": "vaultwarden",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["vaultwarden", "bitwarden", "passwords", "security", "homelab"],
+  "hardware_notes": "Lightweight Rust Bitwarden-compatible server (~60 MB RAM). Browser Web Crypto API requires HTTPS reverse proxy or WireGuard/Tailscale HTTPS.",
+  "description": "Vaultwarden Self-Hosted Bitwarden-Compatible Password Manager (8222/tcp, Rust ARM64, signups disabled by default)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "vaultwarden",
+  "ports": [
+    { "proto": "tcp", "internal": 80, "expose": 8222 }
+  ],
+  "healthcheck": { "tcp": 80, "interval_sec": 30 },
+  "env_defaults": {
+    "SIGNUPS_ALLOWED": "false",
+    "WEBSOCKET_ENABLED": "false",
+    "ROCKET_PORT": "80"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "vaultwarden/server:latest",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [{ "subpath": "data", "container": "/data" }],
+      "env": {}
+    }
+  }
+}

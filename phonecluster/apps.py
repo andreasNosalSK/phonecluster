@@ -178,7 +178,10 @@ def validate_profile(raw: Any) -> dict[str, Any]:
                 if isinstance(raw_tier, bool) or not isinstance(raw_tier, int) or raw_tier not in {1, 2, 3}:
                     raise ValueError(f"Stack services[{idx}].tier must be 1, 2, or 3")
                 tier_pin = int(raw_tier)
-            clean_svcs.append({"app": app_ref, "env": env_ov, "node": node_pin, "tier": tier_pin})
+            clean_step: dict[str, Any] = {"app": app_ref, "env": env_ov, "node": node_pin, "tier": tier_pin}
+            if item.get("ports") is not None:
+                clean_step["ports"] = validate_ports_spec(item.get("ports"))
+            clean_svcs.append(clean_step)
         return {
             "name": name,
             "type": "stack",
@@ -577,11 +580,12 @@ def select_node_for_app(
     *,
     target_node: str | None = None,
     target_tier: int | None = None,
+    exclude_nodes: set[str] | None = None,
 ) -> tuple[Any, str, str]:
     """Select the optimal `(NodeSnapshot, adapter_name, placement_reason)` for deploying `profile`.
 
     Considers:
-    - Quarantine & thermal gate status
+    - Quarantine, cordon & thermal gate status
     - Matching tier adapter (`tier3_docker`, `tier2_debian`, `tier1_termux`)
     - Available RAM after subtracting already-reserved managed services (`mem_available_mb - ram_reserved_mb >= min_ram_mb`)
     - `preferred_tiers` priority, thermal headroom, free RAM headroom, and low CPU load
@@ -590,6 +594,7 @@ def select_node_for_app(
     pref_tiers = list(profile.get("preferred_tiers") or [3, 2, 1])
     min_ram = int(profile.get("min_ram_mb") or 0)
     quarantined = set(config.gateway.quarantined_nodes)
+    excluded = set(exclude_nodes or set())
 
     scored: list[tuple[tuple[int, float, float, float], Any, str, str]] = []
     rejections: list[str] = []
@@ -598,11 +603,17 @@ def select_node_for_app(
         node: NodeConfig = snap.node
         if target_node and node.id != target_node:
             continue
+        if node.id in excluded:
+            rejections.append(f"{node.id}: excluded")
+            continue
         if not snap.online:
             rejections.append(f"{node.id}: offline")
             continue
         if node.id in quarantined:
             rejections.append(f"{node.id}: quarantined")
+            continue
+        if getattr(node, "cordoned", False):
+            rejections.append(f"{node.id}: cordoned ({getattr(node, 'cordon_reason', '') or 'maintenance'})")
             continue
         h = snap.health if isinstance(snap.health, dict) else {}
         if h.get("overheated"):
@@ -676,9 +687,76 @@ class AppManager:
         controller: Any,
         *,
         catalog: AppCatalog | None = None,
+        repo_root: Path | None = None,
     ) -> None:
         self.controller = controller
         self.catalog = catalog or AppCatalog()
+        self.repo_root = (repo_root if repo_root is not None else Path(__file__).resolve().parent.parent).resolve()
+
+    @staticmethod
+    def _apps_state_path(config_path: Path | str | None = None) -> Path:
+        from .config import DEFAULT_CONFIG_PATH
+
+        cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+        return cfg_p.parent / "apps_state.json"
+
+    def load_apps_state(self, *, config_path: Path | str | None = None) -> dict[str, dict[str, Any]]:
+        """Load Master-side non-secret deployed apps state from `config/apps_state.json`."""
+        p = self._apps_state_path(config_path)
+        if not p.is_file() or p.is_symlink():
+            return {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                apps_obj = raw.get("apps") if isinstance(raw.get("apps"), dict) else raw
+                return {str(k): dict(v) for k, v in apps_obj.items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_apps_state(self, apps_map: dict[str, dict[str, Any]], *, config_path: Path | str | None = None) -> None:
+        from .state_vault import _atomic_write_bytes
+
+        p = self._apps_state_path(config_path)
+        payload = {"schema_version": 1, "apps": apps_map}
+        try:
+            _atomic_write_bytes(p, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
+        except OSError as exc:
+            LOG.debug("Could not persist apps_state.json at %s: %s", p, exc)
+
+    def _record_app_state(
+        self,
+        app_name: str,
+        *,
+        node_id: str,
+        adapter: str,
+        tier: int | None,
+        env_overrides: dict[str, str] | None,
+        expose: bool,
+        ports: list[dict[str, Any]] | None = None,
+        config_path: Path | str | None = None,
+    ) -> None:
+        from .stack_sync import sanitize_env_for_export
+        import time as _t
+
+        cur = self.load_apps_state(config_path=config_path)
+        cur[app_name] = {
+            "app": app_name,
+            "node_id": node_id,
+            "adapter": adapter,
+            "tier": tier,
+            "env": sanitize_env_for_export(env_overrides),
+            "expose": bool(expose),
+            "ports": list(ports or []),
+            "updated_at": int(_t.time()),
+        }
+        self._save_apps_state(cur, config_path=config_path)
+
+    def _remove_app_state(self, app_name: str, *, config_path: Path | str | None = None) -> None:
+        cur = self.load_apps_state(config_path=config_path)
+        if app_name in cur:
+            cur.pop(app_name, None)
+            self._save_apps_state(cur, config_path=config_path)
 
     def _worker_request(
         self,
@@ -824,15 +902,20 @@ class AppManager:
         target_node: str | None = None,
         target_tier: int | None = None,
         env_overrides: dict[str, str] | None = None,
+        ports_override: list[dict[str, Any]] | None = None,
+        exclude_nodes: set[str] | None = None,
         expose: bool = True,
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
         start_ingress_listener: bool = True,
+        config_path: Path | str | None = None,
         _stack_services: dict[str, str] | None = None,
         _visited_stacks: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure."""
         profile = self.catalog.get_profile(profile_name)
+        if ports_override is not None and profile["type"] == "app":
+            profile = {**profile, "ports": validate_ports_spec(ports_override)}
         clean_env_ov = validate_env_map(env_overrides)
 
         if profile["type"] == "stack":
@@ -852,10 +935,13 @@ class AppManager:
                     target_node=step.get("node") or target_node,
                     target_tier=step.get("tier") or target_tier,
                     env_overrides=merged_env,
+                    ports_override=step.get("ports"),
+                    exclude_nodes=exclude_nodes,
                     expose=expose,
                     ingress_manager=ingress_manager,
                     save_config_fn=save_config_fn,
                     start_ingress_listener=start_ingress_listener,
+                    config_path=config_path,
                     _stack_services=stack_services,
                     _visited_stacks=next_visited,
                 )
@@ -866,7 +952,7 @@ class AppManager:
                 # Record newly deployed service endpoint (using actual worker-facing port) for subsequent stack steps
                 try:
                     step_prof = self.catalog.get_profile(step["app"])
-                    ports = step_prof.get("ports") or []
+                    ports = step.get("ports") or step_prof.get("ports") or []
                     if ports and res.get("node_id"):
                         with self.controller.config_lock:
                             dep_node = self.controller.config.get_node(str(res["node_id"]))
@@ -891,6 +977,7 @@ class AppManager:
                 self.controller.config,
                 target_node=target_node,
                 target_tier=target_tier,
+                exclude_nodes=exclude_nodes,
             )
             node = snap.node
             # Include Gateway proxy env vars automatically when Network Guard is ON
@@ -966,6 +1053,19 @@ class AppManager:
                     )
                 except Exception as exc:
                     expose_warnings.append(f"Could not auto-expose {route.proto.upper()}:{route.listen_port}: {exc}")
+
+        eff_tier = 3 if adapter == "tier3_docker" else (2 if adapter == "tier2_debian" else 1)
+        if config_path is not None:
+            self._record_app_state(
+                profile["name"],
+                node_id=node.id,
+                adapter=adapter,
+                tier=eff_tier,
+                env_overrides=clean_env_ov,
+                expose=expose,
+                ports=profile.get("ports"),
+                config_path=config_path,
+            )
 
         result = {
             "ok": True,
@@ -1066,6 +1166,7 @@ class AppManager:
         purge_data: bool = False,
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
+        config_path: Path | str | None = None,
     ) -> dict[str, Any]:
         clean_name = validate_app_name(app_name)
         node = self._find_service_node(clean_name, node_id=node_id)
@@ -1078,12 +1179,139 @@ class AppManager:
         )
         if code != 200 or not resp.get("ok"):
             return {"ok": False, "node_id": node.id, "name": clean_name, "error": resp.get("error") or f"HTTP {code}"}
-        if action == "remove" and ingress_manager is not None:
-            try:
-                ingress_manager.unexpose_for_app(clean_name, save_fn=save_config_fn)
-            except Exception as exc:
-                LOG.warning("Failed cleaning up ingress routes for removed app '%s': %s", clean_name, exc)
+        if action == "remove":
+            if ingress_manager is not None:
+                try:
+                    ingress_manager.unexpose_for_app(clean_name, save_fn=save_config_fn)
+                except Exception as exc:
+                    LOG.warning("Failed cleaning up ingress routes for removed app '%s': %s", clean_name, exc)
+            if config_path is not None:
+                self._remove_app_state(clean_name, config_path=config_path)
         return {"ok": True, "node_id": node.id, "name": clean_name, **resp}
+
+    def move_app(
+        self,
+        app_name: str,
+        *,
+        from_node: str | None = None,
+        target_node: str | None = None,
+        target_tier: int | None = None,
+        dry_run: bool = False,
+        purge_source: bool = False,
+        config_path: Path | str | None = None,
+        ingress_manager: Any | None = None,
+        save_config_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Migrate a managed app to another eligible uncordoned node cleanly (deploy new -> re-point Ingress -> stop old)."""
+        clean_name = validate_app_name(app_name)
+        profile = self.catalog.get_profile(clean_name)
+        if profile["type"] != "app":
+            raise ValueError(f"'{clean_name}' is a stack; move individual apps instead")
+
+        src_id = from_node
+        state_map = self.load_apps_state(config_path=config_path)
+        rec = state_map.get(clean_name) or {}
+        if not src_id:
+            if rec.get("node_id"):
+                src_id = str(rec["node_id"])
+            else:
+                src_node_obj = self._find_service_node(clean_name)
+                src_id = src_node_obj.id
+
+        if target_node and target_node == src_id:
+            raise ValueError(f"App '{clean_name}' is already on node '{src_id}'")
+
+        # Select best destination node excluding `src_id` (and skipping cordoned/quarantined/hot nodes)
+        snapshots = self.controller.poll_health()
+        with self.controller.config_lock:
+            dest_snap, dest_adapter, reason = select_node_for_app(
+                profile,
+                snapshots,
+                self.controller.config,
+                target_node=target_node,
+                target_tier=target_tier,
+                exclude_nodes={src_id},
+            )
+        dest_id = dest_snap.node.id
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "app": clean_name,
+                "from_node": src_id,
+                "to_node": dest_id,
+                "adapter": dest_adapter,
+                "placement_reason": reason,
+            }
+
+        saved_env = rec.get("env") if isinstance(rec.get("env"), dict) else {}
+        saved_expose = bool(rec.get("expose", True))
+        dep_res = self.deploy(
+            clean_name,
+            target_node=dest_id,
+            target_tier=target_tier,
+            env_overrides=saved_env,
+            exclude_nodes={src_id},
+            expose=saved_expose,
+            ingress_manager=ingress_manager,
+            save_config_fn=save_config_fn,
+            config_path=config_path,
+        )
+        if not dep_res.get("ok"):
+            return {
+                "ok": False,
+                "app": clean_name,
+                "from_node": src_id,
+                "to_node": dest_id,
+                "error": dep_res.get("error") or "destination deploy failed",
+            }
+
+        # Stop/remove old service instance on source node AFTER destination is live (keeps old data unless purge_source=True)
+        src_cleanup: dict[str, Any] = {"ok": True}
+        try:
+            src_cleanup = self.service_action(
+                clean_name,
+                "remove",
+                node_id=src_id,
+                purge_data=purge_source,
+                ingress_manager=None,  # Ingress already re-pointed to destination!
+                config_path=None,
+            )
+        except Exception as exc:
+            src_cleanup = {"ok": False, "error": str(exc)}
+
+        return {
+            "ok": True,
+            "app": clean_name,
+            "from_node": src_id,
+            "to_node": dest_id,
+            "adapter": dep_res.get("adapter"),
+            "placement_reason": reason,
+            "source_cleanup": src_cleanup,
+        }
+
+    def audit_containers(self) -> dict[str, Any]:
+        """Query `GET /services/audit` across all configured cluster nodes in parallel."""
+        with self.controller.config_lock:
+            nodes = list(self.controller.config.nodes)
+        if not nodes:
+            return {"nodes": [], "containers_checked": 0, "flagged_count": 0}
+
+        def _query(node: NodeConfig) -> dict[str, Any]:
+            code, data = self._worker_request(node, "GET", "/services/audit", timeout_sec=8.0)
+            if code != 200:
+                return {"node_id": node.id, "online": False, "containers_checked": 0, "flagged_count": 0, "containers": []}
+            return {"online": True, **data}
+
+        rows: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+            for r in pool.map(_query, nodes):
+                rows.append(r)
+        return {
+            "nodes": rows,
+            "containers_checked": sum(int(r.get("containers_checked") or 0) for r in rows),
+            "flagged_count": sum(int(r.get("flagged_count") or 0) for r in rows),
+        }
 
     def service_logs(
         self,

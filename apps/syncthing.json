@@ -1,0 +1,44 @@
+{
+  "name": "syncthing",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["syncthing", "sync", "backup", "p2p", "homelab"],
+  "hardware_notes": "Continuous encrypted peer-to-peer file sync across phones, laptops, and NAS (Web UI 8384/tcp, sync 22000/tcp+udp).",
+  "description": "Syncthing Continuous Peer-to-Peer Encrypted File Synchronization (8384/tcp UI, 22000/tcp+udp, 21027/udp)",
+  "arch": "arm64",
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "syncthing",
+  "ports": [
+    { "proto": "tcp", "internal": 8384, "expose": 8384 },
+    { "proto": "tcp", "internal": 22000, "expose": 22000 },
+    { "proto": "udp", "internal": 22000, "expose": 22000 },
+    { "proto": "udp", "internal": 21027, "expose": 21027 }
+  ],
+  "healthcheck": { "tcp": 8384, "interval_sec": 30 },
+  "env_defaults": {
+    "STGUIADDRESS": "0.0.0.0:8384"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "syncthing/syncthing:latest",
+      "network_mode": "bridge",
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "config", "container": "/var/syncthing/config" },
+        { "subpath": "sync", "container": "/var/syncthing/sync" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["syncthing"],
+      "workdir": "/srv/phonecluster/syncthing",
+      "start_cmd": "mkdir -p /srv/phonecluster/syncthing/config && exec syncthing serve --no-browser --home=/srv/phonecluster/syncthing/config --gui-address=0.0.0.0:8384"
+    }
+  }
+}
