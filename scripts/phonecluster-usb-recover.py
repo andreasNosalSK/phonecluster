@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Root-owned systemd socket-activated USB recovery helper (`/usr/local/libexec/phonecluster-usb-recover.py`).
+"""Root-owned systemd socket-activated USB recovery helper (`/opt/phonecluster/scripts/phonecluster-usb-recover.py`).
 
 Designed for zero-`sudo`, `NoNewPrivileges=yes` compatibility:
+- Imports PhoneCluster only from `--package-root` (default `/opt/phonecluster`, the `.deb` install).
+  When running as root it refuses a tree that any non-root user owns or can write, so the
+  unprivileged PhoneCluster account cannot turn its own checkout into root code execution.
 - Listens on `/run/phonecluster/usb-recover.sock` (`SocketMode=0660`, `SocketGroup=phonecluster`).
 - Verifies caller UID/GID via `SO_PEERCRED` before reading or executing anything.
 - Parses a single bounded JSON request (`<= 4096` bytes): `{node_id, serial, iface, stage, ...}`.
@@ -21,6 +24,7 @@ import json
 import os
 import re
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -28,9 +32,59 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+DEFAULT_PACKAGE_ROOT = Path("/opt/phonecluster")
+
+
+def package_root_from_argv(argv: list[str]) -> Path:
+    """Return `--package-root` from argv, else `/opt/phonecluster` when installed, else this checkout."""
+    for idx, arg in enumerate(argv):
+        if arg == "--package-root" and idx + 1 < len(argv):
+            return Path(argv[idx + 1])
+        if arg.startswith("--package-root="):
+            return Path(arg.split("=", 1)[1])
+    if (DEFAULT_PACKAGE_ROOT / "phonecluster" / "__init__.py").is_file():
+        return DEFAULT_PACKAGE_ROOT
+    return Path(__file__).resolve().parent.parent
+
+
+def assert_root_owned_tree(
+    package_root: Path,
+    *,
+    owner_uid: int = 0,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+) -> Path:
+    """Refuse to import code that anyone except `owner_uid` (root) could have modified.
+
+    Checks the package root, every ancestor directory, and everything under `phonecluster/`
+    (including `__pycache__`, whose bytecode Python would load in place of the sources).
+    """
+    root = Path(os.path.realpath(str(package_root)))
+    pkg = root / "phonecluster"
+    if not (pkg / "__init__.py").is_file():
+        raise RuntimeError(f"No PhoneCluster package under {root} (expected {pkg}/__init__.py)")
+    checked = [*reversed(root.parents), root, pkg, *sorted(pkg.rglob("*"))]
+    for path in checked:
+        st = stat_fn(str(path))
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"Refusing symlink in privileged import path: {path}")
+        if st.st_uid != owner_uid or (st.st_mode & 0o022):
+            raise RuntimeError(
+                f"Refusing to run as root with PhoneCluster code under {root}: {path} must be owned by uid "
+                f"{owner_uid} and not group/world-writable. Install a root-owned copy "
+                "(`sudo apt install ./dist/phonecluster_*_all.deb` from scripts/build_deb.sh) and pass --package-root."
+            )
+    return root
+
+
+PACKAGE_ROOT = package_root_from_argv(sys.argv[1:])
+if os.geteuid() == 0:
+    try:
+        PACKAGE_ROOT = assert_root_owned_tree(PACKAGE_ROOT)
+    except (OSError, RuntimeError) as _exc:
+        print(f"phonecluster-usb-recover: {_exc}", file=sys.stderr)
+        raise SystemExit(78) from None  # EX_CONFIG
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
 
 from phonecluster.config import load_config
 from phonecluster.usb_hardening import (
@@ -304,6 +358,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--socket", default="/run/phonecluster/usb-recover.sock", help="Unix socket path")
     parser.add_argument("--allowed-group", default="phonecluster", help="Unix group allowed via SO_PEERCRED")
     parser.add_argument("--allowed-uid", type=int, action="append", default=[], help="Extra allowed Unix UID")
+    parser.add_argument(
+        "--package-root",
+        default=str(PACKAGE_ROOT),
+        help="Root-owned PhoneCluster install to import from (read before startup; default /opt/phonecluster)",
+    )
     args = parser.parse_args(argv)
 
     cfg_path = Path(args.config).resolve()

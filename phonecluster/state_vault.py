@@ -55,7 +55,9 @@ _CODE_ALLOWLIST_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^phonecluster/[A-Za-z0-9_]+\.py$"),
     re.compile(r"^phonecluster_cli\.py$"),
     re.compile(r"^scripts/[A-Za-z0-9._-]+\.sh$"),
-    re.compile(r"^scripts/apps/[A-Za-z0-9._-]+\.(?:py|sh)$"),
+    re.compile(r"^scripts/apps/[A-Za-z0-9._-]+\.(?:py|sh|js)$"),
+    # Root USB recovery helper: shipped in the .deb so it runs from the root-owned /opt/phonecluster
+    re.compile(r"^scripts/phonecluster-usb-recover\.py$"),
     re.compile(r"^apps/[a-z0-9][a-z0-9_-]{0,47}\.json$"),
 )
 

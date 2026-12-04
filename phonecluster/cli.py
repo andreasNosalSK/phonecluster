@@ -1301,12 +1301,24 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(units, indent=2))
                 return 0
+            if getattr(args, "apply", False):
+                print(
+                    "# Note: install-helper only prints the units; it never installs root services itself.",
+                    file=sys.stderr,
+                )
             print(f"=== {units['socket_unit_path']} ===")
             print(units["socket_unit"])
             print(f"=== {units['service_unit_path']} ===")
             print(units["service_unit"])
-            print(f"# Copy scripts/phonecluster-usb-recover.py -> {units['helper_install_path']} (root:root 0755)")
-            print("# Then run: sudo systemctl daemon-reload && sudo systemctl enable --now phonecluster-usb-recover.socket")
+            print(
+                f"# 1. Install a root-owned copy of PhoneCluster in {units['package_root']} (the helper runs as root and\n"
+                "#    refuses code a non-root user can edit): bash scripts/build_deb.sh && "
+                "sudo apt install ./dist/phonecluster_*_all.deb\n"
+                f"#    The package includes the helper at {units['helper_install_path']}.\n"
+                "# 2. Save the two units above to the paths shown (root:root 0644), create the socket group if needed\n"
+                "#    (sudo groupadd --system phonecluster && sudo usermod -aG phonecluster \"$USER\"), then run:\n"
+                "#    sudo systemctl daemon-reload && sudo systemctl enable --now phonecluster-usb-recover.socket"
+            )
             return 0
 
         cfg = load_config(cfg_path)

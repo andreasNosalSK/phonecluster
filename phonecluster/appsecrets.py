@@ -33,7 +33,7 @@ SECRET_REF_RE = re.compile(r"^\{\{secret:([a-z0-9][a-z0-9._-]{0,63})\}\}$")
 # Publicly known defaults that older profiles (and copies of them in apps/custom/) shipped.
 LEGACY_DEFAULT_PASSWORDS = frozenset({"change-me-phonecluster"})
 APP_SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
-_USERNAME_KEY_RE = re.compile(r"(?:^|_)(?:USER|USERNAME)$")
+_USERNAME_KEY_RE = re.compile(r"(?:^|_)(?:USER|USERNAME|USER_NAME|SUPERUSER_NAME)$")
 
 MQTT_SECRET_LABEL = "mqtt"
 MQTT_USERNAME = "phonecluster"

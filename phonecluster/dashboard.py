@@ -8300,7 +8300,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.OK, {"kind": kind, "text": pol["rules_conf"], "warnings": pol.get("warnings", [])})
                     elif kind == "helper":
                         units = generate_socket_helper_units(
-                            config_path=str(self.server.config_path or DEFAULT_CONFIG_PATH),
+                            config_path=str(Path(self.server.config_path or DEFAULT_CONFIG_PATH).resolve()),
                         )
                         txt = (
                             f"# {units['socket_unit_path']}\n{units['socket_unit']}\n"

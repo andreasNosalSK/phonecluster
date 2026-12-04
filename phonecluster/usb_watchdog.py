@@ -242,16 +242,36 @@ def send_socket_recovery_request(
             pass
 
 
+_UNIT_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._@+/-]+$")
+
+
+def _unit_safe_path(raw: str, field: str) -> str:
+    """Absolute path with no whitespace/quotes/specifiers, safe to embed in a root systemd unit."""
+    path = str(raw or "").strip()
+    if not _UNIT_SAFE_PATH_RE.fullmatch(path) or ".." in path.split("/"):
+        raise ValueError(f"{field} must be an absolute path of letters, digits, '._@+-/' only (got {raw!r})")
+    return path
+
+
 def generate_socket_helper_units(
     *,
     config_path: str = "/etc/phonecluster/cluster.json",
-    helper_path: str = "/usr/local/libexec/phonecluster-usb-recover.py",
+    helper_path: str = "/opt/phonecluster/scripts/phonecluster-usb-recover.py",
+    package_root: str = "/opt/phonecluster",
     socket_path: str = "/run/phonecluster/usb-recover.sock",
     socket_group: str = "phonecluster",
 ) -> dict[str, str]:
-    """Generate systemd `.socket` + `.service` units for zero-`sudo` `NoNewPrivileges=yes` USB recovery."""
+    """Generate systemd `.socket` + `.service` units for zero-`sudo` `NoNewPrivileges=yes` USB recovery.
+
+    The root service runs `python3 -I` on the helper from a root-owned install (`package_root`,
+    e.g. the `.deb` in `/opt/phonecluster`); the helper refuses any tree a non-root user could edit.
+    """
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", socket_group):
         raise ValueError(f"Invalid SocketGroup name: {socket_group!r}")
+    config_path = _unit_safe_path(config_path, "config_path")
+    helper_path = _unit_safe_path(helper_path, "helper_path")
+    package_root = _unit_safe_path(package_root, "package_root")
+    socket_path = _unit_safe_path(socket_path, "socket_path")
     socket_unit = f"""[Unit]
 Description=PhoneCluster Privileged USB Recovery Socket (SO_PEERCRED Authenticated)
 
@@ -274,7 +294,7 @@ Requires=phonecluster-usb-recover.socket
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/bin/python3 {helper_path} --config {config_path} --socket {socket_path} --allowed-group {socket_group}
+ExecStart=/usr/bin/python3 -I {helper_path} --package-root {package_root} --config {config_path} --socket {socket_path} --allowed-group {socket_group}
 PrivateTmp=yes
 ProtectHome=read-only
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
@@ -285,6 +305,7 @@ UMask=0077
         "socket_unit_path": "/etc/systemd/system/phonecluster-usb-recover.socket",
         "service_unit_path": "/etc/systemd/system/phonecluster-usb-recover.service",
         "helper_install_path": helper_path,
+        "package_root": package_root,
         "socket_unit": socket_unit,
         "service_unit": service_unit,
     }

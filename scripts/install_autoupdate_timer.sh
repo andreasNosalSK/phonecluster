@@ -62,6 +62,18 @@ case "${SCHEDULE}" in
   *) echo "Error: --schedule must be hourly, daily, or weekly (got '${SCHEDULE}')" >&2; exit 2 ;;
 esac
 
+# These paths are written verbatim into systemd units (ExecStart=, ReadWritePaths=): keep them to
+# absolute paths without whitespace, quotes or specifier characters.
+for _pair in "--repo-dir:${REPO_ROOT}" "--config:${CONFIG_PATH}" "--backup-dir:${BACKUP_DIR}"; do
+  _name="${_pair%%:*}"
+  _value="${_pair#*:}"
+  [[ "${_name}" == "--backup-dir" && -z "${_value}" ]] && continue
+  if [[ ! "${_value}" =~ ^/[A-Za-z0-9._@+/-]+$ || "/${_value}/" == *"/../"* ]]; then
+    echo "Error: ${_name} must be an absolute path of letters, digits and ._@+-/ only (got '${_value}')." >&2
+    exit 2
+  fi
+done
+
 if [[ "${MODE}" == "system" ]]; then
   if [[ -z "${USER_ACCOUNT}" ]]; then
     echo "Error: --system mode requires a non-root --user-account <username>" >&2
@@ -207,6 +219,10 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user enable --now "${TIMER_NAME}"
   fi
   echo "Installed and enabled ${TIMER_NAME} (${MODE} mode, schedule=${SCHEDULE})."
+  if [[ "${MODE}" == "user" ]] && command -v loginctl >/dev/null 2>&1 \
+    && [[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" != "yes" ]]; then
+    echo "Note: user timers stop when you log out. On a headless Master run: loginctl enable-linger $(id -un)"
+  fi
 else
   echo "Wrote ${UNIT_DIR}/${SERVICE_NAME} and ${UNIT_DIR}/${TIMER_NAME} (systemctl not found; enable manually)."
 fi

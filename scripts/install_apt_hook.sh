@@ -72,6 +72,17 @@ if [[ -z "${CONFIG_PATH}" ]]; then
   CONFIG_PATH="${REPO_ROOT}/config/cluster.json"
 fi
 
+# Both paths are written verbatim into a hook that runs as root on every dpkg call: keep them to
+# absolute paths without whitespace, quotes or shell metacharacters.
+for _pair in "--repo-dir:${REPO_ROOT}" "--config:${CONFIG_PATH}"; do
+  _name="${_pair%%:*}"
+  _value="${_pair#*:}"
+  if [[ ! "${_value}" =~ ^/[A-Za-z0-9._@+/-]+$ || "/${_value}/" == *"/../"* ]]; then
+    echo "Error: ${_name} must be an absolute path of letters, digits and ._@+-/ only (got '${_value}')." >&2
+    exit 2
+  fi
+done
+
 TARGET_HOME="$(getent passwd "${USER_ACCOUNT}" 2>/dev/null | cut -d: -f6 || true)"
 [[ -n "${TARGET_HOME}" ]] || TARGET_HOME="/home/${USER_ACCOUNT}"
 

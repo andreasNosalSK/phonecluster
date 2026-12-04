@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "mechatronics",
   "tags": ["nodered", "plc", "modbus", "mqtt", "automation"],
-  "hardware_notes": "Runs on Tier 3 Snap Docker (Snap-safe `/data` mount) or Tier 2 Debian; exposes Flow Editor on 1880/tcp. Receives authenticated MQTT & Tuya Bridge env vars (`pc apps credentials nodered-plc-lab`); import starter flows from `examples/nodered/mechatronics_plc_and_printlab_flows.json`.",
+  "hardware_notes": "Runs on Tier 3 Snap Docker (Snap-safe `/data` mount) or Tier 2 Debian; exposes Flow Editor on 1880/tcp behind a generated login. Receives authenticated MQTT & Tuya Bridge env vars (`pc apps credentials nodered-plc-lab`); import starter flows from `examples/nodered/mechatronics_plc_and_printlab_flows.json`.",
   "description": "Node-RED Visual PLC, MQTT & Industrial Automation Lab (1880/tcp)",
   "arch": "arm64",
   "min_ram_mb": 384,
@@ -23,20 +23,25 @@
     "MQTT_PORT": "1883",
     "MQTT_USERNAME": "phonecluster",
     "MQTT_PASSWORD": "{{secret:mqtt}}",
-    "TUYA_BRIDGE_TOKEN": "{{secret:tuya-bridge}}"
+    "TUYA_BRIDGE_TOKEN": "{{secret:tuya-bridge}}",
+    "NODE_RED_USERNAME": "phonecluster",
+    "NODE_RED_PASSWORD": "{{secret:nodered-plc-lab}}"
   },
   "adapters": {
     "tier3_docker": {
       "image": "nodered/node-red:latest",
       "network_mode": "bridge",
+      "install_script": "scripts/apps/nodered_settings.js",
       "mounts": [{ "subpath": "data", "container": "/data" }],
+      "command": ["--settings", "/data/nodered_settings.js"],
       "env": {}
     },
     "tier2_debian": {
       "apt": ["nodejs", "npm"],
       "install_cmd": "npm install -g --unsafe-perm node-red",
+      "install_script": "scripts/apps/nodered_settings.js",
       "workdir": "/srv/phonecluster/nodered-plc-lab",
-      "start_cmd": "node-red -u /srv/phonecluster/nodered-plc-lab/data -p 1880"
+      "start_cmd": "node-red -u /srv/phonecluster/nodered-plc-lab/data -p 1880 --settings /srv/phonecluster/nodered-plc-lab/nodered_settings.js"
     }
   }
 }

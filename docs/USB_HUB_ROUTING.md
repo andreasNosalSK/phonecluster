@@ -250,18 +250,27 @@ USB gadgets on older phones can occasionally wedge after days of uptime. PhoneCl
 # Inspect live USB driver/cable telemetry and watchdog status:
 pc usb-hub watchdog status
 
-# Preview systemd socket-activated privileged helper units:
-pc usb-hub watchdog install-helper --dry-run
+# Print the systemd socket-activated privileged helper units and install steps:
+pc usb-hub watchdog install-helper
 
-# Install /etc/systemd/system/phonecluster-usb-recover.{socket,service}:
-sudo pc usb-hub watchdog install-helper --apply
+# The helper runs as root, so it only imports a root-owned PhoneCluster install
+# (default /opt/phonecluster, which also contains the helper script):
+bash scripts/build_deb.sh
+sudo apt install ./dist/phonecluster_*_all.deb
+sudo groupadd --system phonecluster && sudo usermod -aG phonecluster "$USER"
+# Save the two printed units under /etc/systemd/system/ (root:root 0644), then:
+sudo systemctl daemon-reload && sudo systemctl enable --now phonecluster-usb-recover.socket
+```
 
-# Enable opt-in watchdog policy (or configure via Tab 5 → Section 7 with --require-auth):
-pc usb-hub watchdog config --enable --fail-threshold 4 --cooldown 300 --max-resets-per-hour 3
+Turn the opt-in watchdog on in **Tab 5 → Section 7** (needs `pc dashboard --require-auth`), or set it in the Master's `cluster.json` and restart the dashboard:
+
+```json
+"usb_watchdog": {"enabled": true, "usb_fail_threshold": 4, "cooldown_sec": 300, "max_resets_per_hour": 3, "allow_uhubctl": false}
 ```
 **Safety & Privilege-Separation Guarantees:**
 - **Update Lock Deferral:** Automatically pauses all recovery while `.phonecluster/update.lock` is held by `pc auto-update`, rollback, or Profile Vault backup/restore.
 - **Unplugged Detection (`device_absent`):** Checks `/sys/bus/usb/devices/` first; if a phone's USB serial is physically absent, logs `device_absent` and never attempts blind resets.
+- **Root helper runs only root-owned code:** The service starts `python3 -I` on the helper with `--package-root /opt/phonecluster`, and the helper refuses to start as root if that tree (or any parent directory, or `__pycache__`) is owned or writable by a non-root user. The PhoneCluster account therefore cannot turn its own checkout into root code execution.
 - **Zero `sudo` (`SO_PEERCRED`):** The unprivileged Master connects to `/run/phonecluster/usb-recover.sock` (`SocketMode=0660`, `SocketGroup=phonecluster`). `scripts/phonecluster-usb-recover.py` inspects the kernel-verified peer UID/GID via `SO_PEERCRED`, enforces a `4096`-byte JSON cap, and **re-validates `{node_id, serial}` against `cluster.json`** before running any whitelisted action (`shell=False`).
 - **Mode-Aware 3-Stage Escalation:**
   - *Stage 1:* `adb` nodes run `adb reconnect` + forward/reverse tunnel re-apply; Layer-3 `/30` nodes attempt pinned-TLS Wi-Fi `POST /usb/reconcile-ip` (Dual-Plane) or bounce `pcusb<idx>` via `ip link` + `/30` re-apply.
