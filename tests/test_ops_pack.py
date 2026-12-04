@@ -807,12 +807,13 @@ class CatalogHardeningCliAndDashboardTests(unittest.TestCase):
             self.assertFalse(json.loads(out)["cordoned"])
 
             stack_file = Path(td) / "cluster-stack.json"
-            rc, _ = _run_cli(["stack", "export", "-o", str(stack_file)])
-            self.assertEqual(rc, 0)
-            self.assertTrue(stack_file.is_file())
-            rc, out = _run_cli(["stack", "plan", "-f", str(stack_file), "--json"])
-            self.assertEqual(rc, 0)
-            self.assertTrue(json.loads(out)["in_sync"])
+            with mock.patch("phonecluster.apps.AppManager.list_deployed", return_value=[]):
+                rc, _ = _run_cli(["stack", "export", "-o", str(stack_file)])
+                self.assertEqual(rc, 0)
+                self.assertTrue(stack_file.is_file())
+                rc, out = _run_cli(["stack", "plan", "-f", str(stack_file), "--json"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(json.loads(out)["in_sync"])
 
             rc, out = _run_cli(["net-config", "mikrotik", "--json"])
             self.assertEqual(rc, 0)
@@ -870,13 +871,14 @@ class CatalogHardeningCliAndDashboardTests(unittest.TestCase):
                     self.assertEqual(ctx.exception.code, 403)
                     ctx.exception.close()
 
-                # Read-only GET endpoints succeed with Bearer token
-                for get_ep in ("/api/alerts", "/api/stack/export", "/api/stack/plan"):
-                    req = urllib.request.Request(base + get_ep, headers={"Authorization": f"Bearer {cfg_off.auth_token}"})
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        self.assertEqual(resp.status, 200)
-                        data = json.loads(resp.read().decode("utf-8"))
-                        self.assertIsInstance(data, dict)
+                # Read-only GET endpoints succeed with Bearer token (mock list_deployed to avoid outbound RFC1918 timeout in CI)
+                with mock.patch.object(ctrl_off.apps, "list_deployed", return_value=[]):
+                    for get_ep in ("/api/alerts", "/api/stack/export", "/api/stack/plan"):
+                        req = urllib.request.Request(base + get_ep, headers={"Authorization": f"Bearer {cfg_off.auth_token}"})
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            data = json.loads(resp.read().decode("utf-8"))
+                            self.assertIsInstance(data, dict)
 
                 # Enable require-auth -> mutating endpoints succeed
                 with ctrl_off.config_lock:
