@@ -231,6 +231,15 @@ for script in install.sh scripts/*.sh; do bash -n "$script" || exit 1; done
 for script in scripts/apps/*.sh; do sh -n "$script" || exit 1; done
 ```
 
+Real-container checks are opt-in because they pull images. They deploy catalog apps through the worker's own code, with Docker or rootless Podman, and check that each app starts, writes its data folder, accepts its generated login and refuses default logins and open setup pages. CI runs them on an ARM64 runner for pull requests that change apps, and weekly for all of them. [`tests/container_apps.py`](tests/container_apps.py) lists the options and the checks for each app.
+
+```bash
+PHONECLUSTER_CONTAINER_TESTS=1 python3 -m unittest discover -s tests -p test_container_apps.py -v
+PHONECLUSTER_CONTAINER_TESTS=1 PHONECLUSTER_CONTAINER_APPS=filebrowser,navidrome PHONECLUSTER_CONTAINER_TIERS=3,2 \
+  python3 -m unittest discover -s tests -p test_container_apps.py -v
+python3 tests/container_apps.py run vaultwarden
+```
+
 ### Repository Description & Suggested GitHub Topics
 
 - **Short Description (for GitHub About):** `Zero-dependency Master-Worker orchestrator turning spare Android, Debian, and Ubuntu Touch phones into a thermally safe, pinned-TLS local compute & self-hosted app cluster.`

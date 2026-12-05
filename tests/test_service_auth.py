@@ -1012,8 +1012,11 @@ class TestHardenedThirdPartyProfiles(unittest.TestCase):
             self.assertEqual(ad["mounts"][0]["container"], first_mount, name)
             self.assertEqual(ad["command"], command, name)
             self.assertTrue((EDGE_DIR / script).is_file(), script)
-        runner = validate_profile(json.loads((APPS_DIR / "forgejo-runner.json").read_text(encoding="utf-8")))
-        self.assertTrue(runner["adapters"]["tier3_docker"]["run_as_worker_user"])
+        # Both images drop to their own uid 1000, which cannot write the worker's data folder (seen in a real
+        # container: Syncthing stopped at "save cert: ... permission denied"), so they run as the worker instead.
+        for name in ("forgejo-runner", "syncthing"):
+            prof = validate_profile(json.loads((APPS_DIR / f"{name}.json").read_text(encoding="utf-8")))
+            self.assertTrue(prof["adapters"]["tier3_docker"]["run_as_worker_user"], name)
         for name, secret_key in (("adguard-home", "ADGUARD_ADMIN_PASSWORD"), ("filebrowser", "FILEBROWSER_ADMIN_PASSWORD")):
             self.assertEqual(self._env(name)[secret_key], f"{{{{secret:{name}}}}}")
         memos = validate_profile(json.loads((APPS_DIR / "memos-notes.json").read_text(encoding="utf-8")))

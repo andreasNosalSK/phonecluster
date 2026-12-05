@@ -33,6 +33,7 @@
       "install_script": "scripts/apps/syncthing_start.sh",
       "command": ["/bin/sh", "/var/syncthing/config/syncthing_start.sh", "/var/syncthing/config"],
       "no_new_privileges": true,
+      "run_as_worker_user": true,
       "pids_limit": 256,
       "mounts": [
         { "subpath": "config", "container": "/var/syncthing/config" },
