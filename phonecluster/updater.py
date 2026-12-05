@@ -86,9 +86,15 @@ def _warn(message: str) -> None:
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     env = dict(os.environ, LC_ALL="C", GIT_TERMINAL_PROMPT="0")
+    hardened_flags = (
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "protocol.ext.allow=never",
+        "-c", "transfer.fsckObjects=true",
+    )
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo), *args],
+            ["git", *hardened_flags, "-C", str(repo), *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
@@ -165,15 +171,19 @@ def _select_commit(repo: Path, ref: str) -> Target:
             f"unknown PhoneCluster commit '{ref}': no commit has that id"
             " (a ref of 7 to 64 hex digits always names a commit)."
         )
-    for other in (f"refs/tags/{ref}", f"refs/remotes/{REMOTE}/{ref}"):
-        other_commit = _commit_of(repo, other)
-        if other_commit and other_commit != commit:
-            raise UpdateError(
-                f"'{ref}' is commit {commit[:12]}, but {other} points to {other_commit[:12]};"
-                " refusing the ambiguous ref.\n"
-                "  A tag or branch named like a commit id could redirect a pinned install."
-                " Ask the maintainer why it exists."
-            )
+    checked_names = [ref]
+    if ref.lower() != ref:
+        checked_names.append(ref.lower())
+    for cand in checked_names:
+        for other in (f"refs/tags/{cand}", f"refs/remotes/{REMOTE}/{cand}"):
+            other_commit = _commit_of(repo, other)
+            if other_commit and other_commit != commit:
+                raise UpdateError(
+                    f"'{ref}' is commit {commit[:12]}, but {other} points to {other_commit[:12]};"
+                    " refusing the ambiguous ref.\n"
+                    "  A tag or branch named like a commit id could redirect a pinned install."
+                    " Ask the maintainer why it exists."
+                )
     return Target(ref, "commit", commit, explicit=True)
 
 
@@ -204,6 +214,11 @@ def select_target(repo: Path, ref: str | None = None) -> Target:
     return Target(FALLBACK_BRANCH, "branch", commit, explicit=False)
 
 
+def _commit_has_signature(repo: Path, commit: str) -> bool:
+    header = _git(repo, "cat-file", "commit", commit).stdout.split("\n\n", 1)[0]
+    return any(line.startswith(("gpgsig ", "gpgsig-sha256 ")) for line in header.splitlines())
+
+
 def is_signed(repo: Path, target: Target) -> bool:
     """Whether the tag object (for tags) or the commit (otherwise) carries a signature."""
     if target.kind == "tag":
@@ -211,22 +226,21 @@ def is_signed(repo: Path, target: Target) -> bool:
         if _git(repo, "cat-file", "-t", ref).stdout.strip() != "tag":
             return False  # lightweight tags cannot be signed
         return bool(_SIGNATURE_RE.search(_git(repo, "cat-file", "tag", ref).stdout))
-    header = _git(repo, "cat-file", "commit", target.commit).stdout.split("\n\n", 1)[0]
-    return any(line.startswith(("gpgsig ", "gpgsig-sha256 ")) for line in header.splitlines())
+    return _commit_has_signature(repo, target.commit)
 
 
-def _verify_signature(repo: Path, target: Target) -> None:
-    if target.kind == "tag":
-        proc = _git(repo, "tag", "-v", target.name, check=False)
+def _verify_signature(repo: Path, target: Target, *, verify_commit_only: bool = False) -> None:
+    if target.kind == "tag" and not verify_commit_only:
+        proc = _git(repo, "-c", "gpg.minTrustLevel=fully", "tag", "-v", target.name, check=False)
     else:
-        proc = _git(repo, "verify-commit", target.commit, check=False)
+        proc = _git(repo, "-c", "gpg.minTrustLevel=fully", "verify-commit", target.commit, check=False)
     if proc.stderr.strip():
         print(_indented(proc.stderr))
     if proc.returncode != 0:
         raise UpdateError(
             f"the signature on {target.name} could not be verified against a trusted key; refusing to switch.\n"
-            "  Import the maintainer's key (gpg --import KEYFILE, or set gpg.ssh.allowedSignersFile"
-            " for SSH signatures) and retry."
+            "  Import the maintainer's key (gpg --import KEYFILE with full/ultimate trust, or set"
+            " gpg.ssh.allowedSignersFile for SSH signatures) and retry."
         )
 
 
@@ -284,16 +298,21 @@ def update_checkout(
             f"{target.name} is not signed, and signed releases are required"
             " (--require-signed / PHONECLUSTER_REQUIRE_SIGNED)."
         )
+    elif target.kind == "tag" and _commit_has_signature(repo, target.commit):
+        print(f"Verifying the commit signature referenced by unsigned tag {target.name}...")
+        _verify_signature(repo, target, verify_commit_only=True)
 
     quoted_repo = shlex.quote(str(repo))
     if head == target.commit:
         print(f"Already at {target.name} ({head[:12]}).")
         if not dry_run:
+            if _git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+                raise UpdateError(f"{repo} has local changes to tracked files; commit or stash them first.")
             _git(repo, "checkout", "--quiet", "--detach", head)
         return target
     if _is_ancestor(repo, head, target.commit):
         _print_incoming(repo, head, target.commit)
-    elif signed:
+    elif signed and target.explicit:
         print(f"Note: {target.name} is not a fast-forward of {head[:12]}; switching because its signature verified.")
         _print_incoming(repo, head, target.commit)
     elif not target.explicit and _is_ancestor(repo, target.commit, head):

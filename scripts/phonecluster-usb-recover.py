@@ -22,6 +22,7 @@ import grp
 import ipaddress
 import json
 import os
+import pwd
 import re
 import socket
 import stat
@@ -58,11 +59,19 @@ def assert_root_owned_tree(
     Checks the package root, every ancestor directory, and everything under `phonecluster/`
     (including `__pycache__`, whose bytecode Python would load in place of the sources).
     """
-    root = Path(os.path.realpath(str(package_root)))
+    raw_p = Path(package_root)
+    try:
+        raw_st = stat_fn(str(raw_p))
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"No PhoneCluster package under {raw_p} (path does not exist)") from exc
+    if stat.S_ISLNK(raw_st.st_mode):
+        raise RuntimeError(f"Refusing symlink in privileged import path: {raw_p}")
+    root = Path(os.path.realpath(str(raw_p)))
     pkg = root / "phonecluster"
     if not (pkg / "__init__.py").is_file():
         raise RuntimeError(f"No PhoneCluster package under {root} (expected {pkg}/__init__.py)")
-    checked = [*reversed(root.parents), root, pkg, *sorted(pkg.rglob("*"))]
+    top_entries = [p for p in sorted(root.iterdir()) if p != pkg and (p.is_file() or p.is_symlink())]
+    checked = [*reversed(root.parents), root, *top_entries, pkg, *sorted(pkg.rglob("*"))]
     for path in checked:
         st = stat_fn(str(path))
         if stat.S_ISLNK(st.st_mode):
@@ -88,8 +97,10 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from phonecluster.config import load_config
 from phonecluster.usb_hardening import (
+    HOST_ETH_USB_DRIVERS,
     SYS_BUS_USB_DIR,
     VALID_PCUSB_IFACE_RE,
+    _mounted_usb_storage_mountpoints,
     find_usb_device_by_serial,
     node_pinned_iface,
     node_usb_mode,
@@ -106,26 +117,64 @@ CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 def get_peer_credentials(conn: socket.socket) -> tuple[int, int, int]:
     """Return `(pid, uid, gid)` of the Unix domain socket peer via `SO_PEERCRED`."""
-    raw = conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"))
-    pid, uid, gid = struct.unpack("3i", raw)
+    raw = conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("iII"))
+    pid, uid, gid = struct.unpack("iII", raw)
     return int(pid), int(uid), int(gid)
+
+
+def _peer_supplementary_gids(pid: int, uid: int, primary_gid: int) -> set[int]:
+    """Resolve supplementary GIDs for a peer process (via `/proc/<pid>/status` and `os.getgrouplist`)."""
+    gids: set[int] = {int(primary_gid)}
+    if pid > 0:
+        try:
+            for line in Path(f"/proc/{int(pid)}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("Groups:"):
+                    for tok in line.split(":", 1)[1].split():
+                        if tok.isdigit():
+                            gids.add(int(tok))
+                    break
+        except OSError:
+            pass
+    try:
+        pw = pwd.getpwuid(int(uid))
+        if hasattr(os, "getgrouplist"):
+            for g in os.getgrouplist(pw.pw_name, int(primary_gid)):
+                gids.add(int(g))
+        else:
+            for gr in grp.getgrall():
+                if pw.pw_name in gr.gr_mem:
+                    gids.add(int(gr.gr_gid))
+    except (KeyError, OSError):
+        pass
+    return gids
 
 
 def is_peer_authorized(
     uid: int,
     gid: int,
     *,
+    pid: int = 0,
     allowed_uids: set[int] | None = None,
     allowed_gids: set[int] | None = None,
 ) -> bool:
-    """Authorize root (uid 0) or an explicitly permitted UID / GID."""
+    """Authorize root (uid 0), an explicitly permitted UID, or a peer holding a permitted primary/supplementary GID."""
     if uid == 0:
         return True
     if allowed_uids and uid in allowed_uids:
         return True
-    if allowed_gids and gid in allowed_gids:
-        return True
+    if allowed_gids:
+        if gid in allowed_gids:
+            return True
+        if _peer_supplementary_gids(pid, uid, gid) & allowed_gids:
+            return True
     return False
+
+
+def _send_json_safe(conn: socket.socket, resp: dict[str, Any]) -> None:
+    try:
+        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+    except OSError:
+        pass
 
 
 def execute_recovery_request(
@@ -215,10 +264,30 @@ def execute_recovery_request(
         if live_serial != enrolled_serial:
             return {"ok": False, "error": f"Race detected: sysfs serial changed ({live_serial!r} != {enrolled_serial!r})"}
 
+        dev_drvs = set(dev.get("drivers") or [])
+        eth_hits = sorted(dev_drvs & HOST_ETH_USB_DRIVERS)
+        if eth_hits:
+            return {
+                "ok": False,
+                "error": f"Refusing Stage 2 sysfs toggle on host USB Ethernet NIC ({', '.join(eth_hits)})",
+            }
+        usb_mounts = _mounted_usb_storage_mountpoints(proc_mounts=proc_mounts, sys_block_dir=sys_block_dir)
+        if str(dev.get("bus_port") or "") in usb_mounts:
+            mnts = ", ".join(usb_mounts[str(dev["bus_port"])])
+            return {
+                "ok": False,
+                "error": f"Refusing Stage 2 sysfs toggle on mounted USB storage device ({mnts})",
+            }
+
         try:
             auth_file.write_text("0\n", encoding="utf-8")
             sleep_fn(2.0)
-            # Re-verify serial directory still exists before re-authorizing
+            # Re-verify serial directory & symlink safety before re-authorizing
+            if serial_file.is_symlink() or auth_file.is_symlink():
+                return {"ok": False, "error": "Refusing to re-authorize through sysfs symlink"}
+            post_serial = serial_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if post_serial != enrolled_serial:
+                return {"ok": False, "error": f"Post-sleep sysfs serial mismatch ({post_serial!r} != {enrolled_serial!r})"}
             auth_file.write_text("1\n", encoding="utf-8")
         except OSError as exc:
             return {"ok": False, "error": f"Failed toggling sysfs authorized: {exc}"}
@@ -277,15 +346,15 @@ def handle_client_connection(
     """Authenticate one Unix socket client via `SO_PEERCRED`, process bounded JSON, and reply."""
     conn.settimeout(5.0)
     try:
-        _pid, uid, gid = get_peer_credentials(conn)
+        pid, uid, gid = get_peer_credentials(conn)
     except OSError as exc:
         resp = {"ok": False, "error": f"SO_PEERCRED verification failed: {exc}"}
-        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        _send_json_safe(conn, resp)
         return resp
 
-    if not is_peer_authorized(uid, gid, allowed_uids=allowed_uids, allowed_gids=allowed_gids):
+    if not is_peer_authorized(uid, gid, pid=pid, allowed_uids=allowed_uids, allowed_gids=allowed_gids):
         resp = {"ok": False, "error": f"Unauthorized socket peer uid={uid} gid={gid}"}
-        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        _send_json_safe(conn, resp)
         return resp
 
     buf = bytearray()
@@ -299,19 +368,19 @@ def handle_client_connection(
                 break
     except OSError as exc:
         resp = {"ok": False, "error": f"Failed reading request: {exc}"}
-        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        _send_json_safe(conn, resp)
         return resp
 
     if len(buf) > MAX_REQUEST_BYTES:
         resp = {"ok": False, "error": f"Request exceeds {MAX_REQUEST_BYTES} byte limit"}
-        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        _send_json_safe(conn, resp)
         return resp
 
     try:
         parsed = json.loads(buf.decode("utf-8").strip())
     except (UnicodeDecodeError, ValueError) as exc:
         resp = {"ok": False, "error": f"Invalid JSON request: {exc}"}
-        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        _send_json_safe(conn, resp)
         return resp
 
     resp = execute_recovery_request(
@@ -323,7 +392,7 @@ def handle_client_connection(
         cmd_runner=cmd_runner,
         sleep_fn=sleep_fn,
     )
-    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+    _send_json_safe(conn, resp)
     return resp
 
 
@@ -380,6 +449,8 @@ def main(argv: list[str] | None = None) -> int:
                     allowed_uids=allowed_uids,
                     allowed_gids=allowed_gids,
                 )
+            except Exception as exc:
+                print(f"phonecluster-usb-recover: client error: {exc}", file=sys.stderr)
             finally:
                 try:
                     conn.close()

@@ -1360,6 +1360,10 @@ class AlertsConfig:
             if any(c in val for c in ("\x00", "\n", "\r")):
                 raise ValueError(f"alerts.{fname} contains disallowed control characters")
             setattr(self, fname, val.strip())
+        if self.telegram_bot_token and not re.fullmatch(r"[0-9]{5,16}:[A-Za-z0-9_-]{8,128}", self.telegram_bot_token):
+            raise ValueError(
+                "alerts.telegram_bot_token must match '<digits>:<token>' with alphanumeric/_/- characters only"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

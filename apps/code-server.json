@@ -4,14 +4,14 @@
   "mode": "service",
   "category": "it",
   "tags": ["vscode", "ide", "dev", "uniza-fri"],
-  "hardware_notes": "Great on 4-6 GB Tier 3/2 phones; override PASSWORD before exposing on LAN.",
+  "hardware_notes": "Best on 4-6 GB Tier 3 Docker phones; login uses the generated PASSWORD (`pc apps credentials code-server`).",
   "description": "VS Code in the Browser (code-server ARM64) for mobile/LAN remote development",
   "arch": "arm64",
   "min_ram_mb": 768,
   "max_ram_mb": 1536,
   "max_cpus": 2.0,
   "thermal_pausable": false,
-  "preferred_tiers": [3, 2],
+  "preferred_tiers": [3],
   "persistent_dir": "code-server",
   "ports": [
     { "proto": "tcp", "internal": 8443, "expose": 8443 }
@@ -27,12 +27,6 @@
       "network_mode": "bridge",
       "mounts": [{ "subpath": "config", "container": "/config" }],
       "env": {}
-    },
-    "tier2_debian": {
-      "apt": ["curl", "ca-certificates"],
-      "install_cmd": "curl -fsSL https://code-server.dev/install.sh | sh",
-      "workdir": "/srv/phonecluster/code-server",
-      "start_cmd": "code-server --bind-addr 0.0.0.0:8443 --auth password"
     }
   }
 }

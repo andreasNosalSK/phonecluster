@@ -94,11 +94,20 @@ import time
 _marker, LISTEN_HOST, PORT, BACKEND_PORT, RPC_PID, RPC_STARTED, ALLOW = sys.argv[1:8]
 PORT, BACKEND_PORT, RPC_PID = int(PORT), int(BACKEND_PORT), int(RPC_PID)
 MAX_CLIENTS = 64
+MAX_CLIENTS_PER_IP = 16
+IDLE_TIMEOUT_SEC = 300.0
 CHUNK = 256 * 1024
 
 
 def log(msg):
     print(f"llama-rpc-guard[{PORT}]: {msg}", flush=True)
+
+
+def _normalize_net(item):
+    net = ipaddress.ip_network(item, strict=False)
+    if net.version == 6 and net.prefixlen == 128 and net.network_address.ipv4_mapped is not None:
+        return ipaddress.ip_network(f"{net.network_address.ipv4_mapped}/32")
+    return net
 
 
 def build_allowlist(raw):
@@ -108,13 +117,13 @@ def build_allowlist(raw):
         if not item:
             continue
         try:
-            nets.append(ipaddress.ip_network(item, strict=False))
+            nets.append(_normalize_net(item))
             continue
         except ValueError:
             pass
         try:
             for info in socket.getaddrinfo(item, None, type=socket.SOCK_STREAM):
-                nets.append(ipaddress.ip_network(info[4][0].split("%")[0]))
+                nets.append(_normalize_net(info[4][0].split("%")[0]))
         except (OSError, ValueError, UnicodeError):
             log(f"ignoring unresolvable allow entry {item!r}")
     return nets
@@ -159,18 +168,18 @@ def pump(src, dst):
                 pass
 
 
-def handle(client, slots):
+def handle(client, slots, peer_counts, peer_lock, peer_key):
     backend = None
     try:
         backend = socket.create_connection(("127.0.0.1", BACKEND_PORT), timeout=5.0)
         for sock in (client, backend):
-            sock.settimeout(None)
+            sock.settimeout(IDLE_TIMEOUT_SEC)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         upstream = threading.Thread(target=pump, args=(backend, client), daemon=True)
         upstream.start()
         pump(client, backend)
         upstream.join()
-    except OSError:
+    except (OSError, RuntimeError):
         pass
     finally:
         for sock in (client, backend):
@@ -179,6 +188,12 @@ def handle(client, slots):
                     sock.close()
                 except OSError:
                     pass
+        with peer_lock:
+            rem = peer_counts.get(peer_key, 1) - 1
+            if rem <= 0:
+                peer_counts.pop(peer_key, None)
+            else:
+                peer_counts[peer_key] = rem
         slots.release()
 
 
@@ -196,6 +211,8 @@ def main():
     server.settimeout(1.0)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     slots = threading.BoundedSemaphore(MAX_CLIENTS)
+    peer_counts = {}
+    peer_lock = threading.Lock()
     rejected = {}
     log(f"listening on {LISTEN_HOST}:{PORT} -> 127.0.0.1:{BACKEND_PORT}; allowed: loopback,{ALLOW}")
     while backend_alive():
@@ -210,8 +227,13 @@ def main():
         if not allowed(peer):
             now = time.monotonic()
             if now - rejected.get(peer, -3600.0) >= 60.0:
-                if len(rejected) > 1024:
-                    rejected.clear()
+                if len(rejected) >= 1024:
+                    cutoff = now - 60.0
+                    rejected = {k: v for k, v in rejected.items() if v > cutoff}
+                    if len(rejected) >= 1024:
+                        # Drop oldest half rather than wiping all rate-limit entries
+                        for old_k in sorted(rejected, key=rejected.get)[:512]:
+                            rejected.pop(old_k, None)
                 rejected[peer] = now
                 log(f"rejected {peer}: not a cluster node (add it to network.llama_rpc_clients on the Master)")
             client.close()
@@ -219,7 +241,24 @@ def main():
         if not slots.acquire(blocking=False):
             client.close()
             continue
-        threading.Thread(target=handle, args=(client, slots), daemon=True).start()
+        with peer_lock:
+            cur_p = peer_counts.get(peer, 0)
+            if cur_p >= MAX_CLIENTS_PER_IP:
+                slots.release()
+                client.close()
+                continue
+            peer_counts[peer] = cur_p + 1
+        try:
+            threading.Thread(target=handle, args=(client, slots, peer_counts, peer_lock, peer), daemon=True).start()
+        except RuntimeError:
+            with peer_lock:
+                rem = peer_counts.get(peer, 1) - 1
+                if rem <= 0:
+                    peer_counts.pop(peer, None)
+                else:
+                    peer_counts[peer] = rem
+            slots.release()
+            client.close()
     log("rpc-server exited; stopping guard")
 
 

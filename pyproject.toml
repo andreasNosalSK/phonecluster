@@ -20,7 +20,7 @@ include = ["phonecluster*"]
 
 [tool.setuptools.data-files]
 "share/phonecluster" = ["phonecluster_cli.py"]
-"share/phonecluster/scripts" = ["scripts/*.sh"]
+"share/phonecluster/scripts" = ["scripts/*.sh", "scripts/phonecluster-usb-recover.py"]
 "share/phonecluster/scripts/apps" = ["scripts/apps/*.sh", "scripts/apps/*.py", "scripts/apps/*.js"]
 "share/phonecluster/apps" = ["apps/*.json"]
 "share/phonecluster/examples" = ["examples/*.py", "examples/*.txt", "examples/*.json"]

@@ -19,6 +19,7 @@ import os
 import re
 import socket
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 from pathlib import Path
@@ -370,6 +371,9 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
         dk = adapters["tier3_docker"]
         if dk.get("network_mode") == "host":
             warnings.append("Docker adapter requests network_mode='host' (shares the host phone's network namespace).")
+        if dk.get("cap_add"):
+            caps_txt = ", ".join(str(c) for c in dk["cap_add"])
+            warnings.append(f"Docker adapter requests extra Linux capabilities (cap_add: {caps_txt}).")
         warnings.append(f"Docker adapter pulls external image '{dk['image']}' — verify you trust its publisher.")
         if dk.get("entrypoint"):
             warnings.append(f"Docker adapter replaces the image entrypoint with '{dk['entrypoint']}' — inspect command below.")
@@ -768,12 +772,19 @@ class AppManager:
         path: str,
         payload: dict[str, Any] | None = None,
         timeout_sec: float = 15.0,
+        max_attempts: int = 2,
     ) -> tuple[int, dict[str, Any]]:
         """Send an authenticated Master -> Worker request via `controller.transport.control_endpoint`."""
         body = safe_json_dumps(payload).encode("utf-8") if payload is not None else b""
         tried: set[tuple[str, int]] = set()
         last_err = ""
-        for _attempt in range(2):
+        attempts = max(1, min(2, int(max_attempts)))
+        deadline = time.monotonic() + max(0.25, float(timeout_sec))
+        for _attempt in range(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05 and tried:
+                break
+            per_try_timeout = max(0.25, min(float(timeout_sec), remaining))
             ctl_host, ctl_port, ctl_plane = self.controller.transport.control_endpoint(node)
             if (ctl_host, ctl_port) in tried:
                 break
@@ -789,8 +800,8 @@ class AppManager:
                 method=method,
             )
             try:
-                with _DIRECT_OPENER.open(req, timeout=timeout_sec) as resp:
-                    data = read_json_object_bounded(resp, _MAX_WORKER_SVC_RESP_BYTES, deadline_sec=timeout_sec)
+                with _DIRECT_OPENER.open(req, timeout=per_try_timeout) as resp:
+                    data = read_json_object_bounded(resp, _MAX_WORKER_SVC_RESP_BYTES, deadline_sec=per_try_timeout)
                     self.controller.transport.record_probe(node.id, ctl_plane, True)
                     return int(resp.status), data
             except urllib.error.HTTPError as exc:
@@ -803,15 +814,28 @@ class AppManager:
                     break
         return 503, {"error": last_err or "worker unreachable"}
 
-    def list_deployed(self) -> list[dict[str, Any]]:
-        """Query `GET /services` across all configured nodes in parallel."""
+    def list_deployed(
+        self,
+        *,
+        node_ids: list[str] | None = None,
+        timeout_sec: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query `GET /services` across configured (or selected) nodes in parallel with bounded latency."""
         with self.controller.config_lock:
-            nodes = list(self.controller.config.nodes)
+            all_nodes = list(self.controller.config.nodes)
+            cfg_timeout = float(getattr(self.controller.config, "health_timeout_sec", 2.5) or 2.5)
+        if node_ids is not None:
+            wanted = {str(n).strip() for n in node_ids if str(n).strip()}
+            nodes = [n for n in all_nodes if n.id in wanted]
+        else:
+            nodes = all_nodes
         if not nodes:
             return []
 
+        eff_timeout = float(timeout_sec) if timeout_sec is not None else min(2.0, max(0.5, cfg_timeout))
+
         def _query(node: NodeConfig) -> list[dict[str, Any]]:
-            code, data = self._worker_request(node, "GET", "/services", timeout_sec=5.0)
+            code, data = self._worker_request(node, "GET", "/services", timeout_sec=eff_timeout)
             if code != 200 or not isinstance(data.get("services"), list):
                 return []
             rows: list[dict[str, Any]] = []
@@ -1091,27 +1115,26 @@ class AppManager:
         return result
 
     def ensure_app_secret_key(self, save_config_fn: Any | None = None) -> str:
-        """Return the Master-only app credential key, generating and persisting it on first use."""
+        """Return the Master-only app credential key, generating and persisting it atomically under config_lock."""
         with self.controller.config_lock:
             existing = self.controller.config.app_secret_key
             if existing:
                 return existing
             new_key = generate_app_secret_key()
             self.controller.config.app_secret_key = new_key
-        if save_config_fn is None:
-            LOG.warning("Generated app_secret_key without a save callback; it is kept in memory only")
-            return new_key
-        try:
-            save_config_fn()
-        except Exception as exc:
-            with self.controller.config_lock:
+            if save_config_fn is None:
+                LOG.warning("Generated app_secret_key without a save callback; it is kept in memory only")
+                return new_key
+            try:
+                save_config_fn()
+            except Exception as exc:
                 if self.controller.config.app_secret_key == new_key:
                     self.controller.config.app_secret_key = ""
-            raise ValueError(
-                "Could not save the generated app_secret_key to cluster.json, so the deploy was stopped "
-                f"before any app received credentials ({exc}). Reload the config and retry."
-            ) from exc
-        return new_key
+                raise ValueError(
+                    "Could not save the generated app_secret_key to cluster.json, so the deploy was stopped "
+                    f"before any app received credentials ({exc}). Reload the config and retry."
+                ) from exc
+            return new_key
 
     def get_credentials(self, name: str) -> dict[str, Any]:
         """Return generated credentials for an app (or every app in a stack) without deploying anything."""

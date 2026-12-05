@@ -147,6 +147,9 @@ def validate_vault_keyfile(raw_path: str, *, repo_root: Path | None = None) -> P
         raise ValueError(f"backup_key_file must be an absolute path: {raw!r}")
     if p.is_symlink():
         raise ValueError(f"backup_key_file cannot be a symlink: {p}")
+    for anc in p.parents:
+        if anc != Path("/") and anc.is_symlink():
+            raise ValueError(f"backup_key_file cannot traverse symlinked directory: {anc}")
     resolved = p.resolve()
     repo_p = Path(os.path.realpath(str(repo_root if repo_root is not None else _default_repo_root())))
     if _is_same_or_under(resolved, repo_p):
@@ -708,10 +711,13 @@ def _write_tar_gz_atomically(
     }
 
 
+MAX_SNAPSHOT_EXTRACT_BYTES = 512 * 1024 * 1024
+
+
 def read_and_verify_snapshot_archive(
     archive_path: Path,
     *,
-    max_total_bytes: int = 512 * 1024 * 1024,
+    max_total_bytes: int = MAX_SNAPSHOT_EXTRACT_BYTES,
     key_bytes: bytes | None = None,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Inspect and SHA-256-verify a vault `.tar.gz` or Encrypt-then-MAC `.tar.gz.pcenc` before extraction.
@@ -721,64 +727,13 @@ def read_and_verify_snapshot_archive(
     """
     if not archive_path.is_file() or archive_path.is_symlink():
         raise ValueError(f"Snapshot archive not found or is a symlink: {archive_path}")
-
-    tar_source: io.BytesIO | None = None
-    if is_encrypted_vault_file(archive_path) or archive_path.name.endswith(".pcenc"):
-        if key_bytes is None:
-            raise ValueError(f"Snapshot archive '{archive_path.name}' is encrypted; backup_key_file is required")
-        decrypted = decrypt_vault_bytes(archive_path.read_bytes(), key_bytes)
-        tar_source = io.BytesIO(decrypted)
-
-    extracted: dict[str, bytes] = {}
-    total_read = 0
-    tf_ctx = (
-        tarfile.open(fileobj=tar_source, mode="r:gz")
-        if tar_source is not None
-        else tarfile.open(str(archive_path), mode="r:gz")
+    raw_bytes = archive_path.read_bytes()
+    manifest, extracted, _plain = read_and_verify_snapshot_bytes(
+        raw_bytes,
+        max_total_bytes=max_total_bytes,
+        key_bytes=key_bytes,
+        archive_name=archive_path.name,
     )
-    with tf_ctx as tf:
-        members = tf.getmembers()
-        if len(members) > 5000:
-            raise ValueError(f"Snapshot archive has too many entries ({len(members)})")
-        for m in members:
-            # Strict member type defense: reject symlinks, hardlinks, FIFOs, devices
-            if m.issym() or m.islnk() or m.isdev() or m.isfifo() or m.ischr() or m.isblk():
-                raise ValueError(f"Unsafe tar member type rejected: {m.name!r}")
-            if m.isdir():
-                normalize_relpath(m.name.rstrip("/"))
-                continue
-            if not m.isreg():
-                raise ValueError(f"Unsupported tar member type rejected: {m.name!r}")
-            norm = normalize_relpath(m.name)
-            if m.size < 0 or total_read + m.size > max_total_bytes:
-                raise ValueError("Snapshot archive exceeds maximum allowed extraction size")
-            fobj = tf.extractfile(m)
-            if fobj is None:
-                raise ValueError(f"Cannot read tar member: {norm!r}")
-            data = fobj.read(m.size + 1)
-            if len(data) != m.size:
-                raise ValueError(f"Tar member size mismatch for {norm!r}")
-            total_read += len(data)
-            if norm in extracted:
-                raise ValueError(f"Duplicate tar member rejected: {norm!r}")
-            extracted[norm] = data
-
-    if "manifest.json" not in extracted:
-        raise ValueError("Snapshot archive missing manifest.json")
-    try:
-        manifest = json.loads(extracted.pop("manifest.json").decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Corrupt manifest.json in snapshot archive: {exc}") from exc
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
-        raise ValueError("Malformed manifest.json in snapshot archive")
-
-    expected_files: dict[str, str] = manifest["files"]
-    if set(expected_files.keys()) != set(extracted.keys()):
-        raise ValueError("Snapshot archive file list does not match manifest.json")
-    for rel, expected_sha in expected_files.items():
-        actual_sha = sha256_bytes(extracted[rel])
-        if actual_sha != str(expected_sha).lower():
-            raise ValueError(f"SHA-256 mismatch for '{rel}' in snapshot archive")
     return manifest, extracted
 
 
@@ -842,6 +797,86 @@ def _collect_dir_files(base_dir: Path, arc_prefix: str, *, max_bytes: int) -> tu
 # Master & Worker Snapshot Builders + Retention Pruning
 # ---------------------------------------------------------------------------
 
+def read_and_verify_snapshot_bytes(
+    raw_bytes: bytes,
+    *,
+    max_total_bytes: int = MAX_SNAPSHOT_EXTRACT_BYTES,
+    key_bytes: bytes | None = None,
+    archive_name: str = "snapshot.tar.gz",
+) -> tuple[dict[str, Any], dict[str, bytes], bytes]:
+    """Verify an in-memory snapshot archive (plaintext or encrypted) once, returning `(manifest, entries, plain_tar_bytes)`."""
+    if raw_bytes.startswith(VAULT_ENC_MAGIC) or archive_name.endswith(".pcenc"):
+        if key_bytes is None:
+            raise ValueError(f"Snapshot archive '{archive_name}' is encrypted; backup_key_file is required")
+        plain_tar = decrypt_vault_bytes(raw_bytes, key_bytes)
+    else:
+        plain_tar = raw_bytes
+
+    extracted: dict[str, bytes] = {}
+    total_read = 0
+    with tarfile.open(fileobj=io.BytesIO(plain_tar), mode="r:gz") as tf:
+        members = tf.getmembers()
+        if len(members) > 5000:
+            raise ValueError(f"Snapshot archive has too many entries ({len(members)})")
+        for m in members:
+            # Strict member type defense: reject symlinks, hardlinks, FIFOs, devices
+            if m.issym() or m.islnk() or m.isdev() or m.isfifo() or m.ischr() or m.isblk():
+                raise ValueError(f"Unsafe tar member type rejected: {m.name!r}")
+            if m.isdir():
+                normalize_relpath(m.name.rstrip("/"))
+                continue
+            if not m.isreg():
+                raise ValueError(f"Unsupported tar member type rejected: {m.name!r}")
+            norm = normalize_relpath(m.name)
+            if m.size < 0 or total_read + m.size > max_total_bytes:
+                raise ValueError("Snapshot archive exceeds maximum allowed extraction size")
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                raise ValueError(f"Cannot read tar member: {norm!r}")
+            data = fobj.read(m.size + 1)
+            if len(data) != m.size:
+                raise ValueError(f"Tar member size mismatch for {norm!r}")
+            total_read += len(data)
+            if norm in extracted:
+                raise ValueError(f"Duplicate tar member rejected: {norm!r}")
+            extracted[norm] = data
+
+    if "manifest.json" not in extracted:
+        raise ValueError("Snapshot archive missing manifest.json")
+    try:
+        manifest = json.loads(extracted.pop("manifest.json").decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupt manifest.json in snapshot archive: {exc}") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        raise ValueError("Malformed manifest.json in snapshot archive")
+
+    expected_files: dict[str, str] = manifest["files"]
+    if set(expected_files.keys()) != set(extracted.keys()):
+        raise ValueError("Snapshot archive file list does not match manifest.json")
+    for rel, expected_sha in expected_files.items():
+        actual_sha = sha256_bytes(extracted[rel])
+        if actual_sha != str(expected_sha).lower():
+            raise ValueError(f"Snapshot SHA-256 mismatch for {rel!r} (possible corruption or tampering)")
+    return manifest, extracted, plain_tar
+
+
+def _archive_stem_and_group(filename: str) -> tuple[str, str]:
+    """Return `(full_stem, logical_snapshot_id)` for a `snap-*.tar.gz[.pcenc]` archive filename."""
+    if filename.endswith(".tar.gz.pcenc"):
+        stem = filename[: -len(".tar.gz.pcenc")]
+    elif filename.endswith(".tar.gz"):
+        stem = filename[: -len(".tar.gz")]
+    else:
+        stem = filename
+    # Strip trailing `-master` or `-<node_id>` so all archives from one cluster snapshot group together.
+    if "-" in stem:
+        prefix, suffix = stem.rsplit("-", 1)
+        if suffix == "master" or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._]{0,39}", suffix):
+            if prefix.startswith("snap-"):
+                return stem, prefix
+    return stem, stem
+
+
 def prune_old_snapshots(
     backup_dir: Path,
     *,
@@ -849,53 +884,65 @@ def prune_old_snapshots(
     protected_refs: set[str] | None = None,
     protected_snapshot_ids: set[str] | None = None,
 ) -> list[str]:
-    """Prune old `.tar.gz` snapshots beyond `keep_backups`, never deleting protected/current ones."""
+    """Prune old `.tar.gz`/`.tar.gz.pcenc` snapshots by logical snapshot ID beyond `keep_backups`."""
     if not backup_dir.is_dir():
         return []
     keep = max(1, int(keep_backups))
     prot_refs = {str(r).strip() for r in (protected_refs or set()) if str(r).strip()}
     prot_ids = {str(s).strip() for s in (protected_snapshot_ids or set()) if str(s).strip()}
+    prot_groups = set(prot_ids)
+    for pid in prot_ids:
+        _st, grp = _archive_stem_and_group(pid)
+        prot_groups.add(grp)
 
-    archives = sorted(
-        (
-            p
-            for pattern in ("snap-*.tar.gz", "snap-*.tar.gz.pcenc")
-            for p in backup_dir.glob(pattern)
-            if p.is_file() and not p.is_symlink()
-        ),
-        key=lambda p: (p.stat().st_mtime, p.name),
+    archives = [
+        p
+        for pattern in ("snap-*.tar.gz", "snap-*.tar.gz.pcenc")
+        for p in backup_dir.glob(pattern)
+        if p.is_file() and not p.is_symlink()
+    ]
+    groups: dict[str, list[Path]] = {}
+    for arc in archives:
+        _stem, grp_id = _archive_stem_and_group(arc.name)
+        groups.setdefault(grp_id, []).append(arc)
+
+    ordered_groups = sorted(
+        groups.items(),
+        key=lambda kv: (max(p.stat().st_mtime for p in kv[1]), kv[0]),
         reverse=True,
     )
     removed: list[str] = []
     kept = 0
-    for arc in archives:
-        if arc.name.endswith(".tar.gz.pcenc"):
-            snap_id = arc.name[: -len(".tar.gz.pcenc")]
-        else:
-            snap_id = arc.name[: -len(".tar.gz")]
-        is_protected = snap_id in prot_ids
-        if not is_protected and prot_refs and not arc.name.endswith(".pcenc"):
-            try:
-                with tarfile.open(str(arc), mode="r:gz") as tf:
-                    m_info = tf.getmember("manifest.json")
-                    mf = tf.extractfile(m_info)
-                    if mf is not None:
-                        meta = json.loads(mf.read(65536).decode("utf-8"))
-                        if str(meta.get("from_ref") or "") in prot_refs or str(meta.get("to_ref") or "") in prot_refs:
-                            is_protected = True
-            except Exception:
-                pass
-        if is_protected:
-            kept += 1
-            continue
+    for grp_id, files in ordered_groups:
+        stems = {_archive_stem_and_group(f.name)[0] for f in files}
+        is_protected = (grp_id in prot_groups) or bool(stems & prot_ids)
+        if not is_protected and prot_refs:
+            for arc in files:
+                if arc.name.endswith(".pcenc"):
+                    continue
+                try:
+                    with tarfile.open(str(arc), mode="r:gz") as tf:
+                        m_info = tf.getmember("manifest.json")
+                        mf = tf.extractfile(m_info)
+                        if mf is not None:
+                            meta = json.loads(mf.read(65536).decode("utf-8"))
+                            if str(meta.get("from_ref") or "") in prot_refs or str(meta.get("to_ref") or "") in prot_refs:
+                                is_protected = True
+                                break
+                except Exception:
+                    pass
         if kept < keep:
             kept += 1
             continue
-        try:
-            arc.unlink()
-            removed.append(arc.name)
-        except OSError:
-            pass
+        if is_protected:
+            # Never delete protected/rollback snapshots even beyond `keep_backups`
+            continue
+        for arc in sorted(files, key=lambda p: p.name):
+            try:
+                arc.unlink()
+                removed.append(arc.name)
+            except OSError:
+                pass
     return removed
 
 
@@ -913,6 +960,7 @@ def create_master_state_snapshot(
     keep_backups: int = 7,
     current_version: str = "",
     key_bytes: bytes | None = None,
+    skip_prune: bool = False,
 ) -> dict[str, Any]:
     """Archive Master configs, custom profiles, ingress/app state, and update state into `backup_dir`."""
     clean_id = validate_snapshot_id(snapshot_id)
@@ -940,10 +988,14 @@ def create_master_state_snapshot(
     if upd_state.is_file() and not upd_state.is_symlink():
         entries["state/update_state.json"] = upd_state.read_bytes()
 
-    # Record pinned TLS fingerprints summary (never exports private keys from Master unless needed)
-    tls_cert = state_dir / "tls" / "worker.crt"
-    if tls_cert.is_file() and not tls_cert.is_symlink():
-        entries["tls/worker.crt"] = tls_cert.read_bytes()
+    # Record Master worker public certificate (never exports private keys from Master)
+    from .workertls import CERT_FILENAME
+
+    for cert_name in (CERT_FILENAME, "worker.crt"):
+        tls_cert = state_dir / "tls" / cert_name
+        if tls_cert.is_file() and not tls_cert.is_symlink():
+            entries[f"tls/{cert_name}"] = tls_cert.read_bytes()
+            break
 
     ext = ".tar.gz.pcenc" if key_bytes is not None else ".tar.gz"
     archive_file = backup_dir / f"{clean_id}-master{ext}"
@@ -960,11 +1012,15 @@ def create_master_state_snapshot(
         },
         key_bytes=key_bytes,
     )
-    pruned = prune_old_snapshots(
-        backup_dir,
-        keep_backups=keep_backups,
-        protected_refs={current_version} if current_version else None,
-        protected_snapshot_ids={f"{clean_id}-master"},
+    pruned = (
+        []
+        if skip_prune
+        else prune_old_snapshots(
+            backup_dir,
+            keep_backups=keep_backups,
+            protected_refs={current_version} if current_version else None,
+            protected_snapshot_ids={f"{clean_id}-master"},
+        )
     )
     meta["pruned"] = pruned
     return meta
@@ -1357,6 +1413,7 @@ class StateVault:
             keep_backups=au.keep_backups,
             current_version=current_version,
             key_bytes=enc_key_bytes,
+            skip_prune=True,
         )
         locations: list[str] = [f"master:{master_meta['archive_path']}"]
         worker_results: dict[str, dict[str, Any]] = {}
@@ -1386,8 +1443,12 @@ class StateVault:
             locations.append(f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}")
 
         # 3. Capture Worker snapshots according to `backup_target`
-        store_on_worker = target_mode in {"both", "worker"}
-        fetch_to_master = target_mode in {"both", "master", "storage_node"}
+        # When encryption is enabled, NEVER leave an unencrypted plaintext `.tar.gz` on the worker's disk:
+        # fetch plaintext tar over pinned TLS, encrypt on Master using Master's keyfile, and ship `.pcenc`
+        # back to worker / storage_node via `/backup/receive`.
+        want_worker_copy = target_mode in {"both", "worker"}
+        worker_store_plain = want_worker_copy and (enc_key_bytes is None)
+        fetch_to_master = (enc_key_bytes is not None) or (target_mode in {"both", "master", "storage_node"})
 
         for node in target_nodes:
             w_bdir = self.resolve_worker_backup_dir_str(node)
@@ -1403,7 +1464,7 @@ class StateVault:
                     "max_app_backup_mb": int(au.max_app_backup_mb),
                     "min_free_disk_mb": int(au.min_free_disk_mb),
                     "keep_backups": int(au.keep_backups),
-                    "store_local": store_on_worker,
+                    "store_local": worker_store_plain,
                     "return_archive_b64": fetch_to_master,
                     "tier": int(node.tier or 0),
                     "app_filter": app_filter,
@@ -1422,60 +1483,100 @@ class StateVault:
                 warnings.append(f"{node.id}: {w}")
 
             node_locs: list[str] = []
-            if store_on_worker and wresp.get("archive_path"):
+            recorded_size = int(wresp.get("size_bytes") or 0)
+            recorded_sha = str(wresp.get("archive_sha256") or "")
+
+            if worker_store_plain and wresp.get("archive_path"):
                 loc = f"worker:{node.id}:{wresp['archive_path']}"
                 locations.append(loc)
                 node_locs.append(loc)
 
             arc_b64 = wresp.get("archive_b64")
-            if arc_b64 and target_mode in {"both", "master"}:
+            if arc_b64:
                 raw_arc = base64.b64decode(arc_b64)
                 if enc_key_bytes is not None:
                     raw_arc = encrypt_vault_bytes(raw_arc, enc_key_bytes)
-                dest_arc = master_dir / f"{snap_id}-{node.id}{ext}"
-                _atomic_write_bytes(dest_arc, raw_arc, mode=0o600)
-                loc = f"master:{dest_arc}"
-                locations.append(loc)
-                node_locs.append(loc)
-                prune_old_snapshots(
-                    master_dir,
-                    keep_backups=au.keep_backups,
-                    protected_refs={current_version} if current_version else None,
-                    protected_snapshot_ids={f"{snap_id}-{node.id}", f"{snap_id}-master"},
-                )
-            elif arc_b64 and target_mode == "storage_node" and storage_node_obj is not None:
-                send_b64 = arc_b64
-                if enc_key_bytes is not None:
-                    send_b64 = base64.b64encode(encrypt_vault_bytes(base64.b64decode(arc_b64), enc_key_bytes)).decode("ascii")
-                sc, sresp = self._call_worker(
-                    storage_node_obj,
-                    "/backup/receive",
-                    {
-                        "snapshot_id": snap_id,
-                        "filename": f"{snap_id}-{node.id}{ext}",
-                        "archive_b64": send_b64,
-                        "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
-                        "min_free_disk_mb": au.min_free_disk_mb,
-                        "keep_backups": au.keep_backups,
-                        "tier": int(storage_node_obj.tier or 0),
-                    },
-                    timeout_sec=60.0,
-                )
-                if sc != 200 or not sresp.get("stored"):
-                    raise RuntimeError(
-                        f"Storage node '{storage_node_obj.id}' failed storing '{node.id}' snapshot: {sresp.get('error', f'HTTP {sc}')}"
+                    recorded_size = len(raw_arc)
+                    recorded_sha = sha256_bytes(raw_arc)
+                send_b64 = base64.b64encode(raw_arc).decode("ascii") if enc_key_bytes is not None else arc_b64
+
+                if target_mode in {"both", "master"}:
+                    dest_arc = master_dir / f"{snap_id}-{node.id}{ext}"
+                    _atomic_write_bytes(dest_arc, raw_arc, mode=0o600)
+                    loc = f"master:{dest_arc}"
+                    locations.append(loc)
+                    node_locs.append(loc)
+
+                if want_worker_copy and enc_key_bytes is not None:
+                    wc, wrecv = self._call_worker(
+                        node,
+                        "/backup/receive",
+                        {
+                            "snapshot_id": snap_id,
+                            "filename": f"{snap_id}-{node.id}{ext}",
+                            "archive_b64": send_b64,
+                            "backup_dir": w_bdir,
+                            "min_free_disk_mb": au.min_free_disk_mb,
+                            "keep_backups": au.keep_backups,
+                            "tier": int(node.tier or 0),
+                        },
+                        timeout_sec=60.0,
                     )
-                loc = f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}"
-                locations.append(loc)
-                node_locs.append(loc)
+                    if wc != 200 or not wrecv.get("stored"):
+                        raise RuntimeError(
+                            f"Worker '{node.id}' failed storing encrypted local snapshot: {wrecv.get('error', f'HTTP {wc}')}"
+                        )
+                    loc = f"worker:{node.id}:{wrecv.get('archive_path', '')}"
+                    locations.append(loc)
+                    node_locs.append(loc)
+
+                if target_mode == "storage_node" and storage_node_obj is not None:
+                    sc, sresp = self._call_worker(
+                        storage_node_obj,
+                        "/backup/receive",
+                        {
+                            "snapshot_id": snap_id,
+                            "filename": f"{snap_id}-{node.id}{ext}",
+                            "archive_b64": send_b64,
+                            "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
+                            "min_free_disk_mb": au.min_free_disk_mb,
+                            "keep_backups": au.keep_backups,
+                            "tier": int(storage_node_obj.tier or 0),
+                        },
+                        timeout_sec=60.0,
+                    )
+                    if sc != 200 or not sresp.get("stored"):
+                        raise RuntimeError(
+                            f"Storage node '{storage_node_obj.id}' failed storing '{node.id}' snapshot: {sresp.get('error', f'HTTP {sc}')}"
+                        )
+                    loc = f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}"
+                    locations.append(loc)
+                    node_locs.append(loc)
 
             worker_results[node.id] = {
                 "ok": True,
                 "running_profiles": w_profiles,
-                "size_bytes": int(wresp.get("size_bytes") or 0),
-                "archive_sha256": str(wresp.get("archive_sha256") or ""),
+                "size_bytes": recorded_size,
+                "archive_sha256": recorded_sha,
+                "encrypted": enc_key_bytes is not None,
                 "locations": node_locs,
             }
+
+        # Prune Master backup directory ONCE after all workers finish so current multi-node snapshot
+        # is never self-pruned and encrypted rollback baselines are protected via snapshots_index.
+        prot_ids: set[str] = {snap_id}
+        if current_version:
+            for prev_rec in self._load_index():
+                if str(prev_rec.get("from_ref") or "") == current_version or str(prev_rec.get("to_ref") or "") == current_version:
+                    psid = str(prev_rec.get("snapshot_id") or "").strip()
+                    if psid:
+                        prot_ids.add(psid)
+        prune_old_snapshots(
+            master_dir,
+            keep_backups=au.keep_backups,
+            protected_refs={current_version} if current_version else None,
+            protected_snapshot_ids=prot_ids,
+        )
 
         record = {
             "snapshot_id": snap_id,
@@ -1582,36 +1683,86 @@ class StateVault:
                 locs = list(w_meta.get("locations") or [])
                 master_copy = ""
                 worker_copy = ""
+                storage_copy: tuple[str, str] | None = None
                 for loc in locs:
                     if loc.startswith("master:"):
                         master_copy = loc[len("master:") :]
                     elif loc.startswith(f"worker:{nid}:"):
                         worker_copy = loc[len(f"worker:{nid}:") :]
+                    elif loc.startswith("storage_node:"):
+                        rest = loc[len("storage_node:") :]
+                        if ":" in rest:
+                            snid, spath = rest.split(":", 1)
+                            storage_copy = (snid, spath)
 
                 payload: dict[str, Any] = {
                     "snapshot_id": rec["snapshot_id"],
                     "restore_app_data": True,
                 }
-                if source == "worker" or (source == "auto" and worker_copy and not master_copy):
+
+                def _prepare_bytes_for_restore(raw_bytes: bytes, arc_name: str) -> str:
+                    needs_key = raw_bytes.startswith(VAULT_ENC_MAGIC) or arc_name.endswith(".pcenc")
+                    wk_bytes = self._load_encryption_key_bytes(require_if_configured=True) if needs_key else None
+                    _m, _e, plain_tar = read_and_verify_snapshot_bytes(
+                        raw_bytes,
+                        key_bytes=wk_bytes,
+                        archive_name=arc_name,
+                    )
+                    return base64.b64encode(plain_tar).decode("ascii")
+
+                def _fetch_remote_for_restore(src_node: NodeConfig, remote_path: str) -> tuple[bool, str]:
+                    fc, fresp = self._call_worker(
+                        src_node,
+                        "/backup/fetch",
+                        {"archive_path": remote_path, "tier": int(src_node.tier or 0)},
+                        timeout_sec=120.0,
+                    )
+                    if fc != 200 or not fresp.get("ok") or not fresp.get("archive_b64"):
+                        return False, str(fresp.get("error") or f"HTTP {fc}")
+                    raw_remote = base64.b64decode(str(fresp["archive_b64"]).encode("ascii"), validate=True)
+                    return True, _prepare_bytes_for_restore(raw_remote, Path(remote_path).name)
+
+                if source == "worker" or (source == "auto" and worker_copy and not master_copy and storage_copy is None):
                     if not worker_copy:
                         out["workers"][nid] = {"restored": False, "error": "No worker-local snapshot path recorded"}
                         out["ok"] = False
                         continue
-                    payload["archive_path"] = worker_copy
+                    if worker_copy.endswith(".pcenc"):
+                        ok_f, b64_or_err = _fetch_remote_for_restore(node, worker_copy)
+                        if not ok_f:
+                            out["workers"][nid] = {"restored": False, "error": f"Failed fetching encrypted worker snapshot: {b64_or_err}"}
+                            out["ok"] = False
+                            continue
+                        payload["archive_b64"] = b64_or_err
+                    else:
+                        payload["archive_path"] = worker_copy
                 else:
                     if master_copy and Path(master_copy).is_file():
                         mc_p = Path(master_copy)
-                        if is_encrypted_vault_file(mc_p) or mc_p.name.endswith(".pcenc"):
-                            wk_bytes = self._load_encryption_key_bytes(require_if_configured=True)
-                            read_and_verify_snapshot_archive(mc_p, key_bytes=wk_bytes)
-                            plain_tar = decrypt_vault_bytes(mc_p.read_bytes(), wk_bytes)
-                            payload["archive_b64"] = base64.b64encode(plain_tar).decode("ascii")
-                        else:
-                            # Verify archive on Master first, then transmit to worker
-                            read_and_verify_snapshot_archive(mc_p)
-                            payload["archive_b64"] = base64.b64encode(mc_p.read_bytes()).decode("ascii")
+                        payload["archive_b64"] = _prepare_bytes_for_restore(mc_p.read_bytes(), mc_p.name)
+                    elif storage_copy is not None:
+                        snid, spath = storage_copy
+                        s_node = node_map.get(snid)
+                        if s_node is None:
+                            out["workers"][nid] = {"restored": False, "error": f"Storage node '{snid}' not in cluster.json"}
+                            out["ok"] = False
+                            continue
+                        ok_f, b64_or_err = _fetch_remote_for_restore(s_node, spath)
+                        if not ok_f:
+                            out["workers"][nid] = {"restored": False, "error": f"Failed fetching snapshot from storage_node '{snid}': {b64_or_err}"}
+                            out["ok"] = False
+                            continue
+                        payload["archive_b64"] = b64_or_err
                     elif worker_copy:
-                        payload["archive_path"] = worker_copy
+                        if worker_copy.endswith(".pcenc"):
+                            ok_f, b64_or_err = _fetch_remote_for_restore(node, worker_copy)
+                            if not ok_f:
+                                out["workers"][nid] = {"restored": False, "error": f"Failed fetching encrypted worker snapshot: {b64_or_err}"}
+                                out["ok"] = False
+                                continue
+                            payload["archive_b64"] = b64_or_err
+                        else:
+                            payload["archive_path"] = worker_copy
                     else:
                         out["workers"][nid] = {"restored": False, "error": "No readable snapshot archive available"}
                         out["ok"] = False
@@ -1702,7 +1853,7 @@ def build_signed_update_manifest(
             raise ValueError("Code-only manifest exceeds maximum total byte budget")
         digest = sha256_bytes(raw)
         file_hashes[rel] = digest
-        is_exec = rel == "phonecluster_cli.py" or rel.endswith(".sh")
+        is_exec = rel in {"phonecluster_cli.py", "scripts/phonecluster-usb-recover.py"} or rel.endswith(".sh")
         files_payload[rel] = {
             "sha256": digest,
             "mode": 0o755 if is_exec else 0o644,
@@ -1948,11 +2099,11 @@ def store_received_backup_archive(
 
     dest = backup_dir / clean_name
     _atomic_write_bytes(dest, raw, mode=0o600)
-    prot_stem = clean_name[: -len(".tar.gz.pcenc")] if clean_name.endswith(".pcenc") else clean_name[: -len(".tar.gz")]
+    prot_stem, prot_grp = _archive_stem_and_group(clean_name)
     pruned = prune_old_snapshots(
         backup_dir,
         keep_backups=keep_backups,
-        protected_snapshot_ids={prot_stem},
+        protected_snapshot_ids={prot_stem, prot_grp},
     )
     return {
         "stored": True,

@@ -37,8 +37,10 @@ const { io } = require("socket.io-client");
 const user = process.env.UPTIME_KUMA_ADMIN_USER || "phonecluster";
 const pass = process.env.UPTIME_KUMA_ADMIN_PASSWORD;
 const port = parseInt(process.env.UPTIME_KUMA_PORT || process.env.PORT || "3001", 10) || 3001;
+const timeoutMs = parseInt(process.env.PHONECLUSTER_BOOTSTRAP_TIMEOUT_MS || "120000", 10) || 120000;
 const socket = io("http://127.0.0.1:" + port, { transports: ["websocket"], reconnectionDelay: 1000, reconnectionDelayMax: 5000 });
 const finish = (code, message) => { console.log("phonecluster: " + message); socket.close(); process.exit(code); };
+setTimeout(() => finish(2, "timed out waiting for Uptime Kuma admin bootstrap; stopping the server."), timeoutMs).unref();
 socket.on("connect", () => {
   socket.emit("needSetup", (need) => {
     if (!need) return finish(0, "Uptime Kuma already has an admin.");
@@ -50,12 +52,13 @@ socket.on("connect", () => {
 });
 '
 
-# After `exec`, the server keeps this shell's PID, so the bootstrap can stop it if the setup fails.
+# After `exec`, the server keeps this shell's PID, so the bootstrap stops it on ANY setup failure.
 SERVER_PID=$$
 (
   rc=0
   node -e "${BOOTSTRAP_JS}" || rc=$?
-  if [ "${rc}" -eq 2 ]; then
+  if [ "${rc}" -ne 0 ]; then
+    echo "phonecluster: Uptime Kuma admin bootstrap failed (exit ${rc}); stopping the server." >&2
     kill -TERM "${SERVER_PID}" 2>/dev/null || true
   fi
 ) &

@@ -65,6 +65,7 @@ _SAFE_CAP_NAME_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
 _SAFE_TMPFS_SPEC_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*(?::[A-Za-z0-9=,._-]+)?$")
 
 _FORBIDDEN_DOCKER_CAPS = frozenset({"ALL", "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE", "NET_ADMIN"})
+_ALLOWED_DOCKER_CAP_ADD = frozenset({"NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID", "FOWNER"})
 _FORBIDDEN_MOUNT_TOKENS = ("docker.sock", "/var/run/docker", "/run/docker")
 _BOOTSTRAP_LOCK = threading.Lock()
 
@@ -214,14 +215,24 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
     if str(adapter.get("pid_mode") or "").strip().lower() == "host":
         raise ValueError("Forbidden tier3_docker option: pid_mode='host' is hard-blocked")
     raw_caps = adapter.get("cap_add")
+    clean_cap_add: list[str] = []
     if raw_caps is not None:
-        if not isinstance(raw_caps, list):
-            raise ValueError("tier3_docker.cap_add must be a list")
+        if not isinstance(raw_caps, list) or len(raw_caps) > 8:
+            raise ValueError("tier3_docker.cap_add must be a list of at most 8 capabilities")
         for cap in raw_caps:
             c_up = str(cap or "").strip().upper()
             c_norm = c_up[4:] if c_up.startswith("CAP_") else c_up
+            if not _SAFE_CAP_NAME_RE.fullmatch(c_norm):
+                raise ValueError(f"Invalid tier3_docker.cap_add capability: {cap!r}")
             if c_norm in _FORBIDDEN_DOCKER_CAPS or c_norm == "ALL":
                 raise ValueError(f"Forbidden tier3_docker capability: cap_add '{cap}' is hard-blocked")
+            if c_norm not in _ALLOWED_DOCKER_CAP_ADD:
+                raise ValueError(
+                    f"Disallowed tier3_docker capability: cap_add '{cap}' is not in the safe allowlist "
+                    f"({', '.join(sorted(_ALLOWED_DOCKER_CAP_ADD))})"
+                )
+            if c_norm not in clean_cap_add:
+                clean_cap_add.append(c_norm)
 
     raw_img = str(adapter.get("image") or "").strip()
     if not raw_img or raw_img.startswith("-") or not _SAFE_DOCKER_IMAGE_RE.fullmatch(raw_img):
@@ -234,7 +245,7 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
     raw_mounts = adapter.get("mounts") or []
     if not isinstance(raw_mounts, list) or len(raw_mounts) > 16:
         raise ValueError("tier3_docker.mounts must be a list of at most 16 mount objects")
-    clean_mounts: list[dict[str, str]] = []
+    clean_mounts: list[dict[str, Any]] = []
     for m in raw_mounts:
         if not isinstance(m, dict):
             raise ValueError("Each tier3_docker mount must be a JSON object")
@@ -252,7 +263,10 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
         low_both = f"{subpath} {container_p}".lower()
         if any(tok in low_both for tok in _FORBIDDEN_MOUNT_TOKENS):
             raise ValueError(f"Forbidden docker socket mount blocked: {container_p!r}")
-        clean_mounts.append({"subpath": subpath, "container": container_p})
+        m_entry: dict[str, Any] = {"subpath": subpath, "container": container_p}
+        if bool(m.get("read_only", False)):
+            m_entry["read_only"] = True
+        clean_mounts.append(m_entry)
 
     # Also strictly validate Compose-style `volumes` strings (e.g. "data:/data") so absolute/socket binds can NEVER slip past
     raw_vols = adapter.get("volumes")
@@ -263,7 +277,9 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(vol, str) or ":" not in vol:
                 raise ValueError(f"Invalid tier3_docker volume spec: {vol!r} (expected 'relative_subpath:/container_path')")
             host_part, rest = vol.split(":", 1)
-            container_p = rest.split(":", 1)[0].strip()
+            rest_parts = rest.split(":")
+            container_p = rest_parts[0].strip()
+            vol_ro = len(rest_parts) > 1 and rest_parts[1].strip().lower() == "ro"
             low_vol = vol.lower()
             if any(tok in low_vol for tok in _FORBIDDEN_MOUNT_TOKENS):
                 raise ValueError(f"Forbidden docker socket mount blocked: {vol!r}")
@@ -275,7 +291,10 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
                 or not _SAFE_CONTAINER_PATH_RE.fullmatch(container_p)
             ):
                 raise ValueError(f"Invalid tier3_docker container mount target: {container_p!r}")
-            clean_mounts.append({"subpath": subpath, "container": container_p})
+            v_entry: dict[str, Any] = {"subpath": subpath, "container": container_p}
+            if vol_ro:
+                v_entry["read_only"] = True
+            clean_mounts.append(v_entry)
 
     raw_cmd = adapter.get("command")
     clean_cmd: list[str] = []
@@ -362,6 +381,7 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
         "env": clean_env,
         "command": clean_cmd,
         "cap_drop": clean_cap_drop,
+        "cap_add": clean_cap_add,
         "no_new_privileges": bool(raw_nnp),
         "read_only": bool(raw_ro),
         "tmpfs": clean_tmpfs,
@@ -1474,10 +1494,16 @@ class ServiceSupervisor:
                     mem_lim = int(hc.get("Memory") or 0)
                     pids_lim = int(hc.get("PidsLimit") or 0)
                     cap_drop = list(hc.get("CapDrop") or [])
+                    cap_add = list(hc.get("CapAdd") or [])
                     read_only = bool(hc.get("ReadonlyRootfs", False))
                     issues: list[str] = []
                     if bool(hc.get("Privileged")):
                         issues.append("running privileged")
+                    for ca in cap_add:
+                        ca_up = str(ca or "").strip().upper()
+                        ca_norm = ca_up[4:] if ca_up.startswith("CAP_") else ca_up
+                        if ca_norm not in _ALLOWED_DOCKER_CAP_ADD:
+                            issues.append(f"dangerous cap_add: {ca}")
                     if not has_nnp:
                         issues.append("missing no-new-privileges")
                     if mem_lim <= 0:
@@ -1495,6 +1521,7 @@ class ServiceSupervisor:
                             "memory_bytes": mem_lim,
                             "pids_limit": pids_lim,
                             "cap_drop": cap_drop,
+                            "cap_add": cap_add,
                             "read_only": read_only,
                             "issues": issues,
                             "hardened": len(issues) == 0,
@@ -1622,7 +1649,8 @@ class ServiceSupervisor:
             mount_args: list[str] = []
             for m in adapter_cfg["mounts"]:
                 host_dir = resolve_snap_safe_data_dir(pdir, m["subpath"], base_root=self.docker_data_root, create=True)
-                mount_args.extend(["-v", f"{host_dir}:{m['container']}"])
+                ro_suffix = ":ro" if m.get("read_only") else ""
+                mount_args.extend(["-v", f"{host_dir}:{m['container']}{ro_suffix}"])
         except (OSError, ValueError) as exc:
             with self._lock:
                 svc.status = "failed"
@@ -1640,6 +1668,8 @@ class ServiceSupervisor:
             cmd.extend(["--security-opt", "no-new-privileges:true"])
         for cap in adapter_cfg.get("cap_drop") or []:
             cmd.extend(["--cap-drop", str(cap)])
+        for cap in adapter_cfg.get("cap_add") or []:
+            cmd.extend(["--cap-add", str(cap)])
         if adapter_cfg.get("read_only"):
             cmd.append("--read-only")
         for tf_spec in adapter_cfg.get("tmpfs") or []:

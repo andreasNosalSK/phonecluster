@@ -29,8 +29,9 @@
       "env": { "TYPE": "VELOCITY" }
     },
     "tier2_debian": {
-      "apt": ["openjdk-21-jre-headless", "curl", "jq"],
-      "install_cmd": "VER=$(curl -fsSL https://api.papermc.io/v2/projects/velocity | jq -r '.versions[-1]') && BLD=$(curl -fsSL \"https://api.papermc.io/v2/projects/velocity/versions/${VER}\" | jq -r '.builds[-1]') && JAR=$(curl -fsSL \"https://api.papermc.io/v2/projects/velocity/versions/${VER}/builds/${BLD}\" | jq -r '.downloads.application.name') && curl -fsSL -o velocity.jar \"https://api.papermc.io/v2/projects/velocity/versions/${VER}/builds/${BLD}/downloads/${JAR}\"",
+      "apt": ["openjdk-21-jre-headless", "curl", "jq", "ca-certificates"],
+      "install_script": "scripts/apps/install_velocity.sh",
+      "install_cmd": "sh /srv/phonecluster/velocity-proxy/install_velocity.sh",
       "workdir": "/srv/phonecluster/velocity-proxy",
       "start_cmd": "java -Xms256M -Xmx${MEMORY} -jar velocity.jar"
     }

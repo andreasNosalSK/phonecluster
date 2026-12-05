@@ -33,7 +33,7 @@
     "tier2_debian": {
       "apt": ["curl", "ca-certificates"],
       "workdir": "/srv/phonecluster/go2rtc-camera-hub",
-      "install_cmd": "mkdir -p /srv/phonecluster/go2rtc-camera-hub && (test -f /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml || printf 'streams: {}\\n' > /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml) && (test -x /srv/phonecluster/go2rtc-camera-hub/go2rtc || (curl -fsSL https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_linux_arm64 -o /srv/phonecluster/go2rtc-camera-hub/go2rtc && chmod 755 /srv/phonecluster/go2rtc-camera-hub/go2rtc))",
+      "install_cmd": "mkdir -p /srv/phonecluster/go2rtc-camera-hub && (test -f /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml || printf 'streams: {}\\n' > /srv/phonecluster/go2rtc-camera-hub/go2rtc.yaml) && (test -x /srv/phonecluster/go2rtc-camera-hub/go2rtc || (VER=\"${GO2RTC_VERSION:-v1.9.9}\" && TMP=/srv/phonecluster/go2rtc-camera-hub/go2rtc.tmp.$$ && trap 'rm -f \"$TMP\"' EXIT && curl -fsSL \"https://github.com/AlexxIT/go2rtc/releases/download/${VER}/go2rtc_linux_arm64\" -o \"$TMP\" && if [ -n \"${GO2RTC_SHA256:-}\" ]; then printf '%s  %s\\n' \"$GO2RTC_SHA256\" \"$TMP\" | sha256sum -c - >/dev/null; fi && chmod 755 \"$TMP\" && mv -f \"$TMP\" /srv/phonecluster/go2rtc-camera-hub/go2rtc && trap - EXIT))",
       "install_script": "scripts/apps/go2rtc_start.sh",
       "start_cmd": "exec sh /srv/phonecluster/go2rtc-camera-hub/go2rtc_start.sh /srv/phonecluster/go2rtc-camera-hub /srv/phonecluster/go2rtc-camera-hub/go2rtc"
     }

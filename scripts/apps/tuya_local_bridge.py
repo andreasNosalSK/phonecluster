@@ -189,7 +189,8 @@ class TuyaLocalBridge:
         self.devices_path = self.data_dir / "tuya_devices.json"
         self.mqtt_username = str(mqtt_username or "").strip()
         self.mqtt_password = str(mqtt_password or "")
-        self.api_token = str(api_token or "").strip()
+        raw_tok = str(api_token or "").strip()
+        self.api_token = "" if raw_tok.startswith("{{") else raw_tok
         try:
             self.mqtt_host = _validate_mqtt_host(mqtt_host)
         except ValueError:

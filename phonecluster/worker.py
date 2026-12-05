@@ -59,9 +59,11 @@ from .discovery import DISCOVERY_PORT, DiscoveryResponder
 from .state_vault import (
     DEFAULT_WORKER_BACKUP_DIR,
     MAX_REMOTE_ARCHIVE_BYTES,
+    _ARCHIVE_FILENAME_RE,
     create_worker_state_snapshot,
     probe_backup_location,
     restore_worker_state_snapshot,
+    sha256_bytes,
     store_received_backup_archive,
     validate_backup_path,
     verify_and_apply_update_manifest,
@@ -2264,6 +2266,45 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"stored": False, "error": str(exc)})
             except OSError as exc:
                 self._send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"stored": False, "error": str(exc)})
+        elif path == "/backup/fetch":
+            try:
+                arc_path_str = str(payload.get("archive_path") or "").strip()
+                if not arc_path_str or any(c in arc_path_str for c in ("\x00", "\n", "\r")):
+                    raise ValueError("Invalid archive_path for backup fetch")
+                cand = Path(arc_path_str).expanduser()
+                if cand.is_symlink() or not cand.is_file() or not _ARCHIVE_FILENAME_RE.fullmatch(cand.name):
+                    raise ValueError(f"Invalid or missing backup archive: {arc_path_str!r}")
+                tier_val = int(payload.get("tier") or 0)
+                if tier_val == 0 and is_ubuntu_touch_os(detect_os_environment()):
+                    tier_val = 3
+                validate_backup_path(
+                    str(cand.parent),
+                    role="worker",
+                    tier=tier_val,
+                    repo_root=self.server.state._repo_root,
+                    home_dir=self.server.state._home_dir,
+                    extra_allowed_roots=self.server.state.extra_backup_roots,
+                )
+                resolved = cand.resolve()
+                st = resolved.stat()
+                if st.st_size > MAX_REMOTE_ARCHIVE_BYTES:
+                    raise ValueError(f"Backup archive exceeds maximum transfer size ({MAX_REMOTE_ARCHIVE_BYTES} bytes)")
+                raw = resolved.read_bytes()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "node_id": self.server.state.node_id,
+                        "filename": resolved.name,
+                        "size_bytes": len(raw),
+                        "archive_sha256": sha256_bytes(raw),
+                        "archive_b64": base64.b64encode(raw).decode("ascii"),
+                    },
+                )
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except OSError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
         elif path == "/backup/restore":
             try:
                 restore_app_data = bool(payload.get("restore_app_data", True))

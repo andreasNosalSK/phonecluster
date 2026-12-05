@@ -40,8 +40,8 @@ if [ -n "${ALERTS_TOKEN}" ]; then
     tk_*) ;;
     *) fail "NTFY_ALERTS_TOKEN must be an ntfy access token (tk_ followed by 29 characters)." ;;
   esac
-  if [ "${#ALERTS_TOKEN}" -ne 32 ] || [ -n "$(printf '%s' "${ALERTS_TOKEN#tk_}" | tr -d 'A-Za-z0-9_-')" ]; then
-    fail "NTFY_ALERTS_TOKEN must be an ntfy access token (tk_ followed by 29 characters)."
+  if [ "${#ALERTS_TOKEN}" -ne 32 ] || [ -n "$(printf '%s' "${ALERTS_TOKEN#tk_}" | tr -d 'A-Za-z0-9')" ]; then
+    fail "NTFY_ALERTS_TOKEN must be an ntfy access token (tk_ followed by 29 alphanumeric characters)."
   fi
   case "${TOPIC}" in
     ""|"{{"*|*[!A-Za-z0-9_-]*) fail "ALERTS_TOPIC must be letters, digits, '_' or '-' to grant the alerts token access." ;;

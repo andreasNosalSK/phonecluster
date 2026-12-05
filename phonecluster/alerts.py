@@ -26,6 +26,7 @@ import ipaddress
 import json
 import logging
 import queue
+import re
 import socket
 import threading
 import time
@@ -160,13 +161,18 @@ def _redact_url_secret(url: str) -> str:
         return "***"
 
 
+_TELEGRAM_TOKEN_RE = re.compile(r"^[0-9]{5,16}:[A-Za-z0-9_-]{8,128}$")
+_TELEGRAM_URL_SECRET_RE = re.compile(r"bot[0-9]{5,16}:[A-Za-z0-9_-]+")
+
+
 def redact_alerts_config(cfg: AlertsConfig) -> dict[str, Any]:
     """Return a UI/CLI-safe view of `AlertsConfig` with tokens and webhook secrets redacted."""
     return {
         "enabled": bool(cfg.enabled),
         "min_severity": cfg.min_severity,
         "cooldown_sec": int(cfg.cooldown_sec),
-        "ntfy_url": cfg.ntfy_url,
+        "ntfy_url_set": bool(cfg.ntfy_url),
+        "ntfy_url": _redact_url_secret(cfg.ntfy_url),
         "ntfy_token_set": bool(cfg.ntfy_token),
         "ntfy_token_configured": bool(cfg.ntfy_token),
         "ntfy_token_redacted": _redact_secret(cfg.ntfy_token),
@@ -178,6 +184,7 @@ def redact_alerts_config(cfg: AlertsConfig) -> dict[str, Any]:
         "discord_configured": bool(cfg.discord_webhook_url),
         "discord_webhook_url": _redact_url_secret(cfg.discord_webhook_url),
         "discord_webhook_redacted": _redact_url_secret(cfg.discord_webhook_url),
+        "webhook_url_set": bool(cfg.webhook_url),
         "webhook_configured": bool(cfg.webhook_url),
         "webhook_url": _redact_url_secret(cfg.webhook_url),
         "webhook_hmac_secret_set": bool(cfg.webhook_hmac_secret),
@@ -198,8 +205,10 @@ def _http_post_bytes(
     method: str = "POST",
     timeout: float = 8.0,
     opener: urllib.request.OpenerDirector | None = None,
+    allow_loopback: bool = False,
 ) -> tuple[bool, str]:
     req = urllib.request.Request(url, data=body if method == "POST" else None, headers=headers, method=method)
+    setattr(req, "_pc_webhook_policy", (True, bool(allow_loopback)))
     op = opener or _ALERT_OPENER
     try:
         with op.open(req, timeout=timeout) as resp:
@@ -214,7 +223,8 @@ def _http_post_bytes(
             except OSError:
                 pass
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        return False, str(exc)[:180]
+        clean_err = _TELEGRAM_URL_SECRET_RE.sub("bot***", str(exc))
+        return False, clean_err[:180]
 
 
 class AlertManager:
@@ -379,6 +389,8 @@ class AlertManager:
         if acfg.ntfy_url:
             try:
                 url = validate_alert_url(acfg.ntfy_url, channel="ntfy", config=cluster_cfg)
+                ntfy_parsed = urllib.parse.urlsplit(url)
+                ntfy_allow_lo = _host_is_loopback(ntfy_parsed.hostname or "")
                 prio = {"info": "3", "warning": "4", "critical": "5"}.get(severity, "3")
                 hdrs = {
                     "Content-Type": "text/plain; charset=utf-8",
@@ -388,28 +400,38 @@ class AlertManager:
                 }
                 if acfg.ntfy_token:
                     hdrs["Authorization"] = f"Bearer {acfg.ntfy_token}"
-                ok, det = _http_post_bytes(url, message.encode("utf-8"), headers=hdrs, opener=self._opener)
+                ok, det = _http_post_bytes(
+                    url,
+                    message.encode("utf-8"),
+                    headers=hdrs,
+                    opener=self._opener,
+                    allow_loopback=ntfy_allow_lo,
+                )
                 results["ntfy"] = {"ok": ok, "detail": det}
             except ValueError as exc:
                 results["ntfy"] = {"ok": False, "detail": str(exc)}
 
         # 2. Telegram
         if acfg.telegram_bot_token and acfg.telegram_chat_id:
-            tg_url = f"https://api.telegram.org/bot{acfg.telegram_bot_token}/sendMessage"
-            tg_body = safe_json_dumps(
-                {
-                    "chat_id": acfg.telegram_chat_id,
-                    "text": f"[{severity.upper()}] {cluster_name} — {title}\n{message}",
-                    "disable_web_page_preview": True,
-                }
-            ).encode("utf-8")
-            ok, det = _http_post_bytes(
-                tg_url,
-                tg_body,
-                headers={"Content-Type": "application/json"},
-                opener=self._opener,
-            )
-            results["telegram"] = {"ok": ok, "detail": det}
+            if not _TELEGRAM_TOKEN_RE.fullmatch(acfg.telegram_bot_token):
+                results["telegram"] = {"ok": False, "detail": "Invalid Telegram bot token format"}
+            else:
+                tg_url = f"https://api.telegram.org/bot{acfg.telegram_bot_token}/sendMessage"
+                tg_body = safe_json_dumps(
+                    {
+                        "chat_id": acfg.telegram_chat_id,
+                        "text": f"[{severity.upper()}] {cluster_name} — {title}\n{message}",
+                        "disable_web_page_preview": True,
+                    }
+                ).encode("utf-8")
+                ok, det = _http_post_bytes(
+                    tg_url,
+                    tg_body,
+                    headers={"Content-Type": "application/json"},
+                    opener=self._opener,
+                    allow_loopback=False,
+                )
+                results["telegram"] = {"ok": ok, "detail": det}
 
         # 3. Discord
         if acfg.discord_webhook_url:

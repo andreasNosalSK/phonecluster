@@ -211,8 +211,35 @@ if [[ "${WITH_ADGUARD}" -eq 1 ]]; then
   if [[ -x /opt/AdGuardHome/AdGuardHome ]]; then
     echo "[OK] Native AdGuard Home already installed at /opt/AdGuardHome/AdGuardHome"
   else
-    echo "Installing native AdGuard Home (no Docker)..."
-    curl -fsSL https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh | sh -s -- -v
+    echo "Installing native AdGuard Home (pinned release with SHA-256 verification)..."
+    AGH_VERSION="${ADGUARD_VERSION:-v0.107.56}"
+    case "$(uname -m)" in
+      aarch64|arm64) AGH_ARCH="arm64" ;;
+      armv7l|armv7*) AGH_ARCH="armv7" ;;
+      x86_64|amd64)  AGH_ARCH="amd64" ;;
+      *) echo "Error: Unsupported architecture '$(uname -m)' for native AdGuard Home." >&2; exit 1 ;;
+    esac
+    AGH_ASSET="AdGuardHome_linux_${AGH_ARCH}.tar.gz"
+    AGH_BASE="https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_VERSION}"
+    AGH_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pc-adguard.XXXXXX")"
+    (
+      trap 'rm -rf -- "${AGH_TMP}"' EXIT
+      curl -fsSL -o "${AGH_TMP}/${AGH_ASSET}" "${AGH_BASE}/${AGH_ASSET}"
+      if [[ -n "${ADGUARD_SHA256:-}" ]]; then
+        AGH_SHA="${ADGUARD_SHA256}"
+      else
+        curl -fsSL -o "${AGH_TMP}/checksums.txt" "${AGH_BASE}/checksums.txt"
+        AGH_SHA="$(awk -v f="./${AGH_ASSET}" -v f2="${AGH_ASSET}" '$2 == f || $2 == f2 || $2 == ("*" f2) { print $1; exit }' "${AGH_TMP}/checksums.txt")"
+      fi
+      if [[ ! "${AGH_SHA:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "Error: Could not verify SHA-256 checksum for ${AGH_ASSET}; refusing unverified binary." >&2
+        exit 1
+      fi
+      printf '%s  %s\n' "${AGH_SHA}" "${AGH_TMP}/${AGH_ASSET}" | sha256sum -c - >/dev/null
+      mkdir -p /opt/AdGuardHome
+      tar -xzf "${AGH_TMP}/${AGH_ASSET}" -C /opt
+      /opt/AdGuardHome/AdGuardHome -s install
+    )
   fi
   echo "[OK] Open AdGuard Home setup wizard at: http://${MASTER_IP}:3000"
   echo "     Then paste DNS rewrites from: pc net-audit --adguard"

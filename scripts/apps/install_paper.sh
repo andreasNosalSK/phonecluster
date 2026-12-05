@@ -40,10 +40,16 @@ trap 'rm -f "${TMP_JAR}"' EXIT
 echo "Downloading PaperMC ${PAPER_VERSION} build #${BUILD} (${JAR_NAME})..."
 curl -fsSL -o "${TMP_JAR}" "${DL_URL}"
 
-if [[ -n "${SHA256}" && "${SHA256}" != "null" ]] && command -v sha256sum >/dev/null 2>&1; then
-  printf '%s  %s\n' "${SHA256}" "${TMP_JAR}" | sha256sum -c - >/dev/null
-  echo "SHA-256 checksum verified."
+if [[ -z "${SHA256}" || "${SHA256}" == "null" || ! "${SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  echo "Error: PaperMC Fill v2 API did not return a valid SHA-256 checksum; refusing unverified JAR." >&2
+  exit 1
 fi
+if ! command -v sha256sum >/dev/null 2>&1; then
+  echo "Error: sha256sum is required to verify PaperMC JAR integrity." >&2
+  exit 1
+fi
+printf '%s  %s\n' "${SHA256}" "${TMP_JAR}" | sha256sum -c - >/dev/null
+echo "SHA-256 checksum verified."
 
 mv -f "${TMP_JAR}" "${APP_DIR}/paper.jar"
 trap - EXIT

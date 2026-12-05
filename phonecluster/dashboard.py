@@ -7389,7 +7389,14 @@ function renderAlertsPanel(data) {
     setV('al-enabled', cfg.enabled ? 'true' : 'false');
     setV('al-severity', cfg.min_severity || 'warning');
     setV('al-cooldown', String(cfg.cooldown_sec ?? 300));
-    setV('al-ntfy-url', cfg.ntfy_url || '');
+    const ntfyVal = String(cfg.ntfy_url || '');
+    if (ntfyVal.includes('***')) {
+      setV('al-ntfy-url', '');
+      setPh('al-ntfy-url', ntfyVal + ' (leave blank to keep)');
+    } else {
+      setV('al-ntfy-url', ntfyVal);
+      setPh('al-ntfy-url', 'http://<node>:8094/<topic>');
+    }
     setV('al-ntfy-token', '');
     setPh('al-ntfy-token', cfg.ntfy_token_set ? 'Configured (leave blank to keep)' : 'Optional Bearer token');
     setV('al-tg-token', '');
@@ -7397,7 +7404,8 @@ function renderAlertsPanel(data) {
     setV('al-tg-chat', cfg.telegram_chat_id || '');
     setV('al-discord-url', '');
     setPh('al-discord-url', cfg.discord_webhook_set ? 'Configured (redacted — leave blank to keep)' : 'https://discord.com/api/webhooks/...');
-    setV('al-webhook-url', cfg.webhook_url || '');
+    setV('al-webhook-url', '');
+    setPh('al-webhook-url', cfg.webhook_configured ? ((cfg.webhook_url || 'Configured') + ' (leave blank to keep)') : 'https://hooks.example.com/alerts');
     setV('al-webhook-secret', '');
     setPh('al-webhook-secret', cfg.webhook_hmac_secret_set ? 'Configured (leave blank to keep)' : 'Optional HMAC-SHA256 secret');
     setV('al-deadman-url', '');
@@ -7483,15 +7491,15 @@ async function saveAlertsConfig() {
       enabled: document.getElementById('al-enabled')?.value === 'true',
       min_severity: document.getElementById('al-severity')?.value || 'warning',
       cooldown_sec: Number(document.getElementById('al-cooldown')?.value || 300),
-      ntfy_url: (document.getElementById('al-ntfy-url')?.value || '').trim(),
       telegram_chat_id: (document.getElementById('al-tg-chat')?.value || '').trim(),
-      webhook_url: (document.getElementById('al-webhook-url')?.value || '').trim(),
       deadman_interval_sec: Number(document.getElementById('al-deadman-interval')?.value || 300),
     };
     const secretFields = [
+      ['al-ntfy-url', 'ntfy_url'],
       ['al-ntfy-token', 'ntfy_token'],
       ['al-tg-token', 'telegram_bot_token'],
       ['al-discord-url', 'discord_webhook_url'],
+      ['al-webhook-url', 'webhook_url'],
       ['al-webhook-secret', 'webhook_hmac_secret'],
       ['al-deadman-url', 'deadman_ping_url'],
     ];
@@ -7700,6 +7708,11 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             controller,
             extra_reserved_ports={int(self.server_address[1])},
         )
+        controller._battery_ingress_manager = self.ingress_manager
+        if config_path is not None:
+            def _persist_battery_cfg() -> None:
+                save_config(controller.config, config_path)
+            controller._battery_save_config_fn = _persist_battery_cfg
         if enable_ingress:
             self.ingress_manager.start_configured_routes()
         self.autoupdate_engine = AutoUpdateEngine(
@@ -8259,8 +8272,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 doc = export_cluster_stack(self.server.controller, config_path=self.server.config_path)
                 self._send_json(HTTPStatus.OK, doc)
             elif path == "/api/stack/plan":
-                doc = export_cluster_stack(self.server.controller, config_path=self.server.config_path)
-                plan = plan_cluster_stack(self.server.controller, doc, config_path=self.server.config_path)
+                live_svcs = self.server.controller.apps.list_deployed()
+                doc = export_cluster_stack(
+                    self.server.controller,
+                    config_path=self.server.config_path,
+                    live_svcs=live_svcs,
+                )
+                plan = plan_cluster_stack(
+                    self.server.controller,
+                    doc,
+                    config_path=self.server.config_path,
+                    live_svcs=live_svcs,
+                )
                 self._send_json(HTTPStatus.OK, plan)
             elif path == "/api/usb-hardening/status":
                 with self.server.controller.config_lock:
@@ -9822,11 +9845,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"node '{node_id}' not found"})
                     return
                 prev_fp = unpin_target.tls_fingerprint
-                if prev_fp:
+                prev_legacy = unpin_target.legacy_http
+                if prev_fp or prev_legacy:
                     unpin_target.tls_fingerprint = ""
+                    unpin_target.legacy_http = False
 
                     def _rb_unpin() -> None:
                         unpin_target.tls_fingerprint = prev_fp
+                        unpin_target.legacy_http = prev_legacy
 
                     if not self._save_config_or_rollback(_rb_unpin):
                         return
@@ -10774,15 +10800,26 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 for key in ("enabled", "cooldown_sec", "min_severity", "deadman_interval_sec"):
                     if key in body:
                         merged[key] = body[key]
-                for key in ("ntfy_url", "telegram_chat_id", "webhook_url"):
+                for key in ("telegram_chat_id",):
                     if key in body and isinstance(body[key], str):
                         merged[key] = body[key].strip()
-                # Secret fields: empty string keeps saved value unless `clear_<key>=true` is explicitly passed
-                for skey in ("ntfy_token", "telegram_bot_token", "discord_webhook_url", "webhook_hmac_secret", "deadman_ping_url"):
+                # Secret / redacted-URL fields: empty string or redacted '***' placeholder keeps saved value
+                # unless `clear_<key>=true` is explicitly passed.
+                for skey in (
+                    "ntfy_url",
+                    "ntfy_token",
+                    "telegram_bot_token",
+                    "discord_webhook_url",
+                    "webhook_url",
+                    "webhook_hmac_secret",
+                    "deadman_ping_url",
+                ):
                     if body.get(f"clear_{skey}") is True:
                         merged[skey] = ""
-                    elif skey in body and isinstance(body[skey], str) and body[skey].strip():
-                        merged[skey] = body[skey].strip()
+                    elif skey in body and isinstance(body[skey], str):
+                        sval = body[skey].strip()
+                        if sval and "***" not in sval:
+                            merged[skey] = sval
                 try:
                     new_al = AlertsConfig.from_dict(merged)
                     for attr, ch_name in (

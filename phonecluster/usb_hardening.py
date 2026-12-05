@@ -654,6 +654,7 @@ def apply_udev_pin_artifacts(
 
     runner = cmd_runner or subprocess.run
     reloaded: list[str] = []
+    reload_errors: list[str] = []
     for argv in (
         ["udevadm", "control", "--reload-rules"],
         ["udevadm", "trigger", "--subsystem-match=usb", "--subsystem-match=net"],
@@ -664,13 +665,19 @@ def apply_udev_pin_artifacts(
         res = runner(argv, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
         if res.returncode == 0:
             reloaded.append(" ".join(argv))
+        else:
+            reload_errors.append(f"{' '.join(argv)}: {(res.stderr or res.stdout or f'rc={res.returncode}').strip()[:160]}")
+    all_warnings = list(artifacts.get("warnings", []))
+    for rerr in reload_errors:
+        all_warnings.append(f"Reload failed ({rerr})")
     return {
-        "applied": True,
+        "applied": len(reload_errors) == 0,
         "dry_run": False,
         "files_written": [str(rules_dst), str(unit_dst), str(ifup_dst)],
         "reloaded": reloaded,
+        "reload_errors": reload_errors,
         "entries": artifacts.get("entries", []),
-        "warnings": artifacts.get("warnings", []),
+        "warnings": all_warnings,
     }
 
 
@@ -1023,22 +1030,40 @@ def apply_usb_isolation(
             pass
         return {"applied": True, "backend": "nftables", "table": spec["table"], "options": spec["options"]}
 
-    # Fallback to iptables + ip6tables
+    # Fallback to iptables + ip6tables (BOTH required so IPv6 link-local is never left open!)
+    if cmd_runner is None:
+        missing_bins = [b for b in ("iptables", "ip6tables") if not shutil.which(b)]
+        if missing_bins:
+            return {
+                "applied": False,
+                "backend": "iptables",
+                "error": f"Cannot apply complete IPv4+IPv6 USB isolation: missing {', '.join(missing_bins)} (and nft not available)",
+            }
     for argv in spec.get("iptables_fallback") or []:
-        if cmd_runner is None and not shutil.which(argv[0]):
-            continue
-        runner(argv, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0)
+        res = runner(argv, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0)
+        # `-N` exits 1 when the chain already exists; every other rule command MUST succeed!
+        is_create_chain = len(argv) >= 2 and argv[1] == "-N"
+        if res.returncode != 0 and not is_create_chain:
+            return {
+                "applied": False,
+                "backend": "iptables",
+                "error": f"{' '.join(argv)} failed: {(res.stderr or res.stdout or f'rc={res.returncode}').strip()[:240]}",
+            }
     for tbl_bin, hook, chain in (
         ("iptables", "INPUT", "PHONECLUSTER_USB_IN"),
         ("iptables", "FORWARD", "PHONECLUSTER_USB_FWD"),
         ("ip6tables", "INPUT", "PHONECLUSTER_USB6_IN"),
         ("ip6tables", "FORWARD", "PHONECLUSTER_USB6_FWD"),
     ):
-        if cmd_runner is None and not shutil.which(tbl_bin):
-            continue
         chk = runner([tbl_bin, "-C", hook, "-j", chain], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0)
         if chk.returncode != 0:
-            runner([tbl_bin, "-I", hook, "1", "-j", chain], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0)
+            ins = runner([tbl_bin, "-I", hook, "1", "-j", chain], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0)
+            if ins.returncode != 0:
+                return {
+                    "applied": False,
+                    "backend": "iptables",
+                    "error": f"{tbl_bin} -I {hook} 1 -j {chain} failed: {(ins.stderr or ins.stdout or f'rc={ins.returncode}').strip()[:240]}",
+                }
     return {"applied": True, "backend": "iptables", "table": spec["table"], "options": spec["options"]}
 
 
@@ -1114,17 +1139,40 @@ def inspect_usb_isolation_status(*, cmd_runner: CommandRunner | None = None) -> 
     if cmd_runner is not None or shutil.which("iptables"):
         try:
             r4 = runner(["iptables", "-S", "PHONECLUSTER_USB_IN"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
-            if r4.returncode == 0:
+            if r4.returncode == 0 and "-j DROP" in r4.stdout:
+                r4_in = runner(["iptables", "-S", "INPUT"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
+                if r4_in.returncode == 0 and r4_in.stdout.strip() and "-j PHONECLUSTER_USB_IN" not in r4_in.stdout:
+                    return {
+                        "active": False,
+                        "backend": "iptables",
+                        "table": "PHONECLUSTER_USB_IN",
+                        "ipv6_blocked": False,
+                        "lateral_blocked": False,
+                        "ntp_allowed": False,
+                        "established_ok": False,
+                        "raw": r4.stdout[:4000],
+                    }
+                r4_fwd = runner(["iptables", "-S", "PHONECLUSTER_USB_FWD"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
+                r4_fwd_top = runner(["iptables", "-S", "FORWARD"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
+                fwd_hooked = not (r4_fwd_top.returncode == 0 and r4_fwd_top.stdout.strip()) or ("-j PHONECLUSTER_USB_FWD" in r4_fwd_top.stdout)
+                lateral_ok = (
+                    r4_fwd.returncode == 0
+                    and fwd_hooked
+                    and "pcusb+" in r4_fwd.stdout
+                    and "-j DROP" in r4_fwd.stdout
+                )
                 r6_ok = False
                 if cmd_runner is not None or shutil.which("ip6tables"):
                     r6 = runner(["ip6tables", "-S", "PHONECLUSTER_USB6_IN"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
-                    r6_ok = r6.returncode == 0 and "-j DROP" in r6.stdout
+                    r6_in = runner(["ip6tables", "-S", "INPUT"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
+                    r6_hooked = not (r6_in.returncode == 0 and r6_in.stdout.strip()) or ("-j PHONECLUSTER_USB6_IN" in r6_in.stdout)
+                    r6_ok = r6.returncode == 0 and r6_hooked and "-j DROP" in r6.stdout
                 return {
                     "active": True,
                     "backend": "iptables",
                     "table": "PHONECLUSTER_USB_IN",
                     "ipv6_blocked": r6_ok,
-                    "lateral_blocked": True,
+                    "lateral_blocked": lateral_ok,
                     "ntp_allowed": "--dport 123" in r4.stdout,
                     "established_ok": "ESTABLISHED" in r4.stdout,
                     "raw": r4.stdout[:4000],
@@ -1399,16 +1447,19 @@ def apply_usbguard_policy(
         secs = max(10, min(600, int(test_seconds)))
         backup_file = dst.parent / ".rules.conf.phonecluster-rollback"
         _atomic_write_text(backup_file, prev_backup if prev_backup is not None else "allow\n", mode=0o600)
-        # Schedule non-blocking dead-man's rollback via systemd-run if available
+        # Schedule non-blocking dead-man's rollback via systemd-run if available (positional args, no quoting risk)
         if cmd_runner is None and shutil.which("systemd-run"):
-            runner(
+            r_rb = runner(
                 [
                     "systemd-run",
                     "--unit=phonecluster-usbguard-rollback",
                     f"--on-active={secs}s",
                     "/bin/sh",
                     "-c",
-                    f'if [ -f "{backup_file}" ]; then cp "{backup_file}" "{dst}" && systemctl restart usbguard; fi',
+                    'if [ -f "$1" ]; then cp -- "$1" "$2" && systemctl restart usbguard; fi',
+                    "_",
+                    str(backup_file),
+                    str(dst),
                 ],
                 shell=False,
                 stdin=subprocess.DEVNULL,
@@ -1416,7 +1467,7 @@ def apply_usbguard_policy(
                 text=True,
                 timeout=10.0,
             )
-            rollback_scheduled = True
+            rollback_scheduled = r_rb.returncode == 0
 
     return {
         "applied": True,

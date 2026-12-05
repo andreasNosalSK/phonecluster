@@ -404,6 +404,8 @@ class MasterController:
         self.apps = AppManager(self)
         self.alerts = AlertManager(self)
         self.battery_guard = BatteryHealthGuard(self)
+        self._battery_save_config_fn: Callable[[], None] | None = None
+        self._battery_ingress_manager: Any | None = None
         self._node_online_state: dict[str, bool] = {}
         self._node_overheated_state: dict[str, bool] = {}
 
@@ -1706,9 +1708,13 @@ class MasterController:
             s_cfg = replace(self.config.safety)
         # Evaluate Master-side battery swell-risk guard & node offline/recovered + thermal alerts
         try:
-            bat_reports = self.battery_guard.process_snapshots(snapshots)
+            bat_reports = self.battery_guard.process_snapshots(
+                snapshots,
+                ingress_manager=self._battery_ingress_manager,
+                save_config_fn=self._battery_save_config_fn,
+            )
         except Exception as exc:
-            LOG.debug("Battery guard evaluation error: %s", exc)
+            LOG.warning("Battery guard evaluation error: %s", exc)
             bat_reports = {}
         for snap in snapshots:
             nid = snap.node.id

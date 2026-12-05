@@ -208,6 +208,7 @@ def send_socket_recovery_request(
     if not sp.exists():
         return {
             "ok": False,
+            "helper_missing": True,
             "error": f"Privileged USB recovery socket not available at {socket_path} (install phonecluster-usb-recover.socket).",
         }
     raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
@@ -294,11 +295,13 @@ Requires=phonecluster-usb-recover.socket
 [Service]
 Type=simple
 User=root
+Restart=on-failure
+RestartSec=2
 ExecStart=/usr/bin/python3 -I {helper_path} --package-root {package_root} --config {config_path} --socket {socket_path} --allowed-group {socket_group}
 PrivateTmp=yes
 ProtectHome=read-only
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
 UMask=0077
 """
     return {
@@ -401,8 +404,8 @@ class UsbFreezeWatchdog:
                     node_id=nid,
                     metadata={"action": act, "stage": event.get("stage")},
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                LOG.warning("Failed dispatching USB watchdog alert for %s: %s", nid, exc)
         return entry
 
     def _wd_cfg(self) -> UsbWatchdogConfig:
@@ -421,8 +424,8 @@ class UsbFreezeWatchdog:
                     if row.get("node_id") == node.id:
                         usb_info = row.get("usb") or {}
                         return int(usb_info.get("consecutive_failures") or 0)
-            except Exception:
-                pass
+            except Exception as exc:
+                LOG.warning("Failed reading USB probe failure count for %s: %s", node.id, exc)
         return 0
 
     def _default_adb_reconcile(self, node: NodeConfig) -> dict[str, Any]:
@@ -566,6 +569,9 @@ class UsbFreezeWatchdog:
             if cfg.dual_plane_wifi_reconcile and node.has_dual_plane():
                 wfn = self._wifi_reconcile_fn or (lambda n: reconcile_phone_ip_via_wifi(self.controller, n))
                 wifi_rec = wfn(node)
+            wifi_note = ""
+            if isinstance(wifi_rec, dict) and not wifi_rec.get("ok"):
+                wifi_note = f" (Wi-Fi IP reconcile failed: {wifi_rec.get('error') or 'unknown'})"
             result = {
                 "node_id": node.id,
                 "mode": "rndis",
@@ -575,7 +581,7 @@ class UsbFreezeWatchdog:
                 "action": "stage1_link_bounce",
                 "ok": bool(resp.get("ok")),
                 "wifi_reconcile": wifi_rec,
-                "detail": str(resp.get("detail") or resp.get("error") or "Bounced pcusb link via socket helper"),
+                "detail": str(resp.get("detail") or resp.get("error") or "Bounced pcusb link via socket helper") + wifi_note,
             }
         elif cur_stage == 2:
             resp = self._socket_call_fn(
@@ -587,6 +593,9 @@ class UsbFreezeWatchdog:
             if mode == "rndis" and cfg.dual_plane_wifi_reconcile and node.has_dual_plane():
                 wfn = self._wifi_reconcile_fn or (lambda n: reconcile_phone_ip_via_wifi(self.controller, n))
                 wifi_rec = wfn(node)
+            wifi_note = ""
+            if isinstance(wifi_rec, dict) and not wifi_rec.get("ok"):
+                wifi_note = f" (Wi-Fi IP reconcile failed: {wifi_rec.get('error') or 'unknown'})"
             result = {
                 "node_id": node.id,
                 "mode": mode,
@@ -596,7 +605,7 @@ class UsbFreezeWatchdog:
                 "action": "stage2_sysfs_reenumerate",
                 "ok": bool(resp.get("ok")),
                 "wifi_reconcile": wifi_rec,
-                "detail": str(resp.get("detail") or resp.get("error") or "Sysfs authorized toggle via socket helper"),
+                "detail": str(resp.get("detail") or resp.get("error") or "Sysfs authorized toggle via socket helper") + wifi_note,
             }
         else:
             # Stage 3: Opt-in per-port uhubctl power cycle with Pi-safe hub/NIC/disk checks!
@@ -653,11 +662,19 @@ class UsbFreezeWatchdog:
                         "detail": str(resp.get("detail") or resp.get("error") or "Cycled hub port via socket helper"),
                     }
 
+        helper_missing = (not result.get("ok")) and (
+            bool(result.get("helper_missing"))
+            or "not available" in str(result.get("detail") or "").lower()
+            or "not found" in str(result.get("detail") or "").lower()
+            or "no such file" in str(result.get("detail") or "").lower()
+            or "connection refused" in str(result.get("detail") or "").lower()
+        )
         with self._lock:
-            self._node_stage[node.id] = cur_stage
             self._last_reset_ts[node.id] = now
-            if result.get("action") not in {"stage3_uhubctl_disabled", "stage3_uhubctl_refused"}:
-                self._reset_history.setdefault(node.id, []).append(now)
+            if not helper_missing:
+                self._node_stage[node.id] = cur_stage
+                if result.get("action") not in {"stage3_uhubctl_disabled", "stage3_uhubctl_refused"}:
+                    self._reset_history.setdefault(node.id, []).append(now)
 
         return self._record_event(result)
 

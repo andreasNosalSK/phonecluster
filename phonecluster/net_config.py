@@ -122,6 +122,11 @@ def generate_mikrotik_config(
             f'add chain=forward action=drop src-address={net} out-interface-list={wan_interface_list} comment="PhoneCluster: block Cluster VLAN -> WAN"',
             f'add chain=forward action=drop src-address={net} dst-address={lan_net} comment="PhoneCluster: block Cluster VLAN -> Main LAN"',
             "",
+            "# 5. IPv6 isolation (block Cluster VLAN IPv6 forwarding to WAN / Main LAN unless explicitly configured)",
+            "/ipv6 firewall filter",
+            f'add chain=forward action=drop in-interface={vlan_interface} out-interface-list={wan_interface_list} comment="PhoneCluster: block Cluster VLAN IPv6 -> WAN"',
+            f'add chain=forward action=drop in-interface={vlan_interface} comment="PhoneCluster: block Cluster VLAN lateral IPv6 forwarding"',
+            "",
             "# ---------------------------------------------------------------------------",
             "# MANDATORY OPERATIONAL REMINDERS (DO NOT SKIP):",
             "# 1. Prevent Android Wi-Fi from disconnecting on a no-WAN VLAN:",
@@ -192,12 +197,14 @@ def generate_wireguard_config(
             f"ListenPort = {lp}",
             "PrivateKey = <MASTER_SERVER_PRIVATE_KEY>",
             "# Restrict WireGuard clients strictly to Master Dashboard + active Ingress ports (no direct worker routing):",
-            f'PostUp = nft add table inet phonecluster_wg; nft flush table inet phonecluster_wg; '
-            f'nft "add chain inet phonecluster_wg input {{ type filter hook input priority 0; policy accept; }}"; '
-            f'nft "add rule inet phonecluster_wg input iifname != \\"wg0\\" return"; '
-            f'nft "add rule inet phonecluster_wg input ct state established,related accept"; '
+            'PostUp = nft add table inet phonecluster_wg; nft flush table inet phonecluster_wg; '
+            'nft "add chain inet phonecluster_wg input { type filter hook input priority 0; policy accept; }"; '
+            'nft "add rule inet phonecluster_wg input iifname != \\"%i\\" return"; '
+            'nft "add rule inet phonecluster_wg input ct state established,related accept"; '
             + "; ".join(f'nft "add rule inet phonecluster_wg input {r}"' for r in nft_rules)
-            + '; nft "add rule inet phonecluster_wg input drop"',
+            + '; nft "add rule inet phonecluster_wg input drop"; '
+            'nft "add chain inet phonecluster_wg forward { type filter hook forward priority 0; policy accept; }"; '
+            'nft "add rule inet phonecluster_wg forward iifname \\"%i\\" drop"',
             "PostDown = nft delete table inet phonecluster_wg 2>/dev/null || true",
             "",
             "[Peer]",

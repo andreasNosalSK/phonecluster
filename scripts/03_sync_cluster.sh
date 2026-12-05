@@ -193,8 +193,7 @@ python3 -m phonecluster.config_transfer config/cluster.json"
     ssh -p "${SSH_PORT}" -- "${TARGET}" \
       "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.workertls ensure --node-id ${SQ_NID}" < /dev/null || true
   )"
-  python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${NODE_ID}" "${TLS_JSON}" <<'PY' \
-    || echo "  TLS: could not record the certificate of '${NODE_ID}'; the Master refuses it until it is pinned." >&2
+  python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${NODE_ID}" "${TLS_JSON}" <<'PY'
 import json, sys
 cfg_path, module_root, node_id, raw = sys.argv[1:]
 sys.path.insert(0, module_root)
@@ -210,7 +209,11 @@ if not isinstance(info, dict) or not info.get("available") or not info.get("fing
     print(f"  TLS: WARNING: '{node_id}' has no TLS certificate ({reason})", file=sys.stderr)
     print(f"       The Master refuses it unless you allow legacy HTTP: pc tls allow-http {node_id}", file=sys.stderr)
     raise SystemExit(0)
-res = pin_node_fingerprint(cfg_path, node_id, info["fingerprint"])
+try:
+    res = pin_node_fingerprint(cfg_path, node_id, info["fingerprint"])
+except Exception as exc:
+    print(f"  TLS: ERROR: could not persist certificate pin for '{node_id}': {exc}", file=sys.stderr)
+    raise SystemExit(1)
 if res["status"] == "changed":
     print(f"  TLS: '{node_id}' has a NEW certificate; re-pinned over SSH "
           f"(was {short_fingerprint(res['previous'])}..., now {format_fingerprint(res['fingerprint'])})")

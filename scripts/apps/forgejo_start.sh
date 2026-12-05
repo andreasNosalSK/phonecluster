@@ -29,7 +29,7 @@ case "${SECRET_KEY:-}" in
   ""|"{{"*) fail "SECRET_KEY is not set; refusing to start Forgejo with an open install page." ;;
 esac
 case "${ADMIN_PASSWORD}" in
-  ""|"{{"*) fail "FORGEJO_ADMIN_PASSWORD is not set; refusing to start Forgejo without an admin." ;;
+  ""|"{{"*|-*) fail "FORGEJO_ADMIN_PASSWORD is not set or invalid; refusing to start Forgejo without an admin." ;;
 esac
 case "${ADMIN_USER}" in
   ""|-*|*[!A-Za-z0-9._-]*) fail "FORGEJO_ADMIN_USER must be letters, digits, '.', '_' or '-'." ;;
@@ -44,7 +44,10 @@ case "${WAIT_TRIES}" in
 esac
 
 bootstrap_admin() {
-  port="${HTTP_PORT:-3000}"
+  port="${FORGEJO__server__HTTP_PORT:-${HTTP_PORT:-3000}}"
+  case "${port}" in
+    ""|*[!0-9]*) port=3000 ;;
+  esac
   tries=0
   until wget -q -O /dev/null "http://127.0.0.1:${port}/api/healthz" 2>/dev/null; do
     tries=$((tries + 1))

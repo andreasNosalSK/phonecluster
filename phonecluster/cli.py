@@ -89,6 +89,7 @@ from .workertls import (
     ensure_worker_identity,
     format_fingerprint,
     http_fallback_targets,
+    is_same_host_endpoint,
     load_worker_identity,
     node_transport_modes,
     node_transport_summary,
@@ -1294,10 +1295,14 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
             return 2
         cfg_path = resolve_config_path(args.config).resolve()
         if sub_act == "install-helper":
-            units = generate_socket_helper_units(
-                config_path=str(cfg_path),
-                socket_group=str(getattr(args, "socket_group", "phonecluster") or "phonecluster"),
-            )
+            try:
+                units = generate_socket_helper_units(
+                    config_path=str(cfg_path),
+                    socket_group=str(getattr(args, "socket_group", "phonecluster") or "phonecluster"),
+                )
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
             if args.json:
                 print(json.dumps(units, indent=2))
                 return 0
@@ -2352,6 +2357,15 @@ def _tls_status(cfg: Any, args: argparse.Namespace) -> int:
 def _tls_pin(cfg: Any, cfg_path: Path, args: argparse.Namespace) -> int:
     node = cfg.get_node(args.node_id)
     if args.local:
+        is_adb = node.adb is not None or any(str(t).strip().lower() == "usb-mode:adb" for t in node.tags)
+        same_host = (not is_adb) and is_same_host_endpoint(node.host) and (not node.usb_host or is_same_host_endpoint(node.usb_host))
+        if not same_host and not getattr(args, "tls_dir", ""):
+            print(
+                f"Error: '{node.id}' ({node.host}) is not on this machine, so its certificate cannot be read locally. "
+                "Pass the fingerprint from `pc tls show` on that phone instead.",
+                file=sys.stderr,
+            )
+            return 2
         try:
             identity = load_worker_identity(getattr(args, "tls_dir", "") or None)
         except TLSIdentityError as exc:
@@ -2405,8 +2419,9 @@ def _cmd_tls(args: argparse.Namespace) -> int:
         if action == "unpin":
             node = cfg.get_node(args.node_id)
             node.tls_fingerprint = ""
+            node.legacy_http = False
             save_config(cfg, cfg_path)
-            print(f"Removed the pinned certificate of {node.id}. The Master now refuses it unless you re-pin it or run `pc tls allow-http {node.id}`.")
+            print(f"Removed the pinned certificate of {node.id} (and cleared any legacy_http fallback). The Master now refuses it unless you re-pin it or run `pc tls allow-http {node.id}`.")
             print(_TLS_RELOAD_HINT)
             return 0
     except KeyError as exc:

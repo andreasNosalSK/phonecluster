@@ -14,8 +14,12 @@ version-controlled JSON file (`cluster-stack.json`) with ZERO secret leakage:
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
+import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,19 +30,28 @@ from .config import (
     validate_node_id,
 )
 
+LOG = logging.getLogger("phonecluster.stack_sync")
+
 _SECRET_ENV_KEY_RE = re.compile(
-    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API[_-]?KEY|PRIVATE[_-]?KEY|AUTH|CREDENTIAL|COOKIE|SIGNING)",
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API[_-]?KEY|PRIVATE[_-]?KEY|AUTH|CREDENTIAL|COOKIE|SIGNING|ALERTS_TOPIC)",
     re.IGNORECASE,
 )
 
 
 def is_secret_env_key(key: str, val: Any = "") -> bool:
-    """Return True if an env key or placeholder value looks sensitive and must NEVER be exported."""
+    """Return True if an env key or value looks sensitive (incl. URL credentials) and must NEVER be exported."""
     if _SECRET_ENV_KEY_RE.search(str(key or "")):
         return True
-    sval = str(val or "")
+    sval = str(val or "").strip()
     if sval.startswith("{{secret:") and sval.endswith("}}"):
         return True
+    if "://" in sval:
+        try:
+            parsed = urllib.parse.urlsplit(sval)
+            if parsed.username is not None or parsed.password is not None:
+                return True
+        except ValueError:
+            pass
     return False
 
 
@@ -59,14 +72,19 @@ def export_cluster_stack(
     controller: Any,
     *,
     config_path: Path | None = None,
+    live_svcs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Export declarative, secret-free desired cluster state suitable for version control."""
     cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
     state_map = controller.apps.load_apps_state(config_path=cfg_p)
-    try:
-        live_svcs = controller.apps.list_deployed()
-    except Exception:
-        live_svcs = []
+    warnings: list[str] = []
+    if live_svcs is None:
+        try:
+            live_svcs = controller.apps.list_deployed()
+        except Exception as exc:
+            LOG.warning("export_cluster_stack: list_deployed failed: %s", exc)
+            warnings.append(f"Live service discovery failed ({exc}); exported from apps_state.json only.")
+            live_svcs = []
 
     apps_by_name: dict[str, dict[str, Any]] = {}
     for app_name, rec in sorted(state_map.items()):
@@ -129,7 +147,7 @@ def export_cluster_stack(
         }
         cluster_name = cfg.cluster_name
 
-    return {
+    out: dict[str, Any] = {
         "schema_version": 1,
         "cluster_name": cluster_name,
         "exported_at": int(time.time()),
@@ -138,6 +156,9 @@ def export_cluster_stack(
         "thermal": thermal_cfg,
         "backup": backup_cfg,
     }
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 def validate_stack_document(raw: Any) -> dict[str, Any]:
@@ -211,16 +232,21 @@ def plan_cluster_stack(
     desired_raw: dict[str, Any],
     *,
     config_path: Path | None = None,
+    live_svcs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Diff `desired_raw` against live `apps_state.json`, deployed workers, and configured Ingress routes."""
     desired = validate_stack_document(desired_raw)
     cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
 
     state_map = controller.apps.load_apps_state(config_path=cfg_p)
-    try:
-        live_svcs = controller.apps.list_deployed()
-    except Exception:
-        live_svcs = []
+    warnings: list[str] = []
+    if live_svcs is None:
+        try:
+            live_svcs = controller.apps.list_deployed()
+        except Exception as exc:
+            LOG.warning("plan_cluster_stack: list_deployed failed: %s", exc)
+            warnings.append(f"Live service discovery failed ({exc}); diff computed from apps_state.json only.")
+            live_svcs = []
 
     live_by_app: dict[str, dict[str, Any]] = {}
     for app_name, rec in state_map.items():
@@ -334,13 +360,16 @@ def plan_cluster_stack(
         "in_sync": sum(1 for a in app_actions if a["action"] == "in_sync") + sum(1 for r in route_actions if r["action"] == "in_sync"),
         "missing_node": sum(1 for a in app_actions if a["action"] == "missing_node") + sum(1 for r in route_actions if r["action"] == "missing_node"),
     }
-    return {
+    plan_out: dict[str, Any] = {
         "ok": True,
         "apps": app_actions,
         "ingress_routes": route_actions,
         "counts": counts,
         "in_sync": counts["deploy"] == 0 and counts["update"] == 0 and counts["missing_node"] == 0,
     }
+    if warnings:
+        plan_out["warnings"] = warnings
+    return plan_out
 
 
 def apply_cluster_stack(
@@ -369,6 +398,29 @@ def apply_cluster_stack(
     rebuilt_nodes: set[str] = set()
 
     for act in plan["apps"]:
+        if act["action"] == "update":
+            spec = spec_by_app[act["app"]]
+            cur_n = act.get("current_node")
+            want_n = spec["node"] if (spec["node"] and spec["node"] in known_nodes) else None
+            if cur_n and want_n and cur_n != want_n:
+                try:
+                    mres = controller.apps.move_app(
+                        spec["app"],
+                        from_node=str(cur_n),
+                        target_node=str(want_n),
+                        dry_run=False,
+                        config_path=cfg_p,
+                        ingress_manager=ingress_manager,
+                        save_config_fn=save_config_fn,
+                    )
+                    deployed.append(mres)
+                    if mres.get("ok"):
+                        rebuilt_nodes.add(str(want_n))
+                    else:
+                        errors.append(f"{spec['app']}: {mres.get('error') or 'move failed'}")
+                except Exception as exc:
+                    errors.append(f"{spec['app']}: {exc}")
+            continue
         if act["action"] not in {"deploy", "missing_node"}:
             continue
         spec = spec_by_app[act["app"]]
@@ -434,6 +486,10 @@ def apply_cluster_stack(
                         node_ids=sorted(rebuilt_nodes),
                         config_path=cfg_p,
                     )
+                    if isinstance(restored_res, dict) and not restored_res.get("ok"):
+                        errors.append(
+                            f"restore {newest_id}: {restored_res.get('error') or 'one or more workers failed restore'}"
+                        )
                 except Exception as exc:
                     errors.append(f"restore {newest_id}: {exc}")
 
@@ -451,5 +507,18 @@ def apply_cluster_stack(
 def write_stack_file(doc: dict[str, Any], out_path: Path) -> Path:
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    data = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".stack-", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return dest

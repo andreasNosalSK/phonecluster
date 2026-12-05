@@ -3,6 +3,7 @@
 # and `dist/SHA256SUMS` with zero CI-held signing keys and a strictly non-networked,
 # non-destructive postinst script.
 set -euo pipefail
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/dist"
@@ -57,9 +58,12 @@ for rel, src_path in sorted(files.items()):
     out = dst / rel
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(src_path.read_bytes())
-    mode = 0o755 if (rel == "phonecluster_cli.py" or rel.endswith(".sh")) else 0o644
+    mode = 0o755 if (rel in {"phonecluster_cli.py", "scripts/phonecluster-usb-recover.py"} or rel.endswith(".sh")) else 0o644
     out.chmod(mode)
+for d in [dst, *sorted(p for p in dst.rglob("*") if p.is_dir())]:
+    d.chmod(0o755)
 PY
+chmod 0755 "${PKG_ROOT}" "${PKG_ROOT}/DEBIAN" "${PKG_ROOT}/opt" "${PKG_ROOT}/opt/phonecluster" "${PKG_ROOT}/usr" "${PKG_ROOT}/usr/local" "${PKG_ROOT}/usr/local/bin"
 
 cat > "${PKG_ROOT}/usr/local/bin/pc" <<'EOF'
 #!/usr/bin/env bash
@@ -90,7 +94,7 @@ chmod 0644 "${PKG_ROOT}/DEBIAN/control"
 cat > "${PKG_ROOT}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
-chmod 0755 /usr/local/bin/pc /opt/phonecluster/phonecluster_cli.py 2>/dev/null || true
+chmod 0755 /usr/local/bin/pc /opt/phonecluster/phonecluster_cli.py /opt/phonecluster/scripts/phonecluster-usb-recover.py 2>/dev/null || true
 echo "PhoneCluster installed into /opt/phonecluster (CLI wrapper: /usr/local/bin/pc)."
 echo "Existing configs, custom profiles, and backups were preserved untouched."
 exit 0
@@ -132,6 +136,7 @@ def _make_tar_gz(base_dir: pathlib.Path, *, include_debian: bool) -> bytes:
                 with p.open("rb") as fh:
                     tf.addfile(ti, fh)
             elif p.is_dir():
+                ti.mode = 0o755
                 tf.addfile(ti)
     return buf.getvalue()
 

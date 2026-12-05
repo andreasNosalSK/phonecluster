@@ -38,8 +38,9 @@
     },
     "tier2_debian": {
       "apt": ["curl", "ca-certificates", "tar"],
+      "install_script": "scripts/apps/install_beszel.sh",
       "workdir": "/srv/phonecluster/beszel-hub",
-      "install_cmd": "mkdir -p /srv/phonecluster/beszel-hub/beszel_data && (test -x /srv/phonecluster/beszel-hub/beszel || (curl -fsSL https://github.com/henrygd/beszel/releases/latest/download/beszel_Linux_arm64.tar.gz | tar -xz -C /srv/phonecluster/beszel-hub beszel && chmod 755 /srv/phonecluster/beszel-hub/beszel))",
+      "install_cmd": "sh /srv/phonecluster/beszel-hub/install_beszel.sh",
       "start_cmd": "exec /srv/phonecluster/beszel-hub/beszel serve --http 0.0.0.0:8090 --dir /srv/phonecluster/beszel-hub/beszel_data"
     }
   }

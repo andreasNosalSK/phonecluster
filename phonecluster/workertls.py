@@ -521,6 +521,8 @@ def is_same_host_endpoint(host: str) -> bool:
     lookup happens here.
     """
     h = normalize_host(host)
+    if not h:
+        return False
     if is_loopback_or_unspecified_host(h):
         return True
     try:

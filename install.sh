@@ -91,7 +91,21 @@ pc_valid_ref() {
 }
 
 pc_git() {
-  LC_ALL=C GIT_TERMINAL_PROMPT=0 git -C "${INSTALL_DIR}" "$@"
+  LC_ALL=C GIT_TERMINAL_PROMPT=0 git \
+    -c core.hooksPath=/dev/null \
+    -c core.fsmonitor=false \
+    -c protocol.ext.allow=never \
+    -c transfer.fsckObjects=true \
+    -C "${INSTALL_DIR}" "$@"
+}
+
+pc_valid_repo_url() {
+  local u="$1"
+  [[ -n "${u}" && "${u}" != -* && "${u}" != *$'\n'* && "${u}" != *$'\r'* && "${u}" != *[[:space:]]* ]] || return 1
+  case "${u}" in
+    ext::*|fd::*) return 1 ;;
+  esac
+  return 0
 }
 
 # Commit messages are untrusted: replace terminal controls and bidi overrides before printing.
@@ -136,12 +150,16 @@ pc_select_ref() {
         echo "Error: unknown PhoneCluster commit '${RELEASE_REF}': no commit has that id (a ref of 7 to 64 hex digits always names a commit)." >&2
         return 1
       fi
-      for other in "refs/tags/${RELEASE_REF}" "refs/remotes/origin/${RELEASE_REF}"; do
-        if other_commit="$(pc_commit_of "${other}")" && [[ "${other_commit}" != "${PC_COMMIT}" ]]; then
-          echo "Error: '${RELEASE_REF}' is commit ${PC_COMMIT:0:12}, but ${other} points to ${other_commit:0:12}; refusing the ambiguous ref." >&2
-          echo "  A tag or branch named like a commit id could redirect a pinned install. Ask the maintainer why it exists." >&2
-          return 1
-        fi
+      local ref_lower cand
+      ref_lower="$(printf '%s' "${RELEASE_REF}" | tr '[:upper:]' '[:lower:]')"
+      for cand in "${RELEASE_REF}" $([[ "${ref_lower}" != "${RELEASE_REF}" ]] && printf '%s' "${ref_lower}"); do
+        for other in "refs/tags/${cand}" "refs/remotes/origin/${cand}"; do
+          if other_commit="$(pc_commit_of "${other}")" && [[ "${other_commit}" != "${PC_COMMIT}" ]]; then
+            echo "Error: '${RELEASE_REF}' is commit ${PC_COMMIT:0:12}, but ${other} points to ${other_commit:0:12}; refusing the ambiguous ref." >&2
+            echo "  A tag or branch named like a commit id could redirect a pinned install. Ask the maintainer why it exists." >&2
+            return 1
+          fi
+        done
       done
       PC_KIND="commit"
       return 0
@@ -169,6 +187,12 @@ pc_select_ref() {
   return 1
 }
 
+pc_commit_is_signed() {
+  local object
+  object="$(pc_git cat-file commit "${PC_COMMIT}")" || return 1
+  grep -qE '^gpgsig(-sha256)? ' <<<"${object%%$'\n\n'*}"
+}
+
 # Whether the tag object (for tags) or the commit (otherwise) carries a signature.
 pc_is_signed() {
   local object
@@ -177,17 +201,16 @@ pc_is_signed() {
     object="$(pc_git cat-file tag "refs/tags/${PC_NAME}")" || return 1
     grep -qE '^-----BEGIN (PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----$' <<<"${object}"
   else
-    object="$(pc_git cat-file commit "${PC_COMMIT}")" || return 1
-    grep -qE '^gpgsig(-sha256)? ' <<<"${object%%$'\n\n'*}"
+    pc_commit_is_signed
   fi
 }
 
 pc_verify_signature() {
-  local out rc=0
-  if [[ "${PC_KIND}" == "tag" ]]; then
-    out="$(pc_git tag -v "${PC_NAME}" 2>&1 >/dev/null)" || rc=$?
+  local mode="${1:-auto}" out rc=0
+  if [[ "${mode}" != "commit" && "${PC_KIND}" == "tag" ]]; then
+    out="$(pc_git -c gpg.minTrustLevel=fully tag -v "${PC_NAME}" 2>&1 >/dev/null)" || rc=$?
   else
-    out="$(pc_git verify-commit "${PC_COMMIT}" 2>&1 >/dev/null)" || rc=$?
+    out="$(pc_git -c gpg.minTrustLevel=fully verify-commit "${PC_COMMIT}" 2>&1 >/dev/null)" || rc=$?
   fi
   [[ -z "${out}" ]] || printf '%s\n' "${out}" | pc_indent
   return "${rc}"
@@ -247,6 +270,13 @@ pc_checkout_release() {
   elif [[ "${REQUIRE_SIGNED}" -eq 1 ]]; then
     echo "Error: ${PC_NAME} is not signed, and signed releases are required (--require-signed / PHONECLUSTER_REQUIRE_SIGNED)." >&2
     return 1
+  elif [[ "${PC_KIND}" == "tag" ]] && pc_commit_is_signed; then
+    echo "Verifying the commit signature referenced by unsigned tag ${PC_NAME}..."
+    if ! pc_verify_signature commit; then
+      echo "Error: the signature on ${PC_NAME} could not be verified against a trusted key; refusing to switch." >&2
+      echo "  Import the maintainer's key (gpg --import KEYFILE with full/ultimate trust, or set gpg.ssh.allowedSignersFile for SSH signatures) and retry." >&2
+      return 1
+    fi
   fi
 
   if [[ "${mode}" == "fresh" ]]; then
@@ -254,11 +284,15 @@ pc_checkout_release() {
     pc_git log -1 --no-decorate --date=short --format='  %h %ad %s (%an)' "${PC_COMMIT}" | pc_clean
   elif [[ "${head}" == "${PC_COMMIT}" ]]; then
     echo "Already at ${PC_NAME} (${head:0:12})."
+    if [[ -n "$(pc_git status --porcelain --untracked-files=no)" ]]; then
+      echo "Error: ${INSTALL_DIR} has local changes to tracked files; commit or stash them first." >&2
+      return 1
+    fi
     pc_git checkout --quiet --detach "${PC_COMMIT}" || return 1
     return 0
   elif pc_git merge-base --is-ancestor "${head}" "${PC_COMMIT}"; then
     pc_print_incoming "${head}" "${PC_COMMIT}" || return 1
-  elif [[ "${signed}" -eq 1 ]]; then
+  elif [[ "${signed}" -eq 1 && -n "${RELEASE_REF}" ]]; then
     echo "Note: ${PC_NAME} is not a fast-forward of ${head:0:12}; switching because its signature verified."
     pc_print_incoming "${head}" "${PC_COMMIT}" || return 1
   elif [[ -z "${RELEASE_REF}" ]] && pc_git merge-base --is-ancestor "${PC_COMMIT}" "${head}"; then
@@ -365,11 +399,15 @@ if [[ -d "${INSTALL_DIR}/.git" ]]; then
       # Re-running the installer to reconfigure a phone still works offline or on a refused update.
       echo "Warning: update skipped; keeping the current checkout in ${INSTALL_DIR}." >&2
     fi
-  elif [[ -n "${RELEASE_REF}" ]]; then
-    echo "Error: git is required to check out '${RELEASE_REF}' in ${INSTALL_DIR}." >&2
+  elif [[ -n "${RELEASE_REF}" || "${REQUIRE_SIGNED}" -eq 1 ]]; then
+    echo "Error: git is required to verify/check out '${RELEASE_REF:-signed release}' in ${INSTALL_DIR}." >&2
     exit 1
   fi
 elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
+  if ! pc_valid_repo_url "${REPO_URL}"; then
+    echo "Error: Invalid PHONECLUSTER_REPO_URL '${REPO_URL}'." >&2
+    exit 2
+  fi
   if ! command -v git >/dev/null 2>&1; then
     if [[ "${IS_TERMUX}" -eq 1 ]]; then
       echo "Installing git in Termux..."
@@ -386,7 +424,12 @@ elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
     CLONE_MADE_DIR=0
   fi
   # --no-checkout: no repository file is checked out until a ref has been chosen and verified.
-  git clone --no-checkout "${REPO_URL}" "${INSTALL_DIR}"
+  LC_ALL=C GIT_TERMINAL_PROMPT=0 git \
+    -c core.hooksPath=/dev/null \
+    -c core.fsmonitor=false \
+    -c protocol.ext.allow=never \
+    -c transfer.fsckObjects=true \
+    clone --no-checkout -- "${REPO_URL}" "${INSTALL_DIR}"
   if ! pc_checkout_release fresh; then
     if [[ "${CLONE_MADE_DIR}" -eq 1 ]]; then
       rm -rf -- "${INSTALL_DIR}"
@@ -396,8 +439,8 @@ elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
     echo "Error: no verified PhoneCluster release could be checked out, so nothing was installed." >&2
     exit 1
   fi
-elif [[ -n "${RELEASE_REF}" ]]; then
-  echo "Error: ${INSTALL_DIR} is not a git checkout, so '${RELEASE_REF}' cannot be checked out there." >&2
+elif [[ -n "${RELEASE_REF}" || "${REQUIRE_SIGNED}" -eq 1 ]]; then
+  echo "Error: ${INSTALL_DIR} is not a git checkout, so '${RELEASE_REF:-a signed release}' cannot be verified there." >&2
   exit 1
 fi
 

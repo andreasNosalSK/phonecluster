@@ -104,6 +104,7 @@ def extract_battery_details(health: dict[str, Any] | None) -> dict[str, Any]:
 
 def _default_post_cutoff_webhook(url: str, payload: dict[str, Any], timeout: float = 5.0) -> bool:
     if not url or is_webhook_target_unsafe(url):
+        LOG.warning("Battery cutoff webhook rejected by SSRF guard or empty URL")
         return False
     req = urllib.request.Request(
         url,
@@ -113,8 +114,12 @@ def _default_post_cutoff_webhook(url: str, payload: dict[str, Any], timeout: flo
     )
     try:
         with _CUTOFF_OPENER.open(req, timeout=timeout) as resp:
-            return 200 <= int(getattr(resp, "status", 200)) < 300
-    except (urllib.error.URLError, OSError, ValueError):
+            ok = 200 <= int(getattr(resp, "status", 200)) < 300
+            if not ok:
+                LOG.warning("Battery cutoff webhook returned HTTP %s", getattr(resp, "status", "?"))
+            return ok
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        LOG.warning("Battery cutoff webhook request failed: %s", exc)
         return False
 
 
@@ -278,21 +283,48 @@ class BatteryHealthGuard:
                     last_c = self._last_cutoff_ts.get(node.id, 0.0)
                     should_post = (ts - last_c) >= float(webhook_cd)
                     if should_post:
-                        self._last_cutoff_ts[node.id] = ts
+                        # Stamp short failure backoff immediately so concurrent polls don't storm;
+                        # extend to full `webhook_cd` only if the cutoff webhook actually succeeds.
+                        retry_backoff = min(60.0, float(webhook_cd))
+                        self._last_cutoff_ts[node.id] = ts - max(0.0, float(webhook_cd) - retry_backoff)
                 if should_post:
-                    self._webhook_post_fn(
-                        webhook_url,
-                        {
-                            "event": "charge_off",
-                            "reason": "battery_swell_risk",
-                            "node_id": node.id,
-                            "message": "; ".join(f["message"] for f in rep["findings"]),
-                            "battery_pct": rep["details"]["battery_pct"],
-                            "voltage_mv": rep["details"]["voltage_mv"],
-                            "temp_c": rep["details"]["temp_c"],
-                            "timestamp": int(ts),
-                        },
-                    )
+                    cutoff_ok = False
+                    try:
+                        cutoff_ok = bool(
+                            self._webhook_post_fn(
+                                webhook_url,
+                                {
+                                    "event": "charge_off",
+                                    "reason": "battery_swell_risk",
+                                    "node_id": node.id,
+                                    "message": "; ".join(f["message"] for f in rep["findings"]),
+                                    "battery_pct": rep["details"]["battery_pct"],
+                                    "voltage_mv": rep["details"]["voltage_mv"],
+                                    "temp_c": rep["details"]["temp_c"],
+                                    "timestamp": int(ts),
+                                },
+                            )
+                        )
+                    except Exception as exc:
+                        LOG.warning("Battery cutoff webhook failed for %s: %s", node.id, exc)
+                        cutoff_ok = False
+                    rep["cutoff_webhook_ok"] = cutoff_ok
+                    if cutoff_ok:
+                        with self._lock:
+                            self._last_cutoff_ts[node.id] = ts
+                    else:
+                        LOG.warning(
+                            "Smart-plug charger cutoff webhook failed for %s during critical battery event; will retry shortly.",
+                            node.id,
+                        )
+                        if alerts_mgr is not None:
+                            alerts_mgr.dispatch(
+                                f"battery:{node.id}:cutoff_webhook_failed",
+                                f"Charger Cutoff Webhook FAILED on {node.id}",
+                                f"Failed to trigger charger cutoff webhook for critical battery event on {node.id}; disconnect power manually!",
+                                severity="critical",
+                                node_id=node.id,
+                            )
 
             if rep["risk_level"] == "critical" and node.role != "master":
                 reason = "; ".join(f["message"] for f in rep["findings"])[:180]
@@ -407,7 +439,12 @@ def drain_node(
             if app_name not in app_names:
                 app_names.append(app_name)
     try:
-        live_svcs = controller.apps.list_deployed()
+        live_svcs = controller.apps.list_deployed(node_ids=[clean_id])
+    except TypeError:
+        try:
+            live_svcs = controller.apps.list_deployed()
+        except Exception:
+            live_svcs = []
     except Exception:
         live_svcs = []
     for svc in live_svcs:

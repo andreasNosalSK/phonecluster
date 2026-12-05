@@ -49,6 +49,7 @@ from .state_vault import (
     build_signed_update_manifest,
     ensure_secure_dir,
     update_operation_lock,
+    validate_backup_path,
 )
 from .workertls import (
     WorkerTLSPolicyError,
@@ -332,8 +333,12 @@ class AutoUpdateEngine:
                 raw = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     base.update(raw)
-            except (OSError, ValueError):
-                pass
+                else:
+                    LOG.error("Auto-update state %s is not a JSON object; preserving corrupt flag", p)
+                    base["state_corrupt"] = True
+            except (OSError, ValueError) as exc:
+                LOG.error("Failed reading auto-update state %s (%s); refusing silent downgrade-floor reset", p, exc)
+                base["state_corrupt"] = True
         if not isinstance(base.get("blocked_refs"), list):
             base["blocked_refs"] = []
         if not isinstance(base.get("history"), list):
@@ -562,8 +567,14 @@ class AutoUpdateEngine:
                 for nid, raw_bdir in node_backup_dirs.items():
                     node_obj = self.controller.config.get_node(str(nid))
                     val = str(raw_bdir or "").strip()
-                    if any(c in val for c in "\x00\r\n"):
-                        raise ValueError(f"Invalid backup_dir for node '{nid}'")
+                    if val:
+                        validate_backup_path(
+                            val,
+                            role="worker",
+                            tier=int(node_obj.tier or 0),
+                            repo_root=self.repo_root,
+                            home_dir=self.home_dir,
+                        )
                     node_obj.backup_dir = val
 
             self.controller.config.auto_update = new_au
@@ -642,7 +653,7 @@ class AutoUpdateEngine:
                 )
             if sv is None:
                 raise ValueError(f"Target update ref must be a strict semver tag vX.Y.Z (got {clean_ref!r})")
-            if clean_ref in blocked and unattended:
+            if clean_ref in blocked and (unattended or trigger == "api"):
                 return None, f"Tag '{clean_ref}' is in blocked_refs (use `pc auto-update unblock {clean_ref}` to override)"
             if floor_semver is not None and sv < floor_semver:
                 self._record_alert(
@@ -915,6 +926,13 @@ class AutoUpdateEngine:
             state = self.load_state()
             unattended = trigger in {"timer", "apt"}
 
+            if state.get("state_corrupt") and not force:
+                return {
+                    "ok": False,
+                    "status": "state_corrupt",
+                    "message": "update_state.json is unreadable or corrupt; refusing update to protect anti-downgrade floor (pass force=True after inspecting).",
+                }
+
             if unattended and not au.enabled and not force:
                 return {"ok": True, "status": "disabled", "message": "Auto-update is disabled (auto_update.enabled=false)"}
 
@@ -1054,28 +1072,36 @@ class AutoUpdateEngine:
             # Step 5: Master checkout + compile/import sanity gate
             try:
                 self._checkout_master_commit(target_sha)
-                ok_gate, gate_msg = self._run_master_compile_and_import_gate()
-                if not ok_gate:
-                    raise RuntimeError(gate_msg)
+                if getattr(au, "run_checks_before_sync", True):
+                    ok_gate, gate_msg = self._run_master_compile_and_import_gate()
+                    if not ok_gate:
+                        raise RuntimeError(gate_msg)
             except Exception as exc:
+                rb_ok = True
+                rb_err = ""
                 if prev_sha:
                     try:
                         self._checkout_master_commit(prev_sha)
-                    except Exception:
-                        pass
+                    except Exception as rb_exc:
+                        rb_ok = False
+                        rb_err = str(rb_exc)
+                        LOG.error("Master checkout rollback to %s FAILED: %s", prev_sha, rb_exc)
                 blocked = list(state.get("blocked_refs") or [])
                 if selected_tag not in blocked:
                     blocked.append(selected_tag)
                 state["blocked_refs"] = blocked
                 msg = f"Master pre-rollout check failed for {selected_tag}: {exc}"
+                if not rb_ok:
+                    msg += f" (CRITICAL: Master rollback to {prev_sha[:12]} also failed: {rb_err})"
                 self._record_alert(state, "master_update_failed", msg, ref=selected_tag)
                 out = {
                     "ok": False,
-                    "status": "rolled_back",
+                    "status": "rolled_back" if rb_ok else "rollback_failed",
                     "from_ref": prev_ver,
                     "to_ref": selected_tag,
                     "snapshot_id": snapshot_id,
                     "failed_node": "master",
+                    "rollback_ok": rb_ok,
                     "message": msg,
                 }
                 state["last_run"] = {"ts": int(time.time()), "trigger": trigger, **out}
@@ -1244,9 +1270,11 @@ class AutoUpdateEngine:
 
             state["current_version"] = to_ref
             state["current_sha"] = target_sha
+            vault_ok = True if vault_res is None else bool(vault_res.get("ok"))
+            workers_ok = all(v.get("ok") for v in worker_results.values()) if worker_results else True
             out = {
-                "ok": all(v.get("ok") for v in worker_results.values()) if worker_results else True,
-                "status": "rolled_back_manual",
+                "ok": workers_ok and vault_ok,
+                "status": "rolled_back_manual" if (workers_ok and vault_ok) else "rollback_partial",
                 "to_ref": to_ref,
                 "target_sha": target_sha,
                 "workers": worker_results,
