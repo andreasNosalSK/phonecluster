@@ -1,0 +1,41 @@
+{
+  "name": "wyoming-piper",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": ["wyoming", "piper", "tts", "voice", "homeassistant", "ai"],
+  "hardware_notes": "Local ARM64 neural TTS for Home Assistant Assist (10200/tcp). Voice models persist under ~/phonecluster/docker-data/wyoming-piper/piper/voices.",
+  "description": "Wyoming Piper Offline Neural Text-to-Speech Server for Home Assistant Assist (10200/tcp)",
+  "arch": "arm64",
+  "min_ram_mb": 384,
+  "max_ram_mb": 768,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "wyoming-piper",
+  "ports": [
+    { "proto": "tcp", "internal": 10200, "expose": 10200 }
+  ],
+  "healthcheck": { "tcp": 10200, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PIPER_VOICE": "en_US-lessac-medium"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "rhasspy/wyoming-piper:2.5.5",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "command": ["--voice", "en_US-lessac-medium"],
+      "mounts": [
+        { "subpath": "piper/voices", "container": "/data" }
+      ],
+      "env": {}
+    }
+  }
+}

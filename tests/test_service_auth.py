@@ -388,7 +388,8 @@ class _LauncherCase(unittest.TestCase):
         return exe
 
     def run_launcher(self, script: str, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
-        prefixes = ("GO2RTC_", "SYNCTHING_", "NTFY_", "FORGEJO_", "UPTIME_KUMA_", "MEMOS_", "PHONECLUSTER_BOOTSTRAP")
+        prefixes = ("GO2RTC_", "SYNCTHING_", "NTFY_", "FORGEJO_", "UPTIME_KUMA_", "MEMOS_", "PHONECLUSTER_BOOTSTRAP",
+                    "FILEBROWSER_", "ADGUARD_")
         drop = {"ALERTS_TOPIC", "SECRET_KEY", "DISABLE_REGISTRATION", "USER", "HTTP_PORT"}
         full = {k: v for k, v in os.environ.items() if not k.startswith(prefixes) and k not in drop}
         full["PATH"] = f"{self.bin}:{full['PATH']}"
@@ -555,6 +556,8 @@ class TestUptimeKumaLauncher(_LauncherCase):
             self.assertEqual(chk.returncode, 0, chk.stderr)
         self.assertIn('socket.emit("needSetup"', js)
         self.assertIn('socket.emit("setup", user, pass', js)
+        # The deadline starts only once the real server answers, never while it starts or migrates.
+        self.assertGreater(js.index("setTimeout("), js.index('socket.on("connect"'))
         self.assertNotIn("u" * 32, js)
 
     def test_a_rejected_setup_stops_the_server(self) -> None:
@@ -596,6 +599,340 @@ class TestMemosLauncher(_LauncherCase):
             self.assertEqual(res.returncode, 1, change)
             self.assertNotIn("RAN", res.stdout)
 
+
+
+class TestBeszelInstaller(_LauncherCase):
+    """install_beszel.sh against a fake GitHub release served by a stand-in curl (no network)."""
+
+    def _release(self, files: dict[str, bytes]) -> None:
+        rel = self.tmp / "release"
+        rel.mkdir(exist_ok=True)
+        for name, data in files.items():
+            (rel / name).write_bytes(data)
+        self.fake(
+            "curl",
+            'out=""; url=""\n'
+            'while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\n'
+            f'echo "$url" >> "{self.tmp}/urls.log"\n'
+            f'f="{rel}/$(basename "$url")"; [ -f "$f" ] || exit 22; cp "$f" "$out"\n',
+        )
+
+    def _archive(self, *, symlink: bool = False) -> bytes:
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo("beszel")
+            if symlink:
+                info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+                tf.addfile(info)
+            else:
+                body = b"#!/bin/sh\necho beszel\n"
+                info.size, info.mode = len(body), 0o755
+                tf.addfile(info, io.BytesIO(body))
+        return buf.getvalue()
+
+    def _install(self, version: str | None = None) -> tuple[subprocess.CompletedProcess, Path]:
+        app = self.tmp / "app"
+        env = {"APP_DIR": str(app), "TMPDIR": str(self.tmp)}
+        if version:
+            env["BESZEL_VERSION"] = version
+        return self.run_launcher("install_beszel.sh", [], env), app
+
+    def test_default_pin_uses_new_release_file_names_and_verifies_the_checksum(self) -> None:
+        import hashlib
+
+        arc = self._archive()
+        self._release({
+            "beszel_linux_arm64.tar.gz": arc,
+            "beszel_0.21.2_checksums.txt": f"{hashlib.sha256(arc).hexdigest()}  beszel_linux_arm64.tar.gz\n".encode(),
+        })
+        res, app = self._install()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((app / "beszel").is_file())
+        self.assertIn("/v0.21.2/beszel_linux_arm64.tar.gz", (self.tmp / "urls.log").read_text())
+
+    def test_old_release_file_names_still_work(self) -> None:
+        import hashlib
+
+        arc = self._archive()
+        self._release({
+            "beszel_Linux_arm64.tar.gz": arc,
+            "checksums.txt": f"{hashlib.sha256(arc).hexdigest()}  beszel_Linux_arm64.tar.gz\n".encode(),
+        })
+        res, app = self._install("v0.13.0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((app / "beszel").is_file())
+
+    def test_refuses_hubs_without_first_user_settings_bad_checksums_and_symlinks(self) -> None:
+        import hashlib
+
+        res, app = self._install("v0.10.2")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("USER_EMAIL", res.stderr)
+        self._release({
+            "beszel_linux_arm64.tar.gz": self._archive(),
+            "beszel_0.21.2_checksums.txt": f"{'0' * 64}  beszel_linux_arm64.tar.gz\n".encode(),
+        })
+        res, app = self._install()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((app / "beszel").exists())
+        link_arc = self._archive(symlink=True)
+        self._release({
+            "beszel_linux_arm64.tar.gz": link_arc,
+            "beszel_0.21.2_checksums.txt": f"{hashlib.sha256(link_arc).hexdigest()}  beszel_linux_arm64.tar.gz\n".encode(),
+        })
+        res, app = self._install()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("regular 'beszel' binary", res.stderr)
+        self.assertFalse((app / "beszel").exists())
+
+
+class TestPaperMcInstallers(_LauncherCase):
+    """install_paper.sh / install_velocity.sh against PaperMC Fill v3 fixtures (no network)."""
+
+    def _serve(self, routes: dict[str, bytes]) -> None:
+        site = self.tmp / "site"
+        site.mkdir(exist_ok=True)
+        for url, body in routes.items():
+            (site / url.replace("/", "_").replace(":", "_")).write_bytes(body)
+        self.fake(
+            "curl",
+            'out=""; url=""\n'
+            'while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; -A) shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\n'
+            f'echo "$url" >> "{self.tmp}/urls.log"\n'
+            f'f="{site}/$(printf "%s" "$url" | tr "/:" "__")"; [ -f "$f" ] || exit 22\n'
+            'if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi\n',
+        )
+
+    def _project(self, project: str, versions: dict, builds: dict[str, list], jars: dict[str, bytes]) -> None:
+        api = f"https://fill.papermc.io/v3/projects/{project}"
+        routes = {api: json.dumps({"project": {"id": project}, "versions": versions}).encode()}
+        for ver, blist in builds.items():
+            routes[f"{api}/versions/{ver}/builds"] = json.dumps(blist).encode()
+        routes.update({url: body for url, body in jars.items()})
+        self._serve(routes)
+
+    @staticmethod
+    def _build(build_id: int, channel: str, name: str, body: bytes, host: str = "https://fill-data.papermc.io") -> tuple[dict, str]:
+        import hashlib
+
+        sha = hashlib.sha256(body).hexdigest()
+        url = f"{host}/v1/objects/{sha}/{name}"
+        return {"id": build_id, "channel": channel, "downloads": {"server:default": {
+            "name": name, "checksums": {"sha256": sha}, "size": len(body), "url": url}}}, url
+
+    def _run(self, script: str, app: Path, **env: str) -> subprocess.CompletedProcess:
+        if not shutil.which("jq"):
+            self.skipTest("jq is required by the PaperMC installers")
+        return self.run_launcher(script, [], {"APP_DIR": str(app), **env})
+
+    def test_velocity_latest_picks_the_newest_stable_release_and_verifies_it(self) -> None:
+        jar = b"velocity 4.3.1"
+        stable, url = self._build(45, "STABLE", "velocity-4.3.1-45.jar", jar)
+        self._project("velocity", {"4.0.0": ["4.3.2-SNAPSHOT", "4.3.1"]}, {"4.3.1": [stable]}, {url: jar})
+        app = self.tmp / "velocity"
+        res = self._run("install_velocity.sh", app)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((app / "velocity.jar").read_bytes(), jar)
+        self.assertNotIn("4.3.2-SNAPSHOT", (self.tmp / "urls.log").read_text())
+
+    def test_paper_latest_skips_versions_without_a_stable_build_and_honours_a_pin(self) -> None:
+        new_jar, old_jar = b"paper 26.3 alpha", b"paper 26.2"
+        alpha, alpha_url = self._build(3, "ALPHA", "paper-26.3-3.jar", new_jar)
+        stable, stable_url = self._build(80, "STABLE", "paper-26.2-80.jar", old_jar)
+        self._project("paper", {"26.3": ["26.3", "26.3-rc-1"], "26.2": ["26.2"]},
+                      {"26.3": [alpha], "26.2": [stable]}, {alpha_url: new_jar, stable_url: old_jar})
+        app = self.tmp / "paper"
+        res = self._run("install_paper.sh", app, EULA="TRUE")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((app / "paper.jar").read_bytes(), old_jar)
+        self.assertEqual((app / "eula.txt").read_text(), "eula=true\n")
+        pinned = self.tmp / "paper-pinned"
+        res = self._run("install_paper.sh", pinned, PAPER_VERSION="26.3")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((pinned / "paper.jar").read_bytes(), new_jar)
+
+    def test_tampered_jar_and_foreign_download_hosts_are_refused(self) -> None:
+        jar = b"velocity 4.3.1"
+        stable, url = self._build(45, "STABLE", "velocity-4.3.1-45.jar", jar)
+        self._project("velocity", {"4.0.0": ["4.3.1"]}, {"4.3.1": [stable]}, {url: b"tampered"})
+        app = self.tmp / "velocity"
+        res = self._run("install_velocity.sh", app)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((app / "velocity.jar").exists())
+        foreign, furl = self._build(45, "STABLE", "velocity-4.3.1-45.jar", jar, host="https://evil.example")
+        self._project("velocity", {"4.0.0": ["4.3.1"]}, {"4.3.1": [foreign]}, {furl: jar})
+        res = self._run("install_velocity.sh", app)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("unexpected Velocity download location", res.stderr)
+        self.assertFalse((app / "velocity.jar").exists())
+
+
+class TestFileBrowserStart(_LauncherCase):
+    """`install_filebrowser.sh start` creates the admin itself, so File Browser never makes admin/admin."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.log = self.tmp / "fb.log"
+        self.fb = self.fake(
+            "fb",
+            f'echo "$*" >> "{self.log}"\n'
+            'if [ "$1 $2" = "config init" ]; then touch "$4"; exit 0; fi\n'
+            'if [ "$1 $2" = "users add" ]; then exit 0; fi\n'
+            'echo "SERVE $*"\n',
+        )
+        self.db = self.tmp / "db" / "filebrowser.db"
+
+    def _start(self, **env: str) -> subprocess.CompletedProcess:
+        return self.run_launcher("install_filebrowser.sh", ["start", str(self.fb), str(self.db), "--address", "0.0.0.0"],
+                                 {"FILEBROWSER_ADMIN_PASSWORD": "f" * 32, **env})
+
+    def test_first_start_creates_only_the_generated_admin_then_serves(self) -> None:
+        res = self._start()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(calls[0].startswith("config init --database "), calls)
+        self.assertIn(f"users add phonecluster {'f' * 32} --perm.admin --database", calls[1])
+        self.assertTrue(self.db.is_file())
+        self.assertIn(f"SERVE --database {self.db} --address 0.0.0.0", res.stdout)
+        self.log.unlink()
+        res = self._start()  # an existing database is left alone
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.log.read_text(encoding="utf-8").splitlines(), [f"--database {self.db} --address 0.0.0.0"])
+
+    def test_refuses_to_start_without_a_generated_password(self) -> None:
+        for pw in ("", "{{secret:filebrowser}}", "-x"):
+            res = self._start(FILEBROWSER_ADMIN_PASSWORD=pw)
+            self.assertEqual(res.returncode, 1, pw)
+        self.assertFalse(self.log.exists())
+
+
+class TestAdGuardStart(_LauncherCase):
+    """`install_adguard.sh start` completes AdGuard Home's setup wizard itself through its install API."""
+
+    def _fakes(self, configure_ok: bool = True) -> tuple[Path, Path]:
+        posted = self.tmp / "posted.json"
+        server_log = self.tmp / "server.log"
+        self.fake(
+            "wget",
+            'body=""; url=""\n'
+            'while [ "$#" -gt 0 ]; do case "$1" in --post-file) body="$2"; shift 2;; --header|-O) shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\n'
+            'case "$url" in */get_addresses) exit 0;; esac\n'
+            f'cp "$body" "{posted}"\n'
+            f'exit {0 if configure_ok else 1}\n',
+        )
+        server = self.fake("AdGuardHome", f'echo "SERVER $*" >> "{server_log}"\nexec sleep 3\n')
+        return posted, server
+
+    def _start(self, server: Path, **env: str) -> subprocess.CompletedProcess:
+        return self.run_launcher(
+            "install_adguard.sh",
+            ["start", str(server), str(self.tmp / "work"), str(self.tmp / "conf" / "AdGuardHome.yaml"), "3000", "53"],
+            {"ADGUARD_ADMIN_PASSWORD": "a" * 32, **env},
+        )
+
+    def test_first_start_posts_the_generated_admin_and_ports(self) -> None:
+        posted, server = self._fakes()
+        res = self._start(server)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(posted.read_text(encoding="utf-8")), {
+            "web": {"ip": "0.0.0.0", "port": 3000}, "dns": {"ip": "0.0.0.0", "port": 53},
+            "username": "phonecluster", "password": "a" * 32,
+        })
+        self.assertIn("--web-addr 0.0.0.0:3000", (self.tmp / "server.log").read_text(encoding="utf-8"))
+
+    def test_a_rejected_setup_stops_the_server_and_bad_passwords_are_refused(self) -> None:
+        _posted, server = self._fakes(configure_ok=False)
+        res = self._start(server)
+        self.assertNotEqual(res.returncode, 0)  # the fake server was stopped before its 3 s ran out
+        self.assertIn("rejected the setup", res.stderr)
+        for pw in ("", "{{secret:adguard-home}}", "short", 'quote"break'):
+            self.assertEqual(self._start(server, ADGUARD_ADMIN_PASSWORD=pw).returncode, 1, pw)
+
+    def test_an_existing_config_skips_the_setup(self) -> None:
+        posted, server = self._fakes()
+        (self.tmp / "conf").mkdir()
+        (self.tmp / "conf" / "AdGuardHome.yaml").write_text("users: []\n", encoding="utf-8")
+        res = self._start(server)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(posted.exists())
+
+
+class TestCaddyStart(_LauncherCase):
+    def test_writes_a_starter_caddyfile_only_when_missing(self) -> None:
+        self.fake("caddy", 'echo "CADDY $*"\n')
+        cf = self.tmp / "etc" / "Caddyfile"
+        res = self.run_launcher("caddy_start.sh", [str(cf), "caddy", "run", "--config", str(cf)], {})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        text = cf.read_text(encoding="utf-8")
+        self.assertIn("admin off", text)
+        self.assertIn("on_demand", text)
+        self.assertIn(f"CADDY run --config {cf}", res.stdout)
+        cf.write_text("mine\n", encoding="utf-8")
+        self.run_launcher("caddy_start.sh", [str(cf), "caddy", "run"], {})
+        self.assertEqual(cf.read_text(encoding="utf-8"), "mine\n")
+
+
+class TestForgejoRunnerStart(_LauncherCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.log = self.tmp / "runner.log"
+        self.fake("forgejo-runner", f'echo "$*" >> "{self.log}"\nif [ "$1" = register ]; then echo uuid > .runner; fi\n')
+        self.data = self.tmp / "data"
+        self.data.mkdir()
+
+    def _start(self, **env: str) -> subprocess.CompletedProcess:
+        return self.run_launcher("forgejo_runner_start.sh", [str(self.data)], env)
+
+    def test_registers_once_with_the_token_then_runs_the_daemon(self) -> None:
+        res = self._start(FORGEJO_INSTANCE_URL="http://192.168.1.50:3000", FORGEJO_RUNNER_TOKEN="t" * 40,
+                          FORGEJO_RUNNER_LABELS="arm64-host:host")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.log.read_text(encoding="utf-8").splitlines(), [
+            f"register --no-interactive --instance http://192.168.1.50:3000 --token {'t' * 40} --name phonecluster --labels arm64-host:host",
+            "daemon",
+        ])
+        self.log.unlink()
+        self.assertEqual(self._start().returncode, 0)  # registered: no token needed any more
+        self.assertEqual(self.log.read_text(encoding="utf-8").splitlines(), ["daemon"])
+
+    def test_explains_a_missing_registration_and_rejects_bad_values(self) -> None:
+        res = self._start()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("not registered yet", res.stderr)
+        for env in ({"FORGEJO_INSTANCE_URL": "ftp://x", "FORGEJO_RUNNER_TOKEN": "t"},
+                    {"FORGEJO_INSTANCE_URL": "http://x", "FORGEJO_RUNNER_TOKEN": "t; rm -rf /"}):
+            self.assertEqual(self._start(**env).returncode, 1, env)
+        self.assertFalse(self.log.exists())
+
+
+class TestRunAsWorkerUser(unittest.TestCase):
+    def test_option_is_validated_and_runs_the_container_as_the_worker(self) -> None:
+        base = {"image": "code.forgejo.org/forgejo/runner:5.0.4"}
+        self.assertFalse(validate_docker_adapter(base)["run_as_worker_user"])
+        with self.assertRaises(ValueError):
+            validate_docker_adapter({**base, "run_as_worker_user": "yes"})
+        with tempfile.TemporaryDirectory() as td:
+            seen: list[list[str]] = []
+
+            def _fake_run(argv, **_kw):
+                seen.append([str(a) for a in argv])
+                return subprocess.CompletedProcess(argv, 0, stdout="cid\\n", stderr="")
+
+            sup = ServiceSupervisor(type("_WS", (), {"node_id": "n"})(), state_dir=Path(td) / "s",
+                                    docker_data_root=Path(td) / "d", cmd_runner=_fake_run, load_persisted=False)
+            prof = validate_profile(json.loads((APPS_DIR / "forgejo-runner.json").read_text(encoding="utf-8")))
+            sup._services["forgejo-runner"] = ManagedService(name="forgejo-runner", adapter="tier3_docker", manifest=prof,
+                                                            ports=[], persistent_dir="forgejo-runner", env={})
+            with mock.patch("phonecluster.supervisor.shutil.which", return_value="/usr/bin/docker"):
+                ok, err = sup._start_docker_service("forgejo-runner")
+            self.assertTrue(ok, err)
+            run = next(c for c in seen if "run" in c)
+            at = run.index("--user")
+            self.assertEqual(run[at + 1], f"{os.getuid()}:{os.getgid()}")
+            self.assertLess(at, run.index(prof["adapters"]["tier3_docker"]["image"]))
 
 class TestFormattedSecrets(unittest.TestCase):
     def test_ntfy_token_format_derives_a_valid_ntfy_token(self) -> None:
@@ -657,6 +994,17 @@ class TestHardenedThirdPartyProfiles(unittest.TestCase):
             "memos-notes": ("memos_start.sh", "/opt/phonecluster",
                             ["/opt/phonecluster/memos_start.sh", "/etc/memos/config",
                              "/usr/local/memos/entrypoint.sh", "/usr/local/memos/memos"]),
+            "adguard-home": ("install_adguard.sh", "/opt/phonecluster",
+                             ["/opt/phonecluster/install_adguard.sh", "start", "/opt/adguardhome/AdGuardHome",
+                              "/opt/adguardhome/work", "/opt/adguardhome/conf/AdGuardHome.yaml", "3000", "53"]),
+            "filebrowser": ("install_filebrowser.sh", "/opt/phonecluster",
+                            ["/opt/phonecluster/install_filebrowser.sh", "start", "/filebrowser", "/database/filebrowser.db",
+                             "--address", "0.0.0.0", "--port", "8080", "--root", "/srv"]),
+            "caddy-local-https": ("caddy_start.sh", "/opt/phonecluster",
+                                  ["sh", "/opt/phonecluster/caddy_start.sh", "/etc/caddy/Caddyfile", "caddy", "run",
+                                   "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]),
+            "forgejo-runner": ("forgejo_runner_start.sh", "/opt/phonecluster",
+                               ["sh", "/opt/phonecluster/forgejo_runner_start.sh", "/data"]),
         }
         for name, (script, first_mount, command) in launchers.items():
             ad = validate_profile(json.loads((APPS_DIR / f"{name}.json").read_text(encoding="utf-8")))["adapters"]["tier3_docker"]
@@ -664,6 +1012,10 @@ class TestHardenedThirdPartyProfiles(unittest.TestCase):
             self.assertEqual(ad["mounts"][0]["container"], first_mount, name)
             self.assertEqual(ad["command"], command, name)
             self.assertTrue((EDGE_DIR / script).is_file(), script)
+        runner = validate_profile(json.loads((APPS_DIR / "forgejo-runner.json").read_text(encoding="utf-8")))
+        self.assertTrue(runner["adapters"]["tier3_docker"]["run_as_worker_user"])
+        for name, secret_key in (("adguard-home", "ADGUARD_ADMIN_PASSWORD"), ("filebrowser", "FILEBROWSER_ADMIN_PASSWORD")):
+            self.assertEqual(self._env(name)[secret_key], f"{{{{secret:{name}}}}}")
         memos = validate_profile(json.loads((APPS_DIR / "memos-notes.json").read_text(encoding="utf-8")))
         dropped = set(memos["adapters"]["tier3_docker"]["cap_drop"])
         self.assertFalse({"CHOWN", "SETUID", "SETGID", "ALL"} & dropped)
@@ -679,6 +1031,23 @@ class TestHardenedThirdPartyProfiles(unittest.TestCase):
             self.assertNotIn("ALL", dropped, name)
             self.assertNotIn("DAC_OVERRIDE", dropped, name)
             self.assertTrue({"SETUID", "SETGID", "CHOWN", "NET_RAW", "MKNOD"} <= dropped, name)
+
+    def test_native_commands_listen_on_the_documented_port(self) -> None:
+        # Docker maps `expose` -> `internal`; a native (Tier 2) process binds the host directly, so it must
+        # listen on `expose` itself (else it misses the documented port or collides, e.g. with the dashboard on 8080).
+        known_open: set[str] = set()
+        for path in sorted(APPS_DIR.glob("*.json")):
+            prof = json.loads(path.read_text(encoding="utf-8"))
+            cmd = ((prof.get("adapters") or {}).get("tier2_debian") or {}).get("start_cmd") or ""
+            if not cmd or prof["name"] in known_open:
+                continue
+            for port in prof.get("ports", []):
+                if port.get("expose") and port["expose"] != port["internal"]:
+                    self.assertIn(str(port["expose"]), cmd, f"{prof['name']}: native command misses port {port['expose']}")
+
+    def test_navidrome_creates_its_admin_from_a_generated_password(self) -> None:
+        env = self._env("navidrome")
+        self.assertEqual(env["ND_DEVAUTOCREATEADMINPASSWORD"], "{{secret:navidrome}}")
 
     def test_hardware_notes_fit_the_catalog_limit(self) -> None:
         for path in sorted(APPS_DIR.glob("*.json")):

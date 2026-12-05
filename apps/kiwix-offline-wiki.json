@@ -1,0 +1,42 @@
+{
+  "name": "kiwix-offline-wiki",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["kiwix", "wikipedia", "offline", "zim", "knowledge", "homelab"],
+  "hardware_notes": "Offline Wikipedia/ArchWiki/docs ZIM server (8087/tcp). Place .zim files in ~/phonecluster/docker-data/kiwix-offline-wiki/zim (Tier 3) or /srv/phonecluster/kiwix-offline-wiki/zim (Tier 2).",
+  "description": "Kiwix Offline Wikipedia & Technical Docs ZIM Server (8087/tcp, Tier 3 Docker & Tier 2 Debian)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "kiwix-offline-wiki",
+  "ports": [
+    { "proto": "tcp", "internal": 8080, "expose": 8087 }
+  ],
+  "healthcheck": { "tcp": 8080, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/kiwix/kiwix-serve:3.7.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "command": ["/data/*.zim"],
+      "mounts": [
+        { "subpath": "zim", "container": "/data", "read_only": true }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["kiwix-tools"],
+      "workdir": "/srv/phonecluster/kiwix-offline-wiki",
+      "start_cmd": "mkdir -p /srv/phonecluster/kiwix-offline-wiki/zim && set -- /srv/phonecluster/kiwix-offline-wiki/zim/*.zim && [ -e \"$1\" ] || { echo 'Add at least one .zim file to /srv/phonecluster/kiwix-offline-wiki/zim' >&2; exit 1; }; exec kiwix-serve --port \"${KIWIX_PORT:-8087}\" \"$@\""
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "name": "navidrome",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["navidrome", "music", "subsonic", "streaming", "audio", "homelab"],
+  "hardware_notes": "Subsonic/OpenSubsonic music streamer (4533/tcp). First start creates user admin with the generated password (`pc apps credentials navidrome`). Music: docker-data/navidrome/music (Tier 3) or /srv/phonecluster/navidrome/music.",
+  "description": "Navidrome Self-Hosted Music & Subsonic Streaming Server (4533/tcp, Go ARM64)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "navidrome",
+  "ports": [
+    { "proto": "tcp", "internal": 4533, "expose": 4533 }
+  ],
+  "healthcheck": { "tcp": 4533, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ND_SCANSCHEDULE": "1h",
+    "ND_LOGLEVEL": "info",
+    "ND_SESSIONTIMEOUT": "24h",
+    "ND_DEVAUTOCREATEADMINPASSWORD": "{{secret:navidrome}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "deluan/navidrome:0.53.3",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "data", "container": "/data" },
+        { "subpath": "music", "container": "/music", "read_only": true }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["curl", "ca-certificates", "tar", "ffmpeg"],
+      "install_script": "scripts/apps/install_navidrome.sh",
+      "install_cmd": "sh /srv/phonecluster/navidrome/install_navidrome.sh",
+      "workdir": "/srv/phonecluster/navidrome",
+      "start_cmd": "mkdir -p /srv/phonecluster/navidrome/data /srv/phonecluster/navidrome/music && exec /srv/phonecluster/navidrome/navidrome --address 0.0.0.0 --port 4533 --datafolder /srv/phonecluster/navidrome/data --musicfolder /srv/phonecluster/navidrome/music"
+    }
+  }
+}

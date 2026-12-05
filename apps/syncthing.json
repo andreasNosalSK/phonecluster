@@ -41,10 +41,10 @@
       "env": {}
     },
     "tier2_debian": {
-      "apt": ["syncthing"],
+      "apt": ["syncthing", "ca-certificates"],
       "workdir": "/srv/phonecluster/syncthing",
       "install_script": "scripts/apps/syncthing_start.sh",
-      "start_cmd": "exec sh /srv/phonecluster/syncthing/syncthing_start.sh /srv/phonecluster/syncthing/config --gui-address=0.0.0.0:8384"
+      "start_cmd": "mkdir -p /srv/phonecluster/syncthing/config /srv/phonecluster/syncthing/sync && exec sh /srv/phonecluster/syncthing/syncthing_start.sh /srv/phonecluster/syncthing/config --gui-address=0.0.0.0:8384"
     }
   }
 }

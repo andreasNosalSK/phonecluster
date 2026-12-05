@@ -54,6 +54,7 @@ from .config import (
     load_config,
     normalize_host,
     save_config,
+    validate_tls_fingerprint,
 )
 from .discovery import DISCOVERY_PORT, DiscoveryResponder
 from .state_vault import (
@@ -87,7 +88,27 @@ from .telemetry import (
     is_battery_health_hazardous,
     is_ubuntu_touch_os,
 )
-from .workertls import TLSSniffingServerMixin, format_fingerprint
+from .workertls import (
+    CERT_FILENAME,
+    INSTALL_OPENSSL_HINT,
+    KEY_FILENAME,
+    MTLS_CLIENT_CERT_FILENAME,
+    TLSIdentityError,
+    TLSSniffingServerMixin,
+    _PEM_CERT_RE,
+    _private_dir,
+    build_server_context,
+    default_tls_dir,
+    find_openssl,
+    fingerprint_pem,
+    format_fingerprint,
+    generate_worker_identity,
+)
+
+try:
+    import ssl as _ssl_mod
+except ImportError:  # pragma: no cover
+    _ssl_mod = None  # type: ignore[assignment]
 
 LOG = logging.getLogger("phonecluster.worker")
 _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -134,6 +155,10 @@ class WorkerState:
     load_persisted_supervisor: bool = False
     tls_fingerprint: str = ""  # SHA-256 of the certificate this worker serves ("" = plain HTTP only)
     require_worker_tls: bool = False  # Refuse plain-HTTP connections (only effective while TLS is served)
+    tls_dir: Path | None = None
+    require_mtls: bool = False  # Opt-in mutual TLS: require Master client certificate
+    master_tls_fingerprint: str = ""  # Optional pinned SHA-256 of Master client certificate
+    mtls_client_cert_path: Path | None = None
     repo_root: Path | None = None
     home_dir: Path | None = None
     extra_backup_roots: list[str] = field(default_factory=list)
@@ -165,6 +190,7 @@ class WorkerState:
         self._config_update_lock = threading.Lock()
         self._update_lock = threading.Lock()
         self._rpc_stop_lock = threading.Lock()
+        self._tls_rotate_lock = threading.Lock()
         self._shutting_down = False
         self.active_jobs: dict[str, ActiveJob] = {}
         self.recent_jobs: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
@@ -392,6 +418,8 @@ class WorkerState:
             require_signed_requests = bool(self.require_signed_requests)
             tls_fp = self.tls_fingerprint
             tls_required = bool(self.require_worker_tls and tls_fp)
+            mtls_required = bool(self.require_mtls and tls_fp)
+            master_fp = self.master_tls_fingerprint
             shutting_down = bool(self._shutting_down)
             gate_overheated = bool(self.thermal_gate.is_overheated)
         active_count = len(active_list)
@@ -408,6 +436,15 @@ class WorkerState:
             health = self._collect_health()
         health.setdefault("node_id", self.node_id)
         health.setdefault("role", self.role)
+        tls_health: dict[str, Any] = {
+            "enabled": bool(tls_fp),
+            "fingerprint_sha256": tls_fp,
+            "plain_http_allowed": not (tls_required or mtls_required),
+        }
+        if mtls_required:
+            tls_health["require_mtls"] = True
+            if master_fp:
+                tls_health["master_tls_fingerprint"] = master_fp
         health.update(
             active_jobs=active_count,
             active_job_list=active_list,
@@ -415,11 +452,7 @@ class WorkerState:
             source_ip_allowlist_active=enforce_source_ip,
             require_signed_requests=require_signed_requests,
             # Informational: the Master trusts only its pinned fingerprint, never this field.
-            tls={
-                "enabled": bool(tls_fp),
-                "fingerprint_sha256": tls_fp,
-                "plain_http_allowed": not tls_required,
-            },
+            tls=tls_health,
         )
         raw_reasons = health.get("not_ready_reasons")
         reasons = [r for r in raw_reasons if not str(r).startswith("busy")] if isinstance(raw_reasons, list) else []
@@ -1716,11 +1749,53 @@ class BatteryGuardLoop(threading.Thread):
             self.stop_event.wait(interval)
 
 
+def _atomic_write_tls_file(dest: Path, data: bytes, mode: int) -> None:
+    """Atomically write a TLS artifact with strict symlink refusal and explicit permissions."""
+    parent = dest.parent
+    if parent.is_symlink() or dest.is_symlink():
+        raise TLSIdentityError(f"Refusing to write through symlinked TLS path: {dest}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fh.fileno(), mode)
+                except OSError:
+                    pass
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        if dest.is_symlink():
+            raise TLSIdentityError(f"Refusing to replace symlinked TLS path: {dest}")
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_regular_tls_bytes(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise TLSIdentityError(f"TLS artifact is missing or not a regular file: {path}")
+    return path.read_bytes()
+
+
 class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
     """ThreadingHTTPServer carrying a WorkerState reference with bounded concurrency.
 
     With a `tls_context` the port serves TLS (pinned by the Master) and, unless
     `state.require_worker_tls`, legacy plain HTTP for nodes still migrating.
+    Supports lock-protected live TLS SSLContext hot-swapping for zero-downtime cert rotation.
     """
 
     allow_reuse_address = True
@@ -1731,9 +1806,17 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
         server_address: tuple[str, int],
         state: WorkerState,
         tls_context: Any = None,
+        tls_dir: str | Path | None = None,
     ) -> None:
         self.state = state
+        self._tls_context_lock = threading.Lock()
         self.tls_context = tls_context
+        if tls_dir is not None:
+            self.tls_dir: Path | None = Path(tls_dir).expanduser()
+        elif state.tls_dir is not None:
+            self.tls_dir = Path(state.tls_dir).expanduser()
+        else:
+            self.tls_dir = None
         self._conn_sem = threading.BoundedSemaphore(max(64, int(state.max_concurrency) * 2 + 16))
         self._ip_conns_lock = threading.Lock()
         self._ip_conns: dict[str, int] = {}
@@ -1745,7 +1828,335 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
         super().__init__((clean_host, server_address[1]), WorkerRequestHandler)
 
     def plain_http_allowed(self) -> bool:
-        return not bool(self.state.require_worker_tls)
+        # With mutual TLS required, plain HTTP would skip the Master client-certificate check entirely.
+        return not (bool(self.state.require_worker_tls) or bool(self.state.require_mtls))
+
+    def expected_client_tls_fingerprint(self) -> str:
+        with self.state.lock:
+            if self.state.require_mtls and self.state.master_tls_fingerprint:
+                return self.state.master_tls_fingerprint
+            return ""
+
+    def resolve_tls_dir(self) -> Path:
+        if self.tls_dir is not None:
+            return self.tls_dir
+        if self.state.tls_dir is not None:
+            return Path(self.state.tls_dir).expanduser()
+        return default_tls_dir()
+
+    def _effective_mtls_ca_path(self, tls_dir: Path) -> Path | None:
+        with self.state.lock:
+            explicit = self.state.mtls_client_cert_path
+        if explicit is not None:
+            p = Path(explicit).expanduser()
+            if p.is_file() and not p.is_symlink():
+                return p
+        cand = tls_dir / MTLS_CLIENT_CERT_FILENAME
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+        return None
+
+    def _install_mtls_cert_pem(self, tls_dir: Path, raw_pem: Any) -> tuple[Path, str]:
+        if not isinstance(raw_pem, str) or not raw_pem.strip() or len(raw_pem) > 65536:
+            raise ValueError("mtls_cert_pem must be a non-empty PEM certificate string (<= 64 KiB)")
+        match = _PEM_CERT_RE.search(raw_pem)
+        if match is None:
+            raise ValueError("mtls_cert_pem does not contain a valid PEM certificate")
+        clean_pem = match.group(0).strip() + "\n"
+        fp = fingerprint_pem(clean_pem)
+        _private_dir(tls_dir)
+        dest = tls_dir / MTLS_CLIENT_CERT_FILENAME
+        _atomic_write_tls_file(dest, clean_pem.encode("ascii"), 0o644)
+        with self.state.lock:
+            self.state.mtls_client_cert_path = dest
+        return dest, fp
+
+    def _build_live_context(self, tls_dir: Path, cert_path: Path, key_path: Path) -> Any:
+        with self.state.lock:
+            req_mtls = bool(self.state.require_mtls)
+        ca_path = self._effective_mtls_ca_path(tls_dir) if req_mtls else None
+        return build_server_context(
+            cert_path,
+            key_path,
+            require_mtls=req_mtls,
+            client_ca_or_cert_path=ca_path,
+        )
+
+    def handle_tls_rotate(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Handle authenticated POST /tls/rotate actions: stage, activate, rollback, and optional mTLS cert install."""
+        if not isinstance(payload, dict):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "JSON body must be an object"}
+        raw_action = payload.get("action")
+        if raw_action is not None and not isinstance(raw_action, str):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'action' must be a string"}
+        action = (raw_action or "stage").strip().lower()
+        if action not in {"stage", "activate", "rollback", "mtls", "install_mtls", "check_mtls"}:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error": f"Unknown TLS rotate action '{action}' (expected stage, activate, rollback, mtls, or check_mtls)",
+            }
+
+        with self.state._tls_rotate_lock:
+            tls_dir = self.resolve_tls_dir()
+            if tls_dir.is_symlink():
+                return HTTPStatus.BAD_REQUEST, {
+                    "ok": False,
+                    "error": f"Refusing to operate on symlinked TLS directory: {tls_dir}",
+                }
+
+            mtls_installed_fp = ""
+            if "mtls_cert_pem" in payload and payload.get("mtls_cert_pem") is not None:
+                try:
+                    _dest, mtls_installed_fp = self._install_mtls_cert_pem(tls_dir, payload.get("mtls_cert_pem"))
+                except (ValueError, OSError, TLSIdentityError) as exc:
+                    return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid mtls_cert_pem: {exc}"}
+
+            if action == "check_mtls":
+                ca_path = self._effective_mtls_ca_path(tls_dir)
+                ca_fp = ""
+                if ca_path is not None:
+                    try:
+                        ca_fp = fingerprint_pem(ca_path.read_text(encoding="ascii"))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        ca_fp = ""
+                with self.state.lock:
+                    req_mtls = bool(self.state.require_mtls)
+                    master_fp = self.state.master_tls_fingerprint
+                return HTTPStatus.OK, {
+                    "ok": True,
+                    "node_id": self.state.node_id,
+                    "mtls_cert_installed": bool(ca_path is not None and ca_fp),
+                    "mtls_cert_fingerprint": ca_fp,
+                    "require_mtls": req_mtls,
+                    "master_tls_fingerprint": master_fp,
+                }
+
+            if action in {"mtls", "install_mtls"}:
+                raw_req_mtls = payload.get("require_mtls")
+                if raw_req_mtls is not None and not isinstance(raw_req_mtls, bool):
+                    return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'require_mtls' must be a boolean"}
+                raw_mfp = payload.get("master_tls_fingerprint")
+                parsed_mfp: str | None = None
+                if raw_mfp is not None:
+                    try:
+                        parsed_mfp = validate_tls_fingerprint(raw_mfp)
+                    except ValueError as exc:
+                        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid master_tls_fingerprint: {exc}"}
+                ca_path = self._effective_mtls_ca_path(tls_dir)
+                active_cert, active_key = tls_dir / CERT_FILENAME, tls_dir / KEY_FILENAME
+                with self.state.lock:
+                    new_req_mtls = self.state.require_mtls if raw_req_mtls is None else raw_req_mtls
+                    new_mfp = self.state.master_tls_fingerprint if parsed_mfp is None else parsed_mfp
+                if new_req_mtls and ca_path is None:
+                    return HTTPStatus.CONFLICT, {
+                        "ok": False,
+                        "error": "Cannot enable require_mtls without an installed mtls_cert_pem.",
+                    }
+                if active_cert.is_file() and active_key.is_file() and not active_cert.is_symlink() and not active_key.is_symlink():
+                    try:
+                        reloaded_ctx = build_server_context(
+                            active_cert,
+                            active_key,
+                            require_mtls=new_req_mtls,
+                            client_ca_or_cert_path=ca_path if new_req_mtls else None,
+                        )
+                    except (OSError, ValueError, TLSIdentityError) as exc:
+                        return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Failed reloading mTLS context: {exc}"}
+                    except Exception as exc:
+                        if _ssl_mod is not None and isinstance(exc, _ssl_mod.SSLError):
+                            return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Failed reloading mTLS context: {exc}"}
+                        raise
+                    with self.state.lock:
+                        self.state.require_mtls = new_req_mtls
+                        self.state.master_tls_fingerprint = new_mfp
+                    self.set_tls_context(reloaded_ctx)
+                else:
+                    with self.state.lock:
+                        self.state.require_mtls = new_req_mtls
+                        self.state.master_tls_fingerprint = new_mfp
+                ca_fp = mtls_installed_fp
+                if not ca_fp and ca_path is not None:
+                    try:
+                        ca_fp = fingerprint_pem(ca_path.read_text(encoding="ascii"))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        ca_fp = ""
+                return HTTPStatus.OK, {
+                    "ok": True,
+                    "node_id": self.state.node_id,
+                    "mtls_installed": bool(mtls_installed_fp),
+                    "mtls_cert_fingerprint": ca_fp,
+                    "require_mtls": new_req_mtls,
+                    "master_tls_fingerprint": new_mfp,
+                }
+
+            if action == "stage":
+                if not find_openssl():
+                    return HTTPStatus.SERVICE_UNAVAILABLE, {
+                        "ok": False,
+                        "staged": False,
+                        "error": f"openssl not found. {INSTALL_OPENSSL_HINT}",
+                    }
+                try:
+                    _private_dir(tls_dir)
+                    staging_dir = _private_dir(tls_dir / "staging")
+                    candidate = generate_worker_identity(
+                        staging_dir,
+                        common_name=f"phonecluster-{self.state.node_id}",
+                    )
+                    staging_cert_pem = candidate.cert_path.read_text(encoding="ascii")
+                except (OSError, ValueError, TLSIdentityError) as exc:
+                    return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                        "ok": False,
+                        "staged": False,
+                        "error": f"Failed staging candidate TLS certificate: {exc}",
+                    }
+                with self.state.lock:
+                    cur_fp = self.state.tls_fingerprint
+                resp: dict[str, Any] = {
+                    "ok": True,
+                    "node_id": self.state.node_id,
+                    "staged": True,
+                    "new_fingerprint": candidate.fingerprint,
+                    "current_fingerprint": cur_fp,
+                    "staging_cert_pem": staging_cert_pem,
+                }
+                if mtls_installed_fp:
+                    resp["mtls_cert_fingerprint"] = mtls_installed_fp
+                return HTTPStatus.OK, resp
+
+            if action == "activate":
+                staging_dir = tls_dir / "staging"
+                if staging_dir.is_symlink() or not staging_dir.is_dir():
+                    return HTTPStatus.CONFLICT, {
+                        "ok": False,
+                        "activated": False,
+                        "error": "No staged TLS certificate found; call action='stage' first.",
+                    }
+                stg_cert = staging_dir / CERT_FILENAME
+                stg_key = staging_dir / KEY_FILENAME
+                try:
+                    stg_cert_bytes = _read_regular_tls_bytes(stg_cert)
+                    stg_key_bytes = _read_regular_tls_bytes(stg_key)
+                    new_fp = fingerprint_pem(stg_cert_bytes.decode("ascii"))
+                    # Validate staged pair before touching active files
+                    self._build_live_context(tls_dir, stg_cert, stg_key)
+                except Exception as exc:
+                    return HTTPStatus.CONFLICT, {
+                        "ok": False,
+                        "activated": False,
+                        "error": f"Staged TLS certificate is missing or invalid: {exc}",
+                    }
+
+                raw_expected = payload.get("expected_fingerprint")
+                if raw_expected is not None:
+                    try:
+                        exp_fp = validate_tls_fingerprint(raw_expected)
+                    except ValueError as exc:
+                        return HTTPStatus.BAD_REQUEST, {"ok": False, "activated": False, "error": str(exc)}
+                    if exp_fp and not hmac.compare_digest(exp_fp, new_fp):
+                        return HTTPStatus.CONFLICT, {
+                            "ok": False,
+                            "activated": False,
+                            "error": "Staged certificate fingerprint does not match expected_fingerprint.",
+                        }
+
+                active_cert = tls_dir / CERT_FILENAME
+                active_key = tls_dir / KEY_FILENAME
+                with self.state.lock:
+                    old_fp = self.state.tls_fingerprint
+                try:
+                    _private_dir(tls_dir)
+                    prev_dir = _private_dir(tls_dir / "prev")
+                    if active_cert.exists() or active_key.exists():
+                        old_cert_bytes = _read_regular_tls_bytes(active_cert)
+                        old_key_bytes = _read_regular_tls_bytes(active_key)
+                        _atomic_write_tls_file(prev_dir / KEY_FILENAME, old_key_bytes, 0o600)
+                        _atomic_write_tls_file(prev_dir / CERT_FILENAME, old_cert_bytes, 0o644)
+                    # Swap active key & cert atomically, then build & hot-swap live SSLContext
+                    _atomic_write_tls_file(active_key, stg_key_bytes, 0o600)
+                    _atomic_write_tls_file(active_cert, stg_cert_bytes, 0o644)
+                    new_ctx = self._build_live_context(tls_dir, active_cert, active_key)
+                except Exception as exc:
+                    return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                        "ok": False,
+                        "activated": False,
+                        "error": f"Failed activating staged TLS certificate: {exc}",
+                    }
+
+                self.set_tls_context(new_ctx)
+                with self.state.lock:
+                    self.state.tls_fingerprint = new_fp
+                for leftover in (stg_key, stg_cert):
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                LOG.info(
+                    "[%s] Hot-swapped live worker TLS certificate (SHA-256 %s)",
+                    self.state.node_id,
+                    format_fingerprint(new_fp),
+                )
+                resp = {
+                    "ok": True,
+                    "node_id": self.state.node_id,
+                    "activated": True,
+                    "fingerprint": new_fp,
+                    "previous_fingerprint": old_fp,
+                }
+                if mtls_installed_fp:
+                    resp["mtls_cert_fingerprint"] = mtls_installed_fp
+                return HTTPStatus.OK, resp
+
+            # action == "rollback"
+            prev_dir = tls_dir / "prev"
+            if prev_dir.is_symlink() or not prev_dir.is_dir():
+                return HTTPStatus.CONFLICT, {
+                    "ok": False,
+                    "rolled_back": False,
+                    "error": "No previous TLS certificate backup found in prev/.",
+                }
+            prev_cert = prev_dir / CERT_FILENAME
+            prev_key = prev_dir / KEY_FILENAME
+            try:
+                prev_cert_bytes = _read_regular_tls_bytes(prev_cert)
+                prev_key_bytes = _read_regular_tls_bytes(prev_key)
+                prev_fp = fingerprint_pem(prev_cert_bytes.decode("ascii"))
+                self._build_live_context(tls_dir, prev_cert, prev_key)
+            except Exception as exc:
+                return HTTPStatus.CONFLICT, {
+                    "ok": False,
+                    "rolled_back": False,
+                    "error": f"Previous TLS certificate backup is missing or invalid: {exc}",
+                }
+
+            active_cert = tls_dir / CERT_FILENAME
+            active_key = tls_dir / KEY_FILENAME
+            try:
+                _private_dir(tls_dir)
+                _atomic_write_tls_file(active_key, prev_key_bytes, 0o600)
+                _atomic_write_tls_file(active_cert, prev_cert_bytes, 0o644)
+                restored_ctx = self._build_live_context(tls_dir, active_cert, active_key)
+            except Exception as exc:
+                return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "ok": False,
+                    "rolled_back": False,
+                    "error": f"Failed restoring previous TLS certificate: {exc}",
+                }
+
+            self.set_tls_context(restored_ctx)
+            with self.state.lock:
+                self.state.tls_fingerprint = prev_fp
+            LOG.warning(
+                "[%s] Rolled back live worker TLS certificate to previous SHA-256 %s",
+                self.state.node_id,
+                format_fingerprint(prev_fp),
+            )
+            return HTTPStatus.OK, {
+                "ok": True,
+                "node_id": self.state.node_id,
+                "rolled_back": True,
+                "fingerprint": prev_fp,
+            }
 
     def _acquire_ip_slot(self, client_ip: str) -> str | None:
         key = AuthRateLimiter._norm_ip(client_ip)
@@ -2415,6 +2826,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "detail": (proc.stdout or "Reconciled phone USB /30 IP").strip()[:300],
                 },
             )
+        elif path == "/tls/rotate":
+            if self.server.state._shutting_down:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "node_shutting_down"})
+                return
+            status, body = self.server.handle_tls_rotate(payload)
+            self._send_json(status, body)
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -2424,9 +2841,10 @@ def create_worker_server(
     port: int,
     state: WorkerState,
     tls_context: Any = None,
+    tls_dir: str | Path | None = None,
 ) -> tuple[WorkerHTTPServer, BatteryGuardLoop, threading.Event]:
     """Instantiate the worker server and its background battery/thermal guard."""
-    server = WorkerHTTPServer((bind_host, port), state, tls_context=tls_context)
+    server = WorkerHTTPServer((bind_host, port), state, tls_context=tls_context, tls_dir=tls_dir)
     stop_event = threading.Event()
     guard = BatteryGuardLoop(state, stop_event)
     return server, guard, stop_event
@@ -2441,9 +2859,12 @@ def serve_worker(
     enable_discovery: bool = False,
     discovery_port: int = DISCOVERY_PORT,
     tls_context: Any = None,
+    tls_dir: str | Path | None = None,
 ) -> None:
     """Run the worker daemon (pinned TLS when `tls_context` is set; stealth on UDP by default)."""
-    server, guard, stop_event = create_worker_server(bind_host, port, state, tls_context=tls_context)
+    server, guard, stop_event = create_worker_server(
+        bind_host, port, state, tls_context=tls_context, tls_dir=tls_dir
+    )
     state.start_health_sampler(stop_event)
     state.supervisor.start()
     guard.start()

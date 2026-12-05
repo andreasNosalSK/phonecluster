@@ -1,11 +1,12 @@
 """Zero-pip Master Dynamic TCP & UDP Ingress Router (`pc expose` / `pc unexpose` / `pc ingress`).
 
 Exposes apps hosted on private USB `/30` subnets (`10.77.x.2`) or Dual-Plane nodes via
-`<Master-IP>:<port>` using pure Python stdlib (`socket`, `selectors`, `threading`) with:
+`<Master-IP>:<port>` using pure Python stdlib (`socket`, `selectors`, `ssl`, `threading`) with:
 - Strict SSRF guard: forwards ONLY to registered cluster nodes in `config/cluster.json`.
 - Reserved port guard: blocks overriding Dashboard, Worker, Discovery, Pairing, or Gateway ports.
 - DoS / FD exhaustion guards: bounded TCP `max_connections` (default 128), bounded UDP
-  `max_sessions` (default 256), and automatic idle timeout eviction (default 60s).
+  `max_sessions` (default 256), bounded TLS handshake timeout, and automatic idle timeout eviction.
+- Optional Local Cluster CA TLS termination on TCP routes (`route.tls=True`).
 - Dual-Plane aware: resolves live target IP dynamically through `MasterController.transport`.
 """
 
@@ -18,7 +19,13 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
+
+try:
+    import ssl
+except ImportError:  # pragma: no cover - every supported Python build ships ssl
+    ssl = None  # type: ignore[assignment]
 
 from .auth import _is_webhook_ip_disallowed
 from .config import (
@@ -28,11 +35,18 @@ from .config import (
     is_loopback_or_unspecified_host,
     normalize_host,
 )
+from .tls_ca import (
+    LocalCAError,
+    LocalCANotInitializedError,
+    build_ingress_server_ssl_context,
+    init_local_cluster_ca,
+)
 
 LOG = logging.getLogger("phonecluster.ingress")
 
 RELAY_CHUNK_BYTES = 16 * 1024
 UDP_MAX_DATAGRAM = 65507
+DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
 
 
 def _is_target_ip_unsafe(host: str) -> bool:
@@ -128,15 +142,20 @@ def resolve_registered_target(
 
 
 class TcpIngressProxy:
-    """Bounded, non-blocking stdlib TCP port forwarder with idle timeout & live byte stats."""
+    """Bounded, non-blocking stdlib TCP port forwarder with optional TLS termination & live byte stats."""
 
     def __init__(
         self,
         route: IngressRouteConfig,
         target_resolver: Callable[[], tuple[str, int]],
+        *,
+        ssl_context: "ssl.SSLContext | None" = None,
+        tls_handshake_timeout: float = DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC,
     ) -> None:
         self.route = route
         self._target_resolver = target_resolver
+        self._ssl_context = ssl_context
+        self._tls_handshake_timeout = max(0.5, float(tls_handshake_timeout))
         self._stop = threading.Event()
         self._sem = threading.BoundedSemaphore(max(1, int(route.max_connections)))
         self._lock = threading.Lock()
@@ -226,30 +245,108 @@ class TcpIngressProxy:
                 self._sem.release()
 
     def _relay_conn(self, client: socket.socket) -> None:
+        active_client: socket.socket = client
         upstream: socket.socket | None = None
         sel = selectors.DefaultSelector()
+        ssl_want_read = (ssl.SSLWantReadError,) if ssl is not None else ()
+        ssl_want_write = (ssl.SSLWantWriteError,) if ssl is not None else ()
+        ssl_eof_err = (ssl.SSLEOFError,) if ssl is not None else ()
         try:
+            # Perform TLS handshake inside the per-connection worker thread with a bounded timeout
+            # so slowloris TLS handshakes can never starve the accept loop or open backend sockets.
+            if self._ssl_context is not None:
+                if ssl is None:
+                    raise LocalCAError("This Python build has no ssl module; TLS ingress is unavailable.")
+                active_client.settimeout(self._tls_handshake_timeout)
+                try:
+                    active_client = self._ssl_context.wrap_socket(active_client, server_side=True)
+                except (ssl.SSLError, OSError, ValueError) as exc:
+                    with self._lock:
+                        self.last_error = f"TLS handshake failed: {exc}"[:180]
+                    return
+
             t_host, t_port = self._target_resolver()
             upstream = socket.create_connection((t_host, t_port), timeout=5.0)
-            client.setblocking(False)
+            active_client.setblocking(False)
             upstream.setblocking(False)
-            peer = {client: upstream, upstream: client}
-            out_buf = {client: bytearray(), upstream: bytearray()}
-            eof_from = {client: False, upstream: False}
-            shut_wr = {client: False, upstream: False}
+            is_tls_client = ssl is not None and isinstance(active_client, ssl.SSLSocket)
+            peer = {active_client: upstream, upstream: active_client}
+            out_buf = {active_client: bytearray(), upstream: bytearray()}
+            eof_from = {active_client: False, upstream: False}
+            shut_wr = {active_client: False, upstream: False}
+            ssl_read_needs_write = {active_client: False, upstream: False}
+            ssl_write_needs_read = {active_client: False, upstream: False}
             max_buf = 64 * 1024
             idle_to = max(5.0, float(self.route.idle_timeout_sec))
             last_act = time.monotonic()
 
+            def _mark_eof(src: socket.socket) -> None:
+                eof_from[src] = True
+                other_s = peer[src]
+                if not out_buf[other_s] and not shut_wr[other_s]:
+                    shut_wr[other_s] = True
+                    try:
+                        other_s.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
             while not self._stop.is_set():
-                if (eof_from[client] and not out_buf[upstream]) and (eof_from[upstream] and not out_buf[client]):
+                if (
+                    (eof_from[active_client] and not out_buf[upstream])
+                    and (eof_from[upstream] and not out_buf[active_client])
+                ):
                     break
-                for s in (client, upstream):
+
+                # Drain any already-decrypted TLS bytes sitting inside OpenSSL's internal buffer
+                # before waiting on OS socket readiness via selector.
+                if (
+                    is_tls_client
+                    and not eof_from[active_client]
+                    and len(out_buf[upstream]) < max_buf
+                    and active_client.pending() > 0  # type: ignore[attr-defined]
+                ):
+                    abort_pending = False
+                    while (
+                        not eof_from[active_client]
+                        and len(out_buf[upstream]) < max_buf
+                        and active_client.pending() > 0  # type: ignore[attr-defined]
+                    ):
+                        try:
+                            chunk = active_client.recv(RELAY_CHUNK_BYTES)
+                        except ssl_want_read:
+                            ssl_read_needs_write[active_client] = False
+                            break
+                        except ssl_want_write:
+                            ssl_read_needs_write[active_client] = True
+                            break
+                        except ssl_eof_err:
+                            _mark_eof(active_client)
+                            break
+                        except (BlockingIOError, InterruptedError):
+                            break
+                        except OSError:
+                            abort_pending = True
+                            break
+                        if not chunk:
+                            _mark_eof(active_client)
+                            break
+                        ssl_read_needs_write[active_client] = False
+                        out_buf[upstream].extend(chunk)
+                        last_act = time.monotonic()
+                    if abort_pending:
+                        break
+                    if (
+                        (eof_from[active_client] and not out_buf[upstream])
+                        and (eof_from[upstream] and not out_buf[active_client])
+                    ):
+                        break
+
+                for s in (active_client, upstream):
                     mask = 0
                     if not eof_from[s] and len(out_buf[peer[s]]) < max_buf:
-                        mask |= selectors.EVENT_READ
+                        mask |= selectors.EVENT_WRITE if ssl_read_needs_write[s] else selectors.EVENT_READ
                     if out_buf[s]:
-                        mask |= selectors.EVENT_WRITE
+                        mask |= selectors.EVENT_READ if ssl_write_needs_read[s] else selectors.EVENT_WRITE
                     try:
                         existing = sel.get_key(s)
                     except KeyError:
@@ -273,15 +370,27 @@ class TcpIngressProxy:
                 for key, mask in events:
                     s: socket.socket = key.fileobj  # type: ignore[assignment]
                     other = peer[s]
-                    if (mask & selectors.EVENT_WRITE) and out_buf[s]:
+                    write_ready = bool(out_buf[s]) and (
+                        bool(mask & selectors.EVENT_READ)
+                        if ssl_write_needs_read[s]
+                        else bool(mask & selectors.EVENT_WRITE)
+                    )
+                    if write_ready:
                         try:
                             sent = s.send(out_buf[s])
+                        except ssl_want_write:
+                            ssl_write_needs_read[s] = False
+                            sent = 0
+                        except ssl_want_read:
+                            ssl_write_needs_read[s] = True
+                            sent = 0
                         except (BlockingIOError, InterruptedError):
                             sent = 0
                         except OSError:
                             abort = True
                             break
                         if sent > 0:
+                            ssl_write_needs_read[s] = False
                             del out_buf[s][:sent]
                             with self._lock:
                                 if s is upstream:
@@ -294,35 +403,82 @@ class TcpIngressProxy:
                                 s.shutdown(socket.SHUT_WR)
                             except OSError:
                                 pass
-                    if (mask & selectors.EVENT_READ) and not eof_from[s]:
+                    read_ready = (
+                        not eof_from[s]
+                        and len(out_buf[other]) < max_buf
+                        and (
+                            bool(mask & selectors.EVENT_WRITE)
+                            if ssl_read_needs_write[s]
+                            else bool(mask & selectors.EVENT_READ)
+                        )
+                    )
+                    if read_ready:
                         try:
                             chunk = s.recv(RELAY_CHUNK_BYTES)
+                        except ssl_want_read:
+                            ssl_read_needs_write[s] = False
+                            continue
+                        except ssl_want_write:
+                            ssl_read_needs_write[s] = True
+                            continue
+                        except ssl_eof_err:
+                            _mark_eof(s)
+                            continue
                         except (BlockingIOError, InterruptedError):
                             continue
                         except OSError:
                             abort = True
                             break
                         if not chunk:
-                            eof_from[s] = True
-                            if not out_buf[other] and not shut_wr[other]:
-                                shut_wr[other] = True
-                                try:
-                                    other.shutdown(socket.SHUT_WR)
-                                except OSError:
-                                    pass
+                            _mark_eof(s)
                         else:
+                            ssl_read_needs_write[s] = False
                             out_buf[other].extend(chunk)
+                            # Opportunistically drain additional buffered TLS plaintext records
+                            if s is active_client and is_tls_client:
+                                while (
+                                    not eof_from[s]
+                                    and len(out_buf[other]) < max_buf
+                                    and s.pending() > 0  # type: ignore[attr-defined]
+                                ):
+                                    try:
+                                        extra = s.recv(RELAY_CHUNK_BYTES)
+                                    except ssl_want_read:
+                                        ssl_read_needs_write[s] = False
+                                        break
+                                    except ssl_want_write:
+                                        ssl_read_needs_write[s] = True
+                                        break
+                                    except ssl_eof_err:
+                                        _mark_eof(s)
+                                        break
+                                    except (BlockingIOError, InterruptedError):
+                                        break
+                                    except OSError:
+                                        abort = True
+                                        break
+                                    if not extra:
+                                        _mark_eof(s)
+                                        break
+                                    out_buf[other].extend(extra)
+                                if abort:
+                                    break
                 if abort:
                     break
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, LocalCAError) as exc:
             with self._lock:
                 self.last_error = str(exc)[:180]
         finally:
             sel.close()
             try:
-                client.close()
+                active_client.close()
             except OSError:
                 pass
+            if active_client is not client:
+                try:
+                    client.close()
+                except OSError:
+                    pass
             if upstream is not None:
                 try:
                     upstream.close()
@@ -337,6 +493,7 @@ class TcpIngressProxy:
             return {
                 "running": self.is_running,
                 "bound_port": self.bound_port,
+                "tls": bool(self.route.tls),
                 "active_connections": self.active_connections,
                 "total_connections": self.total_connections,
                 "rejected_connections": self.rejected_connections,
@@ -559,6 +716,7 @@ class UdpIngressProxy:
             return {
                 "running": self.is_running,
                 "bound_port": self.bound_port,
+                "tls": False,
                 "active_connections": 0,
                 "total_connections": self.total_sessions,
                 "rejected_connections": self.dropped_packets,
@@ -577,9 +735,13 @@ class IngressManager:
         controller: Any,
         *,
         extra_reserved_ports: set[int] | None = None,
+        ca_dir: Path | str | None = None,
+        tls_handshake_timeout: float = DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC,
     ) -> None:
         self.controller = controller
         self._extra_reserved = set(extra_reserved_ports or ())
+        self._ca_dir: Path | None = Path(ca_dir) if ca_dir is not None else None
+        self._tls_handshake_timeout = max(0.5, float(tls_handshake_timeout))
         self._lock = threading.RLock()
         self._proxies: dict[tuple[str, int], TcpIngressProxy | UdpIngressProxy] = {}
         self._errors: dict[tuple[str, int], str] = {}
@@ -598,6 +760,8 @@ class IngressManager:
             raise ValueError(
                 f"Port {route.listen_port} is reserved by PhoneCluster control services (reserved: {sorted(reserved)})"
             )
+        if route.tls and route.proto != "tcp":
+            raise ValueError("TLS termination is supported only for TCP ingress routes")
         node, target_ip = resolve_registered_target(self.controller, route.target_node)
         # Prevent control-plane SSRF pivot: never forward LAN Ingress directly onto a node's Worker API or SSH port
         node_control_ports = {
@@ -619,8 +783,32 @@ class IngressManager:
             )
         return target_ip
 
-    def _start_proxy_locked(self, route: IngressRouteConfig) -> TcpIngressProxy | UdpIngressProxy:
+    def _ensure_tls_context(self, route: IngressRouteConfig) -> "ssl.SSLContext | None":
+        if not route.tls:
+            return None
+        if route.proto != "tcp":
+            raise ValueError("TLS termination is supported only for TCP ingress routes")
+        try:
+            return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
+        except LocalCANotInitializedError:
+            lock = getattr(self.controller, "config_lock", None)
+            if lock is not None:
+                with lock:
+                    cfg = self.controller.config
+            else:
+                cfg = self.controller.config
+            init_local_cluster_ca(config=cfg, ca_dir=self._ca_dir)
+            return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
+
+    def _start_proxy_locked(
+        self,
+        route: IngressRouteConfig,
+        *,
+        ssl_context: "ssl.SSLContext | None" = None,
+    ) -> TcpIngressProxy | UdpIngressProxy:
         key = (route.proto, int(route.listen_port))
+        # Build or auto-initialize TLS context before tearing down any existing listener.
+        ctx = ssl_context if ssl_context is not None else self._ensure_tls_context(route)
         old = self._proxies.pop(key, None)
         if old is not None:
             old.stop()
@@ -630,7 +818,14 @@ class IngressManager:
             return ip, int(route.target_port)
 
         proxy: TcpIngressProxy | UdpIngressProxy = (
-            TcpIngressProxy(route, _resolve) if route.proto == "tcp" else UdpIngressProxy(route, _resolve)
+            TcpIngressProxy(
+                route,
+                _resolve,
+                ssl_context=ctx,
+                tls_handshake_timeout=self._tls_handshake_timeout,
+            )
+            if route.proto == "tcp"
+            else UdpIngressProxy(route, _resolve)
         )
         proxy.start()
         self._proxies[key] = proxy
@@ -650,8 +845,12 @@ class IngressManager:
                     self._validate_route_against_cluster(route)
                     self._start_proxy_locked(route)
                     LOG.info(
-                        "Ingress %s :%d -> %s:%d ready",
-                        route.proto.upper(), route.listen_port, route.target_node, route.target_port,
+                        "Ingress %s%s :%d -> %s:%d ready",
+                        route.proto.upper(),
+                        "+TLS" if route.tls else "",
+                        route.listen_port,
+                        route.target_node,
+                        route.target_port,
                     )
                 except Exception as exc:
                     self._errors[key] = str(exc)[:200]
@@ -663,6 +862,23 @@ class IngressManager:
             self._proxies.clear()
         for p in proxies:
             p.stop()
+
+    def reload_tls_contexts(self) -> int:
+        """Reload the Local Cluster CA server cert/key into all running TLS-enabled TCP routes."""
+        reloaded = 0
+        with self._lock:
+            tls_items = [
+                (key, proxy.route)
+                for key, proxy in list(self._proxies.items())
+                if isinstance(proxy, TcpIngressProxy) and proxy.route.tls
+            ]
+            if not tls_items:
+                return 0
+            ctx = build_ingress_server_ssl_context(ca_dir=self._ca_dir)
+            for _key, route in tls_items:
+                self._start_proxy_locked(route, ssl_context=ctx)
+                reloaded += 1
+        return reloaded
 
     def expose(
         self,
@@ -688,12 +904,18 @@ class IngressManager:
                     raise ValueError(f"Ingress route {route.proto.upper()}:{route.listen_port} is already exposed")
                 if not existing_cfg and len(self.controller.config.ingress_routes) >= 64:
                     raise ValueError("Maximum number of ingress routes (64) reached")
+            # Prepare TLS context before stopping any replaced listener so CA failures stay non-destructive.
+            ssl_ctx = (
+                self._ensure_tls_context(route)
+                if (start_listener and route.enabled and route.tls)
+                else None
+            )
             old_proxy = self._proxies.pop(key, None) if existing_proxy is not None else None
             if old_proxy is not None:
                 old_proxy.stop()
             proxy: TcpIngressProxy | UdpIngressProxy | None = None
             if start_listener and route.enabled:
-                proxy = self._start_proxy_locked(route)
+                proxy = self._start_proxy_locked(route, ssl_context=ssl_ctx)
             try:
                 with self.controller.config_lock:
                     prev_routes = list(self.controller.config.ingress_routes)
@@ -712,6 +934,82 @@ class IngressManager:
                     proxy.stop()
                 raise
             return self._route_dict_locked(route, target_ip_hint=target_ip)
+
+    def set_route_tls(
+        self,
+        listen_port: int,
+        *,
+        enabled: bool,
+        proto: str = "tcp",
+        start_listener: bool | None = None,
+        save_fn: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Toggle stdlib TLS termination on an existing TCP ingress route and restart its listener."""
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        clean_proto = str(proto or "tcp").strip().lower()
+        if clean_proto not in {"tcp", "udp"}:
+            raise ValueError(f"ingress.proto must be 'tcp' or 'udp' (got '{clean_proto}')")
+        if enabled and clean_proto != "tcp":
+            raise ValueError("TLS termination is supported only for TCP ingress routes")
+        key = (clean_proto, int(listen_port))
+
+        with self._lock:
+            with self.controller.config_lock:
+                prev_routes = list(self.controller.config.ingress_routes)
+                existing = next((r for r in prev_routes if (r.proto, int(r.listen_port)) == key), None)
+            if existing is None:
+                raise KeyError(f"Ingress route {clean_proto.upper()}:{listen_port} not found")
+
+            updated = IngressRouteConfig(
+                listen_port=existing.listen_port,
+                target_node=existing.target_node,
+                target_port=existing.target_port,
+                proto=existing.proto,
+                bind_host=existing.bind_host,
+                app_name=existing.app_name,
+                max_connections=existing.max_connections,
+                max_sessions=existing.max_sessions,
+                idle_timeout_sec=existing.idle_timeout_sec,
+                enabled=existing.enabled,
+                tls=enabled,
+            )
+            target_ip = self._validate_route_against_cluster(updated)
+            had_running_proxy = key in self._proxies
+            should_run = (had_running_proxy if start_listener is None else bool(start_listener)) and updated.enabled
+
+            ssl_ctx = self._ensure_tls_context(updated) if (should_run and updated.tls) else None
+            old_proxy = self._proxies.pop(key, None)
+            if old_proxy is not None:
+                old_proxy.stop()
+
+            new_proxy: TcpIngressProxy | UdpIngressProxy | None = None
+            try:
+                if should_run:
+                    new_proxy = self._start_proxy_locked(updated, ssl_context=ssl_ctx)
+                with self.controller.config_lock:
+                    cur_routes = list(self.controller.config.ingress_routes)
+                    self.controller.config.ingress_routes = [
+                        updated if (r.proto, int(r.listen_port)) == key else r
+                        for r in cur_routes
+                    ]
+                    try:
+                        if save_fn is not None:
+                            save_fn()
+                    except Exception:
+                        self.controller.config.ingress_routes = cur_routes
+                        raise
+            except Exception:
+                if new_proxy is not None:
+                    self._proxies.pop(key, None)
+                    new_proxy.stop()
+                if had_running_proxy:
+                    try:
+                        self._start_proxy_locked(existing)
+                    except Exception:
+                        pass
+                raise
+            return self._route_dict_locked(updated, target_ip_hint=target_ip)
 
     def unexpose(
         self,
@@ -769,6 +1067,7 @@ class IngressManager:
         st = proxy.stats() if proxy is not None else {
             "running": False,
             "bound_port": route.listen_port,
+            "tls": bool(route.tls),
             "active_connections": 0,
             "total_connections": 0,
             "rejected_connections": 0,
@@ -789,6 +1088,7 @@ class IngressManager:
             "max_sessions": route.max_sessions,
             "idle_timeout_sec": route.idle_timeout_sec,
             "enabled": route.enabled,
+            "tls": bool(route.tls),
             **st,
         }
 

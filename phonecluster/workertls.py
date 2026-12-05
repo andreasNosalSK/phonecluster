@@ -67,6 +67,9 @@ LOG = logging.getLogger("phonecluster.workertls")
 TLS_DIR_ENV = "PHONECLUSTER_TLS_DIR"
 CERT_FILENAME = "worker-cert.pem"
 KEY_FILENAME = "worker-key.pem"
+MASTER_CLIENT_CERT_FILENAME = "master-client-cert.pem"
+MASTER_CLIENT_KEY_FILENAME = "master-client-key.pem"
+MTLS_CLIENT_CERT_FILENAME = "master-mtls-cert.pem"
 # Pinning ignores expiry; 10 years still ends before 2038 for phones with a 32-bit time_t.
 CERT_VALID_DAYS = 3650
 TLS_HANDSHAKE_RECORD = 0x16
@@ -188,8 +191,19 @@ def _require_ssl() -> None:
         raise TLSIdentityError("This Python build has no ssl module, so TLS is unavailable.")
 
 
-def build_server_context(cert_path: str | Path, key_path: str | Path) -> "ssl.SSLContext":
-    """TLS 1.2+ server context for the worker port (raises ssl.SSLError on a bad cert/key pair)."""
+def build_server_context(
+    cert_path: str | Path,
+    key_path: str | Path,
+    *,
+    require_mtls: bool = False,
+    client_ca_or_cert_path: str | Path | None = None,
+) -> "ssl.SSLContext":
+    """TLS 1.2+ server context for the worker port (raises ssl.SSLError on a bad cert/key pair).
+
+    When ``require_mtls=True``, ``client_ca_or_cert_path`` must point to a regular, non-symlink
+    PEM certificate/CA file used to authenticate the Master client via ``ssl.CERT_REQUIRED``.
+    When ``require_mtls=False`` (default), behavior is unchanged (server-auth pinned TLS only).
+    """
     _require_ssl()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -198,6 +212,16 @@ def build_server_context(cert_path: str | Path, key_path: str | Path) -> "ssl.SS
     with contextlib.suppress(AttributeError, ValueError):
         ctx.num_tickets = 0  # The Master opens a fresh connection per call; tickets would be wasted bytes.
     ctx.load_cert_chain(str(cert_path), str(key_path))
+    if require_mtls:
+        if client_ca_or_cert_path is None:
+            raise TLSIdentityError(
+                "require_mtls=True requires client_ca_or_cert_path pointing to the trusted Master client certificate."
+            )
+        ca_path = Path(client_ca_or_cert_path).expanduser()
+        if ca_path.is_symlink() or not ca_path.is_file():
+            raise TLSIdentityError(f"Trusted mTLS client certificate is missing or not a regular file: {ca_path}")
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cafile=str(ca_path))
     return ctx
 
 
@@ -254,8 +278,16 @@ def load_worker_identity(tls_dir: str | Path | None = None) -> WorkerTLSIdentity
     return WorkerTLSIdentity(cert_path, key_path, fingerprint, created=False)
 
 
-def _openssl_request_config(common_name: str) -> str:
-    cn = _CN_UNSAFE_RE.sub("-", common_name or "")[:60] or "phonecluster-worker"
+def _openssl_request_config(common_name: str, *, client_auth: bool = False) -> str:
+    default_cn = "phonecluster-master" if client_auth else "phonecluster-worker"
+    cn = _CN_UNSAFE_RE.sub("-", common_name or "")[:60] or default_cn
+    ext_lines = [
+        "basicConstraints = critical,CA:FALSE",
+        "keyUsage = critical,digitalSignature" if client_auth else "",
+        "extendedKeyUsage = clientAuth" if client_auth else "extendedKeyUsage = serverAuth",
+        "subjectKeyIdentifier = hash",
+    ]
+    ext_block = "\n".join(line for line in ext_lines if line) + "\n"
     return (
         "[req]\n"
         "distinguished_name = dn\n"
@@ -265,18 +297,24 @@ def _openssl_request_config(common_name: str) -> str:
         f"CN = {cn}\n"
         "O = PhoneCluster\n"
         "[ext]\n"
-        "basicConstraints = critical,CA:FALSE\n"
-        "extendedKeyUsage = serverAuth\n"
-        "subjectKeyIdentifier = hash\n"
+        f"{ext_block}"
     )
 
 
-def _generate_identity(directory: Path, common_name: str, openssl_bin: str) -> WorkerTLSIdentity:
+def _generate_identity(
+    directory: Path,
+    common_name: str,
+    openssl_bin: str,
+    *,
+    cert_filename: str = CERT_FILENAME,
+    key_filename: str = KEY_FILENAME,
+    client_auth: bool = False,
+) -> WorkerTLSIdentity:
     work = Path(tempfile.mkdtemp(prefix=".tls-new-", dir=str(directory)))
     try:
         cnf = work / "req.cnf"
-        cnf.write_text(_openssl_request_config(common_name), encoding="ascii")
-        tmp_key, tmp_cert = work / KEY_FILENAME, work / CERT_FILENAME
+        cnf.write_text(_openssl_request_config(common_name, client_auth=client_auth), encoding="ascii")
+        tmp_key, tmp_cert = work / key_filename, work / cert_filename
         # A private OPENSSL_CONF and RANDFILE avoid broken system configs and unwritable ~/.rnd files.
         env = {**os.environ, "OPENSSL_CONF": str(cnf), "RANDFILE": str(work / ".rnd")}
         common = ["-nodes", "-keyout", str(tmp_key), "-out", str(tmp_cert), "-days", str(CERT_VALID_DAYS),
@@ -293,6 +331,7 @@ def _generate_identity(directory: Path, common_name: str, openssl_bin: str) -> W
             try:
                 proc = subprocess.run(
                     [openssl_bin, *args],
+                    shell=False,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -309,19 +348,101 @@ def _generate_identity(directory: Path, common_name: str, openssl_bin: str) -> W
             tail = (proc.stderr or proc.stdout or "").strip().splitlines()
             errors.append(tail[-1] if tail else f"exit status {proc.returncode}")
         else:
-            raise TLSIdentityError(f"openssl could not create a worker certificate: {'; '.join(errors)}")
+            kind = "master client" if client_auth else "worker"
+            raise TLSIdentityError(f"openssl could not create a {kind} certificate: {'; '.join(errors)}")
         os.chmod(tmp_key, 0o600)
         os.chmod(tmp_cert, 0o644)
         fingerprint = fingerprint_pem(tmp_cert.read_text(encoding="ascii"))
-        build_server_context(tmp_cert, tmp_key)
+        if client_auth:
+            build_client_ssl_context(client_cert_path=tmp_cert, client_key_path=tmp_key)
+        else:
+            build_server_context(tmp_cert, tmp_key)
+        dst_key, dst_cert = directory / key_filename, directory / cert_filename
+        for dst in (dst_key, dst_cert):
+            if dst.is_symlink():
+                raise TLSIdentityError(f"Refusing to overwrite symlinked TLS file {dst}")
         # Key first: a crash in between leaves an incomplete pair, which is regenerated on next start.
-        os.replace(tmp_key, directory / KEY_FILENAME)
-        os.replace(tmp_cert, directory / CERT_FILENAME)
+        os.replace(tmp_key, dst_key)
+        os.replace(tmp_cert, dst_cert)
     except (OSError, ValueError, ssl.SSLError) as exc:
-        raise TLSIdentityError(f"Could not create the worker TLS certificate in {directory}: {exc}") from exc
+        kind = "master client" if client_auth else "worker"
+        raise TLSIdentityError(f"Could not create the {kind} TLS certificate in {directory}: {exc}") from exc
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    return WorkerTLSIdentity(directory / CERT_FILENAME, directory / KEY_FILENAME, fingerprint, created=True)
+    return WorkerTLSIdentity(directory / cert_filename, directory / key_filename, fingerprint, created=True)
+
+
+def generate_worker_identity(
+    target_dir: str | Path,
+    *,
+    common_name: str = "phonecluster-worker",
+    openssl_bin: str | None = None,
+) -> WorkerTLSIdentity:
+    """Always generate a fresh worker cert/key pair into `target_dir` (used for rotation staging)."""
+    _require_ssl()
+    exe = find_openssl(openssl_bin)
+    if not exe:
+        raise TLSIdentityError(f"openssl not found. {INSTALL_OPENSSL_HINT}")
+    directory = _private_dir(Path(target_dir).expanduser())
+    with _identity_lock(directory):
+        return _generate_identity(directory, common_name, exe)
+
+
+def load_master_client_identity(tls_dir: str | Path | None = None) -> WorkerTLSIdentity | None:
+    """Load the Master's optional mTLS client certificate, or return None if not created yet."""
+    _require_ssl()
+    directory = Path(tls_dir).expanduser() if tls_dir else default_tls_dir()
+    if directory.is_symlink():
+        raise TLSIdentityError(f"Refusing to use symlinked TLS directory {directory}")
+    cert_path = directory / MASTER_CLIENT_CERT_FILENAME
+    key_path = directory / MASTER_CLIENT_KEY_FILENAME
+    if not (cert_path.exists() and key_path.exists()):
+        return None
+    try:
+        for p in (cert_path, key_path):
+            if p.is_symlink() or not p.is_file():
+                raise ValueError(f"{p} is not a regular file")
+        if stat.S_IMODE(key_path.stat().st_mode) & 0o077:
+            os.chmod(key_path, 0o600)
+        fingerprint = fingerprint_pem(cert_path.read_text(encoding="ascii"))
+        build_client_ssl_context(client_cert_path=cert_path, client_key_path=key_path)
+    except (OSError, ValueError, UnicodeDecodeError, ssl.SSLError) as exc:
+        raise TLSIdentityError(
+            f"Master client TLS identity in {directory} is unusable ({exc})."
+        ) from exc
+    return WorkerTLSIdentity(cert_path, key_path, fingerprint, created=False)
+
+
+def ensure_master_client_identity(
+    tls_dir: str | Path | None = None,
+    *,
+    common_name: str = "phonecluster-master",
+    openssl_bin: str | None = None,
+) -> WorkerTLSIdentity | None:
+    """Load or create the Master's mTLS client cert/key (`master-client-cert.pem` + `0600` key)."""
+    _require_ssl()
+    directory = Path(tls_dir).expanduser() if tls_dir else default_tls_dir()
+    existing = load_master_client_identity(directory)
+    if existing is not None:
+        return existing
+    exe = find_openssl(openssl_bin)
+    if not exe:
+        return None
+    _private_dir(directory)
+    with _identity_lock(directory):
+        existing = load_master_client_identity(directory)
+        if existing is not None:
+            return existing
+        identity = _generate_identity(
+            directory,
+            common_name,
+            exe,
+            cert_filename=MASTER_CLIENT_CERT_FILENAME,
+            key_filename=MASTER_CLIENT_KEY_FILENAME,
+            client_auth=True,
+        )
+    LOG.info("Created Master mTLS client certificate %s (SHA-256 %s)", identity.cert_path, identity.display_fingerprint)
+    return identity
 
 
 def ensure_worker_identity(
@@ -358,32 +479,48 @@ def setup_worker_tls(
     require: bool = False,
     disabled: bool = False,
     tls_dir: str | Path | None = None,
+    require_mtls: bool = False,
+    client_ca_or_cert_path: str | Path | None = None,
 ) -> tuple["ssl.SSLContext | None", WorkerTLSIdentity | None]:
     """Prepare the worker's TLS server context.
 
     Returns `(None, None)` when TLS is unavailable and not required. Raises TLSIdentityError when
-    `require` is set (network.require_worker_tls) and TLS cannot be served.
+    `require` is set (network.require_worker_tls) or `require_mtls` is set and TLS/mTLS cannot be served.
     """
+    effective_require = bool(require or require_mtls)
     if disabled:
-        if require:
-            raise TLSIdentityError("--no-tls conflicts with network.require_worker_tls in this config.")
+        if effective_require:
+            raise TLSIdentityError("--no-tls conflicts with network.require_worker_tls/require_mtls in this config.")
         return None, None
     try:
         identity = ensure_worker_identity(tls_dir, common_name=f"phonecluster-{node_id}")
     except TLSIdentityError as exc:
-        if require:
+        if effective_require:
             raise
         LOG.error("TLS disabled for worker '%s'; serving legacy plain HTTP only: %s", node_id, exc)
         return None, None
     if identity is None:
-        if require:
+        if effective_require:
             raise TLSIdentityError(
                 "network.require_worker_tls is on, but this worker has no TLS certificate and the openssl "
                 f"command was not found. {INSTALL_OPENSSL_HINT}"
             )
         LOG.warning("TLS disabled for worker '%s': openssl not found. %s", node_id, INSTALL_OPENSSL_HINT)
         return None, None
-    return build_server_context(identity.cert_path, identity.key_path), identity
+    ca_path = client_ca_or_cert_path
+    if require_mtls and ca_path is None:
+        candidate = identity.cert_path.parent / MTLS_CLIENT_CERT_FILENAME
+        if candidate.is_file() and not candidate.is_symlink():
+            ca_path = candidate
+    return (
+        build_server_context(
+            identity.cert_path,
+            identity.key_path,
+            require_mtls=require_mtls,
+            client_ca_or_cert_path=ca_path,
+        ),
+        identity,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -439,12 +576,33 @@ class TLSSniffingServerMixin:
 
     tls_context: "ssl.SSLContext | None" = None
     tls_handshake_timeout: float = SERVER_HANDSHAKE_TIMEOUT_SEC
+    _tls_context_lock: threading.Lock | None = None
 
     def plain_http_allowed(self) -> bool:
         return True
 
+    def expected_client_tls_fingerprint(self) -> str:
+        """Optional expected SHA-256 fingerprint of Master's mTLS client certificate ('' = disabled)."""
+        return ""
+
+    def get_tls_context(self) -> "ssl.SSLContext | None":
+        lock = getattr(self, "_tls_context_lock", None)
+        if lock is not None:
+            with lock:
+                return self.tls_context
+        return self.tls_context
+
+    def set_tls_context(self, new_context: "ssl.SSLContext | None") -> None:
+        """Atomically hot-swap the active TLS SSLContext for all subsequent connections."""
+        lock = getattr(self, "_tls_context_lock", None)
+        if lock is not None:
+            with lock:
+                self.tls_context = new_context
+        else:
+            self.tls_context = new_context
+
     def finish_request(self, request: Any, client_address: Any) -> None:
-        ctx = self.tls_context
+        ctx = self.get_tls_context()
         if ctx is None:
             super().finish_request(request, client_address)  # type: ignore[misc]
             return
@@ -467,6 +625,18 @@ class TLSSniffingServerMixin:
         except (ssl.SSLError, OSError, ValueError) as exc:
             LOG.info("TLS handshake from %s failed: %s", client_address[0], exc)
             return
+        expected_client_fp = self.expected_client_tls_fingerprint()
+        if expected_client_fp:
+            der = tls_sock.getpeercert(binary_form=True) or b""
+            actual_fp = fingerprint_der(der) if der else ""
+            if not actual_fp or not hmac.compare_digest(actual_fp, expected_client_fp):
+                LOG.warning(
+                    "Rejected mTLS client from %s: client cert fingerprint mismatch (got %s)",
+                    client_address[0],
+                    short_fingerprint(actual_fp) if actual_fp else "none",
+                )
+                _close_quietly(tls_sock)
+                return
         try:
             super().finish_request(tls_sock, client_address)  # type: ignore[misc]
         finally:
@@ -654,28 +824,47 @@ _client_ctx: "ssl.SSLContext | None" = None
 _client_ctx_lock = threading.Lock()
 
 
+def build_client_ssl_context(
+    *,
+    client_cert_path: str | Path | None = None,
+    client_key_path: str | Path | None = None,
+) -> "ssl.SSLContext":
+    """Build a TLS 1.2+ client SSLContext (with optional Master mTLS client certificate + key)."""
+    _require_ssl()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    with contextlib.suppress(ssl.SSLError):
+        ctx.set_ciphers(_TLS12_CIPHERS)
+    if client_cert_path is not None or client_key_path is not None:
+        if client_cert_path is None or client_key_path is None:
+            raise TLSIdentityError("Both client_cert_path and client_key_path are required for mTLS.")
+        cert_p = Path(client_cert_path).expanduser()
+        key_p = Path(client_key_path).expanduser()
+        for p in (cert_p, key_p):
+            if p.is_symlink() or not p.is_file():
+                raise TLSIdentityError(f"Master client TLS file is missing or not a regular file: {p}")
+        ctx.load_cert_chain(str(cert_p), str(key_p))
+    return ctx
+
+
 def client_context() -> "ssl.SSLContext":
     """Shared TLS 1.2+ client context: no CA, no hostname check; the pin is checked after the handshake."""
     global _client_ctx
     _require_ssl()
     with _client_ctx_lock:
         if _client_ctx is None:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            with contextlib.suppress(ssl.SSLError):
-                ctx.set_ciphers(_TLS12_CIPHERS)
-            _client_ctx = ctx
+            _client_ctx = build_client_ssl_context()
         return _client_ctx
 
 
-def _handshake(sock: socket.socket) -> "ssl.SSLSocket":
+def _handshake(sock: socket.socket, *, ssl_context: "ssl.SSLContext | None" = None) -> "ssl.SSLSocket":
     """Run the client TLS handshake with a bounded timeout, then restore the socket's own timeout.
 
     Long `/exec` calls use socket timeouts of hours; the handshake itself never needs that long.
     """
-    ctx = client_context()
+    ctx = ssl_context if ssl_context is not None else client_context()
     original = sock.gettimeout()
     bounded = CLIENT_HANDSHAKE_TIMEOUT_SEC if original is None else min(original, CLIENT_HANDSHAKE_TIMEOUT_SEC)
     sock.settimeout(bounded)
@@ -702,18 +891,29 @@ def verify_pinned_peer(tls_sock: "ssl.SSLSocket", policy: WorkerTransportPolicy,
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPS connection that verifies the worker's pinned certificate before sending the request."""
 
-    def __init__(self, host: str, *, pc_policy: WorkerTransportPolicy, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        host: str,
+        *,
+        pc_policy: WorkerTransportPolicy,
+        pc_ssl_context: "ssl.SSLContext | None" = None,
+        **kwargs: Any,
+    ) -> None:
         kwargs.pop("context", None)
         kwargs.pop("check_hostname", None)
-        super().__init__(host, context=client_context(), **kwargs)
+        super().__init__(host, context=pc_ssl_context or client_context(), **kwargs)
         self._pc_policy = pc_policy
+        self._pc_ssl_context = pc_ssl_context
 
     def connect(self) -> None:
         http.client.HTTPConnection.connect(self)  # TCP only; the handshake below replaces HTTPSConnection's
         raw = self.sock
         endpoint = format_host_port(self.host, self.port)
         try:
-            tls_sock = _handshake(raw)
+            if self._pc_ssl_context is not None:
+                tls_sock = _handshake(raw, ssl_context=self._pc_ssl_context)
+            else:
+                tls_sock = _handshake(raw)
         except (ssl.SSLError, OSError, ValueError) as exc:
             self.sock = None
             with contextlib.suppress(OSError):
@@ -754,8 +954,9 @@ _HTTPSBase: Any = getattr(urllib.request, "HTTPSHandler", urllib.request.BaseHan
 
 
 class _PinnedWorkerHTTPSHandler(_HTTPSBase):  # type: ignore[misc, valid-type]
-    def __init__(self) -> None:
+    def __init__(self, *, ssl_context: "ssl.SSLContext | None" = None) -> None:
         super().__init__()
+        self._ssl_context = ssl_context
 
     def https_open(self, req: Any) -> Any:
         policy = _policy_of(req)
@@ -765,26 +966,56 @@ class _PinnedWorkerHTTPSHandler(_HTTPSBase):  # type: ignore[misc, valid-type]
             raise urllib.error.URLError(WorkerTLSHandshakeError("This Python build has no ssl module."))
 
         def _connection(host: str, **kwargs: Any) -> _PinnedHTTPSConnection:
-            return _PinnedHTTPSConnection(host, pc_policy=policy, **kwargs)
+            return _PinnedHTTPSConnection(
+                host,
+                pc_policy=policy,
+                pc_ssl_context=self._ssl_context,
+                **kwargs,
+            )
 
         return self.do_open(_connection, req)
 
 
-def build_worker_opener(*, allow_plaintext: bool = True) -> urllib.request.OpenerDirector:
-    """Opener for Master -> Worker calls: no proxies, no redirects, pinned TLS, fail-closed plain HTTP."""
+def build_worker_opener(
+    *,
+    allow_plaintext: bool = True,
+    client_cert_path: str | Path | None = None,
+    client_key_path: str | Path | None = None,
+    ssl_context: "ssl.SSLContext | None" = None,
+) -> urllib.request.OpenerDirector:
+    """Opener for Master -> Worker calls: no proxies, no redirects, pinned TLS, fail-closed plain HTTP.
+
+    Pass ``client_cert_path`` + ``client_key_path`` (or a prebuilt ``ssl_context``) to present the
+    Master's client certificate to workers enforcing mutual TLS (``require_mtls``).
+    """
+    eff_ctx = ssl_context
+    if eff_ctx is None and (client_cert_path is not None or client_key_path is not None):
+        eff_ctx = build_client_ssl_context(
+            client_cert_path=client_cert_path,
+            client_key_path=client_key_path,
+        )
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _NoRedirectHandler(),
         _WorkerHTTPHandler(allow_plaintext=allow_plaintext),
-        _PinnedWorkerHTTPSHandler(),
+        _PinnedWorkerHTTPSHandler(ssl_context=eff_ctx),
     )
 
 
-def probe_worker_certificate(host: str, port: int, timeout: float = 3.0) -> str:
+def probe_worker_certificate(
+    host: str,
+    port: int,
+    timeout: float = 3.0,
+    *,
+    ssl_context: "ssl.SSLContext | None" = None,
+) -> str:
     """Return the SHA-256 fingerprint a worker endpoint presents (handshake only, no request sent)."""
     raw = socket.create_connection((normalize_host(host), int(port)), timeout=timeout)
     try:
-        tls_sock = _handshake(raw)
+        if ssl_context is not None:
+            tls_sock = _handshake(raw, ssl_context=ssl_context)
+        else:
+            tls_sock = _handshake(raw)
     except BaseException:
         with contextlib.suppress(OSError):
             raw.close()

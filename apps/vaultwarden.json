@@ -11,7 +11,7 @@
   "max_ram_mb": 512,
   "max_cpus": 1.5,
   "thermal_pausable": false,
-  "preferred_tiers": [3],
+  "preferred_tiers": [3, 2],
   "persistent_dir": "vaultwarden",
   "ports": [
     { "proto": "tcp", "internal": 80, "expose": 8222 }
@@ -35,6 +35,13 @@
       "pids_limit": 256,
       "mounts": [{ "subpath": "data", "container": "/data" }],
       "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["curl", "ca-certificates", "tar", "libsqlite3-0"],
+      "install_script": "scripts/apps/install_vaultwarden.sh",
+      "install_cmd": "sh /srv/phonecluster/vaultwarden/install_vaultwarden.sh",
+      "workdir": "/srv/phonecluster/vaultwarden",
+      "start_cmd": "case \"${ADMIN_TOKEN:-}\" in ''|'{{'*) echo 'Error: ADMIN_TOKEN is not set; refusing to start Vaultwarden.' >&2; exit 1;; esac; export DATA_FOLDER=/srv/phonecluster/vaultwarden/data WEB_VAULT_FOLDER=/srv/phonecluster/vaultwarden/web-vault SIGNUPS_ALLOWED=\"${SIGNUPS_ALLOWED:-false}\" ROCKET_ADDRESS=0.0.0.0 ROCKET_PORT=8222; mkdir -p \"$DATA_FOLDER\"; exec /srv/phonecluster/vaultwarden/vaultwarden"
     }
   }
 }

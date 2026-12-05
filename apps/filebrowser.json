@@ -1,0 +1,56 @@
+{
+  "name": "filebrowser",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["filebrowser", "files", "storage", "web", "homelab"],
+  "hardware_notes": "Go web file manager (8086/tcp). Log in with the generated admin from `pc apps credentials filebrowser`; the admin/admin default is never created. Files: docker-data/filebrowser/srv (Tier 3) or /srv/phonecluster/filebrowser/srv.",
+  "description": "File Browser Lightweight Self-Hosted Web File Manager (8086/tcp, Go ARM64)",
+  "arch": "arm64",
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "filebrowser",
+  "ports": [
+    { "proto": "tcp", "internal": 8080, "expose": 8086 }
+  ],
+  "healthcheck": { "tcp": 8080, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "FB_NOAUTH": "false",
+    "FILEBROWSER_ADMIN_USER": "phonecluster",
+    "FILEBROWSER_ADMIN_PASSWORD": "{{secret:filebrowser}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "filebrowser/filebrowser:v2.31.2",
+      "network_mode": "bridge",
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/install_filebrowser.sh",
+      "command": ["/opt/phonecluster/install_filebrowser.sh", "start", "/filebrowser", "/database/filebrowser.db",
+                  "--address", "0.0.0.0", "--port", "8080", "--root", "/srv"],
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "launcher", "container": "/opt/phonecluster" },
+        { "subpath": "srv", "container": "/srv" },
+        { "subpath": "db", "container": "/database" },
+        { "subpath": "cfg", "container": "/config" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["curl", "ca-certificates", "tar"],
+      "install_script": "scripts/apps/install_filebrowser.sh",
+      "install_cmd": "sh /srv/phonecluster/filebrowser/install_filebrowser.sh",
+      "workdir": "/srv/phonecluster/filebrowser",
+      "start_cmd": "mkdir -p /srv/phonecluster/filebrowser/srv /srv/phonecluster/filebrowser/db /srv/phonecluster/filebrowser/cfg && exec sh /srv/phonecluster/filebrowser/install_filebrowser.sh start /srv/phonecluster/filebrowser/filebrowser /srv/phonecluster/filebrowser/db/filebrowser.db -a 0.0.0.0 -p 8086 -r /srv/phonecluster/filebrowser/srv"
+    }
+  }
+}

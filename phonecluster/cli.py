@@ -2476,6 +2476,69 @@ def _cmd_tls(args: argparse.Namespace) -> int:
         save_config(cfg, cfg_path)
         print(f"network.require_worker_tls = {str(want).lower()}. Apply it live with `pc push-config` (or `pc sync`).")
         return 0
+    if action == "rotate":
+        from .tls_rotate import rotate_worker_tls
+
+        ctrl = MasterController(cfg)
+        node_arg = str(getattr(args, "node", "") or "").strip() or None
+        rot_all = bool(getattr(args, "all", False))
+        if not node_arg and not rot_all:
+            print("Error: specify --node <node_id> or --all.", file=sys.stderr)
+            return 2
+        try:
+            res = rotate_worker_tls(
+                ctrl,
+                node_id=node_arg,
+                rotate_all=rot_all,
+                dry_run=bool(getattr(args, "dry_run", False)),
+                config_path=cfg_path,
+                save_config_fn=lambda: save_config(ctrl.config, cfg_path),
+            )
+        except (KeyError, ValueError, OSError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        rows = [
+            [
+                str(r.get("node_id", "?")),
+                str(r.get("status", "?")),
+                str(r.get("new_fingerprint") or r.get("current_fingerprint") or "-")[:16],
+                str(r.get("detail") or r.get("error") or ""),
+            ]
+            for r in (res.get("results") or [])
+        ]
+        if rows:
+            print(_fmt_table(["NODE", "STATUS", "FINGERPRINT", "DETAIL"], rows))
+        else:
+            print("No eligible pinned workers found to rotate.")
+        return 0 if res.get("ok") else 1
+    if action == "mtls":
+        from .tls_rotate import enable_mtls_status
+        from .workertls import ensure_master_client_identity
+
+        tls_dir_arg = Path(args.tls_dir).expanduser() if getattr(args, "tls_dir", "") else None
+        state_arg = str(getattr(args, "state", "") or "").strip().lower()
+        if state_arg in {"on", "off"}:
+            want_mtls = state_arg == "on"
+            if want_mtls:
+                ident = ensure_master_client_identity(tls_dir_arg)
+                if ident is None:
+                    print("Error: openssl is required to generate Master mTLS client certificate.", file=sys.stderr)
+                    return 1
+                cfg.network.master_tls_fingerprint = ident.fingerprint
+            cfg.network.require_mtls = want_mtls
+            save_config(cfg, cfg_path)
+        st = enable_mtls_status(cfg, tls_dir=tls_dir_arg)
+        if getattr(args, "json", False):
+            print(json.dumps(st, indent=2))
+            return 0
+        print(f"Mutual TLS (require_mtls): {'ON' if st.get('require_mtls') else 'OFF'}")
+        print(f"Master client certificate: {'present' if st.get('master_client_cert_present') else 'not initialized'}")
+        if st.get("master_tls_fingerprint"):
+            print(f"Master client fingerprint: {st['master_tls_fingerprint']}")
+        return 0
     print(f"Unknown tls action: {action}", file=sys.stderr)
     return 2
 
@@ -3040,6 +3103,86 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print(_fmt_table(["NODE", "CONTAINER", "STATUS", "POSTURE", "FINDINGS"], rows))
         return 0 if int(rep.get("flagged_count", 0)) == 0 else 1
 
+    if action == "check-digests":
+        from .storage_guard import check_app_image_digests
+
+        rep = check_app_image_digests(strict=bool(getattr(args, "strict", False)))
+        if getattr(args, "json", False):
+            print(json.dumps(rep, indent=2))
+            return int(rep.get("exit_code", 0))
+        print(
+            f"App Image Digest Audit: {rep['total_images']} Tier-3 image(s) — "
+            f"digest={rep['pinned_digest']}, version={rep['pinned_version']}, "
+            f"floating={rep.get('floating_tag', 0)}, latest={rep['mutable_latest']}, untagged={rep['untagged']}"
+        )
+        rows = [
+            [
+                str(f.get("app", "?")),
+                str(f.get("classification", "?")),
+                str(f.get("image", "?")),
+            ]
+            for f in (rep.get("findings") or [])
+            if f.get("classification") not in {"pinned_digest", "pinned_version"}
+        ]
+        if rows:
+            print(_fmt_table(["APP", "STATUS", "IMAGE"], rows))
+        else:
+            print("All Tier-3 Docker images use pinned version tags or immutable @sha256 digests.")
+        return int(rep.get("exit_code", 0))
+
+    if action == "scaffold":
+        from .scaffold import scaffold_custom_profile
+
+        parsed_mounts: list[dict[str, Any]] | None = None
+        raw_mounts = list(getattr(args, "mount", None) or [])
+        if raw_mounts:
+            parsed_mounts = []
+            for spec in raw_mounts:
+                parts = str(spec).split(":")
+                if len(parts) < 2:
+                    print(f"Error: --mount must be subpath:/container[:ro] (got {spec!r})", file=sys.stderr)
+                    return 2
+                entry: dict[str, Any] = {"subpath": parts[0].strip(), "container": parts[1].strip()}
+                if len(parts) >= 3 and parts[2].strip().lower() == "ro":
+                    entry["read_only"] = True
+                parsed_mounts.append(entry)
+        parsed_env: dict[str, str] = {}
+        for item in list(getattr(args, "env", None) or []):
+            if "=" not in str(item):
+                print(f"Error: --env must be KEY=VALUE (got {item!r})", file=sys.stderr)
+                return 2
+            ek, ev = str(item).split("=", 1)
+            parsed_env[ek.strip()] = ev
+        try:
+            res = scaffold_custom_profile(
+                args.name,
+                image=args.image,
+                internal_port=int(getattr(args, "internal_port", 8080)),
+                expose_port=getattr(args, "port", None),
+                proto=str(getattr(args, "proto", "tcp") or "tcp"),
+                category=str(getattr(args, "category", "homelab") or "homelab"),
+                description=str(getattr(args, "description", "") or ""),
+                min_ram_mb=int(getattr(args, "min_ram", 128)),
+                max_ram_mb=int(getattr(args, "max_ram", 512)),
+                thermal_pausable=bool(getattr(args, "thermal_pausable", False)),
+                mounts=parsed_mounts,
+                env_defaults=parsed_env or None,
+                tier2_exec=str(getattr(args, "tier2_exec", "") or ""),
+                write=not bool(getattr(args, "dry_run", False)),
+                overwrite=bool(getattr(args, "overwrite", False)),
+            )
+        except (ValueError, FileExistsError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0
+        verb = "Previewed" if getattr(args, "dry_run", False) else "Scaffolded"
+        print(f"{verb} custom profile '{args.name}' -> {res['path']} (port={res['port']})")
+        for w in (res.get("security") or {}).get("warnings") or []:
+            print(f"  WARN: {w}")
+        return 0
+
     print(f"Unknown apps action: {action}", file=sys.stderr)
     return 2
 
@@ -3341,6 +3484,7 @@ def _cmd_expose(args: argparse.Namespace) -> int:
                 "max_sessions": int(args.max_sessions),
                 "idle_timeout_sec": float(args.idle_timeout),
                 "enabled": True,
+                "tls": bool(getattr(args, "tls", False)),
             }
         )
     except (ValueError, TypeError) as exc:
@@ -3400,10 +3544,80 @@ def _cmd_unexpose(args: argparse.Namespace) -> int:
 
 
 def _cmd_ingress(args: argparse.Namespace) -> int:
+    action = str(getattr(args, "ingress_action", None) or getattr(args, "action", None) or "list").lower()
+    if action == "tls":
+        from .tls_ca import LocalCAError, get_ca_trust_info, init_local_cluster_ca
+
+        tls_sub = str(getattr(args, "ingress_tls_action", None) or "trust-info").lower()
+        ca_dir = Path(args.ca_dir).expanduser() if getattr(args, "ca_dir", "") else None
+        if tls_sub == "init":
+            cfg_obj = None
+            try:
+                cfg_obj = load_config(resolve_config_path(args.config))
+            except FileNotFoundError:
+                cfg_obj = None
+            try:
+                res = init_local_cluster_ca(
+                    config=cfg_obj,
+                    ca_dir=ca_dir,
+                    extra_sans=list(getattr(args, "san", None) or []),
+                    common_name=str(getattr(args, "cn", "PhoneCluster Local CA") or "PhoneCluster Local CA"),
+                    valid_days=int(getattr(args, "days", 825)),
+                    force=bool(getattr(args, "force", False)),
+                )
+            except (LocalCAError, ValueError, OSError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            if getattr(args, "json", False):
+                print(json.dumps(res, indent=2))
+                return 0
+            verb = "Created" if res.get("created") else "Loaded"
+            print(f"{verb} Local Cluster CA in {res['ca_dir']}")
+            print(f"  CA Cert      : {res['ca_cert_path']}")
+            print(f"  CA SHA-256   : {res['ca_fingerprint_display']}")
+            print(f"  Server Cert  : {res['server_cert_path']}")
+            print(f"  SANs         : {', '.join(res.get('sans') or [])}")
+            print("Run `pc ingress tls trust-info` for OS certificate trust commands.")
+            return 0
+        info = get_ca_trust_info(ca_dir=ca_dir)
+        if getattr(args, "json", False):
+            print(json.dumps(info, indent=2))
+            return 0
+        if not info.get("initialized"):
+            print(f"Local Cluster CA not initialized yet in {info['ca_dir']}.")
+            print("Initialize it with: pc ingress tls init")
+            return 1
+        print(f"Local Cluster CA ({info['ca_cert_path']})")
+        print(f"  SHA-256 : {info.get('ca_fingerprint_display') or info.get('ca_fingerprint_sha256')}")
+        if info.get("sans"):
+            print(f"  SANs    : {', '.join(info['sans'])}")
+        for os_name, cmd in (info.get("instructions") or {}).items():
+            print(f"\n[{os_name.upper()}]\n  {cmd}")
+        return 0
+
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
+    if action == "export-caddy":
+        from .tls_ca import export_caddyfile
+
+        ca_dir = Path(args.ca_dir).expanduser() if getattr(args, "ca_dir", "") else None
+        domain = str(getattr(args, "domain", "phonecluster.local") or "phonecluster.local")
+        caddy_txt = export_caddyfile(cfg, ca_dir=ca_dir, host_domain=domain)
+        out_file = str(getattr(args, "output", "") or "").strip()
+        if out_file:
+            out_p = Path(out_file).expanduser()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(caddy_txt, encoding="utf-8")
+        if getattr(args, "json", False):
+            print(json.dumps({"domain": domain, "output": out_file or None, "caddyfile": caddy_txt}, indent=2))
+            return 0
+        if out_file:
+            print(f"Wrote Caddyfile to {out_file}")
+        else:
+            print(caddy_txt, end="" if caddy_txt.endswith("\n") else "\n")
+        return 0
+
     ctrl = MasterController(cfg)
-    action = str(getattr(args, "action", "list") or "list").lower()
     mgr = IngressManager(ctrl)
 
     if action == "serve":
@@ -3414,8 +3628,9 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
         else:
             for r in routes:
                 st = "ACTIVE" if r.get("running") else f"ERR ({r.get('last_error') or 'stopped'})"
+                tls_lbl = " [TLS]" if r.get("tls") else ""
                 print(
-                    f"  {str(r['proto']).upper():3s} {r['bind_host']}:{r['listen_port']} -> "
+                    f"  {str(r['proto']).upper():3s} {r['bind_host']}:{r['listen_port']}{tls_lbl} -> "
                     f"{r['target_node']} ({r['target_host']}:{r['target_port']}) [{st}]"
                 )
         print("Master Dynamic TCP/UDP Ingress Router running. Press Ctrl+C to stop.")
@@ -3439,6 +3654,7 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
         [
             str(r["proto"]).upper(),
             f"{r['bind_host']}:{r['listen_port']}",
+            "TLS" if r.get("tls") else "plain",
             f"{r['target_node']} ({r['target_host'] or '?'}:{r['target_port']})",
             r["app_name"] or "-",
             f"conn={r['max_connections']} sess={r['max_sessions']} idle={r['idle_timeout_sec']}s",
@@ -3446,8 +3662,38 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
         ]
         for r in routes
     ]
-    print(_fmt_table(["PROTO", "MASTER LISTEN", "CLUSTER TARGET", "APP", "LIMITS", "ENABLED"], rows))
+    print(_fmt_table(["PROTO", "MASTER LISTEN", "TLS", "CLUSTER TARGET", "APP", "LIMITS", "ENABLED"], rows))
     return 0
+
+
+def _cmd_storage_audit(args: argparse.Namespace) -> int:
+    from .storage_guard import enforce_log_rotation_caps, run_storage_audit
+
+    cfg_path = resolve_config_path(args.config)
+    rep = run_storage_audit(config_path=cfg_path if cfg_path.is_file() else None)
+    cap_res = None
+    if getattr(args, "cap_logs", False):
+        state_logs = Path(rep.get("state_dir") or (Path.home() / ".phonecluster")) / "logs"
+        cap_res = enforce_log_rotation_caps(state_logs, dry_run=bool(getattr(args, "dry_run", False)))
+        rep["log_rotation"] = cap_res
+    if getattr(args, "json", False):
+        print(json.dumps(rep, indent=2))
+        return 0 if rep.get("status") != "fail" else 1
+    rt = rep.get("runtime_dir") or {}
+    fs = rep.get("state_dir_fs") or {}
+    print(f"Master Storage & MicroSD Wear Guard: {str(rep.get('status', 'ok')).upper()}")
+    print(
+        f"  Runtime dir : {rt.get('path', '-')} "
+        f"(fstype={rt.get('fstype', '?')}, on_tmpfs={'YES' if rt.get('on_tmpfs') else 'NO'})"
+    )
+    print(
+        f"  State FS    : {fs.get('mountpoint', '-')} "
+        f"(fstype={fs.get('fstype', '?')}, free={fs.get('free_mb', '?')} MB / {fs.get('total_mb', '?')} MB)"
+    )
+    print(f"  Log bytes   : {rep.get('log_bytes', 0)} bytes")
+    for rec in rep.get("recommendations") or []:
+        print(f"  TIP         : {rec}")
+    return 0 if rep.get("status") != "fail" else 1
 
 
 def _cmd_thermal(args: argparse.Namespace) -> int:
@@ -4178,6 +4424,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_tls_req = tls_sub.add_parser("require", help="Make workers refuse plain HTTP (network.require_worker_tls)")
     p_tls_req.add_argument("state", choices=["on", "off"])
     p_tls_req.add_argument("--force", action="store_true", help="Turn on even while some nodes are not pinned")
+    p_tls_rot = tls_sub.add_parser("rotate", help="Atomically stage, activate, verify & pin fresh worker TLS certificates")
+    p_tls_rot.add_argument("--node", default="", help="Rotate a single worker node ID")
+    p_tls_rot.add_argument("--all", action="store_true", help="Rotate all pinned worker nodes sequentially")
+    p_tls_rot.add_argument("--dry-run", action="store_true", help="Preview rotation plan without modifying certificates or config")
+    p_tls_rot.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_tls_mtls = tls_sub.add_parser("mtls", help="Inspect or toggle opt-in mutual TLS (network.require_mtls)")
+    p_tls_mtls.add_argument("state", nargs="?", choices=["status", "on", "off"], default="status")
+    p_tls_mtls.add_argument("--tls-dir", default="", help="Optional TLS directory override")
+    p_tls_mtls.add_argument("--json", action="store_true", help="Output raw JSON")
     p_tls.set_defaults(func=_cmd_tls)
 
     p_sync = sub.add_parser("sync", help="Push code & cluster.json to all phones and restart workers")
@@ -4453,6 +4708,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_move.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_aud = apps_sub.add_parser("audit", help="Audit running Tier 3 Docker containers for security hardening posture")
     p_apps_aud.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_dig = apps_sub.add_parser("check-digests", help="Offline audit of Tier 3 Docker image pins vs mutable :latest tags")
+    p_apps_dig.add_argument("--strict", action="store_true", help="Exit 1 if any mutable :latest or untagged image is found")
+    p_apps_dig.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_scf = apps_sub.add_parser("scaffold", help="Generate a Snap-confined, hardened custom app manifest in apps/custom/")
+    p_apps_scf.add_argument("name", help="New custom app name (lowercase alphanumeric, '-' or '_')")
+    p_apps_scf.add_argument("--image", required=True, help="Pinned Tier 3 Docker image (e.g. ghcr.io/org/app:1.2.3)")
+    p_apps_scf.add_argument("--internal-port", type=int, default=8080, help="Container internal port (default: 8080)")
+    p_apps_scf.add_argument("--port", type=int, default=None, help="Host/Ingress expose port (auto-selects unused port if omitted)")
+    p_apps_scf.add_argument("--proto", choices=["tcp", "udp"], default="tcp", help="Port protocol (default: tcp)")
+    p_apps_scf.add_argument("--category", default="homelab", help="Catalog category (default: homelab)")
+    p_apps_scf.add_argument("--description", default="", help="Short description")
+    p_apps_scf.add_argument("--min-ram", type=int, default=128, help="Minimum RAM MB (default: 128)")
+    p_apps_scf.add_argument("--max-ram", type=int, default=512, help="Maximum RAM cap MB (default: 512)")
+    p_apps_scf.add_argument("--thermal-pausable", action="store_true", help="Allow thermal gate to auto-pause this app")
+    p_apps_scf.add_argument("--mount", action="append", default=[], help="Relative mount subpath:/container[:ro] (repeatable)")
+    p_apps_scf.add_argument("--env", action="append", default=[], help="Default env KEY=VALUE (repeatable)")
+    p_apps_scf.add_argument("--tier2-exec", default="", help="Optional native Tier 2 Debian command")
+    p_apps_scf.add_argument("--overwrite", action="store_true", help="Overwrite existing apps/custom/<name>.json")
+    p_apps_scf.add_argument("--dry-run", action="store_true", help="Validate & preview manifest without writing file")
+    p_apps_scf.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps.set_defaults(func=_cmd_apps)
 
     # expose / unexpose / ingress (Zero-Pip Master Dynamic TCP & UDP Ingress Router)
@@ -4462,6 +4737,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--proto", choices=["tcp", "udp"], default="tcp", help="Protocol: tcp (default) or udp")
     p_exp.add_argument("--bind", default="0.0.0.0", help="Master bind address (default: 0.0.0.0)")
     p_exp.add_argument("--app", default="", help="Optional app name label")
+    p_exp.add_argument("--tls", action="store_true", help="Enable Master-side TLS termination for this TCP route using the Local Cluster CA")
     p_exp.add_argument("--max-conn", type=int, default=128, help="Max concurrent TCP connections (default: 128)")
     p_exp.add_argument("--max-sessions", type=int, default=256, help="Max concurrent UDP sessions (default: 256)")
     p_exp.add_argument("--idle-timeout", type=float, default=60.0, help="Idle timeout in seconds (default: 60)")
@@ -4475,10 +4751,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_unexp.add_argument("--json", action="store_true", help="Output raw JSON")
     p_unexp.set_defaults(func=_cmd_unexpose)
 
-    p_ing = sub.add_parser("ingress", help="List or serve Master Dynamic TCP & UDP Ingress routes")
-    p_ing.add_argument("action", nargs="?", default="list", choices=["list", "serve"], help="list (default) or serve")
+    p_ing = sub.add_parser("ingress", help="Manage Master Dynamic TCP/UDP Ingress, Local Cluster CA TLS & Caddy export")
     p_ing.add_argument("--json", action="store_true", help="Output raw JSON")
+    ing_sub = p_ing.add_subparsers(dest="ingress_action")
+    p_ing_list = ing_sub.add_parser("list", help="List configured Master Ingress routes")
+    p_ing_list.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ing_serve = ing_sub.add_parser("serve", help="Run configured Master Ingress listeners in foreground")
+    p_ing_serve.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ing_tls = ing_sub.add_parser("tls", help="Initialize or inspect the Local Cluster CA for HTTPS Ingress")
+    ing_tls_sub = p_ing_tls.add_subparsers(dest="ingress_tls_action")
+    p_ing_tls_init = ing_tls_sub.add_parser("init", help="Create or renew the Local Cluster CA & multi-SAN server cert")
+    p_ing_tls_init.add_argument("--san", action="append", default=[], help="Extra SAN DNS name or IP (repeatable)")
+    p_ing_tls_init.add_argument("--cn", default="PhoneCluster Local CA", help="CA Common Name")
+    p_ing_tls_init.add_argument("--days", type=int, default=825, help="Server certificate validity in days (default: 825)")
+    p_ing_tls_init.add_argument("--ca-dir", default="", help="Optional CA directory override")
+    p_ing_tls_init.add_argument("--force", action="store_true", help="Regenerate CA & server certificate")
+    p_ing_tls_init.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ing_tls_trust = ing_tls_sub.add_parser("trust-info", help="Print Local Cluster CA SHA-256 fingerprint & OS trust commands")
+    p_ing_tls_trust.add_argument("--ca-dir", default="", help="Optional CA directory override")
+    p_ing_tls_trust.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ing_caddy = ing_sub.add_parser("export-caddy", help="Export an injection-safe Caddyfile for active Ingress routes")
+    p_ing_caddy.add_argument("--domain", default="phonecluster.local", help="Base LAN domain (default: phonecluster.local)")
+    p_ing_caddy.add_argument("--ca-dir", default="", help="Optional CA directory override")
+    p_ing_caddy.add_argument("-o", "--output", default="", help="Write Caddyfile to path instead of stdout")
+    p_ing_caddy.add_argument("--json", action="store_true", help="Output raw JSON")
     p_ing.set_defaults(func=_cmd_ingress)
+
+    # storage-audit (Master MicroSD Wear Guard & tmpfs / Log Cap Audit)
+    p_sa = sub.add_parser("storage-audit", help="Audit Master tmpfs runtime, MicroSD wear posture, free space & log caps")
+    p_sa.add_argument("--cap-logs", action="store_true", help="Enforce rolling log rotation caps on oversized state logs")
+    p_sa.add_argument("--dry-run", action="store_true", help="With --cap-logs: preview actions without modifying files")
+    p_sa.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_sa.set_defaults(func=_cmd_storage_audit)
 
     # thermal (Cluster + Per-Node Thermal Gate & Heavy-App Auto-Pause Controls)
     p_th = sub.add_parser("thermal", help="Inspect or configure cluster & per-node thermal gates and auto-pause limits")

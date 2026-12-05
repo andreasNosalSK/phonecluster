@@ -371,6 +371,8 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
         dk = adapters["tier3_docker"]
         if dk.get("network_mode") == "host":
             warnings.append("Docker adapter requests network_mode='host' (shares the host phone's network namespace).")
+        if dk.get("run_as_worker_user"):
+            warnings.append("Docker adapter runs the container as the worker's own user (not the image's user or root).")
         if dk.get("cap_add"):
             caps_txt = ", ".join(str(c) for c in dk["cap_add"])
             warnings.append(f"Docker adapter requests extra Linux capabilities (cap_add: {caps_txt}).")

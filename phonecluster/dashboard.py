@@ -1621,6 +1621,37 @@ pc usb-hub verify</pre>
         </div>
         <pre id="ops-stack-preview" class="code" style="display:none; max-height:240px;"></pre>
       </div>
+
+      <div id="ops-tls-storage-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">6. Local HTTPS Ingress CA, TLS Rotation &amp; MicroSD Wear Guard</h2>
+          <div class="row" style="margin:0;">
+            <span id="ops-ca-pill" class="pill neutral">CA: checking...</span>
+            <button class="small" onclick="loadHardeningSuiteSection()">Refresh</button>
+          </div>
+        </div>
+        <div id="ops-hardening-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Mutating CA &amp; TLS Rotation Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to initialize the Local Cluster CA, toggle route TLS, or rotate worker TLS certificates from the Web UI. Read-only CA trust info, Caddyfile export, storage wear audit, and image digest checks remain available.</div>
+        </div>
+        <div id="ops-hardening-chips" class="chips" style="margin-bottom:10px;"></div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="ops-ca-sans">Extra Local CA SANs (comma-separated DNS or IPs)</label>
+            <input id="ops-ca-sans" type="text" placeholder="e.g. lab.local, 192.168.1.200" />
+          </div>
+          <div class="field">
+            <label for="ops-tls-rot-node">Worker TLS Rotation Target</label>
+            <input id="ops-tls-rot-node" type="text" placeholder="Leave blank for --all pinned workers" />
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-ca-init" class="primary small" onclick="initLocalCaUi(false)">Init / Renew Local CA</button>
+          <button id="btn-ca-caddy" class="small" onclick="exportCaddyfileUi()">Preview Caddyfile</button>
+          <button id="btn-tls-rot-dry" class="small" onclick="rotateWorkerTlsUi(true)">Dry-Run TLS Rotate</button>
+          <button id="btn-tls-rot-run" class="small" onclick="rotateWorkerTlsUi(false)">Rotate Worker TLS</button>
+        </div>
+        <pre id="ops-hardening-preview" class="code" style="display:none; max-height:240px;"></pre>
+      </div>
     </section>
 
     <!-- TAB 5: NETWORK & PI GUARD (MASTER/WORKER HARDENING, ADGUARD HOME, WATCHGUARD PROXY) -->
@@ -3006,6 +3037,7 @@ function selectTab(name) {
       loadThermalControls();
       loadAutoUpdateSection();
       loadAlertsSection();
+      loadHardeningSuiteSection();
       pollPairingStatus();
       const usbCard = document.getElementById('setup-usb-card');
       if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -7615,6 +7647,110 @@ function downloadClusterStackUi() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function renderHardeningSuitePanel(tlsData, storageData) {
+  const lockBanner = document.getElementById('ops-hardening-lockout-banner');
+  const reqAuth = Boolean((tlsData && tlsData.dashboard_require_auth) || (storageData && storageData.dashboard_require_auth));
+  if (lockBanner) lockBanner.classList.toggle('hidden', reqAuth);
+
+  const ca = (tlsData && tlsData.ca) ? tlsData.ca : {};
+  const caPill = document.getElementById('ops-ca-pill');
+  if (caPill) {
+    caPill.textContent = ca.initialized ? 'LOCAL CA: READY' : 'LOCAL CA: NOT INITIALIZED';
+    caPill.className = 'pill ' + (ca.initialized ? 'ok' : 'neutral');
+  }
+
+  const chips = document.getElementById('ops-hardening-chips');
+  if (chips) {
+    chips.replaceChildren();
+    const st = (storageData && storageData.storage) ? storageData.storage : {};
+    const rt = st.runtime_dir || {};
+    const fs = st.state_dir_fs || {};
+    const dig = (storageData && storageData.digests) ? storageData.digests : {};
+    chips.appendChild(_usbhPill(ca.initialized ? 'ok' : 'neutral', ca.initialized ? ('CA FP: ' + String(ca.ca_fingerprint_sha256 || '').slice(0, 12)) : 'CA: uninitialized'));
+    chips.appendChild(_usbhPill(rt.on_tmpfs ? 'ok' : 'warn', rt.on_tmpfs ? ('Runtime: tmpfs (' + String(rt.fstype || 'tmpfs') + ')') : ('Runtime: disk (' + String(rt.fstype || 'unknown') + ')')));
+    if (fs.free_mb !== undefined) {
+      chips.appendChild(_usbhPill(st.free_space_ok === false ? 'bad' : 'ok', 'Free: ' + String(fs.free_mb) + ' MB'));
+    }
+    const latestCnt = Number(dig.mutable_latest || 0) + Number(dig.untagged || 0);
+    chips.appendChild(_usbhPill(latestCnt > 0 ? 'warn' : 'ok', 'Images: ' + String(dig.total_images || 0) + (latestCnt > 0 ? (' (' + latestCnt + ' mutable)') : ' (all pinned)')));
+  }
+}
+
+async function loadHardeningSuiteSection() {
+  if (!getToken()) return;
+  try {
+    const [rTls, rSt] = await Promise.all([
+      apiFetch('/api/ingress/tls', { timeoutMs: 10000 }),
+      apiFetch('/api/storage/audit', { timeoutMs: 10000 }),
+    ]);
+    const tlsData = rTls.ok ? await readJsonSafe(rTls) : null;
+    const storageData = rSt.ok ? await readJsonSafe(rSt) : null;
+    if (tlsData || storageData) renderHardeningSuitePanel(tlsData || {}, storageData || {});
+  } catch (_e) {
+    /* keep existing display on transient poll failure */
+  }
+}
+
+async function initLocalCaUi(forceRegen) {
+  await withBusyAction('ca-init', 'btn-ca-init', 'Generating...', async () => {
+    const rawSans = (document.getElementById('ops-ca-sans')?.value || '').trim();
+    const extraSans = rawSans ? rawSans.split(',').map(s => s.trim()).filter(Boolean) : [];
+    const data = await authPost('/api/ingress/tls/init', { extra_sans: extraSans, force: Boolean(forceRegen) });
+    if (data.error) { showToast('CA init failed: ' + data.error, 'bad'); return; }
+    const pre = document.getElementById('ops-hardening-preview');
+    if (pre) {
+      const lines = [
+        'CA Dir      : ' + String(data.ca_dir || ''),
+        'CA Cert     : ' + String(data.ca_cert_path || ''),
+        'CA SHA-256  : ' + String(data.ca_fingerprint_display || data.ca_fingerprint_sha256 || ''),
+        'SANs        : ' + (Array.isArray(data.sans) ? data.sans.join(', ') : ''),
+      ];
+      pre.textContent = lines.join('\n');
+      pre.style.display = 'block';
+    }
+    showToast('Local Cluster CA ready!', 'ok');
+    loadHardeningSuiteSection();
+  });
+}
+
+async function exportCaddyfileUi() {
+  await withBusyAction('ca-caddy', 'btn-ca-caddy', 'Exporting...', async () => {
+    const r = await apiFetch('/api/ingress/caddyfile', { timeoutMs: 10000 });
+    const data = await readJsonSafe(r);
+    if (!r.ok || !data || data.error) {
+      showToast('Caddyfile export failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
+      return;
+    }
+    const pre = document.getElementById('ops-hardening-preview');
+    if (pre) {
+      pre.textContent = String(data.caddyfile || '');
+      pre.style.display = 'block';
+    }
+    showToast('Generated Caddyfile preview.', 'ok');
+  });
+}
+
+async function rotateWorkerTlsUi(dryRun) {
+  const btnId = dryRun ? 'btn-tls-rot-dry' : 'btn-tls-rot-run';
+  await withBusyAction('tls-rot-' + String(dryRun), btnId, dryRun ? 'Planning...' : 'Rotating...', async () => {
+    const nodeId = (document.getElementById('ops-tls-rot-node')?.value || '').trim();
+    const payload = {
+      dry_run: Boolean(dryRun),
+      rotate_all: !nodeId,
+    };
+    if (nodeId) payload.node_id = nodeId;
+    const data = await authPost('/api/tls/rotate', payload);
+    if (data.error) { showToast('TLS rotation failed: ' + data.error, 'bad'); return; }
+    const pre = document.getElementById('ops-hardening-preview');
+    if (pre) {
+      pre.textContent = JSON.stringify(data, null, 2);
+      pre.style.display = 'block';
+    }
+    showToast(dryRun ? 'TLS rotation dry-run complete.' : (data.ok ? 'Worker TLS rotation succeeded!' : 'Worker TLS rotation reported warnings.'), data.ok ? 'ok' : 'warn');
+    refreshLive({ fresh: true });
+  });
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
@@ -7625,6 +7761,7 @@ function refreshAll() {
     loadThermalControls();
     loadAutoUpdateSection();
     loadAlertsSection();
+    loadHardeningSuiteSection();
     pollPairingStatus();
     const usbCard = document.getElementById('setup-usb-card');
     if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -8260,6 +8397,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/alerts",
             "/api/stack/export",
             "/api/stack/plan",
+            "/api/ingress/tls",
+            "/api/ingress/caddyfile",
+            "/api/storage/audit",
+            "/api/apps/digests",
         }:
             # Always require Master auth for active local/LAN scans, audit logs, apps, ingress & thermal controls
             if not self._require_auth():
@@ -8268,6 +8409,43 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 st = self.server.controller.alerts.status(history_limit=25)
                 st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
                 self._send_json(HTTPStatus.OK, st)
+            elif path == "/api/ingress/tls":
+                from .tls_ca import get_ca_trust_info
+
+                ca_info = get_ca_trust_info(ca_dir=getattr(self.server.ingress_manager, "ca_dir", None))
+                routes = self.server.ingress_manager.list_routes()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ca": ca_info,
+                        "routes": routes,
+                        "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
+                    },
+                )
+            elif path == "/api/ingress/caddyfile":
+                from .tls_ca import export_caddyfile
+
+                with self.server.controller.config_lock:
+                    cfg_snap = copy.deepcopy(self.server.controller.config)
+                caddy_txt = export_caddyfile(cfg_snap, ca_dir=getattr(self.server.ingress_manager, "ca_dir", None))
+                self._send_json(HTTPStatus.OK, {"caddyfile": caddy_txt})
+            elif path == "/api/storage/audit":
+                from .storage_guard import check_app_image_digests, run_storage_audit
+
+                st_rep = run_storage_audit(config_path=self.server.config_path)
+                dig_rep = check_app_image_digests()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "storage": st_rep,
+                        "digests": dig_rep,
+                        "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
+                    },
+                )
+            elif path == "/api/apps/digests":
+                from .storage_guard import check_app_image_digests
+
+                self._send_json(HTTPStatus.OK, check_app_image_digests())
             elif path == "/api/stack/export":
                 doc = export_cluster_stack(self.server.controller, config_path=self.server.config_path)
                 self._send_json(HTTPStatus.OK, doc)
@@ -8657,6 +8835,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/nodes/drain",
             "/api/stack/plan",
             "/api/stack/apply",
+            "/api/ingress/tls/init",
+            "/api/ingress/tls/toggle",
+            "/api/tls/rotate",
         }
         if path not in valid_paths:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -10566,6 +10747,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "max_sessions": self._parse_int_arg(body.get("max_sessions"), 256),
                         "idle_timeout_sec": body.get("idle_timeout_sec", 60.0),
                         "enabled": self._parse_bool_arg(body, "enabled", True),
+                        "tls": self._parse_bool_arg(body, "tls", False),
                     }
                 )
             except (TypeError, ValueError, OverflowError) as exc:
@@ -10972,6 +11154,92 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             self.server.invalidate_live()
             self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+
+        elif path == "/api/ingress/tls/init":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from .tls_ca import LocalCAError, init_local_cluster_ca
+
+            raw_sans = body.get("extra_sans") or []
+            if not isinstance(raw_sans, list) or len(raw_sans) > 32 or not all(isinstance(s, str) for s in raw_sans):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "extra_sans must be a list of up to 32 strings"})
+                return
+            try:
+                force = self._parse_bool_arg(body, "force", False)
+                with ctrl.config_lock:
+                    cfg_snap = copy.deepcopy(ctrl.config)
+                res = init_local_cluster_ca(
+                    config=cfg_snap,
+                    ca_dir=getattr(self.server.ingress_manager, "ca_dir", None),
+                    extra_sans=[s.strip() for s in raw_sans if s.strip()],
+                    force=force,
+                )
+                reloaded = self.server.ingress_manager.reload_tls_contexts()
+                res["reloaded_routes"] = reloaded
+            except (LocalCAError, ValueError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, res)
+
+        elif path == "/api/ingress/tls/toggle":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            try:
+                listen_port = self._parse_int_arg(body.get("listen_port"))
+                enabled = self._parse_bool_arg(body, "enabled", True)
+                proto = str(body.get("proto") or "tcp").strip().lower()
+            except (TypeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            def _save_tls_rt() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                info = self.server.ingress_manager.set_route_tls(
+                    listen_port,
+                    enabled=enabled,
+                    proto=proto,
+                    save_fn=_save_tls_rt,
+                )
+            except (KeyError, ValueError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK, {"route": info})
+
+        elif path == "/api/tls/rotate":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from .tls_rotate import rotate_worker_tls
+
+            node_id = str(body.get("node_id") or "").strip() or None
+            try:
+                rotate_all = self._parse_bool_arg(body, "rotate_all", node_id is None)
+                dry_run = self._parse_bool_arg(body, "dry_run", False)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            def _save_rot() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                res = rotate_worker_tls(
+                    ctrl,
+                    node_id=node_id,
+                    rotate_all=rotate_all,
+                    dry_run=dry_run,
+                    config_path=self.server.config_path,
+                    save_config_fn=_save_rot,
+                )
+            except (KeyError, ValueError, OSError, RuntimeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK, res)
 
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:

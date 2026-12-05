@@ -429,6 +429,16 @@ class TestLlamaRpcAllowlist(unittest.TestCase):
         self.assertEqual(sent.env["PHONECLUSTER_RPC_ALLOW"], ctrl.build_llama_rpc_allowlist())
         self.assertIn("192.168.1.201", sent.env["PHONECLUSTER_RPC_ALLOW"])
 
+    def test_guard_never_cuts_an_idle_session(self) -> None:
+        # llama.cpp keeps one RPC connection across prompts and aborts if it is cut (GGML_ABORT), so the
+        # guard must not time out quiet sessions; TCP keepalive drops peers that vanished instead.
+        src = HELPER.read_text(encoding="utf-8")
+        guard = src.split("GUARD_SRC = r'''", 1)[1].split("'''", 1)[0]
+        compile(guard, "rpc-guard", "exec")
+        self.assertIn("sock.settimeout(None)", guard)
+        self.assertIn("socket.SO_KEEPALIVE, 1", guard)
+        self.assertNotRegex(guard, r"sock\.settimeout\((?!None)")
+
 
 @unittest.skipUnless(shutil.which("cc") or shutil.which("gcc"), "needs a C compiler for a fake rpc-server binary")
 class TestLlamaRpcGuardHelper(unittest.TestCase):

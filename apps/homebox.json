@@ -1,0 +1,43 @@
+{
+  "name": "homebox",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["homebox", "inventory", "organization", "sqlite", "homelab"],
+  "hardware_notes": "Lightweight Go + SQLite home & lab inventory manager (~40 MB RAM, 7745/tcp). After creating your initial account, set HBOX_OPTIONS_ALLOW_REGISTRATION=false to close signups.",
+  "description": "Homebox Self-Hosted Home & Lab Inventory Manager (7745/tcp, Go ARM64 + SQLite)",
+  "arch": "arm64",
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "homebox",
+  "ports": [
+    { "proto": "tcp", "internal": 7745, "expose": 7745 }
+  ],
+  "healthcheck": { "tcp": 7745, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "HBOX_LOG_LEVEL": "info",
+    "HBOX_LOG_FORMAT": "text",
+    "HBOX_WEB_MAX_UPLOAD_SIZE": "10",
+    "HBOX_OPTIONS_ALLOW_REGISTRATION": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/sysadminsmedia/homebox:0.17.1",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "data", "container": "/data" }
+      ],
+      "env": {}
+    }
+  }
+}

@@ -338,6 +338,12 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_ro, bool):
         raise ValueError("tier3_docker.read_only must be true or false")
 
+    # Run the container as the worker's own uid:gid instead of the image's user. For images with a fixed
+    # non-root user (e.g. uid 1000) that must write their data folder, which belongs to the worker.
+    raw_rwu = adapter.get("run_as_worker_user", False)
+    if not isinstance(raw_rwu, bool):
+        raise ValueError("tier3_docker.run_as_worker_user must be true or false")
+
     raw_tmpfs = adapter.get("tmpfs")
     clean_tmpfs: list[str] = []
     if raw_tmpfs is not None:
@@ -383,6 +389,7 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
         "cap_drop": clean_cap_drop,
         "cap_add": clean_cap_add,
         "no_new_privileges": bool(raw_nnp),
+        "run_as_worker_user": bool(raw_rwu),
         "read_only": bool(raw_ro),
         "tmpfs": clean_tmpfs,
     }
@@ -1707,6 +1714,8 @@ class ServiceSupervisor:
             if k not in file_env:
                 cmd.extend(["-e", f"{k}={v}"])
         cmd.extend(mount_args)
+        if adapter_cfg.get("run_as_worker_user") and hasattr(os, "getuid"):
+            cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
         if adapter_cfg.get("entrypoint"):
             cmd.extend(["--entrypoint", adapter_cfg["entrypoint"]])
         cmd.append(adapter_cfg["image"])

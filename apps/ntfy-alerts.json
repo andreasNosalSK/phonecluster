@@ -11,7 +11,7 @@
   "max_ram_mb": 384,
   "max_cpus": 1.0,
   "thermal_pausable": false,
-  "preferred_tiers": [3],
+  "preferred_tiers": [3, 2],
   "persistent_dir": "ntfy-alerts",
   "ports": [
     { "proto": "tcp", "internal": 80, "expose": 8094 }
@@ -45,6 +45,13 @@
         { "subpath": "cache", "container": "/var/cache/ntfy" }
       ],
       "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["curl", "ca-certificates", "tar"],
+      "install_script": "scripts/apps/install_ntfy.sh",
+      "install_cmd": "sh /srv/phonecluster/ntfy-alerts/install_ntfy.sh install",
+      "workdir": "/srv/phonecluster/ntfy-alerts",
+      "start_cmd": "exec sh /srv/phonecluster/ntfy-alerts/install_ntfy.sh start --listen-http :8094"
     }
   }
 }

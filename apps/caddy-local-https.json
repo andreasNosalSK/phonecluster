@@ -1,0 +1,54 @@
+{
+  "name": "caddy-local-https",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["caddy", "https", "tls", "reverse-proxy", "homelab", "security"],
+  "hardware_notes": "Local HTTPS reverse proxy (8444/tcp HTTPS, 8082/tcp HTTP redirect) on non-privileged ports with Snap-confined config/data/caddyfile storage. Export active routes with `pc ingress export-caddy`.",
+  "description": "Caddy Local HTTPS Reverse Proxy & Local Cluster CA Terminator (8444/tcp HTTPS, 8082/tcp HTTP redirect)",
+  "arch": "arm64",
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "caddy-local-https",
+  "ports": [
+    { "proto": "tcp", "internal": 8444, "expose": 8444 },
+    { "proto": "tcp", "internal": 8082, "expose": 8082 }
+  ],
+  "healthcheck": { "tcp": 8444, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "CADDY_ADMIN": "off",
+    "XDG_CONFIG_HOME": "/config",
+    "XDG_DATA_HOME": "/data"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "caddy:2.8.4-alpine",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "install_script": "scripts/apps/caddy_start.sh",
+      "command": ["sh", "/opt/phonecluster/caddy_start.sh", "/etc/caddy/Caddyfile", "caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"],
+      "mounts": [
+        { "subpath": "launcher", "container": "/opt/phonecluster" },
+        { "subpath": "config", "container": "/config" },
+        { "subpath": "data", "container": "/data" },
+        { "subpath": "caddyfile", "container": "/etc/caddy" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["caddy"],
+      "install_cmd": "mkdir -p /srv/phonecluster/caddy-local-https/config /srv/phonecluster/caddy-local-https/data && [ -f /srv/phonecluster/caddy-local-https/Caddyfile ] || printf '{\\n    admin off\\n    https_port 8444\\n    http_port 8082\\n}\\n:8444 {\\n    tls internal {\\n        on_demand\\n    }\\n    respond \"PhoneCluster Local HTTPS Ready\" 200\\n}\\n' > /srv/phonecluster/caddy-local-https/Caddyfile",
+      "workdir": "/srv/phonecluster/caddy-local-https",
+      "start_cmd": "caddy run --config /srv/phonecluster/caddy-local-https/Caddyfile --adapter caddyfile"
+    }
+  }
+}

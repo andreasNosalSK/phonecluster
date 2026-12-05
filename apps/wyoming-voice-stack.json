@@ -1,0 +1,13 @@
+{
+  "name": "wyoming-voice-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": ["wyoming", "voice", "piper", "whisper", "openwakeword", "homeassistant", "stack"],
+  "hardware_notes": "Deploys Wyoming Piper TTS (10200), Faster-Whisper STT (10300, thermal-pausable), and openWakeWord (10400) for 100% local Home Assistant Assist.",
+  "description": "1-Click Offline Home Assistant Voice Stack: Piper TTS -> Whisper STT -> openWakeWord",
+  "services": [
+    { "app": "wyoming-piper", "env": {}, "node": null, "tier": null },
+    { "app": "wyoming-whisper", "env": {}, "node": null, "tier": null },
+    { "app": "wyoming-openwakeword", "env": {}, "node": null, "tier": null }
+  ]
+}

@@ -15,6 +15,7 @@ from typing import Any
 
 from .config import ClusterConfig, is_loopback_or_unspecified_host, load_config, normalize_host, resolve_config_path
 from .master import MasterController
+from .storage_guard import run_storage_audit
 from .telemetry import (
     _read_listening_tcp_map,
     detect_capabilities,
@@ -25,6 +26,7 @@ from .telemetry import (
     is_ubuntu_touch_os,
     read_battery_via_termux,
 )
+from .tls_rotate import enable_mtls_status
 from .usbhub import detect_usb_hub_topology
 from .workertls import (
     INSTALL_OPENSSL_HINT,
@@ -124,6 +126,46 @@ def _master_tls_check(cfg: ClusterConfig) -> CheckResult | None:
         parts.append(f"same-host (no network): {', '.join(local)}")
     parts.append("workers refuse plain HTTP" if cfg.network.require_worker_tls else "workers still accept legacy HTTP (`pc tls require on` to stop)")
     return CheckResult(name, "ok", "; ".join(parts))
+
+
+def _master_storage_check(config_path: Path | None = None) -> CheckResult:
+    """Audit Master tmpfs runtime posture, flash mount options, free disk space, and log footprint."""
+    audit = run_storage_audit(config_path=config_path if (config_path is not None and config_path.exists()) else None)
+    rt_fs = audit.get("runtime_dir_fs") or {}
+    st_fs = audit.get("state_dir_fs") or {}
+    rt_label = "tmpfs" if audit.get("on_tmpfs") else str(rt_fs.get("fstype") or "unknown")
+    st_fstype = str(st_fs.get("fstype") or "unknown")
+    detail = (
+        f"runtime={audit['runtime_dir']} ({rt_label}); "
+        f"state_fs={st_fstype} ({audit['free_mb']:.0f}MB free, {audit['used_pct']:.1f}% used); "
+        f"logs={audit['log_mb']:.2f}MB"
+    )
+    recs = audit.get("recommendations") or []
+    return CheckResult(
+        "Master Storage & MicroSD Wear Guard",
+        str(audit.get("status") or "ok"),
+        detail,
+        "; ".join(str(r) for r in recs),
+    )
+
+
+def _master_mtls_check(cfg: ClusterConfig) -> CheckResult | None:
+    """Surface mutual TLS (mTLS) readiness & posture when `network.require_mtls` is enabled."""
+    if not getattr(cfg.network, "require_mtls", False):
+        return None
+    mtls = enable_mtls_status(cfg)
+    if mtls["status"] == "active":
+        fp = str(mtls.get("master_client_fingerprint") or "")
+        fp_txt = f"{short_fingerprint(fp)}..." if fp else "present"
+        return CheckResult(
+            "Mutual TLS (mTLS)",
+            "ok",
+            f"Enabled and active (Master client cert {fp_txt}; {len(mtls['pinned_nodes'])} pinned node(s))",
+        )
+    issues = "; ".join(mtls.get("issues") or ["mTLS prerequisites incomplete"])
+    hint = "; ".join(mtls.get("next_steps") or [])
+    status = "fail" if (not mtls["master_client_cert_present"] or mtls["unpinned_nodes"]) else "warn"
+    return CheckResult("Mutual TLS (mTLS)", status, issues, hint)
 
 
 def _live_tls_checks(snaps: list[Any]) -> list[CheckResult]:
@@ -426,6 +468,9 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
 
     # 5. Configuration file & security checks
     resolved_cfg = resolve_config_path(config_path)
+
+    # 4c. Master storage, tmpfs runtime & MicroSD wear-guard audit
+    checks.append(_master_storage_check(resolved_cfg))
     cfg: ClusterConfig | None = None
     if not resolved_cfg.exists():
         checks.append(
@@ -790,10 +835,13 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                             "Pair dual-plane endpoints with `pc transport set-node <id> --usb-host <ip> --wifi-host <ip>` or switch mode to `auto`.",
                         )
                     )
-            # 5d. Master -> Worker encryption (pinned TLS vs. legacy plain HTTP)
+            # 5d. Master -> Worker encryption (pinned TLS vs. legacy plain HTTP) & optional mTLS
             tls_check = _master_tls_check(cfg)
             if tls_check is not None:
                 checks.append(tls_check)
+            mtls_check = _master_mtls_check(cfg)
+            if mtls_check is not None:
+                checks.append(mtls_check)
             # 5e. Cordoned nodes, Alerts engine & Encrypted Profile Vault keyfile audit
             cordoned_ids = [n.id for n in cfg.nodes if getattr(n, "cordoned", False)]
             if cordoned_ids:

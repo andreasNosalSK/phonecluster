@@ -822,6 +822,8 @@ class NetworkHardeningConfig:
     enforce_worker_source_ip: bool = False  # Workers only accept HTTP :8765 from allowed_master_ips
     require_signed_requests: bool = False   # Workers reject legacy Bearer and accept ONLY HMAC-SHA256 signed requests
     require_worker_tls: bool = False        # Workers refuse plain HTTP on :8765 (turn on once every node is pinned)
+    require_mtls: bool = False              # Opt-in mutual TLS: workers also verify Master's client certificate
+    master_tls_fingerprint: str = ""        # Optional pinned SHA-256 of Master's client cert for worker mTLS
     allowed_master_ips: list[str] = field(default_factory=list)
     adguard_url: str = ""  # Optional custom AdGuard Home URL (e.g. http://192.168.1.200:3000)
     lan_subnet: str = ""   # Optional LAN CIDR for firewall generation (e.g. 192.168.1.0/24)
@@ -887,10 +889,16 @@ class NetworkHardeningConfig:
                 lan_sub = str(ipaddress.ip_network(lan_sub, strict=False))
             except ValueError as exc:
                 raise ValueError(f"Invalid network.lan_subnet CIDR '{lan_sub}'") from exc
+        raw_m_fp = data.get("master_tls_fingerprint")
+        if raw_m_fp is not None and not isinstance(raw_m_fp, str):
+            raise ValueError("network.master_tls_fingerprint must be a string")
+        m_fp = validate_tls_fingerprint(raw_m_fp) if (raw_m_fp and raw_m_fp.strip()) else ""
         return cls(
             enforce_worker_source_ip=bool(data.get("enforce_worker_source_ip", False)),
             require_signed_requests=bool(data.get("require_signed_requests", False)),
             require_worker_tls=bool(data.get("require_worker_tls", False)),
+            require_mtls=bool(data.get("require_mtls", False)),
+            master_tls_fingerprint=m_fp,
             allowed_master_ips=ips,
             adguard_url=ag_url,
             lan_subnet=lan_sub,
@@ -963,6 +971,7 @@ class IngressRouteConfig:
     max_sessions: int = 256
     idle_timeout_sec: float = 60.0
     enabled: bool = True
+    tls: bool = False  # Optional stdlib TLS termination on Master for TCP routes using Local Cluster CA
 
     def __post_init__(self) -> None:
         if isinstance(self.listen_port, bool) or not isinstance(self.listen_port, int) or not (1 <= self.listen_port <= 65535):
@@ -995,6 +1004,10 @@ class IngressRouteConfig:
         self.idle_timeout_sec = idle_f
         if not isinstance(self.enabled, bool):
             raise ValueError("ingress.enabled must be a boolean")
+        if not isinstance(self.tls, bool):
+            raise ValueError("ingress.tls must be a boolean")
+        if self.tls and self.proto != "tcp":
+            raise ValueError("ingress.tls termination is supported only for TCP routes")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "IngressRouteConfig":
@@ -1036,6 +1049,9 @@ class IngressRouteConfig:
         raw_en = data.get("enabled")
         if raw_en is not None and not isinstance(raw_en, bool):
             raise ValueError("ingress.enabled must be a boolean")
+        raw_tls = data.get("tls")
+        if raw_tls is not None and not isinstance(raw_tls, bool):
+            raise ValueError("ingress.tls must be a boolean")
         return cls(
             listen_port=lp,
             target_node=target_node,
@@ -1047,6 +1063,7 @@ class IngressRouteConfig:
             max_sessions=ms,
             idle_timeout_sec=idle_to,
             enabled=True if raw_en is None else raw_en,
+            tls=False if raw_tls is None else raw_tls,
         )
 
 

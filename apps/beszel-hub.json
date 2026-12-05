@@ -41,7 +41,7 @@
       "install_script": "scripts/apps/install_beszel.sh",
       "workdir": "/srv/phonecluster/beszel-hub",
       "install_cmd": "sh /srv/phonecluster/beszel-hub/install_beszel.sh",
-      "start_cmd": "exec /srv/phonecluster/beszel-hub/beszel serve --http 0.0.0.0:8090 --dir /srv/phonecluster/beszel-hub/beszel_data"
+      "start_cmd": "mkdir -p /srv/phonecluster/beszel-hub/beszel_data && exec /srv/phonecluster/beszel-hub/beszel serve --http 0.0.0.0:8092 --dir /srv/phonecluster/beszel-hub/beszel_data"
     }
   }
 }

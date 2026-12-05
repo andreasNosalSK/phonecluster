@@ -1,0 +1,56 @@
+{
+  "name": "zigbee2mqtt",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["zigbee", "zigbee2mqtt", "mqtt", "iot", "homeassistant", "homelab"],
+  "hardware_notes": "Zigbee coordinator bridge (8098/tcp) for mosquitto. Set ZIGBEE2MQTT_CONFIG_SERIAL_PORT (tcp://<coordinator>:6638) and ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER (zstack, ember, ...). Tier 2 also supports USB /dev/ttyUSB0.",
+  "description": "Zigbee2MQTT Smart Home Zigbee-to-MQTT Bridge (8098/tcp UI, PoE/TCP on Tier 3 or USB on Tier 2)",
+  "arch": "arm64",
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "zigbee2mqtt",
+  "ports": [
+    { "proto": "tcp", "internal": 8080, "expose": 8098 }
+  ],
+  "healthcheck": { "tcp": 8080, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ZIGBEE2MQTT_CONFIG_MQTT_SERVER": "mqtt://127.0.0.1:1883",
+    "ZIGBEE2MQTT_CONFIG_MQTT_USER": "phonecluster",
+    "ZIGBEE2MQTT_CONFIG_MQTT_PASSWORD": "{{secret:mqtt}}",
+    "ZIGBEE2MQTT_CONFIG_SERIAL_PORT": "tcp://192.168.1.50:6638",
+    "ZIGBEE2MQTT_CONFIG_FRONTEND_ENABLED": "true",
+    "ZIGBEE2MQTT_CONFIG_FRONTEND_PORT": "8080",
+    "ZIGBEE2MQTT_CONFIG_FRONTEND_AUTH_TOKEN": "{{secret:zigbee2mqtt}}",
+    "ZIGBEE2MQTT_CONFIG_HOMEASSISTANT_ENABLED": "true",
+    "ZIGBEE2MQTT_CONFIG_PERMIT_JOIN": "false",
+    "Z2M_ONBOARD_NO_SERVER": "1"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "koenkk/zigbee2mqtt:2.14.4",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "data", "container": "/app/data" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["nodejs", "npm", "curl", "ca-certificates", "tar"],
+      "install_script": "scripts/apps/install_zigbee2mqtt.sh",
+      "install_cmd": "sh /srv/phonecluster/zigbee2mqtt/install_zigbee2mqtt.sh",
+      "workdir": "/srv/phonecluster/zigbee2mqtt",
+      "start_cmd": "mkdir -p /srv/phonecluster/zigbee2mqtt/data && export ZIGBEE2MQTT_DATA=/srv/phonecluster/zigbee2mqtt/data ZIGBEE2MQTT_CONFIG_FRONTEND_PORT=8098 && cd /srv/phonecluster/zigbee2mqtt/app && exec node index.js"
+    }
+  }
+}

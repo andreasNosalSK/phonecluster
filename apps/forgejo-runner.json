@@ -1,0 +1,49 @@
+{
+  "name": "forgejo-runner",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["forgejo", "ci", "runner", "actions", "devops", "it"],
+  "hardware_notes": "Forgejo Actions runner (no docker.sock, not privileged; runs as the worker's user). Registers on first start: deploy with --env FORGEJO_RUNNER_TOKEN and FORGEJO_INSTANCE_URL. Workflow steps run on the phone; trusted repos only.",
+  "description": "Forgejo Actions ARM64 CI Runner (no docker.sock, thermal-pausable, pairs with devops-forgejo)",
+  "arch": "arm64",
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "forgejo-runner",
+  "ports": [],
+  "healthcheck": {},
+  "env_defaults": {
+    "TZ": "UTC",
+    "FORGEJO_INSTANCE_URL": "http://127.0.0.1:3000",
+    "FORGEJO_RUNNER_NAME": "phonecluster-arm64",
+    "FORGEJO_RUNNER_LABELS": "arm64-host:host",
+    "FORGEJO_RUNNER_TOKEN": ""
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "code.forgejo.org/forgejo/runner:5.0.4",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "run_as_worker_user": true,
+      "install_script": "scripts/apps/forgejo_runner_start.sh",
+      "command": ["sh", "/opt/phonecluster/forgejo_runner_start.sh", "/data"],
+      "mounts": [
+        { "subpath": "launcher", "container": "/opt/phonecluster" },
+        { "subpath": "data", "container": "/data" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["curl", "ca-certificates", "git"],
+      "install_script": "scripts/apps/install_forgejo_runner.sh",
+      "install_cmd": "sh /srv/phonecluster/forgejo-runner/install_forgejo_runner.sh",
+      "workdir": "/srv/phonecluster/forgejo-runner",
+      "start_cmd": "mkdir -p /srv/phonecluster/forgejo-runner/data && cd /srv/phonecluster/forgejo-runner/data && if [ ! -f .runner ] && [ -n \"${FORGEJO_RUNNER_TOKEN:-}\" ]; then /srv/phonecluster/forgejo-runner/forgejo-runner register --no-interactive --instance \"${FORGEJO_INSTANCE_URL}\" --token \"${FORGEJO_RUNNER_TOKEN}\" --name \"${FORGEJO_RUNNER_NAME:-phonecluster-arm64}\" --labels \"${FORGEJO_RUNNER_LABELS:-arm64-host:host}\"; fi && exec /srv/phonecluster/forgejo-runner/forgejo-runner daemon"
+    }
+  }
+}

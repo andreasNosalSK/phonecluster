@@ -141,7 +141,21 @@ pc stack apply -f cluster-stack.json --yes # Idempotently rebuild missing apps &
 pc auto-update backups init-key /etc/phonecluster/backup.key --enable-encryption
 pc net-config mikrotik --vlan-subnet 10.50.0.0/24  # Generate MikroTik isolation rules
 pc net-config wireguard --endpoint vpn.example.com:51820  # Generate WireGuard templates
+
+# Local HTTPS Ingress CA, Atomic TLS Rotation, MicroSD Wear Guard & App Scaffolder
+pc ingress tls init --san lab.local   # Create offline Local Cluster CA & multi-SAN server cert
+pc ingress tls trust-info             # Print CA SHA-256 fingerprint & OS trust install steps
+pc expose 8096 node1:8096 --tls       # Terminate HTTPS on Master Ingress for any TCP route
+pc ingress export-caddy -o Caddyfile  # Generate injection-safe Caddyfile for LAN HTTPS
+pc tls rotate --all --dry-run         # Preview atomic worker TLS cert rotation (stage -> verify -> commit)
+pc tls mtls status                    # Inspect or toggle opt-in mutual TLS (network.require_mtls)
+pc storage-audit                      # Audit Master tmpfs runtime, MicroSD wear & log caps
+pc app check-digests --strict         # Offline supply-chain audit of pinned tags vs :latest
+pc app scaffold myapp --image ghcr.io/org/myapp:1.0.0  # Generate Snap-safe custom profile with auto-port
 ```
+
+### Hybrid Tier 2 + Tier 3 App Catalog (76 Built-In Profiles)
+PhoneCluster ships **76 validated ARM64 profiles** across homelab, print-farm AI, smart home, devops, media, and engineering workloads — including hybrid Tier 2 Debian + Tier 3 Snap Docker profiles (`vaultwarden`, `syncthing`, `beszel-hub`, `ntfy-alerts`, `caddy-local-https`, `adguard-home`, `zigbee2mqtt`, `forgejo-runner`, `filebrowser`, `navidrome`, `kiwix-offline-wiki`), plus `wyoming-voice-stack` (`wyoming-piper` + `wyoming-whisper` + `wyoming-openwakeword`) and `homebox`. Every Tier 3 manifest uses pinned image tags, Snap-confined `~/phonecluster/docker-data/<app>/` mounts, `cap_drop: ["ALL"]`, `no_new_privileges: true`, and zero unverified `curl | sh` installers.
 
 ---
 
@@ -212,9 +226,15 @@ Never leave aging smartphone lithium-polymer batteries plugged in at **100% char
 ## Development & Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -W error -m unittest discover -s tests -v
 for script in install.sh scripts/*.sh; do bash -n "$script" || exit 1; done
+for script in scripts/apps/*.sh; do sh -n "$script" || exit 1; done
 ```
+
+### Repository Description & Suggested GitHub Topics
+
+- **Short Description (for GitHub About):** `Zero-dependency Master-Worker orchestrator turning spare Android, Debian, and Ubuntu Touch phones into a thermally safe, pinned-TLS local compute & self-hosted app cluster.`
+- **Suggested GitHub Topics:** `homelab`, `self-hosted`, `arm64`, `android-cluster`, `ubuntu-touch`, `termux`, `raspberry-pi`, `docker`, `zero-dependencies`, `python`, `edge-computing`, `tls`
 
 ## License
 

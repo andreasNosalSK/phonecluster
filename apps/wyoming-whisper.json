@@ -1,0 +1,42 @@
+{
+  "name": "wyoming-whisper",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": ["wyoming", "whisper", "stt", "voice", "homeassistant", "ai"],
+  "hardware_notes": "Local ARM64 Whisper speech-to-text for Home Assistant Assist (10300/tcp). CPU-intensive inference; thermal_pausable=true auto-pauses on overheat.",
+  "description": "Wyoming Faster-Whisper Offline Speech-to-Text Server for Home Assistant Assist (10300/tcp)",
+  "arch": "arm64",
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 3.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [3],
+  "persistent_dir": "wyoming-whisper",
+  "ports": [
+    { "proto": "tcp", "internal": 10300, "expose": 10300 }
+  ],
+  "healthcheck": { "tcp": 10300, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "WHISPER_MODEL": "tiny-int8",
+    "WHISPER_LANGUAGE": "en"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "rhasspy/wyoming-whisper:2.4.0",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "command": ["--model", "tiny-int8", "--language", "en"],
+      "mounts": [
+        { "subpath": "whisper/data", "container": "/data" }
+      ],
+      "env": {}
+    }
+  }
+}

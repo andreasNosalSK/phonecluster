@@ -1,0 +1,56 @@
+{
+  "name": "adguard-home",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["adguard", "dns", "adblock", "privacy", "network", "homelab"],
+  "hardware_notes": "LAN DNS ad-blocker: DNS on 5354/udp+tcp, web UI on 3053/tcp. Setup runs on first start with the generated admin from `pc apps credentials adguard-home`, so no visitor can claim it. Forward router :53 -> :5354.",
+  "description": "AdGuard Home Network-Wide DNS Ad-Blocker & Privacy Filter (5354/udp+tcp DNS, 3053/tcp UI)",
+  "arch": "arm64",
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "adguard-home",
+  "ports": [
+    { "proto": "udp", "internal": 53, "expose": 5354 },
+    { "proto": "tcp", "internal": 53, "expose": 5354 },
+    { "proto": "tcp", "internal": 3000, "expose": 3053 }
+  ],
+  "healthcheck": { "tcp": 3000, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ADGUARD_ADMIN_USER": "phonecluster",
+    "ADGUARD_ADMIN_PASSWORD": "{{secret:adguard-home}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "adguard/adguardhome:v0.107.55",
+      "network_mode": "bridge",
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/install_adguard.sh",
+      "command": ["/opt/phonecluster/install_adguard.sh", "start", "/opt/adguardhome/AdGuardHome",
+                  "/opt/adguardhome/work", "/opt/adguardhome/conf/AdGuardHome.yaml", "3000", "53"],
+      "cap_drop": [
+        "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD",
+        "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "launcher", "container": "/opt/phonecluster" },
+        { "subpath": "work", "container": "/opt/adguardhome/work" },
+        { "subpath": "conf", "container": "/opt/adguardhome/conf" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["curl", "ca-certificates", "tar"],
+      "install_script": "scripts/apps/install_adguard.sh",
+      "install_cmd": "sh /srv/phonecluster/adguard-home/install_adguard.sh",
+      "workdir": "/srv/phonecluster/adguard-home",
+      "start_cmd": "exec sh /srv/phonecluster/adguard-home/install_adguard.sh start /srv/phonecluster/adguard-home/AdGuardHome /srv/phonecluster/adguard-home/work /srv/phonecluster/adguard-home/conf/AdGuardHome.yaml 3053 5354"
+    }
+  }
+}

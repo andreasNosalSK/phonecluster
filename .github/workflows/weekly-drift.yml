@@ -1,0 +1,117 @@
+name: Weekly Supply-Chain & Catalog Drift Audit
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile Python sources
+        run: python3 -m compileall -q phonecluster tests
+
+      - name: Shell syntax check (scripts/apps/*.sh & scripts/*.sh)
+        run: |
+          set -eu
+          for script in scripts/apps/*.sh; do
+            sh -n "$script"
+          done
+          for script in install.sh scripts/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Verify zero curl|sh or curl|tar supply-chain patterns
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          pattern = re.compile(
+              r"(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:(?:ba|da|z|k)?sh|tar)\b",
+              re.IGNORECASE,
+          )
+          violations = []
+          targets = [Path("install.sh"), *sorted(Path("scripts").rglob("*.sh"))]
+          for path in targets:
+              if not path.is_file() or path.is_symlink():
+                  continue
+              for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                  stripped = line.lstrip()
+                  if stripped.startswith("#"):
+                      continue
+                  if pattern.search(line):
+                      violations.append(f"{path}:{lineno}: {line.strip()}")
+          if violations:
+              print("Disallowed pipe-to-shell/tar supply-chain pattern(s) found:", file=sys.stderr)
+              for v in violations:
+                  print(f"  - {v}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Supply-chain shell audit clean across {len(targets)} script(s): zero curl|sh or curl|tar patterns.")
+          PY
+
+      - name: Offline catalog image digest & drift audit
+        run: |
+          python3 -c '
+          import os, sys
+          from phonecluster.storage_guard import check_app_image_digests
+
+          report = check_app_image_digests()
+          total = report["total_images"]
+          p_dig = report["pinned_digest"]
+          p_ver = report["pinned_version"]
+          flt = report["floating_tag"]
+          lat = report["mutable_latest"]
+          unt = report["untagged"]
+          errs = len(report["parse_errors"])
+          summary_lines = [
+              "## Weekly Catalog Image Digest & Drift Audit",
+              "",
+              "| Metric | Count |",
+              "| --- | ---: |",
+              f"| Total Tier 3 Docker images | {total} |",
+              f"| Immutable `@sha256:` digests | {p_dig} |",
+              f"| Pinned version tags | {p_ver} |",
+              f"| Floating major/channel tags | {flt} |",
+              f"| Mutable `:latest` tags | {lat} |",
+              f"| Untagged images | {unt} |",
+              f"| Manifest parse errors | {errs} |",
+              "",
+          ]
+          flagged = [f for f in report["findings"] if f["severity"] != "ok"]
+          if flagged:
+              summary_lines.extend([
+                  "### Mutable / Floating Tag Findings",
+                  "",
+                  "| App | Image | Classification |",
+                  "| --- | --- | --- |",
+              ])
+              for item in flagged:
+                  app_n = item["app"]
+                  img_n = item["image"]
+                  cls_n = item["classification"]
+                  summary_lines.append(f"| `{app_n}` | `{img_n}` | `{cls_n}` |")
+              summary_lines.append("")
+          text = "\n".join(summary_lines)
+          print(text)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(text + "\n")
+          sys.exit(report["exit_code"])
+          '

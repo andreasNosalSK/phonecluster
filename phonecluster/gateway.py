@@ -179,6 +179,7 @@ GATEWAY_PRESETS: dict[str, dict[str, Any]] = {
         "domains": [
             "api.papermc.io",
             "fill.papermc.io",
+            "fill-data.papermc.io",
             "piston-meta.mojang.com",
             "piston-data.mojang.com",
             "launcher.mojang.com",

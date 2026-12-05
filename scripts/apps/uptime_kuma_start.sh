@@ -31,7 +31,10 @@ esac
 
 # Uses socket.io-client, which every Uptime Kuma image ships for its own frontend. The script sits in
 # single quotes, so it must not contain an apostrophe. Exit 0: admin created or already there;
-# exit 2: the server rejected the setup. It keeps reconnecting until the server answers.
+# exit 2: the server rejected the setup or did not finish it in time. It keeps reconnecting until the
+# server answers, and the deadline (PHONECLUSTER_BOOTSTRAP_TIMEOUT_MS) only starts then: before that
+# the server shows no setup page (at most its migration page during a 1.x -> 2.x upgrade, which can
+# take a long time), so a slow start or a long migration is never killed.
 BOOTSTRAP_JS='
 const { io } = require("socket.io-client");
 const user = process.env.UPTIME_KUMA_ADMIN_USER || "phonecluster";
@@ -40,8 +43,9 @@ const port = parseInt(process.env.UPTIME_KUMA_PORT || process.env.PORT || "3001"
 const timeoutMs = parseInt(process.env.PHONECLUSTER_BOOTSTRAP_TIMEOUT_MS || "120000", 10) || 120000;
 const socket = io("http://127.0.0.1:" + port, { transports: ["websocket"], reconnectionDelay: 1000, reconnectionDelayMax: 5000 });
 const finish = (code, message) => { console.log("phonecluster: " + message); socket.close(); process.exit(code); };
-setTimeout(() => finish(2, "timed out waiting for Uptime Kuma admin bootstrap; stopping the server."), timeoutMs).unref();
+let deadline = null;
 socket.on("connect", () => {
+  if (!deadline) deadline = setTimeout(() => finish(2, "Uptime Kuma did not finish the admin setup in time; stopping the server."), timeoutMs);
   socket.emit("needSetup", (need) => {
     if (!need) return finish(0, "Uptime Kuma already has an admin.");
     socket.emit("setup", user, pass, (res) => {

@@ -43,6 +43,7 @@ from .config import (
     DEFAULT_MASTER_BACKUP_DIR,
     DEFAULT_WORKER_BACKUP_DIR,
     VALID_BACKUP_TARGETS,
+    NodeConfig,
     validate_app_name,
     validate_node_id,
 )

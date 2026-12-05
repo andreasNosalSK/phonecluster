@@ -280,7 +280,7 @@ pc net-config wireguard --endpoint vpn.example.com:51820 -o wireguard-cluster.co
 > **Important Android VLAN Reminder:** On a no-WAN Cluster VLAN, disable Android's captive portal drop check on worker phones with `adb shell settings put global captive_portal_mode 0`, and if Worker Source-IP Allowlist is enabled in Tab 5, allowlist **both** the Master's USB gateway IP and LAN IP.
 
 ### 6. Container Hardening & New Curated ARM64 Stacks (`apps/`)
-Tier 3 Docker profiles enforce `--security-opt no-new-privileges:true` by default and support `cap_drop`, `read_only`, `tmpfs`, and `pids_limit`. Audit live containers anytime with `pc apps audit` or `pc doctor`.
+Tier 3 Docker profiles enforce `--security-opt no-new-privileges:true` by default and support `cap_drop`, `read_only`, `tmpfs`, `pids_limit`, and `run_as_worker_user` (run the container as the worker's own user, for images with a fixed non-root user that must write their data folder). Audit live containers anytime with `pc apps audit` or `pc doctor`.
 
 New curated 24/7 profiles and stacks (all ARM64-verified, zero port collisions):
 - **Privacy & Sync:** `vaultwarden` (`:8222`), `syncthing` (`:8384`, `:22000`, `:21027/udp`), `privacy-vault-stack`

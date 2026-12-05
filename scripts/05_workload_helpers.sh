@@ -95,7 +95,10 @@ _marker, LISTEN_HOST, PORT, BACKEND_PORT, RPC_PID, RPC_STARTED, ALLOW = sys.argv
 PORT, BACKEND_PORT, RPC_PID = int(PORT), int(BACKEND_PORT), int(RPC_PID)
 MAX_CLIENTS = 64
 MAX_CLIENTS_PER_IP = 16
-IDLE_TIMEOUT_SEC = 300.0
+# No idle timeout: a llama.cpp client keeps one RPC connection open across prompts and aborts
+# (GGML_ABORT) if it is cut, and one compute step can run for minutes on a phone. TCP keepalive
+# instead drops peers that vanished (about 2 minutes: 60 s idle + 4 probes 15 s apart).
+KEEPALIVE = (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4))
 CHUNK = 256 * 1024
 
 
@@ -173,8 +176,15 @@ def handle(client, slots, peer_counts, peer_lock, peer_key):
     try:
         backend = socket.create_connection(("127.0.0.1", BACKEND_PORT), timeout=5.0)
         for sock in (client, backend):
-            sock.settimeout(IDLE_TIMEOUT_SEC)
+            sock.settimeout(None)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for opt, value in KEEPALIVE:
+                if hasattr(socket, opt):
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), value)
+                    except OSError:
+                        pass
         upstream = threading.Thread(target=pump, args=(backend, client), daemon=True)
         upstream.start()
         pump(client, backend)
