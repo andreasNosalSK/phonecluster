@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .allowfrom import validate_allow_from
 from .appsecrets import validate_app_secret_key
 
 DEFAULT_WORKER_PORT = 8765
@@ -972,6 +973,8 @@ class IngressRouteConfig:
     idle_timeout_sec: float = 60.0
     enabled: bool = True
     tls: bool = False  # Optional stdlib TLS termination on Master for TCP routes using Local Cluster CA
+    # Optional source allowlist (IPs / CIDRs) checked on accept()/recvfrom(); empty = every host may connect.
+    allow_from: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if isinstance(self.listen_port, bool) or not isinstance(self.listen_port, int) or not (1 <= self.listen_port <= 65535):
@@ -1008,6 +1011,7 @@ class IngressRouteConfig:
             raise ValueError("ingress.tls must be a boolean")
         if self.tls and self.proto != "tcp":
             raise ValueError("ingress.tls termination is supported only for TCP routes")
+        self.allow_from = validate_allow_from(self.allow_from, field_name="ingress.allow_from")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "IngressRouteConfig":
@@ -1064,6 +1068,7 @@ class IngressRouteConfig:
             idle_timeout_sec=idle_to,
             enabled=True if raw_en is None else raw_en,
             tls=False if raw_tls is None else raw_tls,
+            allow_from=validate_allow_from(data.get("allow_from"), field_name="ingress.allow_from"),
         )
 
 

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .alerts import redact_alerts_config, validate_alert_url
+from .allowfrom import validate_allow_from
 from .apps import MAX_PROFILE_BYTES
 from .autoupdate import AutoUpdateEngine
 from .battery_guard import cordon_node, drain_node, uncordon_node
@@ -10612,6 +10613,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if raw_env is not None and not isinstance(raw_env, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "env must be a JSON object"})
                 return
+            try:
+                allow_from = validate_allow_from(body.get("allow_from"))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
 
             def _save_if_disk() -> None:
                 if self.server.config_path is not None:
@@ -10623,6 +10629,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     target_node=(raw_node or "").strip() or None,
                     target_tier=tier_val,
                     env_overrides=raw_env or {},
+                    allow_from=allow_from or None,
                     expose=expose_flag,
                     ingress_manager=self.server.ingress_manager,
                     save_config_fn=_save_if_disk,
@@ -10748,6 +10755,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "idle_timeout_sec": body.get("idle_timeout_sec", 60.0),
                         "enabled": self._parse_bool_arg(body, "enabled", True),
                         "tls": self._parse_bool_arg(body, "tls", False),
+                        "allow_from": body.get("allow_from"),
                     }
                 )
             except (TypeError, ValueError, OverflowError) as exc:

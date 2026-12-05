@@ -13,6 +13,7 @@ version-controlled JSON file (`cluster-stack.json`) with ZERO secret leakage:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -29,8 +30,29 @@ from .config import (
     validate_app_name,
     validate_node_id,
 )
+from .supervisor import ports_need_guard, validate_ports_spec
 
 LOG = logging.getLogger("phonecluster.stack_sync")
+
+
+def _guarded_ports_or_none(raw_ports: Any) -> list[dict[str, Any]] | None:
+    """Validated ports when they carry an allow_from (exported so a rebuild keeps it), else None."""
+    if not isinstance(raw_ports, list):
+        return None
+    try:
+        ports = validate_ports_spec(raw_ports)
+    except ValueError:
+        return None
+    return ports if ports_need_guard(ports) else None
+
+
+def _allowlists_by_port(ports: Any) -> dict[tuple[str, int], frozenset[str]]:
+    out: dict[tuple[str, int], frozenset[str]] = {}
+    for p in ports or []:
+        if isinstance(p, dict) and p.get("internal"):
+            key = (str(p.get("proto") or "tcp"), int(p.get("expose") or p["internal"]))
+            out[key] = frozenset(p.get("allow_from") or [])
+    return out
 
 _SECRET_ENV_KEY_RE = re.compile(
     r"(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API[_-]?KEY|PRIVATE[_-]?KEY|AUTH|CREDENTIAL|COOKIE|SIGNING|ALERTS_TOPIC)",
@@ -97,6 +119,9 @@ def export_cluster_stack(
             "env": sanitize_env_for_export(rec.get("env")),
             "expose": bool(rec.get("expose", True)),
         }
+        guarded = _guarded_ports_or_none(rec.get("ports"))
+        if guarded is not None:
+            apps_by_name[app_name]["ports"] = guarded
     for svc in live_svcs:
         nm = str(svc.get("name") or "").strip()
         if not nm:
@@ -111,6 +136,9 @@ def export_cluster_stack(
                 "env": {},
                 "expose": True,
             }
+            guarded = _guarded_ports_or_none(svc.get("ports"))
+            if guarded is not None:
+                apps_by_name[nm]["ports"] = guarded
 
     with controller.config_lock:
         cfg = controller.config
@@ -122,6 +150,7 @@ def export_cluster_stack(
                 "proto": r.proto,
                 "app_name": r.app_name,
                 "enabled": bool(r.enabled),
+                "allow_from": list(r.allow_from),
             }
             for r in (cfg.ingress_routes or [])
         ]
@@ -188,6 +217,9 @@ def validate_stack_document(raw: Any) -> dict[str, Any]:
             if isinstance(raw_tier, bool) or not isinstance(raw_tier, int) or raw_tier not in {1, 2, 3}:
                 raise ValueError(f"apps[{idx}].tier must be 1, 2, or 3")
             tier = int(raw_tier)
+        # `ports` is optional: when given, it is deployed as-is (allow_from included); when absent the
+        # app's profile ports apply and a live allowlist is left alone.
+        raw_ports = item.get("ports")
         clean_apps.append(
             {
                 "app": app_name,
@@ -195,6 +227,7 @@ def validate_stack_document(raw: Any) -> dict[str, Any]:
                 "tier": tier,
                 "env": sanitize_env_for_export(item.get("env")),
                 "expose": bool(item.get("expose", True)),
+                "ports": validate_ports_spec(raw_ports) if raw_ports is not None else None,
             }
         )
 
@@ -214,6 +247,8 @@ def validate_stack_document(raw: Any) -> dict[str, Any]:
                 "proto": rt.proto,
                 "app_name": rt.app_name,
                 "enabled": rt.enabled,
+                # None = not specified (older exports): the live route's allowlist is kept as is.
+                "allow_from": list(rt.allow_from) if "allow_from" in item else None,
             }
         )
 
@@ -301,6 +336,20 @@ def plan_cluster_stack(
                     "detail": f"Currently on '{cur.get('node_id')}', desired '{want_node}'",
                 }
             )
+        elif spec.get("ports") is not None and _allowlists_by_port(spec["ports"]) != _allowlists_by_port(
+            (state_map.get(app_name) or {}).get("ports")
+        ):
+            app_actions.append(
+                {
+                    "symbol": "~",
+                    "action": "update",
+                    "app": app_name,
+                    "desired_node": want_node or cur.get("node_id"),
+                    "current_node": cur.get("node_id"),
+                    "redeploy": True,
+                    "detail": f"allow_from differs on '{cur.get('node_id') or '?'}' (redeploy in place)",
+                }
+            )
         else:
             app_actions.append(
                 {
@@ -342,6 +391,15 @@ def plan_cluster_stack(
                     "action": "update",
                     "route": rspec,
                     "detail": f"Re-point {rspec['proto'].upper()}:{rspec['listen_port']} -> {rspec['target_node']}:{rspec['target_port']}",
+                }
+            )
+        elif rspec.get("allow_from") is not None and set(rspec["allow_from"]) != set(existing.allow_from):
+            route_actions.append(
+                {
+                    "symbol": "~",
+                    "action": "update",
+                    "route": rspec,
+                    "detail": f"Change allow_from of {rspec['proto'].upper()}:{rspec['listen_port']}",
                 }
             )
         else:
@@ -402,6 +460,29 @@ def apply_cluster_stack(
             spec = spec_by_app[act["app"]]
             cur_n = act.get("current_node")
             want_n = spec["node"] if (spec["node"] and spec["node"] in known_nodes) else None
+            if act.get("redeploy") and cur_n:
+                # Same node, different allow_from: redeploy in place with the document's ports.
+                rec = controller.apps.load_apps_state(config_path=cfg_p).get(spec["app"]) or {}
+                try:
+                    res = controller.apps.deploy(
+                        spec["app"],
+                        target_node=str(cur_n),
+                        target_tier=spec["tier"],
+                        env_overrides=rec.get("env") if isinstance(rec.get("env"), dict) else spec["env"],
+                        ports_override=spec["ports"],
+                        expose=bool(rec.get("expose", spec["expose"])),
+                        ingress_manager=ingress_manager,
+                        save_config_fn=save_config_fn,
+                        config_path=cfg_p,
+                    )
+                    deployed.append(res)
+                    if res.get("ok"):
+                        rebuilt_nodes.add(str(cur_n))
+                    else:
+                        errors.append(f"{spec['app']}: {res.get('error') or 'redeploy failed'}")
+                except Exception as exc:
+                    errors.append(f"{spec['app']}: {exc}")
+                continue
             if cur_n and want_n and cur_n != want_n:
                 try:
                     mres = controller.apps.move_app(
@@ -412,6 +493,7 @@ def apply_cluster_stack(
                         config_path=cfg_p,
                         ingress_manager=ingress_manager,
                         save_config_fn=save_config_fn,
+                        ports_override=spec.get("ports"),
                     )
                     deployed.append(mres)
                     if mres.get("ok"):
@@ -431,6 +513,7 @@ def apply_cluster_stack(
                 target_node=target_n,
                 target_tier=spec["tier"],
                 env_overrides=spec["env"],
+                ports_override=spec.get("ports"),
                 expose=spec["expose"],
                 ingress_manager=ingress_manager,
                 save_config_fn=save_config_fn,
@@ -453,13 +536,34 @@ def apply_cluster_stack(
             if rs["target_node"] not in known_nodes:
                 continue
             try:
-                rt = IngressRouteConfig(
-                    listen_port=int(rs["listen_port"]),
-                    target_node=rs["target_node"],
-                    target_port=int(rs["target_port"]),
-                    proto=rs["proto"],
-                    app_name=rs.get("app_name") or "",
-                )
+                with controller.config_lock:
+                    live_rt = next(
+                        (
+                            r
+                            for r in controller.config.ingress_routes
+                            if (r.proto, int(r.listen_port)) == (rs["proto"], int(rs["listen_port"]))
+                        ),
+                        None,
+                    )
+                if live_rt is not None:
+                    # Keep the fields the document does not carry (TLS, bind address, limits) and,
+                    # unless it names one, the live allowlist.
+                    rt = dataclasses.replace(
+                        live_rt,
+                        target_node=rs["target_node"],
+                        target_port=int(rs["target_port"]),
+                        app_name=rs.get("app_name") or "",
+                        allow_from=list(rs["allow_from"]) if rs.get("allow_from") is not None else list(live_rt.allow_from),
+                    )
+                else:
+                    rt = IngressRouteConfig(
+                        listen_port=int(rs["listen_port"]),
+                        target_node=rs["target_node"],
+                        target_port=int(rs["target_port"]),
+                        proto=rs["proto"],
+                        app_name=rs.get("app_name") or "",
+                        allow_from=list(rs.get("allow_from") or []),
+                    )
                 exposed.append(
                     ingress_manager.expose(
                         rt,

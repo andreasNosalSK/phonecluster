@@ -38,6 +38,7 @@ Returns live node telemetry, thermal/RAM readiness, active jobs, and detected lo
   "max_concurrency": 2,
   "tools": {"python3": true, "distccd": true},
   "services": {"sshd_8022": true, "distccd_3632": true, "llama_rpc_50052": false},
+  "service_features": ["port_allow_from"],
   "tls": {
     "enabled": true,
     "fingerprint_sha256": "79fe7fc9ed2d2cdc70924ff2caf76e613eb94cef7a8965d1c20e1470cf11c083",
@@ -45,7 +46,7 @@ Returns live node telemetry, thermal/RAM readiness, active jobs, and detected lo
   }
 }
 ```
-`tls` is informational. The Master trusts only its pinned fingerprint, never this field.
+`tls` is informational. The Master trusts only its pinned fingerprint, never this field. `service_features` lists what this worker's service supervisor can enforce; the Master places a deploy with `allow_from` only on workers listing `port_allow_from`.
 
 ### `GET /jobs` *(Auth required)*
 Returns `{"active": [...], "recent": [...]}` for jobs on this phone.
@@ -78,10 +79,12 @@ Terminates a running job's entire process group (`SIGTERM` → `SIGKILL`):
 ```
 
 ### `GET /services` *(Auth required)*
-Lists all worker-supervised services (`name`, `adapter`, `status` [`running`|`stopped`|`restarting`|`thermal_paused`|`failed`], `pid_or_id`, `restarts`, `uptime_sec`, `ports`, `persistent_dir`, `autostart`, `ram_mb_reserved`, `thermal_pausable`).
+Lists all worker-supervised services (`name`, `adapter`, `status` [`running`|`stopped`|`restarting`|`thermal_paused`|`failed`], `pid_or_id`, `restarts`, `uptime_sec`, `ports`, `persistent_dir`, `autostart`, `ram_mb_reserved`, `thermal_pausable`, `ingress_relay_from`). A service with restricted ports also has `port_guards` (one entry per guarded port: `proto`, `port`, `loopback_port`, `bind`, `allow_from`, `relay_from`, `listening`, `denied_connections`, `last_denied_from`) and, when the phone's Docker setup lets LAN hosts reach containers directly, `guard_warnings`.
 
 ### `POST /services/deploy` *(Auth required)*
 Validates and deploys a supervised service using `tier3_docker` (Snap-confined under `~/phonecluster/docker-data/`), `tier2_debian` (Debian 13 ARM64 chroot), or `tier1_termux`. Enforces Snap confinement, blocks `--privileged` / `docker.sock` / `cap_add: ALL`, persists metadata to `~/.phonecluster/services.json`, and attaches exponential restart backoff + rolling logs.
+
+A port may carry a source allowlist, `"ports": [{"proto": "tcp", "internal": 10200, "expose": 10200, "allow_from": ["192.168.1.20"]}]`, plus the top-level `"ingress_relay_from"` (the Master's addresses, admitted on ports that have `expose`). Only `tier3_docker` with bridge networking accepts it: the container is published on `127.0.0.1` and a guard opens the real port. `tier2_debian`, `tier1_termux` and `network_mode: "host"` answer `400` with the reason ([details](SECURITY.md#source-allowlists-for-ports-without-a-login-allow_from)).
 
 ### `POST /services/<name>/action` *(Auth required)*
 Controls a deployed supervised service:
@@ -172,13 +175,13 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `GET /api/apps/catalog` | Bearer | List built-in (`apps/`) and user-imported (`apps/custom/`) app & stack profiles |
 | `GET /api/apps/deployed` | Bearer | Aggregate deployed supervised services across all online cluster nodes |
 | `GET /api/apps/logs` | Bearer | Fetch bounded rolling logs for a deployed service (`?name=<app>&node_id=<id>&tail=200`) |
-| `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure |
+| `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure; optional `allow_from` (list of IPs/CIDRs) restricts every published port and is refused where it cannot be enforced |
 | `POST /api/apps/credentials` | Bearer | Show the generated logins (`{"name": "<app or stack>"}`) derived from the Master-only `app_secret_key`, e.g. the MQTT password; never included in the unauthenticated `GET` endpoints |
 | `POST /api/apps/action` | Bearer | `start`, `stop`, `restart`, or `remove` a deployed supervised service (cleans up Ingress routes on `remove`) |
 | `POST /api/apps/import` | Bearer | 2-step security review (`dry_run: true` → `dry_run: false`) custom profile import into `apps/custom/` (64 KB body cap) |
 | `POST /api/apps/profile/delete` | Bearer | Delete a custom profile from `apps/custom/` |
-| `GET /api/ingress` | Bearer | List active Master Dynamic TCP & UDP Ingress routes with live connection/session/byte counters |
-| `POST /api/ingress/expose` | Bearer | Start & persist a Master TCP/UDP Ingress route (SSRF-restricted to registered cluster nodes; blocks reserved ports) |
+| `GET /api/ingress` | Bearer | List active Master Dynamic TCP & UDP Ingress routes with live connection/session/byte counters, `allow_from`, and `denied_connections` |
+| `POST /api/ingress/expose` | Bearer | Start & persist a Master TCP/UDP Ingress route (SSRF-restricted to registered cluster nodes; blocks reserved ports); optional `allow_from` limits which peers it accepts |
 | `POST /api/ingress/unexpose` | Bearer | Stop & remove a Master TCP/UDP Ingress route (`listen_port`, `proto`) |
 | `GET /api/gateway/presets` | Bearer | List built-in Tab 5 domain allowlist presets (GitHub, PyPI, Docker, Snap, PaperMC/Minecraft, Home Assistant, etc.) |
 | `POST /api/gateway/presets` | Bearer | One-click `add` or `remove` a domain allowlist preset in `config/cluster.json` |

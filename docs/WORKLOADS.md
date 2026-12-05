@@ -225,6 +225,8 @@ pc map --script examples/simulations/discrete_event_queue.py --repeat 4 --output
 # Smart-place & deploy an app or ordered stack (auto-exposes configured ports via Master Ingress)
 pc apps deploy homestack
 pc apps deploy minecraft-paper --env EULA=TRUE --env MEMORY=2G
+# Services without a login (Wyoming speech, Kiwix): only the listed hosts may connect (Tier 3 + Master Ingress)
+pc apps deploy kiwix-offline-wiki --allow-from 192.168.1.0/24
 
 # Show the per-cluster logins generated at deploy time (MQTT, Redis, code-server, Grafana, ...)
 pc apps credentials homestack
@@ -242,6 +244,7 @@ pc apps import my-app.json --yes      # Step 2: confirm and save
 # Master Dynamic TCP & UDP Ingress Router (SSRF-locked to registered cluster nodes)
 pc expose 25565 node1:25565 --proto tcp
 pc expose 30000 node2:30000 --proto udp
+pc expose 10200 node2:10200 --allow-from 192.168.1.20   # Drop every other source on connect
 pc ingress list
 pc ingress serve                      # Headless foreground router (also runs automatically inside `pc dashboard`)
 pc unexpose 25565 --proto tcp
