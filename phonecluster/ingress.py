@@ -121,11 +121,14 @@ def reserved_cluster_ports(
     extra_reserved: set[int] | None = None,
 ) -> set[int]:
     """Return the set of PhoneCluster control ports that Ingress must NEVER bind over."""
-    ports: set[int] = {8080, 8765, 8766, 8767, 8888}
+    ports: set[int] = {8080, 8765, 8766, 8767, 8888, 9443}
     if config.dashboard_port > 0:
         ports.add(int(config.dashboard_port))
     if config.gateway.port > 0:
         ports.add(int(config.gateway.port))
+    h_port = int(getattr(config, "hostname_https_port", 9443) or 0)
+    if h_port > 0:
+        ports.add(h_port)
     for n in config.nodes:
         is_local = (
             is_loopback_or_unspecified_host(n.host)
@@ -813,6 +816,16 @@ class IngressManager:
         self._lock = threading.RLock()
         self._proxies: dict[tuple[str, int], TcpIngressProxy | UdpIngressProxy] = {}
         self._errors: dict[tuple[str, int], str] = {}
+        self._hostname_router: Any | None = None
+        self._hostname_server: Any | None = None
+
+    @property
+    def ca_dir(self) -> Path | None:
+        return self._ca_dir
+
+    @ca_dir.setter
+    def ca_dir(self, value: Path | str | None) -> None:
+        self._ca_dir = Path(value) if value is not None else None
 
     def _reserved_ports(self) -> set[int]:
         extra = set(self._extra_reserved)
@@ -929,8 +942,15 @@ class IngressManager:
         with self._lock:
             proxies = list(self._proxies.values())
             self._proxies.clear()
+            h_srv = self._hostname_server
+            self._hostname_server = None
         for p in proxies:
             p.stop()
+        if h_srv is not None:
+            try:
+                h_srv.stop()
+            except Exception as exc:
+                LOG.warning("Error stopping hostname HTTPS server: %s", exc)
 
     def reload_tls_contexts(self) -> int:
         """Reload the Local Cluster CA server cert/key into all running TLS-enabled TCP routes."""
@@ -1207,3 +1227,109 @@ class IngressManager:
             routes = list(self.controller.config.ingress_routes)
         with self._lock:
             return [self._route_dict_locked(r) for r in routes]
+
+    def _ensure_hostname_router(self) -> Any:
+        from .ingress_hostname import HostnameHTTPSRouter
+
+        with self._lock:
+            if self._hostname_router is None:
+                self._hostname_router = HostnameHTTPSRouter(ca_dir=self._ca_dir)
+            return self._hostname_router
+
+    def register_hostname_route(
+        self,
+        route_dict: dict[str, Any],
+        *,
+        mint_cert: bool = True,
+        save_fn: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Validate & persist a friendly HTTPS hostname route (and mint its exact SAN leaf cert when CA ready)."""
+        from .forward_auth import forward_auth_warning_for_app
+        from .ingress_hostname import HostnameRoute
+
+        route = HostnameRoute.from_dict(route_dict)
+        if _is_target_ip_unsafe(route.target_host):
+            raise ValueError(f"Unsafe target_host for hostname route '{route.hostname}': {route.target_host}")
+        router = self._ensure_hostname_router()
+        if mint_cert:
+            from .tls_ca import is_ca_initialized
+
+            if is_ca_initialized(self._ca_dir):
+                router.register_route(route)
+        with self._lock, self.controller.config_lock:
+            prev = list(getattr(self.controller.config, "hostname_routes", []) or [])
+            updated = [r for r in prev if str(r.get("hostname") or "").lower() != route.hostname] + [route.to_dict()]
+            self.controller.config.hostname_routes = updated
+            try:
+                if save_fn is not None:
+                    save_fn()
+            except Exception:
+                self.controller.config.hostname_routes = prev
+                raise
+        out = route.to_dict()
+        warn = forward_auth_warning_for_app(route.app_name) if route.require_cluster_login else None
+        if warn:
+            out["warning"] = warn
+        return out
+
+    def unregister_hostname_route(
+        self,
+        hostname: str,
+        *,
+        save_fn: Callable[[], None] | None = None,
+    ) -> bool:
+        from .ingress_hostname import validate_route_hostname
+
+        clean_host = validate_route_hostname(hostname)
+        with self._lock:
+            if self._hostname_router is not None:
+                self._hostname_router.unregister_route(clean_host)
+            with self.controller.config_lock:
+                prev = list(getattr(self.controller.config, "hostname_routes", []) or [])
+                remaining = [r for r in prev if str(r.get("hostname") or "").lower() != clean_host]
+                if len(remaining) == len(prev):
+                    return False
+                self.controller.config.hostname_routes = remaining
+                try:
+                    if save_fn is not None:
+                        save_fn()
+                except Exception:
+                    self.controller.config.hostname_routes = prev
+                    raise
+                return True
+
+    def list_hostname_routes(self) -> list[dict[str, Any]]:
+        with self.controller.config_lock:
+            raw = list(getattr(self.controller.config, "hostname_routes", []) or [])
+            port = int(getattr(self.controller.config, "hostname_https_port", 9443) or 9443)
+        out: list[dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, dict):
+                entry = dict(item)
+                h = str(entry.get("hostname") or "")
+                entry["url"] = f"https://{h}:{port}" if h else ""
+                out.append(entry)
+        return out
+
+    def start_hostname_listener(self, *, bind_host: str = "0.0.0.0", listen_port: int | None = None) -> dict[str, Any]:
+        """Start the shared SNI-strict HTTPS hostname listener (default unprivileged port 9443)."""
+        from .auth import verify_token
+        from .forward_auth import ForwardAuthManager
+        from .ingress_hostname import DEFAULT_HOSTNAME_HTTPS_PORT, HostnameHTTPSServer, HostnameRoute
+
+        with self.controller.config_lock:
+            port = int(listen_port if listen_port is not None else getattr(self.controller.config, "hostname_https_port", DEFAULT_HOSTNAME_HTTPS_PORT))
+            token = str(self.controller.config.auth_token)
+            raw_routes = list(getattr(self.controller.config, "hostname_routes", []) or [])
+        router = self._ensure_hostname_router()
+        for item in raw_routes:
+            if isinstance(item, dict) and item.get("enabled", True):
+                router.register_route(HostnameRoute.from_dict(item))
+        with self._lock:
+            if self._hostname_server is not None:
+                return {"running": True, "port": self._hostname_server.listen_port}
+            fwd_auth = ForwardAuthManager(token, token_verifier=lambda candidate: verify_token(candidate, token))
+            srv = HostnameHTTPSServer(router, bind_host=bind_host, listen_port=port, forward_auth=fwd_auth)
+            srv.start()
+            self._hostname_server = srv
+            return {"running": True, "port": srv.listen_port, "routes": len(raw_routes)}

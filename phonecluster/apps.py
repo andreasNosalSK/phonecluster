@@ -316,6 +316,16 @@ def validate_profile(raw: Any) -> dict[str, Any]:
     if not isinstance(move_requires_restore, bool):
         raise ValueError("move_requires_restore must be a boolean")
 
+    from .platform_detect import normalize_profile_arches
+    from .scheduling_rules import validate_anti_affinity, validate_depends_on_health
+
+    arches = normalize_profile_arches(raw.get("arches"), legacy_arch=arch)
+    depends_on_health = validate_depends_on_health(raw.get("depends_on_health"), app_name=name)
+    anti_affinity = validate_anti_affinity(raw.get("anti_affinity"), app_name=name)
+    raw_req_login = raw.get("require_cluster_login", False)
+    if not isinstance(raw_req_login, bool):
+        raise ValueError("require_cluster_login must be a boolean")
+
     clean_profile = {
         "name": name,
         "type": "app",
@@ -325,6 +335,7 @@ def validate_profile(raw: Any) -> dict[str, Any]:
         "hardware_notes": hw_notes,
         "description": desc,
         "arch": arch,
+        "arches": arches,
         "opt_in": opt_in,
         "autostart": autostart,
         "min_ram_mb": min_ram,
@@ -332,6 +343,9 @@ def validate_profile(raw: Any) -> dict[str, Any]:
         "max_cpus": max_cpus,
         "thermal_pausable": thermal_pausable,
         "move_requires_restore": move_requires_restore,
+        "depends_on_health": depends_on_health,
+        "anti_affinity": anti_affinity,
+        "require_cluster_login": raw_req_login,
         "preferred_tiers": pref_tiers,
         "persistent_dir": pdir,
         "ports": ports,
@@ -720,6 +734,14 @@ def select_node_for_app(
         if h.get("overheated"):
             rejections.append(f"{node.id}: overheated ({h.get('temp_c')}C)")
             continue
+        from .platform_detect import extract_node_arch, is_node_arch_compatible
+
+        prof_arches = profile.get("arches")
+        if prof_arches:
+            node_arch = extract_node_arch(h)
+            if not is_node_arch_compatible(prof_arches, node_arch):
+                rejections.append(f"{node.id}: arch {node_arch} incompatible with {prof_arches}")
+                continue
 
         eff_tier, _pool = resolve_node_tier_and_pool(node, h)
         if target_tier is not None and eff_tier != target_tier:
@@ -1184,10 +1206,13 @@ class AppManager:
             if len(visited) >= 4:
                 raise ValueError(f"Stack nesting depth exceeded while deploying '{profile['name']}'")
             next_visited = visited | {profile["name"]}
+            from .scheduling_rules import topological_deploy_order, wait_for_dependencies_healthy
+
+            ordered_services = topological_deploy_order(profile["services"], catalog=self.catalog)
             # Check every service's allowlist before deploying any, so an unenforceable one cannot
             # leave the stack half deployed.
             step_allow: dict[int, list[str]] = {}
-            for idx, step in enumerate(profile["services"]):
+            for idx, step in enumerate(ordered_services):
                 step_prof = self.catalog.get_profile(step["app"])
                 if step_prof["type"] == "stack":
                     if clean_allow:
@@ -1202,8 +1227,34 @@ class AppManager:
                 raise ValueError(f"allow_from was given, but no service in stack '{profile['name']}' publishes a port")
             step_results: list[dict[str, Any]] = []
             stack_services: dict[str, str] = dict(_stack_services or {})
+            deployed_endpoints: dict[str, tuple[str, int]] = {}
             all_ok = True
-            for idx, step in enumerate(profile["services"]):
+            for idx, step in enumerate(ordered_services):
+                step_prof_pre = self.catalog.get_profile(step["app"])
+                deps = list(step.get("depends_on_health") or step_prof_pre.get("depends_on_health") or [])
+                wait_deps = [d for d in deps if d in deployed_endpoints]
+                if wait_deps:
+                    wait_res = wait_for_dependencies_healthy(
+                        wait_deps,
+                        probe_fn=lambda dep_name: bool(
+                            self.controller.probe_tcp_endpoint(
+                                deployed_endpoints[dep_name][0],
+                                deployed_endpoints[dep_name][1],
+                                timeout_sec=1.5,
+                            ).get("reachable")
+                        ),
+                        timeout_sec=30.0,
+                        poll_interval=0.5,
+                    )
+                    if not wait_res.get("ok"):
+                        step_results.append({
+                            "ok": False,
+                            "type": "app",
+                            "name": step["app"],
+                            "error": f"Dependency healthcheck timed out: {', '.join(wait_res.get('unhealthy') or wait_deps)}",
+                        })
+                        all_ok = False
+                        break
                 merged_env = {**step.get("env", {}), **clean_env_ov}
                 res = self.deploy(
                     step["app"],
@@ -1237,6 +1288,7 @@ class AppManager:
                         if dep_host:
                             w_port = self._worker_port_for_adapter(step_prof, str(res.get("adapter") or ""), ports[0])
                             stack_services[step["app"]] = f"http://{format_host_port(dep_host, w_port)}"
+                            deployed_endpoints[step["app"]] = (dep_host, int(w_port))
                 except Exception:
                     pass
             return {
@@ -1273,6 +1325,17 @@ class AppManager:
                 raise ValueError(f"Finish or cancel the prepared move of '{profile['name']}' before redeploying")
             if record.get("previous_copy"):
                 raise ValueError(f"Complete source cleanup for '{profile['name']}' on {record['previous_copy']['node_id']} before redeploying")
+        eff_exclude = set(exclude_nodes or set())
+        apps_state_snapshot = self.load_apps_state(config_path=config_path, strict=False) if config_path is not None else {}
+        if not target_node and (profile.get("anti_affinity") or apps_state_snapshot):
+            from .scheduling_rules import anti_affinity_excluded_nodes
+
+            aa_excl, _ = anti_affinity_excluded_nodes(
+                profile["name"],
+                profile.get("anti_affinity") or [],
+                apps_state_snapshot,
+            )
+            eff_exclude.update(aa_excl)
         snapshots = self.controller.poll_health()
         with self.controller.config_lock:
             snap, adapter, reason = select_node_for_app(
@@ -1281,7 +1344,7 @@ class AppManager:
                 self.controller.config,
                 target_node=target_node,
                 target_tier=target_tier,
-                exclude_nodes=exclude_nodes,
+                exclude_nodes=eff_exclude or None,
             )
             node = snap.node
             # Include Gateway proxy env vars automatically when Network Guard is ON
@@ -1297,6 +1360,20 @@ class AppManager:
         adapter_env = ad_cfg.get("env") if isinstance(ad_cfg.get("env"), dict) else {}
         # Strict env precedence: services_env < env_defaults < adapter_cfg.env < user env_overrides < Network Guard proxy_env
         combined_env = {**services_env, **profile.get("env_defaults", {}), **adapter_env, **clean_env_ov}
+        # Resolve operator `secret://<name>` references transiently (never persisted in plaintext!)
+        from .secrets_store import extract_secret_refs, is_secret_ref, redact_env_map
+
+        transient_secret_env: dict[str, str] = {}
+        referenced_secret_names = extract_secret_refs(combined_env)
+        if referenced_secret_names:
+            sec_store = getattr(self.controller, "secrets_store", None)
+            if sec_store is None:
+                raise ValueError("Encrypted secrets store is not available to resolve secret:// references")
+            resolved_all, referenced_secret_names = sec_store.resolve_env_secrets(combined_env)
+            for k, orig_v in list(combined_env.items()):
+                if is_secret_ref(orig_v) and k in resolved_all:
+                    transient_secret_env[k] = resolved_all[k]
+            combined_env = redact_env_map(combined_env)
         # Replace `{{secret:<label>}}` placeholders (and legacy public defaults) with per-cluster credentials
         combined_env, generated_secret_keys = resolve_secret_refs(
             profile["name"],
@@ -1313,6 +1390,9 @@ class AppManager:
             "env": combined_env,
             "chroot_path": node.chroot_path,
         }
+        if transient_secret_env:
+            deploy_payload["secret_env"] = transient_secret_env
+            deploy_payload["secret_refs"] = list(referenced_secret_names)
         expose_warnings: list[str] = []
         relay_from: list[str] = []
         if guarded:
@@ -1879,11 +1959,18 @@ class AppManager:
                 place_profile = profile if keep_ports is None else {**profile, "ports": keep_ports}
                 if ports_need_guard(place_profile.get("ports")):
                     check_allow_from_supported(place_profile, target_tier=target_tier)
+                move_exclude = {src}
+                if not target_node:
+                    from .scheduling_rules import anti_affinity_excluded_nodes
+
+                    all_state = self.load_apps_state(config_path=config_path, strict=False)
+                    aa_excl, _ = anti_affinity_excluded_nodes(name, place_profile.get("anti_affinity") or [], all_state)
+                    move_exclude.update(aa_excl)
                 snaps = self.controller.poll_health()
                 with self.controller.config_lock:
                     snap, adapter, reason = select_node_for_app(
                         place_profile, snaps, self.controller.config, target_node=target_node,
-                        target_tier=target_tier, exclude_nodes={src},
+                        target_tier=target_tier, exclude_nodes=move_exclude,
                     )
                 node = snap.node
                 dest = node.id

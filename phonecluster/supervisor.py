@@ -908,6 +908,8 @@ class ManagedService:
     bootstrap_pending: bool = False
     # Master addresses admitted on guarded ports that a Master ingress route relays (see allow_from).
     ingress_relay_from: list[str] = field(default_factory=list)
+    secret_refs: list[str] = field(default_factory=list)
+    _runtime_secret_env: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def to_persisted_dict(self) -> dict[str, Any]:
         return {
@@ -925,6 +927,7 @@ class ManagedService:
             "env": self.env,
             "bootstrap_pending": self.bootstrap_pending,
             "ingress_relay_from": self.ingress_relay_from,
+            "secret_refs": list(self.secret_refs),
         }
 
     def to_status_dict(self) -> dict[str, Any]:
@@ -946,6 +949,7 @@ class ManagedService:
             "thermal_pausable": self.thermal_pausable,
             "last_error": self.last_error,
             "ingress_relay_from": list(self.ingress_relay_from),
+            "secret_refs": list(self.secret_refs),
         }
 
 
@@ -1101,6 +1105,7 @@ class ServiceSupervisor:
                     env=validate_env_map(item.get("env")),
                     bootstrap_pending=bool(item.get("bootstrap_pending", False)),
                     ingress_relay_from=validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from"),
+                    secret_refs=[str(x).strip() for x in (item.get("secret_refs") or []) if str(x).strip()] if isinstance(item.get("secret_refs"), list) else [],
                 )
                 self._services[name] = svc
             except (ValueError, TypeError) as exc:
@@ -1431,10 +1436,18 @@ class ServiceSupervisor:
         move_id = payload.get("move_id") if create_only else None
         if move_id is not None and (not isinstance(move_id, str) or not re.fullmatch(r"[a-f0-9]{32}", move_id)):
             return 400, {"error": "Invalid move ID"}
+        raw_sec_env = payload.get("secret_env")
+        runtime_secret_env: dict[str, str] = {}
+        if isinstance(raw_sec_env, dict):
+            runtime_secret_env = validate_env_map(raw_sec_env)
+        raw_sec_refs = payload.get("secret_refs")
+        secret_refs: list[str] = [str(x).strip() for x in raw_sec_refs if str(x).strip()] if isinstance(raw_sec_refs, list) else []
+        clean_manifest = {k: v for k, v in payload.items() if k != "secret_env"}
+        clean_manifest["_deployment_id"] = move_id or uuid.uuid4().hex
         svc = ManagedService(
             name=name,
             adapter=adapter,
-            manifest={**payload, "_deployment_id": move_id or uuid.uuid4().hex},
+            manifest=clean_manifest,
             status="stopped",
             ports=ports,
             persistent_dir=pdir,
@@ -1447,6 +1460,8 @@ class ServiceSupervisor:
             chroot_path=chroot_path,
             env=merged_env,
             ingress_relay_from=relay_from if ports_need_guard(ports) else [],
+            secret_refs=secret_refs,
+            _runtime_secret_env=runtime_secret_env,
         )
 
         with self._service_op_lock(name):
@@ -1497,8 +1512,8 @@ class ServiceSupervisor:
         if not isinstance(payload, dict):
             return 400, {"error": "Action payload must be a JSON object"}
         action = str(payload.get("action") or "").strip().lower()
-        if action not in {"start", "stop", "restart", "remove"}:
-            return 400, {"error": "action must be 'start', 'stop', 'restart', or 'remove'"}
+        if action not in {"start", "stop", "restart", "recreate", "remove"}:
+            return 400, {"error": "action must be 'start', 'stop', 'restart', 'recreate', or 'remove'"}
         purge_data = bool(payload.get("purge_data", False))
 
         with self._service_op_lock(clean_name):
@@ -1547,7 +1562,7 @@ class ServiceSupervisor:
                     rec = self._status_with_guards(svc)
                 return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
 
-            if action == "restart":
+            if action in {"restart", "recreate"}:
                 self._stop_service_internal(clean_name)
                 with self._lock:
                     svc.desired_state = "running"
@@ -1575,6 +1590,12 @@ class ServiceSupervisor:
                 self._stop_port_guards(clean_name)
             else:
                 self._stop_service_internal(clean_name)
+                try:
+                    from .secrets_store import cleanup_tier2_ephemeral_secret_env
+
+                    cleanup_tier2_ephemeral_secret_env(clean_name)
+                except (OSError, RuntimeError, ValueError):
+                    pass
             data_purged = False
             service_home = self.state_dir / "services" / clean_name
             marker_p = service_home / ".installed"
@@ -1604,6 +1625,45 @@ class ServiceSupervisor:
                     self._services[clean_name] = svc
                     return 507, {"error": f"Could not clear the registration for {clean_name}. Check storage and retry: {exc}"}
             return 200, {"ok": True, "action": "remove", "name": clean_name, "data_purged": data_purged}
+
+    def hydrate_service_secrets(
+        self,
+        name: str,
+        secret_env: dict[str, Any],
+        *,
+        recreate: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        """Inject transient resolved `secret://` values into a service without persisting plaintext to disk."""
+        try:
+            clean_name = validate_app_name(name)
+            clean_env = validate_env_map(secret_env)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        with self._service_op_lock(clean_name):
+            with self._lock:
+                svc = self._services.get(clean_name)
+                if svc is None:
+                    return 404, {"error": f"Managed service '{clean_name}' not found on {self.worker_state.node_id}"}
+                svc._runtime_secret_env = dict(clean_env)
+                adapter = svc.adapter
+            if adapter != "tier3_docker" and clean_env:
+                try:
+                    from .secrets_store import write_tier2_ephemeral_secret_env
+
+                    write_tier2_ephemeral_secret_env(clean_name, clean_env)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            if recreate:
+                self._stop_service_internal(clean_name)
+                ok, err = self._start_service_internal(clean_name, bootstrap=False)
+                with self._lock:
+                    rec = self._status_with_guards(svc)
+                if not ok:
+                    return 500, {"ok": False, "error": err, "service": rec}
+                return 200, {"ok": True, "hydrated": True, "recreated": True, "service": rec}
+            with self._lock:
+                rec = self._status_with_guards(svc)
+            return 200, {"ok": True, "hydrated": True, "recreated": False, "service": rec}
 
     def get_service_logs(self, name: str, tail: int = 200) -> tuple[int, dict[str, Any]]:
         """Return recent log lines for `name` (hard-capped at 1000 lines / 256 KiB)."""
@@ -2079,9 +2139,11 @@ class ServiceSupervisor:
                 else:
                     cmd.extend(["-p", f"{expose}:{internal}/{proto}"])
         # Env values (generated passwords among them) go through a private, short-lived --env-file so
-        # they never appear in the host's process list. A value with a line break cannot be written
-        # to an env file and stays a `-e` argument.
-        file_env = {k: str(v) for k, v in merged_env.items() if "\n" not in str(v) and "\r" not in str(v)}
+        # they never appear in the host's process list. Transient `secret://` values go via bare `-e KEY`
+        # + subprocess `env=` (zero `=VALUE` in argv and zero `/run` files that Snap AppArmor blocks).
+        runtime_secret_env = dict(getattr(svc, "_runtime_secret_env", None) or {})
+        base_merged_env = {k: v for k, v in merged_env.items() if k not in runtime_secret_env}
+        file_env = {k: str(v) for k, v in base_merged_env.items() if "\n" not in str(v) and "\r" not in str(v)}
         env_file: Path | None = None
         if file_env:
             try:
@@ -2089,9 +2151,15 @@ class ServiceSupervisor:
             except (OSError, ValueError) as exc:
                 return _fail_closing_guards(f"could not write the container env file: {exc}")
             cmd.extend(["--env-file", str(env_file)])
-        for k, v in sorted(merged_env.items()):
+        for k, v in sorted(base_merged_env.items()):
             if k not in file_env:
                 cmd.extend(["-e", f"{k}={v}"])
+        docker_subproc_env: dict[str, str] | None = None
+        if runtime_secret_env:
+            from .secrets_store import build_tier3_docker_secret_flags
+
+            sec_flags, docker_subproc_env = build_tier3_docker_secret_flags(runtime_secret_env, base_env=dict(os.environ))
+            cmd.extend(sec_flags)
         cmd.extend(mount_args)
         if adapter_cfg.get("run_as_worker_user") and hasattr(os, "getuid"):
             cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
@@ -2101,14 +2169,16 @@ class ServiceSupervisor:
         cmd.extend(adapter_cfg["command"])
 
         try:
-            res = self._cmd_runner(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=300.0,
-            )
+            run_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "errors": "replace",
+                "timeout": 300.0,
+            }
+            if docker_subproc_env is not None:
+                run_kwargs["env"] = docker_subproc_env
+            res = self._cmd_runner(cmd, **run_kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
             return _fail_closing_guards(f"docker run failed: {exc}")
         finally:
@@ -2483,8 +2553,18 @@ class ServiceSupervisor:
                     venv_bin = f"{(workdir or f'/srv/phonecluster/{name}').rstrip('/')}/venv/bin"
                     start_cmd = f"export PATH={shlex.quote(venv_bin)}:\"$PATH\"; {start_cmd}"
                 polite_cmd = self._build_polite_cmd(start_cmd, svc.max_cpus)
+                runtime_sec = dict(getattr(svc, "_runtime_secret_env", None) or {})
                 env = os.environ.copy()
                 env.update(svc.env)
+                if runtime_sec:
+                    env.update(runtime_sec)
+                    if svc.adapter == "tier2_debian":
+                        try:
+                            from .secrets_store import write_tier2_ephemeral_secret_env
+
+                            write_tier2_ephemeral_secret_env(svc.name, runtime_sec)
+                        except (OSError, RuntimeError, ValueError):
+                            pass
                 if svc.adapter == "tier1_termux" and has_pip:
                     venv_bin_t1 = str(self.state_dir / "job-venv" / "bin")
                     env["PATH"] = f"{venv_bin_t1}:{env.get('PATH', '')}"
@@ -2492,7 +2572,8 @@ class ServiceSupervisor:
                 cpath = svc.chroot_path or resolve_chroot_path("")
 
             if use_chroot:
-                argv = build_chroot_argv(cpath, polite_cmd, env=svc.env, workdir=workdir or None)
+                chroot_env = {**svc.env, **runtime_sec} if runtime_sec else svc.env
+                argv = build_chroot_argv(cpath, polite_cmd, env=chroot_env, workdir=workdir or None)
                 cwd_arg = None
             else:
                 service_home = self.state_dir / "services" / name

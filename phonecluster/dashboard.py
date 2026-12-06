@@ -301,6 +301,10 @@ DASHBOARD_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="theme-color" content="#0b111c" />
+<link rel="manifest" href="/pwa/manifest.json" />
+<link rel="icon" type="image/svg+xml" href="/pwa/icon.svg" />
+<link rel="stylesheet" href="/pwa/mobile.css" />
 <title>PhoneCluster — Shared btop &amp; Control Center</title>
 <style>
   :root {
@@ -1695,6 +1699,47 @@ pc usb-hub verify</pre>
         </div>
         <pre id="ops-live-logs-box" class="code" style="max-height:240px; min-height:60px;">Click "Fetch Recent Logs" or "Start Live Stream" to view merged cluster logs.</pre>
       </div>
+
+      <div id="ops-wave2-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">8. Encrypted Secrets, Cluster Cron, Standby &amp; Friendly HTTPS Hostnames</h2>
+          <div class="row" style="margin:0;">
+            <span id="ops-w2-https-pill" class="pill neutral">HTTPS Hostnames: --</span>
+            <button class="small" onclick="loadWave2ResilienceSection()">Refresh</button>
+          </div>
+        </div>
+        <div id="ops-wave2-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Hostname Routing &amp; Built-In Cron Triggers Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to register HTTPS hostnames or trigger/pause built-in maintenance jobs. Arbitrary shell cron jobs and secret plaintext values are strictly CLI-only.</div>
+        </div>
+        <div id="ops-wave2-chips" class="chips" style="margin-bottom:10px;"></div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="ops-w2-hostname">Friendly Hostname (e.g. grafana.home.arpa)</label>
+            <input id="ops-w2-hostname" type="text" placeholder="app.home.arpa" />
+          </div>
+          <div class="field">
+            <label for="ops-w2-app">App Name</label>
+            <input id="ops-w2-app" type="text" placeholder="e.g. grafana" />
+          </div>
+          <div class="field">
+            <label for="ops-w2-target-host">Target Node IP</label>
+            <input id="ops-w2-target-host" type="text" placeholder="e.g. 10.77.1.2" />
+          </div>
+          <div class="field">
+            <label for="ops-w2-target-port">Target Port</label>
+            <input id="ops-w2-target-port" type="number" min="1" max="65535" placeholder="3002" />
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <label class="row" style="gap:6px; margin:0; font-size:0.9rem;">
+            <input id="ops-w2-req-login" type="checkbox" />
+            <span>Require Cluster Login (Forward-Auth, browser UIs only)</span>
+          </label>
+          <button id="btn-w2-host-reg" class="primary small" onclick="registerHostnameRouteUi()">Register HTTPS Hostname</button>
+          <button id="btn-w2-dns-preview" class="small" onclick="previewDnsRewritesUi()">Preview AdGuard DNS Rewrites</button>
+        </div>
+        <pre id="ops-wave2-preview" class="code" style="display:none; max-height:220px;"></pre>
+      </div>
     </section>
 
     <!-- TAB 5: NETWORK & PI GUARD (MASTER/WORKER HARDENING, ADGUARD HOME, WATCHGUARD PROXY) -->
@@ -3082,6 +3127,7 @@ function selectTab(name) {
       loadAlertsSection();
       loadHardeningSuiteSection();
       loadWave1OpsSection();
+      loadWave2ResilienceSection();
       pollPairingStatus();
       const usbCard = document.getElementById('setup-usb-card');
       if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -7963,6 +8009,101 @@ async function toggleWanFailoverUi() {
   loadWave1OpsSection();
 }
 
+function renderWave2ResiliencePanel(secData, cronData, stbyData, hostData) {
+  const locked = !(hostData && hostData.dashboard_require_auth);
+  const banner = document.getElementById('ops-wave2-lockout-banner');
+  if (banner) banner.classList.toggle('hidden', !locked);
+  const regBtn = document.getElementById('btn-w2-host-reg');
+  if (regBtn) regBtn.disabled = locked;
+
+  const routes = (hostData && Array.isArray(hostData.routes)) ? hostData.routes : [];
+  const hPort = (hostData && hostData.hostname_https_port) ? Number(hostData.hostname_https_port) : 9443;
+  const hPill = document.getElementById('ops-w2-https-pill');
+  if (hPill) {
+    hPill.textContent = 'HTTPS :' + String(hPort) + ' (' + String(routes.length) + ' host' + (routes.length === 1 ? '' : 's') + ')';
+    hPill.className = 'pill ' + (routes.length > 0 ? 'ok' : 'neutral');
+  }
+
+  const chips = document.getElementById('ops-wave2-chips');
+  if (chips) {
+    chips.replaceChildren();
+    const secCount = (secData && Array.isArray(secData.secrets)) ? secData.secrets.length : 0;
+    const cronJobs = (cronData && Array.isArray(cronData.jobs)) ? cronData.jobs : [];
+    const stbyOn = Boolean(stbyData && stbyData.enabled);
+    chips.appendChild(_usbhPill(secCount > 0 ? 'ok' : 'neutral', 'Secrets Vault: ' + String(secCount) + ' keys (metadata only)'));
+    chips.appendChild(_usbhPill((cronData && cronData.enabled) ? 'ok' : 'neutral', 'Cluster Cron: ' + String(cronJobs.length) + ' job(s)'));
+    chips.appendChild(_usbhPill(stbyOn ? 'ok' : 'neutral', 'Standby Master: ' + (stbyOn ? String(stbyData.standby_host || 'configured') : 'off')));
+    chips.appendChild(_usbhPill('neutral', 'Domain: .' + String((hostData && hostData.cluster_domain) || 'home.arpa')));
+    routes.slice(0, 6).forEach(rt => {
+      const lbl = String(rt.hostname || '') + (rt.require_cluster_login ? ' [SSO]' : '');
+      chips.appendChild(_usbhPill('ok', lbl));
+    });
+  }
+}
+
+async function loadWave2ResilienceSection() {
+  if (!getToken()) return;
+  try {
+    const [rSec, rCron, rStby, rHost] = await Promise.all([
+      apiFetch('/api/secrets', { timeoutMs: 10000 }),
+      apiFetch('/api/cron', { timeoutMs: 10000 }),
+      apiFetch('/api/standby', { timeoutMs: 10000 }),
+      apiFetch('/api/ingress/hostnames', { timeoutMs: 10000 }),
+    ]);
+    const secData = rSec.ok ? await readJsonSafe(rSec) : null;
+    const cronData = rCron.ok ? await readJsonSafe(rCron) : null;
+    const stbyData = rStby.ok ? await readJsonSafe(rStby) : null;
+    const hostData = rHost.ok ? await readJsonSafe(rHost) : null;
+    if (secData || cronData || stbyData || hostData) {
+      renderWave2ResiliencePanel(secData || {}, cronData || {}, stbyData || {}, hostData || {});
+    }
+  } catch (_e) {
+    /* keep existing state */
+  }
+}
+
+async function registerHostnameRouteUi() {
+  const hostname = (document.getElementById('ops-w2-hostname')?.value || '').trim();
+  const appName = (document.getElementById('ops-w2-app')?.value || '').trim();
+  const targetHost = (document.getElementById('ops-w2-target-host')?.value || '').trim();
+  const targetPort = Number(document.getElementById('ops-w2-target-port')?.value || 0);
+  const reqLogin = Boolean(document.getElementById('ops-w2-req-login')?.checked);
+  if (!hostname || !appName || !targetHost || !targetPort) {
+    showToast('Fill hostname, app name, target IP, and target port.', 'warn');
+    return;
+  }
+  const data = await authPost('/api/ingress/hostname/register', {
+    hostname, app_name: appName, target_host: targetHost, target_port: targetPort, require_cluster_login: reqLogin,
+  });
+  if (data.error) { showToast('Hostname route failed: ' + data.error, 'bad'); return; }
+  showToast('Registered https://' + String(data.hostname || hostname), data.warning ? 'warn' : 'ok');
+  const pre = document.getElementById('ops-wave2-preview');
+  if (pre) {
+    pre.textContent = JSON.stringify(data, null, 2);
+    pre.style.display = 'block';
+  }
+  loadWave2ResilienceSection();
+}
+
+async function previewDnsRewritesUi() {
+  if (!getToken()) { showToast('Unlock dashboard first.', 'warn'); return; }
+  const r = await apiFetch('/api/ingress/dns-rewrites', { timeoutMs: 10000 });
+  const data = await readJsonSafe(r);
+  if (!r.ok || !data || data.error) {
+    showToast('DNS preview failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
+    return;
+  }
+  const pre = document.getElementById('ops-wave2-preview');
+  if (pre) {
+    pre.textContent = JSON.stringify(data.adguard_rewrites || [], null, 2) + '\n\n' + String(data.portless_docs || '');
+    pre.style.display = 'block';
+  }
+}
+
+if (window.isSecureContext && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/pwa/sw.js').catch(() => {});
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
@@ -7975,6 +8116,7 @@ function refreshAll() {
     loadAlertsSection();
     loadHardeningSuiteSection();
     loadWave1OpsSection();
+    loadWave2ResilienceSection();
     pollPairingStatus();
     const usbCard = document.getElementById('setup-usb-card');
     if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -8260,9 +8402,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
-                "base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
             )
 
     def _save_config_or_rollback(self, rollback_fn: Any) -> bool:
@@ -8578,6 +8720,26 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             self._send(HTTPStatus.NO_CONTENT, "image/x-icon", b"")
             return
+        if path.startswith("/pwa/"):
+            from .pwa_assets import get_pwa_asset
+
+            with self.server.controller.config_lock:
+                cname = str(self.server.controller.config.cluster_name or "PhoneCluster")
+            asset = get_pwa_asset(path, cluster_name=cname)
+            if asset is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            raw_asset, ctype, extra_hdrs = asset
+            self.send_response(int(HTTPStatus.OK))
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw_asset)))
+            self._write_security_headers(ctype)
+            for hk, hv in (extra_hdrs or {}).items():
+                if hk.lower() != "cache-control":
+                    self.send_header(hk, hv)
+            self.end_headers()
+            self.wfile.write(raw_asset)
+            return
         if path.startswith("/api/") and not self._check_same_origin(allow_direct_nav=True):
             return
         if path == "/api/pair/hello":
@@ -8632,6 +8794,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/logs/stream",
             "/api/power",
             "/api/phone-native/status",
+            "/api/secrets",
+            "/api/cron",
+            "/api/standby",
+            "/api/ingress/hostnames",
+            "/api/ingress/dns-rewrites",
         }:
             # Always require Master auth for active local/LAN scans, audit logs, apps, ingress & thermal controls
             if not self._require_auth():
@@ -8749,6 +8916,70 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "wan_failover": self.server.controller.wan_failover.status(),
                         "phone_sensors": self.server.controller.phone_sensors.status(),
                         "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
+                    },
+                )
+            elif path == "/api/secrets":
+                try:
+                    sec_list = self.server.controller.secrets_store.list_secrets()
+                except (OSError, ValueError):
+                    sec_list = []
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "secrets": sec_list,
+                        "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
+                    },
+                )
+            elif path == "/api/cron":
+                st = self.server.controller.cron.status()
+                st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
+                self._send_json(HTTPStatus.OK, st)
+            elif path == "/api/standby":
+                from .master_standby import StandbyConfig, standby_status
+
+                with self.server.controller.config_lock:
+                    raw_sb = dict(getattr(self.server.controller.config, "standby", {}) or {})
+                try:
+                    sb_cfg = StandbyConfig.from_dict(raw_sb)
+                except ValueError:
+                    sb_cfg = StandbyConfig()
+                st = standby_status(sb_cfg)
+                st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
+                self._send_json(HTTPStatus.OK, st)
+            elif path == "/api/ingress/hostnames":
+                with self.server.controller.config_lock:
+                    h_port = int(getattr(self.server.controller.config, "hostname_https_port", 9443) or 9443)
+                    dom = str(getattr(self.server.controller.config, "cluster_domain", "home.arpa") or "home.arpa")
+                    req_auth = bool(self.server.controller.config.dashboard_require_auth)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "hostname_https_port": h_port,
+                        "cluster_domain": dom,
+                        "routes": self.server.ingress_manager.list_hostname_routes(),
+                        "dashboard_require_auth": req_auth,
+                    },
+                )
+            elif path == "/api/ingress/dns-rewrites":
+                from .ingress_hostname import (
+                    HostnameRoute,
+                    build_adguard_dns_rewrites,
+                    build_avahi_service_commands,
+                    render_portless_redirect_docs,
+                )
+
+                with self.server.controller.config_lock:
+                    h_port = int(getattr(self.server.controller.config, "hostname_https_port", 9443) or 9443)
+                    raw_hr = list(getattr(self.server.controller.config, "hostname_routes", []) or [])
+                master_ip = detect_local_ip()
+                h_objs = [HostnameRoute.from_dict(r) for r in raw_hr if isinstance(r, dict)]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "master_ip": master_ip,
+                        "adguard_rewrites": build_adguard_dns_rewrites(h_objs, master_ip),
+                        "avahi_commands": build_avahi_service_commands(h_objs, master_ip),
+                        "portless_docs": render_portless_redirect_docs(listen_port=h_port),
                     },
                 )
             elif path == "/api/stack/export":
@@ -9147,6 +9378,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/charge-loop/config",
             "/api/charge-loop/toggle",
             "/api/wan-failover/config",
+            "/api/cron/trigger",
+            "/api/cron/pause",
+            "/api/ingress/hostname/register",
+            "/api/ingress/hostname/remove",
         }
         if path not in valid_paths:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -11656,6 +11891,65 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                         return
             self._send_json(HTTPStatus.OK, {"ok": True, "wan_failover": ctrl.wan_failover.status()})
+
+        elif path == "/api/cron/trigger":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            job_id = str(body.get("job_id") or "").strip()
+            if not job_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "job_id is required"})
+                return
+            try:
+                res = ctrl.cron.trigger_builtin_job(job_id)
+            except (KeyError, ValueError, PermissionError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, res)
+
+        elif path == "/api/cron/pause":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            job_id = str(body.get("job_id") or "").strip()
+            if not job_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "job_id is required"})
+                return
+            try:
+                paused = self._parse_bool_arg(body, "paused", True)
+                res = ctrl.cron.set_job_paused(job_id, paused, allow_command_jobs=False)
+            except (KeyError, ValueError, PermissionError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "job": res})
+
+        elif path == "/api/ingress/hostname/register":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            def _save_hroute() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+            try:
+                out = self.server.ingress_manager.register_hostname_route(body, save_fn=_save_hroute)
+            except (ValueError, KeyError, OSError, ConfigConflictError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, out)
+
+        elif path == "/api/ingress/hostname/remove":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            hostname = str(body.get("hostname") or "").strip()
+            if not hostname:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "hostname is required"})
+                return
+            def _save_hrm() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+            try:
+                removed = self.server.ingress_manager.unregister_hostname_route(hostname, save_fn=_save_hrm)
+            except (ValueError, OSError, ConfigConflictError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "removed": removed, "hostname": hostname})
 
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:

@@ -3743,6 +3743,72 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
 
     ctrl = MasterController(cfg)
     mgr = IngressManager(ctrl)
+    if action == "dns-rewrites":
+        from .ingress_hostname import HostnameRoute, build_adguard_dns_rewrites, build_avahi_service_commands
+
+        master_ip = str(getattr(args, "master_ip", "") or detect_local_ip())
+        h_objs = [HostnameRoute.from_dict(r) for r in (getattr(cfg, "hostname_routes", []) or []) if isinstance(r, dict)]
+        rewrites = build_adguard_dns_rewrites(h_objs, master_ip)
+        avahi_cmds = build_avahi_service_commands(h_objs, master_ip)
+        if getattr(args, "json", False):
+            print(json.dumps({"master_ip": master_ip, "adguard_rewrites": rewrites, "avahi_commands": avahi_cmds}, indent=2))
+            return 0
+        for row in rewrites:
+            print(f"{row['domain']} -> {row['answer']}")
+        if not rewrites:
+            print("No hostname routes configured yet.")
+        return 0
+    if action == "portless-docs":
+        from .ingress_hostname import render_portless_redirect_docs
+
+        port = int(getattr(cfg, "hostname_https_port", 9443) or 9443)
+        print(render_portless_redirect_docs(listen_port=port))
+        return 0
+    if action == "hostname-add":
+        from .ingress_hostname import suggest_route_hostname
+
+        node_id, sep, port_str = str(args.target or "").rpartition(":")
+        if not sep or not node_id or not port_str.isdigit():
+            print("Error: target must be <node_id>:<port>", file=sys.stderr)
+            return 2
+        node = cfg.get_node(node_id)
+        t_host = ctrl.transport.data_host(node) or node.host
+        dom = str(getattr(cfg, "cluster_domain", "home.arpa") or "home.arpa")
+        hname = str(getattr(args, "hostname", "") or "").strip() or suggest_route_hostname(str(args.app), domain=dom)
+        route_dict = {
+            "hostname": hname,
+            "app_name": str(args.app),
+            "target_host": t_host,
+            "target_port": int(port_str),
+            "require_cluster_login": bool(getattr(args, "require_cluster_login", False)),
+            "allow_from": _parse_allow_from_cli(getattr(args, "allow_from", None)),
+        }
+        out = mgr.register_hostname_route(route_dict, save_fn=lambda: save_config(ctrl.config, cfg_path))
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2))
+        else:
+            h_port = int(getattr(cfg, "hostname_https_port", 9443) or 9443)
+            print(f"Registered https://{out['hostname']}:{h_port} -> {t_host}:{port_str}")
+            if out.get("warning"):
+                print(f"Warning: {out['warning']}", file=sys.stderr)
+        return 0
+    if action == "hostname-rm":
+        removed = mgr.unregister_hostname_route(str(args.hostname), save_fn=lambda: save_config(ctrl.config, cfg_path))
+        if getattr(args, "json", False):
+            print(json.dumps({"removed": removed, "hostname": args.hostname}, indent=2))
+        else:
+            print(f"{'Removed' if removed else 'Not found'}: {args.hostname}")
+        return 0 if removed else 1
+    if action == "hostname-list":
+        rows = mgr.list_hostname_routes()
+        if getattr(args, "json", False):
+            print(json.dumps({"routes": rows}, indent=2))
+        else:
+            for r in rows:
+                print(f"{r.get('url')} -> {r.get('target_host')}:{r.get('target_port')} (app={r.get('app_name')}, login={r.get('require_cluster_login')})")
+            if not rows:
+                print("No hostname routes configured.")
+        return 0
 
     if action == "serve":
         mgr.start_configured_routes()
@@ -4631,6 +4697,184 @@ def _cmd_sensors(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_secrets(args: argparse.Namespace) -> int:
+    import getpass
+    from .secrets_store import EncryptedSecretsStore
+
+    state_dir = Path(getattr(args, "state_dir", "") or (Path.home() / ".phonecluster"))
+    key_path = Path(args.key_file) if getattr(args, "key_file", "") else None
+    action = getattr(args, "secrets_action", None) or "list"
+    store = EncryptedSecretsStore(state_dir, key_path=key_path, auto_init_key=(action == "set"))
+
+    if action == "list":
+        try:
+            items = store.list_secrets()
+        except (FileNotFoundError, ValueError):
+            items = []
+        if getattr(args, "json", False):
+            print(json.dumps({"secrets": items}, indent=2))
+            return 0
+        if not items:
+            print("No encrypted secrets stored yet.")
+            return 0
+        rows = [[str(i.get("name")), str(i.get("version", 1)), str(i.get("sha256_prefix", "")), str(i.get("updated_at", ""))] for i in items]
+        print(_fmt_table(["NAME", "VER", "SHA256-PREFIX", "UPDATED"], rows))
+        return 0
+
+    if action == "delete":
+        deleted = store.delete_secret(str(args.name))
+        if getattr(args, "json", False):
+            print(json.dumps({"deleted": deleted, "name": args.name}, indent=2))
+        else:
+            print(f"{'Deleted' if deleted else 'Not found'}: {args.name}")
+        return 0 if deleted else 1
+
+    if action in {"set", "rotate"}:
+        val_env = str(getattr(args, "value_env", "") or "").strip()
+        if val_env:
+            if val_env not in os.environ:
+                print(f"Error: environment variable '{val_env}' is not set.", file=sys.stderr)
+                return 2
+            secret_val = os.environ[val_env]
+        elif getattr(args, "value_stdin", False):
+            secret_val = sys.stdin.read().rstrip("\r\n")
+        else:
+            secret_val = getpass.getpass(f"Enter value for secret://{args.name}: ")
+        if not secret_val:
+            print("Error: secret value cannot be empty.", file=sys.stderr)
+            return 2
+        if action == "set":
+            meta = store.set_secret(str(args.name), secret_val)
+            if getattr(args, "json", False):
+                print(json.dumps(meta, indent=2))
+            else:
+                print(f"Stored secret://{meta['name']} (version={meta['version']}, sha256={meta['sha256_prefix']}...).")
+            return 0
+        # action == "rotate"
+        cfg_path = resolve_config_path(args.config).resolve()
+        ctrl = MasterController(load_config(cfg_path)) if cfg_path.is_file() else None
+        apps_state = ctrl.apps.load_apps_state(config_path=cfg_path, strict=False) if ctrl is not None else {}
+        res = store.rotate_secret(str(args.name), secret_val, controller=ctrl, apps_state=apps_state)
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Rotated secret://{args.name} (affected_apps={len(res.get('affected_apps') or [])}).")
+        return 0
+
+    print(f"Unknown secrets action: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_cron(args: argparse.Namespace) -> int:
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "cron_action", None) or "list"
+    if action == "add":
+        job = ctrl.cron.add_job(
+            job_id=str(args.id),
+            schedule=str(args.schedule),
+            kind=str(args.kind),
+            command=str(getattr(args, "command", "") or ""),
+            builtin=str(getattr(args, "builtin", "") or ""),
+            allow_arbitrary_command=True,
+            source="cli",
+        )
+        out = {"ok": True, "job": job.to_dict()}
+        print(json.dumps(out, indent=2) if getattr(args, "json", False) else f"Added cron job '{job.job_id}' ({job.schedule}).")
+        return 0
+    if action == "remove":
+        removed = ctrl.cron.remove_job(str(args.id))
+        print(json.dumps({"removed": removed, "job_id": args.id}, indent=2) if getattr(args, "json", False) else f"{'Removed' if removed else 'Not found'}: {args.id}")
+        return 0 if removed else 1
+    if action in {"pause", "resume"}:
+        job_d = ctrl.cron.set_job_paused(str(args.id), action == "pause", allow_command_jobs=True)
+        print(json.dumps({"ok": True, "job": job_d}, indent=2) if getattr(args, "json", False) else f"{'Paused' if action == 'pause' else 'Resumed'} cron job '{args.id}'.")
+        return 0
+    if action in {"enable", "disable"}:
+        ctrl.cron.set_enabled(action == "enable")
+        cfg.cron_enabled = action == "enable"
+        save_config(cfg, cfg_path)
+    st = ctrl.cron.status()
+    if getattr(args, "json", False):
+        print(json.dumps(st, indent=2))
+    else:
+        print(f"Cluster Cron: enabled={st.get('enabled')} jobs={len(st.get('jobs') or [])}")
+        for j in st.get("jobs") or []:
+            print(f"  {j.get('job_id')}: [{j.get('schedule')}] kind={j.get('kind')} paused={j.get('paused')}")
+    return 0
+
+
+def _cmd_master(args: argparse.Namespace) -> int:
+    from .master_standby import StandbyConfig, init_standby_key, load_standby_key, promote_standby, standby_status, sync_to_standby
+
+    action = getattr(args, "master_action", None) or "standby"
+    if action == "promote":
+        key_bytes = load_standby_key(Path(args.key_file))
+        switch_wifi = not bool(getattr(args, "keep_usb", False))
+        res = promote_standby(
+            Path(args.bundle),
+            Path(args.target_config_dir),
+            key_bytes=key_bytes,
+            ca_dir=(Path(args.ca_dir) if getattr(args, "ca_dir", "") else None),
+            switch_to_wifi=switch_wifi,
+            standby_ip=str(getattr(args, "standby_ip", "") or ""),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Promoted Standby Master -> {args.target_config_dir} (switch_to_wifi={switch_wifi}).")
+            for w in res.get("warnings") or []:
+                print(f"  WARN: {w}", file=sys.stderr)
+        return 0
+
+    sb_action = getattr(args, "standby_action", None) or "status"
+    if sb_action == "init":
+        res = init_standby_key(Path(args.key_file))
+        print(json.dumps(res, indent=2) if getattr(args, "json", False) else f"Created 0600 pre-shared standby key at {res['keyfile_path']}. Copy out-of-band to Standby.")
+        return 0
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    sb_cfg = StandbyConfig.from_dict(dict(getattr(cfg, "standby", {}) or {}))
+    if sb_action == "sync":
+        kp = Path(getattr(args, "key_file", "") or sb_cfg.keyfile_path)
+        key_bytes = load_standby_key(kp)
+        res = sync_to_standby(ctrl, sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes)
+        print(json.dumps(res, indent=2) if getattr(args, "json", False) else f"Standby sync: {'OK' if res.get('ok') else res.get('error', 'FAILED')}")
+        return 0 if res.get("ok") else 1
+    st = standby_status(sb_cfg)
+    print(json.dumps(st, indent=2) if getattr(args, "json", False) else f"Standby Master: enabled={st.get('enabled')} host={st.get('standby_host') or '-'}")
+    return 0
+
+
+def _cmd_chaos(args: argparse.Namespace) -> int:
+    from .chaos import run_chaos_suite
+
+    selected: list[str] = []
+    if getattr(args, "drop_usb", False):
+        selected.append("drop_usb")
+    if getattr(args, "kill_mid_move", False):
+        selected.append("kill_mid_move")
+    if getattr(args, "spike_temp", None) is not None:
+        selected.append("spike_temp")
+    if getattr(args, "corrupt_vault", False):
+        selected.append("corrupt_vault")
+    if getattr(args, "allow_from", False):
+        selected.append("allow_from")
+    if getattr(args, "all", False) or not selected:
+        selected = None  # type: ignore[assignment]
+    spike_c = float(args.spike_temp) if getattr(args, "spike_temp", None) is not None else 48.0
+    rep = run_chaos_suite(scenarios=selected, spike_temp_c=spike_c)
+    if getattr(args, "json", False):
+        print(json.dumps(rep, indent=2))
+    else:
+        print(f"Chaos Harness: {'PASS' if rep.get('ok') else 'FAILED'} ({rep.get('passed', 0)}/{rep.get('total', 0)})")
+        for sc in rep.get("results") or []:
+            print(f"  [{'OK' if sc.get('ok') else 'FAIL'}] {sc.get('scenario')}: {sc.get('detail', '')}")
+    return 0 if rep.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="phonecluster",
@@ -5255,6 +5499,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing_caddy.add_argument("--ca-dir", default="", help="Optional CA directory override")
     p_ing_caddy.add_argument("-o", "--output", default="", help="Write Caddyfile to path instead of stdout")
     p_ing_caddy.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ing_dns = ing_sub.add_parser("dns-rewrites", help="Export AdGuard Home .home.arpa DNS rewrites and opt-in Avahi .local commands")
+    p_ing_dns.add_argument("--master-ip", default="", help="Override Master LAN IP")
+    p_ing_dns.add_argument("--json", action="store_true", help="Output raw JSON")
+    ing_sub.add_parser("portless-docs", help="Print optional nftables/sysctl instructions for portless HTTPS (443 -> 9443)")
+    p_ing_hadd = ing_sub.add_parser("hostname-add", help="Register a friendly HTTPS hostname route (default port 9443)")
+    p_ing_hadd.add_argument("app", help="App profile name")
+    p_ing_hadd.add_argument("target", help="Cluster target as <node_id>:<target_port>")
+    p_ing_hadd.add_argument("--hostname", default="", help="Friendly hostname (default: <app>.<cluster_domain>)")
+    p_ing_hadd.add_argument("--require-cluster-login", action="store_true", help="Enable isolated host-only forward-auth gate (browser UIs only)")
+    p_ing_hadd.add_argument("--allow-from", action="append", default=None, metavar="IP|CIDR", help="Optional source IP/CIDR allowlist")
+    p_ing_hadd.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ing_hrm = ing_sub.add_parser("hostname-rm", help="Unregister a friendly HTTPS hostname route")
+    p_ing_hrm.add_argument("hostname", help="Hostname to remove")
+    p_ing_hrm.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ing_hl = ing_sub.add_parser("hostname-list", help="List registered friendly HTTPS hostname routes")
+    p_ing_hl.add_argument("--json", action="store_true", help="Output raw JSON")
     p_ing.set_defaults(func=_cmd_ingress)
 
     # storage-audit (Master MicroSD Wear Guard & tmpfs / Log Cap Audit)
@@ -5643,6 +5903,82 @@ def build_parser() -> argparse.ArgumentParser:
     p_sen_sp.add_argument("--kind", choices=["camera", "imu", "oled"], required=True, help="Sensor bridge kind")
     p_sen_sp.add_argument("--json", action="store_true")
     p_sen.set_defaults(func=_cmd_sensors)
+
+    # Wave 2 Resilience: Secrets Store, Thermal-Aware Cron, Warm Standby Master & Chaos Harness
+    p_sec = sub.add_parser("secrets", help="Manage encrypted secret://<name> app credentials (PCENC1 vault)")
+    sec_sub = p_sec.add_subparsers(dest="secrets_action")
+    p_sec_l = sec_sub.add_parser("list", help="List secret metadata (never prints plaintext values)")
+    p_sec_l.add_argument("--state-dir", default="")
+    p_sec_l.add_argument("--key-file", default="")
+    p_sec_l.add_argument("--json", action="store_true")
+    for s_act, s_help in (("set", "Store an encrypted secret (reads from --value-env, --value-stdin, or prompt)"), ("rotate", "Rotate a secret and recreate affected Tier 3 containers")):
+        p_sa_cmd = sec_sub.add_parser(s_act, help=s_help)
+        p_sa_cmd.add_argument("name", help="Secret name (referenced as secret://<name>)")
+        p_sa_cmd.add_argument("--value-env", default="", help="Read secret value from this environment variable")
+        p_sa_cmd.add_argument("--value-stdin", action="store_true", help="Read secret value from stdin")
+        p_sa_cmd.add_argument("--state-dir", default="")
+        p_sa_cmd.add_argument("--key-file", default="")
+        p_sa_cmd.add_argument("--json", action="store_true")
+    p_sec_d = sec_sub.add_parser("delete", help="Delete an encrypted secret")
+    p_sec_d.add_argument("name", help="Secret name")
+    p_sec_d.add_argument("--state-dir", default="")
+    p_sec_d.add_argument("--key-file", default="")
+    p_sec_d.add_argument("--json", action="store_true")
+    p_sec.set_defaults(func=_cmd_secrets)
+
+    p_cr = sub.add_parser("cron", help="Manage cluster-wide thermal-aware cron jobs (dispatches to coolest node)")
+    cr_sub = p_cr.add_subparsers(dest="cron_action")
+    p_cr_l = cr_sub.add_parser("list", help="List scheduled cluster cron jobs")
+    p_cr_l.add_argument("--json", action="store_true")
+    p_cr_a = cr_sub.add_parser("add", help="Add a cron job (arbitrary shell commands are CLI-only)")
+    p_cr_a.add_argument("id", help="Unique job ID")
+    p_cr_a.add_argument("schedule", help="5-field cron schedule (e.g. '0 3 * * *')")
+    p_cr_a.add_argument("--kind", choices=["builtin", "command"], default="builtin")
+    p_cr_a.add_argument("--builtin", default="", help="Built-in maintenance job name")
+    p_cr_a.add_argument("--command", default="", help="Shell command (CLI-only)")
+    p_cr_a.add_argument("--json", action="store_true")
+    for cr_act in ("remove", "pause", "resume"):
+        p_cr_m = cr_sub.add_parser(cr_act, help=f"{cr_act.title()} a cluster cron job")
+        p_cr_m.add_argument("id", help="Job ID")
+        p_cr_m.add_argument("--json", action="store_true")
+    for cr_tog in ("enable", "disable"):
+        p_cr_t = cr_sub.add_parser(cr_tog, help=f"{cr_tog.title()} cluster cron scheduler")
+        p_cr_t.add_argument("--json", action="store_true")
+    p_cr.set_defaults(func=_cmd_cron)
+
+    p_ms = sub.add_parser("master", help="Master Warm Standby sync and explicit operator promotion")
+    ms_sub = p_ms.add_subparsers(dest="master_action")
+    p_ms_sb = ms_sub.add_parser("standby", help="Initialize key, sync encrypted snapshots, or check standby status")
+    sb_sub = p_ms_sb.add_subparsers(dest="standby_action")
+    p_sb_init = sb_sub.add_parser("init", help="Generate a 0600 pre-shared standby vault keyfile")
+    p_sb_init.add_argument("--key-file", required=True, help="Output path for 0600 keyfile (outside git repo)")
+    p_sb_init.add_argument("--json", action="store_true")
+    p_sb_sync = sb_sub.add_parser("sync", help="Push HMAC-verified encrypted Master snapshot to passive Standby")
+    p_sb_sync.add_argument("--key-file", default="", help="Pre-shared keyfile path")
+    p_sb_sync.add_argument("--json", action="store_true")
+    p_sb_st = sb_sub.add_parser("status", help="Show Master Warm Standby configuration & status")
+    p_sb_st.add_argument("--json", action="store_true")
+    p_ms_pr = ms_sub.add_parser("promote", help="Explicitly promote passive Standby snapshot to active Master")
+    p_ms_pr.add_argument("--bundle", required=True, help="Path to standby-latest.pcenc bundle")
+    p_ms_pr.add_argument("--key-file", required=True, help="Path to pre-shared 0600 standby keyfile")
+    p_ms_pr.add_argument("--target-config-dir", required=True, help="Destination config directory")
+    p_ms_pr.add_argument("--ca-dir", default="", help="Optional Local CA restore directory")
+    p_ms_pr.add_argument("--standby-ip", default="", help="Standby Master IP for allowlist audit")
+    pr_grp = p_ms_pr.add_mutually_exclusive_group()
+    pr_grp.add_argument("--switch-to-wifi", action="store_true", help="Route workers via wifi_host (default)")
+    pr_grp.add_argument("--keep-usb", action="store_true", help="Keep USB /30 hosts instead of switching to Wi-Fi")
+    p_ms_pr.add_argument("--json", action="store_true")
+    p_ms.set_defaults(func=_cmd_master)
+
+    p_ch = sub.add_parser("chaos", help="Run local offline chaos/failure-injection regression harness")
+    p_ch.add_argument("--drop-usb", action="store_true", help="Test Dual-Plane USB drop -> Wi-Fi failover")
+    p_ch.add_argument("--kill-mid-move", action="store_true", help="Test two-step app move interruption recovery")
+    p_ch.add_argument("--spike-temp", type=float, default=None, help="Test thermal gate spike at given Celsius (e.g. 48)")
+    p_ch.add_argument("--corrupt-vault", action="store_true", help="Test PCENC1 HMAC corruption rejection")
+    p_ch.add_argument("--allow-from", action="store_true", help="Test allow_from + ::ffff: IPv6 canonicalization")
+    p_ch.add_argument("--all", action="store_true", help="Run all local chaos scenarios")
+    p_ch.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_ch.set_defaults(func=_cmd_chaos)
 
     return parser
 

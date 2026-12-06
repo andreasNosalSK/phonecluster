@@ -27,7 +27,7 @@ from .config import validate_app_name
 
 LOG = logging.getLogger("phonecluster.scaffold")
 
-RESERVED_CORE_PORTS: frozenset[int] = frozenset({8080, 8765, 8766, 8767, 8888})
+RESERVED_CORE_PORTS: frozenset[int] = frozenset({8080, 8765, 8766, 8767, 8888, 9443})
 
 
 def _resolve_apps_dir(apps_dir: Path | str | None) -> Path:

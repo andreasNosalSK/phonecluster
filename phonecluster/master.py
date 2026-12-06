@@ -16,6 +16,7 @@ import urllib.error
 import uuid
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any, Callable
 
 from .alerts import AlertManager
@@ -23,9 +24,11 @@ from .apps import AppManager
 from .appsecrets import app_tokens_env, mqtt_client_env
 from .battery_guard import BatteryHealthGuard
 from .charge_loop import ChargeLoopController
+from .cluster_cron import ClusterCronScheduler
 from .log_stream import ClusterLogStream
 from .phone_sensors import PhoneSensorManager
 from .power import PowerTracker
+from .secrets_store import EncryptedSecretsStore, reconcile_secret_hydration
 from .ups_guard import ClusterUpsGuard
 from .wan_failover import WanFailoverController
 from .auth import (
@@ -419,6 +422,11 @@ class MasterController:
         )
         self.wan_failover = WanFailoverController(self)
         self.phone_sensors = PhoneSensorManager(self)
+        self.secrets_store = EncryptedSecretsStore(Path.home() / ".phonecluster")
+        self.cron = ClusterCronScheduler(
+            self,
+            config_dir=(config._source[0].parent if getattr(config, "_source", None) else None),
+        )
         self._battery_save_config_fn: Callable[[], None] | None = None
         self._battery_ingress_manager: Any | None = None
         self._node_online_state: dict[str, bool] = {}
@@ -1746,6 +1754,19 @@ class MasterController:
                 self.wan_failover.tick(snapshots=snapshots)
         except Exception as exc:
             LOG.warning("WAN failover tick error: %s", exc)
+        try:
+            if any(
+                snap.online and isinstance(snap.health, dict) and snap.health.get("needs_secret_hydration")
+                for snap in snapshots
+            ):
+                reconcile_secret_hydration(self, snapshots, self.secrets_store)
+        except Exception as exc:
+            LOG.warning("Secret hydration reconciler error: %s", exc)
+        try:
+            if bool(getattr(self.config, "cron_enabled", False)) or bool(self.cron.status().get("enabled")):
+                self.cron.tick(snapshots)
+        except Exception as exc:
+            LOG.warning("Cluster cron tick error: %s", exc)
         for snap in snapshots:
             nid = snap.node.id
             prev_on = self._node_online_state.get(nid)

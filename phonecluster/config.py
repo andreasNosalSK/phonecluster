@@ -1448,6 +1448,11 @@ class ClusterConfig:
     charge_loop: dict[str, Any] = field(default_factory=dict)
     wan_failover: dict[str, Any] = field(default_factory=dict)
     power_monitor: dict[str, Any] = field(default_factory=dict)
+    hostname_https_port: int = 9443
+    cluster_domain: str = "home.arpa"
+    hostname_routes: list[dict[str, Any]] = field(default_factory=list)
+    standby: dict[str, Any] = field(default_factory=dict)
+    cron_enabled: bool = False
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1504,6 +1509,18 @@ class ClusterConfig:
             raise ValueError("health_timeout_sec must be a finite number > 0")
         if not (0 <= dash_port <= 65535):
             raise ValueError("dashboard_port must be between 0 and 65535")
+        hostname_https_port = _parse_int_field(data.get("hostname_https_port"), 9443, "hostname_https_port")
+        if hostname_https_port != 0 and (not (1024 <= hostname_https_port <= 65535) or hostname_https_port == 8443):
+            raise ValueError("hostname_https_port must be 0 or an unprivileged port 1024..65535 (excluding 8443)")
+        raw_domain = str(data.get("cluster_domain") or "home.arpa").strip().lower().rstrip(".")
+        if not raw_domain or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,126}[a-z0-9])?", raw_domain):
+            raise ValueError(f"Invalid cluster_domain: {raw_domain!r}")
+        raw_hroutes = data.get("hostname_routes")
+        hostname_routes: list[dict[str, Any]] = []
+        if isinstance(raw_hroutes, list):
+            for item in raw_hroutes[:64]:
+                if isinstance(item, dict):
+                    hostname_routes.append(dict(item))
         return cls(
             cluster_name=str(data.get("cluster_name") or "phonecluster"),
             auth_token=token,
@@ -1526,6 +1543,11 @@ class ClusterConfig:
             charge_loop=dict(data.get("charge_loop")) if isinstance(data.get("charge_loop"), dict) else {},
             wan_failover=dict(data.get("wan_failover")) if isinstance(data.get("wan_failover"), dict) else {},
             power_monitor=dict(data.get("power_monitor")) if isinstance(data.get("power_monitor"), dict) else {},
+            hostname_https_port=hostname_https_port,
+            cluster_domain=raw_domain,
+            hostname_routes=hostname_routes,
+            standby=dict(data.get("standby")) if isinstance(data.get("standby"), dict) else {},
+            cron_enabled=bool(data.get("cron_enabled", False)),
         )
 
     def to_dict(self) -> dict[str, Any]:

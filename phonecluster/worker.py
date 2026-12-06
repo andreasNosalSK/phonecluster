@@ -214,9 +214,11 @@ class WorkerState:
             chroot_path=self.chroot_path,
             load_persisted=bool(self.load_persisted_supervisor or self.supervisor_dir is not None),
         )
+        from .platform_detect import detect_platform_info
         from .ups_guard import UpsGuardConfig, WorkerAutonomousPowerGuard
 
         self.autonomous_power_guard = WorkerAutonomousPowerGuard(UpsGuardConfig())
+        self._platform_info = detect_platform_info()
         self._code_version = ""
         self._code_sha = ""
         ver_file = self.supervisor.state_dir / "worker_code_version.json"
@@ -2452,6 +2454,15 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             health["service_features"] = list(SERVICE_FEATURES)
             health["code_version"] = self.server.state._code_version
             health["code_sha"] = self.server.state._code_sha
+            plat = getattr(self.server.state, "_platform_info", None)
+            if isinstance(plat, dict):
+                health["platform"] = dict(plat)
+                health["arch_normalized"] = str(plat.get("arch") or "unknown")
+            from .secrets_store import collect_worker_needs_secret_hydration
+
+            health["needs_secret_hydration"] = collect_worker_needs_secret_hydration(
+                self.server.state.supervisor.list_services()
+            )
             self._send_json(HTTPStatus.OK, health)
         elif path == "/jobs":
             self._send_json(HTTPStatus.OK, self.server.state.list_jobs())
@@ -2529,6 +2540,18 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "A deployment ID is required"})
                 return
             status, body = self.server.state.supervisor.service_action(svc_name, payload)
+            self._send_json(status, body)
+        elif path.startswith("/services/") and path.endswith("/hydrate-secrets"):
+            svc_name = path[len("/services/"): -len("/hydrate-secrets")]
+            raw_env = payload.get("env") if isinstance(payload, dict) else None
+            if not isinstance(raw_env, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing 'env' dict for secret hydration"})
+                return
+            status, body = self.server.state.supervisor.hydrate_service_secrets(
+                svc_name,
+                raw_env,
+                recreate=bool(payload.get("recreate", True)),
+            )
             self._send_json(status, body)
         elif path == "/config/thermal":
             status, body = self.server.state.supervisor.apply_thermal_config(payload)
