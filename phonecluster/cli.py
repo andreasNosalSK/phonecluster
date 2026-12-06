@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .allowfrom import format_allow_from, parse_allow_from_args
 from .apps import MAX_PROFILE_BYTES
 from .appsecrets import app_tokens_env, mqtt_client_env
 from .bundled import bundled_script
@@ -239,6 +240,38 @@ def _fmt_table(headers: list[str], rows: list[list[str]]) -> str:
     for row in rows:
         out.append(sep.join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
     return "\n".join(out)
+
+
+def _fmt_service_allow_from(svc: dict[str, Any]) -> str:
+    """`pc apps ps` cell: who may connect to the service's ports (`any` when unrestricted)."""
+    ports = [p for p in (svc.get("ports") or []) if isinstance(p, dict)]
+    if not ports:
+        return "-"
+    lists = {
+        f"{p.get('proto', 'tcp')}:{p.get('expose') or p.get('internal')}": format_allow_from(p.get("allow_from"))
+        for p in ports
+    }
+    relay = " +Master relay" if svc.get("ingress_relay_from") else ""
+    distinct = set(lists.values())
+    if len(distinct) == 1:
+        only = distinct.pop()
+        return only + (relay if only != "any" else "")
+    return "; ".join(f"{k}={v}" for k, v in lists.items()) + relay
+
+
+def _fmt_guard_lines(guards: Any) -> list[str]:
+    """Deploy output lines for the allow_from guards a worker confirmed."""
+    lines: list[str] = []
+    for g in guards or []:
+        if not isinstance(g, dict):
+            continue
+        relay = f" + Master relay {format_allow_from(g.get('relay_from'))}" if g.get("relay_from") else ""
+        state = "guarded" if g.get("listening") else "guard NOT listening"
+        lines.append(
+            f"{str(g.get('proto', 'tcp')).upper()} :{g.get('port')} {state}: only from "
+            f"{format_allow_from(g.get('allow_from'))}{relay} (container on 127.0.0.1:{g.get('loopback_port')})"
+        )
+    return lines
 
 
 def _render_status_once(ctrl: MasterController, as_json: bool) -> None:
@@ -2944,14 +2977,16 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 str(s.get("restarts", 0)),
                 f"{int(s.get('uptime_sec', 0))}s",
                 ports_s,
+                _fmt_service_allow_from(s),
                 "yes" if s.get("thermal_pausable") else "no",
             ])
-        print(_fmt_table(["SERVICE", "NODE", "ADAPTER", "STATUS", "RESTARTS", "UPTIME", "PORTS", "TH-PAUSE"], rows))
+        print(_fmt_table(["SERVICE", "NODE", "ADAPTER", "STATUS", "RESTARTS", "UPTIME", "PORTS", "ALLOW FROM", "TH-PAUSE"], rows))
         return 0
 
     if action == "deploy":
         try:
             env_map = _parse_kv_env_list(args.env)
+            allow_from = parse_allow_from_args(getattr(args, "allow_from", None))
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -2962,6 +2997,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 target_node=args.node or None,
                 target_tier=args.tier,
                 env_overrides=env_map,
+                allow_from=allow_from,
                 expose=not args.no_expose,
                 ingress_manager=ingress_mgr,
                 save_config_fn=lambda: save_config(ctrl.config, cfg_path),
@@ -2978,6 +3014,10 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             for sr in res.get("services") or []:
                 st = "OK" if sr.get("ok") else f"FAIL: {sr.get('error')}"
                 print(f"  [{sr.get('name')}] -> {sr.get('node_id', '?')} ({sr.get('adapter', '-')}) : {st}")
+                for line in _fmt_guard_lines(sr.get("port_guards")):
+                    print(f"    {line}")
+                for w in sr.get("warnings") or []:
+                    print(f"    WARN: {w}", file=sys.stderr)
             if any(sr.get("generated_secrets") for sr in res.get("services") or []):
                 print(f"  Generated logins: run `pc apps credentials {res.get('name')}` to show them.")
             return 0 if res.get("ok") else 1
@@ -2985,10 +3025,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print(f"Deploy failed for '{args.name}': {res.get('error')}", file=sys.stderr)
             return 1
         print(f"Deployed '{res['name']}' on {res['node_id']} via {res['adapter']} ({res.get('placement_reason', '')}).")
+        for line in _fmt_guard_lines(res.get("port_guards")):
+            print(f"  {line}")
         for rt in res.get("ingress_routes") or []:
+            allow_txt = f", only from {format_allow_from(rt.get('allow_from'))}" if rt.get("allow_from") else ""
             print(
                 f"  Ingress saved: {str(rt['proto']).upper()} :{rt['listen_port']} -> "
-                f"{rt['target_node']}:{rt['target_port']} (active in `pc dashboard` or `pc ingress serve`)"
+                f"{rt['target_node']}:{rt['target_port']}{allow_txt} (active in `pc dashboard` or `pc ingress serve`)"
             )
         for w in res.get("warnings") or []:
             print(f"  WARN: {w}", file=sys.stderr)
@@ -3511,6 +3554,7 @@ def _cmd_expose(args: argparse.Namespace) -> int:
     node_id, port_str = raw_target.rsplit(":", 1)
     try:
         target_port = int(port_str)
+        allow_from = parse_allow_from_args(getattr(args, "allow_from", None)) or []
         route = IngressRouteConfig.from_dict(
             {
                 "listen_port": int(args.listen_port),
@@ -3524,6 +3568,7 @@ def _cmd_expose(args: argparse.Namespace) -> int:
                 "idle_timeout_sec": float(args.idle_timeout),
                 "enabled": True,
                 "tls": bool(getattr(args, "tls", False)),
+                "allow_from": allow_from,
             }
         )
     except (ValueError, TypeError) as exc:
@@ -3546,7 +3591,8 @@ def _cmd_expose(args: argparse.Namespace) -> int:
         return 0
     print(
         f"Exposed {str(info['proto']).upper()} {info['bind_host']}:{info['listen_port']} -> "
-        f"{info['target_node']} ({info['target_host']}:{info['target_port']})"
+        f"{info['target_node']} ({info['target_host']}:{info['target_port']}), "
+        f"allowed sources: {format_allow_from(info.get('allow_from'))}"
     )
     if args.serve:
         print("Master Ingress listener running in foreground. Press Ctrl+C to stop.")
@@ -3668,8 +3714,9 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
             for r in routes:
                 st = "ACTIVE" if r.get("running") else f"ERR ({r.get('last_error') or 'stopped'})"
                 tls_lbl = " [TLS]" if r.get("tls") else ""
+                allow_lbl = f" [only {format_allow_from(r.get('allow_from'))}]" if r.get("allow_from") else ""
                 print(
-                    f"  {str(r['proto']).upper():3s} {r['bind_host']}:{r['listen_port']}{tls_lbl} -> "
+                    f"  {str(r['proto']).upper():3s} {r['bind_host']}:{r['listen_port']}{tls_lbl}{allow_lbl} -> "
                     f"{r['target_node']} ({r['target_host']}:{r['target_port']}) [{st}]"
                 )
         print("Master Dynamic TCP/UDP Ingress Router running. Press Ctrl+C to stop.")
@@ -3696,12 +3743,14 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
             "TLS" if r.get("tls") else "plain",
             f"{r['target_node']} ({r['target_host'] or '?'}:{r['target_port']})",
             r["app_name"] or "-",
+            format_allow_from(r.get("allow_from"))
+            + (f" (denied {r['denied_connections']})" if r.get("denied_connections") else ""),
             f"conn={r['max_connections']} sess={r['max_sessions']} idle={r['idle_timeout_sec']}s",
             "ON" if r["enabled"] else "OFF",
         ]
         for r in routes
     ]
-    print(_fmt_table(["PROTO", "MASTER LISTEN", "TLS", "CLUSTER TARGET", "APP", "LIMITS", "ENABLED"], rows))
+    print(_fmt_table(["PROTO", "MASTER LISTEN", "TLS", "CLUSTER TARGET", "APP", "ALLOW FROM", "LIMITS", "ENABLED"], rows))
     return 0
 
 
@@ -4692,6 +4741,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_dep.add_argument("--tier", type=int, choices=[1, 2, 3], default=None, help="Optional target tier override")
     p_apps_dep.add_argument("--env", action="append", default=[], help="Environment override KEY=VALUE (repeatable)")
     p_apps_dep.add_argument("--no-expose", action="store_true", help="Skip auto-registering Master Ingress ports")
+    p_apps_dep.add_argument(
+        "--allow-from",
+        action="append",
+        default=None,
+        metavar="IP|CIDR",
+        help=(
+            "Only these hosts may connect to the app's ports, e.g. 192.168.1.20 or 192.168.1.0/24 "
+            "(repeatable or comma-separated; replaces allow_from in the profile). Enforced on Tier 3 "
+            "(Docker) and on the Master ingress routes; other tiers are refused"
+        ),
+    )
     p_apps_dep.add_argument("--json", action="store_true", help="Output raw JSON")
     for act_name, act_help in (
         ("start", "Start a deployed supervised service"),
@@ -4796,6 +4856,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--bind", default="0.0.0.0", help="Master bind address (default: 0.0.0.0)")
     p_exp.add_argument("--app", default="", help="Optional app name label")
     p_exp.add_argument("--tls", action="store_true", help="Enable Master-side TLS termination for this TCP route using the Local Cluster CA")
+    p_exp.add_argument(
+        "--allow-from",
+        action="append",
+        default=None,
+        metavar="IP|CIDR",
+        help="Only these source hosts may use the route (repeatable or comma-separated); others are dropped on connect",
+    )
     p_exp.add_argument("--max-conn", type=int, default=128, help="Max concurrent TCP connections (default: 128)")
     p_exp.add_argument("--max-sessions", type=int, default=256, help="Max concurrent UDP sessions (default: 256)")
     p_exp.add_argument("--idle-timeout", type=float, default=60.0, help="Idle timeout in seconds (default: 60)")

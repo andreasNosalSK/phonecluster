@@ -23,6 +23,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -33,15 +34,27 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .allowfrom import merge_allow_from, validate_allow_from
 from .config import (
     ENV_KEY_RE,
     validate_app_name,
     validate_chroot_path,
+    validate_node_id,
     validate_thermal_policy,
 )
 from .telemetry import detect_os_environment, find_executable, is_ubuntu_touch_os
 
 LOG = logging.getLogger("phonecluster.supervisor")
+
+# Capabilities this worker's supervisor advertises in GET /health (`service_features`). The Master
+# only places a deploy that needs one on workers that list it.
+SERVICE_FEATURES: tuple[str, ...] = ("port_allow_from",)
+# Guarded ports (allow_from) cut idle TCP connections only after an hour, so they behave like a
+# plain published port for long-lived clients; UDP sessions without traffic expire sooner.
+GUARD_TCP_IDLE_SEC = 3600.0
+GUARD_UDP_IDLE_SEC = 120.0
+GUARD_MAX_CONNECTIONS = 128
+GUARD_MAX_SESSIONS = 256
 
 DEFAULT_CHROOT_CANDIDATES: tuple[str, ...] = (
     "/data/local/linux/debian13",
@@ -404,7 +417,11 @@ def validate_docker_adapter(adapter: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_ports_spec(raw_ports: Any) -> list[dict[str, Any]]:
-    """Validate declarative service port list (`[{proto, internal, expose}]`)."""
+    """Validate declarative service port list (`[{proto, internal, expose, allow_from?}]`).
+
+    `allow_from` (optional) is a source allowlist of IPs / CIDRs, validated fail-closed; the key is
+    kept only when the list is non-empty. Only `tier3_docker` with bridge networking can enforce it.
+    """
     if raw_ports is None:
         return []
     if not isinstance(raw_ports, list) or len(raw_ports) > 16:
@@ -423,8 +440,44 @@ def validate_ports_spec(raw_ports: Any) -> list[dict[str, Any]]:
         if expose is not None:
             if isinstance(expose, bool) or not isinstance(expose, int) or not (1 <= expose <= 65535):
                 raise ValueError(f"Invalid expose port: {expose!r}")
-        out.append({"proto": proto, "internal": int(internal), "expose": int(expose) if expose is not None else None})
+        clean: dict[str, Any] = {"proto": proto, "internal": int(internal), "expose": int(expose) if expose is not None else None}
+        allow = validate_allow_from(item.get("allow_from"), field_name=f"ports[{proto}:{internal}].allow_from")
+        if allow:
+            clean["allow_from"] = allow
+        out.append(clean)
+    host_port_uses: dict[tuple[str, int], int] = {}
+    for p in out:
+        key = (p["proto"], int(p["expose"] or p["internal"]))
+        host_port_uses[key] = host_port_uses.get(key, 0) + 1
+    for p in out:
+        key = (p["proto"], int(p["expose"] or p["internal"]))
+        if p.get("allow_from") and host_port_uses[key] > 1:
+            raise ValueError(f"Port {key[0]}:{key[1]} is listed twice; allow_from needs one entry per published port")
     return out
+
+
+def ports_need_guard(ports: list[dict[str, Any]] | None) -> bool:
+    """True when any port carries a source allowlist (`allow_from`)."""
+    return any(isinstance(p, dict) and p.get("allow_from") for p in ports or [])
+
+
+def allow_from_unsupported_reason(adapter: str, adapter_cfg: Any) -> str:
+    """Why `adapter` cannot enforce `allow_from` (empty string when it can)."""
+    if adapter == "tier3_docker":
+        mode = str((adapter_cfg or {}).get("network_mode") or "bridge").strip().lower() if isinstance(adapter_cfg, dict) else "bridge"
+        if mode == "host":
+            return (
+                "allow_from cannot be enforced for a tier3_docker container with network_mode 'host': "
+                "the app opens its ports directly on the phone, so there is no published port to guard"
+            )
+        return ""
+    if adapter in {"tier2_debian", "tier1_termux"}:
+        return (
+            f"allow_from cannot be enforced by {adapter}: Tier 1 and Tier 2 run the app as a plain process "
+            "that opens its own ports, which PhoneCluster cannot firewall. Deploy it on a Tier 3 (Docker) "
+            "phone, or leave allow_from out"
+        )
+    return f"allow_from is not supported for adapter {adapter!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -853,6 +906,8 @@ class ManagedService:
     chroot_path: str = ""
     env: dict[str, str] = field(default_factory=dict)
     bootstrap_pending: bool = False
+    # Master addresses admitted on guarded ports that a Master ingress route relays (see allow_from).
+    ingress_relay_from: list[str] = field(default_factory=list)
 
     def to_persisted_dict(self) -> dict[str, Any]:
         return {
@@ -869,6 +924,7 @@ class ManagedService:
             "chroot_path": self.chroot_path,
             "env": self.env,
             "bootstrap_pending": self.bootstrap_pending,
+            "ingress_relay_from": self.ingress_relay_from,
         }
 
     def to_status_dict(self) -> dict[str, Any]:
@@ -889,7 +945,20 @@ class ManagedService:
             "max_cpus": self.max_cpus,
             "thermal_pausable": self.thermal_pausable,
             "last_error": self.last_error,
+            "ingress_relay_from": list(self.ingress_relay_from),
         }
+
+
+def _free_loopback_port(proto: str, avoid: set[int]) -> int:
+    """Pick a currently free 127.0.0.1 port for a container's private (loopback-only) publish."""
+    kind = socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, kind) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
+        if port not in avoid:
+            return port
+    raise OSError("could not find a free loopback port for the guarded container port")
 
 
 class ServiceSupervisor:
@@ -927,6 +996,10 @@ class ServiceSupervisor:
         self._stop_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        # allow_from guards: per service, the stdlib proxies that own the public port of each
+        # guarded container port (the container itself is published on 127.0.0.1 only).
+        self._guards: dict[str, list[tuple[dict[str, Any], Any]]] = {}
+        self._guard_caveats: dict[str, list[str]] = {}
         self._monitor_stop = threading.Event()
         self._monitor_thread: threading.Thread | None = None
 
@@ -1027,9 +1100,12 @@ class ServiceSupervisor:
                     chroot_path=str(item.get("chroot_path") or ""),
                     env=validate_env_map(item.get("env")),
                     bootstrap_pending=bool(item.get("bootstrap_pending", False)),
+                    ingress_relay_from=validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from"),
                 )
                 self._services[name] = svc
-            except (ValueError, TypeError):
+            except (ValueError, TypeError) as exc:
+                # Fail closed: a record whose ports or allowlist no longer validate is never started.
+                LOG.warning("Skipping persisted service %r: %s", item.get("name"), exc)
                 continue
 
     def _load_persisted_thermal(self) -> None:
@@ -1113,12 +1189,19 @@ class ServiceSupervisor:
                 LOG.warning("Autostart failed for service '%s': %s", name, exc)
 
     def stop(self) -> None:
-        """Stop monitor thread and gracefully stop locally supervised process threads (Docker containers keep running)."""
+        """Stop monitor thread and gracefully stop locally supervised process threads (Docker containers keep running).
+
+        allow_from guards stop with the worker. Their containers keep running but stay reachable
+        only on 127.0.0.1 until the next start recreates the container and its guard.
+        """
         self._monitor_stop.set()
         with self._lock:
             names = [s.name for s in self._services.values() if s.adapter != "tier3_docker"]
+            guarded = list(self._guards.keys())
         for name in names:
             self._stop_local_supervisor_thread(name)
+        for name in guarded:
+            self._stop_port_guards(name)
 
     def _monitor_loop(self) -> None:
         while not self._monitor_stop.is_set():
@@ -1184,6 +1267,7 @@ class ServiceSupervisor:
                 if not self._docker_action(name, "stop"):
                     LOG.warning("Thermal pause failed stopping Docker container '%s'; will retry", name)
                     return False
+                self._stop_port_guards(name)
             else:
                 self._stop_local_supervisor_thread(name)
             with self._lock:
@@ -1235,8 +1319,28 @@ class ServiceSupervisor:
             with self._lock:
                 svc = self._services.get(name)
                 if svc is not None:
-                    out.append(svc.to_status_dict())
+                    out.append(self._status_with_guards(svc))
         return out
+
+    def _status_with_guards(self, svc: ManagedService) -> dict[str, Any]:
+        """`svc.to_status_dict()` plus the live state of its allow_from guards; caller holds `_lock`."""
+        rec = svc.to_status_dict()
+        guards = self._guards.get(svc.name)
+        if guards:
+            rows: list[dict[str, Any]] = []
+            for info, proxy in guards:
+                st = proxy.stats()
+                rows.append({
+                    **info,
+                    "listening": bool(st.get("running")),
+                    "denied_connections": int(st.get("denied_connections") or 0),
+                    "last_denied_from": str(st.get("last_denied_from") or ""),
+                    "active_connections": int(st.get("active_connections") or 0) + int(st.get("active_sessions") or 0),
+                })
+            rec["port_guards"] = rows
+            if self._guard_caveats.get(svc.name):
+                rec["guard_warnings"] = list(self._guard_caveats[svc.name])
+        return rec
 
     def deploy_service(self, payload: dict[str, Any], *, create_only: bool = False) -> tuple[int, dict[str, Any]]:
         """Validate manifest payload, bootstrap dependencies, persist, and start a supervised service."""
@@ -1254,6 +1358,11 @@ class ServiceSupervisor:
                 raise ValueError(f"Requested adapter '{adapter}' not available in manifest")
 
             ports = validate_ports_spec(payload.get("ports"))
+            relay_from = validate_allow_from(payload.get("ingress_relay_from"), field_name="ingress_relay_from")
+            if ports_need_guard(ports):
+                refusal = allow_from_unsupported_reason(adapter, adapters.get(adapter))
+                if refusal:
+                    raise ValueError(refusal)
             pdir = validate_relative_subpath(str(payload.get("persistent_dir") or name), field_name="persistent_dir")
             env_defaults = validate_env_map(payload.get("env_defaults"))
             env_overrides = validate_env_map(payload.get("env"))
@@ -1337,6 +1446,7 @@ class ServiceSupervisor:
             bootstrap_pending=create_only,
             chroot_path=chroot_path,
             env=merged_env,
+            ingress_relay_from=relay_from if ports_need_guard(ports) else [],
         )
 
         with self._service_op_lock(name):
@@ -1373,7 +1483,7 @@ class ServiceSupervisor:
                 if cur_svc is None:
                     return 409, {"error": f"Service '{name}' was removed concurrently during deploy"}
                 cur_svc.manifest.pop("_install_script_content", None)
-                rec = cur_svc.to_status_dict()
+                rec = self._status_with_guards(cur_svc)
             if not ok:
                 return 500, {"error": err or "service deploy failed", "service": rec}
             return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
@@ -1407,12 +1517,13 @@ class ServiceSupervisor:
                     svc.desired_state = "stopped"
                     svc.status = "stopped"
                     self._save_services_locked()
-                    return 200, {"ok": True, "action": action, "service": svc.to_status_dict()}
+                    return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
 
             if svc.bootstrap_pending and action in {"start", "restart"}:
                 ok, err = self._start_service_internal(clean_name, bootstrap=True)
                 if not ok:
-                    return 500, {"ok": False, "error": err, "service": svc.to_status_dict()}
+                    with self._lock:
+                        return 500, {"ok": False, "error": err, "service": self._status_with_guards(svc)}
                 with self._lock:
                     svc.bootstrap_pending = False
                     svc.desired_state = "stopped" if svc.status == "stopped" else "running"
@@ -1423,7 +1534,8 @@ class ServiceSupervisor:
                         svc.desired_state = "stopped"
                         return 507, {"error": f"Could not checkpoint first start: {exc}. Retry start on this worker"}
                     svc.manifest.pop("_install_script_content", None)
-                    return 200, {"ok": True, "action": action, "service": svc.to_status_dict()}
+                    # With the guard state, so the Master can confirm allow_from on a moved app.
+                    return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
 
             if action == "start":
                 with self._lock:
@@ -1432,7 +1544,7 @@ class ServiceSupervisor:
                     self._save_services_locked()
                 ok, err = self._start_service_internal(clean_name, bootstrap=False)
                 with self._lock:
-                    rec = svc.to_status_dict()
+                    rec = self._status_with_guards(svc)
                 return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
 
             if action == "restart":
@@ -1443,7 +1555,7 @@ class ServiceSupervisor:
                     self._save_services_locked()
                 ok, err = self._start_service_internal(clean_name, bootstrap=False)
                 with self._lock:
-                    rec = svc.to_status_dict()
+                    rec = self._status_with_guards(svc)
                 return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
 
             # action == "remove"
@@ -1459,6 +1571,8 @@ class ServiceSupervisor:
                 staged_id = svc.manifest.get("_deployment_id") if svc.bootstrap_pending else None
                 if not self._docker_action(clean_name, "rm", deployment_id=staged_id):
                     return 503, {"error": f"Docker could not confirm removal of pc-app-{clean_name}. Check Docker and retry"}
+                # The container is gone, so close its allow_from guard (the public port) as well.
+                self._stop_port_guards(clean_name)
             else:
                 self._stop_service_internal(clean_name)
             data_purged = False
@@ -1669,6 +1783,17 @@ class ServiceSupervisor:
             if svc is None:
                 return False, "service not found"
             adapter = svc.adapter
+            # Never start a record whose allowlist this adapter would silently ignore (e.g. an
+            # edited services.json); deploy_service already refuses these.
+            refusal = (
+                allow_from_unsupported_reason(adapter, (svc.manifest.get("adapters") or {}).get(adapter))
+                if ports_need_guard(svc.ports)
+                else ""
+            )
+            if refusal:
+                svc.status = "failed"
+                svc.last_error = refusal
+                return False, refusal
         if adapter == "tier3_docker":
             return self._start_docker_service(name)
         return self._start_supervised_process_service(name, bootstrap=bootstrap)
@@ -1681,9 +1806,159 @@ class ServiceSupervisor:
             adapter = svc.adapter
         if adapter == "tier3_docker":
             staged_id = svc.manifest.get("_deployment_id") if svc.bootstrap_pending else None
-            return self._docker_action(name, "stop", deployment_id=staged_id)
+            stopped = self._docker_action(name, "stop", deployment_id=staged_id)
+            # Close the public port even if the container did not stop: it then stays loopback-only.
+            self._stop_port_guards(name)
+            return stopped
         self._stop_local_supervisor_thread(name)
         return True
+
+    # ------------------------------------------------------------------
+    # allow_from guards (Tier 3 Docker)
+    # ------------------------------------------------------------------
+    # Where Docker keeps daemon.json (Docker Engine, then Snap Docker on Ubuntu Touch) and the IPv4
+    # forwarding switch. Class attributes so tests can point them at fixtures.
+    DOCKER_DAEMON_JSON_PATHS: tuple[str, ...] = (
+        "/etc/docker/daemon.json",
+        "/var/snap/docker/current/config/daemon.json",
+    )
+    IP_FORWARD_PATH = "/proc/sys/net/ipv4/ip_forward"
+
+    def _guard_node_label(self) -> str:
+        try:
+            return validate_node_id(str(self.worker_state.node_id or ""))
+        except ValueError:
+            return "local"
+
+    def _docker_guard_caveats(self, dk: str) -> list[str]:
+        """Docker setups in which neighbours can reach a guarded container without the guard.
+
+        The guard owns the published port, but the container also has a bridge address. Docker
+        Engine 28.0 added iptables rules that keep LAN hosts away from 127.0.0.1-published ports and
+        container addresses; older releases, and any release with `"iptables": false` while the
+        phone forwards IP packets, do not. Best effort: only what can be detected is reported.
+        """
+        caveats: list[str] = []
+        try:
+            res = self._cmd_runner(
+                [dk, "version", "--format", "{{.Server.Version}}"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            match = re.match(r"\s*(\d+)\.(\d+)", str(res.stdout or "")) if res.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            match = None
+        if match and int(match.group(1)) < 28:
+            caveats.append(
+                f"Docker {match.group(1)}.{match.group(2)} is older than 28.0: hosts on the same network can reach "
+                "ports published on 127.0.0.1 and containers' bridge addresses directly, past the allow_from guard. "
+                "Update Docker to 28.3.3 or newer."
+            )
+        iptables_off = False
+        for raw_path in self.DOCKER_DAEMON_JSON_PATHS:
+            try:
+                with open(raw_path, "rb") as fh:
+                    daemon_cfg = json.loads(fh.read(65536).decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(daemon_cfg, dict) and daemon_cfg.get("iptables") is False:
+                iptables_off = True
+                break
+        if iptables_off:
+            try:
+                forwarding = Path(self.IP_FORWARD_PATH).read_text(encoding="ascii").strip() != "0"
+            except OSError:
+                forwarding = True  # Unknown: assume the worse case
+            if forwarding:
+                caveats.append(
+                    'Docker runs with "iptables": false and this phone forwards IP packets, so hosts on the LAN '
+                    "that route to the container's bridge address reach every container port directly; "
+                    "allow_from guards only the published port."
+                )
+        return caveats
+
+    def _start_port_guards(
+        self,
+        name: str,
+        guarded: list[tuple[dict[str, Any], int]],
+        relay_from: list[str],
+    ) -> list[tuple[dict[str, Any], Any]]:
+        """Open the public side of every guarded port: a stdlib proxy that admits only allowed peers.
+
+        `guarded` pairs each port spec with the private 127.0.0.1 port the container is published
+        on. Raises OSError/ValueError (after closing whatever it opened) if any port cannot be
+        opened, so a service never runs with a port that is published but unguarded.
+        """
+        from .config import IngressRouteConfig
+        from .ingress import TcpIngressProxy, UdpIngressProxy
+
+        started: list[tuple[dict[str, Any], Any]] = []
+        try:
+            for spec, loop_port in guarded:
+                proto = spec["proto"]
+                host_port = int(spec.get("expose") or spec["internal"])
+                relayed = bool(spec.get("expose")) and bool(relay_from)
+                effective = merge_allow_from(spec["allow_from"], relay_from if relayed else [])
+                proxy: Any = None
+                last_exc: Exception | None = None
+                # Dual-stack first so IPv6 peers keep working as with a plain `docker -p`; fall back
+                # to IPv4 on phones without IPv6.
+                for bind_host in ("::", "0.0.0.0"):
+                    route = IngressRouteConfig(
+                        listen_port=host_port,
+                        target_node=self._guard_node_label(),
+                        target_port=loop_port,
+                        proto=proto,
+                        bind_host=bind_host,
+                        app_name=name,
+                        max_connections=GUARD_MAX_CONNECTIONS,
+                        max_sessions=GUARD_MAX_SESSIONS,
+                        idle_timeout_sec=GUARD_UDP_IDLE_SEC if proto == "udp" else GUARD_TCP_IDLE_SEC,
+                        allow_from=effective,
+                    )
+                    target = ("127.0.0.1", loop_port)
+                    label = f"allow_from guard {name} {proto.upper()} :{host_port}"
+                    cand: Any = (
+                        UdpIngressProxy(route, lambda t=target: t, dual_stack=True, label=label)
+                        if proto == "udp"
+                        else TcpIngressProxy(route, lambda t=target: t, dual_stack=True, label=label)
+                    )
+                    try:
+                        cand.start()
+                    except OSError as exc:
+                        last_exc = exc
+                        continue
+                    proxy = cand
+                    break
+                if proxy is None:
+                    raise OSError(f"could not open guarded port {proto}:{host_port}: {last_exc}")
+                info = {
+                    "proto": proto,
+                    "port": host_port,
+                    "internal": int(spec["internal"]),
+                    "loopback_port": loop_port,
+                    "bind": proxy.route.bind_host,
+                    "allow_from": list(spec["allow_from"]),
+                    "relay_from": list(relay_from) if relayed else [],
+                }
+                started.append((info, proxy))
+        except Exception:
+            for _info, prox in started:
+                prox.stop()
+            raise
+        return started
+
+    def _stop_port_guards(self, name: str) -> None:
+        with self._lock:
+            guards = self._guards.pop(name, None)
+            self._guard_caveats.pop(name, None)
+        for _info, proxy in guards or []:
+            try:
+                proxy.stop()
+            except Exception as exc:  # pragma: no cover - stop() only closes sockets
+                LOG.warning("Stopping allow_from guard for '%s' failed: %s", name, exc)
 
     def _start_docker_service(self, name: str) -> tuple[bool, str]:
         with self._lock:
@@ -1693,9 +1968,19 @@ class ServiceSupervisor:
             adapter_cfg = validate_docker_adapter(svc.manifest["adapters"]["tier3_docker"])
             merged_env = {**adapter_cfg["env"], **svc.env}
             ports = list(svc.ports)
+            relay_from = list(svc.ingress_relay_from)
             pdir = svc.persistent_dir
             max_cpus = svc.max_cpus
             ram_mb = svc.ram_mb_reserved
+
+        def _fail(err: str) -> tuple[bool, str]:
+            with self._lock:
+                svc.status = "failed"
+                svc.last_error = err
+            return False, err
+
+        if ports_need_guard(ports) and adapter_cfg["network_mode"] == "host":
+            return _fail(allow_from_unsupported_reason("tier3_docker", adapter_cfg))
 
         dk = find_executable("docker")
         if not dk:
@@ -1737,6 +2022,32 @@ class ServiceSupervisor:
         else:
             self._docker_action(name, "rm")
 
+        # allow_from: the container publishes a guarded port on 127.0.0.1 only, and a guard opened
+        # here (before the container starts) owns the public port. If any guard cannot open, the
+        # container is not started at all.
+        self._stop_port_guards(name)
+        loopback_by_idx: dict[int, int] = {}
+        guards: list[tuple[dict[str, Any], Any]] = []
+        if ports_need_guard(ports):
+            try:
+                avoid = {int(p.get("expose") or p["internal"]) for p in ports}
+                pairs: list[tuple[dict[str, Any], int]] = []
+                for idx, p in enumerate(ports):
+                    if not p.get("allow_from"):
+                        continue
+                    loop_port = _free_loopback_port(p["proto"], avoid)
+                    avoid.add(loop_port)
+                    loopback_by_idx[idx] = loop_port
+                    pairs.append((p, loop_port))
+                guards = self._start_port_guards(name, pairs, relay_from)
+            except (OSError, ValueError) as exc:
+                return _fail(f"allow_from guard: {exc}")
+
+        def _fail_closing_guards(err: str) -> tuple[bool, str]:
+            for _info, proxy in guards:
+                proxy.stop()
+            return _fail(err)
+
         cmd: list[str] = [dk, "run", "-d", "--name", cname, "--restart", "unless-stopped"]
         if svc.bootstrap_pending:
             cmd.extend(["--label", f"org.phonecluster.deployment={svc.manifest['_deployment_id']}"])
@@ -1759,11 +2070,14 @@ class ServiceSupervisor:
         if adapter_cfg["network_mode"] == "host":
             cmd.extend(["--network", "host"])
         else:
-            for p in ports:
+            for idx, p in enumerate(ports):
                 internal = int(p["internal"])
                 expose = int(p["expose"]) if p.get("expose") else internal
                 proto = p["proto"]
-                cmd.extend(["-p", f"{expose}:{internal}/{proto}"])
+                if idx in loopback_by_idx:
+                    cmd.extend(["-p", f"127.0.0.1:{loopback_by_idx[idx]}:{internal}/{proto}"])
+                else:
+                    cmd.extend(["-p", f"{expose}:{internal}/{proto}"])
         # Env values (generated passwords among them) go through a private, short-lived --env-file so
         # they never appear in the host's process list. A value with a line break cannot be written
         # to an env file and stays a `-e` argument.
@@ -1773,11 +2087,7 @@ class ServiceSupervisor:
             try:
                 env_file = self._write_docker_env_file(file_env)
             except (OSError, ValueError) as exc:
-                err = f"could not write the container env file: {exc}"
-                with self._lock:
-                    svc.status = "failed"
-                    svc.last_error = err
-                return False, err
+                return _fail_closing_guards(f"could not write the container env file: {exc}")
             cmd.extend(["--env-file", str(env_file)])
         for k, v in sorted(merged_env.items()):
             if k not in file_env:
@@ -1800,30 +2110,29 @@ class ServiceSupervisor:
                 timeout=300.0,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            err = f"docker run failed: {exc}"
-            with self._lock:
-                svc.status = "failed"
-                svc.last_error = err
-            return False, err
+            return _fail_closing_guards(f"docker run failed: {exc}")
         finally:
             if env_file is not None:
                 with contextlib.suppress(OSError):
                     env_file.unlink()
 
         if res.returncode != 0:
-            err = (res.stderr or res.stdout or f"docker run exited {res.returncode}").strip()[:300]
-            with self._lock:
-                svc.status = "failed"
-                svc.last_error = err
-            return False, err
+            return _fail_closing_guards((res.stderr or res.stdout or f"docker run exited {res.returncode}").strip()[:300])
 
         cid = (res.stdout or "").strip().splitlines()[0][:24] if (res.stdout or "").strip() else cname
+        caveats = self._docker_guard_caveats(dk) if guards else []
         with self._lock:
+            stale_guards = self._guards.pop(name, None) or []
+            if guards:
+                self._guards[name] = guards
+                self._guard_caveats[name] = caveats
             svc.status = "running"
             svc.pid_or_id = cid
             svc.started_at = time.time()
             svc.last_error = ""
             self._save_services_locked()
+        for _info, proxy in stale_guards:
+            proxy.stop()
         return True, ""
 
     _ENV_FILE_MAX_AGE_SEC = 600.0
@@ -2451,8 +2760,11 @@ class ServiceSupervisor:
                                 # Preserve live running status/PID while refreshing persisted metadata
                                 existing.desired_state = desired_state
                                 existing.autostart = bool(item.get("autostart", existing.autostart))
+                                new_ports = validate_ports_spec(item.get("ports"))
+                                new_relay = validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from")
                                 existing.env = validate_env_map(item.get("env"))
-                                existing.ports = validate_ports_spec(item.get("ports"))
+                                existing.ports = new_ports
+                                existing.ingress_relay_from = new_relay
                                 continue
                             initial_status = "thermal_paused" if desired_state == "thermal_paused" else "stopped"
                             self._services[name] = ManagedService(
@@ -2470,6 +2782,9 @@ class ServiceSupervisor:
                                 chroot_path=str(item.get("chroot_path") or ""),
                                 env=validate_env_map(item.get("env")),
                                 bootstrap_pending=bool(item.get("bootstrap_pending", False)),
+                                ingress_relay_from=validate_allow_from(
+                                    item.get("ingress_relay_from"), field_name="ingress_relay_from"
+                                ),
                             )
                         except (ValueError, TypeError):
                             continue

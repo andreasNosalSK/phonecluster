@@ -7,11 +7,14 @@ Exposes apps hosted on private USB `/30` subnets (`10.77.x.2`) or Dual-Plane nod
 - DoS / FD exhaustion guards: bounded TCP `max_connections` (default 128), bounded UDP
   `max_sessions` (default 256), bounded TLS handshake timeout, and automatic idle timeout eviction.
 - Optional Local Cluster CA TLS termination on TCP routes (`route.tls=True`).
+- Optional per-route source allowlist (`route.allow_from`): peers outside it are dropped on
+  `accept()` / `recvfrom()`, before any connection slot, TLS handshake, or upstream socket is used.
 - Dual-Plane aware: resolves live target IP dynamically through `MasterController.transport`.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import ipaddress
 import logging
 import selectors
@@ -27,6 +30,7 @@ try:
 except ImportError:  # pragma: no cover - every supported Python build ships ssl
     ssl = None  # type: ignore[assignment]
 
+from .allowfrom import SourceAllowlist
 from .auth import _is_webhook_ip_disallowed
 from .config import (
     ClusterConfig,
@@ -47,6 +51,47 @@ LOG = logging.getLogger("phonecluster.ingress")
 RELAY_CHUNK_BYTES = 16 * 1024
 UDP_MAX_DATAGRAM = 65507
 DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
+_DENIED_LOG_INTERVAL_SEC = 30.0
+
+
+def _route_allowlist(route: IngressRouteConfig) -> SourceAllowlist | None:
+    """Compiled `route.allow_from`, or None when the route admits every peer."""
+    return SourceAllowlist(route.allow_from, field_name="ingress.allow_from") if route.allow_from else None
+
+
+def _open_listen_socket(bind_host: str, kind: int, *, dual_stack: bool) -> socket.socket:
+    """Create a listening/bound socket; `dual_stack` also accepts IPv4 peers on an IPv6 wildcard bind."""
+    bind_h = normalize_host(bind_host) or "0.0.0.0"
+    fam = socket.AF_INET6 if ":" in bind_h else socket.AF_INET
+    sock = socket.socket(fam, kind)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if fam == socket.AF_INET6 and dual_stack and hasattr(socket, "IPV6_V6ONLY"):
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+class _DeniedPeers:
+    """Counts peers refused by `allow_from` and logs them at most every 30 s (scans must not flood logs)."""
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+        self.count = 0
+        self.last_peer = ""
+        self._last_log = 0.0
+
+    def note(self, peer: Any) -> None:
+        """Record one refusal; caller holds the proxy lock."""
+        host = str(peer[0] if isinstance(peer, tuple) and peer else peer or "")
+        self.count += 1
+        self.last_peer = normalize_host(host.split("%", 1)[0]) or host
+        now = time.monotonic()
+        if now - self._last_log >= _DENIED_LOG_INTERVAL_SEC:
+            self._last_log = now
+            LOG.warning("%s: refused %s (not in allow_from; %d refused so far)", self._label, self.last_peer, self.count)
 
 
 def _is_target_ip_unsafe(host: str) -> bool:
@@ -151,11 +196,15 @@ class TcpIngressProxy:
         *,
         ssl_context: "ssl.SSLContext | None" = None,
         tls_handshake_timeout: float = DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC,
+        dual_stack: bool = False,
+        label: str = "",
     ) -> None:
         self.route = route
         self._target_resolver = target_resolver
         self._ssl_context = ssl_context
         self._tls_handshake_timeout = max(0.5, float(tls_handshake_timeout))
+        self._dual_stack = bool(dual_stack)
+        self._allowlist = _route_allowlist(route)
         self._stop = threading.Event()
         self._sem = threading.BoundedSemaphore(max(1, int(route.max_connections)))
         self._lock = threading.Lock()
@@ -165,6 +214,7 @@ class TcpIngressProxy:
         self.active_connections = 0
         self.total_connections = 0
         self.rejected_connections = 0
+        self._denied = _DeniedPeers(label or f"ingress TCP :{route.listen_port}")
         self.bytes_in = 0
         self.bytes_out = 0
         self.last_error = ""
@@ -175,9 +225,7 @@ class TcpIngressProxy:
 
     def start(self) -> None:
         bind_h = normalize_host(self.route.bind_host) or "0.0.0.0"
-        fam = socket.AF_INET6 if ":" in bind_h else socket.AF_INET
-        sock = socket.socket(fam, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock = _open_listen_socket(bind_h, socket.SOCK_STREAM, dual_stack=self._dual_stack)
         try:
             sock.bind((bind_h, int(self.route.listen_port)))
             sock.listen(min(128, max(16, int(self.route.max_connections))))
@@ -214,11 +262,21 @@ class TcpIngressProxy:
             if sock is None:
                 return
             try:
-                client, _addr = sock.accept()
+                client, addr = sock.accept()
             except socket.timeout:
                 continue
             except OSError:
                 return
+            # Source allowlist first: a refused peer never takes a connection slot, a TLS
+            # handshake, or an upstream socket.
+            if self._allowlist is not None and not self._allowlist.allows(addr):
+                with self._lock:
+                    self._denied.note(addr)
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
             if not self._sem.acquire(blocking=False):
                 with self._lock:
                     self.rejected_connections += 1
@@ -497,6 +555,8 @@ class TcpIngressProxy:
                 "active_connections": self.active_connections,
                 "total_connections": self.total_connections,
                 "rejected_connections": self.rejected_connections,
+                "denied_connections": self._denied.count,
+                "last_denied_from": self._denied.last_peer,
                 "active_sessions": 0,
                 "bytes_in": self.bytes_in,
                 "bytes_out": self.bytes_out,
@@ -519,9 +579,14 @@ class UdpIngressProxy:
         self,
         route: IngressRouteConfig,
         target_resolver: Callable[[], tuple[str, int]],
+        *,
+        dual_stack: bool = False,
+        label: str = "",
     ) -> None:
         self.route = route
         self._target_resolver = target_resolver
+        self._dual_stack = bool(dual_stack)
+        self._allowlist = _route_allowlist(route)
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
@@ -530,6 +595,7 @@ class UdpIngressProxy:
         self.active_sessions = 0
         self.total_sessions = 0
         self.dropped_packets = 0
+        self._denied = _DeniedPeers(label or f"ingress UDP :{route.listen_port}")
         self.bytes_in = 0
         self.bytes_out = 0
         self.last_error = ""
@@ -540,9 +606,7 @@ class UdpIngressProxy:
 
     def start(self) -> None:
         bind_h = normalize_host(self.route.bind_host) or "0.0.0.0"
-        fam = socket.AF_INET6 if ":" in bind_h else socket.AF_INET
-        sock = socket.socket(fam, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock = _open_listen_socket(bind_h, socket.SOCK_DGRAM, dual_stack=self._dual_stack)
         try:
             sock.bind((bind_h, int(self.route.listen_port)))
             sock.setblocking(False)
@@ -613,6 +677,12 @@ class UdpIngressProxy:
                         try:
                             data, client_addr = listen_sock.recvfrom(UDP_MAX_DATAGRAM)
                         except OSError:
+                            continue
+                        # Source allowlist: a refused sender gets no session, no upstream socket,
+                        # and no reply. (UDP senders can be forged; see docs/SECURITY.md.)
+                        if self._allowlist is not None and not self._allowlist.allows(client_addr):
+                            with self._lock:
+                                self._denied.note(client_addr)
                             continue
                         sess = sessions.get(client_addr)
                         try:
@@ -716,6 +786,8 @@ class UdpIngressProxy:
                 "active_connections": 0,
                 "total_connections": self.total_sessions,
                 "rejected_connections": self.dropped_packets,
+                "denied_connections": self._denied.count,
+                "last_denied_from": self._denied.last_peer,
                 "active_sessions": self.active_sessions,
                 "bytes_in": self.bytes_in,
                 "bytes_out": self.bytes_out,
@@ -958,19 +1030,8 @@ class IngressManager:
             if existing is None:
                 raise KeyError(f"Ingress route {clean_proto.upper()}:{listen_port} not found")
 
-            updated = IngressRouteConfig(
-                listen_port=existing.listen_port,
-                target_node=existing.target_node,
-                target_port=existing.target_port,
-                proto=existing.proto,
-                bind_host=existing.bind_host,
-                app_name=existing.app_name,
-                max_connections=existing.max_connections,
-                max_sessions=existing.max_sessions,
-                idle_timeout_sec=existing.idle_timeout_sec,
-                enabled=existing.enabled,
-                tls=enabled,
-            )
+            # replace() keeps every other field (allow_from included) exactly as configured.
+            updated = dataclasses.replace(existing, tls=enabled)
             target_ip = self._validate_route_against_cluster(updated)
             had_running_proxy = key in self._proxies
             should_run = (had_running_proxy if start_listener is None else bool(start_listener)) and updated.enabled
@@ -1117,6 +1178,8 @@ class IngressManager:
             "active_connections": 0,
             "total_connections": 0,
             "rejected_connections": 0,
+            "denied_connections": 0,
+            "last_denied_from": "",
             "active_sessions": 0,
             "bytes_in": 0,
             "bytes_out": 0,
@@ -1135,6 +1198,7 @@ class IngressManager:
             "idle_timeout_sec": route.idle_timeout_sec,
             "enabled": route.enabled,
             "tls": bool(route.tls),
+            "allow_from": list(route.allow_from),
             **st,
         }
 

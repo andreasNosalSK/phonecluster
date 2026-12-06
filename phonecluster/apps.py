@@ -27,6 +27,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Iterator
 
+from .allowfrom import format_allow_from, merge_allow_from, validate_allow_from
 from .appsecrets import (
     describe_app_credentials,
     generate_app_secret_key,
@@ -38,10 +39,14 @@ from .config import (
     NodeConfig,
     exclusive_file_lock,
     format_host_port,
+    is_loopback_or_unspecified_host,
+    normalize_host,
     validate_app_name,
 )
 from .routing import resolve_node_tier_and_pool
 from .supervisor import (
+    allow_from_unsupported_reason,
+    ports_need_guard,
     validate_docker_adapter,
     validate_env_map,
     validate_ports_spec,
@@ -311,7 +316,7 @@ def validate_profile(raw: Any) -> dict[str, Any]:
     if not isinstance(move_requires_restore, bool):
         raise ValueError("move_requires_restore must be a boolean")
 
-    return {
+    clean_profile = {
         "name": name,
         "type": "app",
         "mode": mode,
@@ -334,6 +339,9 @@ def validate_profile(raw: Any) -> dict[str, Any]:
         "env_defaults": env_defaults,
         "adapters": clean_adapters,
     }
+    # A profile whose allow_from no adapter could enforce is refused here, not ignored at deploy time.
+    check_allow_from_supported(clean_profile)
+    return clean_profile
 
 
 def analyze_profile_security(raw: Any) -> dict[str, Any]:
@@ -412,8 +420,14 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
                 commands_review.append(f"[{ad_name} start_cmd] {preview}")
 
     if clean["ports"]:
-        port_list = ", ".join(f"{p['proto'].upper()}:{p['expose'] or p['internal']}" for p in clean["ports"])
+        port_list = ", ".join(
+            f"{p['proto'].upper()}:{p['expose'] or p['internal']}"
+            + (f" (only from {format_allow_from(p['allow_from'])})" if p.get("allow_from") else "")
+            for p in clean["ports"]
+        )
         warnings.append(f"Exposes network port(s): {port_list}.")
+        if ports_need_guard(clean["ports"]):
+            warnings.append("allow_from limits these ports to the listed hosts; such an app deploys only on Tier 3 (Docker) phones.")
     if clean["min_ram_mb"] >= 2048 and not clean["thermal_pausable"]:
         warnings.append(f"Heavy workload ({clean['min_ram_mb']} MB RAM) has thermal_pausable=false (will not auto-pause on overheat).")
     if clean.get("opt_in"):
@@ -589,6 +603,72 @@ class AppCatalog:
 
 
 # ---------------------------------------------------------------------------
+# allow_from: per-port source allowlists
+# ---------------------------------------------------------------------------
+
+ALLOW_FROM_FEATURE = "port_allow_from"  # advertised by workers in GET /health `service_features`
+MAX_RELAY_SOURCES = 16
+
+
+def apply_allow_from_override(profile: dict[str, Any], allow_from: Any) -> dict[str, Any]:
+    """Return an app `profile` whose every published port uses `allow_from` (replacing profile values).
+
+    `None` / `[]` leaves the profile unchanged. Refuses an allowlist for an app without ports,
+    because there would be nothing to restrict.
+    """
+    clean = validate_allow_from(allow_from)
+    if not clean:
+        return profile
+    ports = profile.get("ports") or []
+    if not ports:
+        raise ValueError(f"allow_from was given, but '{profile['name']}' publishes no ports to restrict")
+    return {**profile, "ports": validate_ports_spec([{**p, "allow_from": clean} for p in ports])}
+
+
+def check_allow_from_supported(profile: dict[str, Any], *, target_tier: int | None = None) -> None:
+    """Raise a clear ValueError when no placement of `profile` could enforce its allow_from."""
+    if not ports_need_guard(profile.get("ports")):
+        return
+    name = profile.get("name", "?")
+    adapters = profile.get("adapters") or {}
+    if target_tier in (1, 2):
+        raise ValueError(
+            f"'{name}': allow_from is enforced only on Tier 3 (Docker). Tier {target_tier} runs the app as a "
+            "plain process that opens its own ports, which PhoneCluster cannot firewall. Drop --tier "
+            f"{target_tier} or leave allow_from out"
+        )
+    if "tier3_docker" not in adapters:
+        raise ValueError(
+            f"'{name}' cannot use allow_from: it has no tier3_docker adapter, and Tier 1 and Tier 2 run the "
+            "app as a plain process that opens its own ports, which PhoneCluster cannot firewall"
+        )
+    reason = allow_from_unsupported_reason("tier3_docker", adapters["tier3_docker"])
+    if reason:
+        raise ValueError(f"'{name}': {reason}")
+
+
+def unconfirmed_guards(profile: dict[str, Any], service: Any) -> list[str]:
+    """Guarded ports of `profile` that the worker's deploy reply does not confirm as enforced."""
+    confirmed: dict[tuple[str, int], set[str]] = {}
+    if isinstance(service, dict):
+        for g in service.get("port_guards") or []:
+            if isinstance(g, dict) and g.get("listening"):
+                try:
+                    key = (str(g.get("proto")), int(g.get("port")))
+                except (TypeError, ValueError):
+                    continue
+                confirmed[key] = {str(e) for e in g.get("allow_from") or []}
+    missing: list[str] = []
+    for p in profile.get("ports") or []:
+        if not p.get("allow_from"):
+            continue
+        key = (p["proto"], int(p.get("expose") or p["internal"]))
+        if confirmed.get(key) != set(p["allow_from"]):
+            missing.append(f"{key[0]}:{key[1]}")
+    return missing
+
+
+# ---------------------------------------------------------------------------
 # RAM / Thermal / Tier-Aware Smart Placement Engine
 # ---------------------------------------------------------------------------
 
@@ -608,10 +688,12 @@ def select_node_for_app(
     - Matching tier adapter (`tier3_docker`, `tier2_debian`, `tier1_termux`)
     - Available RAM after subtracting already-reserved managed services (`mem_available_mb - ram_reserved_mb >= min_ram_mb`)
     - `preferred_tiers` priority, thermal headroom, free RAM headroom, and low CPU load
+    - Ports with `allow_from`: only `tier3_docker` on workers that advertise the `port_allow_from` feature
     """
     adapters = profile.get("adapters") or {}
     pref_tiers = list(profile.get("preferred_tiers") or [3, 2, 1])
     min_ram = int(profile.get("min_ram_mb") or 0)
+    needs_guard = ports_need_guard(profile.get("ports"))
     quarantined = set(config.gateway.quarantined_nodes)
     excluded = set(exclude_nodes or set())
 
@@ -660,6 +742,17 @@ def select_node_for_app(
                 adapter = "tier2_debian"
             else:
                 rejections.append(f"{node.id}: Docker runtime not detected")
+                continue
+
+        if needs_guard:
+            if adapter != "tier3_docker":
+                rejections.append(f"{node.id}: {adapter} cannot enforce allow_from (only tier3_docker can)")
+                continue
+            feats = h.get("service_features")
+            if not isinstance(feats, list) or ALLOW_FROM_FEATURE not in feats:
+                rejections.append(
+                    f"{node.id}: its PhoneCluster version cannot enforce allow_from (update PhoneCluster on that phone)"
+                )
                 continue
 
         mem_avail = int(h.get("mem_available_mb") or 0)
@@ -961,6 +1054,97 @@ class AppManager:
             out["PHONECLUSTER_LLAMA_API_URL"] = mapping["llama-server"]
         return out
 
+    def _ingress_relay_sources(self, node: NodeConfig) -> tuple[list[str], list[str]]:
+        """Addresses the Master's ingress relay may connect to `node` from, as allow_from entries.
+
+        A guarded worker port admits these only when a Master ingress route (which enforces the same
+        allowlist itself) relays to it. Returns `(sources, unresolved_host_names)`.
+        """
+        import socket as _socket
+
+        from .gateway import _rndis_master_host_for_node
+        from .ingress import resolve_registered_target
+
+        raw: list[str] = []
+        try:
+            lan_host = self.controller._resolve_master_lan_host_unlocked()
+        except Exception as exc:  # detection is best effort; the configured addresses still apply
+            LOG.debug("Master LAN address detection failed: %s", exc)
+            lan_host = ""
+        if lan_host:
+            raw.append(lan_host)
+        with self.controller.config_lock:
+            cfg = self.controller.config
+            for n in cfg.nodes:
+                if n.role == "master":
+                    raw.extend(n.all_hosts())
+            rndis_gw = _rndis_master_host_for_node(node)
+            if rndis_gw:
+                raw.append(rndis_gw)
+            raw.extend(cfg.network.allowed_master_ips)
+        try:
+            _n, target_host = resolve_registered_target(self.controller, node.id)
+            loopback_target = is_loopback_or_unspecified_host(target_host)
+        except (KeyError, ValueError):
+            loopback_target = False
+
+        sources: list[str] = []
+        unresolved: list[str] = []
+        for entry in raw:
+            host = normalize_host(entry)
+            if not host or is_loopback_or_unspecified_host(host):
+                continue  # Loopback relays are added below only when the relay really is local.
+            try:
+                found = validate_allow_from([host])
+            except ValueError:
+                try:
+                    infos = _socket.getaddrinfo(host, None, type=_socket.SOCK_STREAM)
+                    found = validate_allow_from(sorted({normalize_host(str(i[4][0]).split("%", 1)[0]) for i in infos}))
+                except (OSError, UnicodeError, ValueError):
+                    if host not in unresolved:
+                        unresolved.append(host)
+                    continue
+            sources = merge_allow_from(sources, [a for a in found if not is_loopback_or_unspecified_host(a)])
+        if loopback_target:
+            sources = merge_allow_from(sources, ["127.0.0.1", "::1"])
+        return sources[:MAX_RELAY_SOURCES], unresolved
+
+    def _secure_guarded_routes(
+        self,
+        app_name: str,
+        node_id: str,
+        guarded_targets: dict[tuple[str, int], list[str]],
+        ingress_manager: Any,
+        save_config_fn: Any | None,
+    ) -> list[str]:
+        """Remove this app's stale routes that would relay past a guarded port; warn about foreign ones.
+
+        A guarded worker port admits the Master, so any Master route to it must carry an allowlist
+        no wider than the port's own. `guarded_targets` maps (proto, worker port) -> allow_from.
+        """
+        warnings: list[str] = []
+        with self.controller.config_lock:
+            routes = list(self.controller.config.ingress_routes)
+        for rt in routes:
+            if rt.target_node != node_id:
+                continue
+            allowed = guarded_targets.get((rt.proto, int(rt.target_port)))
+            if allowed is None or (rt.allow_from and set(rt.allow_from) <= set(allowed)):
+                continue
+            label = f"{rt.proto.upper()}:{rt.listen_port} -> {node_id}:{rt.target_port}"
+            if rt.app_name == app_name:
+                try:
+                    ingress_manager.unexpose(rt.listen_port, proto=rt.proto, save_fn=save_config_fn)
+                    warnings.append(f"Removed ingress route {label}: it would relay hosts outside allow_from.")
+                except Exception as exc:
+                    warnings.append(f"Could not remove ingress route {label} that bypasses allow_from: {exc}")
+            else:
+                warnings.append(
+                    f"Ingress route {label} (app '{rt.app_name or '-'}') admits {format_allow_from(rt.allow_from)} "
+                    "and relays them past this port's allow_from; give it the same --allow-from or remove it."
+                )
+        return warnings
+
     def deploy(
         self,
         profile_name: str,
@@ -969,6 +1153,7 @@ class AppManager:
         target_tier: int | None = None,
         env_overrides: dict[str, str] | None = None,
         ports_override: list[dict[str, Any]] | None = None,
+        allow_from: list[str] | None = None,
         exclude_nodes: set[str] | None = None,
         expose: bool = True,
         ingress_manager: Any | None = None,
@@ -976,14 +1161,20 @@ class AppManager:
         start_ingress_listener: bool = True,
         create_only: bool = False,
         _move_id: str | None = None,
+        _relay_ingress: bool | None = None,
         config_path: Path | str | None = None,
         _stack_services: dict[str, str] | None = None,
         _visited_stacks: frozenset[str] | None = None,
     ) -> dict[str, Any]:
-        """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure."""
+        """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure.
+
+        `allow_from` (IPs / CIDRs) replaces the source allowlist of every published port (for a stack:
+        of every service that publishes one). Placements that cannot enforce it are refused.
+        """
         profile = self.catalog.get_profile(profile_name)
         if ports_override is not None and profile["type"] == "app":
             profile = {**profile, "ports": validate_ports_spec(ports_override)}
+        clean_allow = validate_allow_from(allow_from)
         clean_env_ov = validate_env_map(env_overrides)
 
         if profile["type"] == "stack":
@@ -993,10 +1184,26 @@ class AppManager:
             if len(visited) >= 4:
                 raise ValueError(f"Stack nesting depth exceeded while deploying '{profile['name']}'")
             next_visited = visited | {profile["name"]}
+            # Check every service's allowlist before deploying any, so an unenforceable one cannot
+            # leave the stack half deployed.
+            step_allow: dict[int, list[str]] = {}
+            for idx, step in enumerate(profile["services"]):
+                step_prof = self.catalog.get_profile(step["app"])
+                if step_prof["type"] == "stack":
+                    if clean_allow:
+                        step_allow[idx] = clean_allow  # The nested stack applies and checks it itself.
+                    continue
+                eff_prof = step_prof if step.get("ports") is None else {**step_prof, "ports": validate_ports_spec(step["ports"])}
+                if clean_allow and eff_prof.get("ports"):
+                    eff_prof = apply_allow_from_override(eff_prof, clean_allow)
+                    step_allow[idx] = clean_allow
+                check_allow_from_supported(eff_prof, target_tier=step.get("tier") or target_tier)
+            if clean_allow and not step_allow:
+                raise ValueError(f"allow_from was given, but no service in stack '{profile['name']}' publishes a port")
             step_results: list[dict[str, Any]] = []
             stack_services: dict[str, str] = dict(_stack_services or {})
             all_ok = True
-            for step in profile["services"]:
+            for idx, step in enumerate(profile["services"]):
                 merged_env = {**step.get("env", {}), **clean_env_ov}
                 res = self.deploy(
                     step["app"],
@@ -1004,6 +1211,7 @@ class AppManager:
                     target_tier=step.get("tier") or target_tier,
                     env_overrides=merged_env,
                     ports_override=step.get("ports"),
+                    allow_from=step_allow.get(idx),
                     exclude_nodes=exclude_nodes,
                     expose=expose,
                     ingress_manager=ingress_manager,
@@ -1038,12 +1246,16 @@ class AppManager:
                 "services": step_results,
             }
 
+        profile = apply_allow_from_override(profile, clean_allow)
+        if ports_need_guard(profile.get("ports")):
+            check_allow_from_supported(profile, target_tier=target_tier)
+
         with self._app_operation(profile["name"], config_path):
             return self._deploy_one(
                 profile, clean_env_ov, target_node=target_node, target_tier=target_tier, exclude_nodes=exclude_nodes,
                 expose=expose, ingress_manager=ingress_manager, save_config_fn=save_config_fn,
                 start_ingress_listener=start_ingress_listener, config_path=config_path, stack_services=_stack_services,
-                create_only=create_only, move_id=_move_id,
+                create_only=create_only, move_id=_move_id, relay_ingress=_relay_ingress,
             )
 
     def _deploy_one(
@@ -1051,7 +1263,9 @@ class AppManager:
         target_node: str | None, target_tier: int | None, exclude_nodes: set[str] | None, expose: bool,
         ingress_manager: Any | None, save_config_fn: Any | None, start_ingress_listener: bool,
         config_path: Path | str | None, stack_services: dict[str, str] | None, create_only: bool, move_id: str | None,
+        relay_ingress: bool | None = None,
     ) -> dict[str, Any]:
+        guarded = ports_need_guard(profile.get("ports"))
         if config_path is not None:
             state = self.load_apps_state(config_path=config_path, strict=True)
             record = state.get(profile["name"], {})
@@ -1099,6 +1313,28 @@ class AppManager:
             "env": combined_env,
             "chroot_path": node.chroot_path,
         }
+        expose_warnings: list[str] = []
+        relay_from: list[str] = []
+        if guarded:
+            # A guarded port admits the Master only when a Master ingress route (which enforces the
+            # same allowlist) relays to it. A staged move copy says so explicitly: its routes are
+            # switched to it later, at --finish.
+            wants_relay = (expose and ingress_manager is not None) if relay_ingress is None else relay_ingress
+            if wants_relay and any(
+                p.get("allow_from") and p.get("expose") for p in profile.get("ports") or []
+            ):
+                relay_from, relay_unresolved = self._ingress_relay_sources(node)
+                if relay_unresolved:
+                    expose_warnings.append(
+                        f"Could not resolve Master address(es) {', '.join(relay_unresolved)} for the ingress relay; "
+                        "add their IPs to allow_from if relayed connections are refused."
+                    )
+                if not relay_from:
+                    expose_warnings.append(
+                        f"Could not determine the Master's address, so {node.id} will refuse the ingress relay; "
+                        "connect to the worker directly or add the Master's IP to allow_from."
+                    )
+            deploy_payload["ingress_relay_from"] = relay_from
         if ad_cfg.get("install_script"):
             loaded_script = self._load_install_script(ad_cfg["install_script"])
             if loaded_script is not None:
@@ -1122,8 +1358,36 @@ class AppManager:
                           if create_only and code == 404 else resp.get("error") or f"HTTP {code}"),
             }
 
+        if guarded and not create_only:
+            missing = unconfirmed_guards(profile, resp.get("service"))
+            if missing:
+                # Never leave a port running that should be restricted but is not confirmed to be.
+                remove: dict[str, Any] = {"action": "remove"}
+                started_id = (resp.get("service") or {}).get("deployment_id")
+                if isinstance(started_id, str) and started_id:
+                    remove["if_deployment_id"] = started_id
+                rm_code, rm_resp = self._worker_request(
+                    node, "POST", f"/services/{profile['name']}/action", payload=remove, timeout_sec=60.0
+                )
+                cleanup = (
+                    "The service was removed again."
+                    if rm_code == 200
+                    else f"Removing it failed ({rm_resp.get('error') or rm_code}); run `pc apps remove {profile['name']} --node {node.id}`."
+                )
+                return {
+                    "ok": False,
+                    "type": "app",
+                    "name": profile["name"],
+                    "node_id": node.id,
+                    "adapter": adapter,
+                    "placement_reason": reason,
+                    "error": (
+                        f"{node.id} did not confirm allow_from enforcement for {', '.join(missing)}. {cleanup} "
+                        "Update PhoneCluster on that phone."
+                    ),
+                }
+
         exposed_routes: list[dict[str, Any]] = []
-        expose_warnings: list[str] = []
         if expose and ingress_manager is not None:
             for p in profile.get("ports") or []:
                 ex_port = p.get("expose")
@@ -1136,6 +1400,7 @@ class AppManager:
                     target_port=worker_target_port,
                     proto=str(p["proto"]),
                     app_name=profile["name"],
+                    allow_from=list(p.get("allow_from") or []),
                 )
                 try:
                     exposed_routes.append(
@@ -1148,6 +1413,16 @@ class AppManager:
                     )
                 except Exception as exc:
                     expose_warnings.append(f"Could not auto-expose {route.proto.upper()}:{route.listen_port}: {exc}")
+        if guarded and relay_from and ingress_manager is not None:
+            # The worker now admits the Master on these ports, so no Master route may relay wider.
+            guarded_targets = {
+                (p["proto"], self._worker_port_for_adapter(profile, adapter, p)): list(p["allow_from"])
+                for p in profile.get("ports") or []
+                if p.get("allow_from")
+            }
+            expose_warnings.extend(
+                self._secure_guarded_routes(profile["name"], node.id, guarded_targets, ingress_manager, save_config_fn)
+            )
 
         eff_tier = 3 if adapter == "tier3_docker" else (2 if adapter == "tier2_debian" else 1)
         result = {
@@ -1161,6 +1436,11 @@ class AppManager:
             "ingress_routes": exposed_routes,
             "warnings": expose_warnings,
         }
+        if guarded:
+            svc_rec = resp.get("service") or {}
+            result["port_guards"] = list(svc_rec.get("port_guards") or [])
+            # Docker setups in which LAN hosts can bypass the guard (old Docker, iptables disabled).
+            result["warnings"].extend(str(w) for w in svc_rec.get("guard_warnings") or [])
         if config_path is not None:
             try:
                 self._record_app_state(
@@ -1379,6 +1659,14 @@ class AppManager:
                 if install_only and status == "stopped" and not svc.get("last_error"):
                     return
                 error = f"Destination service reports {status!r}"
+                if status == "running" and ports_need_guard(ports):
+                    missing = unconfirmed_guards({"ports": ports}, svc)
+                    if missing:
+                        # Routes have not switched yet, so the source keeps serving.
+                        raise ValueError(
+                            f"{node.id} did not confirm allow_from enforcement for {', '.join(missing)}. "
+                            "Update PhoneCluster on that phone, then retry --finish or use --cancel"
+                        )
                 if status == "running":
                     if not tcp_port:
                         return
@@ -1396,6 +1684,7 @@ class AppManager:
     def _stage_move(
         self, profile: dict[str, Any], src: str, dest: str, *, target_tier: int | None,
         adapter: str, rec: dict[str, Any], clean_env: dict[str, str], save: Any, config_path: Path | str,
+        ports_override: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Create a destination registration without touching placement or ingress."""
         from .stack_sync import sanitize_env_for_export
@@ -1408,7 +1697,12 @@ class AppManager:
         src_adapter = service.get("adapter") or rec.get("adapter")
         if src_adapter not in profile["adapters"]:
             raise ValueError(f"Unknown source adapter on {src}")
-        ports = validate_ports_spec(service.get("ports", rec.get("ports", profile["ports"])))
+        # The source's live ports carry its allow_from; an explicit override replaces them.
+        ports = (
+            validate_ports_spec(ports_override)
+            if ports_override is not None
+            else validate_ports_spec(service.get("ports", rec.get("ports", profile["ports"])))
+        )
         env = {**(rec.get("env") or {}), **clean_env}
         pending = {
             "to_node": dest, "adapter": adapter, "deployment_id": uuid.uuid4().hex,
@@ -1425,7 +1719,7 @@ class AppManager:
             deployed = self.deploy(
                 name, target_node=dest, target_tier=target_tier, env_overrides=env,
                 ports_override=ports, expose=False, create_only=True, _move_id=pending["deployment_id"],
-                save_config_fn=save,
+                _relay_ingress=bool(rec.get("expose", True)), save_config_fn=save,
             )
         except (ValueError, KeyError) as exc:
             raise ValueError(f"{exc}. Check {dest} and cancel with pc apps move {name} --cancel before retrying") from exc
@@ -1514,8 +1808,13 @@ class AppManager:
         config_path: Path | str | None = None,
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
+        ports_override: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Stage a separate deployment, verify it, switch its routes, then remove the source."""
+        """Stage a separate deployment, verify it, switch its routes, then remove the source.
+
+        Ports recorded with an allow_from (or `ports_override`) are kept, and only destinations that
+        can enforce them are chosen; a staged copy must confirm its guards before routes switch.
+        """
         from .config import DEFAULT_CONFIG_PATH, save_config
 
         name = validate_app_name(app_name)
@@ -1533,6 +1832,7 @@ class AppManager:
         if config_path is None:
             config_path = cfg._source[0] if cfg._source else DEFAULT_CONFIG_PATH
         guard = nullcontext() if dry_run else self._app_operation(name, config_path)
+        keep_ports: list[dict[str, Any]] | None = None
         with guard:
             rec = self.load_apps_state(config_path=config_path, strict=True).get(name, {})
             src = from_node or rec.get("node_id")
@@ -1570,10 +1870,19 @@ class AppManager:
                 previous = rec.get("previous_copy")
                 if previous:
                     raise ValueError(f"Verify the active destination, then finish cleanup with pc apps remove {name} --node {previous['node_id']}")
+                # A move must never drop a source allowlist: place it with the ports the app was
+                # deployed with when they carry one (or the caller's ports_override).
+                if ports_override is not None:
+                    keep_ports = validate_ports_spec(ports_override)
+                elif ports_need_guard(rec.get("ports") if isinstance(rec.get("ports"), list) else None):
+                    keep_ports = validate_ports_spec(rec["ports"])
+                place_profile = profile if keep_ports is None else {**profile, "ports": keep_ports}
+                if ports_need_guard(place_profile.get("ports")):
+                    check_allow_from_supported(place_profile, target_tier=target_tier)
                 snaps = self.controller.poll_health()
                 with self.controller.config_lock:
                     snap, adapter, reason = select_node_for_app(
-                        profile, snaps, self.controller.config, target_node=target_node,
+                        place_profile, snaps, self.controller.config, target_node=target_node,
                         target_tier=target_tier, exclude_nodes={src},
                     )
                 node = snap.node
@@ -1595,6 +1904,7 @@ class AppManager:
                     pending = self._stage_move(
                         profile, src, dest, target_tier=target_tier,
                         adapter=adapter, rec=rec, clean_env=clean_env, save=save, config_path=config_path,
+                        ports_override=keep_ports,
                     )
                     result["adapter"] = pending["adapter"]
                     if prepare:
