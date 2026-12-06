@@ -1,0 +1,32 @@
+#!/bin/sh
+# Docker CLI stand-in for tests/container_apps.py: runs the worker's `docker` calls with rootless Podman,
+# with the file ownership a phone's rootful Docker gives the app's data folders.
+#
+# - --userns=keep-id:uid=32011,gid=32011 maps this user to uid 32011 inside the container (the worker
+#   account on a phone), so the data folders belong to a uid that is neither the container's root nor the
+#   image's own user. A root image without DAC_OVERRIDE then cannot write them, exactly as on a phone.
+# - keep-id would also make this user the container's default user, so --user puts back the image's own
+#   USER (PHONECLUSTER_SHIM_IMAGE_USER; root when the image sets none). A --user the worker passes for this
+#   host user (run_as_worker_user) becomes 32011, the uid this user has inside.
+# - label=disable: SELinux hosts (Fedora) block bind mounts otherwise; phones do not label them either.
+# - --pull=never: the tests pull images first, so a slow pull never eats the worker's `docker run` timeout.
+if [ "$1" = "run" ]; then
+  shift
+  me="$(id -u):$(id -g)"
+  n=$#
+  i=0
+  prev=""
+  while [ "$i" -lt "$n" ]; do
+    arg="$1"
+    shift
+    if [ "$prev" = "--user" ] && [ "$arg" = "$me" ]; then
+      arg="32011:32011"
+    fi
+    set -- "$@" "$arg"
+    prev="$arg"
+    i=$((i + 1))
+  done
+  exec podman run --userns=keep-id:uid=32011,gid=32011 --user "${PHONECLUSTER_SHIM_IMAGE_USER:-0:0}" \
+    --pull=never --security-opt label=disable "$@"
+fi
+exec podman "$@"

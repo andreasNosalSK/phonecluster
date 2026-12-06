@@ -394,7 +394,12 @@ class _LauncherCase(unittest.TestCase):
         full = {k: v for k, v in os.environ.items() if not k.startswith(prefixes) and k not in drop}
         full["PATH"] = f"{self.bin}:{full['PATH']}"
         full.update(env)
-        return subprocess.run(["sh", str(EDGE_DIR / script), *args], env=full, capture_output=True, text=True, timeout=20)
+        # Run each script with the shell its shebang names, as the profiles do (`bash install_paper.sh`):
+        # `sh` is dash on Debian and Ubuntu, which rejects bash syntax that bash-as-sh (Fedora) accepts.
+        path = EDGE_DIR / script
+        with path.open(encoding="utf-8") as fh:
+            shell = "bash" if "bash" in fh.readline() else "sh"
+        return subprocess.run([shell, str(path), *args], env=full, capture_output=True, text=True, timeout=20)
 
 
 class TestGo2rtcLauncher(_LauncherCase):
@@ -1012,8 +1017,11 @@ class TestHardenedThirdPartyProfiles(unittest.TestCase):
             self.assertEqual(ad["mounts"][0]["container"], first_mount, name)
             self.assertEqual(ad["command"], command, name)
             self.assertTrue((EDGE_DIR / script).is_file(), script)
-        runner = validate_profile(json.loads((APPS_DIR / "forgejo-runner.json").read_text(encoding="utf-8")))
-        self.assertTrue(runner["adapters"]["tier3_docker"]["run_as_worker_user"])
+        # Both images drop to their own uid 1000, which cannot write the worker's data folder (seen in a real
+        # container: Syncthing stopped at "save cert: ... permission denied"), so they run as the worker instead.
+        for name in ("forgejo-runner", "syncthing"):
+            prof = validate_profile(json.loads((APPS_DIR / f"{name}.json").read_text(encoding="utf-8")))
+            self.assertTrue(prof["adapters"]["tier3_docker"]["run_as_worker_user"], name)
         for name, secret_key in (("adguard-home", "ADGUARD_ADMIN_PASSWORD"), ("filebrowser", "FILEBROWSER_ADMIN_PASSWORD")):
             self.assertEqual(self._env(name)[secret_key], f"{{{{secret:{name}}}}}")
         memos = validate_profile(json.loads((APPS_DIR / "memos-notes.json").read_text(encoding="utf-8")))

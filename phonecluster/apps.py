@@ -22,8 +22,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.parse
+import uuid
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .appsecrets import (
     describe_app_credentials,
@@ -34,6 +36,7 @@ from .auth import read_json_object_bounded, safe_json_dumps
 from .config import (
     IngressRouteConfig,
     NodeConfig,
+    exclusive_file_lock,
     format_host_port,
     validate_app_name,
 )
@@ -50,6 +53,7 @@ LOG = logging.getLogger("phonecluster.apps")
 
 MAX_PROFILE_BYTES = 64 * 1024  # 64 KiB cap for custom profile JSON imports
 _MAX_WORKER_SVC_RESP_BYTES = 1024 * 1024  # 1 MiB cap (accommodates JSON-escaped ANSI log tails)
+_MOVE_READY_TIMEOUT = 20.0
 _DIRECT_OPENER = build_worker_opener()  # Pinned TLS to workers (deploy env carries app passwords)
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -302,6 +306,11 @@ def validate_profile(raw: Any) -> dict[str, Any]:
                     entry[opt_str] = sv
             clean_adapters[ad_name] = entry
 
+    mounts = clean_adapters.get("tier3_docker", {}).get("mounts", [])
+    move_requires_restore = raw.get("move_requires_restore", bool(mounts))
+    if not isinstance(move_requires_restore, bool):
+        raise ValueError("move_requires_restore must be a boolean")
+
     return {
         "name": name,
         "type": "app",
@@ -317,6 +326,7 @@ def validate_profile(raw: Any) -> dict[str, Any]:
         "max_ram_mb": max_ram,
         "max_cpus": max_cpus,
         "thermal_pausable": thermal_pausable,
+        "move_requires_restore": move_requires_restore,
         "preferred_tiers": pref_tiers,
         "persistent_dir": pdir,
         "ports": ports,
@@ -709,29 +719,56 @@ class AppManager:
         cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
         return cfg_p.parent / "apps_state.json"
 
-    def load_apps_state(self, *, config_path: Path | str | None = None) -> dict[str, dict[str, Any]]:
+    def load_apps_state(self, *, config_path: Path | str | None = None, strict: bool = False) -> dict[str, dict[str, Any]]:
         """Load Master-side non-secret deployed apps state from `config/apps_state.json`."""
         p = self._apps_state_path(config_path)
-        if not p.is_file() or p.is_symlink():
-            return {}
         try:
+            if p.is_symlink():
+                raise ValueError(f"Refusing symlink at {p}")
             raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                apps_obj = raw.get("apps") if isinstance(raw.get("apps"), dict) else raw
-                return {str(k): dict(v) for k, v in apps_obj.items() if isinstance(v, dict)}
+            if not isinstance(raw, dict):
+                raise ValueError(f"Invalid deployment state in {p}")
+            if "schema_version" in raw and raw["schema_version"] != 1:
+                raise ValueError(f"Unsupported deployment state version in {p}")
+            wrapped = raw.get("apps")
+            has_legacy_wrapper = isinstance(wrapped, dict) and all(isinstance(v, dict) for v in wrapped.values())
+            apps = wrapped if "schema_version" in raw or has_legacy_wrapper else raw
+            if not isinstance(apps, dict) or any(not isinstance(v, dict) for v in apps.values()):
+                raise ValueError(f"Invalid deployment records in {p}")
+            return apps
+        except FileNotFoundError:
+            return {}
         except (OSError, ValueError):
-            pass
-        return {}
+            if strict:
+                raise
+            return {}
 
     def _save_apps_state(self, apps_map: dict[str, dict[str, Any]], *, config_path: Path | str | None = None) -> None:
         from .state_vault import _atomic_write_bytes
 
         p = self._apps_state_path(config_path)
         payload = {"schema_version": 1, "apps": apps_map}
-        try:
-            _atomic_write_bytes(p, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
-        except OSError as exc:
-            LOG.debug("Could not persist apps_state.json at %s: %s", p, exc)
+        _atomic_write_bytes(p, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
+
+    @contextmanager
+    def _edit_apps_state(self, config_path: Path | str | None) -> Iterator[dict[str, dict[str, Any]]]:
+        p = self._apps_state_path(config_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive_file_lock(p.with_name(f".{p.name}.lock")):
+            apps = self.load_apps_state(config_path=config_path, strict=True)
+            yield apps
+            self._save_apps_state(apps, config_path=config_path)
+
+    @contextmanager
+    def _app_operation(self, name: str, config_path: Path | str | None) -> Iterator[None]:
+        """Serialize competing CLI and dashboard changes for one app, including remote operations."""
+        if config_path is None:
+            yield
+            return
+        directory = self._apps_state_path(config_path).parent
+        directory.mkdir(parents=True, exist_ok=True)
+        with exclusive_file_lock(directory / f".move-{name}.lock"):
+            yield
 
     def _record_app_state(
         self,
@@ -746,26 +783,26 @@ class AppManager:
         config_path: Path | str | None = None,
     ) -> None:
         from .stack_sync import sanitize_env_for_export
-        import time as _t
+        with self._edit_apps_state(config_path) as cur:
+            if cur.get(app_name, {}).get("pending_move"):
+                raise ValueError(f"Finish or cancel the prepared move of '{app_name}' first")
+            cur[app_name] = {
+                "app": app_name, "node_id": node_id, "adapter": adapter, "tier": tier,
+                "env": sanitize_env_for_export(env_overrides), "expose": bool(expose),
+                "ports": list(ports or []), "updated_at": int(time.time()),
+            }
 
-        cur = self.load_apps_state(config_path=config_path)
-        cur[app_name] = {
-            "app": app_name,
-            "node_id": node_id,
-            "adapter": adapter,
-            "tier": tier,
-            "env": sanitize_env_for_export(env_overrides),
-            "expose": bool(expose),
-            "ports": list(ports or []),
-            "updated_at": int(_t.time()),
-        }
-        self._save_apps_state(cur, config_path=config_path)
-
-    def _remove_app_state(self, app_name: str, *, config_path: Path | str | None = None) -> None:
-        cur = self.load_apps_state(config_path=config_path)
-        if app_name in cur:
-            cur.pop(app_name, None)
-            self._save_apps_state(cur, config_path=config_path)
+    def _remove_app_state(self, app_name: str, *, node_id: str, config_path: Path | str | None = None) -> None:
+        with self._edit_apps_state(config_path) as cur:
+            rec = cur.get(app_name)
+            if rec is None:
+                return
+            if not rec.get("node_id") or rec["node_id"] == node_id:
+                del cur[app_name]
+            elif (rec.get("pending_move") or {}).get("to_node") == node_id:
+                rec.pop("pending_move")
+            elif (rec.get("previous_copy") or {}).get("node_id") == node_id:
+                rec.pop("previous_copy")
 
     def _worker_request(
         self,
@@ -937,6 +974,8 @@ class AppManager:
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
         start_ingress_listener: bool = True,
+        create_only: bool = False,
+        _move_id: str | None = None,
         config_path: Path | str | None = None,
         _stack_services: dict[str, str] | None = None,
         _visited_stacks: frozenset[str] | None = None,
@@ -970,6 +1009,7 @@ class AppManager:
                     ingress_manager=ingress_manager,
                     save_config_fn=save_config_fn,
                     start_ingress_listener=start_ingress_listener,
+                    create_only=create_only,
                     config_path=config_path,
                     _stack_services=stack_services,
                     _visited_stacks=next_visited,
@@ -998,6 +1038,27 @@ class AppManager:
                 "services": step_results,
             }
 
+        with self._app_operation(profile["name"], config_path):
+            return self._deploy_one(
+                profile, clean_env_ov, target_node=target_node, target_tier=target_tier, exclude_nodes=exclude_nodes,
+                expose=expose, ingress_manager=ingress_manager, save_config_fn=save_config_fn,
+                start_ingress_listener=start_ingress_listener, config_path=config_path, stack_services=_stack_services,
+                create_only=create_only, move_id=_move_id,
+            )
+
+    def _deploy_one(
+        self, profile: dict[str, Any], clean_env_ov: dict[str, str], *,
+        target_node: str | None, target_tier: int | None, exclude_nodes: set[str] | None, expose: bool,
+        ingress_manager: Any | None, save_config_fn: Any | None, start_ingress_listener: bool,
+        config_path: Path | str | None, stack_services: dict[str, str] | None, create_only: bool, move_id: str | None,
+    ) -> dict[str, Any]:
+        if config_path is not None:
+            state = self.load_apps_state(config_path=config_path, strict=True)
+            record = state.get(profile["name"], {})
+            if record.get("pending_move"):
+                raise ValueError(f"Finish or cancel the prepared move of '{profile['name']}' before redeploying")
+            if record.get("previous_copy"):
+                raise ValueError(f"Complete source cleanup for '{profile['name']}' on {record['previous_copy']['node_id']} before redeploying")
         snapshots = self.controller.poll_health()
         with self.controller.config_lock:
             snap, adapter, reason = select_node_for_app(
@@ -1017,7 +1078,7 @@ class AppManager:
                 port_override=self.controller.gateway_port_override,
             )
 
-        services_env = self._build_services_env(_stack_services)
+        services_env = self._build_services_env(stack_services)
         ad_cfg = profile["adapters"].get(adapter) or {}
         adapter_env = ad_cfg.get("env") if isinstance(ad_cfg.get("env"), dict) else {}
         # Strict env precedence: services_env < env_defaults < adapter_cfg.env < user env_overrides < Network Guard proxy_env
@@ -1044,7 +1105,10 @@ class AppManager:
                 deploy_payload["_install_script_name"] = loaded_script[0]
                 deploy_payload["_install_script_content"] = loaded_script[1]
 
-        code, resp = self._worker_request(node, "POST", "/services/deploy", payload=deploy_payload, timeout_sec=320.0)
+        path = "/services/deploy-new" if create_only else "/services/deploy"
+        if move_id is not None:
+            deploy_payload["move_id"] = move_id
+        code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0)
         if code != 200 or not resp.get("deployed"):
             return {
                 "ok": False,
@@ -1053,7 +1117,9 @@ class AppManager:
                 "node_id": node.id,
                 "adapter": adapter,
                 "placement_reason": reason,
-                "error": resp.get("error") or f"HTTP {code}",
+                "status_code": code,
+                "error": (f"Sync the updated worker to {node.id} to enable create-only deployments"
+                          if create_only and code == 404 else resp.get("error") or f"HTTP {code}"),
             }
 
         exposed_routes: list[dict[str, Any]] = []
@@ -1084,18 +1150,6 @@ class AppManager:
                     expose_warnings.append(f"Could not auto-expose {route.proto.upper()}:{route.listen_port}: {exc}")
 
         eff_tier = 3 if adapter == "tier3_docker" else (2 if adapter == "tier2_debian" else 1)
-        if config_path is not None:
-            self._record_app_state(
-                profile["name"],
-                node_id=node.id,
-                adapter=adapter,
-                tier=eff_tier,
-                env_overrides=clean_env_ov,
-                expose=expose,
-                ports=profile.get("ports"),
-                config_path=config_path,
-            )
-
         result = {
             "ok": True,
             "type": "app",
@@ -1107,6 +1161,15 @@ class AppManager:
             "ingress_routes": exposed_routes,
             "warnings": expose_warnings,
         }
+        if config_path is not None:
+            try:
+                self._record_app_state(
+                    profile["name"], node_id=node.id, adapter=adapter, tier=eff_tier,
+                    env_overrides=clean_env_ov, expose=expose, ports=profile.get("ports"),
+                    config_path=config_path,
+                )
+            except (OSError, ValueError) as exc:
+                return {**result, "ok": False, "error": f"Service deployed on {node.id}. Saving its master record failed: {exc}"}
         if generated_secret_keys:
             result["generated_secrets"] = generated_secret_keys
             result["credentials_hint"] = (
@@ -1182,6 +1245,9 @@ class AppManager:
         matches = [d for d in deployed if d.get("name") == clean_name]
         if not matches:
             raise KeyError(f"Service '{clean_name}' is not deployed on any online node")
+        if len(matches) > 1:
+            nodes = ", ".join(sorted(str(m["node_id"]) for m in matches))
+            raise ValueError(f"'{clean_name}' is registered on {nodes}. Specify the worker explicitly")
         with self.controller.config_lock:
             return self.controller.config.get_node(str(matches[0]["node_id"]))
 
@@ -1191,31 +1257,246 @@ class AppManager:
         action: str,
         *,
         node_id: str | None = None,
+        if_deployment_id: str | None = None,
         purge_data: bool = False,
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
         config_path: Path | str | None = None,
     ) -> dict[str, Any]:
         clean_name = validate_app_name(app_name)
+        with self._app_operation(clean_name, config_path):
+            return self._service_action_locked(
+                clean_name, action, node_id=node_id, if_deployment_id=if_deployment_id, purge_data=purge_data,
+                ingress_manager=ingress_manager, save_config_fn=save_config_fn, config_path=config_path,
+            )
+
+    def _service_action_locked(
+        self, clean_name: str, action: str, *, node_id: str | None, if_deployment_id: str | None = None,
+        purge_data: bool = False, ingress_manager: Any | None = None, save_config_fn: Any | None = None,
+        config_path: Path | str | None = None, cancel_pending: bool = False,
+    ) -> dict[str, Any]:
         node = self._find_service_node(clean_name, node_id=node_id)
+        tracked_copy = False
+        if config_path is not None:
+            record = self.load_apps_state(config_path=config_path, strict=True).get(clean_name, {})
+            pending = record.get("pending_move") or {}
+            previous = record.get("previous_copy") or {}
+            if action == "remove" and pending and record.get("node_id") == node.id:
+                return {"ok": False, "name": clean_name, "node_id": node.id,
+                        "error": "Finish the prepared move or remove the staged copy before removing its source"}
+            if pending.get("to_node") == node.id:
+                if action == "remove":
+                    if not cancel_pending:
+                        return {"ok": False, "name": clean_name, "node_id": node.id,
+                                "error": f"Cancel this prepared move with pc apps move {clean_name} --cancel"}
+                    from .config import load_config
+                    routes = load_config(config_path).ingress_routes
+                    if any(r.app_name == clean_name and r.target_node == node.id for r in routes):
+                        return {"ok": False, "name": clean_name, "node_id": node.id,
+                                "error": "Routes already point to the prepared destination. Retry the move with --finish"}
+                if_deployment_id = pending["deployment_id"]
+                tracked_copy = True
+            elif previous.get("node_id") == node.id:
+                if_deployment_id = previous["deployment_id"]
+                tracked_copy = True
+        payload = {"action": action, "purge_data": bool(purge_data)}
+        if if_deployment_id is not None:
+            payload["if_deployment_id"] = if_deployment_id
         code, resp = self._worker_request(
             node,
             "POST",
-            f"/services/{clean_name}/action",
-            payload={"action": action, "purge_data": bool(purge_data)},
-            timeout_sec=30.0,
+            f"/services/{clean_name}/" + ("action-if-current" if if_deployment_id is not None else "action"),
+            payload=payload,
+            timeout_sec=320.0 if action in {"start", "restart"} else 30.0,
         )
+        if tracked_copy and action == "remove" and code in {404, 409}:
+            # A repeated removal, or a reservation which never reached this worker. Retire only
+            # our bookkeeping once the worker confirms the expected instance is absent.
+            status, inventory = self._worker_request(node, "GET", "/services", timeout_sec=3.0)
+            rows = inventory.get("services")
+            if status == 200 and isinstance(rows, list) and all(
+                isinstance(row, dict) and (row.get("name") != clean_name or
+                  ("deployment_id" in row and row["deployment_id"] != if_deployment_id)) for row in rows
+            ):
+                self._remove_app_state(clean_name, node_id=node.id, config_path=config_path)
+                return {"ok": True, "name": clean_name, "node_id": node.id, "expected_instance_absent": True}
         if code != 200 or not resp.get("ok"):
             return {"ok": False, "node_id": node.id, "name": clean_name, "error": resp.get("error") or f"HTTP {code}"}
         if action == "remove":
-            if ingress_manager is not None:
-                try:
-                    ingress_manager.unexpose_for_app(clean_name, save_fn=save_config_fn)
-                except Exception as exc:
-                    LOG.warning("Failed cleaning up ingress routes for removed app '%s': %s", clean_name, exc)
-            if config_path is not None:
-                self._remove_app_state(clean_name, config_path=config_path)
+            try:
+                if ingress_manager is not None:
+                    ingress_manager.unexpose_for_app(clean_name, target_node=node.id, save_fn=save_config_fn)
+                if config_path is not None:
+                    self._remove_app_state(clean_name, node_id=node.id, config_path=config_path)
+            except (OSError, ValueError, RuntimeError) as exc:
+                return {"ok": False, "node_id": node.id, "name": clean_name,
+                        "error": f"Worker removed the service. Check the master routes and placement record: {exc}"}
         return {"ok": True, "node_id": node.id, "name": clean_name, **resp}
+
+    def _service_on_worker(self, node: NodeConfig, name: str, timeout: float = 3.0) -> dict[str, Any]:
+        code, data = self._worker_request(node, "GET", "/services", timeout_sec=timeout)
+        if code != 200 or not isinstance(data.get("services"), list):
+            raise ValueError(f"Could not read services on {node.id}: {data.get('error') or f'HTTP {code}'}")
+        for svc in data["services"]:
+            if isinstance(svc, dict) and svc.get("name") == name:
+                return svc
+        raise ValueError(f"Service '{name}' is missing on {node.id}")
+
+    def _check_move_destination(self, node: NodeConfig, profile: dict[str, Any], pending: dict[str, Any]) -> None:
+        """Wait briefly for the staged worker and the profile's advertised TCP health port."""
+        adapter = pending["adapter"]
+        ports = pending["ports"]
+        tcp_port = (profile.get("healthcheck") or {}).get("tcp")
+        if tcp_port:
+            spec = next((p for p in ports if p["proto"] == "tcp" and p["internal"] == tcp_port), None)
+            if spec is not None:
+                tcp_port = self._worker_port_for_adapter(profile, adapter, spec)
+        install_only = (profile.get("mode") == "toolchain" and adapter != "tier3_docker"
+                        and not profile["adapters"][adapter].get("start_cmd"))
+        deadline = time.monotonic() + _MOVE_READY_TIMEOUT
+        while True:
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                svc = self._service_on_worker(node, profile["name"], min(3.0, remaining))
+            except ValueError as exc:
+                error = str(exc)
+            else:
+                if svc.get("deployment_id") != pending["deployment_id"]:
+                    raise ValueError("The prepared destination instance was replaced. Check both workers")
+                if svc.get("adapter") != adapter or validate_ports_spec(svc.get("ports")) != ports:
+                    raise ValueError("Destination adapter or port mappings changed since preparation")
+                if svc.get("bootstrap_pending"):
+                    started = self._service_action_locked(
+                        profile["name"], "start", node_id=node.id, if_deployment_id=pending["deployment_id"],
+                    )
+                    if not started.get("ok"):
+                        raise ValueError(f"Destination start failed: {started.get('error')}. Fix the cause and retry --finish")
+                    svc = started.get("service") or {}
+                    if svc.get("deployment_id") != pending["deployment_id"] or svc.get("bootstrap_pending"):
+                        raise ValueError("The destination did not confirm first start of the staged instance")
+                    deadline = time.monotonic() + _MOVE_READY_TIMEOUT
+                status = svc.get("status")
+                if install_only and status == "stopped" and not svc.get("last_error"):
+                    return
+                error = f"Destination service reports {status!r}"
+                if status == "running":
+                    if not tcp_port:
+                        return
+                    host = self.controller.transport.data_host(node)
+                    timeout = min(1.5, max(0.1, deadline - time.monotonic()))
+                    probe = self.controller.probe_tcp_endpoint(host, tcp_port, timeout_sec=timeout)
+                    if probe.get("reachable"):
+                        return
+                    error = f"Destination TCP health port {tcp_port} on {node.id} is unreachable"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError(f"{error}. Check the destination and retry with --finish")
+            time.sleep(min(1.0, remaining))
+
+    def _stage_move(
+        self, profile: dict[str, Any], src: str, dest: str, *, target_tier: int | None,
+        adapter: str, rec: dict[str, Any], clean_env: dict[str, str], save: Any, config_path: Path | str,
+    ) -> dict[str, Any]:
+        """Create a destination registration without touching placement or ingress."""
+        from .stack_sync import sanitize_env_for_export
+
+        name = profile["name"]
+        source_node = self._find_service_node(name, node_id=src)
+        service = self._service_on_worker(source_node, name)
+        if not isinstance(service.get("deployment_id"), str):
+            raise ValueError(f"Sync and restart the updated worker on {src} so cleanup can identify the source instance")
+        src_adapter = service.get("adapter") or rec.get("adapter")
+        if src_adapter not in profile["adapters"]:
+            raise ValueError(f"Unknown source adapter on {src}")
+        ports = validate_ports_spec(service.get("ports", rec.get("ports", profile["ports"])))
+        env = {**(rec.get("env") or {}), **clean_env}
+        pending = {
+            "to_node": dest, "adapter": adapter, "deployment_id": uuid.uuid4().hex,
+            "source_adapter": src_adapter, "source_deployment_id": service.get("deployment_id"),
+            "ports": ports, "env": sanitize_env_for_export(env),
+        }
+        # Record the operation before contacting the destination. A lost reply can be recovered
+        # by this exact ID, even if a different copy of the app already lives there.
+        with self._edit_apps_state(config_path) as records:
+            if records.get(name, {}) != rec:
+                raise ValueError("The source deployment record changed during preparation")
+            records[name] = {**rec, "app": name, "node_id": src, "pending_move": pending}
+        try:
+            deployed = self.deploy(
+                name, target_node=dest, target_tier=target_tier, env_overrides=env,
+                ports_override=ports, expose=False, create_only=True, _move_id=pending["deployment_id"],
+                save_config_fn=save,
+            )
+        except (ValueError, KeyError) as exc:
+            raise ValueError(f"{exc}. Check {dest} and cancel with pc apps move {name} --cancel before retrying") from exc
+        actual = deployed.get("service") or {}
+        if actual.get("deployment_id") != pending["deployment_id"]:
+            target = self._find_service_node(name, node_id=dest)
+            try:
+                actual = self._service_on_worker(target, name)
+            except ValueError:
+                actual = {}
+        if actual.get("deployment_id") == pending["deployment_id"]:
+            if actual.get("adapter") != adapter or validate_ports_spec(actual.get("ports")) != ports:
+                raise ValueError(f"The staged adapter or ports differ from the plan. Use pc apps move {name} --cancel and retry")
+            return pending
+        error = deployed.get("error") or "Destination did not confirm the requested move ID"
+        if deployed.get("status_code") in {400, 401, 403, 404, 409, 507}:
+            self._remove_app_state(name, node_id=dest, config_path=config_path)
+            raise ValueError(error)
+        raise ValueError(f"{error}. Check pc apps ps. If staged, finish after restore. "
+                         f"To cancel, run pc apps move {name} --cancel")
+
+    def _finish_move(
+        self, profile: dict[str, Any], src: str, node: NodeConfig, pending: dict[str, Any], *,
+        config_path: Path | str, ingress_manager: Any | None, save: Any, purge_source: bool,
+    ) -> dict[str, Any]:
+        from .ingress import IngressManager
+
+        name = profile["name"]
+        dest = node.id
+        adapter = pending["adapter"]
+        phase = "readiness"
+        try:
+            self._check_move_destination(node, profile, pending)
+            ports = pending["ports"]
+            port_map = {
+                (p["proto"], self._worker_port_for_adapter(profile, pending["source_adapter"], p)):
+                    self._worker_port_for_adapter(profile, adapter, p)
+                for p in ports
+            }
+            manager = ingress_manager or IngressManager(self.controller)
+            # The per-app lock spans both writes. A failed placement write keeps the pending
+            # record and the source, so --finish can repeat a route switch already on disk.
+            phase = "ingress"
+            offline_ports = manager.retarget_app(name, src, dest, port_map, save_fn=save)
+            phase = "save_placement"
+            with self._edit_apps_state(config_path) as records:
+                current = records.get(name, {})
+                if current.get("node_id") != src or current.get("pending_move") != pending:
+                    raise ValueError("The prepared deployment changed. Check both workers before continuing")
+                tier = next(t for t, key in _TIER_TO_ADAPTER.items() if key == adapter)
+                records[name] = {"app": name, "node_id": dest, "adapter": adapter, "tier": tier,
+                                 "env": pending["env"], "ports": ports, "expose": current.get("expose", True),
+                                 "updated_at": int(time.time()),
+                                 "previous_copy": {"node_id": src, "deployment_id": pending["source_deployment_id"]}}
+            remove_cmd = f"pc apps remove {name} --node {src}"
+            if purge_source:
+                remove_cmd += " --purge-data"
+            if offline_ports:
+                return {"ok": False, "phase": "awaiting_ingress", "ports_to_verify": offline_ports,
+                        "error": f"Inspect the listed ingress ports. Reload Config from Disk in the dashboard or restart "
+                                 f"pc ingress serve, verify traffic reaches {dest}, "
+                                 f"then run {remove_cmd}. The old worker service is still registered"}
+            phase = "source_cleanup"
+            cleanup = self._service_action_locked(name, "remove", node_id=src, purge_data=purge_source,
+                                                  if_deployment_id=pending["source_deployment_id"], config_path=config_path)
+            if not cleanup.get("ok"):
+                return {"ok": False, "phase": phase, "source_cleanup": cleanup,
+                        "error": f"Destination is active. Check {src} and retry {remove_cmd}: {cleanup.get('error')}"}
+            return {"ok": True, "phase": "complete", "source_cleanup": cleanup}
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            return {"ok": False, "phase": phase, "error": str(exc)}
 
     def move_app(
         self,
@@ -1226,97 +1507,106 @@ class AppManager:
         target_tier: int | None = None,
         dry_run: bool = False,
         purge_source: bool = False,
+        prepare: bool = False,
+        finish: bool = False,
+        cancel: bool = False,
+        env_overrides: dict[str, str] | None = None,
         config_path: Path | str | None = None,
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
     ) -> dict[str, Any]:
-        """Migrate a managed app to another eligible uncordoned node cleanly (deploy new -> re-point Ingress -> stop old)."""
-        clean_name = validate_app_name(app_name)
-        profile = self.catalog.get_profile(clean_name)
+        """Stage a separate deployment, verify it, switch its routes, then remove the source."""
+        from .config import DEFAULT_CONFIG_PATH, save_config
+
+        name = validate_app_name(app_name)
+        profile = self.catalog.get_profile(name)
         if profile["type"] != "app":
-            raise ValueError(f"'{clean_name}' is a stack; move individual apps instead")
-
-        src_id = from_node
-        state_map = self.load_apps_state(config_path=config_path)
-        rec = state_map.get(clean_name) or {}
-        if not src_id:
-            if rec.get("node_id"):
-                src_id = str(rec["node_id"])
+            raise ValueError(f"'{name}' is a stack. Move its apps individually")
+        if sum((prepare, finish, cancel)) > 1:
+            raise ValueError("Choose one of --prepare, --finish and --cancel")
+        if purge_source and not finish:
+            raise ValueError("Use --purge-source only with --finish after checking the restored data")
+        if (finish or cancel) and (env_overrides or target_tier is not None):
+            raise ValueError("Set --env and --tier when preparing the destination")
+        clean_env = validate_env_map(env_overrides)
+        cfg = self.controller.config
+        if config_path is None:
+            config_path = cfg._source[0] if cfg._source else DEFAULT_CONFIG_PATH
+        guard = nullcontext() if dry_run else self._app_operation(name, config_path)
+        with guard:
+            rec = self.load_apps_state(config_path=config_path, strict=True).get(name, {})
+            src = from_node or rec.get("node_id")
+            if not src:
+                src = self._find_service_node(name).id
+            if rec.get("node_id") and rec["node_id"] != src:
+                raise ValueError(f"Master records '{name}' on {rec['node_id']}. Check both workers with pc apps ps")
+            if target_node == src:
+                raise ValueError(f"App '{name}' is already on {src}")
+            pending = rec.get("pending_move")
+            if cancel:
+                if not pending or (target_node and target_node != pending["to_node"]):
+                    raise ValueError("No matching staged destination to cancel")
+                dest = pending["to_node"]
+                result = {"app": name, "from_node": src, "to_node": dest, "adapter": pending["adapter"]}
+                if dry_run:
+                    return {**result, "ok": True, "dry_run": True, "phase": "would_cancel"}
+                outcome = self._service_action_locked(
+                    name, "remove", node_id=dest, config_path=config_path, cancel_pending=True,
+                )
+                return {**result, **outcome, "phase": "cancelled" if outcome.get("ok") else "cancel"}
+            if finish:
+                if not pending or (target_node and target_node != pending["to_node"]):
+                    raise ValueError("No matching prepared move. Check pc apps ps and the chosen destination")
+                dest = pending["to_node"]
+                reason = "prepared destination"
+                with self.controller.config_lock:
+                    node = self.controller.config.get_node(dest)
+                    if node.cordoned or dest in self.controller.config.gateway.quarantined_nodes:
+                        raise ValueError(f"Prepared destination {dest} is cordoned or quarantined")
+                adapter = pending["adapter"]
             else:
-                src_node_obj = self._find_service_node(clean_name)
-                src_id = src_node_obj.id
+                if pending:
+                    raise ValueError(f"'{name}' is already staged on {pending['to_node']}. Use --finish or --cancel")
+                previous = rec.get("previous_copy")
+                if previous:
+                    raise ValueError(f"Verify the active destination, then finish cleanup with pc apps remove {name} --node {previous['node_id']}")
+                snaps = self.controller.poll_health()
+                with self.controller.config_lock:
+                    snap, adapter, reason = select_node_for_app(
+                        profile, snaps, self.controller.config, target_node=target_node,
+                        target_tier=target_tier, exclude_nodes={src},
+                    )
+                node = snap.node
+                dest = node.id
+            result = {"app": name, "from_node": src, "to_node": dest, "adapter": adapter, "placement_reason": reason}
+            if dry_run:
+                return {**result, "ok": True, "dry_run": True, "requires_restore": profile["move_requires_restore"]}
+            if profile["move_requires_restore"] and not (prepare or finish):
+                return {**result, "ok": False, "phase": "requires_restore",
+                        "error": f"Use pc apps move {name} --to {dest} --prepare, restore the app data, then use --finish"}
 
-        if target_node and target_node == src_id:
-            raise ValueError(f"App '{clean_name}' is already on node '{src_id}'")
+            def persist_config() -> None:
+                save_config(self.controller.config, config_path)
 
-        # Select best destination node excluding `src_id` (and skipping cordoned/quarantined/hot nodes)
-        snapshots = self.controller.poll_health()
-        with self.controller.config_lock:
-            dest_snap, dest_adapter, reason = select_node_for_app(
-                profile,
-                snapshots,
-                self.controller.config,
-                target_node=target_node,
-                target_tier=target_tier,
-                exclude_nodes={src_id},
+            save = save_config_fn or persist_config
+            phase = "prepare"
+            try:
+                if not finish:
+                    pending = self._stage_move(
+                        profile, src, dest, target_tier=target_tier,
+                        adapter=adapter, rec=rec, clean_env=clean_env, save=save, config_path=config_path,
+                    )
+                    result["adapter"] = pending["adapter"]
+                    if prepare:
+                        return {**result, "ok": True, "phase": "prepared"}
+
+            except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                return {**result, "ok": False, "phase": phase, "error": str(exc)}
+            outcome = self._finish_move(
+                profile, src, node, pending, config_path=config_path,
+                ingress_manager=ingress_manager, save=save, purge_source=purge_source,
             )
-        dest_id = dest_snap.node.id
-        if dry_run:
-            return {
-                "ok": True,
-                "dry_run": True,
-                "app": clean_name,
-                "from_node": src_id,
-                "to_node": dest_id,
-                "adapter": dest_adapter,
-                "placement_reason": reason,
-            }
-
-        saved_env = rec.get("env") if isinstance(rec.get("env"), dict) else {}
-        saved_expose = bool(rec.get("expose", True))
-        dep_res = self.deploy(
-            clean_name,
-            target_node=dest_id,
-            target_tier=target_tier,
-            env_overrides=saved_env,
-            exclude_nodes={src_id},
-            expose=saved_expose,
-            ingress_manager=ingress_manager,
-            save_config_fn=save_config_fn,
-            config_path=config_path,
-        )
-        if not dep_res.get("ok"):
-            return {
-                "ok": False,
-                "app": clean_name,
-                "from_node": src_id,
-                "to_node": dest_id,
-                "error": dep_res.get("error") or "destination deploy failed",
-            }
-
-        # Stop/remove old service instance on source node AFTER destination is live (keeps old data unless purge_source=True)
-        src_cleanup: dict[str, Any] = {"ok": True}
-        try:
-            src_cleanup = self.service_action(
-                clean_name,
-                "remove",
-                node_id=src_id,
-                purge_data=purge_source,
-                ingress_manager=None,  # Ingress already re-pointed to destination!
-                config_path=None,
-            )
-        except Exception as exc:
-            src_cleanup = {"ok": False, "error": str(exc)}
-
-        return {
-            "ok": True,
-            "app": clean_name,
-            "from_node": src_id,
-            "to_node": dest_id,
-            "adapter": dep_res.get("adapter"),
-            "placement_reason": reason,
-            "source_cleanup": src_cleanup,
-        }
+            return {**result, **outcome}
 
     def audit_containers(self) -> dict[str, Any]:
         """Query `GET /services/audit` across all configured cluster nodes in parallel."""

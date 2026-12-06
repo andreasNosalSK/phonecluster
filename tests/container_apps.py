@@ -1,0 +1,1085 @@
+#!/usr/bin/env python3
+"""Real-container checks for the PhoneCluster app catalog.
+
+The unit tests mock `docker run`. These checks deploy catalog apps for real, through the same worker
+code a phone runs (`ServiceSupervisor.deploy_service`, with the payload the Master builds), and then talk
+to them: generated logins must work, default ones must not, setup wizards must be closed, and nothing
+may crash-loop or hit permission errors on its data folder.
+
+- Tier 3 runs each app's container with Docker, or with rootless Podman through
+  `tests/container_shim/docker`, which gives the data folders the ownership they have on a phone.
+- Tier 2 runs the worker inside a Debian 13 container whose chroot path is a symlink to its own root,
+  so the real apt / install_cmd / start_cmd path runs as it does in a phone's Debian 13 chroot. Tier 2
+  installers download ARM64 builds, so those apps only pass on an ARM64 machine (CI uses GitHub's ARM64
+  runners); the apt-only ones also run elsewhere.
+
+Opt-in, because it pulls images and takes a while:
+
+    PHONECLUSTER_CONTAINER_TESTS=1 python3 -m unittest discover -s tests -p test_container_apps.py -v
+
+    PHONECLUSTER_CONTAINER_APPS    comma-separated apps (default: every app with checks)
+    PHONECLUSTER_CONTAINER_TIERS   3, 2 or 3,2 (default: 3)
+    PHONECLUSTER_CONTAINER_ENGINE  docker or podman (default: Docker when its daemon answers, else Podman)
+    PHONECLUSTER_CONTAINER_PRUNE   1 = delete each app's image afterwards (CI disk space)
+    PHONECLUSTER_CONTAINER_KEEP    1 = leave containers and data folders in place for debugging
+
+    python3 tests/container_apps.py list                list the apps with checks
+    python3 tests/container_apps.py changed <git ref>   apps a change since <git ref> affects (CI)
+    python3 tests/container_apps.py run <app> [--tier 2] deploy one app and print its checks
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from phonecluster.apps import validate_profile  # noqa: E402
+from phonecluster.appsecrets import resolve_secret_refs  # noqa: E402
+from phonecluster.supervisor import ServiceSupervisor  # noqa: E402
+
+ENABLE_ENV = "PHONECLUSTER_CONTAINER_TESTS"
+APPS_ENV = "PHONECLUSTER_CONTAINER_APPS"
+TIERS_ENV = "PHONECLUSTER_CONTAINER_TIERS"
+ENGINE_ENV = "PHONECLUSTER_CONTAINER_ENGINE"
+PRUNE_ENV = "PHONECLUSTER_CONTAINER_PRUNE"
+KEEP_ENV = "PHONECLUSTER_CONTAINER_KEEP"
+
+# Debian 13 with Python: stands in for a phone's Debian 13 chroot, with the worker running inside it.
+TIER2_IMAGE = "python:3.13-slim-trixie"
+TIER2_CHROOT = "/data/local/debian"  # inside that container: a symlink to its own root
+SHIM_DIR = REPO / "tests" / "container_shim"
+APP_SECRET_KEY = "c0ffee" + "5" * 58  # test-only Master app_secret_key: the secrets it derives are throwaway
+STABLE_SEC = 8.0
+PERMISSION_MARKERS = (
+    "permission denied",
+    "eacces",
+    "operation not permitted",
+    "read-only file system",
+    "unable to open database file",
+    "can't create",
+    "cannot create",
+)
+# Any change here can break every app's deploy, so the CI job then tests them all.
+CORE_PATHS = (
+    "phonecluster/apps.py",
+    "phonecluster/supervisor.py",
+    "phonecluster/appsecrets.py",
+    "tests/container_apps.py",
+    "tests/container_shim/",
+    "tests/test_container_apps.py",
+    ".github/workflows/container-tests.yml",
+)
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+
+
+def run_cmd(argv: list[str], *, timeout: float = 120.0, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                              timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(argv, 124, _text(exc.stdout), _text(exc.stderr) + f"\ntimed out after {timeout:g}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_OPENER_NO_REDIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def http(method: str, url: str, body: Any = None, *, headers: dict[str, str] | None = None,
+         follow: bool = True, timeout: float = 15.0) -> tuple[int, str, list[tuple[str, str]]]:
+    """One request; returns (status, body, header pairs). Status 0 means no HTTP answer at all."""
+    hdrs = dict(headers or {})
+    data: bytes | None
+    if body is None or isinstance(body, bytes):
+        data = body
+    else:
+        data = json.dumps(body).encode()
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    opener = _OPENER if follow else _OPENER_NO_REDIRECT
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace"), list(resp.headers.items())
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.read().decode("utf-8", "replace"), list((exc.headers or {}).items())
+        finally:
+            exc.close()
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+        return 0, str(exc), []
+
+
+def basic(user: str, password: str) -> dict[str, str]:
+    return {"Authorization": "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()}
+
+
+def poll(fn: Callable[[], Any], until: Callable[[Any], bool], timeout: float, interval: float = 2.0) -> Any:
+    deadline = time.monotonic() + timeout
+    value = fn()
+    while not until(value) and time.monotonic() < deadline:
+        time.sleep(interval)
+        value = fn()
+    return value
+
+
+def wait_http(url: str, timeout: float) -> int:
+    """First status below 500 within `timeout`, else the last one seen."""
+    return poll(lambda: http("GET", url, follow=False)[0], lambda code: 0 < code < 500, timeout)
+
+
+def tcp_ready(port: int, host: str = "127.0.0.1") -> bool:
+    """True once something answers on the port. Docker and Podman accept connections on a published port
+    before the app listens and then drop them, so a connection that closes at once does not count."""
+    try:
+        with socket.create_connection((host, port), timeout=3) as sock:
+            sock.settimeout(1.5)
+            try:
+                return sock.recv(1) != b""
+            except socket.timeout:
+                return True  # open and waiting for the client to speak first
+    except OSError:
+        return False
+
+
+def free_port() -> int:
+    """A port that is free for both TCP and UDP (DNS and Syncthing publish both)."""
+    for _ in range(100):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+            tcp.bind(("0.0.0.0", 0))
+            port = int(tcp.getsockname()[1])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            try:
+                udp.bind(("0.0.0.0", port))
+            except OSError:
+                continue
+        return port
+    raise RuntimeError("no free port found")
+
+
+def lan_ip() -> str:
+    """This machine's LAN address (no packet is sent), or "" when there is none."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(("192.0.2.1", 9))
+            ip = str(sock.getsockname()[0])
+        except OSError:
+            return ""
+    return "" if ip.startswith("127.") else ip
+
+
+def https_get(port: int, *, server_name: str = "localhost", path: str = "/", timeout: float = 15.0) -> tuple[int, str]:
+    """GET over TLS with SNI but without certificate checks (the app's own internal CA signs it)."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    chunks: list[bytes] = []
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=server_name) as tls:
+                tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n".encode())
+                while True:
+                    chunk = tls.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+    except (OSError, ssl.SSLError) as exc:
+        return 0, str(exc)
+    text = b"".join(chunks).decode("utf-8", "replace")
+    match = re.match(r"HTTP/\d(?:\.\d)? (\d{3})", text)
+    return (int(match.group(1)) if match else 0), text
+
+
+def wyoming_describe(port: int, timeout: float = 20.0) -> dict[str, Any]:
+    """Send a Wyoming `describe` event and return the `info` answer (header type plus its data)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(b'{"type": "describe"}\n')
+        with sock.makefile("rb") as stream:
+            header = json.loads(stream.readline() or b"{}")
+            data = dict(header.get("data") or {})
+            length = int(header.get("data_length") or 0)
+            if length:
+                data.update(json.loads(stream.read(length)))
+    return {"type": header.get("type"), **data}
+
+
+def mqtt_connack(port: int, user: str | None = None, password: str | None = None) -> int:
+    """MQTT 3.1.1 CONNECT; the CONNACK return code (0 accepted, 4/5 refused), or -1 when the broker hangs up."""
+
+    def field_(text: str) -> bytes:
+        raw = text.encode()
+        return len(raw).to_bytes(2, "big") + raw
+
+    flags = 0x02 | (0x80 if user is not None else 0) | (0x40 if password is not None else 0)
+    body = field_("MQTT") + bytes([4, flags]) + (30).to_bytes(2, "big") + field_("pc-container-test")
+    if user is not None:
+        body += field_(user)
+    if password is not None:
+        body += field_(password)
+    size, encoded = len(body), b""
+    while True:
+        digit, size = size % 128, size // 128
+        encoded += bytes([digit | (0x80 if size else 0)])
+        if not size:
+            break
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"\x10" + encoded + body)
+            reply = b""
+            while len(reply) < 4:
+                chunk = sock.recv(4 - len(reply))
+                if not chunk:
+                    return -1
+                reply += chunk
+    except OSError:
+        return -1
+    return reply[3] if reply[0] == 0x20 else -1
+
+
+def redis_replies(port: int, *commands: list[str]) -> list[str]:
+    """Send RESP commands and return the first line of each reply."""
+    out: list[str] = []
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock, sock.makefile("rb") as stream:
+        for cmd in commands:
+            request = f"*{len(cmd)}\r\n".encode()
+            for word in cmd:
+                raw = word.encode()
+                request += f"${len(raw)}\r\n".encode() + raw + b"\r\n"
+            sock.sendall(request)
+            out.append(stream.readline().decode("utf-8", "replace").strip())
+    return out
+
+
+def permission_errors(log_text: str) -> list[str]:
+    lowered = log_text.lower()
+    return sorted({marker for marker in PERMISSION_MARKERS if marker in lowered})
+
+
+def load_profile(app: str) -> dict[str, Any]:
+    return validate_profile(json.loads((REPO / "apps" / f"{app}.json").read_text(encoding="utf-8")))
+
+
+def master_payload(profile: dict[str, Any], adapter: str, extra_env: dict[str, str] | None = None,
+                   chroot_path: str = "") -> dict[str, Any]:
+    """The deploy payload `AppManager.deploy` sends to a worker (phonecluster/apps.py), for one app."""
+    ad_cfg = profile["adapters"][adapter]
+    adapter_env = ad_cfg.get("env") if isinstance(ad_cfg.get("env"), dict) else {}
+    combined = {**profile.get("env_defaults", {}), **adapter_env, **(extra_env or {})}
+    env, _ = resolve_secret_refs(profile["name"], combined, lambda: APP_SECRET_KEY)
+    payload: dict[str, Any] = {**profile, "adapter": adapter, "env": env, "chroot_path": chroot_path}
+    if ad_cfg.get("install_script"):
+        script = REPO / ad_cfg["install_script"]
+        payload["_install_script_name"] = script.name
+        payload["_install_script_content"] = script.read_text(encoding="utf-8")
+    return payload
+
+
+class _TestWorker:
+    node_id = "container-test"
+
+
+# --------------------------------------------------------------------------- container engine
+
+
+class Engine:
+    """The container CLI the tests drive: Docker, or rootless Podman behind tests/container_shim."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+
+    @classmethod
+    def detect(cls) -> Engine:
+        wanted = os.environ.get(ENGINE_ENV, "").strip().lower()
+        if wanted:
+            if wanted not in ("docker", "podman"):
+                raise RuntimeError(f"{ENGINE_ENV} must be docker or podman, not {wanted!r}")
+            if not shutil.which(wanted):
+                raise RuntimeError(f"{wanted} is not installed")
+            return cls(wanted)
+        if shutil.which("docker"):
+            version = run_cmd(["docker", "--version"], timeout=20)
+            if "podman" not in (version.stdout + version.stderr).lower():
+                if run_cmd(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=60).returncode == 0:
+                    return cls("docker")
+        if shutil.which("podman"):
+            return cls("podman")
+        raise RuntimeError("Neither a running Docker daemon nor Podman was found")
+
+    def cli(self, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+        return run_cmd([self.kind, *args], timeout=timeout)
+
+    def qualified(self, image: str) -> str:
+        """Podman refuses ambiguous short image names without a TTY; the profiles mean Docker Hub."""
+        if self.kind != "podman":
+            return image
+        first = image.split("/", 1)[0]
+        if "/" in image and ("." in first or ":" in first or first == "localhost"):
+            return image
+        return f"docker.io/{image}" if "/" in image else f"docker.io/library/{image}"
+
+    def ensure_image(self, image: str) -> None:
+        ref = self.qualified(image)
+        if self.cli("image", "inspect", ref, timeout=60).returncode == 0:
+            return
+        res = self.cli("pull", ref, timeout=1800)
+        if res.returncode != 0:
+            raise RuntimeError(f"could not pull {ref}: {(res.stderr or res.stdout).strip()[-400:]}")
+
+    def remove_image(self, image: str) -> None:
+        self.cli("rmi", "-f", self.qualified(image), timeout=300)
+
+    def image_user(self, image: str) -> str:
+        return self.cli("image", "inspect", "-f", "{{.Config.User}}", self.qualified(image), timeout=60).stdout.strip()
+
+    def state(self, container: str) -> tuple[str, int]:
+        res = self.cli("inspect", "-f", "{{.State.Status}} {{.RestartCount}}", container, timeout=60)
+        parts = res.stdout.split()
+        if res.returncode != 0 or len(parts) != 2:
+            return "missing", 0
+        return parts[0], int(parts[1])
+
+    def logs(self, container: str, tail: int = 500) -> str:
+        res = self.cli("logs", "--tail", str(tail), container, timeout=60)
+        return res.stdout + res.stderr
+
+    def exec(self, container: str, argv: list[str], *, user: str = "", workdir: str = "",
+             timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+        args = ["exec"]
+        if user:
+            args += ["-u", user]
+        if workdir:
+            args += ["-w", workdir]
+        return self.cli(*args, container, *argv, timeout=timeout)
+
+    def remove(self, container: str) -> None:
+        self.cli("rm", "-f", container, timeout=120)
+
+    def host_alias(self) -> str:
+        """The address a container uses to reach a port published on this machine."""
+        if self.kind == "podman":
+            return "host.containers.internal"
+        res = self.cli("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}", timeout=60)
+        return res.stdout.strip() or "172.17.0.1"
+
+    def remove_tree(self, path: Path, image: str) -> None:
+        """Delete a data folder whose files a container created (and so may own)."""
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+        if self.kind == "podman":
+            run_cmd(["podman", "unshare", "rm", "-rf", str(path)], timeout=300)
+        else:
+            self.cli("run", "--rm", "--user", "0:0", "--entrypoint", "/bin/sh", "-v", f"{path}:/cleanup", image,
+                     "-c", "rm -rf /cleanup/* /cleanup/.[!.]* /cleanup/..?*", timeout=300)
+            shutil.rmtree(path, ignore_errors=True)
+        if path.exists():
+            print(f"warning: could not remove {path}", file=sys.stderr)
+
+    @contextlib.contextmanager
+    def as_docker(self, image: str):  # type: ignore[no-untyped-def]
+        """Point the worker's `docker` calls at this engine."""
+        if self.kind == "docker":
+            yield
+            return
+        saved = {key: os.environ.get(key) for key in ("PATH", "PHONECLUSTER_SHIM_IMAGE_USER")}
+        os.environ["PATH"] = f"{SHIM_DIR}{os.pathsep}{os.environ.get('PATH', '')}"
+        os.environ["PHONECLUSTER_SHIM_IMAGE_USER"] = self.image_user(image) or "0:0"
+        try:
+            yield
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+
+# --------------------------------------------------------------------------- results and context
+
+
+@dataclass
+class Check:
+    label: str
+    ok: bool
+    detail: str = ""
+
+
+@dataclass
+class Ctx:
+    """What a check needs about one deployed app."""
+
+    app: str
+    tier: int
+    env: dict[str, str]
+    ports: dict[int, int]  # the profile's internal port -> the port it answers on at 127.0.0.1
+    engine: Engine | None = None  # Tier 3 only
+    container: str = ""  # Tier 3 only
+    supervisor: ServiceSupervisor | None = None
+    results: list[Check] = field(default_factory=list)
+
+    def base(self, internal: int, scheme: str = "http") -> str:
+        return f"{scheme}://127.0.0.1:{self.ports[internal]}"
+
+    def expect(self, label: str, ok: bool, detail: str = "") -> bool:
+        self.results.append(Check(label, bool(ok), str(detail)[:600]))
+        return bool(ok)
+
+    def logs(self) -> str:
+        if self.engine is not None and self.container:
+            return self.engine.logs(self.container)
+        if self.supervisor is not None:
+            log_file = self.supervisor.logs_dir / f"{self.app}.log"
+            with contextlib.suppress(OSError):
+                return log_file.read_text(encoding="utf-8", errors="replace")[-60000:]
+        return ""
+
+    def wait_for_log(self, needles: tuple[str, ...], timeout: float) -> str:
+        found = poll(lambda: next((n for n in needles if n in self.logs()), ""), bool, timeout)
+        return str(found or "")
+
+    def alive(self) -> tuple[bool, str]:
+        if self.engine is not None and self.container:
+            status, restarts = self.engine.state(self.container)
+            return status == "running" and restarts == 0, f"state={status} restarts={restarts}"
+        if self.supervisor is not None:
+            svc = self.supervisor._services.get(self.app)  # noqa: SLF001 - the test reads the worker's own record
+            if svc is None:
+                return False, "service record is gone"
+            return svc.status == "running" and svc.restarts == 0, f"status={svc.status} restarts={svc.restarts} {svc.last_error}".strip()
+        return False, "nothing to inspect"
+
+    def failures(self) -> str:
+        return "; ".join(f"{c.label}: {c.detail}" for c in self.results if not c.ok)[:600]
+
+    def exec(self, argv: list[str], *, user: str = "", workdir: str = "", timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+        if self.engine is None or not self.container:
+            raise RuntimeError("exec needs a Tier 3 container")
+        return self.engine.exec(self.container, argv, user=user, workdir=workdir, timeout=timeout)
+
+
+@dataclass(frozen=True)
+class AppSpec:
+    """How to test one app. `check` adds app-specific expectations after the common ones pass."""
+
+    tiers: tuple[int, ...] = (3,)
+    check: Callable[[Ctx], None] | None = None
+    ready: tuple[int, ...] | None = None  # internal TCP ports to wait for (default: every TCP port)
+    settle: float = 180.0  # seconds to wait for those ports
+    stays_up: bool = True
+    needs: str = ""  # another app to deploy first; `prepare` turns its Ctx into extra env for this one
+    prepare: Callable[[Ctx], dict[str, str]] | None = None
+    known_issue: str = ""  # expected to fail until fixed; docs/SECURITY.md "Known limitations" lists these
+    # Tier 2 installers that need operator-supplied input (a pinned package and its checksum) must refuse
+    # without it; the Tier 2 check then expects the deploy to fail with this message.
+    tier2_refusal: str = ""
+
+
+@dataclass
+class Outcome:
+    app: str
+    tier: int
+    checks: list[Check]
+    logs: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.checks) and all(c.ok for c in self.checks)
+
+    def report(self) -> str:
+        lines = [f"{self.app} (Tier {self.tier})"]
+        lines += [f"  [{'PASS' if c.ok else 'FAIL'}] {c.label}" + (f" -- {c.detail}" if c.detail else "") for c in self.checks]
+        return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- app checks
+
+
+def check_adguard(ctx: Ctx) -> None:
+    web = ctx.base(3000)
+    user, password = ctx.env["ADGUARD_ADMIN_USER"], ctx.env["ADGUARD_ADMIN_PASSWORD"]
+    # The launcher finishes AdGuard's setup over its local API right after the first start.
+    code = poll(lambda: http("GET", web + "/control/install/get_addresses")[0], lambda c: c not in (0, 200), 90)
+    ctx.expect("setup wizard is closed", code in (401, 403), f"/control/install/get_addresses -> HTTP {code}")
+    code = http("GET", web + "/control/status")[0]
+    ctx.expect("admin API needs a login", code in (401, 403), f"/control/status -> HTTP {code}")
+    code = http("POST", web + "/control/login", {"name": user, "password": password})[0]
+    ctx.expect("generated admin login works", code == 200, f"HTTP {code}")
+    code = http("POST", web + "/control/login", {"name": user, "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (400, 401, 403), f"HTTP {code}")
+
+
+def check_beszel(ctx: Ctx) -> None:
+    base = ctx.base(8090)
+    ctx.expect("server answers /api/health", wait_http(base + "/api/health", 90) == 200)
+    email, password = ctx.env["USER_EMAIL"], ctx.env["USER_PASSWORD"]
+    for collection, label in (("_superusers", "superuser"), ("users", "user")):
+        code = http("POST", f"{base}/api/collections/{collection}/auth-with-password",
+                    {"identity": email, "password": password})[0]
+        ctx.expect(f"generated {label} login works", code == 200, f"HTTP {code}")
+    code = http("POST", f"{base}/api/collections/users/auth-with-password", {"identity": email, "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (400, 401, 403), f"HTTP {code}")
+    code, body, _ = http("GET", base + "/api/beszel/first-run")
+    ctx.expect("first-run setup is already over", code == 200 and '"firstRun":false' in body.replace(" ", ""),
+               f"HTTP {code} {body[:120]!r}")
+
+
+def check_caddy(ctx: Ctx) -> None:
+    code = wait_http(ctx.base(8082) + "/", 60)
+    ctx.expect("HTTP port answers", 0 < code < 500, f"HTTP {code}")
+    status, body = poll(lambda: https_get(ctx.ports[8444]), lambda r: r[0] == 200, 60)
+    ctx.expect("HTTPS serves the starter site with an internal certificate",
+               status == 200 and "PhoneCluster Local HTTPS Ready" in body, f"HTTP {status} {body[-160:]!r}")
+
+
+def check_forgejo(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    admin = basic(ctx.env["FORGEJO_ADMIN_USER"], ctx.env["FORGEJO_ADMIN_PASSWORD"])
+    ctx.expect("server answers /api/healthz", wait_http(base + "/api/healthz", 240) == 200)
+    seen = ctx.wait_for_log(("phonecluster: created Forgejo admin", "phonecluster: Forgejo admin", "phonecluster: could not"), 180)
+    ctx.expect("launcher reports the admin", seen in ("phonecluster: created Forgejo admin", "phonecluster: Forgejo admin"),
+               seen or "no phonecluster line in the log")
+    code, body, _ = http("GET", base + "/", follow=False)
+    title_match = re.search(r"<title>(.*?)</title>", body, re.S | re.I)
+    title = title_match.group(1).strip() if title_match else ""
+    ctx.expect("home page is not the install page", code == 200 and bool(title) and "install" not in title.lower(),
+               f"HTTP {code} title={title!r}")
+    code = http("GET", base + "/install", follow=False)[0]
+    ctx.expect("/install is closed", code in (302, 303, 403, 404, 405), f"HTTP {code}")
+    code, body, _ = http("GET", base + "/api/v1/user", headers=admin)
+    try:
+        is_admin = bool(json.loads(body).get("is_admin"))
+    except ValueError:
+        is_admin = False
+    ctx.expect("generated admin login works and is site admin", code == 200 and is_admin, f"HTTP {code}")
+    code, body, _ = http("GET", base + "/user/sign_up")
+    ctx.expect("self-registration is closed", code in (403, 404) or "disabled" in body.lower(), f"HTTP {code}")
+    res = ctx.exec(["sh", "-c", "grep -E '^(INSTALL_LOCK|SECRET_KEY|DISABLE_REGISTRATION) ' /data/gitea/conf/app.ini"])
+    settings = {ln.split("=", 1)[0].strip(): ln.split("=", 1)[1].strip() for ln in res.stdout.splitlines() if "=" in ln}
+    ctx.expect("app.ini: install locked, generated SECRET_KEY, registration off",
+               settings.get("INSTALL_LOCK") == "true" and settings.get("SECRET_KEY") == ctx.env["SECRET_KEY"]
+               and settings.get("DISABLE_REGISTRATION") == "true",
+               ", ".join(f"{k}={'<generated>' if k == 'SECRET_KEY' else v}" for k, v in settings.items()))
+
+
+def check_filebrowser(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("server answers /health", wait_http(base + "/health", 60) == 200)
+    user, password = ctx.env["FILEBROWSER_ADMIN_USER"], ctx.env["FILEBROWSER_ADMIN_PASSWORD"]
+    code, body, _ = http("POST", base + "/api/login", {"username": user, "password": password, "recaptcha": ""})
+    ctx.expect("generated admin login works", code == 200 and body.count(".") == 2, f"HTTP {code}")
+    code = http("POST", base + "/api/login", {"username": "admin", "password": "admin", "recaptcha": ""})[0]
+    ctx.expect("default admin/admin is refused", code in (401, 403), f"HTTP {code}")
+
+
+def prepare_forgejo_runner(forgejo: Ctx) -> dict[str, str]:
+    token = ""
+    for argv in (["forgejo", "actions", "generate-runner-token"], ["forgejo", "forgejo-cli", "actions", "generate-runner-token"]):
+        res = forgejo.exec(argv, user="git")
+        lines = res.stdout.strip().splitlines()
+        if res.returncode == 0 and lines and re.fullmatch(r"[A-Za-z0-9]{20,}", lines[-1].strip()):
+            token = lines[-1].strip()
+            break
+    if not token:
+        raise RuntimeError("Forgejo did not hand out a runner registration token")
+    assert forgejo.engine is not None
+    return {"FORGEJO_INSTANCE_URL": f"http://{forgejo.engine.host_alias()}:{forgejo.ports[3000]}",
+            "FORGEJO_RUNNER_TOKEN": token}
+
+
+def check_forgejo_runner(ctx: Ctx) -> None:
+    seen = ctx.wait_for_log(("declared successfully", "Error:", "level=error"), 150)
+    logs = ctx.logs()
+    ctx.expect("registers with Forgejo on its first start", "phonecluster: registered Forgejo runner" in logs,
+               next((ln for ln in logs.splitlines() if "rror" in ln), "")[:300])
+    ctx.expect("runner daemon is declared to Forgejo", seen == "declared successfully", seen or "no declare line")
+    alive, why = ctx.alive()
+    ctx.expect("daemon keeps running", alive, why)
+
+
+def check_homebox(ctx: Ctx) -> None:
+    code, body, _ = http("GET", ctx.base(7745) + "/api/v1/status")
+    ctx.expect("status endpoint reports healthy", code == 200 and '"health":true' in body.replace(" ", ""), f"HTTP {code}")
+
+
+def check_memos(ctx: Ctx) -> None:
+    base = ctx.base(5230)
+    user, password = ctx.env["MEMOS_ADMIN_USER"], ctx.env["MEMOS_ADMIN_PASSWORD"]
+    ctx.expect("server answers /healthz", wait_http(base + "/healthz", 90) in (200, 204))
+    code, body, _ = http("POST", base + "/api/auth/signin", {"passwordCredentials": {"username": user, "password": password}})
+    try:
+        role = json.loads(body).get("user", {}).get("role", "")
+    except ValueError:
+        role = ""
+    ctx.expect("declared admin signs in with the generated password", code == 200 and role == "ADMIN", f"HTTP {code} role={role!r}")
+    code = http("POST", base + "/api/auth/signin", {"passwordCredentials": {"username": user, "password": "wrong-password"}})[0]
+    ctx.expect("wrong password is refused", code in (400, 401, 403), f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/users", {"username": "visitor", "password": "visitor-password-123", "role": "ADMIN"})
+    try:
+        signup_role = json.loads(body).get("role", "")
+    except ValueError:
+        signup_role = ""
+    ctx.expect("a later sign-up does not become admin", signup_role != "ADMIN", f"HTTP {code} role={signup_role!r}")
+
+
+def check_mosquitto(ctx: Ctx) -> None:
+    port, user = ctx.ports[1883], ctx.env["MQTT_USERNAME"]
+    code = mqtt_connack(port)
+    ctx.expect("anonymous clients are refused", code in (4, 5, -1), f"CONNACK {code}")
+    code = mqtt_connack(port, user, "wrong-password")
+    ctx.expect("wrong password is refused", code in (4, 5, -1), f"CONNACK {code}")
+    code = mqtt_connack(port, user, ctx.env["MQTT_PASSWORD"])
+    ctx.expect("generated login is accepted", code == 0, f"CONNACK {code}")
+
+
+def check_navidrome(ctx: Ctx) -> None:
+    base = ctx.base(4533)
+    ctx.expect("server answers /ping", wait_http(base + "/ping", 90) == 200)
+    login = base + "/auth/login"
+    code, body, _ = http("POST", login, {"username": "admin", "password": ctx.env["ND_DEVAUTOCREATEADMINPASSWORD"]})
+    ctx.expect("generated admin login works", code == 200 and '"isAdmin":true' in body.replace(" ", ""), f"HTTP {code}")
+    code = http("POST", login, {"username": "admin", "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (401, 403), f"HTTP {code}")
+
+
+def check_ntfy(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    topic, token = ctx.env["ALERTS_TOPIC"], ctx.env["NTFY_ALERTS_TOKEN"]
+    admin = basic(ctx.env["NTFY_ADMIN_USER"], ctx.env["NTFY_ADMIN_PASSWORD"])
+    bearer = {"Authorization": f"Bearer {token}"}
+    ctx.expect("server answers /v1/health", wait_http(base + "/v1/health", 60) == 200)
+    # The launcher adds the admin, the alerts token and their topic access right after the first start.
+    code = poll(lambda: http("POST", f"{base}/{topic}", b"published with the alerts token", headers=bearer)[0], lambda c: c == 200, 60)
+    ctx.expect("alerts token can publish to ALERTS_TOPIC", code == 200, f"HTTP {code}")
+    code = http("POST", f"{base}/{topic}", b"anonymous")[0]
+    ctx.expect("anonymous publish is refused", code in (401, 403), f"HTTP {code}")
+    code = http("GET", f"{base}/{topic}/json?poll=1")[0]
+    ctx.expect("anonymous read is refused", code in (401, 403), f"HTTP {code}")
+    code = http("POST", f"{base}/some-other-topic", b"x", headers=bearer)[0]
+    ctx.expect("alerts token cannot publish elsewhere", code in (401, 403), f"HTTP {code}")
+    code = http("GET", f"{base}/{topic}/json?poll=1", headers=bearer)[0]
+    ctx.expect("alerts token cannot read", code in (401, 403), f"HTTP {code}")
+    code, body, _ = http("GET", f"{base}/{topic}/json?poll=1", headers=admin)
+    ctx.expect("admin login reads the topic", code == 200 and "published with the alerts token" in body, f"HTTP {code}")
+    code = http("GET", f"{base}/{topic}/json?poll=1", headers=basic(ctx.env["NTFY_ADMIN_USER"], "wrong-password"))[0]
+    ctx.expect("wrong admin password is refused", code == 401, f"HTTP {code}")
+
+    # The real `pc alerts` delivery path, pointed at a LAN address as a phone's would be.
+    ip = lan_ip()
+    if not ip:
+        return
+    from phonecluster.alerts import AlertManager
+    from phonecluster.config import ClusterConfig, NodeConfig
+
+    cfg = ClusterConfig("container-test", "container-test-master-token-0123456789", [NodeConfig(id="m", host="127.0.0.1", role="master")])
+    cfg.alerts.ntfy_url = f"http://{ip}:{ctx.ports[80]}/{topic}"
+    cfg.alerts.ntfy_token = token
+    controller = type("_Controller", (), {"config": cfg, "config_lock": threading.RLock()})()
+    with tempfile.TemporaryDirectory() as state:
+        res = AlertManager(controller, state_dir=Path(state)).send_test_alert(message="pc alerts container test")
+    result = ((res.get("record") or {}).get("channels") or {}).get("ntfy") if isinstance(res, dict) else None
+    ctx.expect("`pc alerts` delivers a test alert with the token", bool(result and result.get("ok")), json.dumps(result)[:300])
+    code, body, _ = http("GET", f"{base}/{topic}/json?poll=1", headers=admin)
+    ctx.expect("admin sees the `pc alerts` message", "pc alerts container test" in body, f"HTTP {code}")
+
+
+def check_redis(ctx: Ctx) -> None:
+    replies = redis_replies(ctx.ports[6379], ["PING"], ["AUTH", "wrong-password"], ["AUTH", ctx.env["REDIS_PASSWORD"]], ["PING"])
+    ctx.expect("commands need the password", replies[0].startswith("-NOAUTH"), replies[0])
+    ctx.expect("wrong password is refused", replies[1].startswith("-"), replies[1])
+    ctx.expect("generated password works", replies[2] == "+OK" and replies[3] == "+PONG", f"{replies[2]} {replies[3]}")
+
+
+def check_syncthing(ctx: Ctx) -> None:
+    base = ctx.base(8384)
+    code, body, _ = poll(lambda: http("GET", base + "/rest/noauth/health"), lambda r: r[0] == 200, 60)
+    ctx.expect("health endpoint answers", code == 200 and "OK" in body, f"HTTP {code}")
+    code = http("GET", base + "/rest/system/version")[0]
+    ctx.expect("REST API needs a login", code in (401, 403), f"HTTP {code}")
+    # The web GUI's own login form; REST calls then need its session and CSRF token.
+    user, password = ctx.env["SYNCTHING_GUI_USER"], ctx.env["SYNCTHING_GUI_PASSWORD"]
+    login = base + "/rest/noauth/auth/password"
+    code = http("POST", login, {"username": user, "password": password, "stayLoggedIn": False})[0]
+    ctx.expect("generated GUI login works", code in (200, 204), f"HTTP {code}")
+    code = http("POST", login, {"username": user, "password": "wrong-password", "stayLoggedIn": False})[0]
+    ctx.expect("wrong password is refused", code in (401, 403), f"HTTP {code}")
+
+
+KUMA_LOGIN_JS = r"""
+const { io } = require("socket.io-client");
+const s = io("http://127.0.0.1:3001", { transports: ["websocket"] });
+s.on("connect", () => s.emit("needSetup", (need) => {
+  s.emit("login", { username: process.env.UPTIME_KUMA_ADMIN_USER, password: process.env.UPTIME_KUMA_ADMIN_PASSWORD, token: "" }, (r) => {
+    s.emit("login", { username: process.env.UPTIME_KUMA_ADMIN_USER, password: "wrong-password", token: "" }, (w) => {
+      console.log(JSON.stringify({ needSetup: need, loginOk: !!(r && r.ok), wrongOk: !!(w && w.ok) }));
+      process.exit(0);
+    });
+  });
+}));
+setTimeout(() => { console.log("timeout"); process.exit(1); }, 30000);
+"""
+
+
+def check_uptime_kuma(ctx: Ctx) -> None:
+    ctx.expect("server answers HTTP", wait_http(ctx.base(3001) + "/", 300) in (200, 302))
+    created = ("phonecluster: created the Uptime Kuma admin", "phonecluster: Uptime Kuma already has an admin")
+    seen = ctx.wait_for_log((*created, "phonecluster: Uptime Kuma rejected"), 180)
+    ctx.expect("launcher reports the admin", seen in created, seen or "no phonecluster line in the log")
+    res = ctx.exec(["node", "-e", KUMA_LOGIN_JS], workdir="/app", timeout=90)
+    try:
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = {}
+    ctx.expect("setup page is gone (needSetup=false)", out.get("needSetup") is False, (res.stdout + res.stderr).strip()[-300:])
+    ctx.expect("generated admin login works", out.get("loginOk") is True)
+    ctx.expect("wrong password is refused", out.get("wrongOk") is False)
+
+
+def check_vaultwarden(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    ctx.expect("server answers /alive", wait_http(base + "/alive", 90) == 200)
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    token = urllib.parse.quote(ctx.env["ADMIN_TOKEN"], safe="")
+    code, _, headers = http("POST", base + "/admin", f"token={token}".encode(), headers=form, follow=False)
+    cookie = any(k.lower() == "set-cookie" and "VW_ADMIN" in v for k, v in headers)
+    ctx.expect("generated ADMIN_TOKEN opens /admin", code in (200, 302, 303) and cookie, f"HTTP {code}, session cookie set={cookie}")
+    code = http("POST", base + "/admin", b"token=wrong-token", headers=form, follow=False)[0]
+    ctx.expect("wrong admin token is refused", code == 401, f"HTTP {code}")
+    # Current Bitwarden clients start a sign-up with send-verification-email; older ones post to register.
+    signup = {"email": "visitor@example.test", "name": "visitor", "receiveMarketingEmails": False,
+              "masterPasswordHash": "x" * 44, "masterPasswordHint": None, "key": "2.AAAA|BBBB|CCCC", "kdf": 0,
+              "kdfIterations": 600000, "keys": None}
+    code, body, route = 404, "", ""
+    for route in ("/identity/accounts/register/send-verification-email", "/identity/accounts/register", "/api/accounts/register"):
+        code, body, _ = http("POST", base + route, signup)
+        if code != 404:
+            break
+    ctx.expect("self-registration is refused", code == 400 and "not allowed" in body.lower(), f"{route}: HTTP {code} {body[:120]!r}")
+
+
+def wyoming_check(kind: str) -> Callable[[Ctx], None]:
+    def check(ctx: Ctx) -> None:
+        port = next(iter(ctx.ports.values()))
+
+        def describe() -> dict[str, Any]:
+            try:
+                return wyoming_describe(port)
+            except (OSError, ValueError):
+                return {}
+
+        info = poll(describe, lambda i: i.get("type") == "info", 60)
+        programs = info.get(kind) or []
+        ctx.expect(f"answers a Wyoming describe with its {kind} service", info.get("type") == "info" and bool(programs),
+                   f"type={info.get('type')!r} {kind}={[p.get('name') for p in programs][:3]}")
+
+    return check
+
+
+def check_zigbee2mqtt(ctx: Ctx) -> None:
+    # No coordinator in the test, so it cannot finish starting; it must get as far as trying the adapter.
+    seen = ctx.wait_for_log(("Starting Zigbee2MQTT version", "Error"), 120)
+    logs = ctx.logs()
+    ctx.expect("starts and reads its environment configuration", "Starting Zigbee2MQTT version" in logs, seen or "no start line")
+    ctx.expect("onboarding web page is not served", "onboarding" not in logs.lower(),
+               next((ln for ln in logs.splitlines() if "onboarding" in ln.lower()), "")[:200])
+
+
+SPECS: dict[str, AppSpec] = {
+    "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
+    "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
+    "caddy-local-https": AppSpec(tiers=(3, 2), check=check_caddy),
+    "devops-forgejo": AppSpec(check=check_forgejo, settle=300),
+    "filebrowser": AppSpec(tiers=(3, 2), check=check_filebrowser),
+    "forgejo-runner": AppSpec(check=check_forgejo_runner, needs="devops-forgejo", prepare=prepare_forgejo_runner),
+    "homebox": AppSpec(check=check_homebox),
+    "kiwix-offline-wiki": AppSpec(tiers=(3, 2), known_issue="kiwix-serve exits until a .zim file is added"),
+    "memos-notes": AppSpec(check=check_memos),
+    "mosquitto": AppSpec(tiers=(3, 2), check=check_mosquitto),
+    "navidrome": AppSpec(tiers=(3, 2), check=check_navidrome),
+    "ntfy-alerts": AppSpec(tiers=(3, 2), check=check_ntfy),
+    "redis-cache": AppSpec(tiers=(3, 2), check=check_redis),
+    "syncthing": AppSpec(tiers=(3, 2), check=check_syncthing, ready=(8384,)),
+    "uptime-kuma": AppSpec(check=check_uptime_kuma, settle=300),
+    "vaultwarden": AppSpec(tiers=(3, 2), check=check_vaultwarden,
+                           tier2_refusal="Vaultwarden is not in default Debian apt repos"),
+    "wyoming-openwakeword": AppSpec(check=wyoming_check("wake"), settle=300),
+    "wyoming-piper": AppSpec(check=wyoming_check("tts"), settle=300),
+    "wyoming-whisper": AppSpec(check=wyoming_check("asr"), settle=600),
+    "zigbee2mqtt": AppSpec(check=check_zigbee2mqtt, ready=(), stays_up=False),
+}
+
+
+# --------------------------------------------------------------------------- selection
+
+
+def selected_cases() -> list[tuple[str, int]]:
+    """(app, tier) pairs picked by PHONECLUSTER_CONTAINER_APPS and PHONECLUSTER_CONTAINER_TIERS."""
+    raw_tiers = [t.strip() for t in os.environ.get(TIERS_ENV, "3").split(",") if t.strip()]
+    if not raw_tiers or any(t not in ("2", "3") for t in raw_tiers):
+        raise ValueError(f"{TIERS_ENV} must list tiers 3 and/or 2, not {os.environ.get(TIERS_ENV)!r}")
+    tiers = sorted({int(t) for t in raw_tiers}, reverse=True)
+    raw_apps = os.environ.get(APPS_ENV, "").strip()
+    if not raw_apps or raw_apps == "all":
+        apps = sorted(SPECS)
+    else:
+        apps = [a.strip() for a in raw_apps.split(",") if a.strip()]
+        unknown = [a for a in apps if a not in SPECS]
+        if unknown:
+            raise ValueError(f"no container checks for {', '.join(unknown)} (have: {', '.join(sorted(SPECS))})")
+    cases = [(app, tier) for app in dict.fromkeys(apps) for tier in tiers if tier in SPECS[app].tiers]
+    if not cases:
+        raise ValueError(f"No container checks match apps {raw_apps!r} and tiers {raw_tiers!r}")
+    return cases
+
+
+def install_scripts(app: str) -> set[str]:
+    adapters = load_profile(app).get("adapters") or {}
+    return {str(cfg["install_script"]) for cfg in adapters.values() if isinstance(cfg, dict) and cfg.get("install_script")}
+
+
+def apps_for_paths(paths: list[str]) -> list[str] | None:
+    """Apps whose container checks a change to `paths` can affect; None means all of them."""
+    picked: set[str] = set()
+    for raw in paths:
+        path = raw.strip()
+        if not path:
+            continue
+        if any(path == core or (core.endswith("/") and path.startswith(core)) for core in CORE_PATHS):
+            return None
+        match = re.fullmatch(r"apps/([a-z0-9][a-z0-9_-]*)\.json", path)
+        if match:
+            if match.group(1) in SPECS:
+                picked.add(match.group(1))
+            continue
+        if path.startswith("scripts/apps/"):
+            picked.update(app for app in SPECS if path in install_scripts(app))
+    picked.update(app for app, spec in SPECS.items() if spec.needs in picked)
+    return sorted(picked)
+
+
+# --------------------------------------------------------------------------- running
+
+
+def _settle(ctx: Ctx, spec: AppSpec, profile: dict[str, Any]) -> bool:
+    """Common checks: the app starts, opens its ports, stays up and its log shows no permission errors."""
+    tcp_ports = sorted({int(p["internal"]) for p in profile.get("ports") or [] if p.get("proto", "tcp") == "tcp"})
+    wanted = list(spec.ready) if spec.ready is not None else tcp_ports
+    pending = set(wanted)
+    alive, why = ctx.alive()
+    started = time.monotonic()
+    deadline = started + spec.settle
+    while pending and time.monotonic() < deadline:
+        alive, why = ctx.alive()
+        if not alive and spec.stays_up:
+            break
+        pending = {p for p in pending if not tcp_ready(ctx.ports[p])}
+        if pending:
+            time.sleep(2)
+    if wanted or spec.stays_up:
+        probed = sorted(ctx.ports[p] for p in pending)
+        detail = f"no answer on port {probed} after {time.monotonic() - started:.0f}s ({why})" if pending else why
+        if not ctx.expect("starts and answers on its ports", not pending and (alive or not spec.stays_up), detail):
+            return False
+    if spec.stays_up:
+        time.sleep(STABLE_SEC)
+        alive, why = ctx.alive()
+        if not ctx.expect("stays up without restarts", alive, why):
+            return False
+    found = permission_errors(ctx.logs())
+    return ctx.expect("no permission errors in its log", not found, ", ".join(found) or "none")
+
+
+def _deploy_tier3(app: str, engine: Engine, workdir: Path, extra_env: dict[str, str],
+                  started: list[tuple[str, str]]) -> tuple[Ctx, dict[str, Any]]:
+    profile = load_profile(app)
+    image = profile["adapters"]["tier3_docker"]["image"]
+    engine.ensure_image(image)
+    host_ports: dict[int, int] = {}
+    for port in profile.get("ports") or []:
+        host_ports.setdefault(int(port["internal"]), free_port())
+    payload = master_payload(profile, "tier3_docker", extra_env)
+    payload["ports"] = [{**p, "expose": host_ports[int(p["internal"])]} for p in profile.get("ports") or []]
+    supervisor = ServiceSupervisor(_TestWorker(), state_dir=workdir / "state" / app, docker_data_root=workdir / "docker-data",
+                                   load_persisted=False)
+    started.append((f"pc-app-{app}", image))
+    with engine.as_docker(image):
+        code, resp = supervisor.deploy_service(payload)
+    ctx = Ctx(app=app, tier=3, env=payload["env"], ports=host_ports, engine=engine, container=f"pc-app-{app}")
+    ctx.expect("worker deploys the container", code == 200, f"HTTP {code} {resp.get('error', '')}".strip())
+    return ctx, profile
+
+
+def run_tier3(app: str, engine: Engine) -> Outcome:
+    spec = SPECS[app]
+    workdir = Path(tempfile.mkdtemp(prefix=f"pc-ct-{app}-"))
+    started: list[tuple[str, str]] = []
+    try:
+        extra_env: dict[str, str] = {}
+        if spec.needs:
+            dep, dep_profile = _deploy_tier3(spec.needs, engine, workdir, {}, started)
+            if not (dep.results[0].ok and _settle(dep, SPECS[spec.needs], dep_profile)):
+                return Outcome(app, 3, [Check(f"{spec.needs} (needed first) is up", False, dep.failures())], dep.logs())
+            if spec.prepare is not None:
+                try:
+                    extra_env = spec.prepare(dep)
+                except RuntimeError as exc:
+                    return Outcome(app, 3, [Check(f"{spec.needs} (needed first) is prepared", False, str(exc))], dep.logs())
+        ctx, profile = _deploy_tier3(app, engine, workdir, extra_env, started)
+        if ctx.results[0].ok and _settle(ctx, spec, profile) and spec.check is not None:
+            try:
+                spec.check(ctx)
+            except Exception as exc:  # noqa: BLE001 - report it as a failed check with the app's log
+                ctx.expect("app checks run to the end", False, f"{type(exc).__name__}: {exc}")
+        return Outcome(app, 3, ctx.results, ctx.logs())
+    finally:
+        if os.environ.get(KEEP_ENV) != "1":
+            for container, _ in started:
+                engine.remove(container)
+            if started:
+                engine.remove_tree(workdir, started[-1][1])
+            shutil.rmtree(workdir, ignore_errors=True)
+        if os.environ.get(PRUNE_ENV) == "1":
+            for _, image in started:
+                engine.remove_image(image)
+
+
+def run_tier2(app: str, engine: Engine) -> Outcome:
+    engine.ensure_image(TIER2_IMAGE)
+    container = f"pc-t2-{app}"
+    engine.remove(container)
+    args = ["run", "-d", "--name", container]
+    if engine.kind == "podman":
+        args += ["--security-opt", "label=disable"]
+    res = engine.cli(*args, "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{REPO}:/repo:ro", TIER2_IMAGE, "sleep", "infinity")
+    if res.returncode != 0:
+        return Outcome(app, 2, [Check("Tier 2 test container starts", False, (res.stderr or res.stdout)[-400:])])
+    try:
+        res = engine.exec(container, ["python3", "/repo/tests/container_apps.py", "_tier2-inside", app], timeout=2400)
+        report = None
+        for line in reversed(res.stdout.splitlines()):
+            if line.startswith("{"):
+                with contextlib.suppress(ValueError):
+                    report = json.loads(line)
+                    break
+        if not isinstance(report, dict):
+            return Outcome(app, 2, [Check("Tier 2 run reports back", False, (res.stdout + res.stderr)[-1500:])])
+        return Outcome(app, 2, [Check(**c) for c in report["checks"]], str(report.get("logs") or ""))
+    finally:
+        if os.environ.get(KEEP_ENV) != "1":
+            engine.remove(container)
+
+
+def _tier2_inside(app: str) -> int:
+    """Runs inside the Tier 2 test container (as root, like a phone's worker reaching its chroot)."""
+    spec = SPECS[app]
+    Path(TIER2_CHROOT).parent.mkdir(parents=True, exist_ok=True)
+    if not os.path.lexists(TIER2_CHROOT):
+        os.symlink("/", TIER2_CHROOT)
+    profile = load_profile(app)
+    payload = master_payload(profile, "tier2_debian", chroot_path=TIER2_CHROOT)
+    root = Path("/var/lib/phonecluster-test")
+    supervisor = ServiceSupervisor(_TestWorker(), state_dir=root / "state", docker_data_root=root / "docker-data", load_persisted=False)
+    # Natively the app listens on the profile's exposed port; there is no port mapping in between.
+    ports = {int(p["internal"]): int(p.get("expose") or p["internal"]) for p in profile.get("ports") or []}
+    ctx = Ctx(app=app, tier=2, env=payload["env"], ports=ports, supervisor=supervisor)
+    code, resp = supervisor.deploy_service(payload)
+    if spec.tier2_refusal:
+        error = str(resp.get("error", ""))
+        ctx.expect("refuses to install without the operator's pinned package (fails closed)",
+                   code != 200 and spec.tier2_refusal in error, f"HTTP {code} {error[:240]}")
+    elif ctx.expect("worker installs and starts it (apt, install_cmd, start_cmd)", code == 200,
+                    f"HTTP {code} {resp.get('error', '')}".strip()):
+        if _settle(ctx, spec, profile) and spec.check is not None:
+            try:
+                spec.check(ctx)
+            except Exception as exc:  # noqa: BLE001
+                ctx.expect("app checks run to the end", False, f"{type(exc).__name__}: {exc}")
+    print(json.dumps({"checks": [asdict(c) for c in ctx.results], "logs": ctx.logs()[-20000:]}), flush=True)
+    return 0
+
+
+def run_case(app: str, tier: int, engine: Engine) -> Outcome:
+    return run_tier2(app, engine) if tier == 2 else run_tier3(app, engine)
+
+
+# --------------------------------------------------------------------------- CLI
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "list":
+        for app in sorted(SPECS):
+            spec = SPECS[app]
+            note = f"  (known issue: {spec.known_issue})" if spec.known_issue else ""
+            if spec.tier2_refusal:
+                note += "  (Tier 2: must refuse without an operator-supplied package)"
+            print(f"{app:<24} tiers {','.join(str(t) for t in spec.tiers)}{note}")
+        return 0
+    if cmd == "changed" and len(rest) == 1:
+        res = run_cmd(["git", "-C", str(REPO), "diff", "--name-only", f"{rest[0]}...HEAD"], timeout=60)
+        if res.returncode != 0:
+            print(f"git diff failed: {res.stderr.strip()}", file=sys.stderr)
+            return 1
+        apps = apps_for_paths(res.stdout.splitlines())
+        print("all" if apps is None else ",".join(apps))
+        return 0
+    if cmd == "run" and rest:
+        tier = 3
+        if len(rest) == 3 and rest[1] == "--tier" and rest[2] in ("2", "3"):
+            tier = int(rest[2])
+        elif len(rest) != 1:
+            print(__doc__)
+            return 2
+        if rest[0] not in SPECS or tier not in SPECS[rest[0]].tiers:
+            print(f"no Tier {tier} container checks for {rest[0]!r}", file=sys.stderr)
+            return 2
+        outcome = run_case(rest[0], tier, Engine.detect())
+        print(outcome.report())
+        if not outcome.ok:
+            print("--- log tail ---\n" + outcome.logs[-4000:])
+        return 0 if outcome.ok else 1
+    if cmd == "_tier2-inside" and len(rest) == 1 and rest[0] in SPECS:
+        return _tier2_inside(rest[0])
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

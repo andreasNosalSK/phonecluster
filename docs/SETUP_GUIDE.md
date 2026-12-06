@@ -247,9 +247,30 @@ Worker `/health` reports Linux `/sys/class/power_supply/battery/` voltage (`volt
 ```bash
 pc node cordon node1 --reason "swapping cable"
 pc node drain node1 --dry-run          # preview managed app migrations
-pc node drain node1 --target node2     # cordon + move apps + re-point Ingress
+pc node drain node1 --target node2     # cordon and move eligible apps
 pc node uncordon node1
 ```
+
+#### Moving Home Assistant or another app with persistent data
+
+Sync the updated worker code to both phones and let the workers restart. The example moves Home Assistant from `node1` to `node2`. Substitute your node IDs. The master records the saved placement and the app's public port throughout the move.
+
+```bash
+pc apps move homeassistant --from-node node1 --to node2 --dry-run
+pc apps move homeassistant --from-node node1 --to node2 --prepare
+```
+
+Preparation registers a stopped destination. The source continues serving its existing routes. Supply any custom credential overrides again at preparation with `--env KEY=VALUE`. The master retains ordinary environment settings and regenerates its own managed credentials from the cluster key. A move uses the source worker's effective port mappings.
+
+1. Make an application-consistent backup. For a live database or an app that controls devices, stop writes and quiesce the old instance before the final backup or starting the restored copy. For a supervised Home Assistant instance you can use `pc apps stop homeassistant --node node1`.
+2. Transfer and restore the app data using the method appropriate to the app and adapters. For the built-in Home Assistant profile the Tier 3 container's `/config` mount is under `~/phonecluster/docker-data/homeassistant/config` on the worker by default. Tier 2 uses `/srv/phonecluster/homeassistant/config` inside Debian. Preserve file ownership and include the hidden `.storage` directory when restoring a config directory. Adapt USB device assignments and node-specific settings as needed.
+3. If you want to inspect the restored app before switching traffic, run `pc apps start homeassistant --node node2` and check its worker address. Then run `pc apps move homeassistant --finish`. Finish starts a still-staged destination, checks its service status, its declared TCP health port and enabled app-owned TCP route targets, and switches the saved routes together. Normal cleanup retains the source data.
+
+When the CLI reports `awaiting_ingress`, the source is still registered. Click **Reload Config from Disk** in the running dashboard, or restart the separately running `pc ingress serve` process. Repoint any untagged manual route listed for verification. Check the original public address for a known restored entity or setting, then run `pc apps remove homeassistant --node node1`. UDP protocols and application contents require an application-level check. Existing TCP sessions can remain connected to their original upstream until they close.
+
+If a destination check fails, correct the reported problem and retry `--finish`. Before routes have switched, cancel with `pc apps move homeassistant --cancel` and restart the old service if you stopped it. A retry or cancellation is tied to the staged instance's deployment ID. After a successful cutover with a source cleanup error, inspect the old worker and retry the node-specific removal shown by the CLI.
+
+Profiles declaring Docker data mounts require the explicit restore steps by default. Custom profiles can set `"move_requires_restore": true` for native data and `false` for a disposable deployment. `pc node drain` and `pc stack apply` report apps that need operator restoration. A profile without persistent state can still move in one command.
 
 ### 3. Declarative Cluster-as-Code (`pc stack`)
 Export a 100% secret-free `cluster-stack.json` suitable for Git, preview drift, and rebuild a cluster idempotently:

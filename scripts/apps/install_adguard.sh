@@ -45,6 +45,11 @@ if [ "${1:-install}" = "start" ]; then
   esac
   mkdir -p "${AGH_WORK}" "$(dirname "${AGH_CONF}")"
   if [ ! -f "${AGH_CONF}" ]; then
+    # The first-run setup talks to AdGuard's local API with wget (busybox in the image, apt on Tier 2).
+    if ! command -v wget >/dev/null 2>&1; then
+      echo "Error: wget is needed to finish AdGuard Home's first-run setup; install it (apt-get install wget)." >&2
+      exit 1
+    fi
     # After `exec`, AdGuard keeps this shell's PID, so the bootstrap can stop it if the setup fails.
     SERVER_PID=$$
     (

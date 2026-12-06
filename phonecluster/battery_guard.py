@@ -467,10 +467,18 @@ def drain_node(
                 ingress_manager=ingress_manager,
                 save_config_fn=save_config_fn,
             )
-            if res.get("ok"):
+            if dry_run and res.get("requires_restore"):
+                unmigratable.append({
+                    "app": app_name, "phase": "requires_restore", "kept_running": True,
+                    "error": f"Prepare {app_name} on {res['to_node']}, restore its data, then finish the move",
+                })
+            elif res.get("ok"):
                 migrated.append(res)
             else:
-                unmigratable.append({"app": app_name, "error": res.get("error") or "migration failed", "kept_running": True})
+                unmigratable.append({
+                    "app": app_name, "error": res.get("error") or "migration failed", "phase": res.get("phase"),
+                    "kept_running": None if res.get("phase") == "source_cleanup" else True,
+                })
         except Exception as exc:
             unmigratable.append({"app": app_name, "error": str(exc), "kept_running": True})
 

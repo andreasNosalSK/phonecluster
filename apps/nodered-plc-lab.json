@@ -1,6 +1,7 @@
 {
   "name": "nodered-plc-lab",
   "type": "app",
+  "move_requires_restore": true,
   "mode": "service",
   "category": "mechatronics",
   "tags": ["nodered", "plc", "modbus", "mqtt", "automation"],

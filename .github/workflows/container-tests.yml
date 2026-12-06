@@ -1,0 +1,91 @@
+name: Container tests
+
+# Deploys catalog apps in real containers on an ARM64 runner (the phones' architecture), through the
+# worker's own deploy code, and checks what unit tests cannot: that each app starts, writes its data
+# folder, and that its generated logins work while default logins and setup wizards stay closed.
+# Pull requests test the apps they change; the weekly run tests every app with checks, on Tier 3
+# (Docker) and Tier 2 (a Debian 13 chroot). See tests/container_apps.py.
+
+on:
+  workflow_call: # release.yml requests every registered app/tier before publishing
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "scripts/apps/**"
+      - "phonecluster/apps.py"
+      - "phonecluster/supervisor.py"
+      - "phonecluster/appsecrets.py"
+      - "tests/container_apps.py"
+      - "tests/container_shim/**"
+      - "tests/test_container_apps.py"
+      - ".github/workflows/container-tests.yml"
+  schedule:
+    - cron: "30 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      apps:
+        description: "Comma-separated apps, or all"
+        default: all
+      tiers:
+        description: "3, 2 or 3,2"
+        default: "3,2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  containers:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Pick the apps to test
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_APPS: ${{ inputs.apps }}
+          INPUT_TIERS: ${{ inputs.tiers }}
+        run: |
+          tiers="3,2"
+          if [ "$EVENT" = "pull_request" ]; then
+            apps="$(python3 tests/container_apps.py changed "$BASE_SHA")"
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            apps="${INPUT_APPS:-all}"
+            tiers="${INPUT_TIERS:-3,2}"
+          else
+            apps="all"
+          fi
+          case "$apps$tiers" in
+            *[!a-z0-9,_-]*) echo "::error::apps and tiers may only list app names and tier numbers"; exit 1 ;;
+          esac
+          echo "Apps: ${apps:-none affected}; tiers: $tiers"
+          {
+            echo "apps=$apps"
+            echo "tiers=$tiers"
+          } >> "$GITHUB_OUTPUT"
+          if [ -z "$apps" ]; then
+            echo "No affected app has a real-container check." >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'Selected apps: %s. Requested tiers: %s.\n' "$apps" "$tiers" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Run the container tests
+        if: steps.pick.outputs.apps != ''
+        env:
+          PHONECLUSTER_CONTAINER_TESTS: "1"
+          PHONECLUSTER_CONTAINER_ENGINE: docker
+          PHONECLUSTER_CONTAINER_PRUNE: "1"
+          PHONECLUSTER_CONTAINER_APPS: ${{ steps.pick.outputs.apps }}
+          PHONECLUSTER_CONTAINER_TIERS: ${{ steps.pick.outputs.tiers }}
+        run: python3 -m unittest discover -s tests -p test_container_apps.py -v

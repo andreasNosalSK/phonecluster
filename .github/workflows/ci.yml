@@ -12,11 +12,16 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          # 3.9 is the documented minimum, but end-of-life: setup-python has no build of it for
+          # Ubuntu releases after 24.04.
+          - python-version: "3.9"
+            os: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -25,17 +30,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Syntax check shell scripts
-        run: |
-          for script in install.sh scripts/*.sh; do
-            bash -n "$script"
-          done
-          for script in scripts/apps/*.sh; do
-            if head -n 1 "$script" | grep -q 'bash'; then
-              bash -n "$script"
-            else
-              sh -n "$script"
-            fi
-          done
+        run: sh tests/check_shell_syntax.sh
       - name: Run unittest suite
         run: python3 -W error -m unittest discover -s tests -v
       - name: Smoke-test the installed wheel
@@ -45,3 +40,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/pc-venv"
           "$RUNNER_TEMP/pc-venv/bin/pip" install --no-index "$RUNNER_TEMP"/wheels/*.whl
           python3 tests/smoke_wheel.py "$RUNNER_TEMP/pc-venv/bin/pc"
+      - name: Smoke-test sync from the Debian package
+        if: matrix.python-version == '3.12'
+        run: |
+          deb_dir="$RUNNER_TEMP/pc-deb"
+          bash scripts/build_deb.sh --out-dir "$deb_dir"
+          dpkg-deb -x "$deb_dir"/phonecluster_*_all.deb "$deb_dir/root"
+          python3 tests/smoke_wheel.py --deb-root "$deb_dir/root"

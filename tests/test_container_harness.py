@@ -1,0 +1,125 @@
+"""Always-on checks for the real-container test harness (tests/container_apps.py) itself."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import container_apps as ca  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+class TestSpecs(unittest.TestCase):
+    def test_every_spec_matches_a_catalog_app_and_its_adapters(self) -> None:
+        adapter_for = {3: "tier3_docker", 2: "tier2_debian"}
+        for app, spec in ca.SPECS.items():
+            with self.subTest(app=app):
+                profile = ca.load_profile(app)
+                self.assertEqual(profile["name"], app)
+                self.assertTrue(spec.tiers, "a spec needs at least one tier")
+                for tier in spec.tiers:
+                    self.assertIn(adapter_for[tier], profile["adapters"], f"{app} has no {adapter_for[tier]} adapter")
+                if spec.needs:
+                    self.assertIn(spec.needs, ca.SPECS)
+                    self.assertIn(3, ca.SPECS[spec.needs].tiers)
+                for port in spec.ready or ():
+                    self.assertIn(port, {int(p["internal"]) for p in profile.get("ports") or []})
+                if spec.tier2_refusal:
+                    self.assertIn(2, spec.tiers, "a Tier 2 refusal needs Tier 2 in the spec")
+                    script = profile["adapters"]["tier2_debian"].get("install_script", "")
+                    self.assertIn(spec.tier2_refusal, (REPO / script).read_text(encoding="utf-8"),
+                                  "the refusal message must come from the app's own Tier 2 installer")
+
+    def test_master_payload_resolves_secrets_and_ships_the_install_script(self) -> None:
+        for app in ca.SPECS:
+            profile = ca.load_profile(app)
+            for adapter in ("tier3_docker", "tier2_debian"):
+                if adapter not in profile["adapters"]:
+                    continue
+                with self.subTest(app=app, adapter=adapter):
+                    payload = ca.master_payload(profile, adapter)
+                    self.assertNotIn("{{secret", json.dumps(payload["env"]))
+                    if profile["adapters"][adapter].get("install_script"):
+                        self.assertTrue(payload["_install_script_content"])
+
+
+class TestSelection(unittest.TestCase):
+    def test_profile_and_script_changes_pick_their_apps(self) -> None:
+        self.assertEqual(ca.apps_for_paths(["apps/filebrowser.json", "README.md"]), ["filebrowser"])
+        self.assertEqual(ca.apps_for_paths(["scripts/apps/install_adguard.sh"]), ["adguard-home"])
+        self.assertEqual(ca.apps_for_paths(["docs/SECURITY.md", "apps/grafana.json"]), [])
+
+    def test_an_app_another_one_needs_also_tests_the_dependent(self) -> None:
+        self.assertEqual(ca.apps_for_paths(["apps/devops-forgejo.json"]), ["devops-forgejo", "forgejo-runner"])
+
+    def test_core_changes_test_everything(self) -> None:
+        for path in ("phonecluster/apps.py", "phonecluster/supervisor.py", "tests/container_apps.py", "tests/container_shim/docker",
+                     "tests/test_container_apps.py", ".github/workflows/container-tests.yml"):
+            with self.subTest(path=path):
+                self.assertIsNone(ca.apps_for_paths([path]))
+
+    def test_environment_picks_apps_and_tiers(self) -> None:
+        env = {ca.APPS_ENV: "filebrowser,homebox", ca.TIERS_ENV: "3,2"}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(ca.selected_cases(), [("filebrowser", 3), ("filebrowser", 2), ("homebox", 3)])
+        with mock.patch.dict(os.environ, {ca.APPS_ENV: "no-such-app"}), self.assertRaises(ValueError):
+            ca.selected_cases()
+        with mock.patch.dict(os.environ, {ca.TIERS_ENV: "1"}), self.assertRaises(ValueError):
+            ca.selected_cases()
+        with mock.patch.dict(os.environ, {ca.APPS_ENV: "homebox", ca.TIERS_ENV: "2"}):
+            with self.assertRaisesRegex(ValueError, "No container checks match"):
+                ca.selected_cases()
+
+
+@unittest.skipIf(os.name != "posix", "the shim is a POSIX shell script")
+class TestPodmanShim(unittest.TestCase):
+    def run_shim(self, *args: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "podman"
+            fake.write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n', encoding="utf-8")
+            fake.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ.get('PATH', '')}", "PHONECLUSTER_SHIM_IMAGE_USER": "1000"}
+            res = subprocess.run(["sh", str(ca.SHIM_DIR / "docker"), *args], capture_output=True, text=True, env=env, check=True)
+        return res.stdout.splitlines()
+
+    def test_run_maps_the_worker_like_a_phone(self) -> None:
+        me = f"{os.getuid()}:{os.getgid()}"
+        argv = self.run_shim("run", "-d", "--name", "pc-app-x", "--user", me, "-e", "A=b c", "image:1", "cmd")
+        self.assertEqual(argv[:9], ["run", "--userns=keep-id:uid=32011,gid=32011", "--user", "1000", "--pull=never",
+                                    "--security-opt", "label=disable", "-d", "--name"])
+        self.assertEqual(argv[argv.index("32011:32011") - 1], "--user", "the worker's own --user becomes uid 32011")
+        self.assertNotIn(me, argv)
+        self.assertIn("A=b c", argv, "arguments with spaces must survive intact")
+        self.assertEqual(argv[-2:], ["image:1", "cmd"])
+
+    def test_other_commands_pass_through(self) -> None:
+        self.assertEqual(self.run_shim("rm", "-f", "pc-app-x"), ["rm", "-f", "pc-app-x"])
+
+    def test_shim_is_executable(self) -> None:
+        self.assertTrue(os.access(ca.SHIM_DIR / "docker", os.X_OK))
+
+
+class TestHelpers(unittest.TestCase):
+    def test_podman_qualifies_short_image_names(self) -> None:
+        podman, docker = ca.Engine("podman"), ca.Engine("docker")
+        self.assertEqual(podman.qualified("caddy:2.8.4-alpine"), "docker.io/library/caddy:2.8.4-alpine")
+        self.assertEqual(podman.qualified("adguard/adguardhome:v1"), "docker.io/adguard/adguardhome:v1")
+        self.assertEqual(podman.qualified("ghcr.io/kiwix/kiwix-serve:3.7.0"), "ghcr.io/kiwix/kiwix-serve:3.7.0")
+        self.assertEqual(docker.qualified("caddy:2.8.4-alpine"), "caddy:2.8.4-alpine")
+
+    def test_permission_errors_are_found_case_insensitively(self) -> None:
+        self.assertEqual(ca.permission_errors("open /data/x: Permission denied\nok"), ["permission denied"])
+        self.assertEqual(ca.permission_errors("all good"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
