@@ -105,7 +105,9 @@ DEB_NAME="phonecluster_${VERSION}_all.deb"
 DEB_PATH="${OUT_DIR}/${DEB_NAME}"
 
 if command -v dpkg-deb >/dev/null 2>&1; then
-  dpkg-deb --root-owner-group --build "${PKG_ROOT}" "${DEB_PATH}" >/dev/null
+  # gzip, not the distribution default: Ubuntu's dpkg-deb writes zstd, which dpkg before 1.21.18
+  # (Debian 11, Raspberry Pi OS bullseye) cannot install. It also matches the stdlib fallback below.
+  dpkg-deb --root-owner-group -Zgzip --build "${PKG_ROOT}" "${DEB_PATH}" >/dev/null
 else
   # Pure Python stdlib Debian .deb (ar archive: debian-binary + control.tar.gz + data.tar.gz)
   python3 - "${PKG_ROOT}" "${DEB_PATH}" <<'PY'
