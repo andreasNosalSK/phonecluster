@@ -108,3 +108,23 @@ jobs:
                   fh.write(text + "\n")
           sys.exit(report["exit_code"])
           '
+
+      # Report only: lists image tags and installer defaults that are behind upstream.
+      # Pins are bumped separately, together with a real-container re-test, so this step never fails the job.
+      - name: Upstream version check of pinned apps (report only)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          # Read-only token; the checker sends it to api.github.com only (higher rate limit than anonymous).
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          report="$RUNNER_TEMP/upstream-versions.md"
+          if python3 phonecluster_cli.py apps check-updates --markdown > "$report"; then
+            cat "$report"
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat "$report" || true
+            echo "::warning::Upstream version check did not finish; see this step's log."
+            printf '## Upstream Version Check (report only)\n\nThe check did not finish; see the step log.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -151,6 +151,7 @@ pc tls rotate --all --dry-run         # Preview atomic worker TLS cert rotation 
 pc tls mtls status                    # Inspect or toggle opt-in mutual TLS (network.require_mtls)
 pc storage-audit                      # Audit Master tmpfs runtime, MicroSD wear & log caps
 pc app check-digests --strict         # Offline supply-chain audit of pinned tags vs :latest
+pc app check-updates                  # Report pins behind upstream registry tags / releases (network, report only)
 pc app scaffold myapp --image ghcr.io/org/myapp:1.0.0  # Generate Snap-safe custom profile with auto-port
 ```
 

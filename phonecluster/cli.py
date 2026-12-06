@@ -2879,6 +2879,26 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 print("This catalog has no Tier-3 Docker images.")
         return int(rep.get("exit_code", 0))
 
+    if action == "check-updates":
+        from .pin_updates import check_pin_updates, render_markdown, render_text
+
+        timeout = float(getattr(args, "timeout", 20.0))
+        if not 1.0 <= timeout <= 300.0:
+            print("Error: --timeout must be between 1 and 300 seconds.", file=sys.stderr)
+            return 2
+        rep = check_pin_updates(
+            github_token=os.environ.get("GITHUB_TOKEN", "").strip() or None,
+            timeout=timeout,
+            strict=bool(getattr(args, "strict", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(rep, indent=2))
+        elif getattr(args, "markdown", False):
+            print(render_markdown(rep))
+        else:
+            print(render_text(rep))
+        return int(rep.get("exit_code", 0))
+
     cfg = load_config(cfg_path)
     ctrl = MasterController(cfg)
 
@@ -4735,6 +4755,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_dig = apps_sub.add_parser("check-digests", help="Offline audit of Tier 3 Docker image pins vs mutable :latest tags")
     p_apps_dig.add_argument("--strict", action="store_true", help="Exit 1 if any mutable :latest or untagged image is found")
     p_apps_dig.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_upd = apps_sub.add_parser(
+        "check-updates",
+        help="Report image tags and installer versions that are behind upstream (network, report only)",
+        description=(
+            "Compare each apps/*.json image tag with its registry's tags and each scripts/apps/install_*.sh "
+            "default version with the project's releases. Nothing is changed. Set GITHUB_TOKEN to raise the "
+            "GitHub API rate limit; it is sent to api.github.com only."
+        ),
+    )
+    p_apps_upd_fmt = p_apps_upd.add_mutually_exclusive_group()
+    p_apps_upd_fmt.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_upd_fmt.add_argument("--markdown", action="store_true", help="Output a Markdown report (CI step summary)")
+    p_apps_upd.add_argument("--strict", action="store_true", help="Exit 1 if a pin is outdated or a source could not be checked")
+    p_apps_upd.add_argument("--timeout", type=float, default=20.0, help="Per-request timeout in seconds (default: 20)")
     p_apps_scf = apps_sub.add_parser("scaffold", help="Generate a Snap-confined, hardened custom app manifest in apps/custom/")
     p_apps_scf.add_argument("name", help="New custom app name (lowercase alphanumeric, '-' or '_')")
     p_apps_scf.add_argument("--image", required=True, help="Pinned Tier 3 Docker image (e.g. ghcr.io/org/app:1.2.3)")
