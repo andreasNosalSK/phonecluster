@@ -25,15 +25,8 @@ jobs:
       - name: Compile Python sources
         run: python3 -m compileall -q phonecluster tests
 
-      - name: Shell syntax check (scripts/apps/*.sh & scripts/*.sh)
-        run: |
-          set -eu
-          for script in scripts/apps/*.sh; do
-            sh -n "$script"
-          done
-          for script in install.sh scripts/*.sh; do
-            bash -n "$script"
-          done
+      - name: Syntax check shell scripts
+        run: sh tests/check_shell_syntax.sh
 
       - name: Verify zero curl|sh or curl|tar supply-chain patterns
         run: |

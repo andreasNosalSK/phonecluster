@@ -83,6 +83,7 @@ PERMISSION_MARKERS = (
 )
 # Any change here can break every app's deploy, so the CI job then tests them all.
 CORE_PATHS = (
+    "phonecluster/apps.py",
     "phonecluster/supervisor.py",
     "phonecluster/appsecrets.py",
     "tests/container_apps.py",
@@ -859,7 +860,10 @@ def selected_cases() -> list[tuple[str, int]]:
         unknown = [a for a in apps if a not in SPECS]
         if unknown:
             raise ValueError(f"no container checks for {', '.join(unknown)} (have: {', '.join(sorted(SPECS))})")
-    return [(app, tier) for app in apps for tier in tiers if tier in SPECS[app].tiers]
+    cases = [(app, tier) for app in dict.fromkeys(apps) for tier in tiers if tier in SPECS[app].tiers]
+    if not cases:
+        raise ValueError(f"No container checks match apps {raw_apps!r} and tiers {raw_tiers!r}")
+    return cases
 
 
 def install_scripts(app: str) -> set[str]:

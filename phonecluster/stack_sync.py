@@ -254,8 +254,12 @@ def plan_cluster_stack(
             live_by_app[app_name] = {"node_id": rec.get("node_id"), "source": "apps_state"}
     for svc in live_svcs:
         nm = str(svc.get("name") or "")
-        if nm:
-            live_by_app[nm] = {"node_id": svc.get("node_id"), "status": svc.get("status"), "source": "live"}
+        if not nm:
+            continue
+        previous = live_by_app.get(nm, {})
+        if previous.get("source") == "live" and previous.get("node_id") == state_map.get(nm, {}).get("node_id"):
+            continue
+        live_by_app[nm] = {"node_id": svc.get("node_id"), "status": svc.get("status"), "source": "live"}
 
     with controller.config_lock:
         known_nodes = {n.id for n in controller.config.nodes}
@@ -266,6 +270,14 @@ def plan_cluster_stack(
         app_name = spec["app"]
         want_node = spec["node"]
         cur = live_by_app.get(app_name)
+        pending = state_map.get(app_name, {}).get("pending_move")
+        if pending:
+            app_actions.append({
+                "symbol": "!", "action": "pending_move", "app": app_name, "desired_node": want_node,
+                "current_node": state_map[app_name]["node_id"],
+                "detail": f"'{app_name}' has a prepared move to {pending['to_node']}. Finish or cancel it first",
+            })
+            continue
         if want_node and want_node not in known_nodes:
             app_actions.append(
                 {
@@ -317,7 +329,11 @@ def plan_cluster_stack(
     for rspec in desired["ingress_routes"]:
         key = (rspec["proto"], int(rspec["listen_port"]))
         existing = live_routes.get(key)
-        if rspec["target_node"] not in known_nodes:
+        owners = {rspec.get("app_name", ""), existing.app_name if existing else ""}
+        if any(state_map.get(owner, {}).get("pending_move") for owner in owners):
+            route_actions.append({"symbol": "!", "action": "pending_move", "route": rspec,
+                                  "detail": f"A prepared move holds {rspec['proto']} port {rspec['listen_port']}"})
+        elif rspec["target_node"] not in known_nodes:
             route_actions.append(
                 {
                     "symbol": "!",
@@ -396,8 +412,14 @@ def apply_cluster_stack(
     deployed: list[dict[str, Any]] = []
     errors: list[str] = []
     rebuilt_nodes: set[str] = set()
+    blocked_apps: set[str] = set()
+    moved_apps: set[str] = set()
 
     for act in plan["apps"]:
+        if act["action"] == "pending_move":
+            blocked_apps.add(act["app"])
+            errors.append(act["detail"])
+            continue
         if act["action"] == "update":
             spec = spec_by_app[act["app"]]
             cur_n = act.get("current_node")
@@ -416,9 +438,12 @@ def apply_cluster_stack(
                     deployed.append(mres)
                     if mres.get("ok"):
                         rebuilt_nodes.add(str(want_n))
+                        moved_apps.add(spec["app"])
                     else:
+                        blocked_apps.add(spec["app"])
                         errors.append(f"{spec['app']}: {mres.get('error') or 'move failed'}")
                 except Exception as exc:
+                    blocked_apps.add(spec["app"])
                     errors.append(f"{spec['app']}: {exc}")
             continue
         if act["action"] not in {"deploy", "missing_node"}:
@@ -440,17 +465,31 @@ def apply_cluster_stack(
             if res.get("ok") and res.get("node_id"):
                 rebuilt_nodes.add(str(res["node_id"]))
             elif not res.get("ok"):
+                blocked_apps.add(spec["app"])
                 errors.append(f"{spec['app']}: {res.get('error') or 'deploy failed'}")
         except Exception as exc:
+            blocked_apps.add(spec["app"])
             errors.append(f"{spec['app']}: {exc}")
 
     exposed: list[dict[str, Any]] = []
     if ingress_manager is not None:
         for ract in plan["ingress_routes"]:
+            if ract["action"] == "pending_move":
+                errors.append(ract["detail"])
+                continue
             if ract["action"] not in {"expose", "update"}:
                 continue
             rs = ract["route"]
             if rs["target_node"] not in known_nodes:
+                continue
+            with controller.config_lock:
+                existing = next((r for r in controller.config.ingress_routes
+                                 if (r.proto, r.listen_port) == (rs["proto"], rs["listen_port"])), None)
+            if rs.get("app_name") in blocked_apps or (existing and existing.app_name in blocked_apps):
+                continue
+            # The move may already have switched a live listener, preserving TLS and binding settings.
+            if (existing and existing.app_name in moved_apps and existing.target_node == rs["target_node"]
+                    and existing.target_port == rs["target_port"]):
                 continue
             try:
                 rt = IngressRouteConfig(
@@ -472,6 +511,17 @@ def apply_cluster_stack(
                 errors.append(f"ingress {rs['proto']}:{rs['listen_port']}: {exc}")
 
     restored_res: dict[str, Any] | None = None
+    if restore_latest_backup and rebuilt_nodes:
+        # A vault restore replaces worker-wide state, including apps unrelated to this stack.
+        held_nodes = set()
+        for rec in controller.apps.load_apps_state(config_path=cfg_p, strict=True).values():
+            pending = rec.get("pending_move") or {}
+            previous = rec.get("previous_copy") or {}
+            if pending or previous:
+                held_nodes.update((rec.get("node_id"), pending.get("to_node"), previous.get("node_id")))
+        for node_id in sorted(rebuilt_nodes.intersection(held_nodes)):
+            errors.append(f"Finish app move and cleanup on {node_id} before restoring a worker-wide backup")
+            rebuilt_nodes.discard(node_id)
     if restore_latest_backup and rebuilt_nodes:
         snaps = controller.apps.list_backups(config_path=cfg_p)
         if snaps:

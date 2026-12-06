@@ -790,6 +790,24 @@ class StorageGuardAndDriftAuditTests(unittest.TestCase):
             self.assertEqual(real_rep["exit_code"], 0)
             self.assertGreater(real_rep["total_images"], 0)
 
+    def test_digest_audit_reports_missing_or_empty_catalog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for path in (directory / "missing", directory):
+                with self.subTest(path=path):
+                    report = check_app_image_digests(path)
+                    self.assertEqual(report["exit_code"], 1)
+                    self.assertTrue(report["parse_errors"])
+            (directory / "stack.json").write_text(
+                '{"name":"voice-stack","type":"stack","services":[{"app":"wyoming-piper"}]}',
+                encoding="utf-8",
+            )
+            self.assertEqual(check_app_image_digests(directory)["exit_code"], 0)
+            (directory / "broken.json").write_text('{"adapters":{"tier3_docker":{}}}', encoding="utf-8")
+            report = check_app_image_digests(directory)
+            self.assertEqual(report["exit_code"], 1)
+            self.assertEqual(report["parse_errors"][0]["file"], "broken.json")
+
     def test_weekly_drift_workflow_security_invariants(self) -> None:
         wf_path = REPO_ROOT / ".github" / "workflows" / "weekly-drift.yml"
         self.assertTrue(wf_path.is_file(), f"Missing {wf_path}")
@@ -801,7 +819,7 @@ class StorageGuardAndDriftAuditTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", text)
         self.assertIn("check_app_image_digests", text)
         self.assertIn("compileall", text)
-        self.assertIn("sh -n", text)
+        self.assertIn("sh tests/check_shell_syntax.sh", text)
         self.assertIn("GITHUB_STEP_SUMMARY", text)
 
 

@@ -1,6 +1,7 @@
 {
   "name": "homeassistant",
   "type": "app",
+  "move_requires_restore": true,
   "mode": "service",
   "category": "homelab",
   "tags": ["homeassistant", "smarthome", "iot", "homelab"],

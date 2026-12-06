@@ -716,11 +716,9 @@ def check_app_image_digests(
     Flags mutable ``:latest``, untagged, and floating major/channel tags versus pinned
     semver tags and immutable ``@sha256:`` digests without requiring network access.
     """
-    directory = (
-        Path(apps_dir).expanduser()
-        if apps_dir is not None
-        else Path(__file__).resolve().parent.parent / "apps"
-    )
+    from .apps import default_apps_dir
+
+    directory = Path(apps_dir).expanduser() if apps_dir is not None else default_apps_dir()
     findings: list[dict[str, Any]] = []
     parse_errors: list[dict[str, str]] = []
     counts = {
@@ -731,40 +729,50 @@ def check_app_image_digests(
         "untagged": 0,
     }
 
-    if directory.is_dir() and not directory.is_symlink():
-        for manifest_path in sorted(directory.glob("*.json")):
-            if manifest_path.is_symlink() or not manifest_path.is_file():
-                continue
-            try:
-                data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, UnicodeDecodeError) as exc:
-                parse_errors.append({"file": manifest_path.name, "error": str(exc)})
-                continue
-            if not isinstance(data, dict):
-                continue
-            app_name = str(data.get("name") or manifest_path.stem)
-            adapters = data.get("adapters")
-            if not isinstance(adapters, dict):
-                continue
-            tier3 = adapters.get("tier3_docker")
-            if not isinstance(tier3, dict):
-                continue
-            image = tier3.get("image")
-            if image is None or not str(image).strip():
-                continue
-            img_str = str(image).strip()
-            classification, severity, rec = _classify_docker_image(img_str)
-            counts[classification] += 1
-            findings.append(
-                {
-                    "app": app_name,
-                    "file": manifest_path.name,
-                    "image": img_str,
-                    "classification": classification,
-                    "severity": severity,
-                    "recommendation": rec,
-                }
-            )
+    try:
+        if directory.is_symlink():
+            raise ValueError("Catalog directory is a symlink")
+        manifests = sorted(
+            p for p in directory.iterdir()
+            if p.suffix == ".json" and not p.is_symlink() and p.is_file()
+        )
+        if not manifests:
+            raise ValueError("No catalog manifests found")
+    except (OSError, ValueError) as exc:
+        manifests = []
+        parse_errors.append({"file": str(directory), "error": str(exc)})
+
+    for manifest_path in manifests:
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            parse_errors.append({"file": manifest_path.name, "error": str(exc)})
+            continue
+        if not isinstance(data, dict):
+            parse_errors.append({"file": manifest_path.name, "error": "Manifest must be a JSON object"})
+            continue
+        app_name = str(data.get("name") or manifest_path.stem)
+        adapters = data.get("adapters")
+        if not isinstance(adapters, dict) or "tier3_docker" not in adapters:
+            continue
+        tier3 = adapters["tier3_docker"]
+        image = tier3.get("image") if isinstance(tier3, dict) else None
+        if not isinstance(image, str) or not image.strip():
+            parse_errors.append({"file": manifest_path.name, "error": "Tier 3 adapter needs an image reference"})
+            continue
+        img_str = image.strip()
+        classification, severity, rec = _classify_docker_image(img_str)
+        counts[classification] += 1
+        findings.append(
+            {
+                "app": app_name,
+                "file": manifest_path.name,
+                "image": img_str,
+                "classification": classification,
+                "severity": severity,
+                "recommendation": rec,
+            }
+        )
 
     total_images = sum(counts.values())
     has_unpinned = (counts["mutable_latest"] + counts["untagged"] + counts["floating_tag"]) > 0

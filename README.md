@@ -133,7 +133,7 @@ pc usb-hub setup --mode adb --write-config  # Or: sudo bash scripts/07_usb_hub_r
 pc alerts enable --ntfy-url https://ntfy.sh/my-cluster --min-severity warning
 pc alerts test                        # Send a test alert across configured channels
 pc node cordon node1 --reason "fan swap"   # Skip node in scheduler & app placement
-pc node drain node1 --target node2    # Gracefully migrate managed apps & re-point Ingress
+pc node drain node1 --target node2    # Move eligible apps and report any that need a data restore
 pc apps audit                         # Audit running Tier 3 Docker containers for security hardening
 pc stack export -o cluster-stack.json # Export secret-free declarative cluster state
 pc stack plan -f cluster-stack.json   # Diff desired stack vs. live cluster
@@ -155,7 +155,7 @@ pc app scaffold myapp --image ghcr.io/org/myapp:1.0.0  # Generate Snap-safe cust
 ```
 
 ### Hybrid Tier 2 + Tier 3 App Catalog (76 Built-In Profiles)
-PhoneCluster ships **76 validated ARM64 profiles** across homelab, print-farm AI, smart home, devops, media, and engineering workloads — including hybrid Tier 2 Debian + Tier 3 Snap Docker profiles (`vaultwarden`, `syncthing`, `beszel-hub`, `ntfy-alerts`, `caddy-local-https`, `adguard-home`, `zigbee2mqtt`, `forgejo-runner`, `filebrowser`, `navidrome`, `kiwix-offline-wiki`), plus `wyoming-voice-stack` (`wyoming-piper` + `wyoming-whisper` + `wyoming-openwakeword`) and `homebox`. Every Tier 3 manifest uses pinned image tags, Snap-confined `~/phonecluster/docker-data/<app>/` mounts, `cap_drop: ["ALL"]`, `no_new_privileges: true`, and zero unverified `curl | sh` installers.
+PhoneCluster ships **76 validated ARM64 profiles** across homelab, print-farm AI, smart home, devops, media, and engineering workloads — including hybrid Tier 2 Debian + Tier 3 Snap Docker profiles (`vaultwarden`, `syncthing`, `beszel-hub`, `ntfy-alerts`, `caddy-local-https`, `adguard-home`, `zigbee2mqtt`, `forgejo-runner`, `filebrowser`, `navidrome`, `kiwix-offline-wiki`), plus `wyoming-voice-stack` (`wyoming-piper` + `wyoming-whisper` + `wyoming-openwakeword`) and `homebox`. Tier 3 profiles use a mix of version, channel and `:latest` tags. The supervisor confines data mounts to `~/phonecluster/docker-data/<app>/` by default and enables `no-new-privileges` by default. Each profile can specify which capabilities to drop. Run `pc app check-digests` to see which images each profile uses, or add `--strict` to fail on floating tags.
 
 ---
 
@@ -191,7 +191,7 @@ The checkout ends on a detached `HEAD` at the verified commit. [Setup Guide §6]
 ### Cutting a release (maintainers)
 
 1. Bump `version` in `pyproject.toml` and `__version__` in `phonecluster/__init__.py` to the same `MAJOR.MINOR.PATCH`, and merge to `main`.
-2. The [Release workflow](.github/workflows/release.yml) runs the full CI suite, then tags that commit `vX.Y.Z` and publishes a GitHub release. Phones get it on their next `pc update`.
+2. The [Release workflow](.github/workflows/release.yml) runs the Python CI suite and all registered ARM64 app/tier checks, then tags that commit `vX.Y.Z` and publishes a GitHub release. Phones get it on their next `pc update`.
 3. **Signed releases:** set the repository variable `RELEASE_TAGGING=manual` (Settings → Secrets and variables → Actions → Variables) so the workflow never creates unsigned tags. After the bump is on `main`, sign and push the tag yourself; the workflow tests and publishes it:
    ```bash
    git tag -s v1.2.3 -m "PhoneCluster 1.2.3" <bump-commit>
@@ -227,11 +227,10 @@ Never leave aging smartphone lithium-polymer batteries plugged in at **100% char
 
 ```bash
 python3 -W error -m unittest discover -s tests -v
-for script in install.sh scripts/*.sh; do bash -n "$script" || exit 1; done
-for script in scripts/apps/*.sh; do sh -n "$script" || exit 1; done
+sh tests/check_shell_syntax.sh
 ```
 
-Real-container checks are opt-in because they pull images. They deploy catalog apps through the worker's own code, with Docker or rootless Podman, and check that each app starts, writes its data folder, accepts its generated login and refuses default logins and open setup pages. CI runs them on an ARM64 runner for pull requests that change apps, and weekly for all of them. [`tests/container_apps.py`](tests/container_apps.py) lists the options and the checks for each app.
+Real-container checks are opt-in because they pull images. They deploy catalog apps through the worker's own code, with Docker or rootless Podman, and check that each app starts, writes its data folder, accepts its generated login and refuses default logins and open setup pages. On ARM64, pull requests run the registered checks affected by the changes. The weekly run covers every registered app and tier. [`tests/container_apps.py`](tests/container_apps.py) lists the options and the checks for each app.
 
 ```bash
 PHONECLUSTER_CONTAINER_TESTS=1 python3 -m unittest discover -s tests -p test_container_apps.py -v

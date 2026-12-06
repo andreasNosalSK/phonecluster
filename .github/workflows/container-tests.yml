@@ -7,11 +7,13 @@ name: Container tests
 # (Docker) and Tier 2 (a Debian 13 chroot). See tests/container_apps.py.
 
 on:
+  workflow_call: # release.yml requests every registered app/tier before publishing
   pull_request:
     branches: [main]
     paths:
       - "apps/**"
       - "scripts/apps/**"
+      - "phonecluster/apps.py"
       - "phonecluster/supervisor.py"
       - "phonecluster/appsecrets.py"
       - "tests/container_apps.py"
@@ -33,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: container-tests-${{ github.event.pull_request.number || github.ref }}
+  group: container-tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -73,6 +75,11 @@ jobs:
             echo "apps=$apps"
             echo "tiers=$tiers"
           } >> "$GITHUB_OUTPUT"
+          if [ -z "$apps" ]; then
+            echo "No affected app has a real-container check." >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'Selected apps: %s. Requested tiers: %s.\n' "$apps" "$tiers" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Run the container tests
         if: steps.pick.outputs.apps != ''
         env:

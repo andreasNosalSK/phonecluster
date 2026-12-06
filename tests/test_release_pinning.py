@@ -726,7 +726,10 @@ class ReleaseMetadataTests(unittest.TestCase):
         release = (REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_call:", ci)
         self.assertIn("uses: ./.github/workflows/ci.yml", release)
-        self.assertRegex(release, r"needs: \[plan, test\]")
+        containers = (REPO / ".github" / "workflows" / "container-tests.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_call:", containers)
+        self.assertIn("uses: ./.github/workflows/container-tests.yml", release)
+        self.assertIn("needs: [plan, test, containers]", release)
 
 
 if __name__ == "__main__":

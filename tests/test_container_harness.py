@@ -62,7 +62,7 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(ca.apps_for_paths(["apps/devops-forgejo.json"]), ["devops-forgejo", "forgejo-runner"])
 
     def test_core_changes_test_everything(self) -> None:
-        for path in ("phonecluster/supervisor.py", "tests/container_apps.py", "tests/container_shim/docker",
+        for path in ("phonecluster/apps.py", "phonecluster/supervisor.py", "tests/container_apps.py", "tests/container_shim/docker",
                      "tests/test_container_apps.py", ".github/workflows/container-tests.yml"):
             with self.subTest(path=path):
                 self.assertIsNone(ca.apps_for_paths([path]))
@@ -75,6 +75,9 @@ class TestSelection(unittest.TestCase):
             ca.selected_cases()
         with mock.patch.dict(os.environ, {ca.TIERS_ENV: "1"}), self.assertRaises(ValueError):
             ca.selected_cases()
+        with mock.patch.dict(os.environ, {ca.APPS_ENV: "homebox", ca.TIERS_ENV: "2"}):
+            with self.assertRaisesRegex(ValueError, "No container checks match"):
+                ca.selected_cases()
 
 
 @unittest.skipIf(os.name != "posix", "the shim is a POSIX shell script")
