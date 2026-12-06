@@ -33,6 +33,11 @@ class TestSpecs(unittest.TestCase):
                     self.assertIn(3, ca.SPECS[spec.needs].tiers)
                 for port in spec.ready or ():
                     self.assertIn(port, {int(p["internal"]) for p in profile.get("ports") or []})
+                if spec.tier2_refusal:
+                    self.assertIn(2, spec.tiers, "a Tier 2 refusal needs Tier 2 in the spec")
+                    script = profile["adapters"]["tier2_debian"].get("install_script", "")
+                    self.assertIn(spec.tier2_refusal, (REPO / script).read_text(encoding="utf-8"),
+                                  "the refusal message must come from the app's own Tier 2 installer")
 
     def test_master_payload_resolves_secrets_and_ships_the_install_script(self) -> None:
         for app in ca.SPECS:

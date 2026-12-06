@@ -503,6 +503,9 @@ class AppSpec:
     needs: str = ""  # another app to deploy first; `prepare` turns its Ctx into extra env for this one
     prepare: Callable[[Ctx], dict[str, str]] | None = None
     known_issue: str = ""  # expected to fail until fixed; docs/SECURITY.md "Known limitations" lists these
+    # Tier 2 installers that need operator-supplied input (a pinned package and its checksum) must refuse
+    # without it; the Tier 2 check then expects the deploy to fail with this message.
+    tier2_refusal: str = ""
 
 
 @dataclass
@@ -830,7 +833,8 @@ SPECS: dict[str, AppSpec] = {
     "redis-cache": AppSpec(tiers=(3, 2), check=check_redis),
     "syncthing": AppSpec(tiers=(3, 2), check=check_syncthing, ready=(8384,)),
     "uptime-kuma": AppSpec(check=check_uptime_kuma, settle=300),
-    "vaultwarden": AppSpec(tiers=(3, 2), check=check_vaultwarden),
+    "vaultwarden": AppSpec(tiers=(3, 2), check=check_vaultwarden,
+                           tier2_refusal="Vaultwarden is not in default Debian apt repos"),
     "wyoming-openwakeword": AppSpec(check=wyoming_check("wake"), settle=300),
     "wyoming-piper": AppSpec(check=wyoming_check("tts"), settle=300),
     "wyoming-whisper": AppSpec(check=wyoming_check("asr"), settle=600),
@@ -1009,8 +1013,12 @@ def _tier2_inside(app: str) -> int:
     ports = {int(p["internal"]): int(p.get("expose") or p["internal"]) for p in profile.get("ports") or []}
     ctx = Ctx(app=app, tier=2, env=payload["env"], ports=ports, supervisor=supervisor)
     code, resp = supervisor.deploy_service(payload)
-    if ctx.expect("worker installs and starts it (apt, install_cmd, start_cmd)", code == 200,
-                  f"HTTP {code} {resp.get('error', '')}".strip()):
+    if spec.tier2_refusal:
+        error = str(resp.get("error", ""))
+        ctx.expect("refuses to install without the operator's pinned package (fails closed)",
+                   code != 200 and spec.tier2_refusal in error, f"HTTP {code} {error[:240]}")
+    elif ctx.expect("worker installs and starts it (apt, install_cmd, start_cmd)", code == 200,
+                    f"HTTP {code} {resp.get('error', '')}".strip()):
         if _settle(ctx, spec, profile) and spec.check is not None:
             try:
                 spec.check(ctx)
@@ -1036,6 +1044,8 @@ def main(argv: list[str]) -> int:
         for app in sorted(SPECS):
             spec = SPECS[app]
             note = f"  (known issue: {spec.known_issue})" if spec.known_issue else ""
+            if spec.tier2_refusal:
+                note += "  (Tier 2: must refuse without an operator-supplied package)"
             print(f"{app:<24} tiers {','.join(str(t) for t in spec.tiers)}{note}")
         return 0
     if cmd == "changed" and len(rest) == 1:
