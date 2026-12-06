@@ -2880,6 +2880,38 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print(f"Custom profile '{clean_name}' not found in apps/custom/.", file=sys.stderr)
         return 0 if deleted else 1
 
+    if action == "check-digests":
+        from .storage_guard import check_app_image_digests
+
+        rep = check_app_image_digests(strict=bool(getattr(args, "strict", False)))
+        if getattr(args, "json", False):
+            print(json.dumps(rep, indent=2))
+            return int(rep.get("exit_code", 0))
+        print(
+            f"App Image Digest Audit: {rep['total_images']} Tier-3 image(s) — "
+            f"digest={rep['pinned_digest']}, version={rep['pinned_version']}, "
+            f"floating={rep.get('floating_tag', 0)}, latest={rep['mutable_latest']}, untagged={rep['untagged']}"
+        )
+        rows = [
+            [
+                str(f.get("app", "?")),
+                str(f.get("classification", "?")),
+                str(f.get("image", "?")),
+            ]
+            for f in (rep.get("findings") or [])
+            if f.get("classification") not in {"pinned_digest", "pinned_version"}
+        ]
+        if rows:
+            print(_fmt_table(["APP", "STATUS", "IMAGE"], rows))
+        for issue in rep["parse_errors"]:
+            print(f"Catalog error in {issue['file']}: {issue['error']}", file=sys.stderr)
+        if not rows and not rep["parse_errors"]:
+            if rep["total_images"]:
+                print("All Tier-3 Docker images use pinned version tags or immutable @sha256 digests.")
+            else:
+                print("This catalog has no Tier-3 Docker images.")
+        return int(rep.get("exit_code", 0))
+
     cfg = load_config(cfg_path)
     ctrl = MasterController(cfg)
 
@@ -3101,24 +3133,38 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 target_tier=getattr(args, "tier", None),
                 dry_run=bool(getattr(args, "dry_run", False)),
                 purge_source=bool(getattr(args, "purge_source", False)),
+                prepare=args.prepare,
+                finish=args.finish,
+                cancel=args.cancel,
+                env_overrides=_parse_kv_env_list(args.env),
                 config_path=cfg_path,
                 ingress_manager=ingress_mgr,
                 save_config_fn=lambda: save_config(ctrl.config, cfg_path),
             )
-        except (KeyError, ValueError, RuntimeError) as exc:
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
         if not res.get("ok"):
-            print(f"Move failed for '{args.name}': {res.get('error')}", file=sys.stderr)
+            print(f"Move of '{args.name}' stopped during {res.get('phase', 'setup')}. {res.get('error')}", file=sys.stderr)
             return 1
+        if res.get("phase") == "prepared":
+            print(f"Staged '{res['app']}' stopped on {res['to_node']}. Restore the app data and quiesce the source if needed, "
+                  f"then run pc apps move {res['app']} --finish.")
+            return 0
+        if res.get("phase") in {"cancelled", "would_cancel"}:
+            verb = "Would cancel" if res.get("dry_run") else "Cancelled"
+            print(f"{verb} the staged move of '{res['app']}' to {res['to_node']}. Source: {res['from_node']}.")
+            return 0
         verb = "Would move" if res.get("dry_run") else "Moved"
         print(
             f"{verb} '{res['app']}' from {res['from_node']} -> {res['to_node']} "
             f"({res.get('adapter', '-')}: {res.get('placement_reason', '')})."
         )
+        if res.get("dry_run") and res.get("requires_restore"):
+            print("This profile requires --prepare, an application-data restore, and --finish.")
         return 0
 
     if action == "audit":
@@ -3145,33 +3191,6 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         if rows:
             print(_fmt_table(["NODE", "CONTAINER", "STATUS", "POSTURE", "FINDINGS"], rows))
         return 0 if int(rep.get("flagged_count", 0)) == 0 else 1
-
-    if action == "check-digests":
-        from .storage_guard import check_app_image_digests
-
-        rep = check_app_image_digests(strict=bool(getattr(args, "strict", False)))
-        if getattr(args, "json", False):
-            print(json.dumps(rep, indent=2))
-            return int(rep.get("exit_code", 0))
-        print(
-            f"App Image Digest Audit: {rep['total_images']} Tier-3 image(s) — "
-            f"digest={rep['pinned_digest']}, version={rep['pinned_version']}, "
-            f"floating={rep.get('floating_tag', 0)}, latest={rep['mutable_latest']}, untagged={rep['untagged']}"
-        )
-        rows = [
-            [
-                str(f.get("app", "?")),
-                str(f.get("classification", "?")),
-                str(f.get("image", "?")),
-            ]
-            for f in (rep.get("findings") or [])
-            if f.get("classification") not in {"pinned_digest", "pinned_version"}
-        ]
-        if rows:
-            print(_fmt_table(["APP", "STATUS", "IMAGE"], rows))
-        else:
-            print("All Tier-3 Docker images use pinned version tags or immutable @sha256 digests.")
-        return int(rep.get("exit_code", 0))
 
     if action == "scaffold":
         from .scaffold import scaffold_custom_profile
@@ -4086,7 +4105,7 @@ def _cmd_node(args: argparse.Namespace) -> int:
         for m in res.get("migrated") or []:
             print(f"  MOVED  : {m['app']} -> {m.get('to_node')} ({m.get('adapter', '-')})")
         for u in res.get("unmigratable") or []:
-            print(f"  KEPT   : {u['app']} ({u.get('reason', 'no eligible target')})", file=sys.stderr)
+            print(f"  CHECK {u['app']}  {u.get('error') or u.get('reason') or 'no eligible target'}", file=sys.stderr)
         for f in res.get("failed") or []:
             print(f"  FAILED : {f['app']} ({f.get('error', 'error')})", file=sys.stderr)
         if not (res.get("migrated") or res.get("unmigratable") or res.get("failed")):
@@ -4758,13 +4777,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_rest.add_argument("--workers-only", action="store_true")
     p_apps_rest.add_argument("--node", action="append", default=[], help="Restrict worker restore to node ID (repeatable)")
     p_apps_rest.add_argument("--json", action="store_true", help="Output raw JSON")
-    p_apps_move = apps_sub.add_parser("move", help="Migrate a running app to another uncordoned cluster node (re-points Ingress)")
+    p_apps_move = apps_sub.add_parser("move", help="Redeploy an app and switch its routes. Use --prepare to restore persistent data yourself")
     p_apps_move.add_argument("name", help="App profile name")
     p_apps_move.add_argument("--to", default="", help="Destination node ID (omit for smart placement)")
     p_apps_move.add_argument("--from-node", default="", help="Source node ID override")
     p_apps_move.add_argument("--tier", type=int, choices=[1, 2, 3], default=None, help="Optional destination tier override")
     p_apps_move.add_argument("--dry-run", action="store_true", help="Plan destination node without migrating")
-    p_apps_move.add_argument("--purge-source", action="store_true", help="Also purge old data directory on source node")
+    phases = p_apps_move.add_mutually_exclusive_group()
+    phases.add_argument("--prepare", action="store_true", help="Register a stopped destination for data restoration and keep the source routes")
+    phases.add_argument("--finish", action="store_true", help="Start the prepared destination if needed, verify it, and switch its routes")
+    phases.add_argument("--cancel", action="store_true", help="Cancel the current preparation and retain the data directories")
+    p_apps_move.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="Set a destination override when preparing (repeatable)")
+    p_apps_move.add_argument("--purge-source", action="store_true", help="With --finish, also purge the old worker data during source removal")
     p_apps_move.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_aud = apps_sub.add_parser("audit", help="Audit running Tier 3 Docker containers for security hardening posture")
     p_apps_aud.add_argument("--json", action="store_true", help="Output raw JSON")

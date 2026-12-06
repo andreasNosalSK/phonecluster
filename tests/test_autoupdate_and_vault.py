@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import io
 import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -42,10 +44,12 @@ from phonecluster.state_vault import (
     create_master_state_snapshot,
     is_code_only_relpath,
     is_protected_relpath,
+    is_update_lock_held,
     probe_backup_location,
     prune_old_snapshots,
     read_and_verify_snapshot_archive,
     restore_master_state_snapshot,
+    update_operation_lock,
     validate_backup_path,
     verify_and_apply_update_manifest,
 )
@@ -105,6 +109,74 @@ def _seed_minimal_repo(dest: Path, *, version_marker: str = "0.1.0") -> None:
         json.dumps({"name": "homestack", "type": "stack", "services": []}) + "\n",
         encoding="utf-8",
     )
+
+
+class UpdateOperationLockTests(unittest.TestCase):
+    def test_only_the_owner_thread_can_nest(self):
+        with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(1) as pool:
+            state = Path(tmp)
+            waiting, entered = threading.Event(), threading.Event()
+
+            def other_backup():
+                waiting.set()
+                with update_operation_lock(state, "other backup"):
+                    entered.set()
+
+            with update_operation_lock(state, "rollout") as marker:
+                with update_operation_lock(state, "nested snapshot") as nested:
+                    self.assertEqual(nested, marker)
+                self.assertEqual(json.loads(marker.read_text())["reason"], "rollout")
+                task = pool.submit(other_backup)
+                self.assertTrue(waiting.wait(5))
+                self.assertFalse(entered.wait(0.15), "backup overlapped an active rollout")
+                self.assertTrue(is_update_lock_held(state)[0])
+            task.result(timeout=5)
+            self.assertTrue(entered.is_set())
+            self.assertFalse(marker.exists())
+            self.assertFalse(is_update_lock_held(state)[0])
+
+    def test_waiting_processes_handoff_the_same_lock(self):
+        child = """
+import sys, time
+from pathlib import Path
+from phonecluster.state_vault import update_operation_lock
+
+state = Path(sys.argv[1])
+counter = state / "count"
+for _ in range(12):
+    with update_operation_lock(state, "snapshot"):
+        value = int(counter.read_text())
+        time.sleep(0.005)
+        counter.write_text(str(value + 1))
+"""
+        with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(3) as pool:
+            counter = Path(tmp) / "count"
+            counter.write_text("0")
+            tasks = [pool.submit(subprocess.run, [sys.executable, "-c", child, tmp], cwd=REPO_ROOT,
+                                 capture_output=True, text=True, timeout=20) for _ in range(3)]
+            for task in tasks:
+                result = task.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(counter.read_text(), "36")
+            self.assertFalse(is_update_lock_held(Path(tmp))[0])
+
+    def test_next_update_can_start_after_the_owner_process_exits(self):
+        child = """
+import os, sys
+from pathlib import Path
+from phonecluster.state_vault import update_operation_lock
+
+with update_operation_lock(Path(sys.argv[1]), "interrupted"):
+    os._exit(7)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            result = subprocess.run([sys.executable, "-c", child, tmp], cwd=REPO_ROOT, timeout=10)
+            self.assertEqual(result.returncode, 7)
+            self.assertFalse(is_update_lock_held(state)[0])
+            with update_operation_lock(state, "retry") as marker:
+                self.assertEqual(json.loads(marker.read_text())["reason"], "retry")
+            self.assertFalse(marker.exists())
 
 
 class AutoUpdateConfigAndPathTests(unittest.TestCase):

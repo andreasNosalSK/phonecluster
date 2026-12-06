@@ -1,6 +1,7 @@
 {
   "name": "mosquitto",
   "type": "app",
+  "move_requires_restore": true,
   "mode": "service",
   "category": "homelab",
   "tags": ["mqtt", "mosquitto-mqtt", "iot", "printfarm", "homelab"],

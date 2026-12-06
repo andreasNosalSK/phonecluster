@@ -12,6 +12,7 @@ import io
 import json
 import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -569,6 +570,24 @@ class TestWorkerGuard(unittest.TestCase):
         with self.assertRaises(ConnectionRefusedError):
             _tcp_roundtrip(pub)
 
+    def test_staged_move_copy_is_guarded_from_its_first_start(self) -> None:
+        pub, move_id = _free_port(), "a" * 32
+        payload = {
+            **_docker_payload("moved", [{"proto": "tcp", "internal": 10200, "expose": pub, "allow_from": ["127.0.0.1"]}]),
+            "move_id": move_id,
+        }
+        code, res = self.sup.deploy_service(payload, create_only=True)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(self.docker.runs, [])  # Staged only: no container, no public port yet
+        with self.assertRaises(ConnectionRefusedError):
+            _tcp_roundtrip(pub)
+        code, res = self.sup.service_action("moved", {"action": "start", "if_deployment_id": move_id})
+        self.assertEqual(code, 200, res)
+        guard = res["service"]["port_guards"][0]  # The Master's --finish check reads this reply
+        self.assertTrue(guard["listening"])
+        self.assertIn(f"127.0.0.1:{guard['loopback_port']}:10200/tcp", self.docker.runs[-1])
+        self.assertEqual(_tcp_roundtrip(pub, b"hi"), b"ECHO:hi")
+
     def test_relay_sources_apply_only_to_ingress_ports(self) -> None:
         relayed, direct = _free_port(), _free_port()
         code, res = self.sup.deploy_service(
@@ -736,6 +755,7 @@ class TestMasterAllowFrom(unittest.TestCase):
         self.ctrl.apps = AppManager(self.ctrl, catalog=AppCatalog(apps_dir=apps_dir, custom_dir=self.root / "custom"))
         self.ing = IngressManager(self.ctrl)
         self.calls: list[tuple[str, str, str, dict | None]] = []
+        self.services: dict[str, dict] = {}  # node id -> the one service the fake worker runs
         self.confirm_guards = True
         self.guard_warnings: list[str] = []
 
@@ -750,27 +770,59 @@ class TestMasterAllowFrom(unittest.TestCase):
             health["service_features"] = list(SERVICE_FEATURES)
         return NodeSnapshot(node=node, online=True, health=health)
 
-    def _fake_worker(self, node, method, path, payload=None, timeout_sec=60.0, max_attempts=2):
-        self.calls.append((node.id, method, path, payload))
-        if path == "/services/deploy":
+    def _reply(self, svc: dict) -> dict:
+        """What a worker reports for `svc`: a running guarded service lists its listening guards."""
+        out = dict(svc)
+        if svc["status"] == "running":
             guards = [
                 {
                     "proto": p["proto"],
                     "port": p.get("expose") or p["internal"],
                     "allow_from": p["allow_from"],
-                    "relay_from": payload.get("ingress_relay_from") or [],
+                    "relay_from": svc.get("ingress_relay_from") or [],
                     "listening": True,
                     "loopback_port": 41000,
                 }
-                for p in payload.get("ports") or []
+                for p in svc.get("ports") or []
                 if p.get("allow_from")
             ]
-            service = {"name": payload["name"], "status": "running", "ports": payload.get("ports")}
             if self.confirm_guards and guards:
-                service["port_guards"] = guards
+                out["port_guards"] = guards
             if self.guard_warnings:
-                service["guard_warnings"] = list(self.guard_warnings)
-            return 200, {"deployed": True, "service": service}
+                out["guard_warnings"] = list(self.guard_warnings)
+        return out
+
+    def _fake_worker(self, node, method, path, payload=None, timeout_sec=60.0, max_attempts=2, **_kwargs):
+        """A worker per node, with the endpoints deploys and two-step moves use."""
+        self.calls.append((node.id, method, path, payload))
+        if method == "GET" and path == "/services":
+            svc = self.services.get(node.id)
+            return 200, {"services": [self._reply(svc)] if svc else []}
+        if path in {"/services/deploy", "/services/deploy-new"}:
+            staged = path.endswith("deploy-new")
+            svc = {
+                "name": payload["name"],
+                "adapter": payload["adapter"],
+                "ports": payload.get("ports"),
+                "deployment_id": payload.get("move_id") or f"dep{len(self.calls)}",
+                "status": "stopped" if staged else "running",
+                "bootstrap_pending": staged,
+                "ingress_relay_from": payload.get("ingress_relay_from") or [],
+            }
+            self.services[node.id] = svc
+            return 200, {"deployed": True, "service": self._reply(svc)}
+        if path.endswith("/action") or path.endswith("/action-if-current"):
+            svc = self.services.get(node.id)
+            if svc is None:
+                return 404, {"error": "not deployed here"}
+            if payload.get("if_deployment_id") not in (None, svc["deployment_id"]):
+                return 409, {"error": "deployment changed"}
+            if payload["action"] == "start":
+                svc.update(status="running", bootstrap_pending=False)
+                return 200, {"ok": True, "service": self._reply(svc)}
+            if payload["action"] == "remove":
+                del self.services[node.id]
+                return 200, {"ok": True}
         return 200, {"ok": True}
 
     def _deploy(self, name: str, snaps: list[NodeSnapshot], **kwargs):
@@ -839,7 +891,11 @@ class TestMasterAllowFrom(unittest.TestCase):
         res = self._deploy("guarded-svc", [self._snap("dock")], allow_from=["192.168.1.20"])
         self.assertFalse(res["ok"])
         self.assertIn("did not confirm allow_from enforcement for tcp:10200", res["error"])
-        self.assertIn(("dock", "POST", "/services/guarded-svc/action", {"action": "remove"}), self.calls)
+        removals = [c for c in self.calls if c[2] == "/services/guarded-svc/action" and c[3]["action"] == "remove"]
+        self.assertEqual([c[0] for c in removals], ["dock"])
+        # Plain /action (an old worker has no action-if-current), scoped to the instance just started.
+        self.assertTrue(removals[0][3]["if_deployment_id"].startswith("dep"))
+        self.assertNotIn("dock", self.services)
         self.assertEqual(self.ctrl.config.ingress_routes, [])
 
     def test_stack_checks_every_service_before_deploying_any(self) -> None:
@@ -869,26 +925,59 @@ class TestMasterAllowFrom(unittest.TestCase):
         self.assertIn("TCP:10251 -> dock:10200 (app 'other') admits any", joined)
         self.assertNotIn("10252", joined)  # Same allowlist: nothing to report
 
+    def _move(self, snaps: list[NodeSnapshot], **kwargs):
+        apps_module = sys.modules["phonecluster.apps"]
+        with mock.patch.object(self.ctrl, "poll_health", return_value=snaps), mock.patch.object(
+            self.ctrl.apps, "_worker_request", side_effect=self._fake_worker
+        ), mock.patch.object(self.ctrl, "probe_tcp_endpoint", return_value={"reachable": True}), mock.patch.object(
+            apps_module, "_MOVE_READY_TIMEOUT", 0.0
+        ):
+            return self.ctrl.apps.move_app(
+                "guarded-svc", config_path=self.cfg_path, ingress_manager=self.ing, save_config_fn=lambda: None, **kwargs
+            )
+
     def test_move_keeps_the_recorded_allowlist(self) -> None:
         res = self._deploy("guarded-svc", [self._snap("dock")], allow_from=["192.168.1.20"])
         self.assertTrue(res["ok"], res)
         self.calls.clear()
-        with mock.patch.object(
-            self.ctrl, "poll_health", return_value=[self._snap("dock"), self._snap("dock2"), self._snap("deb", docker=False)]
-        ), mock.patch.object(self.ctrl.apps, "_worker_request", side_effect=self._fake_worker):
-            moved = self.ctrl.apps.move_app(
-                "guarded-svc", config_path=self.cfg_path, ingress_manager=self.ing, save_config_fn=None
+
+        moved = self._move([self._snap("dock"), self._snap("dock2"), self._snap("deb", docker=False)])
+        # No ingress listener runs in this test, so the move waits for the operator to check the route.
+        self.assertEqual((moved["to_node"], moved["phase"], moved["ports_to_verify"]), ("dock2", "awaiting_ingress", [10200]))
+        staged = next(c[3] for c in self.calls if c[2] == "/services/deploy-new")
+        self.assertEqual(staged["ports"][0]["allow_from"], ["192.168.1.20"])
+        # The copy admits the Master, whose ingress route is switched to it at --finish.
+        self.assertIn("192.168.1.10", staged["ingress_relay_from"])
+        route = self.ctrl.config.ingress_routes[0]
+        self.assertEqual((route.target_node, route.allow_from), ("dock2", ["192.168.1.20"]))
+        record = self.ctrl.apps.load_apps_state(config_path=self.cfg_path)["guarded-svc"]
+        self.assertEqual((record["node_id"], record["ports"][0]["allow_from"]), ("dock2", ["192.168.1.20"]))
+        with mock.patch.object(self.ctrl.apps, "_worker_request", side_effect=self._fake_worker):
+            cleanup = self.ctrl.apps.service_action(
+                "guarded-svc", "remove", node_id="dock", config_path=self.cfg_path, ingress_manager=self.ing
             )
-        self.assertTrue(moved["ok"], moved)
-        self.assertEqual(moved["to_node"], "dock2")
-        payload = self._deploy_payloads()[-1]
-        self.assertEqual(payload["ports"][0]["allow_from"], ["192.168.1.20"])
+        self.assertTrue(cleanup["ok"], cleanup)
+        self.assertEqual(sorted(self.services), ["dock2"])
         self.assertEqual(self.ctrl.config.ingress_routes[0].allow_from, ["192.168.1.20"])
 
-        # With only a Tier 2 phone left as destination, the move is refused instead of dropping the allowlist.
-        with mock.patch.object(self.ctrl, "poll_health", return_value=[self._snap("deb", docker=False)]):
-            with self.assertRaisesRegex(ValueError, "cannot enforce allow_from"):
-                self.ctrl.apps.move_app("guarded-svc", config_path=self.cfg_path)
+    def test_move_refuses_a_destination_that_cannot_enforce(self) -> None:
+        self.assertTrue(self._deploy("guarded-svc", [self._snap("dock")], allow_from=["192.168.1.20"])["ok"])
+        # Only a Tier 2 phone is left: the move is refused instead of dropping the allowlist.
+        with self.assertRaisesRegex(ValueError, "cannot enforce allow_from"):
+            self._move([self._snap("dock"), self._snap("deb", docker=False)])
+
+    def test_move_stops_before_switching_routes_when_the_copy_is_unguarded(self) -> None:
+        self.assertTrue(self._deploy("guarded-svc", [self._snap("dock")], allow_from=["192.168.1.20"])["ok"])
+        self.confirm_guards = False  # The destination worker starts the copy without a guard
+        moved = self._move([self._snap("dock"), self._snap("dock2")])
+        self.assertFalse(moved["ok"])
+        self.assertEqual(moved["phase"], "readiness", moved)
+        self.assertIn("did not confirm allow_from enforcement for tcp:10200", moved["error"])
+        # Routes, record and source are untouched: the source keeps serving behind its allowlist.
+        self.assertEqual(self.ctrl.config.ingress_routes[0].target_node, "dock")
+        self.assertIn("dock", self.services)
+        record = self.ctrl.apps.load_apps_state(config_path=self.cfg_path)["guarded-svc"]
+        self.assertEqual((record["node_id"], record["pending_move"]["to_node"]), ("dock", "dock2"))
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 {
   "name": "go2rtc-camera-hub",
   "type": "app",
+  "move_requires_restore": true,
   "mode": "service",
   "category": "printfarm",
   "tags": ["go2rtc", "camera", "rtsp", "webrtc", "mjpeg", "3dprinting", "printfarm"],

@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes vX.Y.Z after the full CI suite passes when the version in pyproject.toml
+# Publishes vX.Y.Z after CI and the ARM64 catalog checks pass when the version in pyproject.toml
 # (and phonecluster/__init__.py) changes on main. A maintainer may instead push a
 # signed vX.Y.Z tag; it is tested and published the same way. Set the repository
 # variable RELEASE_TAGGING=manual to publish only pushed tags (for signed releases).
@@ -112,9 +112,15 @@ jobs:
     if: needs.plan.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
 
+  containers:
+    name: ARM64 catalog tests
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    uses: ./.github/workflows/container-tests.yml
+
   release:
     name: Publish ${{ needs.plan.outputs.tag }}
-    needs: [plan, test]
+    needs: [plan, test, containers]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:

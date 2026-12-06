@@ -92,6 +92,12 @@ Controls a deployed supervised service:
 { "action": "start|stop|restart|remove", "purge_data": false }
 ```
 
+### `POST /services/deploy-new` and `POST /services/<name>/action-if-current` *(Auth required)*
+
+The move command uses `deploy-new` to reserve a stopped destination with the same manifest as `deploy` and an optional `move_id` of 32 lowercase hexadecimal characters. An existing registration returns HTTP 409. The response and `GET /services` include `deployment_id` and `bootstrap_pending`. The first start runs the install steps after the operator has restored the application data.
+
+The conditional action takes the same fields as a service action and requires the `if_deployment_id` string from the worker's service list. A changed instance returns HTTP 409. An updated worker reports an empty ID for a registration created before IDs were introduced. A fresh registration receives a new ID.
+
 ### `GET /services/<name>/logs?tail=200` *(Auth required)*
 Returns bounded rolling service logs (hard-capped at 1000 lines / 256 KB).
 

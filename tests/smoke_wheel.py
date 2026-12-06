@@ -1,4 +1,4 @@
-"""Check the installed sync payload and workload dashboard helper."""
+"""Exercise the CLI in an installed wheel or an extracted Debian package."""
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import urllib.request
 from unittest.mock import patch
 
 
-def main(pc):
+def check_package(command, bin_dir, *, wheel=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         ssh = dest / "ssh"
@@ -26,22 +26,43 @@ def main(pc):
         ssh.chmod(0o755)
         archive = dest / "payload.tar"
         config = dest / "cluster.json"
-        env = dict(os.environ, PATH=f"{dest}:{pc.parent}:{os.environ['PATH']}",
+        env = dict(os.environ, PATH=f"{dest}:{bin_dir}:{os.environ['PATH']}",
                    PC_WHEEL_SMOKE_ARCHIVE=str(archive))
         env.pop("PYTHONPATH", None)
-        subprocess.run([pc, "init-config", "--workers", "192.0.2.11", "-o", config],
+        # A fresh master can audit its installed catalog before creating any config.
+        audit = subprocess.run([*command, "--config", config, "app", "check-digests", "--json"],
+                               cwd=dest, env=env, capture_output=True, text=True, check=True, timeout=20)
+        report = json.loads(audit.stdout)
+        expected_images = {}
+        for profile_path in (Path(__file__).resolve().parents[1] / "apps").glob("*.json"):
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            adapter = profile.get("adapters", {}).get("tier3_docker")
+            if adapter:
+                expected_images[profile_path.name] = adapter["image"]
+        images = {row["file"]: row["image"] for row in report["findings"]}
+        if not expected_images or images != expected_images or report["parse_errors"]:
+            raise RuntimeError("The installed catalog audit differs from the source catalog")
+
+        subprocess.run([*command, "init-config", "--workers", "192.0.2.11", "-o", config],
                        cwd=dest, env=env, check=True)
-        subprocess.run([pc, "--config", config, "sync", "--node-id", "node1"],
+        subprocess.run([*command, "--config", config, "sync", "--node-id", "node1"],
                        cwd=dest, env=env, check=True)
+        required = ["phonecluster_cli.py", "phonecluster/cli.py", "scripts/03_sync_cluster.sh",
+                    "apps/wyoming-piper.json", "scripts/apps/install_adguard.sh"]
+        if wheel:
+            required.extend(["examples/sample_job.py", "examples/go2rtc/go2rtc.example.yaml",
+                             "examples/nodered/mechatronics_plc_and_printlab_flows.json",
+                             "examples/pipelines/printfarm_health_and_air_audit.json",
+                             "examples/prometheus/prometheus.example.yml"])
         with tarfile.open(archive) as tar:
-            for member in ["phonecluster_cli.py", "phonecluster/cli.py",
-                           "scripts/03_sync_cluster.sh", "examples/sample_job.py"]:
+            for member in required:
                 if not tar.getmember(member).isfile():
                     raise RuntimeError(f"Missing file in worker payload: {member}")
-        subprocess.run(
-            [pc.with_name("python"), Path(__file__).resolve(), "--check-workload-helper", config],
-            cwd=dest, env=env, check=True, timeout=10,
-        )
+        if wheel:
+            subprocess.run(
+                [bin_dir / "python", Path(__file__).resolve(), "--check-workload-helper", config],
+                cwd=dest, env=env, check=True, timeout=10,
+            )
 
 
 def check_workload_helper(config):
@@ -75,5 +96,10 @@ def check_workload_helper(config):
 if __name__ == "__main__":
     if sys.argv[1] == "--check-workload-helper":
         check_workload_helper(sys.argv[2])
+    elif sys.argv[1] == "--deb-root":
+        # The installed /usr/local/bin/pc runs python3 /opt/phonecluster/phonecluster_cli.py.
+        script = Path(sys.argv[2]).resolve() / "opt/phonecluster/phonecluster_cli.py"
+        check_package([sys.executable, script], Path(sys.executable).parent)
     else:
-        main(Path(sys.argv[1]).resolve())
+        pc = Path(sys.argv[1]).resolve()
+        check_package([pc], pc.parent, wheel=True)

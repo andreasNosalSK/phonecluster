@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -15,7 +16,7 @@ import urllib.parse
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 from .allowfrom import validate_allow_from
 from .appsecrets import validate_app_secret_key
@@ -1672,20 +1673,17 @@ def save_config(config: ClusterConfig, path: str | Path, *, expected_revision: s
     return Path(path)
 
 
-def replace_config_file(out: Path, payload: bytes, expected_revision: str) -> str:
-    """Compare and atomically replace validated JSON, retaining the bytes sent by a sync."""
-    out = _canonical_config_path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    # Lock a stable sibling without following symlinks. Locking the config inode itself loses the lock on replace.
-    lock_path = out.with_name(f".{out.name}.lock")
+@contextlib.contextmanager
+def exclusive_file_lock(lock_path: Path) -> Iterator[BinaryIO]:
+    """Lock a private, regular file for the lifetime of the returned stream."""
     lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     lock_fd = os.open(lock_path, lock_flags, 0o600)
     try:
         st = os.fstat(lock_fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Refusing non-regular config lockfile: {lock_path}")
+            raise ValueError(f"Refusing non-regular lockfile: {lock_path}")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise PermissionError(f"Config lockfile owned by unexpected UID: {lock_path}")
+            raise PermissionError(f"Lockfile owned by unexpected UID: {lock_path}")
         if hasattr(os, "fchmod"):
             try:
                 os.fchmod(lock_fd, 0o600)
@@ -1701,6 +1699,16 @@ def replace_config_file(out: Path, payload: bytes, expected_revision: str) -> st
         else:
             import fcntl
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield lock
+
+
+def replace_config_file(out: Path, payload: bytes, expected_revision: str) -> str:
+    """Compare and atomically replace validated JSON, retaining the bytes sent by a sync."""
+    out = _canonical_config_path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Lock a stable sibling without following symlinks. Locking the config inode itself loses the lock on replace.
+    lock_path = out.with_name(f".{out.name}.lock")
+    with exclusive_file_lock(lock_path):
         if out.is_symlink():
             raise ValueError(f"Refusing to overwrite symlink config path: {out}")
         if config_revision(out) != expected_revision:

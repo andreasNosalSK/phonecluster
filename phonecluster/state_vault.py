@@ -44,6 +44,7 @@ from .config import (
     DEFAULT_WORKER_BACKUP_DIR,
     VALID_BACKUP_TARGETS,
     NodeConfig,
+    exclusive_file_lock,
     validate_app_name,
     validate_node_id,
 )
@@ -2121,9 +2122,8 @@ def store_received_backup_archive(
 # Cross-Process Advisory Update / Backup Lock (`.phonecluster/update.lock`)
 # ---------------------------------------------------------------------------
 
-_INPROC_LOCK_GUARD = threading.Lock()
-_INPROC_LOCK_COUNTS: dict[str, int] = {}
-_INPROC_LOCK_META: dict[str, dict[str, Any]] = {}
+# Only the thread already doing an update may enter its own nested vault operation.
+_UPDATE_OWNER = threading.local()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2143,10 +2143,6 @@ def _pid_alive(pid: int) -> bool:
 def is_update_lock_held(state_dir: Path) -> tuple[bool, dict[str, Any]]:
     """Return `(held, info)` for `<state_dir>/update.lock` (used by USB Watchdog to defer resets)."""
     lock_path = Path(state_dir).resolve() / "update.lock"
-    key = str(lock_path)
-    with _INPROC_LOCK_GUARD:
-        if _INPROC_LOCK_COUNTS.get(key, 0) > 0:
-            return True, dict(_INPROC_LOCK_META.get(key) or {"reason": "in_process", "pid": os.getpid()})
     if not lock_path.exists() or lock_path.is_symlink():
         return False, {}
     meta: dict[str, Any] = {}
@@ -2158,6 +2154,9 @@ def is_update_lock_held(state_dir: Path) -> tuple[bool, dict[str, Any]]:
                 meta = parsed
         elif raw:
             meta = {"reason": raw[:120]}
+    except PermissionError:
+        # Windows can refuse a read over the byte locked by the active writer.
+        return True, {"reason": "update_lock_unreadable"}
     except (OSError, ValueError):
         pass
 
@@ -2198,54 +2197,31 @@ def is_update_lock_held(state_dir: Path) -> tuple[bool, dict[str, Any]]:
 
 @contextlib.contextmanager
 def update_operation_lock(state_dir: Path, reason: str = "auto_update") -> Iterator[Path]:
-    """Re-entrant cross-process advisory lock at `<state_dir>/update.lock` (`0600`)."""
+    """Serialize updates and vault operations per state directory; allow same-thread nesting."""
     sdir = Path(state_dir).resolve()
-    ensure_secure_dir(sdir)
     lock_path = sdir / "update.lock"
-    key = str(lock_path)
-    meta = {"pid": os.getpid(), "reason": str(reason or "auto_update")[:80], "started_at": int(time.time())}
-    is_outer = False
-    fd: int | None = None
-    with _INPROC_LOCK_GUARD:
-        cur = _INPROC_LOCK_COUNTS.get(key, 0)
-        _INPROC_LOCK_COUNTS[key] = cur + 1
-        if cur == 0:
-            is_outer = True
-            _INPROC_LOCK_META[key] = meta
-    try:
-        if is_outer:
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(lock_path), flags, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-            if _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_EX)
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, (json.dumps(meta) + "\n").encode("utf-8"))
+    if getattr(_UPDATE_OWNER, "pid", None) != os.getpid():
+        _UPDATE_OWNER.pid = os.getpid()
+        _UPDATE_OWNER.paths = set()
+    owned = _UPDATE_OWNER.paths
+    if lock_path in owned:
         yield lock_path
-    finally:
-        if is_outer:
-            if fd is not None:
-                if _fcntl is not None:
-                    try:
-                        _fcntl.flock(fd, _fcntl.LOCK_UN)
-                    except OSError:
-                        pass
+        return
+
+    ensure_secure_dir(sdir)
+    # Keep one stable inode for waiters. The public marker still exists only during an operation.
+    with exclusive_file_lock(sdir / ".update.guard"):
+        with contextlib.ExitStack() as cleanup:
+            with exclusive_file_lock(lock_path) as marker:
+                # Close the marker before unlinking it (also required on Windows), while holding the guard.
+                cleanup.callback(lock_path.unlink, missing_ok=True)
+                meta = {"pid": os.getpid(), "reason": str(reason or "auto_update")[:80], "started_at": int(time.time())}
+                marker.seek(0)
+                marker.truncate()
+                marker.write((json.dumps(meta) + "\n").encode("utf-8"))
+                marker.flush()
+                owned.add(lock_path)
                 try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        with _INPROC_LOCK_GUARD:
-            rem = _INPROC_LOCK_COUNTS.get(key, 1) - 1
-            if rem <= 0:
-                _INPROC_LOCK_COUNTS.pop(key, None)
-                _INPROC_LOCK_META.pop(key, None)
-            else:
-                _INPROC_LOCK_COUNTS[key] = rem
+                    yield lock_path
+                finally:
+                    owned.remove(lock_path)

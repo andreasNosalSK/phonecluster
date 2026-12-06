@@ -107,12 +107,17 @@ print(digest.hexdigest())'
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   SYNC_ARCHIVE="$(mktemp "${TMPDIR:-/tmp}/phonecluster-sync.XXXXXX")"
   trap 'rm -f -- "${SYNC_ARCHIVE}"' EXIT
-  APPS_TAR_ARGS=()
-  if [[ -d "${REPO_ROOT}/apps" ]]; then
-    APPS_TAR_ARGS=(--exclude='apps/custom' --exclude='apps/custom/*' apps)
+  # Debian packages carry the code-only payload. Checkouts and wheels also ship examples.
+  RESOURCE_PATHS=(phonecluster_cli.py scripts)
+  if [[ -d "${REPO_ROOT}/examples" ]]; then
+    RESOURCE_PATHS+=(examples)
   fi
-  tar --exclude='__pycache__' --exclude='*.pyc' -cf "${SYNC_ARCHIVE}" -C "${MODULE_ROOT}" phonecluster \
-    -C "${REPO_ROOT}" phonecluster_cli.py scripts examples "${APPS_TAR_ARGS[@]}"
+  if [[ -d "${REPO_ROOT}/apps" ]]; then
+    RESOURCE_PATHS+=(apps)
+  fi
+  tar --exclude='__pycache__' --exclude='*.pyc' --exclude='apps/custom' --exclude='apps/custom/*' \
+    -cf "${SYNC_ARCHIVE}" -C "${MODULE_ROOT}" phonecluster \
+    -C "${REPO_ROOT}" "${RESOURCE_PATHS[@]}"
   ARCHIVE_SHA="$(python3 -c "${ARCHIVE_HASH_CODE}" "${SYNC_ARCHIVE}")"
 fi
 

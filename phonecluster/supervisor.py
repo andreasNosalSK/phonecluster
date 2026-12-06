@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -904,6 +905,7 @@ class ManagedService:
     last_error: str = ""
     chroot_path: str = ""
     env: dict[str, str] = field(default_factory=dict)
+    bootstrap_pending: bool = False
     # Master addresses admitted on guarded ports that a Master ingress route relays (see allow_from).
     ingress_relay_from: list[str] = field(default_factory=list)
 
@@ -921,6 +923,7 @@ class ManagedService:
             "desired_state": self.desired_state,
             "chroot_path": self.chroot_path,
             "env": self.env,
+            "bootstrap_pending": self.bootstrap_pending,
             "ingress_relay_from": self.ingress_relay_from,
         }
 
@@ -928,6 +931,8 @@ class ManagedService:
         uptime = max(0, int(time.time() - self.started_at)) if (self.status == "running" and self.started_at > 0) else 0
         return {
             "name": self.name,
+            "deployment_id": self.manifest.get("_deployment_id", ""),
+            "bootstrap_pending": self.bootstrap_pending,
             "adapter": self.adapter,
             "status": self.status,
             "pid_or_id": self.pid_or_id,
@@ -1038,13 +1043,13 @@ class ServiceSupervisor:
                 pass
             raise
 
-    def _save_services_locked(self) -> None:
+    def _save_services_locked(self, *, strict: bool = False) -> None:
         persisted_rows: list[dict[str, Any]] = []
         for s in self._services.values():
             row = s.to_persisted_dict()
-            # Never bloat services.json on phone eMMC with large embedded script source blobs
+            # Keep the bundled installer across worker restarts until the staged service first starts.
             mf = row.get("manifest")
-            if isinstance(mf, dict) and "_install_script_content" in mf:
+            if not s.bootstrap_pending and isinstance(mf, dict) and "_install_script_content" in mf:
                 mf_clean = dict(mf)
                 mf_clean.pop("_install_script_content", None)
                 row["manifest"] = mf_clean
@@ -1057,6 +1062,8 @@ class ServiceSupervisor:
         try:
             self._atomic_write_json(self.services_file, payload)
         except OSError as exc:
+            if strict:
+                raise
             LOG.warning("Failed persisting %s: %s", self.services_file, exc)
 
     def _load_persisted_services(self) -> None:
@@ -1092,6 +1099,7 @@ class ServiceSupervisor:
                     desired_state=desired_state,
                     chroot_path=str(item.get("chroot_path") or ""),
                     env=validate_env_map(item.get("env")),
+                    bootstrap_pending=bool(item.get("bootstrap_pending", False)),
                     ingress_relay_from=validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from"),
                 )
                 self._services[name] = svc
@@ -1172,7 +1180,7 @@ class ServiceSupervisor:
                 self._monitor_thread = t
             to_start = [
                 s.name for s in self._services.values()
-                if s.autostart and s.desired_state == "running" and s.status != "running"
+                if s.autostart and not s.bootstrap_pending and s.desired_state == "running" and s.status != "running"
             ]
         for name in to_start:
             try:
@@ -1305,7 +1313,7 @@ class ServiceSupervisor:
                 svc = self._services.get(name)
                 if svc is None:
                     continue
-                is_docker = svc.adapter == "tier3_docker"
+                is_docker = svc.adapter == "tier3_docker" and not svc.bootstrap_pending
             if is_docker:
                 self._refresh_docker_status(name)
             with self._lock:
@@ -1334,7 +1342,7 @@ class ServiceSupervisor:
                 rec["guard_warnings"] = list(self._guard_caveats[svc.name])
         return rec
 
-    def deploy_service(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def deploy_service(self, payload: dict[str, Any], *, create_only: bool = False) -> tuple[int, dict[str, Any]]:
         """Validate manifest payload, bootstrap dependencies, persist, and start a supervised service."""
         if not isinstance(payload, dict):
             return 400, {"error": "Deploy payload must be a JSON object"}
@@ -1420,10 +1428,13 @@ class ServiceSupervisor:
         except (ValueError, TypeError, OverflowError) as exc:
             return 400, {"error": str(exc)}
 
+        move_id = payload.get("move_id") if create_only else None
+        if move_id is not None and (not isinstance(move_id, str) or not re.fullmatch(r"[a-f0-9]{32}", move_id)):
+            return 400, {"error": "Invalid move ID"}
         svc = ManagedService(
             name=name,
             adapter=adapter,
-            manifest=dict(payload),
+            manifest={**payload, "_deployment_id": move_id or uuid.uuid4().hex},
             status="stopped",
             ports=ports,
             persistent_dir=pdir,
@@ -1431,7 +1442,8 @@ class ServiceSupervisor:
             ram_mb_reserved=ram_mb,
             max_cpus=max_cpus,
             thermal_pausable=thermal_pausable,
-            desired_state="running",
+            desired_state="stopped" if create_only else "running",
+            bootstrap_pending=create_only,
             chroot_path=chroot_path,
             env=merged_env,
             ingress_relay_from=relay_from if ports_need_guard(ports) else [],
@@ -1442,11 +1454,28 @@ class ServiceSupervisor:
             with self._lock:
                 existing = self._services.get(name)
             if existing is not None:
+                if create_only:
+                    return 409, {"error": f"Service '{name}' already exists on {self.worker_state.node_id}"}
                 self._stop_service_internal(name)
+
+            if create_only:
+                try:
+                    if adapter == "tier3_docker":
+                        resolve_snap_safe_data_dir(pdir, base_root=self.docker_data_root, create=True)
+                    else:
+                        (self.state_dir / "services" / name).mkdir(parents=True, exist_ok=True)
+                except (OSError, ValueError) as exc:
+                    return 507, {"error": f"Could not prepare destination directory: {exc}"}
 
             with self._lock:
                 self._services[name] = svc
-                self._save_services_locked()
+                try:
+                    self._save_services_locked(strict=create_only)
+                except OSError as exc:
+                    self._services.pop(name, None)
+                    return 507, {"error": f"Could not save destination registration: {exc}"}
+                if create_only:
+                    return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": svc.to_status_dict()}
 
             ok, err = self._start_service_internal(name, bootstrap=True)
             with self._lock:
@@ -1477,13 +1506,35 @@ class ServiceSupervisor:
                 svc = self._services.get(clean_name)
             if svc is None:
                 return 404, {"error": f"Managed service '{clean_name}' not found on {self.worker_state.node_id}"}
+            expected = payload.get("if_deployment_id")
+            if expected is not None and expected != svc.manifest.get("_deployment_id", ""):
+                return 409, {"error": f"The deployment of '{clean_name}' has changed. Check the current instance"}
 
             if action == "stop":
-                self._stop_service_internal(clean_name)
+                if not self._stop_service_internal(clean_name):
+                    return 503, {"error": f"Could not confirm stop of {clean_name}. Check the worker and retry"}
                 with self._lock:
                     svc.desired_state = "stopped"
                     svc.status = "stopped"
                     self._save_services_locked()
+                    return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
+
+            if svc.bootstrap_pending and action in {"start", "restart"}:
+                ok, err = self._start_service_internal(clean_name, bootstrap=True)
+                if not ok:
+                    with self._lock:
+                        return 500, {"ok": False, "error": err, "service": self._status_with_guards(svc)}
+                with self._lock:
+                    svc.bootstrap_pending = False
+                    svc.desired_state = "stopped" if svc.status == "stopped" else "running"
+                    try:
+                        self._save_services_locked(strict=True)
+                    except OSError as exc:
+                        svc.bootstrap_pending = True
+                        svc.desired_state = "stopped"
+                        return 507, {"error": f"Could not checkpoint first start: {exc}. Retry start on this worker"}
+                    svc.manifest.pop("_install_script_content", None)
+                    # With the guard state, so the Master can confirm allow_from on a moved app.
                     return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
 
             if action == "start":
@@ -1508,32 +1559,50 @@ class ServiceSupervisor:
                 return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
 
             # action == "remove"
-            self._stop_service_internal(clean_name)
+            with self._lock:
+                previous = svc.desired_state
+                svc.desired_state = "stopped"
+                try:
+                    self._save_services_locked(strict=True)
+                except OSError as exc:
+                    svc.desired_state = previous
+                    return 507, {"error": f"Could not save removal intent for {clean_name}: {exc}"}
             if svc.adapter == "tier3_docker":
-                self._docker_action(clean_name, "rm")
+                staged_id = svc.manifest.get("_deployment_id") if svc.bootstrap_pending else None
+                if not self._docker_action(clean_name, "rm", deployment_id=staged_id):
+                    return 503, {"error": f"Docker could not confirm removal of pc-app-{clean_name}. Check Docker and retry"}
+                # The container is gone, so close its allow_from guard (the public port) as well.
+                self._stop_port_guards(clean_name)
+            else:
+                self._stop_service_internal(clean_name)
             data_purged = False
             service_home = self.state_dir / "services" / clean_name
             marker_p = service_home / ".installed"
             try:
-                if marker_p.exists():
+                if not svc.bootstrap_pending and marker_p.exists():
                     marker_p.unlink()
             except OSError:
                 pass
             if purge_data:
-                if service_home.exists():
-                    shutil.rmtree(service_home, ignore_errors=True)
-                    data_purged = True
-                if svc.persistent_dir:
-                    try:
+                try:
+                    if service_home.exists():
+                        shutil.rmtree(service_home)
+                        data_purged = True
+                    if svc.adapter == "tier3_docker" and svc.persistent_dir:
                         target_dir = resolve_snap_safe_data_dir(svc.persistent_dir, base_root=self.docker_data_root, create=False)
                         if target_dir.exists():
-                            shutil.rmtree(target_dir, ignore_errors=True)
+                            shutil.rmtree(target_dir)
                             data_purged = True
-                    except ValueError:
-                        pass
+                except (OSError, ValueError) as exc:
+                    return 500, {"error": f"Data cleanup incomplete for {clean_name}. Check the worker and retry: {exc}"}
             with self._lock:
                 self._services.pop(clean_name, None)
-                self._save_services_locked()
+                try:
+                    self._save_services_locked(strict=True)
+                except OSError as exc:
+                    svc.status = "stopped"
+                    self._services[clean_name] = svc
+                    return 507, {"error": f"Could not clear the registration for {clean_name}. Check storage and retry: {exc}"}
             return 200, {"ok": True, "action": "remove", "name": clean_name, "data_purged": data_purged}
 
     def get_service_logs(self, name: str, tail: int = 200) -> tuple[int, dict[str, Any]]:
@@ -1729,17 +1798,20 @@ class ServiceSupervisor:
             return self._start_docker_service(name)
         return self._start_supervised_process_service(name, bootstrap=bootstrap)
 
-    def _stop_service_internal(self, name: str) -> None:
+    def _stop_service_internal(self, name: str) -> bool:
         with self._lock:
             svc = self._services.get(name)
             if svc is None:
-                return
+                return True
             adapter = svc.adapter
         if adapter == "tier3_docker":
-            self._docker_action(name, "stop")
+            staged_id = svc.manifest.get("_deployment_id") if svc.bootstrap_pending else None
+            stopped = self._docker_action(name, "stop", deployment_id=staged_id)
+            # Close the public port even if the container did not stop: it then stays loopback-only.
             self._stop_port_guards(name)
-        else:
-            self._stop_local_supervisor_thread(name)
+            return stopped
+        self._stop_local_supervisor_thread(name)
+        return True
 
     # ------------------------------------------------------------------
     # allow_from guards (Tier 3 Docker)
@@ -1943,11 +2015,12 @@ class ServiceSupervisor:
                 svc.last_error = str(exc)
             return False, str(exc)
 
-        # Clean up any old container with the same name before launching
-        try:
-            self._cmd_runner([dk, "rm", "-f", cname], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        if svc.bootstrap_pending:
+            # Docker rejects a conflicting name. Only a container from this very move may be retried.
+            if not self._docker_action(name, "rm", deployment_id=svc.manifest["_deployment_id"]):
+                return False, f"Could not verify the staged container for {name}"
+        else:
+            self._docker_action(name, "rm")
 
         # allow_from: the container publishes a guarded port on 127.0.0.1 only, and a guard opened
         # here (before the container starts) owns the public port. If any guard cannot open, the
@@ -1976,6 +2049,8 @@ class ServiceSupervisor:
             return _fail(err)
 
         cmd: list[str] = [dk, "run", "-d", "--name", cname, "--restart", "unless-stopped"]
+        if svc.bootstrap_pending:
+            cmd.extend(["--label", f"org.phonecluster.deployment={svc.manifest['_deployment_id']}"])
         if adapter_cfg.get("no_new_privileges", True):
             cmd.extend(["--security-opt", "no-new-privileges:true"])
         for cap in adapter_cfg.get("cap_drop") or []:
@@ -2090,15 +2165,31 @@ class ServiceSupervisor:
             raise
         return Path(tmp)
 
-    def _docker_action(self, name: str, subcmd: str) -> bool:
+    def _docker_action(self, name: str, subcmd: str, *, deployment_id: str | None = None) -> bool:
         dk = find_executable("docker")
         if not dk:
             return False
         cname = f"pc-app-{name}"
-        args = [dk, "rm", "-f", cname] if subcmd == "rm" else [dk, subcmd, cname]
+        target = cname
         try:
+            if deployment_id is not None:
+                listing = self._cmd_runner(
+                    [dk, "ps", "-aq", "--no-trunc", "--filter", f"name=^/{cname}$",
+                     "--filter", f"label=org.phonecluster.deployment={deployment_id}"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0,
+                )
+                if listing.returncode:
+                    return False
+                target = (listing.stdout or "").strip()
+                if not target:
+                    return True
+                if not re.fullmatch(r"[a-f0-9]{64}", target):
+                    return False
+            args = [dk, "rm", "-f", target] if subcmd == "rm" else [dk, subcmd, target]
             res = self._cmd_runner(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
-            return res.returncode == 0
+            # A retry after Docker already removed the named container can finish local cleanup.
+            absent = subcmd == "rm" and (res.stderr or "").strip().lower().endswith(f"no such container: {target}")
+            return res.returncode == 0 or absent
         except (OSError, subprocess.SubprocessError):
             return False
 
@@ -2510,7 +2601,7 @@ class ServiceSupervisor:
                 return {}, False, ""
             meta_dict = svc.to_persisted_dict()
             mf = meta_dict.get("manifest")
-            if isinstance(mf, dict) and "_install_script_content" in mf:
+            if not svc.bootstrap_pending and isinstance(mf, dict) and "_install_script_content" in mf:
                 mf_clean = dict(mf)
                 mf_clean.pop("_install_script_content", None)
                 meta_dict["manifest"] = mf_clean
@@ -2690,6 +2781,7 @@ class ServiceSupervisor:
                                 desired_state=desired_state,
                                 chroot_path=str(item.get("chroot_path") or ""),
                                 env=validate_env_map(item.get("env")),
+                                bootstrap_pending=bool(item.get("bootstrap_pending", False)),
                                 ingress_relay_from=validate_allow_from(
                                     item.get("ingress_relay_from"), field_name="ingress_relay_from"
                                 ),
@@ -2701,7 +2793,7 @@ class ServiceSupervisor:
             to_start = [
                 s.name
                 for s in self._services.values()
-                if s.autostart and s.desired_state == "running" and s.status == "stopped"
+                if s.autostart and not s.bootstrap_pending and s.desired_state == "running" and s.status == "stopped"
             ]
         for name in to_start:
             try:

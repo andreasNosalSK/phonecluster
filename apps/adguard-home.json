@@ -46,7 +46,7 @@
       "env": {}
     },
     "tier2_debian": {
-      "apt": ["curl", "ca-certificates", "tar"],
+      "apt": ["curl", "wget", "ca-certificates", "tar"],
       "install_script": "scripts/apps/install_adguard.sh",
       "install_cmd": "sh /srv/phonecluster/adguard-home/install_adguard.sh",
       "workdir": "/srv/phonecluster/adguard-home",

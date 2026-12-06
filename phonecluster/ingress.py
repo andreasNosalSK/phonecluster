@@ -21,7 +21,7 @@ import selectors
 import socket
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -646,22 +646,18 @@ class UdpIngressProxy:
         max_sess = max(1, int(self.route.max_sessions))
         idle_to = max(5.0, float(self.route.idle_timeout_sec))
 
-        def _evict_expired(now_mono: float) -> None:
-            expired = [k for k, s in sessions.items() if (now_mono - s.last_active) >= idle_to]
-            for k in expired:
-                sess = sessions.pop(k, None)
-                if sess is not None:
-                    by_sock.pop(sess.upstream_sock, None)
-                    try:
-                        sel.unregister(sess.upstream_sock)
-                    except (KeyError, ValueError):
-                        pass
-                    try:
-                        sess.upstream_sock.close()
-                    except OSError:
-                        pass
+        def _forget(sess: _UdpSession) -> None:
+            sessions.pop(sess.client_addr, None)
+            by_sock.pop(sess.upstream_sock, None)
+            sel.unregister(sess.upstream_sock)
+            sess.upstream_sock.close()
             with self._lock:
                 self.active_sessions = len(sessions)
+
+        def _evict_expired(now_mono: float) -> None:
+            for sess in list(sessions.values()):
+                if now_mono - sess.last_active >= idle_to:
+                    _forget(sess)
 
         try:
             sel.register(listen_sock, selectors.EVENT_READ, data="listen")
@@ -689,6 +685,16 @@ class UdpIngressProxy:
                                 self._denied.note(client_addr)
                             continue
                         sess = sessions.get(client_addr)
+                        try:
+                            target = self._target_resolver()
+                        except (OSError, KeyError, ValueError) as exc:
+                            with self._lock:
+                                self.last_error = str(exc)[:180]
+                            continue
+                        family = socket.AF_INET6 if ":" in target[0] else socket.AF_INET
+                        if sess is not None and sess.upstream_sock.family != family:
+                            _forget(sess)
+                            sess = None
                         if sess is None:
                             if len(sessions) >= max_sess:
                                 _evict_expired(now)
@@ -698,9 +704,7 @@ class UdpIngressProxy:
                                 continue
                             u_sock = None
                             try:
-                                t_host, t_port = self._target_resolver()
-                                u_fam = socket.AF_INET6 if ":" in t_host else socket.AF_INET
-                                u_sock = socket.socket(u_fam, socket.SOCK_DGRAM)
+                                u_sock = socket.socket(family, socket.SOCK_DGRAM)
                                 u_sock.setblocking(False)
                                 sel.register(u_sock, selectors.EVENT_READ, data="upstream")
                             except (OSError, ValueError) as exc:
@@ -715,7 +719,7 @@ class UdpIngressProxy:
                             sess = _UdpSession(
                                 client_addr=client_addr,
                                 upstream_sock=u_sock,
-                                target_addr=(t_host, t_port),
+                                target_addr=target,
                                 last_active=now,
                             )
                             sessions[client_addr] = sess
@@ -724,15 +728,7 @@ class UdpIngressProxy:
                                 self.active_sessions = len(sessions)
                                 self.total_sessions += 1
                         else:
-                            # Follow Dual-Plane IP failover cleanly when active target IP changes
-                            try:
-                                cur_target = self._target_resolver()
-                                if cur_target != sess.target_addr:
-                                    same_fam = (":" in cur_target[0]) == (":" in sess.target_addr[0])
-                                    if same_fam:
-                                        sess.target_addr = cur_target
-                            except (OSError, ValueError):
-                                pass
+                            sess.target_addr = target
                         try:
                             sent = sess.upstream_sock.sendto(data, sess.target_addr)
                             sess.last_active = now
@@ -886,8 +882,9 @@ class IngressManager:
             old.stop()
 
         def _resolve() -> tuple[str, int]:
-            _, ip = resolve_registered_target(self.controller, route.target_node)
-            return ip, int(route.target_port)
+            current = proxy.route
+            _, ip = resolve_registered_target(self.controller, current.target_node)
+            return ip, int(current.target_port)
 
         proxy: TcpIngressProxy | UdpIngressProxy = (
             TcpIngressProxy(
@@ -1101,20 +1098,69 @@ class IngressManager:
                 proxy.stop()
             return True
 
+    def retarget_app(
+        self, app_name: str, source: str, destination: str,
+        port_map: dict[tuple[str, int], int], *, save_fn: Callable[[], None] | None = None,
+    ) -> list[int]:
+        """Check each enabled TCP upstream and switch the app's routes. Return ports needing an operator check."""
+        with self.controller.config_lock:
+            previous = list(self.controller.config.ingress_routes)
+        updated = list(previous)
+        targets = []
+        upstreams = set()
+        for index, route in enumerate(previous):
+            if route.app_name != app_name or route.target_node not in (source, destination):
+                continue
+            if route.target_node == source:
+                port = port_map.get((route.proto, route.target_port), route.target_port)
+                route = replace(route, target_node=destination, target_port=port)
+                updated[index] = route
+            host = self._validate_route_against_cluster(route)
+            targets.append(route)
+            if route.enabled and route.proto == "tcp":
+                upstreams.add((host, route.target_port))
+        for host, port in sorted(upstreams):
+            if not self.controller.probe_tcp_endpoint(host, port, timeout_sec=1.5).get("reachable"):
+                raise ValueError(f"Destination TCP ingress target {destination}:{port} is unreachable. Retry --finish")
+        with self._lock, self.controller.config_lock:
+            if self.controller.config.ingress_routes != previous:
+                raise ValueError("Ingress configuration changed during the move. Retry --finish")
+            self.controller.config.ingress_routes = updated
+            try:
+                # The config writer checks its revision even when this process sees no routes to change.
+                if save_fn is not None:
+                    save_fn()
+            except Exception:
+                self.controller.config.ingress_routes = previous
+                raise
+            # An untagged manual route can still be carrying traffic for the source.
+            offline = [r.listen_port for r in previous if r.enabled and not r.app_name
+                       and r.target_node == source and (r.proto, r.target_port) in port_map]
+            for route in targets:
+                proxy = self._proxies.get((route.proto, route.listen_port))
+                if proxy is not None and proxy.is_running:
+                    intended = replace(proxy.route, target_node=route.target_node, target_port=route.target_port)
+                    if intended == route:
+                        proxy.route = route
+                    else:
+                        offline.append(route.listen_port)
+                elif route.enabled:
+                    offline.append(route.listen_port)
+            return sorted(set(offline))
+
     def unexpose_for_app(
         self,
         app_name: str,
         *,
+        target_node: str | None = None,
         save_fn: Callable[[], None] | None = None,
     ) -> int:
-        """Remove all ingress routes tagged with `app_name`."""
-        with self.controller.config_lock:
-            matching = [(r.proto, r.listen_port) for r in self.controller.config.ingress_routes if r.app_name == app_name]
-        removed = 0
-        for proto, port in matching:
-            if self.unexpose(port, proto=proto, save_fn=save_fn):
-                removed += 1
-        return removed
+        """Remove routes for this app on the worker whose service was removed."""
+        with self._lock:
+            with self.controller.config_lock:
+                matching = [(r.proto, r.listen_port) for r in self.controller.config.ingress_routes
+                            if r.app_name == app_name and (target_node is None or r.target_node == target_node)]
+            return sum(self.unexpose(port, proto=proto, save_fn=save_fn) for proto, port in matching)
 
     def _route_dict_locked(self, route: IngressRouteConfig, *, target_ip_hint: str = "") -> dict[str, Any]:
         key = (route.proto, int(route.listen_port))

@@ -2497,14 +2497,17 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"job_id": job_id, "cancelled": True})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"job '{job_id}' not active"})
-        elif path == "/services/deploy":
+        elif path in ("/services/deploy", "/services/deploy-new"):
             if self.server.state._shutting_down:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "node_shutting_down"})
                 return
-            status, body = self.server.state.supervisor.deploy_service(payload)
+            status, body = self.server.state.supervisor.deploy_service(payload, create_only=path.endswith("/deploy-new"))
             self._send_json(status, body)
-        elif path.startswith("/services/") and path.endswith("/action"):
-            svc_name = path[len("/services/") : -len("/action")]
+        elif path.startswith("/services/") and path.endswith(("/action", "/action-if-current")):
+            svc_name, _, action_route = path[len("/services/"):].rpartition("/")
+            if action_route == "action-if-current" and not isinstance(payload.get("if_deployment_id"), str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "A deployment ID is required"})
+                return
             status, body = self.server.state.supervisor.service_action(svc_name, payload)
             self._send_json(status, body)
         elif path == "/config/thermal":
