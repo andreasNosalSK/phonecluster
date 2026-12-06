@@ -1175,10 +1175,18 @@ def export_caddyfile(
             dedup_n += 1
         used_hosts.add(site_host)
 
+        lines.extend([f"{site_host} {{", f"    {tls_line}"])
+        if route.allow_from:
+            # Same source allowlist as the PhoneCluster ingress route. Entries are validated IP/CIDR
+            # literals (IngressRouteConfig), so they cannot inject Caddyfile syntax.
+            lines.extend(
+                [
+                    f"    @pc_outside_allow_from not remote_ip {' '.join(route.allow_from)}",
+                    "    abort @pc_outside_allow_from",
+                ]
+            )
         lines.extend(
             [
-                f"{site_host} {{",
-                f"    {tls_line}",
                 f"    reverse_proxy {upstream} {{",
                 "        header_up X-Forwarded-Proto {scheme}",
                 "        header_up X-Real-IP {remote_host}",

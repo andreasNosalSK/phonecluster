@@ -146,6 +146,7 @@ pc net-config wireguard --endpoint vpn.example.com:51820  # Generate WireGuard t
 pc ingress tls init --san lab.local   # Create offline Local Cluster CA & multi-SAN server cert
 pc ingress tls trust-info             # Print CA SHA-256 fingerprint & OS trust install steps
 pc expose 8096 node1:8096 --tls       # Terminate HTTPS on Master Ingress for any TCP route
+pc apps deploy wyoming-voice-stack --allow-from 192.168.1.20  # Only that host may use the login-less speech services
 pc ingress export-caddy -o Caddyfile  # Generate injection-safe Caddyfile for LAN HTTPS
 pc tls rotate --all --dry-run         # Preview atomic worker TLS cert rotation (stage -> verify -> commit)
 pc tls mtls status                    # Inspect or toggle opt-in mutual TLS (network.require_mtls)
