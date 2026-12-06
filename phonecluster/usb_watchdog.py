@@ -333,6 +333,8 @@ class UsbFreezeWatchdog:
         cmd_runner: CommandRunner | None = None,
         adb_reconcile_fn: Callable[[NodeConfig], dict[str, Any]] | None = None,
         wifi_reconcile_fn: Callable[[NodeConfig], dict[str, Any]] | None = None,
+        is_node_intentionally_off: Callable[[str], bool] | None = None,
+        adb_rndis_hook: Callable[[NodeConfig], dict[str, Any]] | None = None,
         now_fn: Callable[[], float] | None = None,
     ) -> None:
         self.controller = controller
@@ -348,6 +350,8 @@ class UsbFreezeWatchdog:
         self._cmd_runner = cmd_runner
         self._adb_reconcile_fn = adb_reconcile_fn
         self._wifi_reconcile_fn = wifi_reconcile_fn
+        self._is_node_intentionally_off = is_node_intentionally_off
+        self._adb_rndis_hook = adb_rndis_hook
         self._now_fn = now_fn or time.time
 
         self._lock = threading.RLock()
@@ -392,7 +396,7 @@ class UsbFreezeWatchdog:
             LOG.warning("Failed persisting usb_watchdog_events.json: %s", exc)
         alerts_mgr = getattr(self.controller, "alerts", None)
         act = str(event.get("action") or "")
-        if alerts_mgr is not None and act and act not in {"deferred_update_lock", "healthy_or_below_threshold", "cooldown_active"}:
+        if alerts_mgr is not None and act and act not in {"deferred_update_lock", "healthy_or_below_threshold", "cooldown_active", "intentionally_powered_off"}:
             nid = str(event.get("node_id") or "")
             sev = "critical" if act in {"rate_limited_hourly", "device_absent"} or not event.get("ok", True) else "warning"
             try:
@@ -472,6 +476,25 @@ class UsbFreezeWatchdog:
                 }
             )
             return ev
+
+        # Safety Interlock 1b: Never trigger freeze recovery on nodes intentionally powered off by ChargeLoop!
+        off_fn = self._is_node_intentionally_off
+        if off_fn is None:
+            cl = getattr(self.controller, "charge_loop", None)
+            if cl is not None and callable(getattr(cl, "is_node_intentionally_off", None)):
+                off_fn = cl.is_node_intentionally_off
+        if off_fn is not None and not force:
+            try:
+                if bool(off_fn(node.id)):
+                    return {
+                        "node_id": node.id,
+                        "mode": mode,
+                        "action": "intentionally_powered_off",
+                        "ok": True,
+                        "detail": f"Node '{node.id}' is intentionally powered off by charge-loop; skipping USB watchdog.",
+                    }
+            except Exception as exc:
+                LOG.warning("Charge-loop off-guard check failed for %s: %s", node.id, exc)
 
         serial = node_usb_serial(node)
         if not serial:
@@ -572,6 +595,12 @@ class UsbFreezeWatchdog:
             wifi_note = ""
             if isinstance(wifi_rec, dict) and not wifi_rec.get("ok"):
                 wifi_note = f" (Wi-Fi IP reconcile failed: {wifi_rec.get('error') or 'unknown'})"
+            adb_rndis_rec = None
+            if not bool(resp.get("ok")) and self._adb_rndis_hook is not None:
+                try:
+                    adb_rndis_rec = self._adb_rndis_hook(node)
+                except Exception as exc:
+                    adb_rndis_rec = {"ok": False, "error": str(exc)}
             result = {
                 "node_id": node.id,
                 "mode": "rndis",
@@ -579,8 +608,9 @@ class UsbFreezeWatchdog:
                 "iface": iface,
                 "stage": 1,
                 "action": "stage1_link_bounce",
-                "ok": bool(resp.get("ok")),
+                "ok": bool(resp.get("ok")) or bool(isinstance(adb_rndis_rec, dict) and adb_rndis_rec.get("ok") and adb_rndis_rec.get("action") == "adb_rndis_restored"),
                 "wifi_reconcile": wifi_rec,
+                "adb_rndis_hook": adb_rndis_rec,
                 "detail": str(resp.get("detail") or resp.get("error") or "Bounced pcusb link via socket helper") + wifi_note,
             }
         elif cur_stage == 2:

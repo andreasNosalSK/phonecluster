@@ -1653,6 +1653,48 @@ pc usb-hub verify</pre>
         </div>
         <pre id="ops-hardening-preview" class="code" style="display:none; max-height:240px;"></pre>
       </div>
+
+      <div id="ops-wave1-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">7. Live Cluster Logs, Power Telemetry &amp; Phone-Native Guards</h2>
+          <div class="row" style="margin:0;">
+            <span id="ops-power-pill" class="pill neutral">Power: --</span>
+            <span id="ops-ups-pill" class="pill neutral">UPS: standby</span>
+            <button class="small" onclick="loadWave1OpsSection()">Refresh</button>
+          </div>
+        </div>
+        <div id="ops-wave1-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Phone-Native Power/UPS Controls Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to modify UPS blackout shedding, charge-loop hysteresis, or WAN failover settings. Read-only power telemetry and live log streaming remain available.</div>
+        </div>
+        <div id="ops-wave1-chips" class="chips" style="margin-bottom:10px;"></div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="ops-log-node">Log Filter: Node ID (optional)</label>
+            <input id="ops-log-node" type="text" placeholder="All nodes" />
+          </div>
+          <div class="field">
+            <label for="ops-log-app">Log Filter: App or Stack (optional)</label>
+            <input id="ops-log-app" type="text" placeholder="All apps" />
+          </div>
+          <div class="field">
+            <label for="ops-log-level">Minimum Log Level</label>
+            <select id="ops-log-level">
+              <option value="">All levels</option>
+              <option value="info">info+</option>
+              <option value="warn">warn+</option>
+              <option value="error">error</option>
+            </select>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-logs-recent" class="small" onclick="loadRecentClusterLogs()">Fetch Recent Logs</button>
+          <button id="btn-logs-stream" class="primary small" onclick="toggleClusterLogStream()">Start Live Stream</button>
+          <button id="btn-ups-toggle" class="small" onclick="toggleUpsGuardUi()">Toggle UPS Guard</button>
+          <button id="btn-charge-loop-toggle" class="small" onclick="toggleChargeLoopUi()">Toggle Charge-Loop</button>
+          <button id="btn-wan-failover-toggle" class="small" onclick="toggleWanFailoverUi()">Toggle WAN Failover</button>
+        </div>
+        <pre id="ops-live-logs-box" class="code" style="max-height:240px; min-height:60px;">Click "Fetch Recent Logs" or "Start Live Stream" to view merged cluster logs.</pre>
+      </div>
     </section>
 
     <!-- TAB 5: NETWORK & PI GUARD (MASTER/WORKER HARDENING, ADGUARD HOME, WATCHGUARD PROXY) -->
@@ -3039,6 +3081,7 @@ function selectTab(name) {
       loadAutoUpdateSection();
       loadAlertsSection();
       loadHardeningSuiteSection();
+      loadWave1OpsSection();
       pollPairingStatus();
       const usbCard = document.getElementById('setup-usb-card');
       if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -7752,6 +7795,174 @@ async function rotateWorkerTlsUi(dryRun) {
   });
 }
 
+let _wave1LogAbort = null;
+let _wave1PhoneNativeState = null;
+
+function renderWave1OpsPanel(powerData, pnData) {
+  _wave1PhoneNativeState = pnData || {};
+  const locked = !(pnData && pnData.dashboard_require_auth);
+  const banner = document.getElementById('ops-wave1-lockout-banner');
+  if (banner) banner.classList.toggle('hidden', !locked);
+  ['btn-ups-toggle', 'btn-charge-loop-toggle', 'btn-wan-failover-toggle'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.disabled = locked;
+  });
+
+  const pPill = document.getElementById('ops-power-pill');
+  const totW = (powerData && powerData.total_watts != null) ? Number(powerData.total_watts) : null;
+  if (pPill) {
+    pPill.textContent = (totW != null && Number.isFinite(totW)) ? ('Power: ' + totW.toFixed(1) + ' W') : 'Power: N/A';
+    pPill.className = 'pill ' + (totW != null ? 'ok' : 'neutral');
+  }
+
+  const ups = (pnData && pnData.ups_guard) ? pnData.ups_guard : {};
+  const cl = (pnData && pnData.charge_loop) ? pnData.charge_loop : {};
+  const wf = (pnData && pnData.wan_failover) ? pnData.wan_failover : {};
+  const uPill = document.getElementById('ops-ups-pill');
+  if (uPill) {
+    const uState = String(ups.state || (ups.enabled ? 'ac_power' : 'disabled'));
+    uPill.textContent = 'UPS: ' + uState;
+    uPill.className = 'pill ' + (uState === 'blackout' || uState === 'critical_floor' ? 'bad' : (ups.enabled ? 'ok' : 'neutral'));
+  }
+
+  const chips = document.getElementById('ops-wave1-chips');
+  if (chips) {
+    chips.replaceChildren();
+    if (powerData && powerData.wh_per_day != null) {
+      chips.appendChild(_usbhPill('ok', 'Energy: ' + Number(powerData.wh_per_day).toFixed(0) + ' Wh/d'));
+    }
+    if (powerData && powerData.est_monthly_cost != null) {
+      chips.appendChild(_usbhPill('neutral', 'Est/mo: ' + Number(powerData.est_monthly_cost).toFixed(2)));
+    }
+    chips.appendChild(_usbhPill(ups.enabled ? 'ok' : 'neutral', 'UPS Guard: ' + (ups.enabled ? 'ON' : 'off')));
+    chips.appendChild(_usbhPill(cl.enabled ? 'ok' : 'neutral', 'Charge-Loop: ' + (cl.enabled ? 'ON' : 'off')));
+    chips.appendChild(_usbhPill(wf.enabled ? (wf.state === 'cellular_failover' ? 'warn' : 'ok') : 'neutral', 'WAN Failover: ' + (wf.enabled ? String(wf.state || 'primary') : 'off')));
+  }
+}
+
+async function loadWave1OpsSection() {
+  if (!getToken()) return;
+  try {
+    const [rPow, rPn] = await Promise.all([
+      apiFetch('/api/power', { timeoutMs: 10000 }),
+      apiFetch('/api/phone-native/status', { timeoutMs: 10000 }),
+    ]);
+    const powData = rPow.ok ? await readJsonSafe(rPow) : null;
+    const pnData = rPn.ok ? await readJsonSafe(rPn) : null;
+    if (powData || pnData) renderWave1OpsPanel(powData || {}, pnData || {});
+  } catch (_e) {
+    /* keep existing state on transient poll error */
+  }
+}
+
+function _buildWave1LogQuery() {
+  const params = new URLSearchParams();
+  const node = (document.getElementById('ops-log-node')?.value || '').trim();
+  const app = (document.getElementById('ops-log-app')?.value || '').trim();
+  const lvl = (document.getElementById('ops-log-level')?.value || '').trim();
+  if (node) params.set('node_id', node);
+  if (app) params.set('stack', app);
+  if (lvl) params.set('level', lvl);
+  return params.toString();
+}
+
+async function loadRecentClusterLogs() {
+  if (!getToken()) { showToast('Unlock dashboard first.', 'warn'); return; }
+  const q = _buildWave1LogQuery();
+  const r = await apiFetch('/api/logs/recent' + (q ? ('?' + q) : ''), { timeoutMs: 12000 });
+  const data = await readJsonSafe(r);
+  const box = document.getElementById('ops-live-logs-box');
+  if (!r.ok || !data || data.error) {
+    showToast('Log fetch failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
+    return;
+  }
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  if (box) {
+    box.textContent = entries.length
+      ? entries.map(e => '[' + String(e.node_id || '?') + '/' + String(e.app || '?') + '] ' + String(e.line || '')).join('\n')
+      : 'No matching log entries found.';
+  }
+}
+
+async function toggleClusterLogStream() {
+  const btn = document.getElementById('btn-logs-stream');
+  const box = document.getElementById('ops-live-logs-box');
+  if (_wave1LogAbort) {
+    _wave1LogAbort.abort();
+    _wave1LogAbort = null;
+    if (btn) btn.textContent = 'Start Live Stream';
+    return;
+  }
+  const tok = getToken();
+  if (!tok) { showToast('Unlock dashboard first.', 'warn'); return; }
+  const ctrl = new AbortController();
+  _wave1LogAbort = ctrl;
+  if (btn) btn.textContent = 'Stop Live Stream';
+  if (box) box.textContent = 'Connecting to merged cluster log stream...\n';
+  const q = _buildWave1LogQuery();
+  try {
+    const resp = await fetch('/api/logs/stream' + (q ? ('?' + q) : ''), {
+      headers: { 'Authorization': 'Bearer ' + tok, 'Accept': 'text/event-stream' },
+      signal: ctrl.signal,
+    });
+    if (!resp.ok || !resp.body) {
+      showToast('Log stream refused: HTTP ' + resp.status, 'bad');
+      _wave1LogAbort = null;
+      if (btn) btn.textContent = 'Start Live Stream';
+      return;
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    const lines = [];
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split('\n');
+      buf = parts.pop() || '';
+      for (const rawLine of parts) {
+        if (!rawLine.startsWith('data: ')) continue;
+        try {
+          const item = JSON.parse(rawLine.slice(6));
+          lines.push('[' + String(item.node_id || '?') + '/' + String(item.app || '?') + '] ' + String(item.line || ''));
+          while (lines.length > 200) lines.shift();
+          if (box) box.textContent = lines.join('\n');
+        } catch (_parseErr) { /* ignore keepalive */ }
+      }
+    }
+  } catch (_err) {
+    /* aborted or disconnected */
+  } finally {
+    if (_wave1LogAbort === ctrl) _wave1LogAbort = null;
+    if (btn) btn.textContent = 'Start Live Stream';
+  }
+}
+
+async function toggleUpsGuardUi() {
+  const cur = Boolean(_wave1PhoneNativeState && _wave1PhoneNativeState.ups_guard && _wave1PhoneNativeState.ups_guard.enabled);
+  const data = await authPost('/api/ups/config', { enabled: !cur });
+  if (data.error) { showToast('UPS config failed: ' + data.error, 'bad'); return; }
+  showToast('UPS Guard ' + (!cur ? 'enabled' : 'disabled') + '.', 'ok');
+  loadWave1OpsSection();
+}
+
+async function toggleChargeLoopUi() {
+  const cur = Boolean(_wave1PhoneNativeState && _wave1PhoneNativeState.charge_loop && _wave1PhoneNativeState.charge_loop.enabled);
+  const data = await authPost('/api/charge-loop/config', { enabled: !cur });
+  if (data.error) { showToast('Charge-Loop config failed: ' + data.error, 'bad'); return; }
+  showToast('Charge-Loop ' + (!cur ? 'enabled' : 'disabled') + '.', 'ok');
+  loadWave1OpsSection();
+}
+
+async function toggleWanFailoverUi() {
+  const cur = Boolean(_wave1PhoneNativeState && _wave1PhoneNativeState.wan_failover && _wave1PhoneNativeState.wan_failover.enabled);
+  const data = await authPost('/api/wan-failover/config', { enabled: !cur });
+  if (data.error) { showToast('WAN Failover config failed: ' + data.error, 'bad'); return; }
+  showToast('WAN Failover ' + (!cur ? 'enabled' : 'disabled') + '.', 'ok');
+  loadWave1OpsSection();
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
@@ -7763,6 +7974,7 @@ function refreshAll() {
     loadAutoUpdateSection();
     loadAlertsSection();
     loadHardeningSuiteSection();
+    loadWave1OpsSection();
     pollPairingStatus();
     const usbCard = document.getElementById('setup-usb-card');
     if (usbCard && usbCard.style.display !== 'none') loadUsbHub();
@@ -7857,7 +8069,20 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             controller,
             config_path=config_path or DEFAULT_CONFIG_PATH,
         )
-        self.usb_freeze_watchdog = UsbFreezeWatchdog(controller)
+        from .adb_rndis_hook import AdbRndisRecoveryHook
+        from .log_stream import SSEClientLimiter
+
+        self._shutdown_event = threading.Event()
+        self.sse_limiter = SSEClientLimiter(max_clients=4)
+        self.adb_rndis_hook = AdbRndisRecoveryHook(
+            self.autoupdate_engine.state_dir,
+            enabled=bool(getattr(controller.config.usb_watchdog, "enabled", False)),
+        )
+        self.usb_freeze_watchdog = UsbFreezeWatchdog(
+            controller,
+            is_node_intentionally_off=controller.charge_loop.is_node_intentionally_off,
+            adb_rndis_hook=self.adb_rndis_hook.attempt,
+        )
         if enable_usb_watchdog and controller.config.usb_watchdog.enabled:
             self.usb_freeze_watchdog.start()
         if enable_alerts and controller.config.alerts.enabled:
@@ -7986,6 +8211,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         try:
+            self._shutdown_event.set()
             self.ingress_manager.stop_all()
             self.controller.transport.stop_background_prober()
             self.controller.alerts.stop()
@@ -8402,6 +8628,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/ingress/caddyfile",
             "/api/storage/audit",
             "/api/apps/digests",
+            "/api/logs/recent",
+            "/api/logs/stream",
+            "/api/power",
+            "/api/phone-native/status",
         }:
             # Always require Master auth for active local/LAN scans, audit logs, apps, ingress & thermal controls
             if not self._require_auth():
@@ -8447,6 +8677,80 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 from .storage_guard import check_app_image_digests
 
                 self._send_json(HTTPStatus.OK, check_app_image_digests())
+            elif path == "/api/logs/recent":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                node_q = (qs.get("node_id") or [""])[0].strip() or None
+                stack_q = (qs.get("stack") or qs.get("app") or [""])[0].strip() or None
+                level_q = (qs.get("level") or [""])[0].strip() or None
+                try:
+                    tail_n = max(1, min(500, int((qs.get("tail") or ["80"])[0])))
+                    limit_n = max(1, min(1000, int((qs.get("limit") or ["200"])[0])))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "tail and limit must be integers"})
+                    return
+                try:
+                    entries = self.server.controller.log_stream.snapshot(
+                        stack=stack_q,
+                        node_id=node_q,
+                        level=level_q,
+                        tail=tail_n,
+                        limit=limit_n,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"entries": entries})
+            elif path == "/api/logs/stream":
+                from .log_stream import stream_sse_response
+
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                node_q = (qs.get("node_id") or [""])[0].strip() or None
+                stack_q = (qs.get("stack") or qs.get("app") or [""])[0].strip() or None
+                level_q = (qs.get("level") or [""])[0].strip() or None
+                stream_sse_response(
+                    self,
+                    self.server.controller.log_stream,
+                    stop_event=self.server._shutdown_event,
+                    limiter=self.server.sse_limiter,
+                    stack=stack_q,
+                    node_id=node_q,
+                    level=level_q,
+                )
+                return
+            elif path == "/api/power":
+                from .power import DEFAULT_KWH_RATE, estimate_cluster_power
+
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                with self.server.controller.config_lock:
+                    pm_cfg = dict(getattr(self.server.controller.config, "power_monitor", {}) or {})
+                try:
+                    kwh_rate = float((qs.get("kwh_rate") or [pm_cfg.get("kwh_rate", DEFAULT_KWH_RATE)])[0])
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid kwh_rate"})
+                    return
+                plug_cfg = pm_cfg.get("smart_plug") if isinstance(pm_cfg.get("smart_plug"), dict) else None
+                try:
+                    rep = estimate_cluster_power(
+                        self.server.controller,
+                        tracker=self.server.controller.power_tracker,
+                        kwh_rate=kwh_rate,
+                        smart_plug_cfg=plug_cfg,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, rep)
+            elif path == "/api/phone-native/status":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ups_guard": self.server.controller.ups_guard.status(),
+                        "charge_loop": self.server.controller.charge_loop.status(),
+                        "wan_failover": self.server.controller.wan_failover.status(),
+                        "phone_sensors": self.server.controller.phone_sensors.status(),
+                        "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
+                    },
+                )
             elif path == "/api/stack/export":
                 doc = export_cluster_stack(self.server.controller, config_path=self.server.config_path)
                 self._send_json(HTTPStatus.OK, doc)
@@ -8839,6 +9143,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/ingress/tls/init",
             "/api/ingress/tls/toggle",
             "/api/tls/rotate",
+            "/api/ups/config",
+            "/api/charge-loop/config",
+            "/api/charge-loop/toggle",
+            "/api/wan-failover/config",
         }
         if path not in valid_paths:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -11249,6 +11557,106 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self.server.invalidate_live()
             self._send_json(HTTPStatus.OK, res)
 
+        elif path == "/api/ups/config":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from .ups_guard import UpsGuardConfig
+
+            with ctrl.config_lock:
+                merged = dict(getattr(ctrl.config, "ups_guard", {}) or {})
+                merged.update({k: v for k, v in body.items() if k in {
+                    "enabled", "min_usb_nodes_for_blackout", "debounce_polls", "critical_apps",
+                    "shed_floor_pct", "auto_resume_on_recovery", "autonomous_shutdown_enabled",
+                    "autonomous_master_timeout_sec", "autonomous_shutdown_battery_pct",
+                }})
+                try:
+                    parsed_cfg = UpsGuardConfig.from_dict(merged)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                prev = dict(getattr(ctrl.config, "ups_guard", {}) or {})
+                ctrl.config.ups_guard = parsed_cfg.to_dict()
+                if self.server.config_path is not None:
+                    try:
+                        save_config(ctrl.config, self.server.config_path)
+                    except (OSError, ConfigConflictError) as exc:
+                        ctrl.config.ups_guard = prev
+                        self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                        return
+            self._send_json(HTTPStatus.OK, {"ok": True, "ups_guard": ctrl.ups_guard.status()})
+
+        elif path == "/api/charge-loop/config":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from .charge_loop import ChargeLoopConfig
+
+            with ctrl.config_lock:
+                merged = dict(getattr(ctrl.config, "charge_loop", {}) or {})
+                merged.update({k: v for k, v in body.items() if k in {
+                    "enabled", "high_pct", "low_pct", "backend", "node_plugs", "socket_path", "min_toggle_interval_sec",
+                }})
+                try:
+                    parsed_cfg = ChargeLoopConfig.from_dict(merged)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                prev = dict(getattr(ctrl.config, "charge_loop", {}) or {})
+                ctrl.config.charge_loop = parsed_cfg.to_dict()
+                if self.server.config_path is not None:
+                    try:
+                        save_config(ctrl.config, self.server.config_path)
+                    except (OSError, ConfigConflictError) as exc:
+                        ctrl.config.charge_loop = prev
+                        self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                        return
+            self._send_json(HTTPStatus.OK, {"ok": True, "charge_loop": ctrl.charge_loop.status()})
+
+        elif path == "/api/charge-loop/toggle":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            raw_nid = str(body.get("node_id") or "").strip()
+            if not raw_nid:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "node_id is required"})
+                return
+            try:
+                power_on = self._parse_bool_arg(body, "on", True)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            try:
+                res = ctrl.charge_loop.set_manual_power(raw_nid, power_on)
+            except (KeyError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, res)
+
+        elif path == "/api/wan-failover/config":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from .wan_failover import WanFailoverConfig
+
+            with ctrl.config_lock:
+                merged = dict(getattr(ctrl.config, "wan_failover", {}) or {})
+                merged.update({k: v for k, v in body.items() if k in {
+                    "enabled", "sim_node_id", "probe_targets", "fail_threshold", "recover_threshold",
+                    "probe_timeout_sec", "data_cap_mb", "fallback_metric", "socket_path", "allowed_cellular_services",
+                }})
+                try:
+                    parsed_cfg = WanFailoverConfig.from_dict(merged)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                prev = dict(getattr(ctrl.config, "wan_failover", {}) or {})
+                ctrl.config.wan_failover = parsed_cfg.to_dict()
+                if self.server.config_path is not None:
+                    try:
+                        save_config(ctrl.config, self.server.config_path)
+                    except (OSError, ConfigConflictError) as exc:
+                        ctrl.config.wan_failover = prev
+                        self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                        return
+            self._send_json(HTTPStatus.OK, {"ok": True, "wan_failover": ctrl.wan_failover.status()})
+
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:
     return {
@@ -11313,6 +11721,7 @@ def serve_dashboard(
             if sigterm_event.wait(timeout=0.25):
                 LOG.info("Received SIGTERM; shutting down Master Dashboard...")
                 stop_event.set()
+                server._shutdown_event.set()
                 server.shutdown()
                 return
 
@@ -11350,4 +11759,5 @@ def serve_dashboard(
                 pass
         watcher_stop.set()
         stop_event.set()
+        server._shutdown_event.set()
         server.server_close()

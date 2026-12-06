@@ -22,6 +22,12 @@ from .alerts import AlertManager
 from .apps import AppManager
 from .appsecrets import app_tokens_env, mqtt_client_env
 from .battery_guard import BatteryHealthGuard
+from .charge_loop import ChargeLoopController
+from .log_stream import ClusterLogStream
+from .phone_sensors import PhoneSensorManager
+from .power import PowerTracker
+from .ups_guard import ClusterUpsGuard
+from .wan_failover import WanFailoverController
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
     build_auth_headers,
@@ -404,6 +410,15 @@ class MasterController:
         self.apps = AppManager(self)
         self.alerts = AlertManager(self)
         self.battery_guard = BatteryHealthGuard(self)
+        self.power_tracker = PowerTracker()
+        self.log_stream = ClusterLogStream(self)
+        self.charge_loop = ChargeLoopController(self)
+        self.ups_guard = ClusterUpsGuard(
+            self,
+            is_node_intentionally_off_fn=self.charge_loop.is_node_intentionally_off,
+        )
+        self.wan_failover = WanFailoverController(self)
+        self.phone_sensors = PhoneSensorManager(self)
         self._battery_save_config_fn: Callable[[], None] | None = None
         self._battery_ingress_manager: Any | None = None
         self._node_online_state: dict[str, bool] = {}
@@ -1706,7 +1721,7 @@ class MasterController:
         with self.config_lock:
             quarantined = set(self.config.gateway.quarantined_nodes)
             s_cfg = replace(self.config.safety)
-        # Evaluate Master-side battery swell-risk guard & node offline/recovered + thermal alerts
+        # Evaluate Master-side battery swell-risk guard & opt-in Wave 1 power/UPS/WAN hooks
         try:
             bat_reports = self.battery_guard.process_snapshots(
                 snapshots,
@@ -1716,6 +1731,21 @@ class MasterController:
         except Exception as exc:
             LOG.warning("Battery guard evaluation error: %s", exc)
             bat_reports = {}
+        try:
+            if self.charge_loop._get_config().enabled:
+                self.charge_loop.tick(snapshots)
+        except Exception as exc:
+            LOG.warning("Charge-loop tick error: %s", exc)
+        try:
+            if self.ups_guard._get_config().enabled:
+                self.ups_guard.tick(snapshots)
+        except Exception as exc:
+            LOG.warning("UPS guard tick error: %s", exc)
+        try:
+            if self.wan_failover._get_config().enabled:
+                self.wan_failover.tick(snapshots=snapshots)
+        except Exception as exc:
+            LOG.warning("WAN failover tick error: %s", exc)
         for snap in snapshots:
             nid = snap.node.id
             prev_on = self._node_online_state.get(nid)

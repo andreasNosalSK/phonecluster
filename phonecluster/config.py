@@ -1444,6 +1444,10 @@ class ClusterConfig:
     auto_update: AutoUpdateConfig = field(default_factory=AutoUpdateConfig)
     usb_watchdog: UsbWatchdogConfig = field(default_factory=UsbWatchdogConfig)
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
+    ups_guard: dict[str, Any] = field(default_factory=dict)
+    charge_loop: dict[str, Any] = field(default_factory=dict)
+    wan_failover: dict[str, Any] = field(default_factory=dict)
+    power_monitor: dict[str, Any] = field(default_factory=dict)
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1518,6 +1522,10 @@ class ClusterConfig:
             auto_update=auto_update,
             usb_watchdog=usb_watchdog,
             alerts=alerts,
+            ups_guard=dict(data.get("ups_guard")) if isinstance(data.get("ups_guard"), dict) else {},
+            charge_loop=dict(data.get("charge_loop")) if isinstance(data.get("charge_loop"), dict) else {},
+            wan_failover=dict(data.get("wan_failover")) if isinstance(data.get("wan_failover"), dict) else {},
+            power_monitor=dict(data.get("power_monitor")) if isinstance(data.get("power_monitor"), dict) else {},
         )
 
     def to_dict(self) -> dict[str, Any]:

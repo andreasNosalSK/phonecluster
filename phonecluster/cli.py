@@ -2182,18 +2182,57 @@ def _cmd_transport(args: argparse.Namespace) -> int:
 
 
 def _cmd_ssh(args: argparse.Namespace) -> int:
+    from .ssh_helper import build_ssh_command, run_ssh_session, write_ssh_config
+
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
+    via_master = str(getattr(args, "via_master", "") or "").strip() or None
+    if getattr(args, "write_ssh_config", False):
+        try:
+            res = write_ssh_config(ctrl, via_master=via_master)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0
+        print(f"Wrote SSH config ({res.get('host_count', 0)} host(s)) to {res['config_path']} (mode 0600).")
+        if res.get("warning"):
+            print(f"Warning: {res['warning']}", file=sys.stderr)
+        return 0
+
+    node_id = str(getattr(args, "node_id", "") or "").strip()
+    if not node_id:
+        print("Error: specify a node_id (e.g. `pc ssh node1`) or pass `--write-ssh-config`.", file=sys.stderr)
+        return 2
+    plane_opt = getattr(args, "plane", "auto") or "auto"
+    chroot = bool(getattr(args, "chroot", False))
+    remote_cmd = list(getattr(args, "remote_cmd", None) or [])
     try:
-        node = cfg.get_node(args.node_id)
-        plane_opt = getattr(args, "plane", "auto") or "auto"
-        ssh_host, ssh_port, _plane = ctrl.transport.control_ssh_endpoint(node, plane_override=plane_opt)
-    except (KeyError, ValueError) as exc:
+        if getattr(args, "print_cmd", False):
+            cmd = build_ssh_command(
+                ctrl,
+                node_id,
+                chroot=chroot,
+                via_master=via_master,
+                plane=plane_opt,
+                remote_cmd=remote_cmd or None,
+            )
+            print(" ".join(cmd))
+            return 0
+        return int(
+            run_ssh_session(
+                ctrl,
+                node_id,
+                chroot=chroot,
+                via_master=via_master,
+                plane=plane_opt,
+                remote_cmd=remote_cmd or None,
+            )
+        )
+    except (KeyError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    target = f"{node.ssh_user}@{ssh_host}" if node.ssh_user else ssh_host
-    cmd = ["ssh", "-p", str(ssh_port), "--", target] + (args.remote_cmd or [])
-    return subprocess.call(cmd)
 
 
 def _cmd_copy(args: argparse.Namespace) -> int:
@@ -4281,6 +4320,317 @@ def _cmd_net_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_logs(args: argparse.Namespace) -> int:
+    from .log_stream import ClusterLogStream, format_log_line
+
+    cfg = load_config(args.config)
+    ctrl = MasterController(cfg)
+    stream = ClusterLogStream(ctrl)
+    stack_or_app = str(getattr(args, "stack", "") or "").strip() or None
+    node_id = str(getattr(args, "node", "") or "").strip() or None
+    level = str(getattr(args, "level", "") or "").strip() or None
+    tail = int(getattr(args, "tail", 80) or 80)
+    limit = int(getattr(args, "limit", 200) or 200)
+    as_json = bool(getattr(args, "json", False))
+
+    if getattr(args, "follow", False):
+        stop_evt = threading.Event()
+        try:
+            for entry in stream.iter_follow(
+                stop_event=stop_evt,
+                stack=stack_or_app,
+                node_id=node_id,
+                level=level,
+                tail=tail,
+                poll_interval=float(getattr(args, "interval", 1.5) or 1.5),
+            ):
+                if as_json:
+                    print(json.dumps(entry), flush=True)
+                else:
+                    print(format_log_line(entry), flush=True)
+        except KeyboardInterrupt:
+            stop_evt.set()
+        return 0
+
+    entries = stream.snapshot(stack=stack_or_app, node_id=node_id, level=level, tail=tail, limit=limit)
+    if as_json:
+        print(json.dumps({"entries": entries}, indent=2))
+        return 0
+    for entry in entries:
+        print(format_log_line(entry))
+    if not entries:
+        print("No matching log entries found.")
+    return 0
+
+
+def _cmd_power(args: argparse.Namespace) -> int:
+    from .power import DEFAULT_KWH_RATE, estimate_cluster_power
+
+    cfg = load_config(args.config)
+    ctrl = MasterController(cfg)
+    pm_cfg = dict(getattr(cfg, "power_monitor", {}) or {})
+    kwh_rate = float(getattr(args, "kwh_rate", None) or pm_cfg.get("kwh_rate", DEFAULT_KWH_RATE))
+    plug_cfg = pm_cfg.get("smart_plug") if isinstance(pm_cfg.get("smart_plug"), dict) else None
+    plug_url = str(getattr(args, "plug_url", "") or "").strip()
+    if plug_url:
+        plug_cfg = {
+            "type": str(getattr(args, "plug_type", "shelly") or "shelly"),
+            "url": plug_url,
+            "token_env": str(getattr(args, "plug_token_env", "") or ""),
+        }
+    rep = estimate_cluster_power(ctrl, tracker=ctrl.power_tracker, kwh_rate=kwh_rate, smart_plug_cfg=plug_cfg)
+    if getattr(args, "json", False):
+        print(json.dumps(rep, indent=2))
+        return 0
+    tot = rep.get("total_watts")
+    tot_str = f"{tot:.2f} W" if isinstance(tot, (int, float)) else "N/A"
+    print(f"Cluster Power   : {tot_str}  (source={rep.get('power_source', 'battery')})")
+    if rep.get("wh_per_day") is not None:
+        print(f"Rolling Energy  : {float(rep['wh_per_day']):.1f} Wh/day  |  Est. Monthly Cost: {float(rep.get('est_monthly_cost') or 0.0):.2f} (@ {kwh_rate}/kWh)")
+    rows = [
+        [
+            str(n.get("node_id", "?")),
+            f"{n['watts']:.2f} W" if isinstance(n.get("watts"), (int, float)) else "N/A",
+            str(n.get("status", "-")),
+            f"{n['voltage_mv']} mV" if n.get("voltage_mv") is not None else "-",
+            f"{n['current_ma']} mA" if n.get("current_ma") is not None else "-",
+        ]
+        for n in (rep.get("nodes") or [])
+    ]
+    if rows:
+        print(_fmt_table(["NODE", "WATTS", "STATUS", "VOLTAGE", "CURRENT"], rows))
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from .bench import (
+        format_bench_markdown,
+        parse_duration_sec,
+        run_cpu_bench,
+        run_flash_io_bench,
+        run_thermal_soak,
+        run_transport_bench,
+        save_bench_summary,
+    )
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    summary: dict[str, Any] = {
+        "cluster_name": cfg.cluster_name,
+        "cpu": run_cpu_bench(duration_sec=float(getattr(args, "cpu_sec", 1.0) or 1.0)),
+        "flash_io": run_flash_io_bench(total_kb=int(getattr(args, "flash_kb", 256) or 256)),
+    }
+    target_node = str(getattr(args, "node", "") or "").strip() or (cfg.nodes[0].id if cfg.nodes else "")
+    if getattr(args, "usb_vs_wifi", False) and target_node:
+        summary["transport"] = run_transport_bench(ctrl, target_node)
+    soak_spec = str(getattr(args, "soak", "") or "").strip()
+    if soak_spec and target_node:
+        summary["thermal_soak"] = run_thermal_soak(
+            ctrl,
+            target_node,
+            duration_sec=parse_duration_sec(soak_spec),
+            abort_temp_c=float(getattr(args, "abort_temp", 45.0) or 45.0),
+        )
+    state_dir = Path.home() / ".phonecluster"
+    try:
+        save_bench_summary(state_dir, summary)
+    except OSError:
+        pass
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+    elif getattr(args, "markdown", False):
+        print(format_bench_markdown(summary))
+    else:
+        print(format_bench_markdown(summary))
+    return 0
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    from .backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups
+    from .state_vault import validate_vault_keyfile
+
+    action = getattr(args, "backup_action", None) or "verify"
+    key_bytes: bytes | None = None
+    key_file = str(getattr(args, "key_file", "") or "").strip()
+    if key_file:
+        kp = validate_vault_keyfile(key_file)
+        key_bytes = kp.read_bytes()
+
+    if action == "verify":
+        archive = str(getattr(args, "archive", "") or "").strip()
+        if archive:
+            res = verify_backup_archive(Path(archive), expected_sha256=(getattr(args, "sha256", "") or None), key_bytes=key_bytes)
+        else:
+            vdir = Path(getattr(args, "vault_dir", "") or (Path.home() / ".phonecluster" / "vault"))
+            res = verify_vault_backups(vdir, key_bytes=key_bytes)
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Backup verify: {'OK' if res.get('ok') else 'FAILED'}")
+            for err in res.get("errors") or []:
+                print(f"  ERR: {err}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if action == "sync":
+        src = Path(getattr(args, "source_dir", "") or (Path.home() / ".phonecluster" / "vault"))
+        cfg_file = Path(args.sync_config) if getattr(args, "sync_config", "") else None
+        res = sync_backups_offsite(
+            src,
+            backend=str(args.backend),
+            destination=str(args.dest),
+            config_file=cfg_file,
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Backup sync ({args.backend}): {'OK' if res.get('ok') else 'FAILED'} — {res.get('detail') or res.get('error', '')}")
+        return 0 if res.get("ok") else 1
+
+    print(f"Unknown backup action: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_ups(args: argparse.Namespace) -> int:
+    from .ups_guard import UpsGuardConfig
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "ups_action", None) or "status"
+    if action == "config":
+        merged = dict(getattr(cfg, "ups_guard", {}) or {})
+        if getattr(args, "enable", False):
+            merged["enabled"] = True
+        elif getattr(args, "disable", False):
+            merged["enabled"] = False
+        if getattr(args, "floor_pct", None) is not None:
+            merged["shed_floor_pct"] = int(args.floor_pct)
+        if getattr(args, "debounce", None) is not None:
+            merged["debounce_polls"] = int(args.debounce)
+        if getattr(args, "min_usb_nodes", None) is not None:
+            merged["min_usb_nodes_for_blackout"] = int(args.min_usb_nodes)
+        parsed = UpsGuardConfig.from_dict(merged)
+        cfg.ups_guard = parsed.to_dict()
+        save_config(cfg, cfg_path)
+    st = ctrl.ups_guard.status()
+    if getattr(args, "json", False):
+        print(json.dumps(st, indent=2))
+    else:
+        print(f"UPS Guard: enabled={st.get('enabled')} state={st.get('state')} floor={st.get('shed_floor_pct')}% debounce={st.get('debounce_polls')}")
+    return 0
+
+
+def _cmd_charge_loop(args: argparse.Namespace) -> int:
+    from .charge_loop import ChargeLoopConfig
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "charge_loop_action", None) or "status"
+    if action in {"on", "off"}:
+        node_id = str(getattr(args, "node", "") or "").strip()
+        if not node_id:
+            print("Error: --node is required for on/off.", file=sys.stderr)
+            return 2
+        res = ctrl.charge_loop.set_manual_power(node_id, action == "on")
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Charge-loop {action.upper()} on {node_id}: {'OK' if res.get('ok') else res.get('error', 'FAILED')}")
+        return 0 if res.get("ok") else 1
+    if action == "config":
+        merged = dict(getattr(cfg, "charge_loop", {}) or {})
+        if getattr(args, "enable", False):
+            merged["enabled"] = True
+        elif getattr(args, "disable", False):
+            merged["enabled"] = False
+        if getattr(args, "high", None) is not None:
+            merged["high_pct"] = int(args.high)
+        if getattr(args, "low", None) is not None:
+            merged["low_pct"] = int(args.low)
+        if getattr(args, "backend", None):
+            merged["backend"] = str(args.backend)
+        parsed = ChargeLoopConfig.from_dict(merged)
+        cfg.charge_loop = parsed.to_dict()
+        save_config(cfg, cfg_path)
+    st = ctrl.charge_loop.status()
+    if getattr(args, "json", False):
+        print(json.dumps(st, indent=2))
+    else:
+        print(f"Charge-Loop: enabled={st.get('enabled')} backend={st.get('backend')} range={st.get('low_pct')}%-{st.get('high_pct')}%")
+    return 0
+
+
+def _cmd_wan_failover(args: argparse.Namespace) -> int:
+    from .wan_failover import WanFailoverConfig, generate_wan_failover_setup_script
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    cfg = load_config(cfg_path)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "wan_failover_action", None) or "status"
+    if action == "setup-script":
+        wf = WanFailoverConfig.from_dict(dict(getattr(cfg, "wan_failover", {}) or {}))
+        sim_id = str(getattr(args, "sim_node", "") or wf.sim_node_id or "").strip()
+        if not sim_id:
+            print("Error: configure sim_node_id or pass --sim-node.", file=sys.stderr)
+            return 2
+        node = cfg.get_node(sim_id)
+        script = generate_wan_failover_setup_script(node, metric=wf.fallback_metric)
+        print(script, end="")
+        return 0
+    if action == "config":
+        merged = dict(getattr(cfg, "wan_failover", {}) or {})
+        if getattr(args, "enable", False):
+            merged["enabled"] = True
+        elif getattr(args, "disable", False):
+            merged["enabled"] = False
+        if getattr(args, "sim_node", ""):
+            merged["sim_node_id"] = str(args.sim_node).strip()
+        if getattr(args, "data_cap_mb", None) is not None:
+            merged["data_cap_mb"] = int(args.data_cap_mb)
+        parsed = WanFailoverConfig.from_dict(merged)
+        cfg.wan_failover = parsed.to_dict()
+        save_config(cfg, cfg_path)
+    st = ctrl.wan_failover.status()
+    if getattr(args, "json", False):
+        print(json.dumps(st, indent=2))
+    else:
+        print(f"WAN Failover: enabled={st.get('enabled')} state={st.get('state')} sim_node={st.get('sim_node_id') or '-'} cap={st.get('data_cap_mb')}MB")
+    return 0
+
+
+def _cmd_sensors(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    ctrl = MasterController(cfg)
+    action = getattr(args, "sensors_action", None) or "status"
+    if action == "start":
+        res = ctrl.phone_sensors.start_bridge(
+            node_id=str(args.node),
+            kind=str(args.kind),
+            target_url=str(getattr(args, "target_url", "") or ""),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Sensor bridge ({args.kind} on {args.node}): {'OK' if res.get('ok') else res.get('error', 'FAILED')}")
+        return 0 if res.get("ok") else 1
+    if action == "stop":
+        res = ctrl.phone_sensors.stop_bridge(node_id=str(args.node), kind=str(args.kind))
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Sensor bridge stop ({args.kind} on {args.node}): {'OK' if res.get('ok') else res.get('error', 'FAILED')}")
+        return 0 if res.get("ok") else 1
+    st = ctrl.phone_sensors.status()
+    if getattr(args, "json", False):
+        print(json.dumps(st, indent=2))
+    else:
+        print(f"Phone Sensors: {len(st.get('bridges') or [])} configured bridge(s)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="phonecluster",
@@ -4456,9 +4806,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tok.set_defaults(func=_cmd_token)
 
     # ssh & copy
-    p_ssh = sub.add_parser("ssh", help="Open an SSH session to a phone by node ID (e.g. `pc ssh node1`)")
-    p_ssh.add_argument("node_id", help="Node ID from cluster.json")
+    p_ssh = sub.add_parser("ssh", help="Open an SSH session to a phone by node ID or export ~/.ssh/config.d/phonecluster")
+    p_ssh.add_argument("node_id", nargs="?", default="", help="Node ID from cluster.json (omit when using --write-ssh-config)")
     p_ssh.add_argument("--plane", choices=["auto", "usb", "wifi"], default="auto", help="Transport plane to use (default: auto control plane)")
+    p_ssh.add_argument("--chroot", action="store_true", help="Enter Tier 2 Debian chroot interactively (-t PTY)")
+    p_ssh.add_argument("--write-ssh-config", action="store_true", help="Write ~/.ssh/config.d/phonecluster (0600) with active cluster endpoints")
+    p_ssh.add_argument("--via-master", default="", help="Optional ProxyJump target (<user>@<host>[:port]) for external laptop export")
+    p_ssh.add_argument("--print-cmd", action="store_true", help="Print the resolved SSH command without executing it")
+    p_ssh.add_argument("--json", action="store_true", help="Output raw JSON (for --write-ssh-config)")
     p_ssh.add_argument("remote_cmd", nargs="*", help="Optional command to run over SSH")
     p_ssh.set_defaults(func=_cmd_ssh)
 
@@ -5180,6 +5535,114 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable automatic background ADB USB-hub tunnel auto-healing inside the dashboard",
     )
     p_dash.set_defaults(func=_cmd_dashboard)
+
+    # Wave 1 Ops CLI & Phone-Native Hardware Powers
+    p_logs = sub.add_parser("logs", help="Merged time-sorted cluster log stream across nodes & apps")
+    p_logs.add_argument("--all", action="store_true", help="Stream logs from all deployed apps across all nodes")
+    p_logs.add_argument("--follow", "-f", action="store_true", help="Follow new log lines continuously")
+    p_logs.add_argument("--stack", default="", help="Filter by app name or stack name")
+    p_logs.add_argument("--node", default="", help="Filter by node ID")
+    p_logs.add_argument("--level", choices=["debug", "info", "warn", "error"], default=None, help="Minimum log level")
+    p_logs.add_argument("--tail", type=int, default=80, help="Lines per service tail (default: 80)")
+    p_logs.add_argument("--limit", type=int, default=200, help="Max merged lines for snapshot (default: 200)")
+    p_logs.add_argument("--interval", type=float, default=1.5, help="Follow poll interval in seconds (default: 1.5)")
+    p_logs.add_argument("--json", action="store_true", help="Output JSON")
+    p_logs.set_defaults(func=_cmd_logs)
+
+    p_pow = sub.add_parser("power", help="Show live cluster wattage, rolling Wh/day, and estimated monthly cost")
+    p_pow.add_argument("--kwh-rate", type=float, default=None, help="Electricity cost per kWh (default: 0.20)")
+    p_pow.add_argument("--plug-type", choices=["shelly", "tasmota", "ha"], default="shelly", help="Optional LAN smart-plug type")
+    p_pow.add_argument("--plug-url", default="", help="Optional LAN smart-plug JSON status URL")
+    p_pow.add_argument("--plug-token-env", default="", help="Env var holding Home Assistant bearer token")
+    p_pow.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_pow.set_defaults(func=_cmd_power)
+
+    p_bench = sub.add_parser("bench", help="Run zero-dep CPU, wear-safe flash I/O, USB-vs-Wi-Fi & thermal soak benchmarks")
+    p_bench.add_argument("--node", default="", help="Target node ID for transport/soak checks")
+    p_bench.add_argument("--cpu-sec", type=float, default=1.0, help="CPU benchmark duration in seconds (default: 1.0)")
+    p_bench.add_argument("--flash-kb", type=int, default=256, help="Flash I/O scratch size in KB (capped at 1024)")
+    p_bench.add_argument("--usb-vs-wifi", action="store_true", help="Benchmark USB vs Wi-Fi control/data latency")
+    p_bench.add_argument("--soak", default="", help="Thermal soak duration (e.g. 60s, 10m)")
+    p_bench.add_argument("--abort-temp", type=float, default=45.0, help="Safety temperature ceiling during soak (default: 45C)")
+    p_bench.add_argument("--markdown", action="store_true", help="Render benchmark summary as Markdown")
+    p_bench.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_bench.set_defaults(func=_cmd_bench)
+
+    p_bak = sub.add_parser("backup", help="Verify Profile Vault / app backup integrity (SHA-256 + SQLite) and sync off-site")
+    bak_sub = p_bak.add_subparsers(dest="backup_action")
+    p_bak_v = bak_sub.add_parser("verify", help="Verify archive SHA-256, tar path safety, and SQLite PRAGMA integrity_check")
+    p_bak_v.add_argument("archive", nargs="?", default="", help="Specific backup archive path (omit to scan --vault-dir)")
+    p_bak_v.add_argument("--vault-dir", default="", help="Vault directory to verify")
+    p_bak_v.add_argument("--sha256", default="", help="Expected archive SHA-256 hex digest")
+    p_bak_v.add_argument("--key-file", default="", help="External 0600 keyfile for PCENC1 encrypted archives")
+    p_bak_v.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_bak_s = bak_sub.add_parser("sync", help="Opt-in off-site backup sync via rclone or sftp (shell=False, zero secrets in argv)")
+    p_bak_s.add_argument("--backend", choices=["rclone", "sftp"], required=True, help="Off-site sync backend")
+    p_bak_s.add_argument("--dest", required=True, help="Remote destination path")
+    p_bak_s.add_argument("--source-dir", default="", help="Local backup directory (default: ~/.phonecluster/vault)")
+    p_bak_s.add_argument("--sync-config", default="", help="Path to 0600 rclone config or SSH key file")
+    p_bak_s.add_argument("--dry-run", action="store_true", help="Preview sync without transferring files")
+    p_bak_s.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_bak.set_defaults(func=_cmd_backup)
+
+    p_ups = sub.add_parser("ups", help="Configure or inspect built-in battery blackout detection & load shedding")
+    ups_sub = p_ups.add_subparsers(dest="ups_action")
+    p_ups_st = ups_sub.add_parser("status", help="Show UPS blackout guard state")
+    p_ups_st.add_argument("--json", action="store_true")
+    p_ups_cfg = ups_sub.add_parser("config", help="Update UPS guard policy in cluster.json")
+    p_ups_cfg.add_argument("--enable", action="store_true")
+    p_ups_cfg.add_argument("--disable", action="store_true")
+    p_ups_cfg.add_argument("--floor-pct", type=int, default=None, help="Critical battery percent floor to stop DBs (default: 15)")
+    p_ups_cfg.add_argument("--debounce", type=int, default=None, help="Consecutive polls before blackout (default: 2)")
+    p_ups_cfg.add_argument("--min-usb-nodes", type=int, default=None, help="Minimum discharging USB phones (default: 1)")
+    p_ups_cfg.add_argument("--json", action="store_true")
+    p_ups.set_defaults(func=_cmd_ups)
+
+    p_cl = sub.add_parser("charge-loop", help="Master-driven smart-plug or uhubctl battery hysteresis (45-60 percent)")
+    cl_sub = p_cl.add_subparsers(dest="charge_loop_action")
+    p_cl_st = cl_sub.add_parser("status", help="Show charge-loop hysteresis status")
+    p_cl_st.add_argument("--json", action="store_true")
+    for cl_act in ("on", "off"):
+        p_cl_t = cl_sub.add_parser(cl_act, help=f"Manually turn node charger power {cl_act.upper()}")
+        p_cl_t.add_argument("--node", required=True, help="Target node ID")
+        p_cl_t.add_argument("--json", action="store_true")
+    p_cl_cfg = cl_sub.add_parser("config", help="Update charge-loop configuration in cluster.json")
+    p_cl_cfg.add_argument("--enable", action="store_true")
+    p_cl_cfg.add_argument("--disable", action="store_true")
+    p_cl_cfg.add_argument("--high", type=int, default=None, help="Power-off battery percent (default: 60)")
+    p_cl_cfg.add_argument("--low", type=int, default=None, help="Power-on battery percent (default: 45)")
+    p_cl_cfg.add_argument("--backend", choices=["smart_plug", "uhubctl_socket"], default=None)
+    p_cl_cfg.add_argument("--json", action="store_true")
+    p_cl.set_defaults(func=_cmd_charge_loop)
+
+    p_wf = sub.add_parser("wan-failover", help="Opt-in emergency cellular WAN failover with anti-flap & data cap")
+    wf_sub = p_wf.add_subparsers(dest="wan_failover_action")
+    p_wf_st = wf_sub.add_parser("status", help="Show WAN failover state and metered-data usage")
+    p_wf_st.add_argument("--json", action="store_true")
+    p_wf_cfg = wf_sub.add_parser("config", help="Update WAN failover policy in cluster.json")
+    p_wf_cfg.add_argument("--enable", action="store_true")
+    p_wf_cfg.add_argument("--disable", action="store_true")
+    p_wf_cfg.add_argument("--sim-node", default="", help="Node ID of SIM-equipped USB phone")
+    p_wf_cfg.add_argument("--data-cap-mb", type=int, default=None, help="Metered mobile data cap in MB (default: 500)")
+    p_wf_cfg.add_argument("--json", action="store_true")
+    p_wf_sc = wf_sub.add_parser("setup-script", help="Print explicit opt-in setup script for scoped SIM fallback route")
+    p_wf_sc.add_argument("--sim-node", default="", help="SIM node ID override")
+    p_wf.set_defaults(func=_cmd_wan_failover)
+
+    p_sen = sub.add_parser("sensors", help="Manage opt-in phone hardware bridges (camera, IMU accelerometer, OLED HUD)")
+    sen_sub = p_sen.add_subparsers(dest="sensors_action")
+    p_sen_st = sen_sub.add_parser("status", help="List configured sensor bridges")
+    p_sen_st.add_argument("--json", action="store_true")
+    p_sen_go = sen_sub.add_parser("start", help="Start an opt-in sensor bridge on a phone node")
+    p_sen_go.add_argument("--node", required=True, help="Target node ID")
+    p_sen_go.add_argument("--kind", choices=["camera", "imu", "oled"], required=True, help="Sensor bridge kind")
+    p_sen_go.add_argument("--target-url", default="", help="Optional LAN target URL (RTSP/HTTP endpoint)")
+    p_sen_go.add_argument("--json", action="store_true")
+    p_sen_sp = sen_sub.add_parser("stop", help="Stop a sensor bridge on a phone node")
+    p_sen_sp.add_argument("--node", required=True, help="Target node ID")
+    p_sen_sp.add_argument("--kind", choices=["camera", "imu", "oled"], required=True, help="Sensor bridge kind")
+    p_sen_sp.add_argument("--json", action="store_true")
+    p_sen.set_defaults(func=_cmd_sensors)
 
     return parser
 

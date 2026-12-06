@@ -177,6 +177,10 @@ def _send_json_safe(conn: socket.socket, resp: dict[str, Any]) -> None:
         pass
 
 
+_VALID_HUB_LOC_RE = re.compile(r"^[0-9]+(?:-[0-9]+(?:\.[0-9]+)*)?$")
+_VALID_RECOVERY_ACTIONS = frozenset({"uhubctl_off", "uhubctl_on", "wan_route_enable", "wan_route_disable"})
+
+
 def execute_recovery_request(
     req: dict[str, Any],
     *,
@@ -187,16 +191,22 @@ def execute_recovery_request(
     cmd_runner: CommandRunner | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Validate `req` against `cluster.json` and execute ONLY the requested whitelisted stage."""
+    """Validate `req` against `cluster.json` and execute ONLY the requested whitelisted stage or action."""
     if not isinstance(req, dict):
         return {"ok": False, "error": "Request must be a JSON object"}
 
     node_id = str(req.get("node_id") or "").strip()
     raw_serial = str(req.get("serial") or "").strip()
+    raw_action = str(req.get("action") or "").strip().lower()
     raw_stage = req.get("stage")
-    if isinstance(raw_stage, bool) or not isinstance(raw_stage, int) or raw_stage not in {1, 2, 3}:
-        return {"ok": False, "error": "stage must be integer 1, 2, or 3"}
-    stage = int(raw_stage)
+    if raw_action:
+        if raw_action not in _VALID_RECOVERY_ACTIONS:
+            return {"ok": False, "error": f"Unsupported recovery action: {raw_action!r}"}
+        stage = 0
+    else:
+        if isinstance(raw_stage, bool) or not isinstance(raw_stage, int) or raw_stage not in {1, 2, 3}:
+            return {"ok": False, "error": "stage must be integer 1, 2, or 3"}
+        stage = int(raw_stage)
 
     try:
         req_serial = validate_usb_pin_serial(raw_serial)
@@ -221,6 +231,96 @@ def execute_recovery_request(
         return {"ok": False, "error": f"Node '{node_id}' is not configured as a USB node"}
 
     runner = cmd_runner or subprocess.run
+
+    # Opt-in Action: Per-port uhubctl power off/on for ChargeLoop (re-checked server-side!)
+    if raw_action in {"uhubctl_off", "uhubctl_on"}:
+        if not cfg.usb_watchdog.allow_uhubctl:
+            return {"ok": False, "error": "uhubctl is disabled in cluster.json (usb_watchdog.allow_uhubctl=false)"}
+        if raw_action == "uhubctl_off":
+            safety = verify_uhubctl_safety(
+                enrolled_serial,
+                sys_bus_usb=sys_bus_usb,
+                proc_mounts=proc_mounts,
+                sys_block_dir=sys_block_dir,
+                cmd_runner=cmd_runner,
+            )
+            if not safety.get("safe"):
+                return {"ok": False, "error": str(safety.get("reason") or "uhubctl safety verification failed")}
+            hub_loc = str(safety["hub_location"])
+            port_num = int(safety["port"])
+            power_arg = "off"
+        else:
+            hub_loc = str(req.get("hub_location") or "").strip()
+            raw_port = req.get("port")
+            if not _VALID_HUB_LOC_RE.fullmatch(hub_loc):
+                return {"ok": False, "error": f"Invalid hub_location: {hub_loc!r}"}
+            if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (1 <= raw_port <= 32):
+                return {"ok": False, "error": f"Invalid hub port: {raw_port!r}"}
+            port_num = int(raw_port)
+            # Re-verify hub supports per-port switching (never ganged) before toggling power on
+            probe = runner(
+                ["uhubctl", "-l", hub_loc],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            probe_out = f"{probe.stdout or ''}\n{probe.stderr or ''}".lower()
+            if probe.returncode != 0 or "ganged" in probe_out or not any(k in probe_out for k in ("per-port", "individual", "ppps")):
+                return {"ok": False, "error": f"Hub '{hub_loc}' did not confirm per-port power switching"}
+            power_arg = "on"
+        r = runner(
+            ["uhubctl", "-a", power_arg, "-l", hub_loc, "-p", str(port_num)],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+        )
+        if r.returncode != 0:
+            return {"ok": False, "error": f"uhubctl {power_arg} failed: {(r.stderr or r.stdout).strip()[:200]}"}
+        return {
+            "ok": True,
+            "action": raw_action,
+            "hub_location": hub_loc,
+            "port": port_num,
+            "detail": f"Set hub {hub_loc} port {port_num} {power_arg} for '{node_id}' ({enrolled_serial})",
+        }
+
+    # Opt-in Action: Scoped high-metric WAN failover fallback route strictly for configured SIM worker
+    if raw_action in {"wan_route_enable", "wan_route_disable"}:
+        if mode != "rndis":
+            return {"ok": False, "error": "WAN failover route requires a Layer-3 USB (rndis) node"}
+        wf_cfg = cfg.wan_failover if isinstance(getattr(cfg, "wan_failover", None), dict) else {}
+        sim_id = str(wf_cfg.get("sim_node_id") or "").strip()
+        if sim_id and sim_id != node_id:
+            return {"ok": False, "error": f"Node '{node_id}' is not the configured WAN failover SIM node '{sim_id}'"}
+        _prefix, idx, _host_ip, phone_ip = node_usb_subnet_info(node, fallback_index=1)
+        expected_iface = node_pinned_iface(node, idx)
+        req_iface = str(req.get("iface") or expected_iface).strip()
+        if req_iface != expected_iface or not VALID_PCUSB_IFACE_RE.fullmatch(req_iface):
+            return {"ok": False, "error": f"Interface '{req_iface}' does not match pinned '{expected_iface}'"}
+        try:
+            ipaddress.IPv4Address(phone_ip)
+        except ValueError as exc:
+            return {"ok": False, "error": f"Invalid phone gateway IP: {exc}"}
+        raw_metric = req.get("metric", 600)
+        if isinstance(raw_metric, bool) or not isinstance(raw_metric, int) or not (100 <= raw_metric <= 65000):
+            return {"ok": False, "error": "metric must be an integer between 100 and 65000"}
+        op = "replace" if raw_action == "wan_route_enable" else "del"
+        argv = ["ip", "route", op, "default", "via", phone_ip, "dev", expected_iface, "metric", str(int(raw_metric))]
+        r = runner(argv, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0)
+        if r.returncode != 0:
+            return {"ok": False, "error": f"{' '.join(argv)} failed: {(r.stderr or r.stdout).strip()[:200]}"}
+        return {
+            "ok": True,
+            "action": raw_action,
+            "iface": expected_iface,
+            "via": phone_ip,
+            "metric": int(raw_metric),
+            "detail": f"Applied {raw_action} via {phone_ip} dev {expected_iface} metric {int(raw_metric)}",
+        }
 
     # Stage 1: Soft link bounce on pinned `pcusb<idx>` interface (Layer-3 only)
     if stage == 1:

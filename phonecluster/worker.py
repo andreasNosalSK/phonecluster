@@ -214,6 +214,9 @@ class WorkerState:
             chroot_path=self.chroot_path,
             load_persisted=bool(self.load_persisted_supervisor or self.supervisor_dir is not None),
         )
+        from .ups_guard import UpsGuardConfig, WorkerAutonomousPowerGuard
+
+        self.autonomous_power_guard = WorkerAutonomousPowerGuard(UpsGuardConfig())
         self._code_version = ""
         self._code_sha = ""
         ver_file = self.supervisor.state_dir / "worker_code_version.json"
@@ -1740,6 +1743,20 @@ class BatteryGuardLoop(threading.Thread):
                     health,
                 )
 
+        # Opt-in autonomous worker power-loss fallback (default disabled)
+        auto_guard = getattr(self.state, "autonomous_power_guard", None)
+        if auto_guard is not None and auto_guard.config.autonomous_shutdown_enabled:
+            def _stop_managed_services() -> list[dict[str, Any]]:
+                stopped: list[dict[str, Any]] = []
+                for svc in self.state.supervisor.list_services():
+                    sname = str(svc.get("name") or "")
+                    if sname and svc.get("status") not in {"stopped", "removed"}:
+                        code, body = self.state.supervisor.service_action(sname, {"action": "stop"})
+                        stopped.append({"name": sname, "code": int(code), "ok": 200 <= int(code) < 300, "detail": body})
+                return stopped
+
+            auto_guard.evaluate(health, stop_services_fn=_stop_managed_services)
+
     def run(self) -> None:
         while not self.stop_event.is_set():
             try:
@@ -2418,6 +2435,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if not ok:
             return
         if path == "/health":
+            auto_guard = getattr(self.server.state, "autonomous_power_guard", None)
+            if auto_guard is not None:
+                auto_guard.record_master_contact()
             health = self.server.state.get_health()
             with self.server.state.lock:
                 health["recent_alerts"] = list(self.server.state.recent_alerts)[:5]

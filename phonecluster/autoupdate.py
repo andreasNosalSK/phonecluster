@@ -933,6 +933,15 @@ class AutoUpdateEngine:
                     "message": "update_state.json is unreadable or corrupt; refusing update to protect anti-downgrade floor (pass force=True after inspecting).",
                 }
 
+            wan_fo = getattr(self.controller, "wan_failover", None)
+            if not dry_run and not force and wan_fo is not None and callable(getattr(wan_fo, "is_auto_update_blocked", None)):
+                if wan_fo.is_auto_update_blocked():
+                    return {
+                        "ok": False,
+                        "status": "deferred_cellular_wan_failover",
+                        "message": "Auto-update deferred while cellular WAN failover is active to preserve metered data.",
+                    }
+
             if unattended and not au.enabled and not force:
                 return {"ok": True, "status": "disabled", "message": "Auto-update is disabled (auto_update.enabled=false)"}
 
