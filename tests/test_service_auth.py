@@ -394,7 +394,12 @@ class _LauncherCase(unittest.TestCase):
         full = {k: v for k, v in os.environ.items() if not k.startswith(prefixes) and k not in drop}
         full["PATH"] = f"{self.bin}:{full['PATH']}"
         full.update(env)
-        return subprocess.run(["sh", str(EDGE_DIR / script), *args], env=full, capture_output=True, text=True, timeout=20)
+        # Run each script with the shell its shebang names, as the profiles do (`bash install_paper.sh`):
+        # `sh` is dash on Debian and Ubuntu, which rejects bash syntax that bash-as-sh (Fedora) accepts.
+        path = EDGE_DIR / script
+        with path.open(encoding="utf-8") as fh:
+            shell = "bash" if "bash" in fh.readline() else "sh"
+        return subprocess.run([shell, str(path), *args], env=full, capture_output=True, text=True, timeout=20)
 
 
 class TestGo2rtcLauncher(_LauncherCase):
