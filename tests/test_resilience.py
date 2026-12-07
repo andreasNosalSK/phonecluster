@@ -879,6 +879,129 @@ class ChaosHarnessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_chaos_suite(["nonexistent-scenario"])
 
+    def test_verifier_regressions_tier3_rotate_secret_refs_reconcile_and_stack_deps(self) -> None:
+        import subprocess
+        from unittest import mock
+        from phonecluster.apps import validate_profile
+        from phonecluster.config import SafetyConfig
+        from phonecluster.stack_sync import sanitize_env_for_export
+        from phonecluster.supervisor import ServiceSupervisor
+        from phonecluster.worker import WorkerState
+
+        # 1. sanitize_env_for_export keeps secret://<name> refs while stripping plaintext secrets
+        sanitized = sanitize_env_for_export({
+            "DB_PASSWORD": "secret://prod_db_pass",
+            "API_TOKEN": "plaintext-must-be-stripped",
+            "GEN_PASS": "{{secret:gen_pass}}",
+            "TZ": "UTC",
+        })
+        self.assertEqual(sanitized, {"DB_PASSWORD": "secret://prod_db_pass", "TZ": "UTC"})
+
+        # 2. Stack step-level depends_on_health preserved by validate_profile
+        stack_prof = validate_profile({
+            "name": "my-stack",
+            "type": "stack",
+            "description": "Stack with step health deps",
+            "services": [
+                {"app": "postgres-db"},
+                {"app": "grafana", "depends_on_health": ["postgres-db"]},
+            ],
+        })
+        self.assertEqual(stack_prof["services"][1]["depends_on_health"], ["postgres-db"])
+
+        # 3. Supervisor deploy_service 400 on bad secret_env, recreate updates _runtime_secret_env,
+        #    to_status_dict includes desired_state, and reconcile_from_disk preserves secret_refs
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            state_dir = base / "sup"
+            dk_root = base / "docker-data"
+            ws = WorkerState(
+                node_id="node3",
+                role="worker",
+                auth_token="local-token-0123456789abcdef",
+                safety=SafetyConfig(),
+                workdir=base,
+                supervisor_dir=state_dir,
+            )
+            docker_calls: list[tuple[list[str], dict[str, str]]] = []
+
+            def fake_cmd(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                docker_calls.append((list(argv), dict(kwargs.get("env") or {})))
+                return subprocess.CompletedProcess(argv, 0, stdout="cid12345\n", stderr="")
+
+            sup = ServiceSupervisor(
+                ws,
+                state_dir=state_dir,
+                docker_data_root=dk_root,
+                cmd_runner=fake_cmd,
+                load_persisted=False,
+            )
+
+            # Malformed secret_env returns 400 (never unhandled 500)
+            base_payload = {
+                "name": "sec-app",
+                "adapter": "tier3_docker",
+                "ports": [{"internal": 8080, "expose": 18080, "proto": "tcp"}],
+                "adapters": {
+                    "tier3_docker": {
+                        "image": "alpine:3.20",
+                        "no_new_privileges": True,
+                        "mounts": [],
+                    }
+                },
+            }
+            code_bad1, _ = sup.deploy_service({**base_payload, "secret_env": "not-a-dict"})
+            self.assertEqual(code_bad1, 400)
+            code_bad2, _ = sup.deploy_service({**base_payload, "secret_env": {"BAD-KEY!": "v"}})
+            self.assertEqual(code_bad2, 400)
+
+            with mock.patch("phonecluster.supervisor.find_executable", return_value="/usr/bin/docker"):
+                code_ok, resp_ok = sup.deploy_service({
+                    **base_payload,
+                    "secret_env": {"DB_PASSWORD": "initial-secret-v1"},
+                    "secret_refs": ["prod_db_pass"],
+                })
+                self.assertEqual(code_ok, 200, resp_ok)
+                self.assertEqual(resp_ok["service"]["desired_state"], "running")
+
+                # Rotate via recreate action with updated env -> passes rotated secret via subprocess env + bare -e KEY
+                docker_calls.clear()
+                code_rot, resp_rot = sup.service_action(
+                    "sec-app",
+                    {"action": "recreate", "env": {"DB_PASSWORD": "rotated-secret-v2"}},
+                )
+                self.assertEqual(code_rot, 200, resp_rot)
+                run_calls = [c for c in docker_calls if len(c[0]) >= 2 and c[0][1] == "run"]
+                self.assertEqual(len(run_calls), 1)
+                run_argv, run_env = run_calls[0]
+                self.assertIn("-e", run_argv)
+                self.assertIn("DB_PASSWORD", run_argv)
+                self.assertNotIn("rotated-secret-v2", " ".join(run_argv))
+                self.assertEqual(run_env.get("DB_PASSWORD"), "rotated-secret-v2")
+                # Never persisted in plaintext to services.json
+                persisted_txt = sup.services_file.read_text(encoding="utf-8")
+                self.assertNotIn("rotated-secret-v2", persisted_txt)
+                self.assertNotIn("initial-secret-v1", persisted_txt)
+
+                # Stopped service includes desired_state="stopped" and is NOT flagged for secret hydration
+                code_st, resp_st = sup.service_action("sec-app", {"action": "stop"})
+                self.assertEqual(code_st, 200, resp_st)
+                self.assertEqual(resp_st["service"]["desired_state"], "stopped")
+                self.assertEqual(collect_worker_needs_secret_hydration([resp_st["service"]]), [])
+
+                # Reconcile from disk preserves secret_refs
+                sup2 = ServiceSupervisor(
+                    ws,
+                    state_dir=state_dir,
+                    docker_data_root=dk_root,
+                    cmd_runner=fake_cmd,
+                    load_persisted=False,
+                )
+                rec_out = sup2.reconcile_from_disk()
+                svcs_by_name = {s["name"]: s for s in rec_out["services"]}
+                self.assertEqual(svcs_by_name["sec-app"]["secret_refs"], ["prod_db_pass"])
+                self.assertEqual(svcs_by_name["sec-app"]["desired_state"], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()

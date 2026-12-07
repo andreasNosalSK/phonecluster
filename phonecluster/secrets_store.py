@@ -492,13 +492,19 @@ class EncryptedSecretsStore:
                 elif controller is not None and node_id:
                     with controller.config_lock:
                         node = controller.config.get_node(node_id)
+                    ref_keys = extract_secret_refs(ref_env)
+                    secret_payload_env = (
+                        {ek: resolved_env[ek] for ek in ref_keys if ek in resolved_env}
+                        if ref_keys
+                        else resolved_env
+                    )
                     if is_tier3:
-                        # Explicitly RECREATE the container (never `docker restart`, which keeps old env!)
+                        # Explicitly RECREATE the container with the rotated secret (never `docker restart`, which keeps old env!)
                         code, resp = controller.apps._worker_request(
                             node,
                             "POST",
                             f"/services/{app_name}/action",
-                            payload={"action": "recreate", "env": resolved_env},
+                            payload={"action": "recreate", "env": secret_payload_env},
                             timeout_sec=120.0,
                         )
                     else:
@@ -506,7 +512,7 @@ class EncryptedSecretsStore:
                             node,
                             "POST",
                             f"/services/{app_name}/hydrate-secrets",
-                            payload={"env": resolved_env, "restart": True},
+                            payload={"env": secret_payload_env, "recreate": True, "restart": True},
                             timeout_sec=60.0,
                         )
                     ok = code == 200 and bool(resp.get("ok", True))

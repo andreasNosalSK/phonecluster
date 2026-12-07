@@ -938,6 +938,7 @@ class ManagedService:
             "bootstrap_pending": self.bootstrap_pending,
             "adapter": self.adapter,
             "status": self.status,
+            "desired_state": self.desired_state,
             "pid_or_id": self.pid_or_id,
             "restarts": self.restarts,
             "uptime_sec": uptime,
@@ -1430,16 +1431,18 @@ class ServiceSupervisor:
                     for pkg in raw_pl:
                         if not _SAFE_PKG_RE.fullmatch(str(pkg or "").strip()):
                             raise ValueError(f"Unsafe package name in {adapter}.{pkg_key}: {pkg!r}")
+            raw_sec_env = payload.get("secret_env")
+            runtime_secret_env: dict[str, str] = {}
+            if raw_sec_env is not None:
+                if not isinstance(raw_sec_env, dict):
+                    raise ValueError("secret_env must be a JSON object mapping env keys to strings")
+                runtime_secret_env = validate_env_map(raw_sec_env)
         except (ValueError, TypeError, OverflowError) as exc:
             return 400, {"error": str(exc)}
 
         move_id = payload.get("move_id") if create_only else None
         if move_id is not None and (not isinstance(move_id, str) or not re.fullmatch(r"[a-f0-9]{32}", move_id)):
             return 400, {"error": "Invalid move ID"}
-        raw_sec_env = payload.get("secret_env")
-        runtime_secret_env: dict[str, str] = {}
-        if isinstance(raw_sec_env, dict):
-            runtime_secret_env = validate_env_map(raw_sec_env)
         raw_sec_refs = payload.get("secret_refs")
         secret_refs: list[str] = [str(x).strip() for x in raw_sec_refs if str(x).strip()] if isinstance(raw_sec_refs, list) else []
         clean_manifest = {k: v for k, v in payload.items() if k != "secret_env"}
@@ -1563,8 +1566,19 @@ class ServiceSupervisor:
                 return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
 
             if action in {"restart", "recreate"}:
+                recreate_secret_env: dict[str, str] | None = None
+                if action == "recreate" and payload.get("env") is not None:
+                    raw_re_env = payload.get("env")
+                    if not isinstance(raw_re_env, dict):
+                        return 400, {"error": "recreate 'env' must be a JSON object"}
+                    try:
+                        recreate_secret_env = validate_env_map(raw_re_env)
+                    except ValueError as exc:
+                        return 400, {"error": str(exc)}
                 self._stop_service_internal(clean_name)
                 with self._lock:
+                    if recreate_secret_env is not None:
+                        svc._runtime_secret_env = dict(recreate_secret_env)
                     svc.desired_state = "running"
                     svc.last_error = ""
                     self._save_services_locked()
@@ -2837,6 +2851,8 @@ class ServiceSupervisor:
                                 continue
                             desired_state = str(item.get("desired_state") or "running")
                             existing = self._services.get(name)
+                            raw_refs = item.get("secret_refs")
+                            parsed_refs = [str(x).strip() for x in raw_refs if str(x).strip()] if isinstance(raw_refs, list) else []
                             if existing is not None:
                                 # Preserve live running status/PID while refreshing persisted metadata
                                 existing.desired_state = desired_state
@@ -2846,6 +2862,7 @@ class ServiceSupervisor:
                                 existing.env = validate_env_map(item.get("env"))
                                 existing.ports = new_ports
                                 existing.ingress_relay_from = new_relay
+                                existing.secret_refs = parsed_refs
                                 continue
                             initial_status = "thermal_paused" if desired_state == "thermal_paused" else "stopped"
                             self._services[name] = ManagedService(
@@ -2866,6 +2883,7 @@ class ServiceSupervisor:
                                 ingress_relay_from=validate_allow_from(
                                     item.get("ingress_relay_from"), field_name="ingress_relay_from"
                                 ),
+                                secret_refs=parsed_refs,
                             )
                         except (ValueError, TypeError):
                             continue

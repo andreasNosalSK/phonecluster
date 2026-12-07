@@ -78,13 +78,24 @@ def is_secret_env_key(key: str, val: Any = "") -> bool:
 
 
 def sanitize_env_for_export(raw_env: dict[str, Any] | None) -> dict[str, str]:
-    """Filter out all secret-bearing environment entries before writing `cluster-stack.json`."""
+    """Filter out all secret-bearing environment entries before writing `cluster-stack.json`.
+
+    Safe `secret://<name>` vault pointers (no plaintext value) are preserved so declarative
+    rebuilds, post-reboot secret hydration, and `pc secrets rotate` remain functional.
+    """
+    from .secrets_store import is_secret_ref
+
     out: dict[str, str] = {}
     if not isinstance(raw_env, dict):
         return out
     for k, v in sorted(raw_env.items()):
         ks = str(k or "").strip()
-        if not ks or is_secret_env_key(ks, v):
+        if not ks:
+            continue
+        if is_secret_ref(v):
+            out[ks] = str(v).strip()
+            continue
+        if is_secret_env_key(ks, v):
             continue
         out[ks] = str("" if v is None else v)
     return out

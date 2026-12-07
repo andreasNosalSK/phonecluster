@@ -7877,8 +7877,9 @@ function renderWave1OpsPanel(powerData, pnData) {
     if (powerData && powerData.wh_per_day != null) {
       chips.appendChild(_usbhPill('ok', 'Energy: ' + Number(powerData.wh_per_day).toFixed(0) + ' Wh/d'));
     }
-    if (powerData && powerData.est_monthly_cost != null) {
-      chips.appendChild(_usbhPill('neutral', 'Est/mo: ' + Number(powerData.est_monthly_cost).toFixed(2)));
+    const moCost = (powerData && (powerData.estimated_monthly_cost != null ? powerData.estimated_monthly_cost : powerData.est_monthly_cost));
+    if (moCost != null) {
+      chips.appendChild(_usbhPill('neutral', 'Est/mo: ' + Number(moCost).toFixed(2)));
     }
     chips.appendChild(_usbhPill(ups.enabled ? 'ok' : 'neutral', 'UPS Guard: ' + (ups.enabled ? 'ON' : 'off')));
     chips.appendChild(_usbhPill(cl.enabled ? 'ok' : 'neutral', 'Charge-Loop: ' + (cl.enabled ? 'ON' : 'off')));
@@ -8101,7 +8102,7 @@ async function previewDnsRewritesUi() {
 }
 
 if (window.isSecureContext && 'serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/pwa/sw.js').catch(() => {});
+  navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).catch(() => {});
 }
 
 function refreshAll() {
@@ -8845,7 +8846,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
                 self._send_json(HTTPStatus.OK, check_app_image_digests())
             elif path == "/api/logs/recent":
-                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=False)
                 node_q = (qs.get("node_id") or [""])[0].strip() or None
                 stack_q = (qs.get("stack") or qs.get("app") or [""])[0].strip() or None
                 level_q = (qs.get("level") or [""])[0].strip() or None
@@ -8870,7 +8871,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/logs/stream":
                 from .log_stream import stream_sse_response
 
-                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=False)
                 node_q = (qs.get("node_id") or [""])[0].strip() or None
                 stack_q = (qs.get("stack") or qs.get("app") or [""])[0].strip() or None
                 level_q = (qs.get("level") or [""])[0].strip() or None
@@ -8887,7 +8888,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/power":
                 from .power import DEFAULT_KWH_RATE, estimate_cluster_power
 
-                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=False)
                 with self.server.controller.config_lock:
                     pm_cfg = dict(getattr(self.server.controller.config, "power_monitor", {}) or {})
                 try:
@@ -11828,7 +11829,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             with ctrl.config_lock:
                 merged = dict(getattr(ctrl.config, "charge_loop", {}) or {})
                 merged.update({k: v for k, v in body.items() if k in {
-                    "enabled", "high_pct", "low_pct", "backend", "node_plugs", "socket_path", "min_toggle_interval_sec",
+                    "enabled", "high_pct", "low_pct", "backend", "node_plugs", "min_toggle_interval_sec",
                 }})
                 try:
                     parsed_cfg = ChargeLoopConfig.from_dict(merged)
@@ -11874,7 +11875,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 merged = dict(getattr(ctrl.config, "wan_failover", {}) or {})
                 merged.update({k: v for k, v in body.items() if k in {
                     "enabled", "sim_node_id", "probe_targets", "fail_threshold", "recover_threshold",
-                    "probe_timeout_sec", "data_cap_mb", "fallback_metric", "socket_path", "allowed_cellular_services",
+                    "probe_timeout_sec", "data_cap_mb", "fallback_metric", "allowed_cellular_services",
                 }})
                 try:
                     parsed_cfg = WanFailoverConfig.from_dict(merged)

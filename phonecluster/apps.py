@@ -173,6 +173,8 @@ def validate_profile(raw: Any) -> dict[str, Any]:
         raw_svcs = raw.get("services")
         if not isinstance(raw_svcs, list) or not raw_svcs or len(raw_svcs) > 16:
             raise ValueError("Stack profile must define 1..16 entries in 'services'")
+        from .scheduling_rules import validate_depends_on_health
+
         clean_svcs: list[dict[str, Any]] = []
         for idx, item in enumerate(raw_svcs):
             if not isinstance(item, dict):
@@ -191,6 +193,10 @@ def validate_profile(raw: Any) -> dict[str, Any]:
             clean_step: dict[str, Any] = {"app": app_ref, "env": env_ov, "node": node_pin, "tier": tier_pin}
             if item.get("ports") is not None:
                 clean_step["ports"] = validate_ports_spec(item.get("ports"))
+            if item.get("depends_on_health") is not None:
+                clean_step["depends_on_health"] = validate_depends_on_health(
+                    item.get("depends_on_health"), app_name=app_ref
+                )
             clean_svcs.append(clean_step)
         return {
             "name": name,
@@ -895,17 +901,21 @@ class AppManager:
         env_overrides: dict[str, str] | None,
         expose: bool,
         ports: list[dict[str, Any]] | None = None,
+        secret_refs: dict[str, str] | None = None,
         config_path: Path | str | None = None,
     ) -> None:
         from .stack_sync import sanitize_env_for_export
         with self._edit_apps_state(config_path) as cur:
             if cur.get(app_name, {}).get("pending_move"):
                 raise ValueError(f"Finish or cancel the prepared move of '{app_name}' first")
-            cur[app_name] = {
+            entry: dict[str, Any] = {
                 "app": app_name, "node_id": node_id, "adapter": adapter, "tier": tier,
                 "env": sanitize_env_for_export(env_overrides), "expose": bool(expose),
                 "ports": list(ports or []), "updated_at": int(time.time()),
             }
+            if secret_refs:
+                entry["secret_refs"] = dict(secret_refs)
+            cur[app_name] = entry
 
     def _remove_app_state(self, app_name: str, *, node_id: str, config_path: Path | str | None = None) -> None:
         with self._edit_apps_state(config_path) as cur:
@@ -1364,8 +1374,9 @@ class AppManager:
         from .secrets_store import extract_secret_refs, is_secret_ref, redact_env_map
 
         transient_secret_env: dict[str, str] = {}
-        referenced_secret_names = extract_secret_refs(combined_env)
-        if referenced_secret_names:
+        secret_ref_map = extract_secret_refs(combined_env)
+        referenced_secret_names: list[str] = []
+        if secret_ref_map:
             sec_store = getattr(self.controller, "secrets_store", None)
             if sec_store is None:
                 raise ValueError("Encrypted secrets store is not available to resolve secret:// references")
@@ -1526,7 +1537,7 @@ class AppManager:
                 self._record_app_state(
                     profile["name"], node_id=node.id, adapter=adapter, tier=eff_tier,
                     env_overrides=clean_env_ov, expose=expose, ports=profile.get("ports"),
-                    config_path=config_path,
+                    secret_refs=secret_ref_map or None, config_path=config_path,
                 )
             except (OSError, ValueError) as exc:
                 return {**result, "ok": False, "error": f"Service deployed on {node.id}. Saving its master record failed: {exc}"}

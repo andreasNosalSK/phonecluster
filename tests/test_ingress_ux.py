@@ -1128,7 +1128,7 @@ class TestPwaAssets(unittest.TestCase):
     def test_register_js_secure_context_guard_and_zero_innerhtml(self) -> None:
         self.assertIn("window.isSecureContext", PWA_REGISTER_JS)
         self.assertIn("'serviceWorker' in navigator", PWA_REGISTER_JS)
-        self.assertIn("navigator.serviceWorker.register('/pwa/sw.js')", PWA_REGISTER_JS)
+        self.assertIn("navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' })", PWA_REGISTER_JS)
         self.assertNotIn("innerHTML", PWA_REGISTER_JS)
         self.assertNotIn("http://", PWA_REGISTER_JS)
         self.assertNotIn("https://", PWA_REGISTER_JS)
@@ -1260,6 +1260,175 @@ class TestWave2Integration(unittest.TestCase):
                 self.assertEqual(rc, 0, argv)
                 if "--json" in argv:
                     self.assertIsInstance(json.loads(buf.getvalue()), dict)
+
+    def test_verifier_regressions_forward_auth_ssrf_and_cli(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from phonecluster.cli import main as cli_main
+        from phonecluster.config import ClusterConfig, NodeConfig, save_config
+        from phonecluster.ingress import IngressManager
+        from phonecluster.master import MasterController
+        from phonecluster.tls_ca import init_local_cluster_ca
+
+        token = "verifier-ingress-token-12345678"
+        upstream = _LoopbackUpstreamServer()
+        self.addCleanup(upstream.close)
+
+        with tempfile.TemporaryDirectory() as td:
+            ca_dir = Path(td) / "ca"
+            cfg_path = Path(td) / "cluster.json"
+            cfg = ClusterConfig(
+                cluster_name="verifier-lab",
+                auth_token=token,
+                hostname_https_port=0,
+                nodes=[NodeConfig(id="node0", host="127.0.0.1", role="master", worker_port=8765, ssh_port=22, auth_token=token)],
+            )
+            save_config(cfg, cfg_path)
+            init_local_cluster_ca(config=cfg, ca_dir=ca_dir)
+            ca_cert = ca_dir / CA_CERT_FILENAME
+
+            ctrl = MasterController(cfg)
+            mgr = IngressManager(ctrl, ca_dir=ca_dir)
+
+            # 1. SSRF guard rejects unregistered target_host and protected control/SSH ports
+            with self.assertRaises(ValueError):
+                mgr.register_hostname_route({
+                    "hostname": "evil.home.arpa",
+                    "app_name": "grafana",
+                    "target_host": "192.168.99.99",
+                    "target_port": 3000,
+                })
+            for ctrl_port in (8765, 22, 8022, 8080):
+                with self.assertRaises(ValueError):
+                    mgr.register_hostname_route({
+                        "hostname": "ctrl.home.arpa",
+                        "app_name": "grafana",
+                        "target_host": "127.0.0.1",
+                        "target_port": ctrl_port,
+                    })
+
+            # 2. Register valid hostname route with require_cluster_login and start via start_configured_routes()
+            mgr.register_hostname_route(
+                {
+                    "hostname": "dash.home.arpa",
+                    "app_name": "grafana",
+                    "target_host": "127.0.0.1",
+                    "target_port": upstream.port,
+                    "require_cluster_login": True,
+                },
+                save_fn=lambda: save_config(ctrl.config, cfg_path),
+            )
+            mgr.start_configured_routes()
+            self.addCleanup(mgr.stop_all)
+            self.assertIsNotNone(mgr._hostname_server)
+            bound_port = mgr._hostname_server.bound_port
+
+            # 3. End-to-end forward-auth login preserving multi-param query string (?a=1&b=2)
+            st1, h1, _ = _tls_http_request(
+                bound_port,
+                ca_cert_path=ca_cert,
+                sni="dash.home.arpa",
+                host_header="dash.home.arpa",
+                path="/view?a=1&b=2",
+            )
+            self.assertEqual(st1, 302)
+            loc = h1["location"][0]
+            self.assertIn("%26b%3D2", loc)
+
+            st2, _h2, login_html = _tls_http_request(
+                bound_port,
+                ca_cert_path=ca_cert,
+                sni="dash.home.arpa",
+                host_header="dash.home.arpa",
+                path=loc,
+            )
+            self.assertEqual(st2, 200)
+            html_text = login_html.decode("utf-8")
+            m_csrf = re.search(r'name="csrf_nonce" value="([^"]+)"', html_text)
+            m_next = re.search(r'name="next" value="([^"]+)"', html_text)
+            self.assertIsNotNone(m_csrf)
+            self.assertIsNotNone(m_next)
+            assert m_csrf is not None and m_next is not None
+            self.assertEqual(m_next.group(1).replace("&amp;", "&"), "/view?a=1&b=2")
+
+            form_body = urllib.parse.urlencode(
+                {"csrf_nonce": m_csrf.group(1), "next": "/view?a=1&b=2", "token": token}
+            ).encode("utf-8")
+            st3, h3, _ = _tls_http_request(
+                bound_port,
+                ca_cert_path=ca_cert,
+                sni="dash.home.arpa",
+                host_header="dash.home.arpa",
+                method="POST",
+                path=AUTH_LOGIN_PATH,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=form_body,
+            )
+            self.assertEqual(st3, 303)
+            self.assertEqual(h3["location"][0], "/view?a=1&b=2")
+            cookie_hdr = h3["set-cookie"][0].split(";", 1)[0]
+
+            st4, _h4, body4 = _tls_http_request(
+                bound_port,
+                ca_cert_path=ca_cert,
+                sni="dash.home.arpa",
+                host_header="dash.home.arpa",
+                path="/view?a=1&b=2",
+                headers={"Cookie": cookie_hdr},
+            )
+            self.assertEqual(st4, 200)
+            self.assertEqual(json.loads(body4.decode("utf-8"))["path"], "/view?a=1&b=2")
+
+            # 4. CLI fixes: ingress dns-rewrites, hostname-add/rm, cron add/remove (command job), chaos human text
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--config", str(cfg_path), "ingress", "dns-rewrites", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertIn("adguard_rewrites", json.loads(buf.getvalue()))
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main([
+                    "--config", str(cfg_path), "ingress", "hostname-add",
+                    "grafana", f"node0:{upstream.port}",
+                    "--hostname", "cli-app.home.arpa",
+                    "--allow-from", "192.168.1.0/24",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            added_h = json.loads(buf.getvalue())
+            self.assertEqual(added_h["hostname"], "cli-app.home.arpa")
+            self.assertEqual(added_h["allow_from"], ["192.168.1.0/24"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--config", str(cfg_path), "ingress", "hostname-rm", "cli-app.home.arpa", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["removed"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main([
+                    "--config", str(cfg_path), "cron", "add",
+                    "nightly-clean", "0 4 * * *",
+                    "--kind", "command", "--command", "echo ok", "--json",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["job"]["job_id"], "nightly-clean")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--config", str(cfg_path), "cron", "remove", "nightly-clean", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["removed"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--config", str(cfg_path), "chaos", "--all"])
+            self.assertEqual(rc, 0)
+            chaos_txt = buf.getvalue()
+            self.assertIn("PASS (5/5)", chaos_txt)
+            self.assertIn("[OK] drop_usb:", chaos_txt)
 
 
 if __name__ == "__main__":

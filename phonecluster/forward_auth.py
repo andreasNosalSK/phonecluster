@@ -527,7 +527,7 @@ class ForwardAuthManager:
                 body=b"Unauthorized\n",
             )
         next_target = safe_redirect_path(target)
-        loc = f"{AUTH_LOGIN_PATH}?next={urllib.parse.quote(next_target, safe='/?=&')}"
+        loc = f"{AUTH_LOGIN_PATH}?next={urllib.parse.quote(next_target, safe='/')}"
         return ForwardAuthResponse(
             status=302,
             reason="Found",

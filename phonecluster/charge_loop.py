@@ -32,9 +32,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .auth import build_webhook_opener, is_webhook_target_unsafe, safe_json_dumps
+from .auth import is_webhook_target_unsafe, safe_json_dumps
 from .battery_guard import extract_battery_details
 from .config import DEFAULT_USB_RECOVER_SOCKET, validate_node_id
+from .power import _build_lan_opener
 from .state_vault import _atomic_write_bytes, ensure_secure_dir
 from .usb_hardening import (
     PROC_MOUNTS_PATH,
@@ -77,7 +78,7 @@ _IPV4_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 _IPV4_LINK_LOCAL_NET = ipaddress.IPv4Network("169.254.0.0/16")
 _IPV4_THIS_NET = ipaddress.IPv4Network("0.0.0.0/8")
 
-_PLUG_OPENER = build_webhook_opener()
+_PLUG_OPENER = _build_lan_opener(allow_loopback=False)
 MAX_CHARGE_EVENTS = 80
 
 HttpRequestFn = Callable[[str, str, dict[str, str], bytes | None, float], tuple[bool, int, str]]

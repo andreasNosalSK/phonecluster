@@ -165,6 +165,7 @@ class WorkerState:
     extra_backup_roots: list[str] = field(default_factory=list)
     reload_handler: Callable[[], dict[str, Any] | None] | None = None
     usb_reconcile_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    ups_guard: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -217,7 +218,8 @@ class WorkerState:
         from .platform_detect import detect_platform_info
         from .ups_guard import UpsGuardConfig, WorkerAutonomousPowerGuard
 
-        self.autonomous_power_guard = WorkerAutonomousPowerGuard(UpsGuardConfig())
+        ups_cfg = UpsGuardConfig.from_dict(self.ups_guard) if isinstance(self.ups_guard, dict) else UpsGuardConfig()
+        self.autonomous_power_guard = WorkerAutonomousPowerGuard(ups_cfg)
         self._platform_info = detect_platform_info()
         self._code_version = ""
         self._code_sha = ""

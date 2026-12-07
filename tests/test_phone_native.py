@@ -1062,6 +1062,149 @@ class TestWave1Integration(unittest.TestCase):
                 self.assertEqual(rc, 0, sub_argv)
                 self.assertIsInstance(json.loads(buf.getvalue()), dict)
 
+    def test_verifier_regressions_usb_recover_fail_closed_worker_ups_and_dashboard(self) -> None:
+        import importlib.util
+        import io
+        import subprocess
+        import threading
+        import urllib.error
+        import urllib.request
+        from contextlib import redirect_stdout
+        from phonecluster.charge_loop import _PLUG_OPENER
+        from phonecluster.cli import main as cli_main
+        from phonecluster.config import ClusterConfig, SafetyConfig, save_config
+        from phonecluster.dashboard import DashboardHTTPServer
+        from phonecluster.master import MasterController
+        from phonecluster.power import _NoRedirectHandler
+        from phonecluster.worker import WorkerState
+
+        # 1. charge_loop._PLUG_OPENER enforces LAN-only + no-redirect (blocks cross-host Bearer token leakage)
+        self.assertTrue(any(isinstance(h, _NoRedirectHandler) for h in _PLUG_OPENER.handlers))
+
+        # 2. WorkerState wires custom ups_guard policy into WorkerAutonomousPowerGuard
+        with tempfile.TemporaryDirectory() as td:
+            ws = WorkerState(
+                node_id="node1",
+                role="worker",
+                auth_token="local-token-0123456789abcdef",
+                safety=SafetyConfig(),
+                workdir=Path(td),
+                ups_guard={"enabled": True, "shed_floor_pct": 22, "autonomous_shutdown_battery_pct": 14},
+            )
+            self.assertTrue(ws.autonomous_power_guard.config.enabled)
+            self.assertEqual(ws.autonomous_power_guard.config.shed_floor_pct, 22)
+            self.assertEqual(ws.autonomous_power_guard.config.autonomous_shutdown_battery_pct, 14)
+
+            # 3. Root socket helper fails closed when wan_failover is disabled or sim_node_id is unset
+            cfg_path = Path(td) / "cluster.json"
+            token = "verifier-wave1-token-12345678"
+            node = NodeConfig(
+                id="phone-1",
+                host="10.77.1.2",
+                usb_host="10.77.1.2",
+                wifi_host="192.168.1.51",
+                role="worker",
+                tier=2,
+                usb_serial="SERPHONE001",
+                usb_iface="pcusb1",
+                auth_token=token,
+            )
+            cfg = ClusterConfig(
+                cluster_name="verifier-pn",
+                auth_token=token,
+                dashboard_require_auth=True,
+                nodes=[node],
+                wan_failover={"enabled": False, "sim_node_id": ""},
+            )
+            save_config(cfg, cfg_path)
+
+            helper_path = Path(__file__).resolve().parents[1] / "scripts" / "phonecluster-usb-recover.py"
+            spec = importlib.util.spec_from_file_location("pc_usb_recover_fc_test", str(helper_path))
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            def fail_if_called(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                raise AssertionError(f"Subprocess must not run when fail-closed: {argv}")
+
+            res_disabled = mod.execute_recovery_request(
+                {"action": "wan_route_enable", "node_id": "phone-1", "serial": "SERPHONE001", "iface": "pcusb1", "metric": 600},
+                config_path=cfg_path,
+                cmd_runner=fail_if_called,
+            )
+            self.assertFalse(res_disabled["ok"])
+            self.assertIn("not enabled", res_disabled["error"])
+
+            cfg.wan_failover = {"enabled": True, "sim_node_id": ""}
+            save_config(cfg, cfg_path)
+            res_unset = mod.execute_recovery_request(
+                {"action": "wan_route_enable", "node_id": "phone-1", "serial": "SERPHONE001", "iface": "pcusb1", "metric": 600},
+                config_path=cfg_path,
+                cmd_runner=fail_if_called,
+            )
+            self.assertFalse(res_unset["ok"])
+            self.assertIn("not the configured WAN failover SIM node", res_unset["error"])
+
+            # 4. CLI `pc wan-failover setup-script --sim-node phone-1` & `pc power` work cleanly
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--config", str(cfg_path), "wan-failover", "setup-script", "--sim-node", "phone-1"])
+            self.assertEqual(rc, 0)
+            sc_out = buf.getvalue()
+            self.assertTrue(sc_out.startswith("#!/bin/sh\n"))
+            self.assertIn("USB_IFACE='pcusb1'", sc_out)
+            self.assertIn("USB_GATEWAY='10.77.1.2'", sc_out)
+
+            # 5. Dashboard ignores `socket_path` on charge-loop & wan-failover config, and GET /api/power & /api/logs/recent return 200
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            def _req(port: int, path: str, method: str = "GET", body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Authorization": f"Bearer {token}"}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+                try:
+                    with opener.open(req, timeout=5.0) as resp:
+                        return int(resp.status), json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    with exc:
+                        raw = exc.read().decode("utf-8", errors="ignore")
+                        return int(exc.code), json.loads(raw) if raw else {}
+
+            ctrl = MasterController(cfg)
+            srv = DashboardHTTPServer(
+                ("127.0.0.1", 0),
+                ctrl,
+                config_path=cfg_path,
+                enable_usb_watchdog=False,
+                enable_transport_prober=False,
+                enable_ingress=False,
+                enable_alerts=False,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                c_cl, _ = _req(port, "/api/charge-loop/config", method="POST", body={"enabled": True, "socket_path": "/tmp/evil.sock"})
+                self.assertEqual(c_cl, 200)
+                self.assertNotEqual(ctrl.config.charge_loop.get("socket_path"), "/tmp/evil.sock")
+
+                c_wf, _ = _req(port, "/api/wan-failover/config", method="POST", body={"enabled": True, "sim_node_id": "phone-1", "socket_path": "/tmp/evil.sock"})
+                self.assertEqual(c_wf, 200)
+                self.assertNotEqual(ctrl.config.wan_failover.get("socket_path"), "/tmp/evil.sock")
+
+                c_pw, b_pw = _req(port, "/api/power?kwh_rate=0.25")
+                self.assertEqual(c_pw, 200, b_pw)
+                self.assertIn("total_watts", b_pw)
+
+                c_lg, b_lg = _req(port, "/api/logs/recent?limit=10")
+                self.assertEqual(c_lg, 200, b_lg)
+                self.assertIn("entries", b_lg)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

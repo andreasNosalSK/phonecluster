@@ -293,9 +293,11 @@ def execute_recovery_request(
         if mode != "rndis":
             return {"ok": False, "error": "WAN failover route requires a Layer-3 USB (rndis) node"}
         wf_cfg = cfg.wan_failover if isinstance(getattr(cfg, "wan_failover", None), dict) else {}
+        if not bool(wf_cfg.get("enabled", False)):
+            return {"ok": False, "error": "WAN failover is not enabled in cluster.json"}
         sim_id = str(wf_cfg.get("sim_node_id") or "").strip()
-        if sim_id and sim_id != node_id:
-            return {"ok": False, "error": f"Node '{node_id}' is not the configured WAN failover SIM node '{sim_id}'"}
+        if not sim_id or sim_id != node_id:
+            return {"ok": False, "error": f"Node '{node_id}' is not the configured WAN failover SIM node '{sim_id or '<unset>'}'"}
         _prefix, idx, _host_ip, phone_ip = node_usb_subnet_info(node, fallback_index=1)
         expected_iface = node_pinned_iface(node, idx)
         req_iface = str(req.get("iface") or expected_iface).strip()

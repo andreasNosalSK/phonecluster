@@ -194,6 +194,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         allowed_hosts={n.host for n in cfg.nodes if n.host},
         chroot_path=node.chroot_path,
         load_persisted_supervisor=True,
+        ups_guard=dict(cfg.ups_guard) if isinstance(getattr(cfg, "ups_guard", None), dict) else None,
     )
     require_tls = bool(cfg.network.require_worker_tls)
     try:
@@ -3744,6 +3745,7 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
     ctrl = MasterController(cfg)
     mgr = IngressManager(ctrl)
     if action == "dns-rewrites":
+        from .discovery import detect_local_ip
         from .ingress_hostname import HostnameRoute, build_adguard_dns_rewrites, build_avahi_service_commands
 
         master_ip = str(getattr(args, "master_ip", "") or detect_local_ip())
@@ -3781,7 +3783,7 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
             "target_host": t_host,
             "target_port": int(port_str),
             "require_cluster_login": bool(getattr(args, "require_cluster_login", False)),
-            "allow_from": _parse_allow_from_cli(getattr(args, "allow_from", None)),
+            "allow_from": parse_allow_from_args(getattr(args, "allow_from", None)) or [],
         }
         out = mgr.register_hostname_route(route_dict, save_fn=lambda: save_config(ctrl.config, cfg_path))
         if getattr(args, "json", False):
@@ -4450,9 +4452,10 @@ def _cmd_power(args: argparse.Namespace) -> int:
         return 0
     tot = rep.get("total_watts")
     tot_str = f"{tot:.2f} W" if isinstance(tot, (int, float)) else "N/A"
-    print(f"Cluster Power   : {tot_str}  (source={rep.get('power_source', 'battery')})")
+    print(f"Cluster Power   : {tot_str}  (source={rep.get('measurement_source') or rep.get('power_source', 'battery')})")
     if rep.get("wh_per_day") is not None:
-        print(f"Rolling Energy  : {float(rep['wh_per_day']):.1f} Wh/day  |  Est. Monthly Cost: {float(rep.get('est_monthly_cost') or 0.0):.2f} (@ {kwh_rate}/kWh)")
+        mo_cost = rep.get("estimated_monthly_cost") if rep.get("estimated_monthly_cost") is not None else rep.get("est_monthly_cost")
+        print(f"Rolling Energy  : {float(rep['wh_per_day']):.1f} Wh/day  |  Est. Monthly Cost: {float(mo_cost or 0.0):.2f} (@ {kwh_rate}/kWh)")
     rows = [
         [
             str(n.get("node_id", "?")),
@@ -4637,13 +4640,19 @@ def _cmd_wan_failover(args: argparse.Namespace) -> int:
     ctrl = MasterController(cfg)
     action = getattr(args, "wan_failover_action", None) or "status"
     if action == "setup-script":
+        from .usb_hardening import node_pinned_iface, node_usb_subnet_info
+
         wf = WanFailoverConfig.from_dict(dict(getattr(cfg, "wan_failover", {}) or {}))
         sim_id = str(getattr(args, "sim_node", "") or wf.sim_node_id or "").strip()
         if not sim_id:
             print("Error: configure sim_node_id or pass --sim-node.", file=sys.stderr)
             return 2
         node = cfg.get_node(sim_id)
-        script = generate_wan_failover_setup_script(node, metric=wf.fallback_metric)
+        _prefix, idx, _host_ip, phone_ip = node_usb_subnet_info(node, fallback_index=1)
+        iface = node_pinned_iface(node, idx)
+        script = generate_wan_failover_setup_script(
+            node.id, iface, phone_ip, metric=wf.fallback_metric, socket_path=wf.socket_path
+        )
         print(script, end="")
         return 0
     if action == "config":
@@ -4771,20 +4780,23 @@ def _cmd_cron(args: argparse.Namespace) -> int:
     ctrl = MasterController(cfg)
     action = getattr(args, "cron_action", None) or "list"
     if action == "add":
-        job = ctrl.cron.add_job(
-            job_id=str(args.id),
-            schedule=str(args.schedule),
-            kind=str(args.kind),
-            command=str(getattr(args, "command", "") or ""),
-            builtin=str(getattr(args, "builtin", "") or ""),
+        job_spec: dict[str, Any] = {
+            "job_id": str(args.id),
+            "schedule": str(args.schedule),
+            "kind": str(args.kind),
+            "command": str(getattr(args, "command", "") or ""),
+            "builtin_name": str(getattr(args, "builtin", "") or ""),
+        }
+        job_d = ctrl.cron.add_job(
+            job_spec,
             allow_arbitrary_command=True,
             source="cli",
         )
-        out = {"ok": True, "job": job.to_dict()}
-        print(json.dumps(out, indent=2) if getattr(args, "json", False) else f"Added cron job '{job.job_id}' ({job.schedule}).")
+        out = {"ok": True, "job": job_d}
+        print(json.dumps(out, indent=2) if getattr(args, "json", False) else f"Added cron job '{job_d.get('job_id')}' ({job_d.get('schedule')}).")
         return 0
     if action == "remove":
-        removed = ctrl.cron.remove_job(str(args.id))
+        removed = ctrl.cron.remove_job(str(args.id), allow_arbitrary_command=True, source="cli")
         print(json.dumps({"removed": removed, "job_id": args.id}, indent=2) if getattr(args, "json", False) else f"{'Removed' if removed else 'Not found'}: {args.id}")
         return 0 if removed else 1
     if action in {"pause", "resume"}:
@@ -4869,9 +4881,12 @@ def _cmd_chaos(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(rep, indent=2))
     else:
-        print(f"Chaos Harness: {'PASS' if rep.get('ok') else 'FAILED'} ({rep.get('passed', 0)}/{rep.get('total', 0)})")
-        for sc in rep.get("results") or []:
-            print(f"  [{'OK' if sc.get('ok') else 'FAIL'}] {sc.get('scenario')}: {sc.get('detail', '')}")
+        print(f"Chaos Harness: {'PASS' if rep.get('ok') else 'FAILED'} ({rep.get('passed_count', 0)}/{rep.get('total_count', 0)})")
+        for sc in rep.get("scenarios") or []:
+            checks = sc.get("checks") or []
+            ok_checks = sum(1 for c in checks if isinstance(c, dict) and c.get("passed"))
+            detail = str(sc.get("error") or f"{ok_checks}/{len(checks)} checks passed")
+            print(f"  [{'OK' if sc.get('passed') else 'FAIL'}] {sc.get('scenario')}: {detail}")
     return 0 if rep.get("ok") else 1
 
 

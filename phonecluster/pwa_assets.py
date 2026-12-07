@@ -318,7 +318,7 @@ self.addEventListener('fetch', function (event) {
 
 PWA_REGISTER_JS: str = (
     "if (window.isSecureContext && 'serviceWorker' in navigator) {\n"
-    "  navigator.serviceWorker.register('/pwa/sw.js').catch(function () {});\n"
+    "  navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).catch(function () {});\n"
     "}\n"
 )
 
