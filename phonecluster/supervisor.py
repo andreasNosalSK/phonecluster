@@ -1721,6 +1721,11 @@ class ServiceSupervisor:
         findings: list[dict[str, Any]] = []
         dk = find_executable("docker")
         live_inspected: set[str] = set()
+        with self._lock:
+            svcs_copy = list(self._services.values())
+        managed_container_names = {
+            f"pc-app-{svc.name}" for svc in svcs_copy if svc.adapter == "tier3_docker"
+        }
 
         if dk:
             try:
@@ -1748,7 +1753,16 @@ class ServiceSupervisor:
                     arr = json.loads(ins.stdout or "[]")
                     if not isinstance(arr, list) or not arr:
                         continue
-                    hc = (arr[0] or {}).get("HostConfig") or {}
+                    inspected = arr[0] or {}
+                    hc = inspected.get("HostConfig") or {}
+                    cfg_obj = inspected.get("Config") or {}
+                    labels = cfg_obj.get("Labels") if isinstance(cfg_obj.get("Labels"), dict) else {}
+                    managed_by_pc = bool(
+                        str(labels.get("phonecluster.managed") or "").strip().lower() == "true"
+                        or bool(labels.get("org.phonecluster.deployment"))
+                        or cname.startswith("pc-app-")
+                        or cname in managed_container_names
+                    )
                     sec_opts = [str(s).lower() for s in (hc.get("SecurityOpt") or [])]
                     has_nnp = any("no-new-privileges" in s and not s.endswith("false") for s in sec_opts)
                     mem_lim = int(hc.get("Memory") or 0)
@@ -1775,8 +1789,9 @@ class ServiceSupervisor:
                         {
                             "name": cname,
                             "container": cname,
-                            "status": str(((arr[0] or {}).get("State") or {}).get("Status") or "running"),
+                            "status": str((inspected.get("State") or {}).get("Status") or "running"),
                             "source": "docker_live",
+                            "managed_by_phonecluster": managed_by_pc,
                             "no_new_privileges": has_nnp,
                             "memory_bytes": mem_lim,
                             "pids_limit": pids_lim,
@@ -1791,8 +1806,6 @@ class ServiceSupervisor:
                     continue
 
         # Also audit managed `tier3_docker` services recorded in supervisor state if not live-inspected
-        with self._lock:
-            svcs_copy = list(self._services.values())
         for svc in svcs_copy:
             if svc.adapter != "tier3_docker":
                 continue
@@ -1817,6 +1830,7 @@ class ServiceSupervisor:
                     "status": svc.status,
                     "service": svc.name,
                     "source": "manifest",
+                    "managed_by_phonecluster": True,
                     "no_new_privileges": has_nnp,
                     "memory_bytes": mem_mb * 1024 * 1024,
                     "pids_limit": pids_lim,
@@ -1828,10 +1842,15 @@ class ServiceSupervisor:
             )
 
         flagged = [f for f in findings if f["issues"]]
+        managed_flagged = [f for f in flagged if f.get("managed_by_phonecluster", True)]
+        external = [f for f in findings if not f.get("managed_by_phonecluster", True)]
         return {
             "node_id": self.worker_state.node_id,
             "containers_checked": len(findings),
             "flagged_count": len(flagged),
+            "managed_flagged_count": len(managed_flagged),
+            "external_count": len(external),
+            "external_containers": [f["name"] for f in external],
             "containers": findings,
         }
 
@@ -2122,7 +2141,17 @@ class ServiceSupervisor:
                 proxy.stop()
             return _fail(err)
 
-        cmd: list[str] = [dk, "run", "-d", "--name", cname, "--restart", "unless-stopped"]
+        cmd: list[str] = [
+            dk,
+            "run",
+            "-d",
+            "--name",
+            cname,
+            "--restart",
+            "unless-stopped",
+            "--label",
+            "phonecluster.managed=true",
+        ]
         if svc.bootstrap_pending:
             cmd.extend(["--label", f"org.phonecluster.deployment={svc.manifest['_deployment_id']}"])
         if adapter_cfg.get("no_new_privileges", True):

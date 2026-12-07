@@ -1,6 +1,22 @@
-# Complete Setup Guide (Android 7+ — No Root Required)
+# Complete Setup Guide (Android 7+, Ubuntu Touch & Linux)
 
-This guide takes you from spare Android phones to a working cluster in **~15 minutes** at **€0 upfront** over your existing 5 GHz Wi-Fi.
+## 0. Recommended: Unified One-Command Onboarding (`pc onboard`)
+
+For new Android or Ubuntu Touch phones, **run everything straight from your Master** — no typing long URLs on tiny phone screens:
+
+1. Walk through the 1-page **[Android Pre-Flight Checklist](ANDROID_PREFLIGHT.md)** (or the full **[Android Beginner Guide](ANDROID_BEGINNER_GUIDE.md)** if you are unlocking/rooting/flashing a phone for the first time, plus **[Tested Hardware Playbook](DEVICES.md)** for device-specific notes).
+2. Plug the phone into your Master over USB and run:
+   ```bash
+   pc onboard usb --dry-run                 # Preview full 8-stage plan
+   pc onboard usb --verify-reboot           # Onboard + 5-layer hands-free reboot verification
+   pc onboard dual --wifi-host 192.168.1.50 # Dual-Plane (USB control + 5 GHz Wi-Fi data)
+   pc onboard --repair usb1                 # Resume/fix an interrupted onboarding
+   pc onboard --upgrade-tier2 usb1          # Upgrade rooted Termux phone to Debian 13 ARM64 chroot
+   pc node remove usb1 --purge-udev         # Cleanly remove a node & clean up udev rules
+   ```
+   *(Or run the thin wrapper `./scripts/onboard_device.sh usb --verify-reboot`.)*
+
+If you prefer the manual Wi-Fi / legacy step-by-step setup (e.g., no USB cable available), follow Sections 1–5 below.
 
 ---
 
@@ -103,7 +119,7 @@ Open `http://<master-phone-ip>:8080` in any browser on your Wi-Fi! Paste your to
 PhoneCluster stays **completely silent on Wi-Fi** by default so strangers cannot discover or join your cluster. To add another Android phone safely:
 
 1. **On your Master phone:** Open a temporary 2-minute Pairing Window:
-   - In the Web Control Center → **5. Phones, Safety & Doctor** → click **Open Pairing Window (2 min)**, OR run `pc pair` in terminal.
+   - In the Web Control Center → **6. Phones, Safety & Doctor** → click **Open Pairing Window (2 min)**, OR run `pc pair` in terminal.
    - Note the **6-digit PIN** (e.g. `482-917`) and **Master Fingerprint** (`A4F2-91C8`).
 2. **On the new phone (Termux):** Run the one-line installer (or `pc join` if already installed):
    ```bash

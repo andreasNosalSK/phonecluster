@@ -9,6 +9,7 @@ import shutil
 import socket
 import stat
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,7 @@ class CheckResult:
     """Single diagnostic check result with actionable remediation hint."""
 
     name: str
-    status: str  # "ok", "warn", "fail"
+    status: str  # "ok", "info", "warn", "fail"
     detail: str
     fix_hint: str = ""
 
@@ -733,9 +734,14 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                         )
                     )
 
-                # IPv4 + IPv6 nftables isolation check (+ air-gapped NTP warning)
+                # IPv4 + IPv6 nftables isolation check (+ air-gapped NTP warning + non-root info)
                 iso_a = usb_sec["isolation"]
                 if rndis_cfg_nodes:
+                    iso_config_present = bool(
+                        iso_a.get("config_present")
+                        if "config_present" in iso_a
+                        else Path("/etc/phonecluster/usb_isolation.nft").is_file()
+                    )
                     if iso_a.get("active") and iso_a.get("ipv6_blocked"):
                         if usb_sec.get("airgapped_l3_without_ntp"):
                             checks.append(
@@ -755,6 +761,14 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                                     f"{iso_a['backend']} table '{iso_a['table']}' active (IPv6 blocked, Master :8080/:22 & lateral phone traffic isolated)",
                                 )
                             )
+                    elif iso_a.get("permission_denied") and iso_config_present:
+                        checks.append(
+                            CheckResult(
+                                "USB IPv4/IPv6 Isolation",
+                                "info",
+                                "USB isolation config present; root required to inspect live nftables (verify with: sudo nft list table inet phonecluster_usb)",
+                            )
+                        )
                     else:
                         checks.append(
                             CheckResult(
@@ -781,7 +795,8 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                             "USBGuard BadUSB Policy",
                             "warn",
                             "USBGuard is not active or missing top-priority HID (03:*:*) / Mass-Storage (08:*:*) BadUSB reject rules",
-                            "Generate & test safely: `pc usb-hub usbguard generate --dry-run` then `sudo pc usb-hub usbguard generate --apply --test-seconds 60`.",
+                            "Generate & test safely: `pc usb-hub usbguard generate --dry-run` then `sudo pc usb-hub usbguard generate --apply --test-seconds 60`. "
+                            "Enroll all phones and pass `pc usb-hub verify-reboot <node>` before disabling ADB or applying USBGuard (always test USBGuard with `--test-seconds 60`).",
                         )
                     )
 
@@ -802,7 +817,8 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                             "USB Mode-Aware ADB Posture",
                             "warn",
                             f"Layer-3 /30 node(s) still expose ADB (ff:42:01): {', '.join(usb_sec['l3_with_adb_enabled'])}",
-                            "Disable USB debugging in production on Layer-3 phones (deploy persistent /30 reconciler via `pc usb-hub persist-phone <node>` first).",
+                            "Disable USB debugging in production on Layer-3 phones (deploy persistent /30 reconciler via `pc usb-hub persist-phone <node>` first). "
+                            "Enroll all phones and pass `pc usb-hub verify-reboot <node>` before disabling ADB or applying USBGuard (always test USBGuard with `--test-seconds 60`).",
                         )
                     )
                 elif adb_cfg_nodes:
@@ -1007,14 +1023,18 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                     )
                 )
 
-        # Battery swelling, PMIC hazard, low RAM, discharging power, and thermal safety check across online phones
+        # Battery swelling, PMIC hazard, low RAM, discharging power, thermal safety, clock skew, and tier mismatch
         high_bat_nodes: list[str] = []
         low_bat_nodes: list[str] = []
         low_ram_nodes: list[str] = []
         hazard_bat_nodes: list[str] = []
         hot_nodes: list[str] = []
+        skew_nodes: list[str] = []
+        tier_mismatch_nodes: list[str] = []
+        now_ts = time.time()
         for s in online:
             h = s.health if isinstance(s.health, dict) else {}
+            node_has_battery = h.get("has_battery", True) is not False
             pct_raw = h.get("battery_pct")
             pct_val: float | None = None
             if pct_raw is not None and not isinstance(pct_raw, bool):
@@ -1035,17 +1055,57 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                         temp_val = tf
                 except (TypeError, ValueError, OverflowError):
                     temp_val = None
-            if is_battery_health_hazardous(b_health):
-                hazard_bat_nodes.append(f"{s.node.id} ({b_health})")
-            if pct_val is not None and pct_val >= cfg.safety.battery_high_pct and st in {"CHARGING", "FULL"}:
-                high_bat_nodes.append(f"{s.node.id} ({int(pct_val)}% {st})")
-            if pct_val is not None and pct_val <= cfg.safety.battery_low_pct and st in {"DISCHARGING", "NOT_CHARGING"}:
-                low_bat_nodes.append(f"{s.node.id} ({int(pct_val)}% {st})")
+            if node_has_battery:
+                if is_battery_health_hazardous(b_health):
+                    hazard_bat_nodes.append(f"{s.node.id} ({b_health})")
+                if pct_val is not None and pct_val >= cfg.safety.battery_high_pct and st in {"CHARGING", "FULL"}:
+                    high_bat_nodes.append(f"{s.node.id} ({int(pct_val)}% {st})")
+                if pct_val is not None and pct_val <= cfg.safety.battery_low_pct and st in {"DISCHARGING", "NOT_CHARGING"}:
+                    low_bat_nodes.append(f"{s.node.id} ({int(pct_val)}% {st})")
             if h.get("low_ram"):
                 avail_mb = h.get("mem_available_mb")
                 low_ram_nodes.append(f"{s.node.id} ({avail_mb}MB free)")
-            if h.get("overheated") or (temp_val is not None and temp_val >= cfg.safety.max_temp_c):
+            node_block_temp = float(s.node.effective_thermal_policy(cfg.safety)["block_temp_c"])
+            if h.get("overheated") or (temp_val is not None and temp_val >= node_block_temp):
                 hot_nodes.append(f"{s.node.id} ({temp_val if temp_val is not None else temp_raw}C)")
+            raw_ts = h.get("timestamp")
+            if raw_ts is not None and not isinstance(raw_ts, bool):
+                try:
+                    worker_ts = float(raw_ts)
+                    if math.isfinite(worker_ts):
+                        skew = worker_ts - now_ts
+                        if abs(skew) > 30.0:
+                            sign = "+" if skew >= 0 else "-"
+                            skew_nodes.append(f"{s.node.id} ({sign}{int(round(abs(skew)))}s)")
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            rt_env = str(h.get("runtime_env") or "").strip().lower()
+            node_os_env = str(h.get("os_env") or "").strip().lower()
+            chroot_ok = bool(h.get("chroot_installed", False))
+            if s.node.tier == 2 and (rt_env == "termux" or node_os_env == "termux") and not chroot_ok:
+                tier_mismatch_nodes.append(s.node.id)
+
+        if skew_nodes:
+            checks.append(
+                CheckResult(
+                    "Cluster Clock Skew",
+                    "warn",
+                    f"Clock skew > 30s detected on: {', '.join(skew_nodes)} (can break pinned TLS & ±300s HMAC signatures)",
+                    "Sync NTP on affected nodes; for air-gapped USB phones run `sudo pc usb-hub isolate --apply --allow-ntp`.",
+                )
+            )
+
+        if tier_mismatch_nodes:
+            first_tm = tier_mismatch_nodes[0]
+            checks.append(
+                CheckResult(
+                    "Tier vs. Runtime Mismatch",
+                    "warn",
+                    f"Configured as Tier 2 but running Termux without an installed Debian chroot: {', '.join(tier_mismatch_nodes)} "
+                    "(rooted Termux is still a Tier 1 runtime until Debian chroot is installed)",
+                    f"Install Debian chroot with `pc onboard --upgrade-tier2 {first_tm}` or lower its tier to `1`.",
+                )
+            )
 
         if low_ram_nodes:
             checks.append(
@@ -1091,7 +1151,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                 CheckResult(
                     "Thermal Safety",
                     "ok",
-                    f"All online nodes below {cfg.safety.max_temp_c:.1f}C limit",
+                    f"All online nodes within their thermal limits (cluster default {cfg.safety.max_temp_c:.1f}C)",
                 )
             )
 
@@ -1113,42 +1173,65 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                 )
             )
 
-        # Container security hardening audit (flags running containers lacking no-new-privileges/memory/PIDs caps)
+        # Container security hardening audit (warns only on PhoneCluster-managed containers;
+        # reports external host containers as informational only)
         try:
-            c_audit = ctrl.apps.audit_containers()
+            try:
+                c_audit = ctrl.apps.audit_containers(config_path=resolved_cfg)
+            except TypeError:
+                c_audit = ctrl.apps.audit_containers()
             if c_audit.get("containers_checked", 0) > 0:
-                if c_audit.get("flagged_count", 0) > 0:
-                    bad_c = [
-                        f"{r['node_id']}:{c['container']} ({', '.join(c['issues'])})"
-                        for r in (c_audit.get("nodes") or [])
-                        for c in (r.get("containers") or [])
-                        if c.get("issues")
-                    ]
+                managed_checked = 0
+                bad_managed: list[str] = []
+                external_list: list[str] = []
+                for r in (c_audit.get("nodes") or []):
+                    nid = str(r.get("node_id") or "")
+                    for c in (r.get("containers") or []):
+                        if not isinstance(c, dict):
+                            continue
+                        cname = str(c.get("container") or c.get("name") or "")
+                        is_managed = bool(c.get("managed_by_phonecluster", True))
+                        if is_managed:
+                            managed_checked += 1
+                            if c.get("issues"):
+                                bad_managed.append(f"{nid}:{cname} ({', '.join(c['issues'])})")
+                        else:
+                            external_list.append(f"{nid}:{cname}" if nid else cname)
+                if bad_managed:
                     checks.append(
                         CheckResult(
                             "Container Security Hardening",
                             "warn",
-                            f"{c_audit['flagged_count']} container(s) missing hardening limits: {'; '.join(bad_c[:6])}",
+                            f"{len(bad_managed)} container(s) missing hardening limits: {'; '.join(bad_managed[:6])}",
                             "Redeploy affected apps with `no_new_privileges: true`, memory cap, and `pids_limit` (`pc apps audit`).",
                         )
                     )
-                else:
+                elif managed_checked > 0:
                     checks.append(
                         CheckResult(
                             "Container Security Hardening",
                             "ok",
-                            f"All {c_audit['containers_checked']} audited Tier 3 container(s) enforce no-new-privileges, memory, and PIDs caps.",
+                            f"All {managed_checked} audited Tier 3 container(s) enforce no-new-privileges, memory, and PIDs caps.",
+                        )
+                    )
+                if external_list:
+                    checks.append(
+                        CheckResult(
+                            "External Host Containers",
+                            "info",
+                            f"{len(external_list)} external host Docker container(s) detected (not managed by PhoneCluster): {', '.join(external_list[:8])}",
                         )
                     )
         except Exception:
             pass
 
     ok_n = sum(1 for c in checks if c.status == "ok")
+    info_n = sum(1 for c in checks if c.status == "info")
     warn_n = sum(1 for c in checks if c.status == "warn")
     fail_n = sum(1 for c in checks if c.status == "fail")
     overall = "fail" if fail_n else ("warn" if warn_n else "ok")
     return {
         "overall": overall,
-        "summary": {"ok": ok_n, "warn": warn_n, "fail": fail_n},
+        "summary": {"ok": ok_n, "info": info_n, "warn": warn_n, "fail": fail_n},
         "checks": [c.to_dict() for c in checks],
     }

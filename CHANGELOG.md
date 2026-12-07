@@ -1,36 +1,30 @@
 # Changelog
 
 All notable changes to PhoneCluster are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning (`vMAJOR.MINOR.PATCH`).
 
-## [1.0.0-rc] — v1.0 Master Upgrade (`swarm/v1-master-upgrade`)
+## [Unreleased]
 
 ### Added
-- **Wave 0.5 (Upstream Drift & Source Allowlists):**
-  - Report-only upstream pin update checker (`pc apps check-updates`, `phonecluster/pin_updates.py`).
-  - Per-port source IP/CIDR allowlists (`allow_from`, `phonecluster/allowfrom.py`) with IPv4-mapped IPv6 (`::ffff:`) canonicalization across Tier 3 Docker and Master Ingress.
-- **Wave 1 (Daily-Driver Observability & Phone-Native Hardware Powers):**
-  - Merged time-sorted cluster log stream (`pc logs --all --follow`, `/api/logs/{recent,stream}`) with bounded RAM ring buffer, secret redaction, max-4 SSE client cap, and instant shutdown exit (`phonecluster/log_stream.py`).
-  - Live cluster wattage, rolling Wh/day, and estimated monthly energy cost (`pc power`, `/api/power`) reusing `battery_guard.extract_battery_details()` + LAN-SSRF-validated Shelly/Tasmota/HA smart-plug support (`phonecluster/power.py`).
-  - Zero-config SSH & Tier 2 chroot helper (`pc ssh --write-ssh-config`, `--via-master`, `--chroot`) with strict injection validation (`phonecluster/ssh_helper.py`).
-  - Wear-capped hardware benchmark & thermal soak suite (`pc bench`, `phonecluster/bench.py`).
-  - Backup integrity verifier (SHA-256, tar traversal guard, SQLite `PRAGMA integrity_check`, `PCENC1` decryption) and zero-secret-in-argv `rclone`/`sftp` off-site sync (`pc backup verify|sync`, `phonecluster/backup_verify.py`).
-  - Built-in UPS blackout shedding + worker autonomous low-battery guard (`pc ups`, `phonecluster/ups_guard.py`).
-  - Master-driven smart-plug / `uhubctl` 45–60% battery hysteresis (`pc charge-loop`, `phonecluster/charge_loop.py`) with `UsbFreezeWatchdog` off-guard and `SO_PEERCRED` socket actions.
-  - Anti-flap cellular emergency WAN failover with metered data cap & auto-update deferral (`pc wan-failover`, `phonecluster/wan_failover.py`).
-  - Opt-in phone sensor bridges (POSIX camera/OLED HUD + stdlib IMU bridge in `scripts/sensors/`, `phonecluster/phone_sensors.py`) and lock-aware ADB RNDIS recovery hook (`phonecluster/adb_rndis_hook.py`).
-- **Wave 2 (Cluster Resilience, Friendly HTTPS/Forward-Auth/PWA & Multi-Platform Tiers):**
-  - Encrypted `secret://<name>` vault (`pc secrets`, `phonecluster/secrets_store.py`) with Snap-safe bare `-e KEY` + subprocess `env=` injection, Tier 2 tmpfs ephemeral secrets, reboot `needs_secret_hydration` reconciliation, and Tier 3 container recreation on rotation.
-  - Coolest-node thermal-aware cluster cron (`pc cron`, `phonecluster/cluster_cron.py`) enforcing CLI-only arbitrary commands and Web UI built-in maintenance jobs only.
-  - Passive Warm Standby Master (`pc master standby|promote`, `phonecluster/master_standby.py`) with `0600` pre-shared key, HMAC-before-replace atomic sync, and `--switch-to-wifi` promotion.
-  - Stack `depends_on_health` topological ordering and `anti_affinity` placement (`phonecluster/scheduling_rules.py`) preserving two-step recoverable app moves.
-  - Offline local failure-injection harness (`pc chaos`, `phonecluster/chaos.py`).
-  - SNI-DoS-safe friendly HTTPS hostname routing on reserved unprivileged port `9443` (`phonecluster/ingress_hostname.py`), isolated host-only `__Host-pc_app_auth` forward-auth cookies with streaming & WebSocket `101` passthrough (`phonecluster/forward_auth.py`), and 100% offline LAN mobile PWA assets with network-only API Service Worker (`phonecluster/pwa_assets.py`).
-  - Mixed `arm64`/`amd64` platform detection (`phonecluster/platform_detect.py`), Android 16 AVF Tier `2b` setup (`scripts/08_android16_avf_setup.sh`), and strict POSIX `#!/bin/sh` postmarketOS/Nura OpenRC Tier `3p` setup (`scripts/09_postmarketos_node_setup.sh`).
-- **Wave 3 (25 Zero-Overlap Lightweight ARM64 Profiles — 101 Total):**
-  - Infra/Auth/Maker (12): `unbound-dns` (`5335/tcp+udp`), `victoria-metrics`, `restic-rest-server`, `pocketbase`, `homepage-portal` (+ `phonecluster/homepage_sync.py`), `pocket-id` (v2), `tinyauth` (v5), `woodpecker-agent`, `esphome-builder`, `openscad-render-farm`, `it-tools`, `netalertx` (Tier 2 opt-in).
-  - Homelab/Knowledge/Productivity (13): `searxng`, `vikunja`, `kavita`, `radicale`, `miniflux`, `actual-budget`, `mealie`, `audiobookshelf`, `obsidian-livesync` (+ `scripts/apps/obsidian_livesync_init.sh`), `nocodb`, `changedetection`, `pairdrop`, `excalidraw`.
+- **Unified One-Command Device Onboarding (`pc onboard` & `scripts/onboard_device.sh`):** 8-stage Master-driven pipeline supporting `usb`, `wifi`, and `dual` modes, automatic ADB diagnostics (`unauthorized`, `offline`, `no permissions`), root-aware branching (unrooted -> Zero-Root ADB Peer Mesh Tier 1; rooted -> Layer-3 `/30` RNDIS + Magisk boot script + `vr-25/acc`), Android pre-flight checklist + automated Phantom Process Killer / Doze / captive-portal hardening, locally cached SHA-256-verified Termux APK matching (`v0.118.x` & `v0.119+` `apt-android-7`), key-only SSH, Dual-Plane both-Master-IP allowlist guardrail, `--repair <node>`, and `--upgrade-tier2 <node>`.
+- **Clean Lifecycle Removal (`pc node remove <node> [--purge-udev] [--dry-run]`):** Audits `config/apps_state.json` before removing a node and optionally removes its `75-phonecluster-usb.rules` stanza and `phonecluster-usb@pcusb*.service` unit.
+- **Safe ADB Root & MediaTek `vr-25/acc` Automation (`phonecluster/android_helpers.py`):** Stdin-streamed `adb_run_root()`, `cp`+`chown`+`chmod`+`restorecon` file installation, hardened Magisk `99-phonecluster-usb.sh` (`/system/bin/ip`, `/system/bin/svc`, `pref 5000`, scoped `/16` routing, `--now` immediate apply), and non-destructive MediaTek polarity + sysfs switch `vr-25/acc` configurator (`capacity=(5 50 55 60 false false)`, `mcv=3900`, `mcc=500`).
+- **Automated 5-Layer Hands-Free Reboot Verifier & ADB Lockdown Interlock (`pc usb-hub verify-reboot <node>` & `pc usb-hub disable-adb <node>`):** Verifies USB gadget re-enumeration, Master `pcusb*` bringup, phone USB persistence, pinned-TLS telemetry, and `vr-25/acc` survival across a real reboot, recording `last_reboot_verified_at` before permitting ADB disable.
+- **Dashboard Automatic Config Reload & Hardware Badges:** mtime/revision `ConfigAutoReloader` picks up external CLI config changes automatically; Nodes view surfaces **Battery-less SBC** and **Tier vs. Runtime Mismatch** badges cleanly via `textContent`.
+- **v1.0 Master Upgrade — Ops CLI & Phone-Native Powers:**
+  - Merged cluster log stream (`pc logs --all --follow`, `/api/logs/{recent,stream}`), live cluster wattage & energy cost (`pc power`, `/api/power`), SSH config generator (`pc ssh --write-ssh-config`, `--via-master`, `--chroot`), wear-capped benchmark suite (`pc bench`), and backup integrity verifier + off-site sync (`pc backup verify|sync`).
+  - Built-in UPS blackout shedding (`pc ups`), Master-driven 45–60% battery hysteresis (`pc charge-loop`), anti-flap cellular emergency WAN failover (`pc wan-failover`), opt-in phone sensor bridges (`scripts/sensors/`, `phonecluster/phone_sensors.py`), and lock-aware ADB RNDIS recovery hook (`phonecluster/adb_rndis_hook.py`).
+- **v1.0 Master Upgrade — Resilience, Friendly HTTPS/PWA & Multi-Platform Tiers:**
+  - Encrypted `secret://<name>` vault (`pc secrets`), coolest-node thermal-aware cluster cron (`pc cron`), Passive Warm Standby Master (`pc master standby|promote`), stack `depends_on_health` + `anti_affinity` scheduling, and offline failure-injection harness (`pc chaos`).
+  - SNI-DoS-safe friendly HTTPS hostname routing on port `9443` (`phonecluster/ingress_hostname.py`), isolated host-only `__Host-pc_app_auth` forward-auth cookies with WebSocket `101` passthrough (`phonecluster/forward_auth.py`), and offline LAN mobile PWA assets (`phonecluster/pwa_assets.py`).
+  - Upstream pin drift checker (`pc apps check-updates`), per-port source allowlists (`allow_from`), mixed `arm64`/`amd64` platform detection (`phonecluster/platform_detect.py`), Android 16 AVF Tier `2b` (`scripts/08_android16_avf_setup.sh`), and postmarketOS OpenRC Tier `3p` (`scripts/09_postmarketos_node_setup.sh`).
+- **101 Zero-Overlap Lightweight ARM64 App Profiles:** Added 25 profiles across infra/auth/maker (`unbound-dns`, `victoria-metrics`, `restic-rest-server`, `pocketbase`, `homepage-portal`, `pocket-id`, `tinyauth`, `woodpecker-agent`, `esphome-builder`, `openscad-render-farm`, `it-tools`, `netalertx`) and homelab/knowledge/productivity (`searxng`, `vikunja`, `kavita`, `radicale`, `miniflux`, `actual-budget`, `mealie`, `audiobookshelf`, `obsidian-livesync`, `nocodb`, `changedetection`, `pairdrop`, `excalidraw`).
+- **Complete Beginner & Hardware Documentation:** Added `docs/ANDROID_BEGINNER_GUIDE.md`, `docs/ANDROID_PREFLIGHT.md`, `docs/DEVICES.md`, `CONTRIBUTING.md`, and `CHANGELOG.md`, and simplified `README.md` with top-level one-command ADB installs for Raspberry Pi, Linux, and Windows.
 
 ### Fixed
-- Exposed `IngressManager.ca_dir` property backed by `_ca_dir` for Dashboard CA status/Caddyfile endpoints.
-- Added clean half-close drain on HTTP `400`/`431` responses in hostname proxy to avoid TCP `RST` on oversized headers.
-- Added `RuntimeError` guard around Tier 2 tmpfs secret cleanup on environments without a tmpfs `$XDG_RUNTIME_DIR`.
+- **Android/Termux `os.getloadavg()` Crash:** `read_load_average()` catches `(OSError, AttributeError)` and falls back to `/proc/loadavg`.
+- **Battery-Less SBC Masters (Pi 5 / Orange Pi Zero 3):** Added `has_battery` detection, unified `65/60/70 °C` SBC thermal override, SBC-aware Dashboard Peak Thermal KPI, and suppression of misleading Li-Po warnings on battery-less nodes.
+- **Pi 5 `pcusb*` Auto-Bringup on Reboot/Replug:** `75-phonecluster-usb.rules` emits both `ACTION=="add"` and `ACTION=="move"` with `--no-block start`, and `pin-udev --apply` reloads `systemctl daemon-reload` -> `udevadm control --reload-rules` -> `udevadm trigger --subsystem-match=net`.
+- **`pc sync` Reliability:** Local Master syncs/restarts directly without self-SSH; excludes `logs/`, `.git/`, `.phonecluster/`, `config/`, and `__pycache__/`; passes GNU tar `--warning=no-timestamp`; removes hardcoded `phablet:22` defaults for Android/Termux.
+- **`pc doctor` & `pc apps audit` Signal Quality:** Distinguishes non-root `nftables` permission errors when `/etc/phonecluster/usb_isolation.nft` exists, separates unmanaged external host Docker containers from PhoneCluster-managed containers, flags worker clock skew (`> 30s`), flags Tier 2 vs. Termux runtime mismatches, and adds ADB/USBGuard safety guidance.
+- **CLI, Ingress & Installer Polish:** Added `--node`/`--target` aliases, `--apply` on `pc tls require on`, host role banner + `OVERWRITE MASTER` guard in `install.sh`, `IngressManager.ca_dir` property, clean HTTP `400`/`431` half-close drain in hostname proxy, and `RuntimeError` guard around Tier 2 tmpfs secret cleanup.

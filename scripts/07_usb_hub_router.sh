@@ -361,19 +361,29 @@ PY
     run_cmd ip addr add "${PHONE_IP}/30" dev "${PHONE_IFACE}"
     run_cmd ip link set "${PHONE_IFACE}" up
     if [[ "${DUAL_PLANE}" -eq 1 ]]; then
-      # Dual-Plane Split: keep Wi-Fi (wlan0) default gateway & LAN routes completely intact,
-      # use loose rp_filter=2 for dual-homed USB+Wi-Fi, and scope USB strictly to ${CLUSTER_CIDR}
+      # Dual-Plane Split: strictly scope USB (${PHONE_IFACE}) to ${CLUSTER_CIDR} ONLY.
+      # NEVER add or replace a default (0.0.0.0/0) route on rndis0/usb0/ncm0, and strip any
+      # stale DHCP/netd default route bound to ${PHONE_IFACE} so wlan0 stays the default gateway.
       run_cmd_best_effort sysctl -w "net.ipv4.conf.all.rp_filter=2" "net.ipv4.conf.${PHONE_IFACE}.rp_filter=2"
-      run_cmd ip route replace "${CLUSTER_CIDR}" via "${HOST_IP}" dev "${PHONE_IFACE}" metric 200
+      run_cmd_best_effort ip route del default dev "${PHONE_IFACE}"
+      run_cmd ip route replace "${CLUSTER_CIDR}" via "${HOST_IP}" dev "${PHONE_IFACE}" src "${PHONE_IP}" metric 200
+      if [[ -d /data/adb || -x /system/bin/svc ]]; then
+        run_cmd_best_effort ip rule del to "${CLUSTER_CIDR}"
+        run_cmd_best_effort ip rule add to "${CLUSTER_CIDR}" lookup main pref 5000
+      fi
       WIFI_IP="$(ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^wl/ {sub(/\/.*/, "", $4); print $4; exit}' || true)"
       echo "Ready (Dual-Plane Split)!"
-      echo "  USB Control Plane : ${PHONE_IP}/30 on ${PHONE_IFACE} (scoped route ${CLUSTER_CIDR} via ${HOST_IP})"
-      echo "  Wi-Fi Data Plane  : ${WIFI_IP:-<not connected yet>} (default gateway untouched)"
+      echo "  USB Control Plane : ${PHONE_IP}/30 on ${PHONE_IFACE} (strictly scoped route ${CLUSTER_CIDR} via ${HOST_IP} src ${PHONE_IP})"
+      echo "  Wi-Fi Data Plane  : ${WIFI_IP:-<not connected yet>} (wlan0 0.0.0.0/0 default gateway preserved)"
       if [[ -n "${WIFI_IP}" ]]; then
         echo "  Register on Master: pc transport set-node usb${IDX} --usb-host ${PHONE_IP} --wifi-host ${WIFI_IP}"
       fi
     else
-      run_cmd ip route replace "${CLUSTER_CIDR}" via "${HOST_IP}" dev "${PHONE_IFACE}"
+      run_cmd ip route replace "${CLUSTER_CIDR}" via "${HOST_IP}" dev "${PHONE_IFACE}" src "${PHONE_IP}"
+      if [[ -d /data/adb || -x /system/bin/svc ]]; then
+        run_cmd_best_effort ip rule del to "${CLUSTER_CIDR}"
+        run_cmd_best_effort ip rule add to "${CLUSTER_CIDR}" lookup main pref 5000
+      fi
       echo "Ready! This phone is ${PHONE_IP} and can reach Master (${HOST_IP}) and all sibling USB phones (${CLUSTER_CIDR}) with Wi-Fi OFF."
     fi
 
@@ -382,9 +392,11 @@ PY
       [[ -d "/data/adb/service.d" ]] && RECON_PATH="/data/local/phonecluster-usb-phone-reconcile.sh"
       ROUTE_METRIC=""
       RP_VAL="1"
+      STRIP_USB_DEFAULT=""
       if [[ "${DUAL_PLANE}" -eq 1 ]]; then
         ROUTE_METRIC=" metric 200"
         RP_VAL="2"
+        STRIP_USB_DEFAULT='      ip route del default dev "${c}" 2>/dev/null || true'
       fi
       RECON_BODY="#!/bin/sh
 set -eu
@@ -401,7 +413,8 @@ apply_once() {
         ip link set \"\${c}\" up 2>/dev/null || true
       fi
       sysctl -w \"net.ipv4.conf.\${c}.rp_filter=${RP_VAL}\" >/dev/null 2>&1 || true
-      ip route replace \"\${CLUSTER_CIDR}\" via \"\${HOST_IP}\" dev \"\${c}\"${ROUTE_METRIC} 2>/dev/null || true
+${STRIP_USB_DEFAULT}
+      ip route replace \"\${CLUSTER_CIDR}\" via \"\${HOST_IP}\" dev \"\${c}\" src \"\${PHONE_IP}\"${ROUTE_METRIC} 2>/dev/null || true
       break
     fi
   done
@@ -419,7 +432,56 @@ fi
         printf '%s' "${RECON_BODY}" > "${RECON_PATH}"
         chmod 0755 "${RECON_PATH}"
         if [[ -d "/data/adb/service.d" ]]; then
-          printf '#!/system/bin/sh\nsleep 15\nnohup sh %s --watch >/dev/null 2>&1 &\n' "${RECON_PATH}" > /data/adb/service.d/99-phonecluster-usb.sh
+          MAGISK_STRIP_DEFAULT=""
+          if [[ "${DUAL_PLANE}" -eq 1 ]]; then
+            MAGISK_STRIP_DEFAULT="  /system/bin/ip route del default dev rndis0 2>/dev/null || true"
+          fi
+          cat > /data/adb/service.d/99-phonecluster-usb.sh <<MAGISK_EOF
+#!/system/bin/sh
+# /data/adb/service.d/99-phonecluster-usb.sh
+export PATH=/system/bin:/system/xbin:/vendor/bin:\$PATH
+LOG_FILE="/data/local/tmp/pc-usb-boot.log"
+log_step() {
+  ts="\$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || echo 'boot')"
+  printf '%s [pc-usb] %s\n' "\$ts" "\$1" >> "\$LOG_FILE" 2>/dev/null || true
+}
+apply_usb_net() {
+  if [ ! -d /sys/class/net/rndis0 ]; then
+    /system/bin/svc usb setFunctions rndis >> "\$LOG_FILE" 2>&1 || true
+    tries=0
+    while [ ! -d /sys/class/net/rndis0 ] && [ "\$tries" -lt 15 ]; do
+      sleep 1
+      tries=\$((tries + 1))
+    done
+  fi
+  [ -d /sys/class/net/rndis0 ] || return 1
+  /system/bin/ip addr flush dev rndis0 2>/dev/null || true
+  /system/bin/ip addr add ${PHONE_IP}/30 dev rndis0 2>/dev/null || true
+  /system/bin/ip link set rndis0 up 2>/dev/null || true
+  sysctl -w net.ipv4.conf.rndis0.rp_filter=${RP_VAL} >/dev/null 2>&1 || true
+${MAGISK_STRIP_DEFAULT}
+  /system/bin/ip route replace ${CLUSTER_CIDR} via ${HOST_IP} dev rndis0 src ${PHONE_IP}${ROUTE_METRIC} 2>/dev/null || true
+  /system/bin/ip rule del to ${CLUSTER_CIDR} 2>/dev/null || true
+  /system/bin/ip rule add to ${CLUSTER_CIDR} lookup main pref 5000 2>/dev/null || true
+  log_step "Configured rndis0=${PHONE_IP}/30 route=${CLUSTER_CIDR} via ${HOST_IP}${ROUTE_METRIC} (pref 5000, rp_filter=${RP_VAL})"
+}
+if [ "\${1:-}" = "--now" ]; then
+  apply_usb_net
+  exit \$?
+fi
+(
+  log_step "Boot script started; waiting for sys.boot_completed=1"
+  w=0
+  while [ "\$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "\$w" -lt 120 ]; do
+    sleep 2
+    w=\$((w + 2))
+  done
+  sleep 10
+  apply_usb_net || true
+  sleep 20
+  apply_usb_net || true
+) >/dev/null 2>&1 &
+MAGISK_EOF
           chmod 0755 /data/adb/service.d/99-phonecluster-usb.sh
           echo "Installed Tier 2 Magisk boot reconciler: /data/adb/service.d/99-phonecluster-usb.sh"
         elif [[ -d "/etc/udev/rules.d" ]]; then

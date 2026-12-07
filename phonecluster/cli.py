@@ -37,6 +37,7 @@ from .config import (
     format_host_for_url,
     format_host_port,
     generate_auth_token,
+    is_loopback_or_unspecified_host,
     load_config,
     normalize_host,
     resolve_config_path,
@@ -48,7 +49,7 @@ from .config import (
     validate_thermal_policy,
 )
 from .dashboard import serve_dashboard
-from .discovery import discover_lan_nodes
+from .discovery import detect_local_ip, discover_lan_nodes
 from .doctor import run_doctor
 from .gateway import GatewayManager, _rndis_master_host_for_node
 from .ingress import IngressManager
@@ -292,6 +293,7 @@ def _render_status_once(ctrl: MasterController, as_json: bool) -> None:
     print()
 
     rows: list[list[str]] = []
+    tier_mismatches: list[str] = []
     for n in summary["nodes"]:
         h = n["health"]
         tp_str = f"T{n.get('tier', 1)}:{n.get('pool', 'compute')}"
@@ -322,7 +324,15 @@ def _render_status_once(ctrl: MasterController, as_json: bool) -> None:
         cpu_str = f"{h.get('cpu_cores', '?')}c / {load_txt}"
         ram_str = f"{h.get('mem_available_mb', 0)}/{h.get('mem_total_mb', 0)} MB"
         bat = h.get("battery_pct")
-        bat_str = f"{bat}% {str(h.get('battery_status', ''))[:4]}" if bat is not None else "N/A"
+        if h.get("has_battery") is False:
+            bat_str = "SBC"
+        elif bat is not None:
+            bat_str = f"{bat}% {str(h.get('battery_status', ''))[:4]}"
+        else:
+            bat_str = "N/A"
+        rt_env = str(h.get("runtime_env") or h.get("os_env") or "").strip().lower()
+        if int(n.get("tier", 1) or 1) == 2 and rt_env == "termux" and not bool(h.get("chroot_installed", False)):
+            tier_mismatches.append(str(n["id"]))
         temp = h.get("temp_c")
         try:
             temp_f = float(temp) if temp is not None else None
@@ -363,6 +373,13 @@ def _render_status_once(ctrl: MasterController, as_json: bool) -> None:
             rows,
         )
     )
+    if tier_mismatches:
+        print(
+            f"\n[WARN] Tier vs. Runtime Mismatch on {', '.join(tier_mismatches)}: "
+            "configured as Tier 2 (T2:services) but running Termux without an installed Debian chroot.\n"
+            f"       Rooted Termux is still Tier 1 runtime until Debian chroot is installed. "
+            f"Fix: `pc onboard --upgrade-tier2 {tier_mismatches[0]}` or lower tier to 1."
+        )
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -1298,6 +1315,21 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         do_apply = bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+        if do_apply and not bool(getattr(args, "allow_adb", False)):
+            from .usb_hardening import check_adb_disable_interlock, node_usb_mode
+
+            for n in cfg.nodes:
+                if node_usb_mode(n) == "rndis":
+                    try:
+                        allowed, reason = check_adb_disable_interlock(
+                            n.id, force=bool(getattr(args, "force", False))
+                        )
+                    except ValueError as exc:
+                        print(f"Error: {exc}", file=sys.stderr)
+                        return 2
+                    if not allowed:
+                        print(f"Error: {reason}", file=sys.stderr)
+                        return 1
         test_secs = int(getattr(args, "test_seconds", 0) or 0)
         res = apply_usbguard_policy(pol, dry_run=not do_apply, test_seconds=test_secs)
         if args.json:
@@ -1385,6 +1417,110 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
             print(f"  Update Lock     : {'ACTIVE (deferred)' if st['update_lock_active'] else 'clear'}")
             print(f"  Recent Events   : {len(st['events'])}")
         return 0
+
+    if action == "verify-reboot":
+        from .usb_hardening import verify_node_reboot
+
+        node_id = str(getattr(args, "subaction", "") or getattr(args, "node", "") or "").strip()
+        if not node_id:
+            print("Error: `pc usb-hub verify-reboot <node_id>` requires a node ID.", file=sys.stderr)
+            return 2
+        timeout_val = float(getattr(args, "timeout", 120.0) or 120.0)
+        if not math.isfinite(timeout_val) or timeout_val < 5.0 or timeout_val > 600.0:
+            print(f"Error: --timeout must be between 5 and 600 seconds (got {timeout_val})", file=sys.stderr)
+            return 2
+        cfg_path = resolve_config_path(args.config).resolve()
+        cfg = load_config(cfg_path)
+        ctrl = MasterController(cfg)
+        try:
+            res = verify_node_reboot(ctrl, node_id, timeout_sec=timeout_val)
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        print(f"Reboot Verification for '{node_id}': {'PASS' if res.get('ok') else 'FAIL'} ({res.get('duration_sec', 0):.1f}s)")
+        rows = [
+            [
+                str(c.get("layer") or c.get("name") or "?"),
+                "PASS" if c.get("ok") else ("SKIP" if c.get("skipped") else "FAIL"),
+                str(c.get("detail") or ""),
+            ]
+            for c in (res.get("checks") or [])
+        ]
+        if rows:
+            print(_fmt_table(["LAYER", "STATUS", "DETAIL"], rows))
+        if res.get("last_reboot_verified_at"):
+            print(f"Recorded last_reboot_verified_at={res['last_reboot_verified_at']:.0f} (ADB lockdown interlock unlocked for '{node_id}').")
+        return 0 if res.get("ok") else 1
+
+    if action == "disable-adb":
+        from .android_helpers import adb_list_devices, adb_run_root
+        from .usb_hardening import check_adb_disable_interlock, node_usb_mode, node_usb_serial
+
+        node_id = str(getattr(args, "subaction", "") or getattr(args, "node", "") or "").strip()
+        if not node_id:
+            print("Error: `pc usb-hub disable-adb <node_id>` requires a node ID.", file=sys.stderr)
+            return 2
+        cfg_path = resolve_config_path(args.config).resolve()
+        cfg = load_config(cfg_path)
+        try:
+            node = cfg.get_node(node_id)
+        except KeyError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if node_usb_mode(node) != "rndis":
+            print(f"Error: '{node_id}' is not a Layer-3 USB (rndis) node; refusing to disable ADB.", file=sys.stderr)
+            return 2
+        try:
+            allowed, reason = check_adb_disable_interlock(node_id, force=bool(getattr(args, "force", False)))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if not allowed:
+            if args.json:
+                print(json.dumps({"ok": False, "node_id": node_id, "blocked_by_interlock": True, "error": reason}, indent=2))
+            else:
+                print(f"Error: {reason}", file=sys.stderr)
+            return 1
+        serial = node_usb_serial(node)
+        if not serial:
+            print(f"Error: Node '{node_id}' has no enrolled USB serial in cluster.json.", file=sys.stderr)
+            return 2
+        if getattr(args, "dry_run", False):
+            out = {"ok": True, "dry_run": True, "node_id": node_id, "serial": serial, "detail": "Would disable ADB via settings put global adb_enabled 0"}
+            print(json.dumps(out, indent=2) if args.json else f"[DRY-RUN] Would disable ADB on '{node_id}' ({serial}).")
+            return 0
+        ok = False
+        detail = ""
+        try:
+            proc = adb_run_root(serial, "/system/bin/svc usb setFunctions rndis\nsettings put global adb_enabled 0\n")
+            ok = proc.returncode == 0
+            detail = (proc.stdout or proc.stderr or "").strip()[:200]
+        except (subprocess.SubprocessError, OSError) as exc:
+            detail = str(exc)[:200]
+        if not ok:
+            # Disabling adb_enabled over ADB intentionally terminates adbd mid-transport.
+            # Confirm whether the device serial detached cleanly from `adb devices`.
+            try:
+                remaining = [
+                    d for d in adb_list_devices()
+                    if str(d.get("serial") or "") == serial and str(d.get("state") or "") == "device"
+                ]
+                if not remaining:
+                    ok = True
+                    detail = detail or "ADB detached cleanly after adb_enabled=0"
+            except (subprocess.SubprocessError, OSError):
+                pass
+        out = {"ok": ok, "node_id": node_id, "serial": serial, "detail": detail}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        elif ok:
+            print(f"Disabled ADB on Layer-3 node '{node_id}' ({serial}).")
+        else:
+            print(f"Error disabling ADB on '{node_id}': {out['detail']}", file=sys.stderr)
+        return 0 if ok else 1
 
     print(f"Unknown usb-hub action: {action}", file=sys.stderr)
     return 2
@@ -2547,7 +2683,18 @@ def _cmd_tls(args: argparse.Namespace) -> int:
                 return 1
         cfg.network.require_worker_tls = want
         save_config(cfg, cfg_path)
-        print(f"network.require_worker_tls = {str(want).lower()}. Apply it live with `pc push-config` (or `pc sync`).")
+        if getattr(args, "apply", False):
+            ctrl = MasterController(cfg)
+            res = ctrl.push_config_to_all()
+            print(
+                f"network.require_worker_tls = {str(want).lower()} saved and pushed live "
+                f"to {res['ok_count']}/{res['total']} worker(s) (persisted on {res['persisted_count']}/{res['total']})."
+            )
+            return 0 if res["ok_count"] == res["total"] else 1
+        print(
+            f"network.require_worker_tls = {str(want).lower()} saved to disk only. "
+            "IMPORTANT: run `pc push-config` (or re-run with `--apply`) so live workers enforce it immediately!"
+        )
         return 0
     if action == "rotate":
         from .tls_rotate import rotate_worker_tls
@@ -3228,29 +3375,35 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         return 0
 
     if action == "audit":
-        rep = ctrl.apps.audit_containers()
+        rep = ctrl.apps.audit_containers(config_path=cfg_path)
+        managed_flagged = int(rep.get("managed_flagged_count", rep.get("flagged_count", 0)))
+        ext_count = int(rep.get("external_count", 0))
         if getattr(args, "json", False):
             print(json.dumps(rep, indent=2))
-            return 0 if int(rep.get("flagged_count", 0)) == 0 else 1
+            return 0 if managed_flagged == 0 else 1
         print(
             f"Container Security Audit: {rep['containers_checked']} container(s) checked, "
-            f"{rep['flagged_count']} flagged."
+            f"{managed_flagged} managed flagged, {ext_count} external (unmanaged)."
         )
         rows: list[list[str]] = []
         for nd in rep.get("nodes") or []:
             nid = str(nd.get("node_id", "?"))
             for c in nd.get("containers") or []:
                 issues = ", ".join(c.get("issues") or []) or "OK"
+                if c.get("managed_by_phonecluster") is False:
+                    posture = "EXTERNAL"
+                else:
+                    posture = "HARDENED" if c.get("hardened") else "WARN"
                 rows.append([
                     nid,
                     str(c.get("name", "?")),
                     str(c.get("status", "-")),
-                    "HARDENED" if c.get("hardened") else "WARN",
+                    posture,
                     issues[:60],
                 ])
         if rows:
             print(_fmt_table(["NODE", "CONTAINER", "STATUS", "POSTURE", "FINDINGS"], rows))
-        return 0 if int(rep.get("flagged_count", 0)) == 0 else 1
+        return 0 if managed_flagged == 0 else 1
 
     if action == "scaffold":
         from .scaffold import scaffold_custom_profile
@@ -3956,18 +4109,32 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
             with ctrl.config_lock:
                 if nid:
                     node = ctrl.config.get_node(nid)
+                    node_tags = {str(t).strip().lower() for t in (node.tags or [])}
+                    node_has_battery = True
+                    if node_tags & {"no-battery", "sbc", "batteryless"}:
+                        node_has_battery = False
+                    elif node.role == "master" and (
+                        is_loopback_or_unspecified_host(node.host) or node.host == detect_local_ip()
+                    ):
+                        from .telemetry import detect_has_battery
+
+                        if not detect_has_battery():
+                            node_has_battery = False
                     if getattr(args, "clear_override", False):
                         node.thermal_override = {}
                         eff = node.effective_thermal_policy(ctrl.config.safety)
                         clean_pol, lipo_warn = validate_thermal_policy(
-                            eff["block_temp_c"], eff["resume_temp_c"], eff["pause_running_at_c"]
+                            eff["block_temp_c"], eff["resume_temp_c"], eff["pause_running_at_c"],
+                            has_battery=node_has_battery,
                         )
                     else:
                         cur = node.effective_thermal_policy(ctrl.config.safety)
                         blk = cur["block_temp_c"] if args.block is None else float(args.block)
                         res_t = cur["resume_temp_c"] if args.resume is None else float(args.resume)
                         pau = cur["pause_running_at_c"] if args.pause_running is None else float(args.pause_running)
-                        clean_pol, lipo_warn = validate_thermal_policy(blk, res_t, pau)
+                        clean_pol, lipo_warn = validate_thermal_policy(
+                            blk, res_t, pau, has_battery=node_has_battery,
+                        )
                         node.thermal_override = {
                             "block_temp_c": clean_pol["block_temp_c"],
                             "resume_temp_c": clean_pol["resume_temp_c"],
@@ -4239,8 +4406,93 @@ def _cmd_node(args: argparse.Namespace) -> int:
             print("  No managed apps running on this node.")
         return 0 if res.get("ok") else 1
 
-    print("Error: specify a node action: cordon, uncordon, or drain.", file=sys.stderr)
+    if action == "remove":
+        from .onboard import remove_cluster_node
+
+        try:
+            res = remove_cluster_node(
+                cfg_path,
+                args.node_id,
+                purge_udev=bool(getattr(args, "purge_udev", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        except (KeyError, ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        prefix = "[DRY-RUN] " if res.get("dry_run") else ""
+        if res.get("ok"):
+            print(f"{prefix}Removed node '{res.get('node_id')}' from {cfg_path}.")
+            for w in res.get("warnings") or []:
+                print(f"  WARN: {w}", file=sys.stderr)
+            if res.get("purge_udev"):
+                udev_res = res.get("udev_result") or {}
+                if udev_res.get("removed") or (res.get("dry_run") and udev_res.get("found")):
+                    ifaces = ", ".join(udev_res.get("matched_ifaces") or [])
+                    suffix = f" ({ifaces})" if ifaces else ""
+                    print(f"  {prefix}Cleaned up udev pin & systemd unit for '{res.get('node_id')}'{suffix}.")
+                elif not udev_res.get("found"):
+                    print(f"  No pinned udev rule found for '{res.get('node_id')}'.")
+                for r_err in udev_res.get("reload_errors") or []:
+                    print(f"  WARN (udev reload): {r_err}", file=sys.stderr)
+        else:
+            print(f"Error: {res.get('error') or 'remove failed'}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    print(f"Unknown node action: {action}", file=sys.stderr)
     return 2
+
+
+def _cmd_onboard(args: argparse.Namespace) -> int:
+    from .onboard import OnboardOptions, run_onboard
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    opts = OnboardOptions(
+        mode=str(getattr(args, "mode", "usb") or "usb"),
+        tier=str(getattr(args, "tier", "auto") or "auto"),
+        node_id=str(getattr(args, "node_id", "") or ""),
+        subnet_prefix=str(getattr(args, "subnet_prefix", DEFAULT_USB_SUBNET_PREFIX) or DEFAULT_USB_SUBNET_PREFIX),
+        apk_dir=str(getattr(args, "apk_dir", "") or "") or None,
+        termux_mirror=str(getattr(args, "termux_mirror", "") or ""),
+        upgrade_tier2=str(getattr(args, "upgrade_tier2", "") or ""),
+        repair=str(getattr(args, "repair", "") or ""),
+        verify_reboot=bool(getattr(args, "verify_reboot", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        config_path=cfg_path,
+        wifi_host=str(getattr(args, "wifi_host", "") or ""),
+        serial=str(getattr(args, "serial", "") or ""),
+        ssh_user=str(getattr(args, "ssh_user", "") or ""),
+        ssh_port=int(getattr(args, "ssh_port", 0) or 0),
+        master_lan_ip=str(getattr(args, "master_lan_ip", "") or ""),
+        device_type=str(getattr(args, "device_type", "auto") or "auto"),
+        chroot_path=str(getattr(args, "chroot_path", "/data/local/linux/debian13") or "/data/local/linux/debian13"),
+    )
+    as_json = bool(getattr(args, "json", False))
+    try:
+        res = run_onboard(
+            opts,
+            print_fn=(lambda _msg: None) if as_json else print,
+        )
+    except (ValueError, KeyError, OSError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        status_word = "OK" if res.get("ok") else "FAILED"
+        dry_tag = " [DRY-RUN]" if res.get("dry_run") else ""
+        print(f"\nOnboarding{dry_tag}: {status_word} (node={res.get('node_id') or '-'}, mode={res.get('mode')}, tier={res.get('tier', '-')})")
+        if res.get("error"):
+            print(f"  Error: {res['error']}", file=sys.stderr)
+        for w in res.get("warnings") or []:
+            print(f"  WARN : {w}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
 
 
 def _cmd_stack(args: argparse.Namespace) -> int:
@@ -5126,6 +5378,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tls_req = tls_sub.add_parser("require", help="Make workers refuse plain HTTP (network.require_worker_tls)")
     p_tls_req.add_argument("state", choices=["on", "off"])
     p_tls_req.add_argument("--force", action="store_true", help="Turn on even while some nodes are not pinned")
+    p_tls_req.add_argument("--apply", action="store_true", help="Immediately push updated TLS enforcement live to workers (`pc push-config`)")
     p_tls_rot = tls_sub.add_parser("rotate", help="Atomically stage, activate, verify & pin fresh worker TLS certificates")
     p_tls_rot.add_argument("--node", default="", help="Rotate a single worker node ID")
     p_tls_rot.add_argument("--all", action="store_true", help="Rotate all pinned worker nodes sequentially")
@@ -5140,7 +5393,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser("sync", help="Push code & cluster.json to all phones and restart workers")
     p_sync.add_argument("--setup-keys", action="store_true", help="Copy SSH keys with ssh-copy-id first")
     p_sync.add_argument("--skip-node", default="", help="Skip syncing one node ID (e.g. node0)")
-    p_sync.add_argument("--node-id", action="append", default=[], help="Sync only this node (repeat for multiple nodes)")
+    p_sync.add_argument("--node-id", "--node", "--target", dest="node_id", action="append", default=[], help="Sync only this node (repeat for multiple nodes)")
     p_sync.add_argument("--dry-run", action="store_true", help="Preview selected nodes without SSH or key setup")
     p_sync.set_defaults(func=_cmd_sync)
 
@@ -5273,6 +5526,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run a command or script (auto-routes to ideal Tier/Pool by default)")
     p_run.add_argument(
         "--target",
+        "--node",
+        dest="target",
         default="auto",
         help="Target: 'auto' (default smart tier), 'tier:1|2|3', 'pool:<name>', 'best', 'all', or a node_id",
     )
@@ -5545,7 +5800,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_th_st = th_sub.add_parser("status", help="Show live temperatures, thermal gates, and per-node overrides")
     p_th_st.add_argument("--json", action="store_true", help="Output raw JSON")
     p_th_set = th_sub.add_parser("set", help="Update cluster or per-node thermal thresholds and sync live to workers")
-    p_th_set.add_argument("--node", default="", help="Optional single node ID for a per-node override (omit for cluster default)")
+    p_th_set.add_argument("--node", "--target", dest="node", default="", help="Optional single node ID for a per-node override (omit for cluster default)")
     p_th_set.add_argument("--block", type=float, default=None, help="Block new jobs at this temperature (°C)")
     p_th_set.add_argument("--resume", type=float, default=None, help="Resume scheduling/apps at this temperature (°C, <= block - 1)")
     p_th_set.add_argument("--pause-running", type=float, default=None, help="Auto-pause heavy apps at this temperature (°C, >= block)")
@@ -5625,10 +5880,13 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         nargs="?",
         default="scan",
-        choices=["scan", "setup", "serve", "verify", "systemd-unit", "pin-udev", "persist-phone", "isolate", "usbguard", "watchdog"],
+        choices=["scan", "setup", "serve", "verify", "verify-reboot", "disable-adb", "systemd-unit", "pin-udev", "persist-phone", "isolate", "usbguard", "watchdog"],
         help="USB hub action",
     )
-    p_usb.add_argument("subaction", nargs="?", default="", help="Sub-action or node ID (e.g. usbguard generate|status|audit, persist-phone <node>, watchdog status|run-once|install-helper)")
+    p_usb.add_argument("subaction", nargs="?", default="", help="Sub-action or node ID (e.g. usbguard generate|status|audit, persist-phone <node>, verify-reboot <node>, disable-adb <node>, watchdog status|run-once|install-helper)")
+    p_usb.add_argument("--node", "--target", dest="node", default="", help="Target node ID alias for node-scoped usb-hub actions")
+    p_usb.add_argument("--timeout", type=float, default=120.0, help="Timeout in seconds for verify-reboot (default: 120)")
+    p_usb.add_argument("--force", action="store_true", help="Override ADB-disable reboot-verification safety interlock")
     p_usb.add_argument("--mode", default="auto", choices=["auto", "adb", "rndis"], help="Routing mode: auto, adb (zero-root), or rndis (L3 /30)")
     p_usb.add_argument("--auto-detect", action="store_true", help="Probe each ADB phone for OS (Ubuntu Touch vs Termux), SSH port (22 vs 8022), and SSH user (default ON when adb is present)")
     p_usb.add_argument("--no-auto-detect", action="store_true", help="Skip ADB OS/SSH probing during setup")
@@ -5756,7 +6014,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_nd_drn.add_argument("--target", default="", help="Optional explicit destination node ID for migrated apps")
     p_nd_drn.add_argument("--dry-run", action="store_true", help="Preview migration plan without cordoning or moving apps")
     p_nd_drn.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_nd_rm = nd_sub.add_parser("remove", help="Cleanly offboard and remove a node from cluster.json (with optional udev cleanup)")
+    p_nd_rm.add_argument("node_id", help="Node ID to remove from cluster.json")
+    p_nd_rm.add_argument("--purge-udev", action="store_true", help="Also remove its 75-phonecluster-usb.rules stanza and stop phonecluster-usb@pcusb*.service")
+    p_nd_rm.add_argument("--dry-run", action="store_true", help="Preview removal and app warnings without modifying config or udev")
+    p_nd_rm.add_argument("--json", action="store_true", help="Output raw JSON")
     p_nd.set_defaults(func=_cmd_node)
+
+    # onboard (Unified single-command Master-driven device onboarding & repair)
+    p_onb = sub.add_parser("onboard", help="Unified one-command Android, Ubuntu Touch, or Linux worker onboarding & repair")
+    p_onb.add_argument("mode", nargs="?", choices=["usb", "wifi", "dual"], default="usb", help="Transport mode: usb (default), wifi, or dual (USB control + Wi-Fi data)")
+    p_onb.add_argument("--tier", choices=["auto", "1", "2", "3"], default="auto", help="Target runtime tier: auto (default), 1 (Termux), 2 (Debian 13 chroot), or 3 (Ubuntu Touch / Docker)")
+    p_onb.add_argument("--node-id", default="", help="Explicit node ID override (default: auto usb1/usb2/... or node1/...)")
+    p_onb.add_argument("--subnet-prefix", "--prefix", dest="subnet_prefix", default=DEFAULT_USB_SUBNET_PREFIX, help="Private /16 subnet prefix for /30 USB links (default: 10.77)")
+    p_onb.add_argument("--apk-dir", default="", help="Local Termux APK cache directory override (default: ~/.cache/phonecluster/apks)")
+    p_onb.add_argument("--termux-mirror", default="", help="Optional Termux APT mirror URL (e.g. https://packages-cf.termux.dev/apt/termux-main)")
+    p_onb.add_argument("--upgrade-tier2", default="", metavar="NODE_ID", help="Upgrade an existing rooted Android node to Tier 2 Debian 13 ARM64 chroot")
+    p_onb.add_argument("--repair", default="", metavar="NODE_ID", help="Idempotently repair pre-flight, SSH, USB persistence, ACC, udev & pinned TLS for an existing node")
+    p_onb.add_argument("--verify-reboot", action="store_true", help="Run automated 5-layer hands-free reboot verification after onboarding")
+    p_onb.add_argument("--dry-run", action="store_true", help="Preview full onboarding plan without modifying phone, host, or cluster.json")
+    p_onb.add_argument("--non-interactive", action="store_true", help="Run non-interactively without stdin prompts")
+    p_onb.add_argument("--wifi-host", default="", help="Phone Wi-Fi/LAN IP (used for wifi or dual mode)")
+    p_onb.add_argument("--serial", default="", help="Specific ADB device serial when multiple phones are attached")
+    p_onb.add_argument("--ssh-user", default="", help="Optional SSH username override")
+    p_onb.add_argument("--ssh-port", type=int, default=0, help="Optional SSH port override (0 = OS-aware default)")
+    p_onb.add_argument("--master-lan-ip", default="", help="Override Master LAN IP for dual-plane allowlist")
+    p_onb.add_argument("--device-type", choices=["auto", "android", "ubuntu-touch", "linux"], default="auto", help="Device OS type override (default: auto)")
+    p_onb.add_argument("--chroot-path", default="/data/local/linux/debian13", help="Debian 13 chroot directory on rooted Android (default: /data/local/linux/debian13)")
+    p_onb.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_onb.set_defaults(func=_cmd_onboard)
 
     # stack (Declarative Cluster-as-Code export, plan & idempotent apply)
     p_stk = sub.add_parser("stack", help="Declarative Cluster-as-Code: export, plan, and apply secret-free cluster-stack.json")

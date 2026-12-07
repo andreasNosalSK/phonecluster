@@ -20,10 +20,12 @@ from .config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
     DEFAULT_WORKER_PORT,
+    SBC_DEFAULT_THERMAL_OVERRIDE,
     ClusterConfig,
     NodeConfig,
     SafetyConfig,
     config_revision,
+    default_ssh_for_os,
     format_host_port,
     generate_auth_token,
     is_loopback_or_unspecified_host,
@@ -38,7 +40,13 @@ from .discovery import detect_local_ip, discover_lan_nodes
 from .doctor import run_doctor
 from .master import JobSpec, MasterController
 from .netguard import infer_lan_subnet
-from .telemetry import detect_docker_runtime, detect_os_environment, is_ubuntu_touch_os, read_memory_info
+from .telemetry import (
+    detect_docker_runtime,
+    detect_has_battery,
+    detect_os_environment,
+    is_ubuntu_touch_os,
+    read_memory_info,
+)
 from .usbhub import (
     DEFAULT_USB_SUBNET_PREFIX,
     apply_adb_usb_hub,
@@ -96,8 +104,9 @@ def run_setup_wizard(
     is_ut = is_ubuntu_touch_os(os_env)
     docker_rt = detect_docker_runtime()
     mem = read_memory_info()
-    user = os.environ.get("USER", "") or ("phablet" if is_ut else "")
-    default_ssh_port = DEFAULT_SSH_PORT if os_env == "termux" else 22
+    user, default_ssh_port = default_ssh_for_os(os_env, os.environ.get("USER", ""))
+    master_has_battery = True if (os_env == "termux" or is_ut) else detect_has_battery()
+    master_thermal_override = dict(SBC_DEFAULT_THERMAL_OVERRIDE) if not master_has_battery else {}
 
     print("=" * 60)
     print("  PhoneCluster Guided Setup Wizard")
@@ -156,6 +165,7 @@ def run_setup_wizard(
             weight=1.2,
             tags=["master"],
             notes="Master phone (+ local worker)",
+            thermal_override=master_thermal_override,
         )
     ]
 
@@ -237,7 +247,17 @@ def run_setup_wizard(
                 prefix = DEFAULT_USB_SUBNET_PREFIX
             chosen_rndis_prefix = prefix
             if usb_nets:
-                usb_plan = plan_rndis_usb_hub(usb_nets, subnet_prefix=prefix, ssh_port=ssh_port, ssh_user=ssh_user or "phablet", existing_nodes=nodes)
+                rndis_os = "termux" if (os_env == "termux" or ssh_port == DEFAULT_SSH_PORT) else os_env
+                rndis_default_user, _ = default_ssh_for_os(rndis_os, ssh_user)
+                eff_rndis_user = ssh_user if ssh_user else ("" if rndis_os == "termux" else rndis_default_user)
+                usb_plan = plan_rndis_usb_hub(
+                    usb_nets,
+                    subnet_prefix=prefix,
+                    ssh_port=ssh_port,
+                    ssh_user=eff_rndis_user,
+                    os_env=rndis_os,
+                    existing_nodes=nodes,
+                )
                 usb_rndis_cmds = build_rndis_router_commands(usb_plan)
                 for n_item in usb_plan["nodes"]:
                     print(
@@ -422,6 +442,7 @@ def run_interactive_menu(
         print("  7) Start Web Control Center (Browser btop + Terminal)")
         print("  8) Workloads Helper (distcc / llama.cpp / OpenMPI)")
         print("  9) Guided Setup Wizard (Wireless Wi-Fi or USB 3.0 Hub)")
+        print("  o) Onboard New Device (One-Command USB / Wi-Fi / Dual-Plane)")
         print("  u) USB 3.0 Hub Manager (Scan, Setup, Verify Peer Links)")
         print("  t) View Active/Recent Jobs & Show Auth Token")
         print("  0) Exit")
@@ -445,6 +466,19 @@ def run_interactive_menu(
             elif choice == "6":
                 report = run_doctor(cfg_path)
                 _print_doctor_report(report)
+                continue
+            elif choice == "o":
+                from .onboard import OnboardOptions, run_onboard
+
+                raw_mode = _prompt("Onboarding mode [usb / wifi / dual]", "usb", input_fn=input_fn).lower()
+                mode = raw_mode if raw_mode in {"usb", "wifi", "dual"} else "usb"
+                dry = _prompt_yes_no("Run in dry-run preview mode first?", default=True, input_fn=input_fn)
+                res = run_onboard(
+                    OnboardOptions(mode=mode, dry_run=dry, config_path=cfg_path),
+                    input_fn=input_fn,
+                    print_fn=print,
+                )
+                print(f"Onboarding finished: {'OK' if res.get('ok') else 'FAILED'} (node={res.get('node_id') or '-'})")
                 continue
 
             if not cfg_path.exists():
@@ -608,7 +642,7 @@ def run_interactive_menu(
                 print(f"\nCluster auth_token (for Web UI Unlock): {cfg.auth_token}\n")
                 _cmd_jobs(argparse.Namespace(config=str(cfg_path), limit=5, json=False))
             else:
-                print("Please enter a valid option (0-9, u, or t).")
+                print("Please enter a valid option (0-9, o, u, or t).")
         except KeyboardInterrupt:
             print("\nReturned to menu.")
         except (OSError, ValueError, FileNotFoundError) as exc:
@@ -616,7 +650,7 @@ def run_interactive_menu(
 
 
 def _print_doctor_report(report: dict[str, Any]) -> None:
-    icons = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]"}
+    icons = {"ok": "[OK]  ", "info": "[INFO]", "warn": "[WARN]", "fail": "[FAIL]"}
     print()
     for item in report["checks"]:
         badge = icons.get(item["status"], "[INFO]")
@@ -624,4 +658,5 @@ def _print_doctor_report(report: dict[str, Any]) -> None:
         if item.get("fix_hint"):
             print(f"         -> Fix: {item['fix_hint']}")
     s = report["summary"]
-    print(f"\nDoctor Summary: {s['ok']} passed, {s['warn']} warnings, {s['fail']} failed.")
+    info_suffix = f", {s['info']} info" if s.get("info") else ""
+    print(f"\nDoctor Summary: {s['ok']} passed{info_suffix}, {s['warn']} warnings, {s['fail']} failed.")

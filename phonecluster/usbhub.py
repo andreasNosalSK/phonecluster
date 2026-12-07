@@ -43,6 +43,7 @@ from .config import (
     AdbNodeConfig,
     ClusterConfig,
     NodeConfig,
+    default_ssh_for_os,
     is_loopback_or_unspecified_host,
     load_config,
     validate_ssh_user,
@@ -749,8 +750,9 @@ def plan_rndis_usb_hub(
     *,
     subnet_prefix: str = DEFAULT_USB_SUBNET_PREFIX,
     worker_port: int = 8765,
-    ssh_port: int = 22,
-    ssh_user: str = "phablet",
+    ssh_port: int | None = None,
+    ssh_user: str | None = None,
+    os_env: str = "",
     node_prefix: str = "usb",
     existing_nodes: list[NodeConfig] | None = None,
 ) -> dict[str, Any]:
@@ -805,6 +807,30 @@ def plan_rndis_usb_hub(
         subnet = f"{clean_prefix}.{idx}.0/30"
         host_ip = f"{clean_prefix}.{idx}.1"
         phone_ip = f"{clean_prefix}.{idx}.2"
+        item_os = str(item.get("os_env") or os_env or "").strip()
+        item_user = str(item.get("ssh_user") or "").strip()
+        if item_os:
+            os_def_user, os_def_port = default_ssh_for_os(item_os, item_user)
+        else:
+            os_def_user, os_def_port = default_ssh_for_os("ubuntu-touch")
+        item_port_raw = item.get("ssh_port")
+        item_port = (
+            int(item_port_raw)
+            if isinstance(item_port_raw, int)
+            and not isinstance(item_port_raw, bool)
+            and 1 <= item_port_raw <= 65535
+            else None
+        )
+        eff_ssh_port = (
+            int(prev.ssh_port)
+            if prev is not None
+            else (int(ssh_port) if ssh_port is not None else (item_port if item_port is not None else os_def_port))
+        )
+        eff_ssh_user = (
+            prev.ssh_user
+            if (prev is not None and prev.ssh_user)
+            else (ssh_user if ssh_user is not None else os_def_user)
+        )
         nodes_plan.append(
             {
                 "index": idx,
@@ -817,8 +843,8 @@ def plan_rndis_usb_hub(
                 "phone_ip": phone_ip,
                 "host": phone_ip,
                 "worker_port": int(prev.worker_port) if prev is not None else int(worker_port),
-                "ssh_port": int(prev.ssh_port) if prev is not None else int(ssh_port),
-                "ssh_user": prev.ssh_user if (prev is not None and prev.ssh_user) else ssh_user,
+                "ssh_port": eff_ssh_port,
+                "ssh_user": eff_ssh_user,
             }
         )
     return {
