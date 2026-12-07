@@ -45,6 +45,8 @@ from .config import (
     DEFAULT_WORKER_PORT,
     VALID_ALERT_SEVERITIES,
     AlertsConfig,
+    ClusterConfig,
+    ConfigAutoReloader,
     ConfigConflictError,
     GatewayConfig,
     IngressRouteConfig,
@@ -525,7 +527,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   .node-card.hot { border-color: var(--warn); }
   .node-card.offline { border-color: var(--bad); opacity: 0.88; }
   .node-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 10px; }
-  .node-head > :first-child { min-width: 0; }
+  .node-head > :first-child { min-width: 0; flex: 1 1 auto; }
+  .node-head > .pill { flex-shrink: 0; }
   .node-title { font-weight: 800; font-size: 1.08rem; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .node-meta { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
 
@@ -3254,13 +3257,27 @@ async function refreshLive(opts) {
     const hasPeakT = typeof peakT === 'number' && Number.isFinite(peakT);
     document.getElementById('k-temp').textContent = hasPeakT ? peakT.toFixed(1) + ' °C' : 'N/A';
     const tp = document.getElementById('k-temp-pill');
+    let anyNodeHot = false;
+    let anyNodeWarm = false;
+    let maxTempScale = 55;
+    for (const nd of nodesArr) {
+      if (!nd || !nd.online || !nd.health) continue;
+      const nt = nd.health.temp_c;
+      if (typeof nt !== 'number' || !Number.isFinite(nt)) continue;
+      const npol = nd.effective_thermal_policy || {};
+      const nBlk = typeof npol.block_temp_c === 'number' ? npol.block_temp_c : (nd.health.has_battery === false ? 65 : maxTemp);
+      const nRes = typeof npol.resume_temp_c === 'number' ? npol.resume_temp_c : (nd.health.has_battery === false ? 60 : resTemp);
+      if (nBlk > maxTempScale) maxTempScale = nBlk;
+      if (nd.overheated || nt >= nBlk) anyNodeHot = true;
+      else if (nt >= nRes) anyNodeWarm = true;
+    }
     if (!hasPeakT) { tp.textContent = 'N/A'; tp.className = 'pill neutral'; }
-    else if (peakT >= maxTemp) { tp.textContent = '⚠ HOT'; tp.className = 'pill bad'; }
-    else if (peakT >= resTemp) { tp.textContent = 'Warm'; tp.className = 'pill warn'; }
+    else if (anyNodeHot) { tp.textContent = '⚠ HOT'; tp.className = 'pill bad'; }
+    else if (anyNodeWarm) { tp.textContent = 'Warm'; tp.className = 'pill warn'; }
     else { tp.textContent = '✓ Cool'; tp.className = 'pill ok'; }
     document.getElementById('spark-temp').innerHTML = renderSparklineSvg(
-      cHist.map(p => p.max_temp_c ?? 0), 55, (hasPeakT && peakT >= maxTemp) ? '#f85149' : '#3fb950',
-      (hasPeakT && peakT >= maxTemp) ? 'rgba(248,81,73,0.18)' : 'rgba(63,185,80,0.16)'
+      cHist.map(p => p.max_temp_c ?? 0), maxTempScale, anyNodeHot ? '#f85149' : (anyNodeWarm ? '#d29922' : '#3fb950'),
+      anyNodeHot ? 'rgba(248,81,73,0.18)' : (anyNodeWarm ? 'rgba(210,153,34,0.18)' : 'rgba(63,185,80,0.16)')
     );
 
     document.getElementById('k-tasks').textContent = String(d.total_active_jobs || 0);
@@ -3380,7 +3397,7 @@ async function refreshLive(opts) {
     const batWarnings = [];
     for (const n of nodesArr) {
       const h = n.health || {};
-      if (n.online && h.battery_pct != null && h.battery_pct >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL')) {
+      if (n.online && h.has_battery !== false && h.battery_pct != null && h.battery_pct >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL')) {
         batWarnings.push(n.id + ' is at ' + h.battery_pct + '% (' + h.battery_status + ')');
       }
     }
@@ -3577,19 +3594,27 @@ function renderNodesGrid(live) {
         const ramUsedPct = memTotNum ? Math.min(100, (ramUsedMb / memTotNum) * 100) : 0;
         const tempNum = Number(h.temp_c);
         const hasTemp = h.temp_c != null && Number.isFinite(tempNum);
-        const tempTone = !hasTemp ? '' : (tempNum >= maxTemp ? 'bad' : (tempNum >= resTemp ? 'warn' : 'ok'));
+        const hasBattery = h.has_battery !== false;
+        const effBlock = Number.isFinite(Number(n.effective_thermal?.block_temp_c)) ? Number(n.effective_thermal.block_temp_c) : maxTemp;
+        const effRes = Number.isFinite(Number(n.effective_thermal?.resume_temp_c)) ? Number(n.effective_thermal.resume_temp_c) : resTemp;
+        const tempTone = !hasTemp ? '' : (tempNum >= effBlock ? 'bad' : (tempNum >= effRes ? 'warn' : 'ok'));
         const bat = h.battery_pct;
         const bDet = (h.battery_details && typeof h.battery_details === 'object') ? h.battery_details : null;
-        const bGuard = (n.battery_guard && typeof n.battery_guard === 'object') ? n.battery_guard : null;
-        const batTone = (bGuard && bGuard.risk_level === 'critical')
-          ? 'bad'
-          : (bat == null ? '' : (bat >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL') ? 'warn' : (bat < 20 ? 'bad' : 'ok')));
+        const bGuard = (hasBattery && n.battery_guard && typeof n.battery_guard === 'object') ? n.battery_guard : null;
+        const batTone = !hasBattery
+          ? ''
+          : ((bGuard && bGuard.risk_level === 'critical')
+            ? 'bad'
+            : (bat == null ? '' : (bat >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL') ? 'warn' : (bat < 20 ? 'bad' : 'ok'))));
         const batMeta = (bDet && bDet.voltage_mv ? (' · ' + bDet.voltage_mv + 'mV') : '')
           + (bDet && bDet.wear_pct != null ? (' · wear ' + bDet.wear_pct + '%') : '');
+        const batLabel = !hasBattery
+          ? 'SBC (No Battery)'
+          : (bat != null ? bat + '% · ' + (h.battery_status || '?') + batMeta : 'N/A');
 
         bodyHtml += metricBar('Memory', ramUsedMb + ' / ' + memTotNum + ' MB (' + ramUsedPct.toFixed(0) + '%)', ramUsedPct, ramUsedPct > 85 ? 'bad' : '');
-        bodyHtml += metricBar('Temperature', hasTemp ? tempNum.toFixed(1) + ' °C' : 'N/A', hasTemp ? (tempNum / 50) * 100 : 0, tempTone);
-        bodyHtml += metricBar('Battery', bat != null ? bat + '% · ' + (h.battery_status || '?') + batMeta : 'N/A', bat ?? 0, batTone);
+        bodyHtml += metricBar('Temperature', hasTemp ? tempNum.toFixed(1) + ' °C' : 'N/A', hasTemp ? (tempNum / Math.max(50, effBlock)) * 100 : 0, tempTone);
+        bodyHtml += metricBar('Battery', batLabel, hasBattery ? (bat ?? 0) : 0, batTone);
 
         // Inline running tasks badge
         const activeJobs = Array.isArray(h.active_job_list) ? h.active_job_list.filter(j => j && typeof j === 'object') : [];
@@ -3693,6 +3718,32 @@ function renderNodesGrid(live) {
         + '<div class="node-meta mono">' + esc(hostDisp) + '</div>' + tlsMetaHtml + noteHtml + '</div>'
         + badge + '</div>' + bodyHtml + '</div>' + actionsHtml;
       grid.appendChild(card);
+      // Append Battery-less SBC & Tier-vs-Runtime Mismatch badges strictly via textContent (zero innerHTML)
+      if (n.online && h) {
+        const titleEl = card.querySelector('.node-title');
+        if (h.has_battery === false && titleEl) {
+          const sbcPill = document.createElement('span');
+          sbcPill.className = 'pill neutral';
+          sbcPill.dataset.badge = 'sbc';
+          sbcPill.textContent = 'SBC · No Battery';
+          sbcPill.title = 'Battery-less SBC / Linux host (Li-Po battery alerts suppressed)';
+          titleEl.appendChild(document.createTextNode(' '));
+          titleEl.appendChild(sbcPill);
+        }
+        const rtEnv = String(h.runtime_env || h.os_env || '').toLowerCase();
+        if (Number(n.tier) === 2 && rtEnv === 'termux' && !h.chroot_installed) {
+          const badgeTarget = titleEl || card.querySelector('.chips');
+          if (badgeTarget) {
+            const mmPill = document.createElement('span');
+            mmPill.className = 'pill warn';
+            mmPill.dataset.badge = 'tier-mismatch';
+            mmPill.textContent = '⚠ Tier 2 config on Termux runtime';
+            mmPill.title = 'Rooted Termux is Tier 1 until Debian 13 chroot is installed. Run: pc onboard --upgrade-tier2 ' + String(n.id || '');
+            badgeTarget.appendChild(document.createTextNode(' '));
+            badgeTarget.appendChild(mmPill);
+          }
+        }
+      }
       if (focusedNode === n.id) {
         const button = Array.from(card.querySelectorAll('button')).find(el => el.dataset.action === focusedAction);
         if (button) button.focus({ preventScroll: true });
@@ -7861,6 +7912,34 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self.usb_freeze_watchdog.start()
         if enable_alerts and controller.config.alerts.enabled:
             controller.alerts.start()
+        self._config_reloader: ConfigAutoReloader | None = (
+            ConfigAutoReloader(controller, config_path, on_reload=self._on_auto_config_reload)
+            if config_path is not None
+            else None
+        )
+
+    def _on_auto_config_reload(self, fresh_cfg: ClusterConfig) -> None:
+        """Propagate externally updated `cluster.json` (e.g. from CLI) into live Dashboard managers."""
+        with self.controller.config_lock:
+            with self.pairing_manager._lock:
+                self.pairing_manager.config = fresh_cfg
+            self.gateway_manager.config = fresh_cfg
+        try:
+            self.controller.transport.sync_nodes()
+        except Exception:
+            pass
+        self.invalidate_live()
+        LOG.info(
+            "Auto-reloaded updated config from %s (%d node(s))",
+            self.config_path,
+            len(fresh_cfg.nodes),
+        )
+
+    def maybe_reload_config(self) -> bool:
+        """Check mtime/revision of `config_path` and auto-reload if changed on disk."""
+        if self._config_reloader is None:
+            return False
+        return self._config_reloader.check_and_reload()
 
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
@@ -7870,6 +7949,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
     def get_live_snapshot(self, fresh: bool = False) -> dict[str, Any] | None:
         """Return cached background sample or trigger a coalesced live resample when `fresh=True`."""
+        reloaded = self.maybe_reload_config()
+        if reloaded:
+            fresh = True
         if not self.sample_live_in_background or fresh:
             with self._live_sample_lock:
                 now = time.monotonic()
@@ -8353,6 +8435,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/") and not self._check_same_origin(allow_direct_nav=True):
             return
+        if path.startswith("/api/"):
+            self.server.maybe_reload_config()
         if path == "/api/pair/hello":
             status, data = self.server.pairing_manager.public_hello()
             self._send_json(status, data)
@@ -10527,19 +10611,40 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                         return
                     prev_ov = dict(node.thermal_override)
+                    node_tags = {str(t).strip().lower() for t in (node.tags or [])}
+                    node_has_battery = True
+                    if node_tags & {"no-battery", "sbc", "batteryless"}:
+                        node_has_battery = False
+                    else:
+                        # Check last cached live health for has_battery === False
+                        cached_live = self.server.sampler.latest_snapshot() if hasattr(self.server, "sampler") else None
+                        if isinstance(cached_live, dict):
+                            for nd_info in (cached_live.get("summary") or {}).get("nodes") or []:
+                                if isinstance(nd_info, dict) and nd_info.get("id") == node.id:
+                                    if (nd_info.get("health") or {}).get("has_battery") is False:
+                                        node_has_battery = False
+                                    break
+                        if node_has_battery and node.role == "master" and (
+                            is_loopback_or_unspecified_host(node.host) or node.host == detect_local_ip()
+                        ):
+                            from .telemetry import detect_has_battery
+
+                            if not detect_has_battery():
+                                node_has_battery = False
                     try:
                         if clear_ov:
                             node.thermal_override = {}
                             eff = node.effective_thermal_policy(ctrl.config.safety)
                             clean_pol, lipo_warn = validate_thermal_policy(
-                                eff["block_temp_c"], eff["resume_temp_c"], eff["pause_running_at_c"]
+                                eff["block_temp_c"], eff["resume_temp_c"], eff["pause_running_at_c"],
+                                has_battery=node_has_battery,
                             )
                         else:
                             cur = node.effective_thermal_policy(ctrl.config.safety)
                             blk = cur["block_temp_c"] if body.get("block_temp_c") is None else body.get("block_temp_c")
                             res_t = cur["resume_temp_c"] if body.get("resume_temp_c") is None else body.get("resume_temp_c")
                             pau = cur["pause_running_at_c"] if body.get("pause_running_at_c") is None else body.get("pause_running_at_c")
-                            clean_pol, lipo_warn = validate_thermal_policy(blk, res_t, pau)
+                            clean_pol, lipo_warn = validate_thermal_policy(blk, res_t, pau, has_battery=node_has_battery)
                             node.thermal_override = {
                                 "block_temp_c": clean_pol["block_temp_c"],
                                 "resume_temp_c": clean_pol["resume_temp_c"],
@@ -11261,6 +11366,7 @@ def _start_background_sampler(
         while not stop_event.is_set():
             server._live_refresh_event.clear()
             try:
+                server.maybe_reload_config()
                 with server._live_sample_lock:
                     server.latest_live = _collect_live(server.controller)
                     server._live_sampled_mono = time.monotonic()

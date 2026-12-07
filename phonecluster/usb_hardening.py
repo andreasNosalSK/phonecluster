@@ -17,17 +17,20 @@ USB topologies cleanly:
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
 import time
 import urllib.error
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -53,11 +56,14 @@ DEFAULT_UDEV_RULES_PATH = Path("/etc/udev/rules.d/75-phonecluster-usb.rules")
 DEFAULT_USB_SYSTEMD_UNIT_PATH = Path("/etc/systemd/system/phonecluster-usb@.service")
 DEFAULT_USB_IFUP_SCRIPT_PATH = Path("/usr/local/libexec/phonecluster-usb-ifup.sh")
 DEFAULT_USBGUARD_RULES_PATH = Path("/etc/usbguard/rules.conf")
+DEFAULT_USB_ISOLATION_PERSIST_PATH = Path("/etc/phonecluster/usb_isolation.nft")
 DEFAULT_NFT_TABLE = "phonecluster_usb"
+REBOOT_VERIFIED_FILENAME = "reboot_verified.json"
 
 VALID_VID_RE = re.compile(r"^[0-9a-fA-F]{4}$")
 VALID_PIN_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{4,64}$")
 VALID_PCUSB_IFACE_RE = re.compile(r"^pcusb([1-9][0-9]*)$")
+VALID_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 PREFERRED_USB_NET_DRIVERS = frozenset({"cdc_ncm", "cdc_ether"})
 SUPPORTED_USB_NET_DRIVERS = frozenset({"cdc_ncm", "cdc_ether", "rndis_host", "cdc_eem", "ipheth"})
@@ -98,6 +104,19 @@ def validate_usb_pin_serial(raw_serial: str) -> str:
     if not VALID_PIN_SERIAL_RE.fullmatch(clean) or clean.startswith("-"):
         raise ValueError(
             f"Invalid USB serial {raw_serial!r} (must match ^[A-Za-z0-9._:-]{{4,64}}$ without quotes or metacharacters)"
+        )
+    return clean
+
+
+def _validate_usb_node_id(raw_node_id: str) -> str:
+    """Validate a PhoneCluster node ID strictly against `^[a-z0-9][a-z0-9_-]{0,31}$`."""
+    raw_s = str(raw_node_id or "")
+    if any(ch in raw_s for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"Invalid node_id {raw_node_id!r} (control characters forbidden)")
+    clean = raw_s.strip()
+    if not VALID_NODE_ID_RE.fullmatch(clean):
+        raise ValueError(
+            f"Invalid node_id {raw_node_id!r} (must match ^[a-z0-9][a-z0-9_-]{{0,31}}$)"
         )
     return clean
 
@@ -521,11 +540,18 @@ def generate_udev_pin_artifacts(
         pinned_if = node_pinned_iface(node, idx)
         rp_mode = "2" if node.has_dual_plane() else "1"
 
-        # Rule 2 (Layer-3 ONLY): deterministic pcusb<idx> rename + NM bypass + explicit SYSTEMD_WANTS (NEVER %k)
+        # Rule 2 (Layer-3 ONLY): deterministic pcusb<idx> rename + NM bypass + explicit SYSTEMD_WANTS (NEVER %k).
+        # Emit BOTH ACTION=="add" and ACTION=="move" so Debian's usb0 -> pcusb<idx> rename always triggers bring-up.
         rules_lines.append(
             f'ACTION=="add", SUBSYSTEM=="net", SUBSYSTEMS=="usb", ATTRS{{idVendor}}=="{vid}", '
             f'ATTRS{{serial}}=="{serial}", NAME="{pinned_if}", ENV{{NM_UNMANAGED}}="1", '
-            f'TAG+="systemd", ENV{{SYSTEMD_WANTS}}="phonecluster-usb@{pinned_if}.service"'
+            f'TAG+="systemd", ENV{{SYSTEMD_WANTS}}="phonecluster-usb@{pinned_if}.service", '
+            f'RUN+="/usr/bin/systemctl --no-block start phonecluster-usb@{pinned_if}.service"'
+        )
+        rules_lines.append(
+            f'ACTION=="move", SUBSYSTEM=="net", KERNEL=="{pinned_if}", ENV{{NM_UNMANAGED}}="1", '
+            f'TAG+="systemd", ENV{{SYSTEMD_WANTS}}+="phonecluster-usb@{pinned_if}.service", '
+            f'RUN+="/usr/bin/systemctl --no-block start phonecluster-usb@{pinned_if}.service"'
         )
         rules_lines.append("")
 
@@ -656,9 +682,9 @@ def apply_udev_pin_artifacts(
     reloaded: list[str] = []
     reload_errors: list[str] = []
     for argv in (
-        ["udevadm", "control", "--reload-rules"],
-        ["udevadm", "trigger", "--subsystem-match=usb", "--subsystem-match=net"],
         ["systemctl", "daemon-reload"],
+        ["udevadm", "control", "--reload-rules"],
+        ["udevadm", "trigger", "--subsystem-match=net"],
     ):
         if cmd_runner is None and not shutil.which(argv[0]):
             continue
@@ -678,6 +704,235 @@ def apply_udev_pin_artifacts(
         "reload_errors": reload_errors,
         "entries": artifacts.get("entries", []),
         "warnings": all_warnings,
+    }
+
+
+def _prune_ifup_script_ifaces(ifup_script_path: Path, ifaces: set[str], *, dry_run: bool) -> bool:
+    """Remove matching `pcusb<idx>)` case lines from the helper ifup script if present."""
+    if not ifaces or not ifup_script_path.is_file():
+        return False
+    raw = _read_text(ifup_script_path, "")
+    if not raw:
+        return False
+    lines = raw.splitlines()
+    kept: list[str] = []
+    removed_any = False
+    for ln in lines:
+        m = re.match(r"^\s*(pcusb[1-9][0-9]*)\)\s", ln)
+        if m and m.group(1) in ifaces:
+            removed_any = True
+            continue
+        kept.append(ln)
+    if not removed_any:
+        return False
+    # Ensure the bash `case` block stays valid even if the last pinned interface line was removed
+    rebuilt: list[str] = []
+    i = 0
+    while i < len(kept):
+        rebuilt.append(kept[i])
+        if kept[i].strip() == 'case "${IFACE}" in' and i + 1 < len(kept) and kept[i + 1].strip() == "esac":
+            rebuilt.append('  pcusb*) HOST_CIDR="" ;;')
+        i += 1
+    if not dry_run:
+        _atomic_write_text(ifup_script_path, "\n".join(rebuilt).rstrip("\n") + "\n", mode=0o755)
+    return True
+
+
+def remove_udev_pin(
+    node_id_or_iface: str,
+    *,
+    dry_run: bool = False,
+    udev_rules_path: Path = DEFAULT_UDEV_RULES_PATH,
+    systemd_unit_path: Path = DEFAULT_USB_SYSTEMD_UNIT_PATH,
+    ifup_script_path: Path = DEFAULT_USB_IFUP_SCRIPT_PATH,
+    cmd_runner: CommandRunner | None = None,
+) -> dict[str, Any]:
+    """Cleanly remove a node's udev pinning stanza, stop/disable its `phonecluster-usb@` unit, and reload udev/systemd."""
+    raw_target = str(node_id_or_iface or "")
+    if any(ch in raw_target for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"Invalid node_id or interface {node_id_or_iface!r} (control characters forbidden)")
+    target = raw_target.strip()
+    is_iface_target = bool(VALID_PCUSB_IFACE_RE.fullmatch(target))
+    if (target.startswith("pcusb") and not is_iface_target) or not (
+        is_iface_target or VALID_NODE_ID_RE.fullmatch(target)
+    ):
+        raise ValueError(
+            f"Invalid node_id or interface {node_id_or_iface!r} "
+            "(must match ^[a-z0-9][a-z0-9_-]{0,31}$ or ^pcusb[1-9][0-9]*$)"
+        )
+
+    matched_ifaces: set[str] = set()
+    removed_lines: list[str] = []
+    warnings: list[str] = []
+    found = False
+    remaining_rules = ""
+
+    if udev_rules_path.is_file():
+        raw_rules = udev_rules_path.read_text(encoding="utf-8", errors="ignore")
+        lines = raw_rules.splitlines()
+
+        # Group file into header lines, `# Node <id> (...)` stanzas, and any standalone lines
+        node_header_re = re.compile(r"^#\s*Node\s+([A-Za-z0-9._-]+)\b")
+        target_iface_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(target)}(?![A-Za-z0-9_])")
+        any_pcusb_re = re.compile(r"(?<![A-Za-z0-9_])(pcusb[1-9][0-9]*)(?![A-Za-z0-9_])")
+
+        blocks: list[dict[str, Any]] = []
+        current_node_block: dict[str, Any] | None = None
+        for ln in lines:
+            hm = node_header_re.match(ln)
+            if hm:
+                if current_node_block is not None:
+                    blocks.append(current_node_block)
+                current_node_block = {"kind": "node", "node_id": hm.group(1), "lines": [ln]}
+                continue
+            if current_node_block is not None:
+                if ln.strip() == "":
+                    current_node_block["lines"].append(ln)
+                    blocks.append(current_node_block)
+                    current_node_block = None
+                else:
+                    current_node_block["lines"].append(ln)
+            else:
+                blocks.append({"kind": "line", "node_id": "", "lines": [ln]})
+        if current_node_block is not None:
+            blocks.append(current_node_block)
+
+        kept_lines: list[str] = []
+        for blk in blocks:
+            blk_lines: list[str] = blk["lines"]
+            blk_text = "\n".join(blk_lines)
+            if blk["kind"] == "node":
+                matches = (blk["node_id"] == target) or (is_iface_target and bool(target_iface_re.search(blk_text)))
+                if matches:
+                    found = True
+                    for ifc in any_pcusb_re.findall(blk_text):
+                        matched_ifaces.add(ifc)
+                    removed_lines.extend(l for l in blk_lines if l.strip())
+                    continue
+                kept_lines.extend(blk_lines)
+            else:
+                ln = blk_lines[0]
+                if is_iface_target and ln.strip() and not ln.lstrip().startswith("#") and target_iface_re.search(ln):
+                    found = True
+                    matched_ifaces.add(target)
+                    removed_lines.append(ln)
+                    continue
+                kept_lines.append(ln)
+
+        # Collapse duplicate consecutive blank lines
+        cleaned_lines: list[str] = []
+        for ln in kept_lines:
+            if ln.strip() == "" and cleaned_lines and cleaned_lines[-1].strip() == "":
+                continue
+            cleaned_lines.append(ln)
+        remaining_rules = "\n".join(cleaned_lines).rstrip("\n") + "\n"
+    else:
+        warnings.append(f"Udev rules file not found: {udev_rules_path}")
+
+    if is_iface_target and found:
+        matched_ifaces.add(target)
+
+    sorted_ifaces = sorted(matched_ifaces)
+    if dry_run:
+        ifup_would_update = _prune_ifup_script_ifaces(ifup_script_path, matched_ifaces, dry_run=True) if found else False
+        return {
+            "removed": False,
+            "found": found,
+            "dry_run": True,
+            "target": target,
+            "matched_ifaces": sorted_ifaces,
+            "removed_lines": removed_lines,
+            "udev_rules_path": str(udev_rules_path),
+            "systemd_unit_path": str(systemd_unit_path),
+            "ifup_script_path": str(ifup_script_path),
+            "ifup_updated": ifup_would_update,
+            "services_stopped": [],
+            "reloaded": [],
+            "reload_errors": [],
+            "warnings": warnings,
+            "remaining_rules": remaining_rules,
+        }
+
+    if not found:
+        return {
+            "removed": False,
+            "found": False,
+            "dry_run": False,
+            "target": target,
+            "matched_ifaces": sorted_ifaces,
+            "removed_lines": [],
+            "udev_rules_path": str(udev_rules_path),
+            "systemd_unit_path": str(systemd_unit_path),
+            "ifup_script_path": str(ifup_script_path),
+            "ifup_updated": False,
+            "services_stopped": [],
+            "reloaded": [],
+            "reload_errors": [],
+            "warnings": warnings,
+            "remaining_rules": remaining_rules,
+        }
+
+    _atomic_write_text(udev_rules_path, remaining_rules, mode=0o644)
+    ifup_updated = _prune_ifup_script_ifaces(ifup_script_path, matched_ifaces, dry_run=False)
+
+    runner = cmd_runner or subprocess.run
+    services_stopped: list[str] = []
+    reloaded: list[str] = []
+    reload_errors: list[str] = []
+
+    for iface in sorted_ifaces:
+        unit_name = f"phonecluster-usb@{iface}.service"
+        for action in ("stop", "disable"):
+            argv = ["systemctl", action, unit_name]
+            if cmd_runner is None and not shutil.which("systemctl"):
+                continue
+            try:
+                res = runner(argv, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
+                if res.returncode == 0 and action == "stop" and unit_name not in services_stopped:
+                    services_stopped.append(unit_name)
+                elif res.returncode != 0:
+                    msg = (res.stderr or res.stdout or "").strip()
+                    if "not loaded" not in msg.lower() and "does not exist" not in msg.lower():
+                        warnings.append(f"{' '.join(argv)}: {msg[:160]}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                warnings.append(f"{' '.join(argv)} failed: {exc}")
+
+    for argv in (
+        ["systemctl", "daemon-reload"],
+        ["udevadm", "control", "--reload-rules"],
+    ):
+        if cmd_runner is None and not shutil.which(argv[0]):
+            continue
+        try:
+            res = runner(argv, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
+            if res.returncode == 0:
+                reloaded.append(" ".join(argv))
+            else:
+                reload_errors.append(
+                    f"{' '.join(argv)}: {(res.stderr or res.stdout or f'rc={res.returncode}').strip()[:160]}"
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            reload_errors.append(f"{' '.join(argv)}: {exc}")
+
+    for rerr in reload_errors:
+        warnings.append(f"Reload failed ({rerr})")
+
+    return {
+        "removed": len(reload_errors) == 0,
+        "found": True,
+        "dry_run": False,
+        "target": target,
+        "matched_ifaces": sorted_ifaces,
+        "removed_lines": removed_lines,
+        "udev_rules_path": str(udev_rules_path),
+        "systemd_unit_path": str(systemd_unit_path),
+        "ifup_script_path": str(ifup_script_path),
+        "ifup_updated": ifup_updated,
+        "services_stopped": services_stopped,
+        "reloaded": reloaded,
+        "reload_errors": reload_errors,
+        "warnings": warnings,
+        "remaining_rules": remaining_rules,
     }
 
 
@@ -768,11 +1023,10 @@ WantedBy=multi-user.target
         'RUN+="/usr/local/libexec/phonecluster-usb-phone-reconcile.sh"'
     )
 
-    magisk_boot_script = f"""#!/system/bin/sh
-# /data/adb/service.d/99-phonecluster-usb.sh (Tier 2 rooted Android / Magisk + Debian chroot)
-sleep 15
-nohup sh /data/local/phonecluster-usb-phone-reconcile.sh --watch >/dev/null 2>&1 &
-"""
+    from .android_helpers import render_magisk_usb_boot_script
+
+    safe_node_id = node.id if VALID_NODE_ID_RE.fullmatch(node.id or "") else ""
+    magisk_boot_script = render_magisk_usb_boot_script(eff_idx, prefix=prefix, node_id=safe_node_id)
 
     return {
         "node_id": node.id,
@@ -1104,9 +1358,36 @@ def remove_usb_isolation(
     return {"removed": True, "backends": removed_backends}
 
 
-def inspect_usb_isolation_status(*, cmd_runner: CommandRunner | None = None) -> dict[str, Any]:
+def _is_permission_error_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "permission denied",
+            "operation not permitted",
+            "must be root",
+            "you must be root",
+        )
+    )
+
+
+def inspect_usb_isolation_status(
+    *,
+    cmd_runner: CommandRunner | None = None,
+    persist_path: Path = DEFAULT_USB_ISOLATION_PERSIST_PATH,
+) -> dict[str, Any]:
     """Inspect whether `table inet phonecluster_usb` (or iptables fallback) is active and enforces IPv4+IPv6."""
     runner = cmd_runner or subprocess.run
+    permission_denied = False
+    try:
+        config_present = bool(persist_path.is_file())
+    except PermissionError:
+        config_present = False
+        permission_denied = True
+    except OSError:
+        config_present = False
+    config_path_str = str(persist_path)
+
     if cmd_runner is not None or shutil.which("nft"):
         try:
             res = runner(
@@ -1131,15 +1412,24 @@ def inspect_usb_isolation_status(*, cmd_runner: CommandRunner | None = None) -> 
                     "lateral_blocked": lateral_blocked,
                     "ntp_allowed": ntp_allowed,
                     "established_ok": established_ok,
+                    "permission_denied": False,
+                    "config_present": config_present,
+                    "config_path": config_path_str,
                     "raw": txt[:4000],
                 }
+            if res.returncode != 0 and _is_permission_error_text((res.stderr or "") + "\n" + (res.stdout or "")):
+                permission_denied = True
+        except PermissionError:
+            permission_denied = True
         except (OSError, subprocess.SubprocessError):
             pass
 
     if cmd_runner is not None or shutil.which("iptables"):
         try:
             r4 = runner(["iptables", "-S", "PHONECLUSTER_USB_IN"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
-            if r4.returncode == 0 and "-j DROP" in r4.stdout:
+            if r4.returncode != 0 and _is_permission_error_text((r4.stderr or "") + "\n" + (r4.stdout or "")):
+                permission_denied = True
+            elif r4.returncode == 0 and "-j DROP" in r4.stdout:
                 r4_in = runner(["iptables", "-S", "INPUT"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
                 if r4_in.returncode == 0 and r4_in.stdout.strip() and "-j PHONECLUSTER_USB_IN" not in r4_in.stdout:
                     return {
@@ -1150,6 +1440,9 @@ def inspect_usb_isolation_status(*, cmd_runner: CommandRunner | None = None) -> 
                         "lateral_blocked": False,
                         "ntp_allowed": False,
                         "established_ok": False,
+                        "permission_denied": False,
+                        "config_present": config_present,
+                        "config_path": config_path_str,
                         "raw": r4.stdout[:4000],
                     }
                 r4_fwd = runner(["iptables", "-S", "PHONECLUSTER_USB_FWD"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
@@ -1175,8 +1468,13 @@ def inspect_usb_isolation_status(*, cmd_runner: CommandRunner | None = None) -> 
                     "lateral_blocked": lateral_ok,
                     "ntp_allowed": "--dport 123" in r4.stdout,
                     "established_ok": "ESTABLISHED" in r4.stdout,
+                    "permission_denied": False,
+                    "config_present": config_present,
+                    "config_path": config_path_str,
                     "raw": r4.stdout[:4000],
                 }
+        except PermissionError:
+            permission_denied = True
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -1188,6 +1486,9 @@ def inspect_usb_isolation_status(*, cmd_runner: CommandRunner | None = None) -> 
         "lateral_blocked": False,
         "ntp_allowed": False,
         "established_ok": False,
+        "permission_denied": permission_denied,
+        "config_present": config_present,
+        "config_path": config_path_str,
         "raw": "",
     }
 
@@ -1658,4 +1959,747 @@ def collect_usb_security_audit(
         "error_spike_nodes": error_spike_nodes,
         "airgapped_l3_without_ntp": bool(airgapped_l3_count > 0 and iso_info.get("active") and not iso_info.get("ntp_allowed")),
         "unassigned_usb_links": [l for l in links if l["serial"] not in {r["serial"] for r in node_rows if r.get("serial")}],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Automated Hands-Free Reboot Verifier & ADB Lockdown Safety Interlock
+# ---------------------------------------------------------------------------
+
+def _reboot_verified_path(state_dir: Path | None = None) -> Path:
+    base = Path(state_dir) if state_dir is not None else (Path.home() / ".phonecluster")
+    return base / REBOOT_VERIFIED_FILENAME
+
+
+def _load_reboot_verified_map(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    nodes_obj = raw.get("nodes") if isinstance(raw.get("nodes"), dict) else raw
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in nodes_obj.items():
+        if not isinstance(k, str) or not VALID_NODE_ID_RE.fullmatch(k):
+            continue
+        if isinstance(v, dict) and isinstance(v.get("verified_at"), (int, float)) and not isinstance(v.get("verified_at"), bool):
+            out[k] = dict(v)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            ts = float(v)
+            out[k] = {
+                "verified_at": ts,
+                "verified_at_iso": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(),
+            }
+    return out
+
+
+def record_reboot_verified(
+    node_id: str,
+    *,
+    state_dir: Path | None = None,
+    timestamp: float | None = None,
+) -> dict[str, Any]:
+    """Persist a node's successful hands-free reboot verification timestamp (`0600` atomic write)."""
+    clean_id = _validate_usb_node_id(node_id)
+    if timestamp is not None:
+        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+            raise ValueError(f"timestamp must be a finite numeric epoch (got {timestamp!r})")
+        ts = float(timestamp)
+    else:
+        ts = float(time.time())
+    iso_str = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    dest = _reboot_verified_path(state_dir)
+    existing = _load_reboot_verified_map(dest)
+    existing[clean_id] = {"verified_at": ts, "verified_at_iso": iso_str}
+    payload = {"version": 1, "nodes": existing}
+    _atomic_write_text(dest, json.dumps(payload, indent=2, sort_keys=True) + "\n", mode=0o600)
+    return {
+        "node_id": clean_id,
+        "verified_at": ts,
+        "verified_at_iso": iso_str,
+        "path": str(dest),
+    }
+
+
+def get_reboot_verified_at(
+    node_id: str,
+    *,
+    state_dir: Path | None = None,
+) -> float | None:
+    """Return the last successful hands-free reboot verification epoch timestamp for `node_id`, or `None`."""
+    clean_id = _validate_usb_node_id(node_id)
+    dest = _reboot_verified_path(state_dir)
+    data = _load_reboot_verified_map(dest)
+    entry = data.get(clean_id)
+    if not isinstance(entry, dict):
+        return None
+    val = entry.get("verified_at")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def check_adb_disable_interlock(
+    node_id: str,
+    *,
+    force: bool = False,
+    state_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Gate disabling ADB on a prior verified hands-free reboot (unless `force=True`)."""
+    clean_id = _validate_usb_node_id(node_id)
+    if force:
+        return True, f"ADB disable safety interlock bypassed with --force for node '{clean_id}'."
+    verified_at = get_reboot_verified_at(clean_id, state_dir=state_dir)
+    if verified_at is not None:
+        iso_str = datetime.fromtimestamp(verified_at, tz=timezone.utc).isoformat()
+        return True, f"Node '{clean_id}' passed hands-free reboot verification at {iso_str}; safe to disable ADB."
+    return (
+        False,
+        f"Refusing to disable ADB on node '{clean_id}': hands-free reboot verification has not passed yet. "
+        f"Run `pc usb-hub verify-reboot {clean_id}` first to confirm automatic USB + worker recovery, "
+        "or pass `--force` to override.",
+    )
+
+
+def _probe_plain_http_refused(host: str, port: int, timeout: float = 3.0) -> bool:
+    """Actively probe plain HTTP `/health` to confirm a pinned-TLS worker refuses unencrypted traffic."""
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        resp.read(512)
+        return resp.status in {400, 403, 426, 497}
+    except (OSError, http.client.HTTPException, socket.timeout):
+        return True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _normalize_poll_result(
+    raw: Any,
+    node: NodeConfig,
+    *,
+    live_plain_http_probe: bool,
+    controller: Any,
+) -> dict[str, Any]:
+    """Normalize a `poll_fn(node)` dict or `NodeSnapshot` into a uniform health check record."""
+    if raw is None:
+        return {
+            "online": False,
+            "status": 0,
+            "tls_ok": False,
+            "plain_http_refused": False,
+            "health": {},
+            "error": "no response",
+        }
+    if hasattr(raw, "online") and hasattr(raw, "health"):
+        online = bool(getattr(raw, "online", False))
+        health = dict(getattr(raw, "health", {}) or {})
+        status = 200 if online else 0
+        error = str(getattr(raw, "error", "") or "")
+        explicit_tls: bool | None = None
+        explicit_plain_refused: bool | None = None
+    elif isinstance(raw, dict):
+        if "health" in raw and isinstance(raw["health"], dict):
+            health = dict(raw["health"])
+            online = bool(raw.get("online", True))
+        else:
+            health = dict(raw)
+            online = bool(raw.get("online", raw.get("ready_for_jobs", False)))
+        raw_status = raw.get("status", 200 if online else 0)
+        status = int(raw_status) if isinstance(raw_status, int) and not isinstance(raw_status, bool) else (200 if online else 0)
+        error = str(raw.get("error", "") or "")
+        explicit_tls = bool(raw["tls"]) if isinstance(raw.get("tls"), bool) else None
+        explicit_plain_refused = bool(raw["plain_http_refused"]) if "plain_http_refused" in raw else None
+    else:
+        return {
+            "online": False,
+            "status": 0,
+            "tls_ok": False,
+            "plain_http_refused": False,
+            "health": {},
+            "error": f"unsupported poll result type: {type(raw).__name__}",
+        }
+
+    tls_info = health.get("tls") if isinstance(health.get("tls"), dict) else {}
+    if explicit_tls is not None:
+        tls_ok = explicit_tls
+    elif tls_info:
+        tls_ok = bool(tls_info.get("enabled")) and bool(node.tls_fingerprint or tls_info.get("fingerprint_sha256"))
+    else:
+        tls_ok = bool(node.tls_fingerprint)
+
+    if explicit_plain_refused is not None:
+        plain_http_refused = explicit_plain_refused
+    elif "plain_http_allowed" in tls_info:
+        plain_http_refused = not bool(tls_info.get("plain_http_allowed"))
+    elif online and live_plain_http_probe:
+        try:
+            ctl_host, ctl_port, _ = controller.transport.control_endpoint(node)
+        except Exception:
+            ctl_host = node.effective_usb_host() or node.host
+            ctl_port = node.worker_port
+        plain_http_refused = _probe_plain_http_refused(ctl_host, ctl_port)
+    else:
+        plain_http_refused = False
+
+    return {
+        "online": online,
+        "status": status,
+        "tls_ok": tls_ok,
+        "plain_http_refused": plain_http_refused,
+        "health": health,
+        "error": error,
+    }
+
+
+def _find_node_in_controller(controller: Any, node_id: str) -> NodeConfig | None:
+    cfg = getattr(controller, "config", None)
+    if cfg is None:
+        return None
+    lock = getattr(controller, "config_lock", None)
+    if lock is not None:
+        with lock:
+            getter = getattr(cfg, "get_node", None)
+            if callable(getter):
+                return getter(node_id)
+            return next((n for n in getattr(cfg, "nodes", []) if n.id == node_id), None)
+    getter = getattr(cfg, "get_node", None)
+    if callable(getter):
+        return getter(node_id)
+    return next((n for n in getattr(cfg, "nodes", []) if n.id == node_id), None)
+
+
+def _is_ubuntu_touch_node(node: NodeConfig) -> bool:
+    tags = {str(t).lower() for t in (node.tags or [])}
+    if "ubuntu-touch" in tags or "ubports" in tags:
+        return True
+    if str(getattr(node, "ssh_user", "") or "").strip() == "phablet":
+        return True
+    if str(getattr(node, "os_type", "") or "").strip().lower() in {"ubuntu-touch", "ubports"}:
+        return True
+    return False
+
+
+def _build_ssh_target(node: NodeConfig) -> tuple[str, int]:
+    host = node.effective_usb_host() or node.host
+    user = str(node.ssh_user or "").strip()
+    port = _validate_port(int(node.ssh_port or 22), "ssh_port")
+    if not host or any(ch in host for ch in ("\x00", "\n", "\r", " ", ";", "|", "&", "$", "`", "'", '"')):
+        raise ValueError(f"Invalid SSH host {host!r}")
+    if user:
+        if any(ch in user for ch in ("\x00", "\n", "\r", " ", ";", "|", "&", "$", "`", "'", '"')) or user.startswith("-"):
+            raise ValueError(f"Invalid SSH user {user!r}")
+        return f"{user}@{host}", port
+    return host, port
+
+
+def verify_node_reboot(
+    controller: Any,
+    node_id: str,
+    *,
+    timeout_sec: float = 120.0,
+    state_dir: Path | None = None,
+    cmd_runner: CommandRunner | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    poll_fn: Callable[[NodeConfig], dict[str, Any]] | None = None,
+    sys_bus_usb: Path = SYS_BUS_USB_DIR,
+    sys_net_dir: Path = SYS_NET_DIR,
+) -> dict[str, Any]:
+    """Trigger a real node reboot and verify full hands-free recovery across all 5 layers.
+
+    Layers verified:
+    1. `usb_gadget_reenumerated`: pinned serial present in sysfs with active USB net driver
+       (`rndis_host`, `cdc_ncm`, or `cdc_ether`).
+    2. `master_pcusb_bringup`: `ip -br addr show dev pcusb<idx>` holds `<prefix>.<idx>.1/30`
+       AND `journalctl -u phonecluster-usb@pcusb<idx>.service` logged a post-reboot `Finished` line.
+    3. `phone_usb_persistence`: `rndis0`/`usb0` holds `<prefix>.<idx>.2/30` + `pref 5000` rule
+       (and `/data/local/tmp/pc-usb-boot.log` has post-reboot entries on Android).
+    4. `worker_tls_telemetry`: pinned HTTPS `/health` returns `200 OK`, `ready_for_jobs: True`,
+       plain HTTP refused, and live CPU/RAM/TEMP/BAT telemetry populated.
+    5. `battery_guard_survival`: if `vr-25/acc` is installed and `battery_pct > 60`, confirms
+       `battery_status != "CHARGING"`.
+
+    Persists `reboot_verified.json` (`0600`) ONLY when all checks pass.
+    """
+    clean_node_id = _validate_usb_node_id(node_id)
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or float(timeout_sec) <= 0:
+        raise ValueError(f"timeout_sec must be a positive number (got {timeout_sec!r})")
+    eff_timeout = float(timeout_sec)
+
+    node = _find_node_in_controller(controller, clean_node_id)
+    if node is None:
+        return {
+            "ok": False,
+            "node_id": clean_node_id,
+            "error": f"Unknown node '{clean_node_id}'",
+            "checks": [],
+            "last_reboot_verified_at": get_reboot_verified_at(clean_node_id, state_dir=state_dir),
+            "duration_sec": 0.0,
+        }
+
+    from .android_helpers import adb_run, adb_run_root
+
+    runner = cmd_runner or subprocess.run
+    start_mono = time.monotonic()
+    reboot_epoch = time.time()
+
+    raw_serial = node_usb_serial(node)
+    clean_serial = validate_usb_pin_serial(raw_serial) if raw_serial else ""
+    is_ut = _is_ubuntu_touch_node(node)
+    is_android = not is_ut
+    prefix, idx, host_ip, phone_ip = node_usb_subnet_info(node)
+    pinned_if = node_pinned_iface(node, idx)
+    cluster_cidr = f"{prefix}.0.0/16"
+
+    # 0. Trigger reboot via ADB (Android) or SSH (Ubuntu Touch / non-ADB fallback)
+    reboot_triggered = False
+    reboot_method = ""
+    reboot_error = ""
+
+    if clean_serial and is_android:
+        try:
+            r_reb = adb_run(clean_serial, ["reboot"], timeout=15.0, cmd_runner=cmd_runner)
+            if r_reb.returncode == 0:
+                reboot_triggered = True
+                reboot_method = f"adb -s {clean_serial} reboot"
+            else:
+                reboot_error = (r_reb.stderr or r_reb.stdout or f"adb reboot rc={r_reb.returncode}").strip()[:200]
+        except (OSError, subprocess.SubprocessError) as exc:
+            reboot_error = f"adb reboot failed: {exc}"
+
+    if not reboot_triggered:
+        try:
+            ssh_target, ssh_port = _build_ssh_target(node)
+            r_ssh = runner(
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=8",
+                    "-p",
+                    str(ssh_port),
+                    ssh_target,
+                    "sudo reboot || reboot",
+                ],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            stderr_low = (r_ssh.stderr or "").lower()
+            ssh_refused = any(
+                k in stderr_low
+                for k in ("permission denied", "connection refused", "could not resolve", "no route to host")
+            )
+            if r_ssh.returncode == 0 or (r_ssh.returncode == 255 and not ssh_refused):
+                reboot_triggered = True
+                reboot_method = f"ssh -p {ssh_port} {ssh_target} 'sudo reboot || reboot'"
+            else:
+                reboot_error = (r_ssh.stderr or r_ssh.stdout or f"ssh reboot rc={r_ssh.returncode}").strip()[:200]
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            if not reboot_error:
+                reboot_error = f"ssh reboot failed: {exc}"
+
+    def _do_poll() -> dict[str, Any]:
+        try:
+            raw_p = poll_fn(node) if poll_fn is not None else controller.check_node_health(node)
+        except Exception as exc:
+            raw_p = {"online": False, "error": str(exc)}
+        return _normalize_poll_result(
+            raw_p,
+            node,
+            live_plain_http_probe=(poll_fn is None),
+            controller=controller,
+        )
+
+    # Wait for disconnect + automatic reconnect within timeout_sec.
+    # Track both real elapsed time and simulated sleep_fn steps so offline unit tests never spin.
+    poll_step = min(3.0, max(0.5, eff_timeout / 20.0))
+    disconnect_budget = min(30.0, eff_timeout / 3.0)
+    simulated_elapsed = 0.0
+    saw_disconnect = False
+    reconnected = False
+    last_poll: dict[str, Any] = {
+        "online": False,
+        "status": 0,
+        "tls_ok": False,
+        "plain_http_refused": False,
+        "health": {},
+        "error": reboot_error or "not polled",
+    }
+
+    if reboot_triggered:
+        # Phase A: observe disconnect
+        while max(time.monotonic() - start_mono, simulated_elapsed) < disconnect_budget:
+            last_poll = _do_poll()
+            if not last_poll["online"]:
+                saw_disconnect = True
+                break
+            sleep_fn(poll_step)
+            simulated_elapsed += poll_step
+
+        # Phase B: wait for automatic reconnect
+        while max(time.monotonic() - start_mono, simulated_elapsed) < eff_timeout:
+            last_poll = _do_poll()
+            if last_poll["online"]:
+                reconnected = True
+                break
+            sleep_fn(poll_step)
+            simulated_elapsed += poll_step
+
+    checks: list[dict[str, Any]] = []
+
+    # Layer 1: usb_gadget_reenumerated
+    valid_l3_drivers = {"rndis_host", "cdc_ncm", "cdc_ether"}
+    live_dev = find_usb_device_by_serial(clean_serial, sys_bus_usb=sys_bus_usb) if clean_serial else None
+    live_links = inspect_usb_net_link_health(sys_net_dir=sys_net_dir, sys_bus_usb=sys_bus_usb)
+    matching_link = next(
+        (
+            ln
+            for ln in live_links
+            if (clean_serial and ln.get("serial") == clean_serial) or ln.get("iface") == pinned_if
+        ),
+        None,
+    )
+    dev_drivers = set((live_dev or {}).get("drivers") or [])
+    if matching_link and matching_link.get("driver"):
+        dev_drivers.add(str(matching_link["driver"]))
+    active_net_drivers = sorted(dev_drivers & valid_l3_drivers)
+    layer1_ok = bool(clean_serial and live_dev is not None and active_net_drivers)
+    checks.append(
+        {
+            "name": "usb_gadget_reenumerated",
+            "ok": layer1_ok,
+            "detail": (
+                f"Serial '{clean_serial}' present in sysfs with active driver(s): {', '.join(active_net_drivers)}"
+                if layer1_ok
+                else (
+                    f"Node '{clean_node_id}' has no enrolled USB serial"
+                    if not clean_serial
+                    else (
+                        f"Serial '{clean_serial}' not found in {sys_bus_usb}"
+                        if live_dev is None
+                        else f"Serial '{clean_serial}' present, but no active USB net driver in {sorted(valid_l3_drivers)} (found: {sorted(dev_drivers)})"
+                    )
+                )
+            ),
+        }
+    )
+
+    # Layer 2: master_pcusb_bringup
+    ip_has_host_cidr = False
+    ip_detail = ""
+    try:
+        r_ip = runner(
+            ["ip", "-br", "addr", "show", "dev", pinned_if],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        ip_out = (r_ip.stdout or "").strip()
+        ip_has_host_cidr = r_ip.returncode == 0 and f"{host_ip}/30" in ip_out
+        ip_detail = ip_out or (r_ip.stderr or "").strip() or f"rc={r_ip.returncode}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        ip_detail = str(exc)
+
+    journal_post_reboot_finished = False
+    journal_detail = ""
+    try:
+        r_jnl = runner(
+            [
+                "journalctl",
+                "-u",
+                f"phonecluster-usb@{pinned_if}.service",
+                "--since",
+                f"@{max(0, int(reboot_epoch) - 2)}",
+                "--no-pager",
+                "--output=short-unix",
+            ],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        j_out = (r_jnl.stdout or "").strip()
+        if r_jnl.returncode == 0 and j_out:
+            for jline in j_out.splitlines():
+                if "Finished" not in jline:
+                    continue
+                ts_m = re.match(r"^(\d+(?:\.\d+)?)\s", jline.strip())
+                if ts_m:
+                    if float(ts_m.group(1)) >= reboot_epoch - 5.0:
+                        journal_post_reboot_finished = True
+                        journal_detail = jline.strip()[:200]
+                        break
+                else:
+                    journal_post_reboot_finished = True
+                    journal_detail = jline.strip()[:200]
+                    break
+        if not journal_detail:
+            journal_detail = j_out[:180] or (r_jnl.stderr or "").strip()[:180] or "no post-reboot Finished entry"
+    except (OSError, subprocess.SubprocessError) as exc:
+        journal_detail = str(exc)
+
+    layer2_ok = bool(ip_has_host_cidr and journal_post_reboot_finished)
+    checks.append(
+        {
+            "name": "master_pcusb_bringup",
+            "ok": layer2_ok,
+            "detail": (
+                f"{pinned_if} holds {host_ip}/30 and phonecluster-usb@{pinned_if}.service logged post-reboot Finished"
+                if layer2_ok
+                else f"ip_ok={ip_has_host_cidr} ({ip_detail[:100]}); journal_finished_ok={journal_post_reboot_finished} ({journal_detail[:100]})"
+            ),
+        }
+    )
+
+    # Layer 3: phone_usb_persistence (+ inspect vr-25/acc presence for Layer 5)
+    phone_probe_script = (
+        "echo '---ADDR---'\n"
+        "(/system/bin/ip -4 addr show 2>/dev/null || ip -4 addr show 2>/dev/null || true)\n"
+        "echo '---RULE---'\n"
+        "(/system/bin/ip rule show 2>/dev/null || ip rule show 2>/dev/null || true)\n"
+        "echo '---BOOTLOG---'\n"
+        "echo \"BOOTLOG_MTIME=$(stat -c %Y /data/local/tmp/pc-usb-boot.log 2>/dev/null || true)\"\n"
+        "tail -n 20 /data/local/tmp/pc-usb-boot.log 2>/dev/null || true\n"
+        "echo '---ACC---'\n"
+        "if [ -f /data/adb/vr25/acc-data/config.txt ]; then echo 'ACC_INSTALLED=1'; else echo 'ACC_INSTALLED=0'; fi\n"
+        "echo \"ACC_BAT_PCT=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || true)\"\n"
+        "echo \"ACC_BAT_STATUS=$(cat /sys/class/power_supply/battery/status 2>/dev/null || true)\"\n"
+    )
+    phone_probe_out = ""
+    phone_probe_err = ""
+    if clean_serial and is_android:
+        try:
+            r_ph = adb_run_root(clean_serial, phone_probe_script, timeout=15.0, cmd_runner=cmd_runner)
+            if r_ph.returncode == 0 and r_ph.stdout:
+                phone_probe_out = r_ph.stdout
+            else:
+                phone_probe_err = (r_ph.stderr or r_ph.stdout or f"rc={r_ph.returncode}").strip()[:160]
+        except (OSError, subprocess.SubprocessError) as exc:
+            phone_probe_err = str(exc)
+
+    if not phone_probe_out:
+        try:
+            ssh_target, ssh_port = _build_ssh_target(node)
+            ssh_probe_cmd = (
+                "echo '---ADDR---'; ip -4 addr show 2>/dev/null || true; "
+                "echo '---RULE---'; ip rule show 2>/dev/null || true; "
+                "echo '---BOOTLOG---'; "
+                "if [ -f /data/local/tmp/pc-usb-boot.log ]; then "
+                "echo \"BOOTLOG_MTIME=$(stat -c %Y /data/local/tmp/pc-usb-boot.log 2>/dev/null || true)\"; "
+                "tail -n 20 /data/local/tmp/pc-usb-boot.log 2>/dev/null || true; fi; "
+                "echo '---ACC---'; "
+                "if [ -f /data/adb/vr25/acc-data/config.txt ]; then echo 'ACC_INSTALLED=1'; else echo 'ACC_INSTALLED=0'; fi"
+            )
+            r_sh = runner(
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=8",
+                    "-p",
+                    str(ssh_port),
+                    ssh_target,
+                    ssh_probe_cmd,
+                ],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            if r_sh.returncode == 0 and r_sh.stdout:
+                phone_probe_out = r_sh.stdout
+            elif not phone_probe_err:
+                phone_probe_err = (r_sh.stderr or r_sh.stdout or f"ssh rc={r_sh.returncode}").strip()[:160]
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            if not phone_probe_err:
+                phone_probe_err = str(exc)
+
+    addr_sec = ""
+    rule_sec = ""
+    bootlog_sec = ""
+    acc_sec = ""
+    if phone_probe_out:
+        sec_map: dict[str, list[str]] = {"ADDR": [], "RULE": [], "BOOTLOG": [], "ACC": []}
+        cur_sec = ""
+        for ln in phone_probe_out.splitlines():
+            s = ln.strip()
+            if s == "---ADDR---":
+                cur_sec = "ADDR"
+            elif s == "---RULE---":
+                cur_sec = "RULE"
+            elif s == "---BOOTLOG---":
+                cur_sec = "BOOTLOG"
+            elif s == "---ACC---":
+                cur_sec = "ACC"
+            elif cur_sec:
+                sec_map[cur_sec].append(ln)
+        addr_sec = "\n".join(sec_map["ADDR"])
+        rule_sec = "\n".join(sec_map["RULE"])
+        bootlog_sec = "\n".join(sec_map["BOOTLOG"])
+        acc_sec = "\n".join(sec_map["ACC"])
+
+    # Verify phone USB gadget interface holds <prefix>.<idx>.2/30
+    has_phone_iface_ip = False
+    cur_if_match = False
+    for ln in addr_sec.splitlines():
+        if re.match(r"^\d+:\s+(rndis0|usb0|ncm0)[@:]", ln.strip()):
+            cur_if_match = True
+        elif re.match(r"^\d+:\s+", ln.strip()):
+            cur_if_match = False
+        if cur_if_match and f"{phone_ip}/30" in ln:
+            has_phone_iface_ip = True
+            break
+        if any(ifc in ln for ifc in ("rndis0", "usb0", "ncm0")) and f"{phone_ip}/30" in ln:
+            has_phone_iface_ip = True
+            break
+
+    has_pref_5000 = any(
+        ("5000:" in ln or "pref 5000" in ln) and (cluster_cidr in ln)
+        for ln in rule_sec.splitlines()
+    )
+
+    bootlog_mtime: int | None = None
+    bootlog_content_lines: list[str] = []
+    for ln in bootlog_sec.splitlines():
+        if ln.startswith("BOOTLOG_MTIME="):
+            raw_mt = ln.split("=", 1)[1].strip()
+            if raw_mt.isdigit():
+                bootlog_mtime = int(raw_mt)
+        elif ln.strip():
+            bootlog_content_lines.append(ln.strip())
+
+    bootlog_ok = True
+    if is_android:
+        has_entries = bool(bootlog_content_lines)
+        mtime_fresh = (bootlog_mtime is None) or (bootlog_mtime >= int(reboot_epoch) - 60)
+        bootlog_ok = has_entries and mtime_fresh
+
+    layer3_ok = bool(has_phone_iface_ip and has_pref_5000 and bootlog_ok)
+    checks.append(
+        {
+            "name": "phone_usb_persistence",
+            "ok": layer3_ok,
+            "detail": (
+                f"Phone holds {phone_ip}/30 on USB gadget with pref 5000 rule for {cluster_cidr}"
+                + (" and fresh /data/local/tmp/pc-usb-boot.log" if is_android else "")
+                if layer3_ok
+                else (
+                    f"phone_ip_ok={has_phone_iface_ip}, pref_5000_ok={has_pref_5000}, bootlog_ok={bootlog_ok}"
+                    + (f" ({phone_probe_err})" if phone_probe_err and not phone_probe_out else "")
+                )
+            ),
+        }
+    )
+
+    # Layer 4: worker_tls_telemetry
+    health = last_poll.get("health") if isinstance(last_poll.get("health"), dict) else {}
+    has_cpu = any(health.get(k) is not None for k in ("cpu_cores", "cpu_pct", "load_1m"))
+    has_ram = any(health.get(k) is not None for k in ("mem_available_mb", "mem_total_mb"))
+    has_temp = health.get("temp_c") is not None
+    has_bat = health.get("battery_pct") is not None
+    ready_ok = bool(health.get("ready_for_jobs") is True)
+    https_200 = bool(last_poll.get("online") and last_poll.get("status") == 200 and last_poll.get("tls_ok"))
+    plain_refused = bool(last_poll.get("plain_http_refused"))
+    telemetry_ok = bool(has_cpu and has_ram and has_temp and has_bat)
+    layer4_ok = bool(https_200 and ready_ok and plain_refused and telemetry_ok)
+    missing_tel = [lbl for lbl, ok_flag in (("CPU", has_cpu), ("RAM", has_ram), ("TEMP", has_temp), ("BAT", has_bat)) if not ok_flag]
+    checks.append(
+        {
+            "name": "worker_tls_telemetry",
+            "ok": layer4_ok,
+            "detail": (
+                f"Pinned HTTPS /health 200 OK, ready_for_jobs=True, plain HTTP refused, telemetry live "
+                f"(temp={health.get('temp_c')}C, bat={health.get('battery_pct')}%)"
+                if layer4_ok
+                else (
+                    f"https_200={https_200}, ready_for_jobs={ready_ok}, plain_http_refused={plain_refused}, "
+                    f"missing_telemetry={missing_tel or 'none'}"
+                    + (f", err={last_poll.get('error')}" if last_poll.get("error") else "")
+                )
+            ),
+        }
+    )
+
+    # Layer 5: battery_guard_survival
+    acc_kv: dict[str, str] = {}
+    for ln in acc_sec.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            acc_kv[k.strip()] = v.strip()
+
+    if "acc_installed" in health:
+        acc_installed = bool(health.get("acc_installed"))
+    else:
+        acc_installed = acc_kv.get("ACC_INSTALLED") == "1"
+
+    bat_pct: float | None = None
+    raw_bp = health.get("battery_pct")
+    if isinstance(raw_bp, (int, float)) and not isinstance(raw_bp, bool):
+        bat_pct = float(raw_bp)
+    elif acc_kv.get("ACC_BAT_PCT", "").isdigit():
+        bat_pct = float(int(acc_kv["ACC_BAT_PCT"]))
+
+    bat_status = str(health.get("battery_status") or acc_kv.get("ACC_BAT_STATUS") or "").strip()
+    if acc_installed and bat_pct is not None and bat_pct > 60:
+        layer5_ok = bool(bat_status) and bat_status.upper() != "CHARGING"
+        layer5_detail = (
+            f"vr-25/acc active after reboot: battery at {int(bat_pct)}% (> 60%) and status is '{bat_status}' (not CHARGING)"
+            if layer5_ok
+            else f"vr-25/acc failed to pause charging after reboot: battery at {int(bat_pct)}% (> 60%) with status '{bat_status or 'unknown'}'"
+        )
+    elif acc_installed:
+        layer5_ok = True
+        layer5_detail = (
+            f"vr-25/acc installed; battery at {int(bat_pct)}% (<= 60% pause ceiling)"
+            if bat_pct is not None
+            else "vr-25/acc installed; battery percentage unavailable"
+        )
+    else:
+        layer5_ok = True
+        layer5_detail = "vr-25/acc not installed on node (skipped)"
+
+    checks.append(
+        {
+            "name": "battery_guard_survival",
+            "ok": layer5_ok,
+            "detail": layer5_detail,
+        }
+    )
+
+    all_ok = bool(reboot_triggered and reconnected and all(c["ok"] for c in checks))
+    if all_ok:
+        rec = record_reboot_verified(clean_node_id, state_dir=state_dir)
+        verified_at: float | None = rec["verified_at"]
+    else:
+        verified_at = get_reboot_verified_at(clean_node_id, state_dir=state_dir)
+
+    return {
+        "ok": all_ok,
+        "node_id": clean_node_id,
+        "reboot_triggered": reboot_triggered,
+        "reboot_method": reboot_method,
+        "reboot_error": reboot_error,
+        "saw_disconnect": saw_disconnect,
+        "reconnected": reconnected,
+        "checks": checks,
+        "last_reboot_verified_at": verified_at,
+        "duration_sec": round(time.monotonic() - start_mono, 2),
     }

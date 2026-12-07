@@ -1608,27 +1608,93 @@ class AppManager:
             )
             return {**result, **outcome}
 
-    def audit_containers(self) -> dict[str, Any]:
+    def audit_containers(self, config_path: Path | str | None = None) -> dict[str, Any]:
         """Query `GET /services/audit` across all configured cluster nodes in parallel."""
         with self.controller.config_lock:
             nodes = list(self.controller.config.nodes)
+            cfg_source = getattr(self.controller.config, "_source", None)
+        if config_path is None and isinstance(cfg_source, tuple) and cfg_source:
+            config_path = cfg_source[0]
+
+        tracked_cnames: set[str] = set()
+        try:
+            apps_state = self.load_apps_state(config_path=config_path, strict=False)
+            for app_name in apps_state:
+                tracked_cnames.add(f"pc-app-{app_name}")
+        except Exception:
+            pass
+
         if not nodes:
-            return {"nodes": [], "containers_checked": 0, "flagged_count": 0}
+            return {
+                "nodes": [],
+                "containers_checked": 0,
+                "flagged_count": 0,
+                "managed_flagged_count": 0,
+                "external_count": 0,
+                "external_containers": [],
+            }
 
         def _query(node: NodeConfig) -> dict[str, Any]:
             code, data = self._worker_request(node, "GET", "/services/audit", timeout_sec=8.0)
             if code != 200:
-                return {"node_id": node.id, "online": False, "containers_checked": 0, "flagged_count": 0, "containers": []}
-            return {"online": True, **data}
+                return {
+                    "node_id": node.id,
+                    "online": False,
+                    "containers_checked": 0,
+                    "flagged_count": 0,
+                    "managed_flagged_count": 0,
+                    "external_count": 0,
+                    "external_containers": [],
+                    "containers": [],
+                }
+            containers_raw = data.get("containers") if isinstance(data.get("containers"), list) else []
+            containers: list[dict[str, Any]] = []
+            managed_flagged_n = 0
+            ext_names: list[str] = []
+            for item in containers_raw:
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                cname = str(entry.get("container") or entry.get("name") or "")
+                # Older workers omitting managed_by_phonecluster default safely to True.
+                is_managed = bool(entry.get("managed_by_phonecluster", True))
+                if cname and cname in tracked_cnames:
+                    is_managed = True
+                entry["managed_by_phonecluster"] = is_managed
+                if is_managed:
+                    if entry.get("issues"):
+                        managed_flagged_n += 1
+                elif cname:
+                    ext_names.append(cname)
+                containers.append(entry)
+            return {
+                "online": True,
+                **data,
+                "node_id": str(data.get("node_id") or node.id),
+                "containers": containers,
+                "managed_flagged_count": managed_flagged_n,
+                "external_count": len(ext_names),
+                "external_containers": ext_names,
+            }
 
         rows: list[dict[str, Any]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
             for r in pool.map(_query, nodes):
                 rows.append(r)
+
+        external_containers: list[str] = []
+        for r in rows:
+            nid = str(r.get("node_id") or "")
+            for ext_name in (r.get("external_containers") or []):
+                external_containers.append(f"{nid}:{ext_name}" if nid else str(ext_name))
+
         return {
             "nodes": rows,
             "containers_checked": sum(int(r.get("containers_checked") or 0) for r in rows),
             "flagged_count": sum(int(r.get("flagged_count") or 0) for r in rows),
+            "managed_flagged_count": sum(int(r.get("managed_flagged_count") or 0) for r in rows),
+            "external_count": len(external_containers),
+            "external_containers": external_containers,
         }
 
     def service_logs(

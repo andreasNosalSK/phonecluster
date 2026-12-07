@@ -40,6 +40,7 @@ SNAP_BIN_DIR = Path("/snap/bin")
 SNAP_DOCKER_VAR_DIR = Path("/var/snap/docker")
 DOCKER_SOCKET_PATHS = (Path("/var/run/docker.sock"), Path("/run/docker.sock"))
 PODMAN_SOCKET_PATH = Path("/run/podman/podman.sock")
+DEFAULT_DEBIAN_CHROOT_PATH = "/data/local/linux/debian13"
 
 
 @dataclass
@@ -541,6 +542,104 @@ def read_battery_via_upower(timeout_sec: float = 3.0) -> BatteryInfo | None:
     )
 
 
+def detect_has_battery(power_supply_dir: Path | None = None) -> bool:
+    """Return True if this host has a system battery (sysfs, Termux:API, or Ubuntu Touch UPower).
+
+    Returns False on battery-less SBCs and Linux servers (Raspberry Pi, Orange Pi, desktops).
+    """
+    base_dir = POWER_SUPPLY_DIR if power_supply_dir is None else Path(power_supply_dir)
+    if base_dir.exists():
+        try:
+            for entry in sorted(base_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                scope = (_read_text_safe(entry / "scope") or "").strip().lower()
+                if scope == "device":
+                    continue
+                ps_type = (_read_text_safe(entry / "type") or "").strip().lower()
+                if ps_type == "battery":
+                    return True
+        except OSError:
+            pass
+
+    t_bat = read_battery_via_termux()
+    if t_bat is not None and (t_bat.percentage is not None or t_bat.source == "termux-api"):
+        return True
+
+    os_env = detect_os_environment()
+    if is_ubuntu_touch_os(os_env):
+        u_bat = read_battery_via_upower()
+        if u_bat is not None and (u_bat.percentage is not None or u_bat.source == "upower"):
+            return True
+
+    return False
+
+
+def is_debian_chroot_installed(chroot_path: str = DEFAULT_DEBIAN_CHROOT_PATH) -> bool:
+    """Return True if a non-symlinked Debian chroot rootfs exists at `chroot_path`."""
+    clean = str(chroot_path or "").strip()
+    if not clean or clean == "/":
+        return False
+    try:
+        root = Path(clean)
+        if root.is_symlink() or not root.is_dir():
+            return False
+        resolved_root = root.resolve()
+        for rel in (Path("etc/debian_version"), Path("bin/bash"), Path("usr/bin/bash")):
+            cand = root / rel
+            if not cand.exists() or cand.is_symlink():
+                continue
+            resolved_cand = cand.resolve()
+            try:
+                resolved_cand.relative_to(resolved_root)
+            except ValueError:
+                continue
+            if resolved_cand.is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def detect_runtime_env(
+    os_env: str | None = None,
+    docker_runtime: dict[str, Any] | None = None,
+    chroot_path: str = "",
+) -> str:
+    """Classify the node's effective runtime environment.
+
+    Returns one of: `"termux"`, `"debian-chroot"`, `"ubuntu-touch"`, `"linux-docker"`, or `"linux"`.
+    """
+    env = str(os_env if os_env is not None else detect_os_environment()).strip().lower()
+    if is_ubuntu_touch_os(env):
+        return "ubuntu-touch"
+
+    in_chroot_env = os.environ.get("PHONECLUSTER_IN_CHROOT", "").strip().lower() in {"1", "true", "yes"}
+    effective_chroot = str(chroot_path or "").strip()
+
+    if env == "termux":
+        if is_debian_chroot_installed(effective_chroot or DEFAULT_DEBIAN_CHROOT_PATH):
+            return "debian-chroot"
+        return "termux"
+
+    if in_chroot_env or (effective_chroot and is_debian_chroot_installed(effective_chroot)):
+        return "debian-chroot"
+    try:
+        if Path("/etc/debian_chroot").is_file() or (
+            env.startswith("debian") and Path("/system/build.prop").is_file()
+        ):
+            return "debian-chroot"
+    except OSError:
+        pass
+
+    dk = docker_runtime if docker_runtime is not None else detect_docker_runtime()
+    if isinstance(dk, dict) and dk.get("installed") and (
+        dk.get("socket_exists") or dk.get("socket_accessible")
+    ):
+        return "linux-docker"
+    return "linux"
+
+
 def read_battery_info() -> BatteryInfo:
     """Collect battery & temperature telemetry across Termux, Ubuntu Touch, or Debian/Linux."""
     info = read_battery_via_termux()
@@ -598,7 +697,7 @@ def read_load_average() -> tuple[float, float, float]:
     try:
         l1, l5, l15 = os.getloadavg()
         return (round(l1, 2), round(l5, 2), round(l15, 2))
-    except OSError:
+    except (OSError, AttributeError):
         pass
     try:
         parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
@@ -1034,6 +1133,7 @@ def collect_node_health(
     active_job_list: list[dict[str, Any]] | None = None,
     include_processes: bool = True,
     safety_only: bool = False,
+    chroot_path: str = "",
 ) -> dict[str, Any]:
     """Assemble full btop-grade node health payload for `/health` and master scheduling.
 
@@ -1041,9 +1141,13 @@ def collect_node_health(
     safety fast without spawning `ps`, probing ports, or disturbing `cpu_sampler`/`net_sampler`.
     """
     battery = read_battery_info()
+    has_battery = bool(detect_has_battery())
+    os_env = detect_os_environment()
+    effective_chroot = str(chroot_path or "").strip() or DEFAULT_DEBIAN_CHROOT_PATH
+    chroot_installed = is_debian_chroot_installed(effective_chroot)
     mem = read_memory_info()
     overheated = thermal_gate.evaluate(battery.temperature_c)
-    battery_hazard = is_battery_health_hazardous(battery.health)
+    battery_hazard = False if not has_battery else is_battery_health_hazardous(battery.health)
     low_ram = (
         mem["total_mb"] > 0 and mem["available_mb"] < safety.min_free_ram_mb
     )
@@ -1089,9 +1193,14 @@ def collect_node_health(
     )
 
     if safety_only:
+        runtime_env = detect_runtime_env(os_env=os_env, chroot_path=chroot_path)
+        chroot_flag = bool(chroot_installed or runtime_env == "debian-chroot")
         return {
             "node_id": node_id,
             "role": role,
+            "has_battery": has_battery,
+            "runtime_env": runtime_env,
+            "chroot_installed": chroot_flag,
             "mem_total_mb": mem["total_mb"],
             "mem_available_mb": mem["available_mb"],
             "mem_used_mb": mem["used_mb"],
@@ -1141,8 +1250,9 @@ def collect_node_health(
     else:
         listening_ports = []
     caps = detect_capabilities(listening_map=listening_map)
-    os_env = detect_os_environment()
     docker_rt = caps.get("docker_runtime") or {}
+    runtime_env = detect_runtime_env(os_env=os_env, docker_runtime=docker_rt, chroot_path=chroot_path)
+    chroot_flag = bool(chroot_installed or runtime_env == "debian-chroot")
     detected_tier, detected_pool = detect_node_tier(os_env, caps["tools"], docker_runtime=docker_rt)
 
     return {
@@ -1150,6 +1260,9 @@ def collect_node_health(
         "role": role,
         "hostname": socket.gethostname(),
         "os_env": os_env,
+        "runtime_env": runtime_env,
+        "chroot_installed": chroot_flag,
+        "has_battery": has_battery,
         "ubuntu_touch": is_ubuntu_touch_os(os_env),
         "tier": detected_tier,
         "pool": detected_pool,

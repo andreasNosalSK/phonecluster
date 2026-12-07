@@ -358,6 +358,10 @@ class WorkerState:
         if not isinstance(safety_health, dict):
             return
         safety_keys = (
+            "has_battery",
+            "runtime_env",
+            "chroot_installed",
+            "timestamp",
             "mem_total_mb",
             "mem_available_mb",
             "temp_c",
@@ -396,6 +400,7 @@ class WorkerState:
             workdir=self.workdir,
             cpu_sampler=self.cpu_sampler,
             net_sampler=self.net_sampler,
+            chroot_path=self.chroot_path,
         )
 
     def get_health(self) -> dict[str, Any]:
@@ -436,6 +441,7 @@ class WorkerState:
             health = self._collect_health()
         health.setdefault("node_id", self.node_id)
         health.setdefault("role", self.role)
+        health.setdefault("timestamp", int(now))
         tls_health: dict[str, Any] = {
             "enabled": bool(tls_fp),
             "fingerprint_sha256": tls_fp,
@@ -528,6 +534,7 @@ class WorkerState:
                         max_concurrency=self.max_concurrency,
                         workdir=self.workdir,
                         safety_only=True,
+                        chroot_path=self.chroot_path,
                     )
                     self._merge_safety_telemetry(health)
                 raw_reasons = health.get("not_ready_reasons")
@@ -1677,13 +1684,28 @@ class BatteryGuardLoop(threading.Thread):
                 thermal_gate=self.state.thermal_gate,
                 workdir=self.state.workdir,
                 safety_only=True,
+                chroot_path=self.state.chroot_path,
             )
             self.state._merge_safety_telemetry(health)
         safety = self.state.safety
+        has_battery = health.get("has_battery", True) is not False
         pct = health.get("battery_pct")
         status = str(health.get("battery_status", "UNKNOWN")).strip().upper().replace(" ", "_")
         bat_health = str(health.get("battery_health", "UNKNOWN")).strip().upper().replace(" ", "_")
         temp_c = health.get("temp_c")
+        overheated = health.get("overheated", False)
+
+        # Battery-less SBCs / servers (Raspberry Pi, Orange Pi, desktops) have no Li-Po cell:
+        # suppress charge_off, charge_on, and battery_hazard while keeping thermal_throttle intact.
+        if not has_battery:
+            self._battery_hazard_pending = False
+            if overheated:
+                self.state.record_safety_event(
+                    "thermal_throttle",
+                    f"Thermal gate blocks new jobs at {temp_c}C until the node cools to {safety.resume_temp_c}C.",
+                    health,
+                )
+            return
 
         hazardous = is_battery_health_hazardous(bat_health)
         healthy_reading = bat_health == "GOOD" and not health.get("telemetry_stale")
@@ -1691,7 +1713,6 @@ class BatteryGuardLoop(threading.Thread):
             self._battery_hazard_pending = True
         elif healthy_reading:
             self._battery_hazard_pending = False
-        overheated = health.get("overheated", False)
         if self._battery_hazard_pending or overheated:
             self.state.record_safety_event(
                 "charge_off",

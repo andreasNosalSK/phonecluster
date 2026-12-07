@@ -58,7 +58,30 @@ flowchart LR
 
 ---
 
-## Quickstart (3 Easy Steps, €0 Upfront)
+## Quickstart — Unified One-Command Onboarding (`pc onboard`)
+
+**Recommended Path (Zero Long URLs Typed on Phones):** Run everything straight from your Master (Raspberry Pi 5, Orange Pi Zero 3, or Linux PC):
+
+1. Check the 1-page **[Android Pre-Flight Checklist](docs/ANDROID_PREFLIGHT.md)** (or the full **[Android Beginner Guide](docs/ANDROID_BEGINNER_GUIDE.md)** for Path A/B/C, bootloader unlocking, and `vr-25/acc`).
+2. Plug your Android or Ubuntu Touch phone into your Master over USB and run **one command**:
+```bash
+# Preview the full 8-stage plan first (zero changes):
+pc onboard usb --dry-run
+
+# Onboard a USB phone + verify hands-free reboot survival across all 5 layers:
+pc onboard usb --verify-reboot
+
+# Or Dual-Plane (USB Control + 5 GHz Wi-Fi Data — auto-allowlists both Master IPs):
+pc onboard dual --wifi-host 192.168.1.201 --verify-reboot
+
+# Resume/fix an interrupted setup, upgrade to Debian 13 Tier 2, or cleanly retire a phone:
+pc onboard --repair usb1
+pc onboard --upgrade-tier2 usb1
+pc node remove usb1 --purge-udev
+```
+`pc onboard` automatically handles Master pre-flight checks, ADB diagnostics (`unauthorized`/`offline`/`no permissions`), root-aware branching (unrooted -> Zero-Root ADB Peer Mesh Tier 1; rooted -> Layer-3 `/30` RNDIS + Magisk `99-phonecluster-usb.sh` + MediaTek-safe `vr-25/acc`), SHA-256-verified cached Termux APKs, key-only SSH, strict pinned TLS (`network.require_worker_tls = true`), and optional 5-layer reboot verification (`pc usb-hub verify-reboot <node>`). See **[Tested Hardware Playbook](docs/DEVICES.md)** for Pi 5, Orange Pi Zero 3, Redmi Note 10 5G, Redmi Note 9 Pro, and Redmi Note 9T specifics.
+
+### Manual Wi-Fi / Legacy Fleet Quickstart (3 Steps, €0 Upfront)
 
 ### Step 1 — Prepare your phones (from your PC over USB)
 Install **Termux**, **Termux:Boot**, and **Termux:API** from the **exact same source** (all from [F-Droid](https://f-droid.org/) or all from GitHub Releases — **never** Google Play). Open Termux:Boot once manually on each phone.
@@ -82,13 +105,16 @@ curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/v1.2.3/
 
 ### Step 3 — Add more phones in 15 seconds (Secure Auto-Search Pairing!)
 1. On your **Master phone**, open a temporary 2-minute Pairing Window:
-   - Either click **Tab 5 → Open Pairing Window (2 min)** in the Web Control Center (`pc dashboard`), OR run `pc pair` in terminal → note the **6-digit PIN** (e.g. `482-917`).
+   - Either click **Tab 6 → Open Pairing Window (2 min)** in the Web Control Center (`pc dashboard`), OR run `pc pair` in terminal → note the **6-digit PIN** (e.g. `482-917`).
 2. On your **new Worker phone**, run `pc join` (or `curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash` → pick Worker):
    - It automatically finds your Master on Wi-Fi, verifies the fingerprint & 6-digit PIN over **2048-bit Diffie-Hellman**, saves its own unique least-privilege token, configures Termux:Boot, and starts the worker!
    - The pairing window immediately auto-closes so strangers on Wi-Fi can never join.
 
 ```bash
 pc                                    # Open interactive numbered menu
+pc onboard usb --verify-reboot        # One-command Android / Ubuntu Touch onboarding & 5-layer reboot test
+pc usb-hub verify-reboot usb1         # Hands-free reboot verification (unlocks ADB lockdown interlock)
+pc node remove usb1 --purge-udev      # Cleanly retire a node & remove its 75-udev pin
 pc top                                # Pretty multi-device shared btop + Terminal Control!
 pc dashboard                          # Start Web Control Center (--require-auth for shared Wi-Fi)
 pc pair                               # (Master) Open 2-min encrypted Pairing Window (6-digit PIN)
@@ -204,13 +230,17 @@ To publish the current version without bumping it (for example the first release
 
 ## Documentation
 
+- **[Android Beginner Guide (From Zero to 24/7 Worker)](docs/ANDROID_BEGINNER_GUIDE.md)** — Path A/B/C decision table, Tier 1 vs. Tier 2 vs. Tier 3 reality check, unlocking/flashing/Magisk/`vr-25/acc` playbook, power-outage recovery, and troubleshooting table.
+- **[Android 1-Page Pre-Flight Checklist](docs/ANDROID_PREFLIGHT.md)** — Printable Android OS settings card matching `pc onboard` Stage 2.
+- **[Tested Hardware Playbook](docs/DEVICES.md)** — Field-tested recipes for Raspberry Pi 5, Orange Pi Zero 3, Redmi Note 10 5G (`camellia`), Redmi Note 9 Pro (`miatoll`), and Redmi Note 9T (`cannong`).
 - **[Security Architecture & Pairing Protocol](docs/SECURITY.md)** — Threat model, 2048-bit DH + PIN pairing, per-node token isolation, pinned TLS for Master ↔ worker traffic, stealth LAN posture, and shared Wi-Fi lockdown.
-- **[Complete Step-by-Step Setup Guide](docs/SETUP_GUIDE.md)** — Android settings, ADB fleet setup, secure pairing, and troubleshooting.
+- **[Complete Step-by-Step Setup Guide](docs/SETUP_GUIDE.md)** — Unified `pc onboard`, manual Android settings, ADB fleet setup, secure pairing, and troubleshooting.
 - **[Ubuntu Touch & Snap Docker Guide](docs/UBUNTU_TOUCH_DOCKER.md)** — Clustering two Ubuntu Touch (UBports) phones with Docker via Snap, read-only rootfs `systemd --user` services, `repowerd` wake-locks, and optional Docker Swarm.
 - **[USB 3.0 Hub Routing Guide (Zero Wi-Fi)](docs/USB_HUB_ROUTING.md)** — Connecting 2–6+ phones through one powered USB 3.0 hub via zero-root ADB Peer Mesh or Layer-3 `/30` RNDIS subnets (eliminating `10.15.19.82` / `192.168.42.x` collisions).
 - **[Debian 13 & Docker Upgrade Guide](docs/DEBIAN13_AND_DOCKER.md)** — Upgrading to Tier 2 rooted Debian 13 ARM64 chroot, ACC battery protection, Home Assistant, and Tier 3 Docker/Droidspaces.
 - **[Workloads & Automation Cookbook](docs/WORKLOADS.md)** — Recipes for Parallel Python/Bash, `distcc` Compiler PC, Local AI (`llama.cpp`), OpenMPI, and Home Assistant smart-plug battery protection.
 - **[REST & Discovery API Reference](docs/API.md)** — Worker endpoints, Dashboard API, and UDP LAN discovery schema.
+- **[Contributing Guide](CONTRIBUTING.md)** & **[Changelog](CHANGELOG.md)** — Invariants, manifest rules, testing, and release history.
 
 ---
 

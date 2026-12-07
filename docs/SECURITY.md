@@ -7,7 +7,7 @@ PhoneCluster is built with **security first**: adding a new phone on your Wi-Fi 
 ## 1. Stealth-by-Default LAN Posture
 
 - **Workers are completely silent on UDP by default.** Running phones do **not** advertise their hostname, SSH username, OS, or specs on UDP port `8766` unless you explicitly pass `--discover`.
-- **Pairing is CLOSED by default.** Both `/api/pair/hello` and `/api/pair/complete` reject all requests (`HTTP 403`) outside an explicit, short-lived Pairing Window opened by the authenticated Master owner (`pc pair` or Web UI → Tab 5).
+- **Pairing is CLOSED by default.** Both `/api/pair/hello` and `/api/pair/complete` reject all requests (`HTTP 403`) outside an explicit, short-lived Pairing Window opened by the authenticated Master owner (`pc pair` or Web UI → Tab 6).
 - **On-demand temporary beacon:** Only while a 2-minute Pairing Window is open does the Master answer UDP `8766` pairing searches (`phonecluster_pair_search_v1`) with non-sensitive info (`cluster_name`, `pair_port`, `session_id`, visual `fingerprint`, seconds remaining). The instant a phone finishes pairing (or the timer expires), the beacon stops and the cluster goes completely silent again.
 
 ---

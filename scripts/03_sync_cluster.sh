@@ -7,6 +7,7 @@ CONFIG_PATH="${PHONECLUSTER_CONFIG:-config/cluster.json}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULE_ROOT="${PHONECLUSTER_MODULE_ROOT:-${REPO_ROOT}}"
 REMOTE_DIR="~/phonecluster"
+REMOTE_DIR_EXPLICIT=0
 SETUP_KEYS=0
 SKIP_LOCAL=""
 DRY_RUN=0
@@ -41,7 +42,7 @@ while [[ $# -gt 0 ]]; do
       SKIP_LOCAL="$2"; shift 2 ;;
     --remote-dir)
       [[ $# -ge 2 ]] || { echo "Error: --remote-dir requires a path" >&2; exit 2; }
-      REMOTE_DIR="$2"; shift 2 ;;
+      REMOTE_DIR="$2"; REMOTE_DIR_EXPLICIT=1; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
   esac
@@ -52,11 +53,72 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
   exit 1
 fi
 
+ABS_CONFIG_PATH="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${CONFIG_PATH}")"
+
 # Extract & strictly validate node list via phonecluster.config (blocks SSH option injection & normalizes role casing)
 NODES_PSV="$(python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${SKIP_LOCAL}" ${SELECTED_NODES[@]+"${SELECTED_NODES[@]}"} <<'PY'
-import sys
+import ipaddress, shutil, socket, subprocess, sys
 sys.path.insert(0, sys.argv[2])
-from phonecluster.config import load_config
+from phonecluster.config import is_loopback_or_unspecified_host, load_config, normalize_host
+from phonecluster.discovery import detect_local_ip
+
+def _collect_local_ips() -> set:
+    ips = set()
+    try:
+        lip = normalize_host(detect_local_ip())
+        if lip:
+            ips.add(lip)
+    except Exception:
+        pass
+    for name in {socket.gethostname(), socket.getfqdn()}:
+        if not name:
+            continue
+        try:
+            for _f, _t, _p, _c, sa in socket.getaddrinfo(name, None):
+                addr = normalize_host(str(sa[0]).split("%", 1)[0])
+                if addr:
+                    ips.add(addr)
+        except OSError:
+            pass
+    ip_bin = shutil.which("ip")
+    if ip_bin:
+        try:
+            res = subprocess.run([ip_bin, "-o", "addr", "show"], capture_output=True, text=True, timeout=3.0, check=False)
+            for line in (res.stdout or "").splitlines():
+                parts = line.split()
+                for i, tok in enumerate(parts):
+                    if tok in {"inet", "inet6"} and i + 1 < len(parts):
+                        addr = normalize_host(parts[i + 1].split("/", 1)[0].split("%", 1)[0])
+                        if addr:
+                            ips.add(addr)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ips
+
+local_names = {n.lower() for n in (socket.gethostname(), socket.getfqdn()) if n}
+local_ips = _collect_local_ips()
+
+def _is_local_master(node) -> bool:
+    if node.role != "master":
+        return False
+    host = normalize_host(node.host)
+    if is_loopback_or_unspecified_host(host):
+        return True
+    if host.lower() in local_names or host in local_ips:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        fam = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+        sock = socket.socket(fam, socket.SOCK_DGRAM)
+        try:
+            sock.connect((host, 9))
+            if normalize_host(sock.getsockname()[0]) == host:
+                return True
+        finally:
+            sock.close()
+    except (ValueError, OSError):
+        pass
+    return False
 
 cfg = load_config(sys.argv[1])
 skip_id, *requested = sys.argv[3:]
@@ -86,6 +148,7 @@ for n in nodes:
         str(n.ssh_port),
         n.ssh_user,
         n.role,
+        "1" if _is_local_master(n) else "0",
     ]
     if any("|" in f or "\n" in f or "\r" in f for f in fields):
         raise SystemExit(f"Invalid control/delimiter character in node entry: {n.id}")
@@ -115,41 +178,64 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   if [[ -d "${REPO_ROOT}/apps" ]]; then
     RESOURCE_PATHS+=(apps)
   fi
-  tar --exclude='__pycache__' --exclude='*.pyc' --exclude='apps/custom' --exclude='apps/custom/*' \
+  tar \
+    --exclude='logs' --exclude='logs/*' \
+    --exclude='.git' --exclude='.git/*' \
+    --exclude='.phonecluster' --exclude='.phonecluster/*' \
+    --exclude='config' --exclude='config/*' \
+    --exclude='__pycache__' --exclude='*.pyc' \
+    --exclude='apps/custom' --exclude='apps/custom/*' \
     -cf "${SYNC_ARCHIVE}" -C "${MODULE_ROOT}" phonecluster \
     -C "${REPO_ROOT}" "${RESOURCE_PATHS[@]}"
   ARCHIVE_SHA="$(python3 -c "${ARCHIVE_HASH_CODE}" "${SYNC_ARCHIVE}")"
 fi
 
-if [[ "${DRY_RUN}" -eq 0 && "${SETUP_KEYS}" -eq 1 && ! -f "${HOME}/.ssh/id_ed25519" ]]; then
+HAS_REMOTE_NODES=0
+if printf '%s\n' "${NODES_PSV}" | grep -q '|0$'; then
+  HAS_REMOTE_NODES=1
+fi
+
+if [[ "${DRY_RUN}" -eq 0 && "${SETUP_KEYS}" -eq 1 && "${HAS_REMOTE_NODES}" -eq 1 && ! -f "${HOME}/.ssh/id_ed25519" ]]; then
   echo "Generating SSH key (~/.ssh/id_ed25519)..."
   mkdir -p -m 700 "${HOME}/.ssh"
   chmod 700 "${HOME}/.ssh"
   ssh-keygen -t ed25519 -N "" -f "${HOME}/.ssh/id_ed25519"
 fi
 
-while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE <&3; do
-  [[ -z "${NODE_ID}" ]] && continue
-  TARGET="${HOST}"
-  [[ -n "${SSH_USER}" ]] && TARGET="${SSH_USER}@${HOST}"
+pin_node_tls_from_json() {
+  local node_id="$1"
+  local raw_json="$2"
+  python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${node_id}" "${raw_json}" <<'PY'
+import json, sys
+cfg_path, module_root, node_id, raw = sys.argv[1:]
+sys.path.insert(0, module_root)
+from phonecluster.workertls import format_fingerprint, pin_node_fingerprint, short_fingerprint
 
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "Would transfer code and config, pin the TLS certificate, then restart '${NODE_ID}' (${ROLE}) at ${TARGET}:${SSH_PORT}"
-    continue
-  fi
+lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith("{")]
+try:
+    info = json.loads(lines[-1]) if lines else {}
+except ValueError:
+    info = {}
+if not isinstance(info, dict) or not info.get("available") or not info.get("fingerprint"):
+    reason = (info.get("error") if isinstance(info, dict) else "") or "no reply from the node"
+    print(f"  TLS: WARNING: '{node_id}' has no TLS certificate ({reason})", file=sys.stderr)
+    print(f"       The Master refuses it unless you allow legacy HTTP: pc tls allow-http {node_id}", file=sys.stderr)
+    raise SystemExit(0)
+try:
+    res = pin_node_fingerprint(cfg_path, node_id, info["fingerprint"])
+except Exception as exc:
+    print(f"  TLS: ERROR: could not persist certificate pin for '{node_id}': {exc}", file=sys.stderr)
+    raise SystemExit(1)
+if res["status"] == "changed":
+    print(f"  TLS: '{node_id}' has a NEW certificate; re-pinned "
+          f"(was {short_fingerprint(res['previous'])}..., now {format_fingerprint(res['fingerprint'])})")
+elif res["status"] == "pinned":
+    print(f"  TLS: pinned '{node_id}' certificate SHA-256 {format_fingerprint(res['fingerprint'])}")
+else:
+    print(f"  TLS: '{node_id}' certificate unchanged ({short_fingerprint(res['fingerprint'])}...)")
+PY
+}
 
-  echo "=== Syncing '${NODE_ID}' (${ROLE}) -> ${TARGET}:${SSH_PORT} ==="
-
-  if [[ "${SETUP_KEYS}" -eq 1 ]]; then
-    ssh-copy-id -p "${SSH_PORT}" -- "${TARGET}"
-  fi
-
-  # POSIX-safe single-quote escaping via Python shlex.quote (immune to spaces/metacharacters/quotes)
-  SQ_RDIR="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${REMOTE_DIR}")"
-  SQ_NID="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${NODE_ID}")"
-
-  # Use POSIX shell syntax for the remote command, including Termux and Ubuntu Touch shells.
-  REMOTE_PATH="set -eu; RDIR=${SQ_RDIR}; case \"\$RDIR\" in '~') RDIR=\"\$HOME\" ;; '~/'*) RDIR=\"\$HOME/\${RDIR#??}\" ;; esac"
 ARCHIVE_SAFE_CHECK='import os, pathlib, sys, tarfile
 archive, dest = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
 if dest.is_symlink():
@@ -169,6 +255,129 @@ with tarfile.open(archive, "r") as tf:
             cur = cur / part
             if cur.is_symlink():
                 raise SystemExit(f"Refusing to extract through symlink: {cur}")'
+
+while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; do
+  [[ -z "${NODE_ID}" ]] && continue
+  TARGET="${HOST}"
+  [[ -n "${SSH_USER}" ]] && TARGET="${SSH_USER}@${HOST}"
+
+  if [[ "${IS_LOCAL_MASTER}" == "1" ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "Would ensure/pin local TLS certificate and restart local Master worker '${NODE_ID}' (${ROLE}) directly (no SSH)"
+      continue
+    fi
+
+    echo "=== Syncing local Master '${NODE_ID}' (${ROLE}) locally (no SSH) ==="
+    LOCAL_RUN_DIR="${REPO_ROOT}"
+    if [[ "${REMOTE_DIR_EXPLICIT}" -eq 1 ]]; then
+      case "${REMOTE_DIR}" in
+        '~') EXPANDED_RDIR="${HOME}" ;;
+        '~/'*) EXPANDED_RDIR="${HOME}/${REMOTE_DIR#??}" ;;
+        *) EXPANDED_RDIR="${REMOTE_DIR}" ;;
+      esac
+      SAME_AS_REPO="$(python3 -c 'import os, sys; print("1" if os.path.realpath(sys.argv[1]) == os.path.realpath(sys.argv[2]) else "0")' "${EXPANDED_RDIR}" "${REPO_ROOT}")"
+      if [[ "${SAME_AS_REPO}" != "1" ]]; then
+        LOCAL_RUN_DIR="${EXPANDED_RDIR}"
+        mkdir -p "${LOCAL_RUN_DIR}/config" "${LOCAL_RUN_DIR}/logs"
+        python3 -c "${ARCHIVE_SAFE_CHECK}" "${SYNC_ARCHIVE}" "${LOCAL_RUN_DIR}"
+        if tar --help 2>&1 | grep -q -- '--warning'; then
+          tar --warning=no-timestamp -xf "${SYNC_ARCHIVE}" -C "${LOCAL_RUN_DIR}"
+        else
+          tar -xf "${SYNC_ARCHIVE}" -C "${LOCAL_RUN_DIR}"
+        fi
+      fi
+    fi
+
+    TLS_JSON="$(
+      PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+        python3 -m phonecluster.workertls ensure --node-id "${NODE_ID}" || true
+    )"
+    pin_node_tls_from_json "${NODE_ID}" "${TLS_JSON}"
+
+    LOCAL_LOG_DIR="${LOCAL_RUN_DIR}/logs"
+    LOCAL_PID_FILE="${LOCAL_LOG_DIR}/worker-${NODE_ID}.pid"
+    mkdir -p "${LOCAL_LOG_DIR}"
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    LOCAL_UT_UNIT="${HOME}/.config/systemd/user/phonecluster-worker.service"
+    LOCAL_RESTARTED_SYSTEMD=0
+    if [[ -f "${LOCAL_UT_UNIT}" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+      if grep -Fq -- "--node-id ${NODE_ID}" "${LOCAL_UT_UNIT}" 2>/dev/null; then
+        if systemctl --user is-active --quiet phonecluster-worker.service 2>/dev/null || systemctl --user is-enabled --quiet phonecluster-worker.service 2>/dev/null; then
+          systemctl --user daemon-reload >/dev/null 2>&1 || true
+          systemctl --user restart phonecluster-worker.service
+          echo "Restarted local systemd --user phonecluster-worker.service for '${NODE_ID}'"
+          LOCAL_RESTARTED_SYSTEMD=1
+        fi
+      fi
+    fi
+    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]]; then
+      if [[ -f "${LOCAL_PID_FILE}" ]]; then
+        OLD_PID="$(cat "${LOCAL_PID_FILE}" 2>/dev/null || true)"
+        if [[ "${OLD_PID}" =~ ^[0-9]+$ ]] && (( OLD_PID > 1 )) && kill -0 "${OLD_PID}" 2>/dev/null; then
+          SHOULD_KILL=1
+          if [[ -d /proc ]]; then
+            if [[ -r "/proc/${OLD_PID}/cmdline" ]]; then
+              OLD_CMDLINE="$(tr '\0' ' ' < "/proc/${OLD_PID}/cmdline" 2>/dev/null || true)"
+              [[ "${OLD_CMDLINE}" == *"phonecluster"* ]] || SHOULD_KILL=0
+            else
+              SHOULD_KILL=0
+            fi
+          fi
+          if [[ "${SHOULD_KILL}" -eq 1 ]]; then
+            kill "${OLD_PID}" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              kill -0 "${OLD_PID}" 2>/dev/null || break
+              sleep 0.3
+            done
+            if kill -0 "${OLD_PID}" 2>/dev/null; then
+              kill -9 "${OLD_PID}" 2>/dev/null || true
+              sleep 0.2
+            fi
+          fi
+        fi
+      fi
+      if command -v pkill >/dev/null 2>&1; then
+        NODE_ID_RE="${NODE_ID//./\\.}"
+        pkill -f "phonecluster_cli\.py.*worker --node-id ${NODE_ID_RE}(\$| )" 2>/dev/null || true
+        sleep 0.2
+      fi
+      (
+        cd "${LOCAL_RUN_DIR}"
+        nohup python3 "${LOCAL_RUN_DIR}/phonecluster_cli.py" \
+          --config "${ABS_CONFIG_PATH}" \
+          worker --node-id "${NODE_ID}" \
+          >> "${LOCAL_LOG_DIR}/worker-${NODE_ID}.log" 2>&1 < /dev/null &
+        echo "$!" > "${LOCAL_PID_FILE}"
+      )
+      NEW_PID="$(cat "${LOCAL_PID_FILE}" 2>/dev/null || true)"
+      sleep 0.4
+      if [[ -z "${NEW_PID}" ]] || ! kill -0 "${NEW_PID}" 2>/dev/null; then
+        echo "ERROR: Local Master worker '${NODE_ID}' exited immediately! Recent log:" >&2
+        tail -n 12 "${LOCAL_LOG_DIR}/worker-${NODE_ID}.log" >&2 || true
+        exit 1
+      fi
+      echo "Started local Master worker '${NODE_ID}' (PID ${NEW_PID})"
+    fi
+    continue
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "Would transfer code and config, pin the TLS certificate, then restart '${NODE_ID}' (${ROLE}) at ${TARGET}:${SSH_PORT}"
+    continue
+  fi
+
+  echo "=== Syncing '${NODE_ID}' (${ROLE}) -> ${TARGET}:${SSH_PORT} ==="
+
+  if [[ "${SETUP_KEYS}" -eq 1 ]]; then
+    ssh-copy-id -p "${SSH_PORT}" -- "${TARGET}"
+  fi
+
+  # POSIX-safe single-quote escaping via Python shlex.quote (immune to spaces/metacharacters/quotes)
+  SQ_RDIR="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${REMOTE_DIR}")"
+  SQ_NID="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${NODE_ID}")"
+
+  # Use POSIX shell syntax for the remote command, including Termux and Ubuntu Touch shells.
+  REMOTE_PATH="set -eu; RDIR=${SQ_RDIR}; case \"\$RDIR\" in '~') RDIR=\"\$HOME\" ;; '~/'*) RDIR=\"\$HOME/\${RDIR#??}\" ;; esac"
   REMOTE_UNPACK="${REMOTE_PATH}
 mkdir -p \"\$RDIR/config\" \"\$RDIR/logs\"
 ARCHIVE=\$(mktemp \"\$RDIR/.phonecluster-sync.XXXXXX\")
@@ -180,7 +389,15 @@ if [ \"\$CHECKSUM\" != '${ARCHIVE_SHA}' ]; then
     exit 1
 fi
 python3 -c '${ARCHIVE_SAFE_CHECK}' \"\$ARCHIVE\" \"\$RDIR\"
-tar -xf \"\$ARCHIVE\" -C \"\$RDIR\"
+TAR_EXTRA=''
+if tar --help 2>&1 | grep -q -- '--warning'; then
+    TAR_EXTRA='--warning=no-timestamp'
+fi
+if [ -n \"\$TAR_EXTRA\" ]; then
+    tar \"\$TAR_EXTRA\" -xf \"\$ARCHIVE\" -C \"\$RDIR\"
+else
+    tar -xf \"\$ARCHIVE\" -C \"\$RDIR\"
+fi
 cd \"\$RDIR\"
 python3 -m phonecluster.config_transfer config/cluster.json"
   REMOTE_REVISION="$(
@@ -198,35 +415,7 @@ python3 -m phonecluster.config_transfer config/cluster.json"
     ssh -p "${SSH_PORT}" -- "${TARGET}" \
       "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.workertls ensure --node-id ${SQ_NID}" < /dev/null || true
   )"
-  python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${NODE_ID}" "${TLS_JSON}" <<'PY'
-import json, sys
-cfg_path, module_root, node_id, raw = sys.argv[1:]
-sys.path.insert(0, module_root)
-from phonecluster.workertls import format_fingerprint, pin_node_fingerprint, short_fingerprint
-
-lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith("{")]
-try:
-    info = json.loads(lines[-1]) if lines else {}
-except ValueError:
-    info = {}
-if not isinstance(info, dict) or not info.get("available") or not info.get("fingerprint"):
-    reason = (info.get("error") if isinstance(info, dict) else "") or "no reply from the phone"
-    print(f"  TLS: WARNING: '{node_id}' has no TLS certificate ({reason})", file=sys.stderr)
-    print(f"       The Master refuses it unless you allow legacy HTTP: pc tls allow-http {node_id}", file=sys.stderr)
-    raise SystemExit(0)
-try:
-    res = pin_node_fingerprint(cfg_path, node_id, info["fingerprint"])
-except Exception as exc:
-    print(f"  TLS: ERROR: could not persist certificate pin for '{node_id}': {exc}", file=sys.stderr)
-    raise SystemExit(1)
-if res["status"] == "changed":
-    print(f"  TLS: '{node_id}' has a NEW certificate; re-pinned over SSH "
-          f"(was {short_fingerprint(res['previous'])}..., now {format_fingerprint(res['fingerprint'])})")
-elif res["status"] == "pinned":
-    print(f"  TLS: pinned '{node_id}' certificate SHA-256 {format_fingerprint(res['fingerprint'])}")
-else:
-    print(f"  TLS: '{node_id}' certificate unchanged ({short_fingerprint(res['fingerprint'])}...)")
-PY
+  pin_node_tls_from_json "${NODE_ID}" "${TLS_JSON}"
 
   # Build scoped config locally FIRST so a Python failure NEVER truncates remote config/cluster.json to 0 bytes
   SCOPED_CFG="$(python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${NODE_ID}" "${ROLE}" "${HOST}" "${SSH_PORT}" "${SSH_USER}" <<'PY'

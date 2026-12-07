@@ -12,11 +12,12 @@ import re
 import secrets
 import stat
 import tempfile
+import threading
 import urllib.parse
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
 from .appsecrets import validate_app_secret_key
 
@@ -24,6 +25,11 @@ DEFAULT_WORKER_PORT = 8765
 DEFAULT_SSH_PORT = 8022
 DEFAULT_GATEWAY_PORT = 8888
 DEFAULT_CONFIG_PATH = Path("config/cluster.json")
+SBC_DEFAULT_THERMAL_OVERRIDE: dict[str, float] = {
+    "block_temp_c": 65.0,
+    "resume_temp_c": 60.0,
+    "pause_running_at_c": 70.0,
+}
 VALID_TRANSPORT_MODES: tuple[str, ...] = ("auto", "dual_plane", "usb_only", "wifi_only")
 APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -79,10 +85,23 @@ def validate_chroot_path(path: str) -> str:
     return clean.rstrip("/")
 
 
+def default_ssh_for_os(os_env: str, detected_user: str = "") -> tuple[str, int]:
+    """Return OS-aware `(ssh_user, ssh_port)` defaults for Ubuntu Touch, Android/Termux, or Linux."""
+    norm = str(os_env or "").strip().lower()
+    user_clean = str(detected_user or "").strip()
+    if norm == "ubuntu-touch" or norm.startswith("ubuntu-touch-") or norm == "ubports":
+        return ("phablet", 22)
+    if norm in {"termux", "android"} or norm.startswith(("android-", "android_", "termux-", "termux_")):
+        return (user_clean, DEFAULT_SSH_PORT)
+    return (user_clean or os.environ.get("USER", "").strip(), 22)
+
+
 def validate_thermal_policy(
     block_temp_c: Any,
     resume_temp_c: Any,
     pause_running_at_c: Any,
+    *,
+    has_battery: bool = True,
 ) -> tuple[dict[str, float], str]:
     """Validate thermal thresholds with enforced hysteresis and return `(policy, lipo_warning)`."""
     blk = _parse_float_field(block_temp_c, 40.0, "block_temp_c")
@@ -99,7 +118,7 @@ def validate_thermal_policy(
             f"pause_running_at_c ({pau}C) must be between block_temp_c ({blk}C) and 95.0C"
         )
     warn = ""
-    if blk > 45.0 or pau > 50.0:
+    if has_battery and (blk > 45.0 or pau > 50.0):
         warn = (
             f"Li-Po battery safety warning: block_temp_c={blk:.1f}C / pause_running_at_c={pau:.1f}C "
             "exceeds recommended 45C phone battery thermal ceiling; prolonged heat accelerates battery swelling."
@@ -1597,6 +1616,7 @@ def create_default_config(
     worker_hosts: list[str] | None = None,
     ssh_user: str = "",
     ssh_port: int = DEFAULT_SSH_PORT,
+    master_has_battery: bool | None = None,
 ) -> ClusterConfig:
     """Generate a validated default cluster config with a fresh secret token."""
     clean_master = validate_host(master_host)
@@ -1604,6 +1624,15 @@ def create_default_config(
     clean_ssh_port = _parse_int_field(ssh_port, DEFAULT_SSH_PORT, "ssh_port")
     if not (1 <= clean_ssh_port <= 65535):
         raise ValueError(f"ssh_port must be between 1 and 65535 (got {ssh_port})")
+    if master_has_battery is None:
+        from .telemetry import detect_has_battery, detect_os_environment, is_ubuntu_touch_os
+
+        local_os = detect_os_environment()
+        if local_os != "termux" and not is_ubuntu_touch_os(local_os):
+            master_has_battery = detect_has_battery()
+        else:
+            master_has_battery = True
+    master_thermal_override = dict(SBC_DEFAULT_THERMAL_OVERRIDE) if master_has_battery is False else {}
     raw_workers = worker_hosts if worker_hosts is not None else [
         "192.168.1.202",
         "192.168.1.203",
@@ -1627,6 +1656,7 @@ def create_default_config(
             weight=1.2,
             tags=["master", "ufs", "5g"],
             notes="Master phone (highest RAM + UFS storage, e.g., Redmi Note 9T / 9 5G)",
+            thermal_override=master_thermal_override,
         )
     ]
     for idx, host in enumerate(workers, start=1):
@@ -1735,3 +1765,86 @@ def _write_config(out: Path, payload: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+class ConfigAutoReloader:
+    """Track `(mtime_ns, size, sha256_revision)` of `cluster.json` and hot-reload changes safely."""
+
+    def __init__(
+        self,
+        controller: Any,
+        config_path: str | Path | None,
+        on_reload: Callable[[ClusterConfig], None] | None = None,
+    ) -> None:
+        self.controller = controller
+        self.config_path: Path | None = Path(config_path) if config_path is not None else None
+        self.on_reload = on_reload
+        self._lock = threading.Lock()
+        self._last_sig: tuple[int, int, str] | None = self._read_signature()
+
+    def _read_signature(self) -> tuple[int, int, str] | None:
+        if self.config_path is None:
+            return None
+        try:
+            target = _canonical_config_path(self.config_path)
+            st = target.stat()
+            rev = hashlib.sha256(target.read_bytes()).hexdigest()
+            return (int(st.st_mtime_ns), int(st.st_size), rev)
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def last_signature(self) -> tuple[int, int, str] | None:
+        with self._lock:
+            return self._last_sig
+
+    def _apply_to_controller(self, new_cfg: ClusterConfig) -> None:
+        self.controller.config = new_cfg
+        headers = getattr(self.controller, "headers", None)
+        if isinstance(headers, dict):
+            self.controller.headers = {**headers, "Authorization": f"Bearer {new_cfg.auth_token}"}
+
+    def check_and_reload(self) -> bool:
+        """Reload `config_path` via `load_config()` under `controller.config_lock` if changed on disk."""
+        if self.config_path is None:
+            return False
+        reloaded_cfg: ClusterConfig | None = None
+        with self._lock:
+            sig = self._read_signature()
+            if sig is None:
+                return False
+            if self._last_sig is not None:
+                if sig == self._last_sig:
+                    return False
+                if sig[2] == self._last_sig[2]:
+                    # Only metadata changed (identical SHA-256 content) — update signature without reload
+                    self._last_sig = sig
+                    return False
+            try:
+                new_cfg = load_config(self.config_path)
+            except (OSError, ValueError, TypeError, KeyError):
+                # Swallow transient partial-write or invalid JSON errors without crashing
+                return False
+            loaded_rev = new_cfg._source[1] if new_cfg._source else sig[2]
+            try:
+                target = _canonical_config_path(self.config_path)
+                st_after = target.stat()
+                new_sig = (int(st_after.st_mtime_ns), int(st_after.st_size), loaded_rev)
+            except (OSError, ValueError):
+                new_sig = (sig[0], sig[1], loaded_rev)
+
+            cfg_lock = getattr(self.controller, "config_lock", None)
+            if cfg_lock is not None:
+                with cfg_lock:
+                    self._apply_to_controller(new_cfg)
+            else:
+                self._apply_to_controller(new_cfg)
+            self._last_sig = new_sig
+            reloaded_cfg = new_cfg
+
+        if reloaded_cfg is not None and self.on_reload is not None:
+            try:
+                self.on_reload(reloaded_cfg)
+            except Exception:
+                pass
+        return reloaded_cfg is not None

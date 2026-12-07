@@ -450,9 +450,77 @@ if [[ "${IS_TERMUX}" -eq 1 ]]; then
 elif [[ "${IS_UBUNTU_TOUCH}" -eq 1 ]]; then
   ENV_LABEL="Ubuntu Touch (UBports)"
 fi
+
+HOST_LABEL="$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'unknown')"
+DETECTED_ROLE="none"
+if [[ -f "${INSTALL_DIR}/config/cluster.json" ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    DETECTED_ROLE="$(python3 - "${INSTALL_DIR}/config/cluster.json" <<'PYROLE' 2>/dev/null || printf 'none'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    nodes = data.get("nodes") if isinstance(data, dict) else None
+    if isinstance(nodes, list) and nodes:
+        roles = [str(n.get("role") or "worker").strip().lower() for n in nodes if isinstance(n, dict)]
+        if "master" in roles:
+            print("master")
+        elif roles:
+            print("worker")
+        else:
+            print("none")
+    else:
+        print("none")
+except Exception:
+    print("none")
+PYROLE
+)"
+  elif grep -qE '"role"[[:space:]]*:[[:space:]]*"master"' "${INSTALL_DIR}/config/cluster.json" 2>/dev/null; then
+    DETECTED_ROLE="master"
+  elif grep -qE '"nodes"[[:space:]]*:' "${INSTALL_DIR}/config/cluster.json" 2>/dev/null; then
+    DETECTED_ROLE="worker"
+  fi
+fi
+
+MASTER_OVERWRITE_CONFIRMED=0
+pc_guard_master_overwrite() {
+  if [[ "${DETECTED_ROLE}" != "master" || "${ROLE}" != "worker" || "${MASTER_OVERWRITE_CONFIRMED}" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "${PHONECLUSTER_CONFIRM_OVERWRITE_MASTER:-}" == "1" ]]; then
+    echo "WARNING: PHONECLUSTER_CONFIRM_OVERWRITE_MASTER=1 set — proceeding to reconfigure Master '${HOST_LABEL}' as worker." >&2
+    MASTER_OVERWRITE_CONFIRMED=1
+    return 0
+  fi
+  echo >&2
+  echo "============================================================" >&2
+  echo "  WARNING: THIS HOST IS ALREADY CONFIGURED AS MASTER!" >&2
+  echo "============================================================" >&2
+  echo "  Host: ${HOST_LABEL} | OS: ${ENV_LABEL} | Detected Role: ${DETECTED_ROLE}" >&2
+  echo "  Config: ${INSTALL_DIR}/config/cluster.json" >&2
+  echo "  Reconfiguring a Master as a Worker can overwrite its control plane config." >&2
+  if [[ "${NON_INTERACTIVE}" -eq 1 ]]; then
+    echo "Error: Refusing to overwrite existing Master as Worker in --non-interactive mode." >&2
+    echo "       Set PHONECLUSTER_CONFIRM_OVERWRITE_MASTER=1 explicitly if you intend to replace this Master." >&2
+    exit 1
+  fi
+  CONFIRM_OVERWRITE="$(ask "Confirm Master overwrite — type 'OVERWRITE MASTER' to continue: " "")"
+  if [[ "${CONFIRM_OVERWRITE}" != "OVERWRITE MASTER" ]]; then
+    echo "Aborted: Master configuration at ${INSTALL_DIR}/config/cluster.json was left untouched." >&2
+    exit 1
+  fi
+  MASTER_OVERWRITE_CONFIRMED=1
+}
+
+echo "------------------------------------------------------------"
+echo "  Host: ${HOST_LABEL} | OS: ${ENV_LABEL} | Detected Role: ${DETECTED_ROLE}"
+echo "------------------------------------------------------------"
 echo "Install path : ${INSTALL_DIR}"
 echo "Environment  : ${ENV_LABEL}"
 echo
+
+# Guard immediately if --worker was requested on a host already configured as Master
+pc_guard_master_overwrite
 
 # 1. Install OS packages cleanly
 if [[ "${IS_TERMUX}" -eq 1 ]]; then
@@ -510,6 +578,8 @@ if [[ -z "${ROLE}" && "${NON_INTERACTIVE}" -eq 0 ]]; then
     *) ROLE="cli-only" ;;
   esac
 fi
+
+pc_guard_master_overwrite
 
 if [[ "${ROLE}" == "master" ]]; then
   if [[ -f "${INSTALL_DIR}/config/cluster.json" ]]; then
