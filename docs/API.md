@@ -292,4 +292,25 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 - `GET /api/usb-hardening/status` — Live USB security audit (per-node mode, serial/VID, pinned `pcusb*` interface, sysfs driver/speed/`power/control`/RX-TX error counters, `75-udev`, `nftables` IPv4/IPv6 isolation, `USBGuard` BadUSB precedence, socket helper readiness) plus Freeze Watchdog config, update-lock state, and recent recovery events.
 - `GET /api/usb-hardening/preview?kind=udev|nft|usbguard|helper` — Generates read-only preview artifacts (`75-phonecluster-usb.rules` + `phonecluster-usb@.service`, `table inet phonecluster_usb`, `/etc/usbguard/rules.conf`, or `phonecluster-usb-recover.{socket,service}`).
 - `POST /api/usb-hardening/watchdog/config` *(403 unless `--require-auth`)* — Validates and atomically persists `usb_watchdog` policy (`enabled`, `usb_fail_threshold`, `cooldown_sec`, `max_resets_per_hour`, `allow_uhubctl`, `poll_interval_sec`, `dual_plane_wifi_reconcile`) and starts/stops the watchdog.
-- `POST /api/usb-hardening/watchdog/run` *(403 unless `--require-auth`)* — Runs a single immediate USB freeze watchdog pass (respects `update.lock`, `device_absent`, cooldown, and hourly reset caps).
+- `POST /api/usb-hardening/watchdog/run` *(403 unless `--require-auth`)* — Runs a single immediate USB freeze watchdog pass (respects `update.lock`, `device_absent`, `intentionally_powered_off`, cooldown, and hourly reset caps).
+
+---
+
+## 5. v1.0 Observability, Phone-Native, Resilience & Friendly HTTPS Endpoints
+
+### Worker Extensions
+- `GET /health` now also includes `platform` (normalized `arch`, `init_system`, `docker_flavor`, `tier_variant`) and `needs_secret_hydration` (apps requiring Master secret re-push after worker reboot).
+- `POST /services/<name>/hydrate-secrets` *(Signed/Pinned TLS)* — Injects transient resolved `secret://` env values (via bare `-e KEY` + subprocess `env=` on Tier 3 Snap Docker or ephemeral `0600` tmpfs on Tier 2) without persisting plaintext values to `services.json`.
+
+### Dashboard Read Endpoints *(Bearer auth required; `/pwa/*` static shell is public)*
+- `GET /pwa/{manifest.json,icon.svg,mobile.css,sw.js,register.js}` — 100% offline LAN mobile PWA assets (Service Worker is strictly network-only for `/api/*`, non-`GET`, and `Authorization` requests).
+- `GET /api/logs/recent` & `GET /api/logs/stream` — Bounded RAM merged cluster log snapshot and SSE stream (max 4 concurrent clients, exits immediately on server shutdown, secret-redacted).
+- `GET /api/power` — Live cluster wattage (reusing `battery_guard.extract_battery_details()` + optional LAN-SSRF-validated smart plug), rolling Wh/day, and estimated monthly energy cost.
+- `GET /api/phone-native/status` — Status for `ups_guard`, `charge_loop`, `wan_failover`, and `phone_sensors`.
+- `GET /api/secrets` — Metadata ONLY (`name`, `version`, `sha256_prefix`, `updated_at`; **never plaintext values**).
+- `GET /api/cron`, `GET /api/standby`, `GET /api/ingress/hostnames`, `GET /api/ingress/dns-rewrites`.
+
+### Dashboard Mutating Endpoints *(All enforce CSRF + Bearer + HTTP 403 unless `--require-auth`)*
+- `POST /api/ups/config`, `POST /api/charge-loop/config`, `POST /api/charge-loop/toggle`, `POST /api/wan-failover/config`
+- `POST /api/cron/trigger` & `POST /api/cron/pause` *(Whitelisted built-in maintenance jobs ONLY; arbitrary shell cron jobs are strictly CLI-only)*
+- `POST /api/ingress/hostname/register` & `POST /api/ingress/hostname/remove` *(Shared SNI-strict HTTPS listener defaults to unprivileged reserved port `9443`, never `443` or `8443`; per-host isolated `__Host-pc_app_auth` forward-auth cookies with WebSocket/streaming passthrough)*

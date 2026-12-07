@@ -308,3 +308,31 @@ New curated 24/7 profiles and stacks (all ARM64-verified, zero port collisions):
 - **Lightweight Ops:** `beszel-hub` (`:8092`), `ntfy-alerts` (`:8094`), `ops-watch-stack`
 - **Knowledge & Docs:** `memos-notes` (`:5230`), `linkding-bookmarks` (`:9092`), `stirling-pdf` (`:8096`), `knowledge-stash-stack`
 - **Media & Gaming:** `mediamtx-cam-hub` (`:8555` RTSP / `:8886` HLS / `:8887` WebRTC), `minecraft-network-stack` (`redis-cache` + `minecraft-paper` `:25566` + `velocity-proxy` `:25565`)
+
+---
+
+## 8. Friendly HTTPS Hostnames (`.home.arpa:9443`), Android 16 AVF & postmarketOS/Nura
+
+### Friendly Local HTTPS Hostnames & Isolated Forward-Auth
+1. Initialize the offline Local Cluster CA once: `pc ingress tls init`.
+2. Register a friendly hostname on the reserved unprivileged HTTPS port **`9443`** (never `443` inside unprivileged daemons, and never `8443` which belongs to `code-server`):
+   ```bash
+   pc ingress hostname-add grafana node1:3002 --require-cluster-login
+   pc ingress dns-rewrites   # Export AdGuard Home .home.arpa DNS rewrites
+   pc ingress portless-docs  # Optional nftables 443 -> 9443 redirect instructions
+   ```
+   > **Note:** Enable `--require-cluster-login` only on browser web UIs — leave it OFF for non-browser API/sync clients (`radicale`, `obsidian-livesync`, `restic-rest-server`) and raw TCP protocols (MQTT, Minecraft, RTSP).
+
+### Android 16 AVF Worker (`Tier 2b` — Unrooted Debian VM)
+Inside Android 16's built-in Linux Terminal (`crosvm` Debian VM), run:
+```bash
+bash scripts/08_android16_avf_setup.sh --check
+```
+Enable inbound port `8765/tcp` in Android 16 Terminal **Port Control** (or join the VM to Tailscale/WireGuard) so the Master can reach it across Android's NAT.
+
+### postmarketOS / Nura Worker (`Tier 3p` — Mainline Linux 6.x + OpenRC)
+Run the strict POSIX setup script (compatible with BusyBox `ash`, no `bash` needed):
+```sh
+sh scripts/09_postmarketos_node_setup.sh --check
+```
+Verify `rc_cgroup_mode="unified"` in `/etc/rc.conf` and `rc-update add docker default` for native non-Snap Docker containers.

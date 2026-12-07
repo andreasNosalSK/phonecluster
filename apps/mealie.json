@@ -1,0 +1,39 @@
+{
+  "name": "mealie",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["mealie", "recipes", "kitchen", "meal-plan", "homelab"],
+  "hardware_notes": "Self-hosted recipe manager & meal planner (9925/tcp, >=384 MB RAM on SQLite). Public signup is disabled (ALLOW_SIGNUP=false); configure the household admin on first launch.",
+  "description": "Mealie Self-Hosted Recipe Manager, Meal Planner & Shopping List (9925/tcp)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "mealie",
+  "ports": [
+    { "proto": "tcp", "internal": 9000, "expose": 9925 }
+  ],
+  "healthcheck": { "tcp": 9000, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ALLOW_SIGNUP": "false",
+    "DB_ENGINE": "sqlite"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/mealie-recipes/mealie:v2.6.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "data", "container": "/app/data" }
+      ],
+      "env": {}
+    }
+  }
+}

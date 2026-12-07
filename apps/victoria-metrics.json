@@ -1,0 +1,56 @@
+{
+  "name": "victoria-metrics",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["metrics", "timeseries", "prometheus", "monitoring", "observability"],
+  "hardware_notes": "Low-RAM Prometheus-compatible TSDB (8428/tcp) with LAN allow_from, cluster login, and VM_HTTP_AUTH_PASSWORD (`pc apps credentials victoria-metrics`). 30d retention limits MicroSD writes.",
+  "description": "VictoriaMetrics Fast Low-Memory Time-Series Database & PromQL Engine (8428/tcp)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "victoria-metrics",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8428,
+      "expose": 8428,
+      "allow_from": ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    }
+  ],
+  "healthcheck": { "tcp": 8428, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "VM_HTTP_AUTH_USERNAME": "phonecluster",
+    "VM_HTTP_AUTH_PASSWORD": "{{secret:victoria-metrics}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "victoriametrics/victoria-metrics:v1.107.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "command": [
+        "-storageDataPath=/victoria-metrics-data",
+        "-httpListenAddr=:8428",
+        "-retentionPeriod=30d"
+      ],
+      "mounts": [
+        { "subpath": "data", "container": "/victoria-metrics-data" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["ca-certificates"],
+      "workdir": "/srv/phonecluster/victoria-metrics",
+      "install_cmd": "mkdir -p /srv/phonecluster/victoria-metrics/data",
+      "start_cmd": "case \"${VM_HTTP_AUTH_PASSWORD:-}\" in ''|'{{'*) echo 'Error: VM_HTTP_AUTH_PASSWORD is not set' >&2; exit 1;; esac; exec /srv/phonecluster/victoria-metrics/victoria-metrics-prod -storageDataPath=/srv/phonecluster/victoria-metrics/data -httpListenAddr=:8428 -retentionPeriod=30d -httpAuth.username=\"${VM_HTTP_AUTH_USERNAME:-phonecluster}\" -httpAuth.password=\"${VM_HTTP_AUTH_PASSWORD}\""
+    }
+  }
+}

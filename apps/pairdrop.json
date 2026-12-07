@@ -1,0 +1,43 @@
+{
+  "name": "pairdrop",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["pairdrop", "airdrop", "share", "webrtc", "lan", "homelab"],
+  "hardware_notes": "Zero-config AirDrop-style local file sharing across phones & laptops (3014/tcp). Protected by cluster login + RFC1918 allow_from.",
+  "description": "PairDrop Local Network Cross-Platform File Sharing Server (3014/tcp)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 128,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "pairdrop",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3014,
+      "allow_from": ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    }
+  ],
+  "healthcheck": { "tcp": 3000, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/pairdrop:1.11.2",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "config", "container": "/config" }
+      ],
+      "env": {}
+    }
+  }
+}

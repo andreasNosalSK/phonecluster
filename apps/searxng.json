@@ -1,0 +1,46 @@
+{
+  "name": "searxng",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": ["searxng", "search", "metasearch", "privacy", "ai", "open-webui"],
+  "hardware_notes": "LAN-friendly private metasearch engine (8084/tcp, ~180 MB RAM). Plugs into open-webui web search (http://searxng:8080/search?format=json). Protected by cluster login + RFC1918 allow_from.",
+  "description": "SearXNG Privacy-Respecting Metasearch Engine for LAN & Open WebUI (8084/tcp)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "searxng",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8084,
+      "allow_from": ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    }
+  ],
+  "healthcheck": { "tcp": 8080, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SEARXNG_SECRET": "{{secret:searxng}}",
+    "SEARXNG_LIMITER": "false",
+    "SEARXNG_BASE_URL": "https://searxng.home.arpa:9443/"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "docker.io/searxng/searxng:2025.2.15-4a3c7f1",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "etc-searxng", "container": "/etc/searxng" }
+      ],
+      "env": {}
+    }
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "name": "pocketbase",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["pocketbase", "sqlite", "baas", "backend", "api", "auth"],
+  "hardware_notes": "Embedded SQLite backend & realtime API (8091/tcp -> 8090). Bootstraps superuser from PB_ADMIN_EMAIL + PB_ADMIN_PASSWORD (`pc apps credentials pocketbase`).",
+  "description": "PocketBase Embedded SQLite Backend-as-a-Service, Auth & Realtime API (8091/tcp)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "pocketbase",
+  "ports": [
+    { "proto": "tcp", "internal": 8090, "expose": 8091 }
+  ],
+  "healthcheck": { "tcp": 8090, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PB_ADMIN_EMAIL": "admin@phonecluster.local",
+    "PB_ADMIN_PASSWORD": "{{secret:pocketbase}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/muchobien/pocketbase:0.25.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "case \"${PB_ADMIN_PASSWORD:-}\" in ''|'{{'*) echo 'Error: PB_ADMIN_PASSWORD is not set' >&2; exit 1;; esac; /usr/local/bin/pocketbase superuser upsert \"${PB_ADMIN_EMAIL:-admin@phonecluster.local}\" \"${PB_ADMIN_PASSWORD}\" --dir=/pb_data || true; exec /usr/local/bin/pocketbase serve --http=0.0.0.0:8090 --dir=/pb_data"
+      ],
+      "mounts": [
+        { "subpath": "data", "container": "/pb_data" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["ca-certificates", "unzip"],
+      "workdir": "/srv/phonecluster/pocketbase",
+      "install_cmd": "mkdir -p /srv/phonecluster/pocketbase/pb_data",
+      "start_cmd": "case \"${PB_ADMIN_PASSWORD:-}\" in ''|'{{'*) echo 'Error: PB_ADMIN_PASSWORD is not set' >&2; exit 1;; esac; mkdir -p /srv/phonecluster/pocketbase/pb_data && /srv/phonecluster/pocketbase/pocketbase superuser upsert \"${PB_ADMIN_EMAIL:-admin@phonecluster.local}\" \"${PB_ADMIN_PASSWORD}\" --dir=/srv/phonecluster/pocketbase/pb_data && exec /srv/phonecluster/pocketbase/pocketbase serve --http=0.0.0.0:8091 --dir=/srv/phonecluster/pocketbase/pb_data"
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "kavita",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["kavita", "ebooks", "manga", "comics", "epub", "homelab"],
+  "hardware_notes": "Fast cross-device ebook, manga & comic reader (5000/tcp). Built-in admin registration on first launch; place books in ~/phonecluster/docker-data/kavita/library.",
+  "description": "Kavita Self-Hosted Ebook, Manga, Comic & PDF Reading Server (5000/tcp)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "kavita",
+  "ports": [
+    { "proto": "tcp", "internal": 5000, "expose": 5000 }
+  ],
+  "healthcheck": { "tcp": 5000, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/jvmilazz0/kavita:0.8.4",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "config", "container": "/kavita/config" },
+        { "subpath": "library", "container": "/library", "read_only": true }
+      ],
+      "env": {}
+    }
+  }
+}

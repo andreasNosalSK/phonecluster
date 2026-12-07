@@ -1,0 +1,47 @@
+{
+  "name": "vikunja",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["vikunja", "tasks", "todo", "kanban", "productivity", "homelab"],
+  "hardware_notes": "Self-hosted to-do & Kanban task manager (3456/tcp, SQLite). Registration is disabled by default (VIKUNJA_SERVICE_ENABLEREGISTRATION=false) with persistent DB & file storage.",
+  "description": "Vikunja Self-Hosted To-Do, Kanban & Project Task Manager (3456/tcp, Tier 3 & Tier 2)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 160,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "vikunja",
+  "ports": [
+    { "proto": "tcp", "internal": 3456, "expose": 3456 }
+  ],
+  "healthcheck": { "tcp": 3456, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "VIKUNJA_SERVICE_JWTSECRET": "{{secret:vikunja-jwt}}",
+    "VIKUNJA_DATABASE_TYPE": "sqlite",
+    "VIKUNJA_DATABASE_PATH": "/db/vikunja.db",
+    "VIKUNJA_SERVICE_ENABLEREGISTRATION": "false"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "vikunja/vikunja:0.24.6",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "db", "container": "/db" },
+        { "subpath": "files", "container": "/app/vikunja/files" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["ca-certificates"],
+      "workdir": "/srv/phonecluster/vikunja",
+      "start_cmd": "mkdir -p /srv/phonecluster/vikunja/db /srv/phonecluster/vikunja/files && export VIKUNJA_DATABASE_TYPE=sqlite VIKUNJA_DATABASE_PATH=/srv/phonecluster/vikunja/db/vikunja.db VIKUNJA_SERVICE_INTERFACE=:3456 && exec /srv/phonecluster/vikunja/vikunja"
+    }
+  }
+}

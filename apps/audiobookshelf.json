@@ -1,0 +1,40 @@
+{
+  "name": "audiobookshelf",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["audiobookshelf", "audiobooks", "podcasts", "media", "homelab"],
+  "hardware_notes": "Self-hosted audiobook & podcast server (13378/tcp) with mobile sync. Built-in admin onboarding on first launch; place audio files in ~/phonecluster/docker-data/audiobookshelf/audiobooks.",
+  "description": "Audiobookshelf Self-Hosted Audiobook & Podcast Streaming Server (13378/tcp)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "audiobookshelf",
+  "ports": [
+    { "proto": "tcp", "internal": 80, "expose": 13378 }
+  ],
+  "healthcheck": { "tcp": 80, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/advplyr/audiobookshelf:2.19.5",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "cap_add": ["NET_BIND_SERVICE"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "config", "container": "/config" },
+        { "subpath": "metadata", "container": "/metadata" },
+        { "subpath": "audiobooks", "container": "/audiobooks", "read_only": true }
+      ],
+      "env": {}
+    }
+  }
+}

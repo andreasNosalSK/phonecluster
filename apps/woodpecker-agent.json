@@ -1,0 +1,45 @@
+{
+  "name": "woodpecker-agent",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["woodpecker", "ci", "cd", "agent", "runner", "devops"],
+  "hardware_notes": "Outbound-only CI worker agent (no open ports, no Docker socket, thermal-pausable). Connects to WOODPECKER_SERVER using WOODPECKER_AGENT_SECRET (`pc apps credentials woodpecker-agent`).",
+  "description": "Woodpecker CI Outbound-Only ARM64/AMD64 Agent (no Docker socket, thermal-pausable)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 192,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "woodpecker-agent",
+  "ports": [],
+  "healthcheck": {},
+  "env_defaults": {
+    "TZ": "UTC",
+    "WOODPECKER_SERVER": "woodpecker.home.arpa:9000",
+    "WOODPECKER_AGENT_SECRET": "{{secret:woodpecker-agent}}",
+    "WOODPECKER_BACKEND": "local",
+    "WOODPECKER_MAX_WORKFLOWS": "2"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "woodpeckerci/woodpecker-agent:v3.2.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "config", "container": "/etc/woodpecker" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["ca-certificates", "git"],
+      "workdir": "/srv/phonecluster/woodpecker-agent",
+      "install_cmd": "mkdir -p /srv/phonecluster/woodpecker-agent/config",
+      "start_cmd": "case \"${WOODPECKER_AGENT_SECRET:-}\" in ''|'{{'*) echo 'Error: WOODPECKER_AGENT_SECRET is not set' >&2; exit 1;; esac; exec /srv/phonecluster/woodpecker-agent/woodpecker-agent"
+    }
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "name": "excalidraw",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["excalidraw", "whiteboard", "diagrams", "drawing", "it"],
+  "hardware_notes": "Offline self-hosted Excalidraw virtual whiteboard (5010/tcp, ~64 MB RAM) for architecture & lab diagrams. Protected by cluster login + RFC1918 allow_from.",
+  "description": "Excalidraw Self-Hosted Hand-Drawn Diagramming & Whiteboard App (5010/tcp)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 96,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "excalidraw",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 5010,
+      "allow_from": ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    }
+  ],
+  "healthcheck": { "tcp": 80, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "excalidraw/excalidraw:0.18.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "cap_add": ["NET_BIND_SERVICE"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "cache", "container": "/var/cache/nginx" }
+      ],
+      "env": {}
+    }
+  }
+}

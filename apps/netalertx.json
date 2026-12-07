@@ -1,0 +1,36 @@
+{
+  "name": "netalertx",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["netalertx", "network", "arp", "scanner", "discovery", "it"],
+  "hardware_notes": "Tier 2 ONLY (opt_in): Tier 3 Snap Docker blocks NET_RAW/raw ARP scanning. Runs arp-scan + nmap inside rooted Debian chroot on 20211/tcp; protect via cluster login.",
+  "description": "NetAlertX LAN Device & ARP Presence Monitor (20211/tcp, Tier 2 Debian only)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "opt_in": true,
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "netalertx",
+  "ports": [
+    { "proto": "tcp", "internal": 20211, "expose": 20211 }
+  ],
+  "healthcheck": { "tcp": 20211, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PORT": "20211",
+    "NETALERTX_PASSWORD": "{{secret:netalertx}}"
+  },
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["python3", "arp-scan", "nmap", "sqlite3"],
+      "workdir": "/srv/phonecluster/netalertx",
+      "install_cmd": "mkdir -p /srv/phonecluster/netalertx/db /srv/phonecluster/netalertx/config",
+      "start_cmd": "case \"${NETALERTX_PASSWORD:-}\" in ''|'{{'*) echo 'Error: NETALERTX_PASSWORD is not set' >&2; exit 1;; esac; PORT=20211 exec python3 -m netalertx"
+    }
+  }
+}

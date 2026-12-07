@@ -1,0 +1,47 @@
+{
+  "name": "radicale",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["radicale", "caldav", "carddav", "calendar", "contacts", "homelab"],
+  "hardware_notes": "Lightweight CalDAV/CardDAV server (5232/tcp) for calendar & contacts sync. Uses fail-closed htpasswd auth (`pc apps credentials radicale`); cluster login disabled for DAV clients.",
+  "description": "Radicale CalDAV & CardDAV Calendar/Contacts Sync Server (5232/tcp, Tier 3 & Tier 2)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "radicale",
+  "require_cluster_login": false,
+  "ports": [
+    { "proto": "tcp", "internal": 5232, "expose": 5232 }
+  ],
+  "healthcheck": { "tcp": 5232, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "RADICALE_AUTH_TYPE": "htpasswd",
+    "RADICALE_USER": "phonecluster",
+    "RADICALE_PASSWORD": "{{secret:radicale}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/kozea/radicale:3.5.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "data", "container": "/data" },
+        { "subpath": "config", "container": "/config" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["radicale", "apache2-utils"],
+      "workdir": "/srv/phonecluster/radicale",
+      "start_cmd": "case \"${RADICALE_PASSWORD:-}\" in ''|'{{'*) echo 'Error: RADICALE_PASSWORD is not set; refusing open Radicale.' >&2; exit 1;; esac; mkdir -p /srv/phonecluster/radicale/collections; printf '%s' \"$RADICALE_PASSWORD\" | htpasswd -i -B -c /srv/phonecluster/radicale/users \"${RADICALE_USER:-phonecluster}\"; printf '[server]\\nhosts = 0.0.0.0:5232\\n[auth]\\ntype = htpasswd\\nhtpasswd_filename = /srv/phonecluster/radicale/users\\nhtpasswd_encryption = bcrypt\\n[storage]\\nfilesystem_folder = /srv/phonecluster/radicale/collections\\n' > /srv/phonecluster/radicale/config; exec radicale --config /srv/phonecluster/radicale/config"
+    }
+  }
+}

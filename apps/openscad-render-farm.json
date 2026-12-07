@@ -1,0 +1,25 @@
+{
+  "name": "openscad-render-farm",
+  "type": "app",
+  "mode": "toolchain",
+  "category": "printfarm",
+  "tags": ["openscad", "cad", "stl", "3dprinting", "batch", "printfarm"],
+  "hardware_notes": "Tier 2 Debian headless OpenSCAD CLI for parametric .scad -> .stl batch rendering via `pc map`; feeds `gcode-slicer-farm` for STL-to-G-code print pipelines.",
+  "description": "Headless OpenSCAD Parametric CAD Render Farm (.scad -> .stl via `pc map`, thermal-pausable)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [2],
+  "persistent_dir": "openscad-render-farm",
+  "ports": [],
+  "env_defaults": {},
+  "adapters": {
+    "tier2_debian": {
+      "apt": ["openscad", "python3"],
+      "workdir": "/srv/phonecluster/openscad-render-farm"
+    }
+  }
+}

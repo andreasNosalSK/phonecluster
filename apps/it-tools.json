@@ -1,0 +1,42 @@
+{
+  "name": "it-tools",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["it-tools", "utilities", "developer", "offline", "encoding", "it"],
+  "hardware_notes": "Offline developer utility suite (8083/tcp -> 80, LAN allow_from + cluster login): JWT, hash, regex, subnet, QR, and base64 tools.",
+  "description": "IT-Tools Offline Developer & Sysadmin Utility Suite (8083/tcp)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 96,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [3],
+  "persistent_dir": "it-tools",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 8083,
+      "allow_from": ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    }
+  ],
+  "healthcheck": { "tcp": 80, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/corentinth/it-tools:2024.10.22-7ca5933",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "cap_add": ["NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID"],
+      "no_new_privileges": true,
+      "pids_limit": 64,
+      "mounts": [],
+      "env": {}
+    }
+  }
+}

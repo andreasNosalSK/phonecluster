@@ -1,11 +1,14 @@
 # PhoneCluster
 
-**Turn spare Android 7+ or Ubuntu Touch phones into one unified, thermally safe Linux & Docker computer — with an accessible Web Control Center, Wi-Fi auto-discovery, and zero pip dependencies.**
+**Turn spare Android 7+, Android 16 AVF, Ubuntu Touch, postmarketOS/Nura phones, or mixed ARM64/x86 nodes into one unified, thermally safe Linux & Docker computer — with an accessible offline PWA Web Control Center, friendly `.home.arpa` HTTPS ingress, built-in UPS shedding, and zero pip dependencies.**
 
 [![CI](https://github.com/andreasNosalSK/phonecluster/actions/workflows/ci.yml/badge.svg)](https://github.com/andreasNosalSK/phonecluster/actions/workflows/ci.yml)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
+![Catalog: 101 Profiles](https://img.shields.io/badge/catalog-101%20profiles-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
+> **GitHub Topics:** `arm64` `homelab` `android` `termux` `ubuntu-touch` `postmarketos` `docker` `self-hosted` `cluster` `zero-dependencies` `python` `raspberry-pi` `edge-computing` `pwa`
 
 ---
 
@@ -154,20 +157,41 @@ pc storage-audit                      # Audit Master tmpfs runtime, MicroSD wear
 pc app check-digests --strict         # Offline supply-chain audit of pinned tags vs :latest
 pc app check-updates                  # Report pins behind upstream registry tags / releases (network, report only)
 pc app scaffold myapp --image ghcr.io/org/myapp:1.0.0  # Generate Snap-safe custom profile with auto-port
+
+# v1.0 Master Upgrade — Daily-Driver Ops, Phone-Native Powers, Resilience & Friendly HTTPS
+pc logs --all --follow --level warn   # Merged time-sorted cluster log stream (bounded RAM, zero SD churn)
+pc power --kwh-rate 0.20              # Live cluster wattage, rolling Wh/day & monthly energy cost
+pc ssh --write-ssh-config             # Export 0600 ~/.ssh/config.d/phonecluster (USB + Wi-Fi failover)
+pc bench --usb-vs-wifi --soak 5m      # CPU, wear-capped flash I/O, transport & thermal rise benchmarks
+pc backup verify                      # SHA-256 + safe tar + SQLite PRAGMA integrity_check
+pc ups config --enable --floor-pct 15 # Built-in battery blackout shedding & DB safe stop
+pc charge-loop config --enable        # Smart-plug / uhubctl 45-60% hysteresis (with watchdog off-guard)
+pc wan-failover config --enable --sim-node node1  # Anti-flap cellular failover + metered data cap
+pc secrets set db_pass --value-stdin  # Encrypted secret://<name> vault (Snap-safe bare -e KEY + env=)
+pc cron add nightly "0 3 * * *" --kind builtin --builtin backup_verify  # Coolest-node thermal cron
+pc master standby init --key-file ~/.phonecluster-standby.key  # Passive Warm Standby Master
+pc chaos --all                        # Offline failure-injection regression suite
+pc ingress hostname-add grafana node1:3002 --require-cluster-login  # https://grafana.home.arpa:9443
 ```
 
-### Hybrid Tier 2 + Tier 3 App Catalog (76 Built-In Profiles)
-PhoneCluster ships **76 validated ARM64 profiles** across homelab, print-farm AI, smart home, devops, media, and engineering workloads — including hybrid Tier 2 Debian + Tier 3 Snap Docker profiles (`vaultwarden`, `syncthing`, `beszel-hub`, `ntfy-alerts`, `caddy-local-https`, `adguard-home`, `zigbee2mqtt`, `forgejo-runner`, `filebrowser`, `navidrome`, `kiwix-offline-wiki`), plus `wyoming-voice-stack` (`wyoming-piper` + `wyoming-whisper` + `wyoming-openwakeword`) and `homebox`. Tier 3 profiles use a mix of version, channel and `:latest` tags. The supervisor confines data mounts to `~/phonecluster/docker-data/<app>/` by default and enables `no-new-privileges` by default. Each profile can specify which capabilities to drop. Run `pc app check-digests` to see which images each profile uses, or add `--strict` to fail on floating tags.
+### Hybrid Tier 2 + Tier 3 App Catalog (101 Built-In Profiles)
+PhoneCluster ships **101 validated ARM64 / multi-arch profiles** across homelab, print-farm AI, smart home, devops, media, observability, knowledge, and engineering workloads — including:
+- **Core Infra, Auth & Maker:** `unbound-dns` (`5335/tcp+udp`), `victoria-metrics`, `restic-rest-server`, `pocketbase`, `homepage-portal`, `pocket-id` (v2 OIDC/Passkeys), `tinyauth` (v5), `woodpecker-agent`, `esphome-builder`, `openscad-render-farm`, `it-tools`, `netalertx` (Tier 2 opt-in), `vaultwarden`, `adguard-home`, `caddy-local-https`, `beszel-hub`, `ntfy-alerts`, `forgejo-runner`, `syncthing`.
+- **Daily-Driver Homelab & Productivity:** `searxng`, `vikunja`, `kavita`, `radicale`, `miniflux`, `actual-budget`, `mealie`, `audiobookshelf`, `obsidian-livesync` (CouchDB + CORS init), `nocodb`, `changedetection`, `pairdrop`, `excalidraw`, `homeassistant`, `zigbee2mqtt`, `wyoming-voice-stack`, `homebox`, `navidrome`, `kiwix-offline-wiki`.
+- Every Tier 3 profile confines bind-mounts to `~/phonecluster/docker-data/<app>/` with `no-new-privileges: true`; new profiles use pinned version tags, generated per-cluster credentials (`{{secret:...}}`), or RFC1918 `allow_from` + `require_cluster_login` defaults. Run `pc app check-digests` to audit image tags (`--strict` fails on floating/`:latest` tags).
 
 ---
 
-## Choosing Your OS Tier (Termux vs. Debian 13 vs. Docker)
+## Choosing Your OS Tier (Termux vs. Debian 13 / AVF vs. Docker / postmarketOS)
 
 | Tier | Root Needed? | Best For | Key Caveats |
 | :--- | :--- | :--- | :--- |
-| **Tier 1: Unrooted Termux** *(Default)* | No | Parallel scripts/jobs, `distcc`, `OpenMPI`, `llama.cpp` RPC & 1.5B–3B local LLMs, Web Dashboard | No native Docker, no port 53, no kernel `ACC` (use PhoneCluster's smart-plug webhook instead). |
-| **Tier 2: Native Debian 13 ARM64 chroot** | Yes (Magisk + stock kernel) | **Full glibc Debian 13 (`apt`)**, Home Assistant Core venv, Mosquitto/Zigbee2MQTT, Nomad, Slurm, AdGuard Home (port 53), Tailscale/WireGuard, `vr-25/acc` battery limits | Stock Android 4.14 kernels omit namespaces/cgroups → no native Docker. |
-| **Tier 3: Ubuntu Touch (Snap Docker) or Droidspaces** | No (UT) / Yes (Android) | **Docker Engine & Containers**, 2-phone Docker Swarm, Home Assistant Container, K3s | On Ubuntu Touch (`scripts/06_ubuntu_touch_node_setup.sh`), Snap Docker bind-mounts must live inside `$HOME` (`~/phonecluster/docker-data`); on Android, requires custom kernel + sparse `ext4` rootfs. |
+| **Tier 1: Unrooted Termux** *(Default)* | No | Parallel scripts/jobs, `distcc`, `OpenMPI`, `llama.cpp` RPC & 1.5B–3B local LLMs, Web Dashboard | No native Docker, no port 53, no kernel `ACC` (use PhoneCluster's smart-plug / `charge-loop` instead). |
+| **Tier 2: Native Debian 13 ARM64 chroot** | Yes (Magisk + stock kernel) | **Full glibc Debian 13 (`apt`)**, Home Assistant Core venv, Mosquitto/Zigbee2MQTT, AdGuard Home, `netalertx`, Tailscale/WireGuard | Stock Android 4.14 kernels omit namespaces/cgroups → no native Docker. |
+| **Tier 2b: Android 16 AVF Linux Terminal** | No | **Unrooted native Debian VM** (`scripts/08_android16_avf_setup.sh`) running `tier2_debian` profiles on stock Android 16 | Forward `:8765` through Android 16 Terminal Port Control (or Tailscale); Docker requires optional custom guest kernel. |
+| **Tier 3: Ubuntu Touch (Snap Docker) or Droidspaces** | No (UT) / Yes (Android) | **Docker Engine & Containers**, 2-phone Docker Swarm, Home Assistant Container, K3s | On Ubuntu Touch (`scripts/06_ubuntu_touch_node_setup.sh`), Snap Docker bind-mounts must live inside `$HOME` (`~/phonecluster/docker-data`). |
+| **Tier 3p: postmarketOS / Nura (OpenRC)** | No (Mainline) | **Mainline Linux 6.x + native Docker** (`scripts/09_postmarketos_node_setup.sh`, strict POSIX `sh`, `apk` + OpenRC) | Verify `rc_cgroup_mode="unified"` in `/etc/rc.conf` on mainline phones (`xiaomi-miatoll`, OnePlus 6/6T). |
+| **Mixed `amd64`/`arm64` Fleet** | No | Pairing spare x86 thin clients or Raspberry Pis alongside ARM64 phones (`"arches": ["arm64", "amd64"]`) | Battery-less x86/SBC nodes are automatically ignored by `pc ups` blackout detection. |
 
 ---
 

@@ -1,0 +1,46 @@
+{
+  "name": "pocket-id",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["oidc", "sso", "passkeys", "webauthn", "identity", "auth"],
+  "hardware_notes": "Passkey OIDC identity provider (1411/tcp, v2 schema). WebAuthn passkeys require an HTTPS hostname via Wave 2 ingress (e.g. https://pocket-id.home.arpa:9443) rather than a bare IP.",
+  "description": "Pocket ID Passkey-First OIDC Identity Provider for Cluster SSO (1411/tcp, v2 schema)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 160,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3, 2],
+  "persistent_dir": "pocket-id",
+  "ports": [
+    { "proto": "tcp", "internal": 1411, "expose": 1411 }
+  ],
+  "healthcheck": { "tcp": 1411, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "APP_URL": "https://pocket-id.home.arpa:9443",
+    "TRUST_PROXY": "true",
+    "ENCRYPTION_KEY": "{{secret:pocket-id-enc}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/pocket-id/pocket-id:v2.0.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "data", "container": "/app/data" }
+      ],
+      "env": {}
+    },
+    "tier2_debian": {
+      "apt": ["ca-certificates", "sqlite3"],
+      "workdir": "/srv/phonecluster/pocket-id",
+      "install_cmd": "mkdir -p /srv/phonecluster/pocket-id/data",
+      "start_cmd": "case \"${ENCRYPTION_KEY:-}\" in ''|'{{'*) echo 'Error: ENCRYPTION_KEY is not set' >&2; exit 1;; esac; mkdir -p /srv/phonecluster/pocket-id/data && exec /srv/phonecluster/pocket-id/pocket-id --port 1411"
+    }
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "name": "tinyauth",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": ["tinyauth", "auth", "forward-auth", "sso", "oidc", "security"],
+  "hardware_notes": "Tinyauth v5 forward-auth & OIDC login portal (3012/tcp) using strict v5 TINYAUTH_* env vars (`pc apps credentials tinyauth`). Zero legacy v4 vars; pair with HTTPS ingress.",
+  "description": "Tinyauth v5 Lightweight Forward-Auth & OIDC Login Portal (3012/tcp)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 96,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "tinyauth",
+  "ports": [
+    { "proto": "tcp", "internal": 3012, "expose": 3012 }
+  ],
+  "healthcheck": { "tcp": 3012, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "TINYAUTH_APPURL": "https://auth.home.arpa:9443",
+    "TINYAUTH_AUTH_USERS": "phonecluster:{{secret:tinyauth}}",
+    "TINYAUTH_SERVER_PORT": "3012",
+    "TINYAUTH_AUTH_SECURECOOKIE": "true",
+    "TINYAUTH_DATABASE_PATH": "/data/tinyauth.db"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/steveiliop56/tinyauth:v5.0.0",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 64,
+      "mounts": [
+        { "subpath": "data", "container": "/data" }
+      ],
+      "env": {}
+    }
+  }
+}

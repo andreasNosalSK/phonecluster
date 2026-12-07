@@ -1,0 +1,45 @@
+{
+  "name": "changedetection",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["changedetection", "monitor", "alerts", "ntfy", "web", "homelab"],
+  "hardware_notes": "Lightweight webpage change & restock monitor (5005/tcp, ~150 MB RAM) pre-wired to ntfy-alerts. Protected by cluster login + RFC1918 allow_from.",
+  "description": "changedetection.io Website Change Monitoring & ntfy Alerting (5005/tcp)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "changedetection",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5000,
+      "expose": 5005,
+      "allow_from": ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    }
+  ],
+  "healthcheck": { "tcp": 5000, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "FETCH_WORKERS": "2",
+    "NOTIFICATION_URLS": "ntfy://ntfy-alerts:8094/changes"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/dgtlmoon/changedetection.io:0.49.2",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        { "subpath": "datastore", "container": "/datastore" }
+      ],
+      "env": {}
+    }
+  }
+}

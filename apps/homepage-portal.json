@@ -1,0 +1,44 @@
+{
+  "name": "homepage-portal",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["homepage", "dashboard", "portal", "bookmarks", "homelab"],
+  "hardware_notes": "Self-hosted cluster portal (3010/tcp -> 3000) with LAN allow_from + cluster login and no Docker socket mount. Sync services.yaml via phonecluster.homepage_sync.",
+  "description": "Homepage Cluster Application Portal & Bookmark Dashboard (3010/tcp, no Docker socket)",
+  "arch": "any",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 160,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [3],
+  "persistent_dir": "homepage-portal",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3010,
+      "allow_from": ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    }
+  ],
+  "healthcheck": { "tcp": 3000, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/gethomepage/homepage:v0.10.9",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        { "subpath": "config", "container": "/app/config" }
+      ],
+      "env": {}
+    }
+  }
+}

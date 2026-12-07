@@ -1,0 +1,51 @@
+{
+  "name": "obsidian-livesync",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": ["obsidian", "livesync", "couchdb", "notes", "sync", "homelab"],
+  "hardware_notes": "CouchDB 3.4 backend for Obsidian LiveSync (5984/tcp). Auto-writes single-node Obsidian CORS config & initializes system DBs via obsidian_livesync_init.sh (`pc apps credentials obsidian-livesync`); cluster login off for plugin sync.",
+  "description": "Obsidian LiveSync CouchDB Backend with Pre-Configured CORS & System DBs (5984/tcp)",
+  "arch": "arm64",
+  "arches": ["arm64", "amd64"],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [3],
+  "persistent_dir": "obsidian-livesync",
+  "require_cluster_login": false,
+  "ports": [
+    { "proto": "tcp", "internal": 5984, "expose": 5984 }
+  ],
+  "healthcheck": { "tcp": 5984, "interval_sec": 30 },
+  "env_defaults": {
+    "TZ": "UTC",
+    "COUCHDB_USER": "phonecluster",
+    "COUCHDB_PASSWORD": "{{secret:obsidian-livesync}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "couchdb:3.4.2",
+      "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/obsidian_livesync_init.sh",
+      "command": [
+        "/opt/phonecluster/obsidian_livesync_init.sh",
+        "start",
+        "/opt/couchdb/etc/local.d",
+        "/docker-entrypoint.sh",
+        "/opt/couchdb/bin/couchdb"
+      ],
+      "mounts": [
+        { "subpath": "launcher", "container": "/opt/phonecluster" },
+        { "subpath": "data", "container": "/opt/couchdb/data" },
+        { "subpath": "local-d", "container": "/opt/couchdb/etc/local.d" }
+      ],
+      "env": {}
+    }
+  }
+}
