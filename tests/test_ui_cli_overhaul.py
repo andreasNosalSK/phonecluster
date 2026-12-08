@@ -698,6 +698,50 @@ class TestBtopRenderer(unittest.TestCase):
         self.assertEqual(handle_key("x", ui, m), "")  # action keys are left to the caller
         self.assertEqual(handle_key("q", ui, m), "quit")
 
+    def test_btop_controls_interval_presets_and_net_toggles(self) -> None:
+        m = self.model([_node("phone-a"), _node("phone-b")])
+        ui = UIState()
+        text = render_screen(m, ui, 150, 42).text()
+        for needle in ("┐menu┌", "┐preset 0┌", "- 2000ms +", "┐sync┌", "┐auto┌", "┐zero┌", "<b all phones n>"):
+            self.assertIn(needle, text)
+        handle_key("+", ui, m)
+        self.assertAlmostEqual(ui.interval, 2.1)  # btop: + is slower, 100 ms steps
+        for _ in range(40):
+            handle_key("-", ui, m)
+        self.assertAlmostEqual(ui.interval, 0.1)  # floor: 100 ms
+        self.assertIn("- 100ms +", render_screen(m, ui, 150, 42).text())
+        handle_key("p", ui, m)
+        self.assertEqual(ui.boxes, {"cpu", "proc"})
+        self.assertIn("┐preset 1┌", render_screen(m, ui, 150, 42).text())
+        handle_key("P", ui, m)
+        handle_key("P", ui, m)
+        self.assertEqual(ui.boxes, {"cpu", "mem", "net"})
+        handle_key("1", ui, m)
+        self.assertIn("preset *", render_screen(m, UIState(boxes={"cpu", "mem"}), 150, 42).text())
+        handle_key("a", ui, m)
+        handle_key("y", ui, m)
+        self.assertEqual((ui.net_auto, ui.net_sync), (False, True))
+        self.assertEqual(m.net_total("__all__"), (4096.0, 1024.0))
+        handle_key("z", ui, m)
+        self.assertEqual(m.net_total("__all__"), (0.0, 0.0))  # zero restarts Top and Total
+        self.assertEqual(m.net["__all__"][0].peak, 240.0)  # Top restarts at the current rate
+        handle_key("m", ui, m)
+        self.assertTrue(ui.show_help)
+        self.assertIn("menu", render_screen(m, ui, 120, 40).text())
+
+    def test_btop_default_theme(self) -> None:
+        from phonecluster.btop import THEME, _ANSI
+
+        self.assertEqual(THEME["sel"][3], 88)  # selected process row: white on dark red, like btop
+        self.assertEqual(THEME["hotkey"][0], 167)  # hotkeys and box numbers in btop's red
+        self.assertIn("48;5;88", _ANSI["sel"])
+        m = self.model([_node("phone-a", cores=8)])
+        cv = render_screen(m, UIState(), 150, 42)
+        styles = {cv.style_at(y, x) for y in range(cv.h) for x in range(cv.w)}
+        for st in ("border_cpu", "border_mem", "border_net", "border_proc", "hotkey", "sel", "used1", "avail1", "down1"):
+            self.assertIn(st, styles)
+        self.assertTrue(styles <= set(THEME), styles - set(THEME))  # every style has a colour
+
     def test_small_terminals_and_overlays(self) -> None:
         nodes = [_node(f"phone-{i}", cores=8) for i in range(6)]
         m = self.model(nodes)

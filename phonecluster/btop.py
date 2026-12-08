@@ -43,9 +43,41 @@ GRAPH_CHARS = " ▁▂▃▄▅▆▇█"
 METER_CHAR = "■"
 MIN_W, MIN_H = 36, 10
 HISTORY_LEN = 300
+MIN_INTERVAL, MAX_INTERVAL = 0.1, 10.0  # seconds, like btop's 100 ms .. 10 s
 BOXES = ("cpu", "mem", "net", "proc")
 BOX_NUM = {"cpu": "¹", "mem": "²", "net": "³", "proc": "⁴"}
 PROC_VIEWS = ("procs", "services", "jobs")
+
+# btop's default theme in xterm-256 colours: style -> (256-colour fg, 8-colour fallback name, bold, 256-colour bg)
+THEME: dict[str, tuple[int, str, bool, int | None]] = {
+    "default": (252, "white", False, None),
+    "bold": (255, "white", True, None),
+    "title": (255, "white", True, None),
+    "hotkey": (167, "red", True, None),          # hi_fg  #b54040
+    "dim": (243, "white", False, None),          # graph_text / inactive
+    "meter_empty": (237, "black", False, None),  # meter_bg #404040
+    "border": (240, "white", False, None),
+    "border_cpu": (65, "green", False, None),    # cpu_box  #556d59
+    "border_mem": (101, "yellow", False, None),  # mem_box  #6c6c4b
+    "border_net": (61, "blue", False, None),     # net_box  #5c588d
+    "border_proc": (95, "red", False, None),     # proc_box #805252
+    "sel": (255, "white", True, 88),             # selected_bg #6a2f2f, selected_fg white
+    "accent": (252, "white", True, None),
+    # cpu / temperature gradient: #50f095 -> #f2e266 -> #fa1e1e
+    "ok": (84, "green", False, None), "warn": (221, "yellow", False, None), "bad": (196, "red", False, None),
+    # memory meters (dark -> bright, like btop's per-meter gradients)
+    "used1": (131, "red", False, None), "used2": (167, "red", False, None), "used3": (204, "magenta", False, None),
+    "avail1": (100, "yellow", False, None), "avail2": (142, "yellow", False, None), "avail3": (184, "yellow", False, None),
+    "cached1": (25, "blue", False, None), "cached2": (32, "cyan", False, None), "cached3": (81, "cyan", False, None),
+    "free1": (64, "green", False, None), "free2": (107, "green", False, None), "free3": (150, "green", False, None),
+    # network graphs: download #291f75 -> #b6a8ff, upload #620665 -> #dcafde
+    "down1": (54, "blue", False, None), "down2": (98, "magenta", False, None), "down3": (147, "magenta", False, None),
+    "up1": (90, "magenta", False, None), "up2": (133, "magenta", False, None), "up3": (182, "magenta", False, None),
+    "cyan": (117, "cyan", False, None), "purple": (176, "magenta", False, None),
+}
+GRAD_CPU = ("ok", "warn", "bad")
+GRAD = {name: (f"{name}1", f"{name}2", f"{name}3") for name in ("used", "avail", "cached", "free", "down", "up")}
+PRESETS: tuple[tuple[str, ...], ...] = (BOXES, ("cpu", "proc"), ("cpu", "mem", "net"))
 PROC_SORTS = ("cpu", "mem", "threads", "pid", "program", "user", "node")
 
 # ---------------------------------------------------------------------------
@@ -93,6 +125,8 @@ class Canvas:
         self.put(y, x, ch * max(0, w), style)
 
     def box(self, y: int, x: int, h: int, w: int, title: str = "", style: str = "border", num: str = "") -> None:
+        # Each btop box has its own border colour; labels drawn later reuse it via `self.border_style`.
+        self.border_style = style
         """Rounded box; `num` is btop's superscript hotkey shown before the title."""
         if h < 2 or w < 4:
             return
@@ -108,14 +142,17 @@ class Canvas:
             self.put(y, nx, title, "title", max_w=w - (nx - x) - 2)
 
     def label(self, y: int, x: int, text: str, style: str = "default", hot: str = "") -> int:
-        """btop-style border label `┐text┌` (a leading `hot` letter highlighted). Returns the next x."""
-        x = self.put(y, x, "┐", "border")
-        if hot and text.startswith(hot):
+        """btop-style border label `┐text┌` (the first `hot` letter highlighted). Returns the next x."""
+        edge = getattr(self, "border_style", "border")
+        x = self.put(y, x, "┐", edge)
+        pos = text.find(hot) if hot else -1
+        if pos >= 0:
+            x = self.put(y, x, text[:pos], style)
             x = self.put(y, x, hot, "hotkey")
-            x = self.put(y, x, text[len(hot):], style)
+            x = self.put(y, x, text[pos + len(hot):], style)
         else:
             x = self.put(y, x, text, style)
-        return self.put(y, x, "┌", "border")
+        return self.put(y, x, "┌", edge)
 
     def text(self) -> str:
         """Plain text (no colors). Empty meter cells become '·' so bars stay readable."""
@@ -152,6 +189,11 @@ def _level_style(pct: float, warn_at: float = 60.0, bad_at: float = 85.0) -> str
     if pct >= warn_at:
         return "warn"
     return "ok"
+
+
+def _temp_style(temp: float | None) -> str:
+    """btop's temperature gradient: green below 60 °C, yellow to 80 °C, red above."""
+    return "dim" if temp is None else _level_style(temp, 60.0, 80.0)
 
 
 def _num_or_none(val: Any, lo: float, hi: float) -> float | None:
@@ -304,6 +346,7 @@ class TopModel:
         self.cores: dict[str, list[Series]] = {}
         self.net: dict[str, tuple[Series, Series]] = {}  # ALL_NET, "node" or "node:iface" -> (down, up)
         self.net_totals: dict[str, tuple[float, float]] = {}
+        self.net_zero: dict[str, tuple[float, float]] = {}  # totals when "zero" was pressed
         self.updated_at: float = 0.0
         self.error: str = ""
 
@@ -356,6 +399,21 @@ class TopModel:
                 for stale in [k for k in store if k not in seen]:
                     store.pop(stale, None)
 
+    def zero_net(self) -> None:
+        """btop's "zero": restart the Top and Total figures from now."""
+        with self.lock:
+            self.net_zero = dict(self.net_totals)
+            for down, up in self.net.values():
+                down.peak = down.values[-1] if down.values else 0.0
+                up.peak = up.values[-1] if up.values else 0.0
+
+    def net_total(self, key: str) -> tuple[float, float] | None:
+        tot = self.net_totals.get(key)
+        if tot is None:
+            return None
+        base = self.net_zero.get(key, (0.0, 0.0))
+        return (max(0.0, tot[0] - base[0]), max(0.0, tot[1] - base[1]))
+
     def record_error(self, message: str) -> None:
         with self.lock:
             self.error = _clean_term_text(message, 200)
@@ -373,6 +431,8 @@ class UIState:
     per_core: bool = False
     proc_filter: str = ""
     proc_sel: int = 0
+    net_auto: bool = True  # btop "auto": scale graphs to the visible window (off: to the all-time top)
+    net_sync: bool = False  # btop "sync": download and upload share one scale
     paused: bool = False
     interval: float = 2.0
     show_help: bool = False
@@ -426,8 +486,10 @@ def fmt_short_mem(mb: float) -> str:
     return f"{mb * 1024:.0f}K"
 
 
-def draw_meter(cv: Canvas, y: int, x: int, width: int, pct: float | None) -> None:
-    """btop meter: colored squares up to pct (gradient green -> red along the bar), dim squares after."""
+def draw_meter(
+    cv: Canvas, y: int, x: int, width: int, pct: float | None, grad: tuple[str, str, str] = GRAD_CPU
+) -> None:
+    """btop meter: squares up to pct coloured along a 3-step gradient (`grad`), dim squares after."""
     if width <= 0:
         return
     if pct is None:
@@ -435,7 +497,11 @@ def draw_meter(cv: Canvas, y: int, x: int, width: int, pct: float | None) -> Non
         return
     filled = int(round(max(0.0, min(100.0, pct)) / 100.0 * width))
     for i in range(width):
-        cv.put(y, x + i, METER_CHAR, _level_style((i + 1) / width * 100.0) if i < filled else "meter_empty")
+        if i >= filled:
+            cv.put(y, x + i, METER_CHAR, "meter_empty")
+            continue
+        pos = (i + 1) / width
+        cv.put(y, x + i, METER_CHAR, grad[0] if pos <= 0.5 else (grad[1] if pos <= 0.8 else grad[2]))
 
 
 def draw_graph(
@@ -549,29 +615,50 @@ def _fit_core_lines(lines: list[tuple[str, Any]], avail: int, inner_w: int) -> l
     return packed
 
 
+def preset_label(ui: UIState) -> str:
+    """Index of the btop-style preset matching the visible boxes, or "*" for a custom mix."""
+    for idx, preset in enumerate(PRESETS):
+        if set(preset) == ui.boxes:
+            return str(idx)
+    return "*"
+
+
 def draw_cpu_box(
     cv: Canvas, y: int, h: int, w: int, model: TopModel, ms: list[dict[str, Any]], ui: UIState,
     updated: float, error: str,
 ) -> None:
-    cv.box(y, 0, h, w, "cpu", num=BOX_NUM["cpu"])
+    cv.box(y, 0, h, w, "cpu", style="border_cpu", num=BOX_NUM["cpu"])
     scope = _scope(ms, ui)
     comb = combined_metrics(scope)
-    # Top border like btop: focus, clock (centered), battery meter and refresh interval
-    x = cv.label(y, 6, ui.focus or "all phones", "accent")
+    # Top border like btop: menu, preset, focus, clock (centered), battery meter, "- 2000ms +"
+    x = 6
+    if w >= 70:
+        x = cv.label(y, x, "menu", "default", hot="m")
+        x = cv.label(y, x, f"preset {preset_label(ui)}", "default", hot="p")
+    x = cv.label(y, x, ui.focus or "all phones", "accent")
     clock = time.strftime("%H:%M:%S", time.localtime(updated or time.time()))
     cx = max(x + 1, (w - len(clock)) // 2)
     cv.put(y, cx, clock, "bold")
-    right = "! " + error[:40] if error else ("paused" if ui.paused else f"{ui.interval * 1000:.0f}ms")
-    rx = max(cx + len(clock) + 2, w - len(right) - 4)
-    cv.label(y, rx, right, "bad" if error else ("warn" if ui.paused else "default"))
+    if error:
+        rtxt, rstyle = "! " + error[:40], "bad"
+    elif ui.paused:
+        rtxt, rstyle = "paused", "warn"
+    else:
+        rtxt, rstyle = f"{ui.interval * 1000:.0f}ms", "bold"
+    rx = max(cx + len(clock) + 2, w - len(rtxt) - 8)
+    nx = cv.put(y, rx, "┐", "border_cpu")
+    nx = cv.put(y, nx, "- ", "hotkey")
+    nx = cv.put(y, nx, rtxt, rstyle)
+    nx = cv.put(y, nx, " +", "hotkey")
+    cv.put(y, nx, "┌", "border_cpu")
     if comb["battery_pct"] is not None:
         bat_txt = f"BAT {comb['battery_pct']:3d}% "
         bx = rx - len(bat_txt) - 13
         if bx > cx + len(clock) + 1:
-            nx = cv.put(y, bx, "┐", "border")
+            nx = cv.put(y, bx, "┐", "border_cpu")
             nx = cv.put(y, nx, bat_txt, "default")
             draw_meter(cv, y, nx, 10, float(comb["battery_pct"]))
-            cv.put(y, nx + 10, "┌", "border")
+            cv.put(y, nx + 10, "┌", "border_cpu")
     iy, ih = y + 1, h - 2
     if ih <= 1:
         return
@@ -583,7 +670,7 @@ def draw_cpu_box(
     title = scope[0]["cpu_model"] if (len(scope) == 1 and scope[0]["cpu_model"]) else (
         f"{comb['online_count']}/{comb['total_count']} phones · {comb['cores']} cores")
     freq = f"{comb['cpu_freq_mhz'] / 1000:.1f} GHz" if comb["cpu_freq_mhz"] else ""
-    cv.box(iy, px, ih, panel_w)
+    cv.box(iy, px, ih, panel_w, style="border_cpu")
     cv.put(iy, px + 2, title, "title", max_w=panel_w - len(freq) - 6)
     if freq:
         cv.put(iy, px + panel_w - len(freq) - 2, freq, "default")
@@ -598,7 +685,7 @@ def draw_cpu_box(
         draw_meter(cv, row, inner_x + 4, meter_w, comb["cpu"])
         cv.put(row, inner_x + 4 + meter_w, tail, _level_style(comb["cpu"] or 0.0))
         if temp_txt:
-            cv.put(row, inner_x + inner_w - len(temp_txt), temp_txt, "bad" if (temp or 0) >= 70 else "cyan")
+            cv.put(row, inner_x + inner_w - len(temp_txt), temp_txt, _temp_style(temp))
         row += 1
     reserve = 1 if inner_h >= 4 else 0  # load average line
     last_row = iy + inner_h - reserve  # last usable row (inclusive)
@@ -617,7 +704,7 @@ def draw_cpu_box(
                 temp = m["cpu_temp_c"] if m["cpu_temp_c"] is not None else m["temp_c"]
                 if temp is not None:
                     t_txt = f"{temp:3.0f}°C"
-                    cv.put(row, inner_x + inner_w - len(t_txt), t_txt, "bad" if temp >= 70 else "cyan")
+                    cv.put(row, inner_x + inner_w - len(t_txt), t_txt, _temp_style(temp))
             else:
                 cv.put(row, inner_x + inner_w - 7, "offline", "bad")
         elif kind == "cores":
@@ -627,7 +714,7 @@ def draw_cpu_box(
                 ccx = inner_x + c * col_w
                 bar_w = max(1, col_w - 4 - 7)  # label, sparkline, " 100%", one space gap
                 cv.put(row, ccx, label.ljust(4), "dim")
-                cv.put(row, ccx + 4, sparkline(series, bar_w), "cyan")
+                cv.put(row, ccx + 4, sparkline(series, bar_w), _level_style(val))
                 cv.put(row, ccx + 4 + bar_w, f"{val:5.0f}%", _level_style(val))
         elif kind == "strip":
             m, vals = payload
@@ -654,8 +741,12 @@ def draw_cpu_box(
 # ---------------------------------------------------------------------------
 
 
+MEM_GRAD = {"Used:": GRAD["used"], "Available:": GRAD["avail"], "Cached:": GRAD["cached"], "Free:": GRAD["free"],
+            "Swap:": GRAD["used"]}
+
+
 def draw_mem_box(cv: Canvas, y: int, x: int, h: int, w: int, ms: list[dict[str, Any]], ui: UIState) -> None:
-    cv.box(y, x, h, w, "mem", num=BOX_NUM["mem"])
+    cv.box(y, x, h, w, "mem", style="border_mem", num=BOX_NUM["mem"])
     c = combined_metrics(_scope(ms, ui))
     ix, iw, iy, ih = x + 1, w - 2, y + 1, h - 2
     tot = c["mem_total_mb"]
@@ -673,23 +764,24 @@ def draw_mem_box(cv: Canvas, y: int, x: int, h: int, w: int, ms: list[dict[str, 
     for label, value, pct in rows:
         if row >= iy + ih:
             break
+        grad = MEM_GRAD.get(label, GRAD["used"])
         if two_line or label == "Total:":
             _lr(cv, row, ix, iw, label, value, "bold" if label == "Total:" else "default")
             row += 1
             if label == "Total:" or row >= iy + ih:
                 continue
             cv.put(row, ix + 1, f"{pct:3.0f}%" if pct is not None else "n/a", "default")
-            draw_meter(cv, row, ix + 6, max(3, iw - 7), pct)
+            draw_meter(cv, row, ix + 6, max(3, iw - 7), pct, grad)
         else:  # one line per row: label, meter, value
             cv.put(row, ix, label, "default")
             mw = max(3, iw - 11 - len(value) - 1)
-            draw_meter(cv, row, ix + 11, mw, pct)
+            draw_meter(cv, row, ix + 11, mw, pct, grad)
             cv.put(row, ix + iw - len(value), value, "default")
         row += 1
 
 
 def draw_disks_box(cv: Canvas, y: int, x: int, h: int, w: int, ms: list[dict[str, Any]], ui: UIState) -> None:
-    cv.box(y, x, h, w, "disks")
+    cv.box(y, x, h, w, "disks", style="border_mem")
     if w > 12:
         cv.put(y, x + w - 5, "io", "dim")
     scope = _scope(ms, ui)
@@ -719,15 +811,15 @@ def draw_disks_box(cv: Canvas, y: int, x: int, h: int, w: int, ms: list[dict[str
                 used_sz = fmt_gb(d["used_gb"])
                 cv.put(row, ix, used_txt)
                 mw = max(3, iw - len(used_txt) - len(used_sz) - 2)
-                draw_meter(cv, row, ix + len(used_txt) + 1, mw, pct)
+                draw_meter(cv, row, ix + len(used_txt) + 1, mw, pct, GRAD["used"])
                 cv.put(row, ix + iw - len(used_sz), used_sz)
                 row += 1
         else:
             pct_txt = f"{pct:4.0f}%" if pct is not None else "  n/a"
             mw = max(3, min(12, iw - len(pct_txt) - 10))
             cv.put(row, ix, name[: max(4, iw - mw - len(pct_txt) - 2)], "bold")
-            draw_meter(cv, row, ix + iw - mw - len(pct_txt), mw, pct)
-            cv.put(row, ix + iw - len(pct_txt), pct_txt, _level_style(pct or 0.0))
+            draw_meter(cv, row, ix + iw - mw - len(pct_txt), mw, pct, GRAD["used"])
+            cv.put(row, ix + iw - len(pct_txt), pct_txt, "default")
             row += 1
 
 
@@ -749,18 +841,23 @@ def net_options(ms: list[dict[str, Any]], ui: UIState) -> list[tuple[str, str]]:
 
 
 def draw_net_box(cv: Canvas, y: int, x: int, h: int, w: int, model: TopModel, ms: list[dict[str, Any]], ui: UIState) -> None:
-    cv.box(y, x, h, w, "net", num=BOX_NUM["net"])
+    cv.box(y, x, h, w, "net", style="border_net", num=BOX_NUM["net"])
     opts = net_options(ms, ui)
     keys = [k for k, _ in opts]
     if ui.net_sel not in keys:
         ui.net_sel = keys[0]
-    label = dict(opts)[ui.net_sel][: max(6, w - 18)]
+    label = dict(opts)[ui.net_sel][: max(6, w - 40)]
     lx = max(x + 8, x + w - len(label) - 10)
-    nx = cv.put(y, lx, "┐←", "border")
-    nx = cv.put(y, nx, "b", "hotkey")
-    nx = cv.put(y, nx + 1, label, "default")
-    nx = cv.put(y, nx + 1, "n", "hotkey")
-    cv.put(y, nx, "→┌", "border")
+    if w >= 60:  # btop's net toggles, left of the interface selector
+        tx = lx - len("sync") - len("auto") - len("zero") - 6
+        tx = cv.label(y, tx, "sync", "bold" if ui.net_sync else "dim", hot="y")
+        tx = cv.label(y, tx, "auto", "bold" if ui.net_auto else "dim", hot="a")
+        cv.label(y, tx, "zero", "default", hot="z")
+    nx = cv.put(y, lx, "┐", "border_net")
+    nx = cv.put(y, nx, "<b", "hotkey")
+    nx = cv.put(y, nx, f" {label} ", "bold")
+    nx = cv.put(y, nx, "n>", "hotkey")
+    cv.put(y, nx, "┌", "border_net")
     ix, iw, iy, ih = x + 1, w - 2, y + 1, h - 2
     if ih <= 0:
         return
@@ -769,23 +866,32 @@ def draw_net_box(cv: Canvas, y: int, x: int, h: int, w: int, model: TopModel, ms
         cv.put(iy, ix + 1, "network rate not reported", "dim", max_w=iw)
         return
     down, up = pair
-    peak = max(down.peak, up.peak, 1.0)
     info_w = 26 if iw >= 56 else 0
     gw = iw - info_w
     half = max(1, ih // 2)
-    draw_graph(cv, iy, ix, half, gw, down.values, peak, styles=("cyan", "cyan", "accent"))
-    draw_graph(cv, iy + half, ix, ih - half, gw, up.values, peak, styles=("purple", "purple", "bad"), downward=True)
-    cv.put(iy, ix, fmt_short_rate(peak), "dim")
-    tot = model.net_totals.get(ui.net_sel)
+
+    def scale(series: Series) -> float:
+        visible = list(series.values)[-gw:]
+        return max(visible + [1.0]) if ui.net_auto else max(series.peak, 1.0)
+
+    d_scale, u_scale = scale(down), scale(up)
+    if ui.net_sync:
+        d_scale = u_scale = max(d_scale, u_scale)
+    draw_graph(cv, iy, ix, half, gw, down.values, d_scale, styles=GRAD["down"])
+    draw_graph(cv, iy + half, ix, ih - half, gw, up.values, u_scale, styles=GRAD["up"], downward=True)
+    cv.put(iy, ix, fmt_short_rate(d_scale), "dim")
+    if ih - half >= 2:
+        cv.put(iy + ih - 1, ix, fmt_short_rate(u_scale), "dim")
+    tot = model.net_total(ui.net_sel)
     if info_w:
         lines = [
             ("download", "", "title"),
-            ("▼ " + fmt_rate(down.values[-1]), "", "cyan"),
-            ("▼ Top:", fmt_rate(down.peak), "cyan"),
-            ("▼ Total:", fmt_mb(tot[0]) if tot else "n/a", "cyan"),
-            ("▲ " + fmt_rate(up.values[-1]), "", "purple"),
-            ("▲ Top:", fmt_rate(up.peak), "purple"),
-            ("▲ Total:", fmt_mb(tot[1]) if tot else "n/a", "purple"),
+            ("▼ " + fmt_rate(down.values[-1]), "", "default"),
+            ("▼ Top:", fmt_rate(down.peak), "default"),
+            ("▼ Total:", fmt_mb(tot[0]) if tot else "n/a", "default"),
+            ("▲ " + fmt_rate(up.values[-1]), "", "default"),
+            ("▲ Top:", fmt_rate(up.peak), "default"),
+            ("▲ Total:", fmt_mb(tot[1]) if tot else "n/a", "default"),
             ("upload", "", "title"),
         ]
         if ih < len(lines):
@@ -795,7 +901,7 @@ def draw_net_box(cv: Canvas, y: int, x: int, h: int, w: int, model: TopModel, ms
         for i, (left, right, style) in enumerate(lines):
             _lr(cv, top + i, bx, info_w - 2, left, right, style, style)
     else:
-        _lr(cv, iy + ih - 1, ix + 5, gw - 6, "▼" + fmt_rate(down.values[-1]), "▲" + fmt_rate(up.values[-1]), "cyan", "purple")
+        _lr(cv, iy + ih - 1, ix + 5, gw - 6, "▼" + fmt_rate(down.values[-1]), "▲" + fmt_rate(up.values[-1]), "down3", "up3")
 
 
 # ---------------------------------------------------------------------------
@@ -882,7 +988,7 @@ def draw_proc_box(
     cv: Canvas, y: int, x: int, h: int, w: int, ms: list[dict[str, Any]], jobs: list[dict[str, Any]], ui: UIState
 ) -> None:
     title = "proc" if ui.proc_view == "procs" else ui.proc_view
-    cv.box(y, x, h, w, title, num=BOX_NUM["proc"])
+    cv.box(y, x, h, w, title, style="border_proc", num=BOX_NUM["proc"])
     tx = x + 2 + len(BOX_NUM["proc"]) + len(title)
     if ui.proc_filter:
         tx = cv.label(y, tx, ui.proc_filter[: max(6, w // 4)], "warn")
@@ -974,10 +1080,10 @@ def draw_proc_box(
             elif key == "threads":
                 val, style = ("" if item["threads"] is None else str(item["threads"])), "default"
             elif key == "program":
-                val, style = ("  " if ui.proc_tree else "") + item["program"], "accent"
+                val, style = ("  " if ui.proc_tree else "") + item["program"], "default"
             else:
                 val, style = str(item[key]), ("dim" if key in {"user", "command"} else "default")
-            cv.put(cy, hx, f"{val[:cw]:{align}{cw}}", "sel" if selected else style)
+            cv.put(cy, hx, f"{val[:cw]:{align}{cw}}", "sel" if selected else style)  # btop: whole row white on dark red
             hx += cw + 1
 
 
@@ -996,13 +1102,16 @@ HELP_LINES = [
     ("c", "per-core cpu% (100% = one core) or share of the phone"),
     ("v", "proc box: processes, services, jobs"),
     ("b  n", "previous / next network interface"),
+    ("a  y  z", "net: auto scale, sync scale, zero Top and Total"),
+    ("p  P", "next / previous layout preset"),
+    ("+  -", "slower / faster updates (100 ms steps)"),
     ("x", "run a command (focused phone, or auto-route)"),
-    ("a", "run a command on all ready phones"),
+    ("X", "run a command on all ready phones"),
     ("C", "cancel the focused phone's running job"),
     ("s", "SSH to the focused phone"),
     ("t  T", "cycle transport mode / probe USB + Wi-Fi"),
-    ("Space  + -", "pause / resume, faster / slower updates"),
-    ("Esc", "close help or message, clear the filter"),
+    ("Space", "pause / resume updates"),
+    ("m  ?  F1", "this menu        Esc  close it / clear the filter"),
     ("q", "quit"),
 ]
 
@@ -1017,7 +1126,7 @@ def draw_overlay(cv: Canvas, title: str, lines: Iterable[tuple[str, str] | str])
     x = max(0, (cv.w - width) // 2)
     for row in range(height):
         cv.fill(y + row, x, width, " ", "default")
-    cv.box(y, x, height, width, title, style="accent")
+    cv.box(y, x, height, width, title, style="border_proc")
     for i, (k, v) in enumerate(rows[: height - 2]):
         if v:
             cv.put(y + 1 + i, x + 2, k.ljust(key_w), "hotkey", max_w=width - 4)
@@ -1114,7 +1223,7 @@ def render_screen(model: TopModel, ui: UIState, width: int, height: int) -> Canv
                     draw_proc_box(cv, stack_y, 0, height - stack_y, width, ms, jobs, ui)
         draw_bottom_line(cv, ui)
         if ui.show_help:
-            draw_overlay(cv, "pc top keys (Esc closes)", HELP_LINES)
+            draw_overlay(cv, "menu · pc top keys (Esc closes)", HELP_LINES)
         elif ui.banner:
             draw_overlay(cv, "result (Esc closes)", ui.banner[: max(1, height - 6)])
     return cv
@@ -1144,7 +1253,7 @@ def handle_key(key: Any, ui: UIState, model: TopModel, keys: Any = None) -> str:
 
     if key in ("q", "Q", "\x03"):
         return "quit"
-    if key in ("?", "h", "H", k("KEY_F1")):
+    if key in ("?", "h", "H", "m", "M", k("KEY_F1")):
         ui.show_help = not ui.show_help
         return "handled"
     if key == "\x1b":
@@ -1187,12 +1296,23 @@ def handle_key(key: Any, ui: UIState, model: TopModel, keys: Any = None) -> str:
         cycle_net(model, ui, -1)
     elif key == "n":
         cycle_net(model, ui, 1)
+    elif key in ("p", "P"):
+        cur = preset_label(ui)
+        idx = int(cur) if cur.isdigit() else -1
+        idx = (idx + (1 if key == "p" else -1)) % len(PRESETS)
+        ui.boxes = set(PRESETS[idx])
+    elif key == "a":
+        ui.net_auto = not ui.net_auto
+    elif key == "y":
+        ui.net_sync = not ui.net_sync
+    elif key == "z":
+        model.zero_net()
     elif key == " ":
         ui.paused = not ui.paused
-    elif key == "+":
-        ui.interval = max(0.5, round(ui.interval - 0.5, 1))
+    elif key == "+":  # btop: + / - change the update interval by 100 ms
+        ui.interval = min(MAX_INTERVAL, round(ui.interval + 0.1, 1))
     elif key == "-":
-        ui.interval = min(15.0, round(ui.interval + 0.5, 1))
+        ui.interval = max(MIN_INTERVAL, round(ui.interval - 0.1, 1))
     else:
         return ""
     return "handled"
@@ -1202,12 +1322,19 @@ def handle_key(key: Any, ui: UIState, model: TopModel, keys: Any = None) -> str:
 # Plain-text snapshot (`pc top --once`)
 # ---------------------------------------------------------------------------
 
-_ANSI = {
-    "default": "", "dim": "\033[2m", "bold": "\033[1m", "title": "\033[1;38;5;252m", "border": "\033[38;5;240m",
-    "hotkey": "\033[1;38;5;203m", "ok": "\033[38;5;78m", "warn": "\033[38;5;214m", "bad": "\033[38;5;203m",
-    "accent": "\033[38;5;75m", "cyan": "\033[38;5;80m", "purple": "\033[38;5;141m",
-    "sel": "\033[1;30;48;5;75m", "meter_empty": "\033[38;5;238m",
-}
+_ANSI_8 = {"black": 0, "red": 1, "green": 2, "yellow": 3, "blue": 4, "magenta": 5, "cyan": 6, "white": 7}
+
+
+def _ansi(style: str) -> str:
+    fg, _name, bold, bg = THEME.get(style, THEME["default"])
+    parts = ["1"] if bold else []
+    parts.append(f"38;5;{fg}")
+    if bg is not None:
+        parts.append(f"48;5;{bg}")
+    return "\033[" + ";".join(parts) + "m"
+
+
+_ANSI = {name: _ansi(name) for name in THEME}
 
 
 def canvas_to_ansi(cv: Canvas) -> str:
@@ -1248,51 +1375,41 @@ class Poller(threading.Thread):
                 except Exception as exc:  # keep the UI alive; show the error in the header
                     self.model.record_error(f"update failed: {exc}")
                 self.changed.set()
-            wait = max(0.2, self.ui.interval - (time.monotonic() - started))
+            wait = max(0.05, self.ui.interval - (time.monotonic() - started))
             self.wake.wait(wait)
             self.wake.clear()
 
 
 def _init_colors(curses: Any) -> dict[str, int]:
-    attrs = {name: 0 for name in _ANSI}
-    attrs["bold"] = curses.A_BOLD
-    attrs["dim"] = curses.A_DIM
-    attrs["title"] = curses.A_BOLD
-    attrs["hotkey"] = curses.A_BOLD | curses.A_UNDERLINE
+    """Curses attributes for every THEME style (256 colours, or the closest of the basic 8)."""
+    attrs = {name: (curses.A_BOLD if bold else 0) for name, (_f, _n, bold, _b) in THEME.items()}
+    attrs["dim"] |= curses.A_DIM
+    attrs["hotkey"] |= curses.A_UNDERLINE
     attrs["sel"] = curses.A_REVERSE | curses.A_BOLD
     if not curses.has_colors():
         return attrs
     try:
         curses.start_color()
         curses.use_default_colors()
-        bg = -1
+        default_bg = -1
     except curses.error:
-        bg = curses.COLOR_BLACK
+        default_bg = curses.COLOR_BLACK
     rich = getattr(curses, "COLORS", 8) >= 256
-    palette = {
-        "ok": 78 if rich else curses.COLOR_GREEN,
-        "warn": 214 if rich else curses.COLOR_YELLOW,
-        "bad": 203 if rich else curses.COLOR_RED,
-        "accent": 75 if rich else curses.COLOR_BLUE,
-        "cyan": 80 if rich else curses.COLOR_CYAN,
-        "purple": 141 if rich else curses.COLOR_MAGENTA,
-        "border": 240 if rich else curses.COLOR_WHITE,
-        "meter_empty": 238 if rich else curses.COLOR_WHITE,
-        "title": 252 if rich else curses.COLOR_WHITE,
-        "hotkey": 203 if rich else curses.COLOR_RED,
-    }
+    max_pairs = getattr(curses, "COLOR_PAIRS", 64)
     pair = 1
-    try:
-        for name, fg in palette.items():
+    for name, (fg256, name8, bold, bg256) in THEME.items():
+        if pair >= max_pairs:
+            break
+        fg = fg256 if rich else _ANSI_8[name8]
+        bg = (bg256 if rich else curses.COLOR_RED) if bg256 is not None else default_bg
+        try:
             curses.init_pair(pair, fg, bg)
-            attrs[name] = curses.color_pair(pair) | (curses.A_BOLD if name in {"title", "hotkey"} else 0)
-            if name == "meter_empty" and not rich:
-                attrs[name] |= curses.A_DIM
-            pair += 1
-        curses.init_pair(pair, curses.COLOR_BLACK, 75 if rich else curses.COLOR_CYAN)
-        attrs["sel"] = curses.color_pair(pair) | curses.A_BOLD
-    except curses.error:
-        pass
+        except curses.error:
+            continue
+        attrs[name] = curses.color_pair(pair) | (curses.A_BOLD if bold else 0)
+        if name == "meter_empty" and not rich:
+            attrs[name] |= curses.A_DIM
+        pair += 1
     return attrs
 
 
@@ -1327,7 +1444,7 @@ def run_btop(controller: Any, refresh_sec: float = 2.0) -> int:
     import curses
 
     model = TopModel()
-    ui = UIState(interval=max(0.5, min(15.0, float(refresh_sec))))
+    ui = UIState(interval=max(MIN_INTERVAL, min(MAX_INTERVAL, float(refresh_sec))))
 
     def fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         return controller.cluster_summary(), controller.get_all_jobs()
@@ -1379,7 +1496,7 @@ def run_btop(controller: Any, refresh_sec: float = 2.0) -> int:
             if res == "quit":
                 return 0
             if res == "handled":
-                if key in (" ", "+"):
+                if key in (" ", "-", "z"):
                     poller.wake.set()
                 continue
             with model.lock:
@@ -1387,8 +1504,8 @@ def run_btop(controller: Any, refresh_sec: float = 2.0) -> int:
             focus = ui.focus
             if key == "f":
                 ui.proc_filter = _prompt(stdscr, "filter> ", attrs, live_filter=True)
-            elif key in ("x", "X", "a", "A"):
-                target = "all" if key in ("a", "A") else (focus or "auto")
+            elif key in ("x", "X"):
+                target = "all" if key == "X" else (focus or "auto")
                 label = {"all": "Run on all ready phones> ", "auto": "Auto-route> "}.get(target, f"Run on {target}> ")
                 cmd = _prompt(stdscr, label, attrs)
                 if cmd:

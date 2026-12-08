@@ -127,9 +127,12 @@ The dashboard mirrors this: **Deploy** (pick a profile → details → Deploy), 
 - **³net**: download and upload graphs with current, top and total figures, for all phones or one interface (`b` / `n`).
 - **⁴proc**: the busiest processes of all phones with Node, Pid, Program, Command, Threads, User, Mem and Cpu% columns.
 
-Keys work like btop: ← → sort column, `r` reverse, `f` filter, `e` tree (group by phone), `c` per-core cpu%, `1`–`4`
-show or hide boxes, `v` switches the proc box to services or jobs. **Tab** focuses one phone in every box. `x` runs a
-command, `s` opens SSH to the focused phone, `?` lists all keys and `q` quits. Small terminals get a stacked layout
+It uses btop's default colours and keys: `+` / `-` change the update interval in 100 ms steps (shown as `- 2000ms +`),
+`p` / `P` switch layout presets, `1`–`4` show or hide boxes, `m` opens the menu (key list), ← → change the sort column,
+`r` reverses it, `f` filters, `e` shows a tree grouped by phone, `c` toggles per-core cpu%, and in the net box `b` / `n`
+pick the interface, `a` auto-scales, `y` syncs the download/upload scale and `z` zeroes Top and Total. PhoneCluster
+extras: **Tab** focuses one phone in every box, `v` switches the proc box to services or jobs, `x` runs a command
+(`X` on all phones), `s` opens SSH to the focused phone, and `q` quits. Small terminals get a stacked layout
 (down to 36×10); phones running an older PhoneCluster show "not reported" for the parts they don't send.
 `pc top --once` prints one snapshot; `pc top --classic` opens the previous view.
 
