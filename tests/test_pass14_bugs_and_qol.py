@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -86,6 +87,7 @@ class TestPass14CoreAndWorkerFixes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_config(dangling)
 
+    @mock.patch("phonecluster.telemetry.detect_has_battery", new=lambda *_a, **_k: True)  # a phone, also on battery-less CI runners
     def test_master_self_push_does_not_skew_shared_cluster_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "cluster.json"

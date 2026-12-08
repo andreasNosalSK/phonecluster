@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Optional
 
 from .auth import is_webhook_target_unsafe, safe_json_dumps
 from .battery_guard import extract_battery_details
@@ -81,7 +81,7 @@ _IPV4_THIS_NET = ipaddress.IPv4Network("0.0.0.0/8")
 _PLUG_OPENER = _build_lan_opener(allow_loopback=False)
 MAX_CHARGE_EVENTS = 80
 
-HttpRequestFn = Callable[[str, str, dict[str, str], bytes | None, float], tuple[bool, int, str]]
+HttpRequestFn = Callable[[str, str, dict[str, str], Optional[bytes], float], tuple[bool, int, str]]  # evaluated at import: no `X | None` on 3.9
 SocketCallFn = Callable[[str, dict[str, Any], float], dict[str, Any]]
 
 

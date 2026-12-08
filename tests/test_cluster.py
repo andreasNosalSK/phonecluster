@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -4764,6 +4765,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             disc.stop()
             beacon.stop()
 
+    @mock.patch("phonecluster.telemetry.detect_has_battery", new=lambda *_a, **_k: True)  # a phone, also on battery-less CI runners
     def test_battery_pmic_hazard_gating_worker_workdir_safety_and_config_wizard_validation(self) -> None:
         """Verify PMIC battery_health hazard pauses jobs & fires alert, worker workdir NUL/type safety, wizard/CLI validation, and UDP ssh_user sanitization."""
         from unittest import mock
@@ -5384,6 +5386,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             rl.record_failure(f"10.0.{i // 256}.{i % 256}")
         self.assertLessEqual(len(rl._failures), 2048)
 
+    @mock.patch("phonecluster.telemetry.detect_has_battery", new=lambda *_a, **_k: True)  # a phone, also on battery-less CI runners
     def test_pass9_ssh_pubkey_injection_json_nan_poison_sync_empty_ssh_user_and_self_resilience(self) -> None:
         """Verify SSH pubkey newline injection block, RFC 8259 JSON NaN sanitization, malformed Origin/URL guards, doctor/netguard/TUI/wizard resilience, and 03_sync_cluster empty ssh_user."""
         import base64

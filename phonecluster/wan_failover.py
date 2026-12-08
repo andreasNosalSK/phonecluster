@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from .config import DEFAULT_USB_RECOVER_SOCKET, validate_node_id
 from .state_vault import _atomic_write_bytes, ensure_secure_dir
@@ -94,7 +94,7 @@ MAX_WAN_EVENTS = 60
 
 ProbeFn = Callable[[str, float], bool]
 SocketCallFn = Callable[[str, dict[str, Any], float], dict[str, Any]]
-ByteReaderFn = Callable[[str], tuple[int, int] | None]
+ByteReaderFn = Callable[[str], Optional[tuple[int, int]]]  # evaluated at import: no `X | None` on 3.9
 ApplyNetguardFn = Callable[[dict[str, Any], bool], Any]
 
 
