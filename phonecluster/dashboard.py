@@ -817,8 +817,70 @@ DASHBOARD_HTML = r"""<!doctype html>
   .hint { color: var(--muted); font-size: 0.84rem; margin-top: 4px; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
 
+  /* ---- Calmer look: one accent color, flat surfaces, more air ---- */
+  [hidden] { display: none !important; }
+  :root { --shadow: 0 1px 2px rgba(0, 0, 0, 0.22); --radius: 14px; }
+  [data-theme="light"] { --shadow: 0 1px 2px rgba(15, 23, 42, 0.06); }
+  body { background-image: none; }
+  .wrap { max-width: 1200px; padding: 20px 18px 40px; }
+  header.topbar { background: transparent; border: none; box-shadow: none; padding: 4px 2px 10px; margin-bottom: 6px; }
+  .brand h1 { font-size: 1.2rem; }
+  .logo-badge { width: 36px; height: 36px; border-radius: 10px; background: var(--accent); }
+  .card, .kpi-card, .node-card { box-shadow: var(--shadow); border-radius: var(--radius); }
+  .card { padding: 18px; margin-bottom: 16px; }
+  .card h2 { font-size: 1.08rem; letter-spacing: -0.01em; }
+  .auth-bar { border-color: var(--accent); background: var(--surface); }
+  nav.tabs { border-bottom: none; padding-bottom: 0; margin-bottom: 18px; }
+  .tabs-primary {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 4px; gap: 2px;
+  }
+  nav.tabs .tabs-primary button[role="tab"] {
+    background: transparent; border: none; border-radius: 9px; color: var(--muted); font-weight: 650; padding: 8px 16px;
+  }
+  nav.tabs .tabs-primary button[role="tab"]:hover { color: var(--fg); background: var(--surface-2); }
+  nav.tabs button[role="tab"][aria-selected="true"],
+  nav.tabs .tabs-primary button[role="tab"][aria-selected="true"] {
+    background: var(--accent); color: var(--accent-fg); border-color: var(--accent);
+  }
+  .adv-toggle { border: none; font-weight: 600; }
+  .adv-toggle:hover { color: var(--fg); background: var(--surface); }
+  .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 12px; }
+  .kpi-card { padding: 14px; }
+  .stat-val { font-size: 1.35rem; }
+  .kpi-top .pill { max-width: 60%; }
+  .quick-strip { margin-bottom: 16px; }
+  .quick-strip button { border-radius: 999px; padding: 6px 14px; }
+  .nodes-grid { gap: 16px; align-items: start; }
+  .node-card { padding: 16px 16px 12px; }
+  .node-card.hot { border-color: var(--border); border-top: 3px solid var(--warn); }
+  .node-card.offline { border-color: var(--border); border-top: 3px solid var(--bad); }
+  .cpu-btop-box { background: transparent; border: none; padding: 0; margin-bottom: 8px; }
+  .node-actions { border-top: none; padding-top: 4px; margin-top: 10px; }
+  details.node-more { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
+  details.node-more > summary {
+    cursor: pointer; color: var(--muted); font-size: 0.84rem; font-weight: 600; list-style: none;
+  }
+  details.node-more > summary::-webkit-details-marker { display: none; }
+  details.node-more > summary::before { content: '▸ '; }
+  details.node-more[open] > summary::before { content: '▾ '; }
+  details.node-more[open] > summary { margin-bottom: 6px; }
+  .pill { font-weight: 650; }
+  table th { background: transparent; }
+  .app-card { background: var(--surface); }
+  .app-card:hover { box-shadow: 0 0 0 1px var(--accent); }
+  /* Logged out with login ON: one clear message instead of empty "-" cards */
+  body.locked #panel-overview .kpi-grid,
+  body.locked #panel-overview .quick-strip,
+  body.locked #panel-overview #pool-strip,
+  body.locked #panel-overview #fleet-filter-bar,
+  body.locked #panel-overview > .card { display: none; }
+  .locked-card { text-align: center; padding: 36px 18px; grid-column: 1 / -1; }
+  .locked-card h3 { margin: 0 0 8px; font-size: 1.15rem; }
+
   @media (max-width: 640px) {
     .wrap { padding: 10px; }
+    nav.tabs .tabs-primary button[role="tab"] { padding: 6px 2px; }
+    .kpi-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
     header.topbar { padding: 12px; gap: 10px; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .kpi-card { padding: 10px 12px; }
@@ -3573,9 +3635,14 @@ async function refreshLive(opts) {
       const lockMsg = r.status === 429
         ? 'Auth rate-limited — wait for the cooldown before retrying.'
         : 'Login required — paste the dashboard token at the top and press Unlock.';
-      if (grid) grid.innerHTML = '<div class="card"><p class="hint">' + esc(lockMsg) + '</p></div>';
+      if (grid) {
+        grid.innerHTML = '<div class="card locked-card"><h3>🔒 ' + (r.status === 429 ? 'Please wait' : 'Log in to see your cluster') + '</h3>'
+          + '<p class="hint">' + esc(lockMsg) + '</p>'
+          + '<p class="hint">No token? On the Master run <code class="mono">pc dashboard-login show</code>.</p></div>';
+      }
       const tasks = document.getElementById('tasks-board-wrap');
       if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
+      document.body.classList.add('locked');
       return;
     }
     if (r.status === 503) {
@@ -3595,6 +3662,7 @@ async function refreshLive(opts) {
       authLockedByServer = false;
       scheduleRefresh();
     }
+    document.body.classList.remove('locked');
     lastLive = live;
     const d = live.summary;
     const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
@@ -3656,7 +3724,8 @@ async function refreshLive(opts) {
 
     document.getElementById('k-tasks').textContent = String(d.total_active_jobs || 0);
     document.getElementById('k-tasks-sub').textContent = d.total_active_jobs ? 'Active across cluster' : 'Idle · ready for work';
-    document.getElementById('k-net').textContent = '↓' + (d.total_net_rx_kbps ?? 0) + ' ↑' + (d.total_net_tx_kbps ?? 0) + ' KB/s';
+    const fmtRate = v => { const n = Number(v) || 0; return n >= 1024 ? (n / 1024).toFixed(1) + 'M' : Math.round(n) + 'K'; };
+    document.getElementById('k-net').textContent = '↓' + fmtRate(d.total_net_rx_kbps) + ' ↑' + fmtRate(d.total_net_tx_kbps) + 'B/s';
 
     document.getElementById('k-nodes').textContent = (d.nodes_ready ?? 0) + ' / ' + (d.nodes_total ?? nodesArr.length);
     document.getElementById('k-ping').textContent = (d.avg_latency_ms ?? 0) + ' ms';
@@ -3840,6 +3909,8 @@ async function pushSingleNodePolicy(nodeId) {
   });
 }
 
+const openNodeDetails = new Set();  // phone cards whose Details section stays open across live refreshes
+
 function renderNodesGrid(live) {
     const d = live.summary;
     const hist = live.history || { cluster: [], nodes: {} };
@@ -3888,6 +3959,11 @@ function renderNodesGrid(live) {
       visibleNodes = visibleNodes.slice().sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     }
 
+    const fewPhones = allNodes.length <= 4 && !searchQ && statusFilter === 'all' && sortBy === 'default' && activePoolFilter === 'all';
+    const filterBar = document.getElementById('fleet-filter-bar');
+    if (filterBar) filterBar.hidden = fewPhones;
+    const poolStrip = document.getElementById('pool-strip');
+    if (poolStrip) poolStrip.hidden = fewPhones;
     const cntEl = document.getElementById('node-filter-count');
     if (cntEl) {
       cntEl.textContent = allNodes.length ? ('Showing ' + visibleNodes.length + '/' + allNodes.length) : '';
@@ -3912,18 +3988,18 @@ function renderNodesGrid(live) {
       const h = n.health || {};
       const nHist = (hist.nodes && hist.nodes[n.id]) ? hist.nodes[n.id] : [];
       const isUsbNode = _isUsbNode(n);
-      let badge = '<span class="pill bad">✕ OFFLINE</span>';
+      let badge = '<span class="pill bad">✕ Offline</span>';
       let cardCls = 'node-card offline';
       if (n.quarantined) {
         badge = n.online
-          ? '<span class="pill bad">🔒 QUARANTINED</span>'
-          : '<span class="pill bad">🔒 QUARANTINED · OFFLINE</span>';
+          ? '<span class="pill bad">🔒 Quarantined</span>'
+          : '<span class="pill bad">🔒 Quarantined · offline</span>';
         cardCls = 'node-card offline';
       } else if (n.online && n.ready_for_jobs) {
         const actNum = Number.isFinite(Number(h.active_jobs)) ? Number(h.active_jobs) : 0;
         const maxNum = Number.isFinite(Number(h.max_concurrency)) && Number(h.max_concurrency) > 0
           ? Number(h.max_concurrency) : (Number(n.max_concurrency) || 2);
-        badge = '<span class="pill ok">✓ READY (' + esc(actNum) + '/' + esc(maxNum) + ')</span>';
+        badge = '<span class="pill ok" title="Running jobs / job slots">✓ Ready · ' + esc(actNum) + '/' + esc(maxNum) + '</span>';
         cardCls = 'node-card';
       } else if (n.online) {
         const reasons = (Array.isArray(h.not_ready_reasons) && h.not_ready_reasons.length) ? h.not_ready_reasons : ['PAUSED'];
@@ -3933,6 +4009,7 @@ function renderNodesGrid(live) {
 
       const wt = (n.worker_tls && typeof n.worker_tls === 'object') ? n.worker_tls : null;
       let bodyHtml = '';
+      let moreHtml = '';
       if (!n.online && wt && wt.mode === 'unpinned') {
         bodyHtml = '<p class="hint" style="color:var(--bad);">' + esc(wt.error || 'No pinned TLS certificate: the Master refuses it.') + '</p>'
           + '<p class="hint mono" style="font-size:0.78rem; margin-top:4px;">Pin it: <code>' + esc('pc sync --node-id ' + n.id) + '</code>, then Reload Config from Disk; or click TLS and type the fingerprint from <code>pc tls show</code> on the phone.</p>';
@@ -3998,10 +4075,10 @@ function renderNodesGrid(live) {
           ).join('') + '</div>';
         }
 
-        // Top processes mini-panel
+        // Top processes + detail chips live in the collapsible "Details" section (see moreHtml)
         const procs = Array.isArray(h.top_processes) ? h.top_processes.filter(p => p && typeof p === 'object') : [];
         if (procs.length) {
-          bodyHtml += '<div class="mini-procs"><div class="mini-procs-head"><span>Top Processes</span><span>CPU / MEM</span></div>'
+          moreHtml += '<div class="mini-procs"><div class="mini-procs-head"><span>Top Processes</span><span>CPU / MEM</span></div>'
             + procs.slice(0, 4).map(p =>
                 '<div class="proc-line mono"><span>' + esc(p.name) + ' <small style="color:var(--muted)">#' + esc(p.pid) + '</small></span>'
                 + '<span>' + esc(p.cpu_pct) + '% / ' + esc(p.mem_pct) + '%</span></div>'
@@ -4017,7 +4094,7 @@ function renderNodesGrid(live) {
           ? '<span class="pill ' + (Number(bDet.wear_pct) >= 25 ? 'warn' : 'neutral') + ' mono">Wear ' + esc(bDet.wear_pct) + '%</span>' : '';
         const swellChip = (bGuard && bGuard.risk_level && bGuard.risk_level !== 'ok')
           ? '<span class="pill ' + (bGuard.risk_level === 'critical' ? 'bad' : 'warn') + '" title="' + esc((bGuard.findings || []).map(f => f.message || '').join('; ')) + '">🔋 SWELL RISK: ' + esc(String(bGuard.risk_level).toUpperCase()) + '</span>' : '';
-        bodyHtml += '<div class="chips">'
+        moreHtml += '<div class="chips">'
           + '<span class="pill neutral">' + esc(h.os_env || 'linux') + '</span>'
           + '<span class="pill neutral mono">up ' + esc(fmtUptime(h.uptime_sec)) + '</span>'
           + '<span class="pill neutral mono">' + esc(n.latency_ms) + ' ms</span>'
@@ -4029,12 +4106,12 @@ function renderNodesGrid(live) {
       }
 
       if (wt && wt.warning) {
-        bodyHtml += '<p class="hint" style="color:var(--warn);">⚠ ' + esc(wt.warning) + '</p>';
+        moreHtml += '<p class="hint" style="color:var(--warn);">⚠ ' + esc(wt.warning) + '</p>';
       }
 
       const rolePill = n.role === 'master'
-        ? '<span class="pill purple">MASTER</span>'
-        : '<span class="pill neutral">WORKER</span>';
+        ? '<span class="pill purple">Master</span>'
+        : '';
       const tlsPill = workerTlsPill(wt);
       const usbPill = isUsbNode ? ' <span class="pill accent">🔌 USB</span>' : '';
       const cordonPill = n.cordoned
@@ -4065,33 +4142,48 @@ function renderNodesGrid(live) {
       const tlsMetaHtml = (wt && wt.fingerprint_short)
         ? '<div class="node-meta mono" title="' + esc('Pinned TLS certificate, SHA-256 ' + (wt.fingerprint_display || '')) + '">🔒 ' + esc(wt.fingerprint_short) + '…</div>'
         : '';
+      // Only problems stay in the title; normal states (pinned TLS, same host) move to Details.
+      const tlsTitlePill = (wt && (wt.mode === 'tls' || wt.mode === 'local-http')) ? '' : tlsPill;
+      if (tlsPill && !tlsTitlePill) moreHtml = '<div class="chips">' + tlsPill + '</div>' + moreHtml;
 
-      let actionsHtml = '<div class="node-actions">'
+      const actionsHtml = '<div class="node-actions">'
         + '<button class="small primary" data-action="terminal" onclick="openNodeTerminal(' + jsArg(n.id) + ')">Terminal</button>'
         + '<button class="small" data-action="edit" onclick="openNodeTierEditor(' + jsArg(n.id) + ')">Tier / Pool</button>'
         + '<button class="small" data-action="ssh" onclick="copyNodeSsh(' + jsArg(n.id) + ')" title="Copy SSH command">Copy SSH</button>'
+        + '</div>';
+      let moreActions = '<div class="node-actions">'
         + '<button class="small" data-action="push" onclick="pushSingleNodePolicy(' + jsArg(n.id) + ')" title="Push live config to this phone">Sync</button>'
         + '<button class="small" data-action="tls" onclick="openNodeTlsEditor(' + jsArg(n.id) + ')" title="Pinned TLS certificate &amp; plain-HTTP fallback">TLS</button>';
       if (n.role !== 'master') {
-        actionsHtml += n.cordoned
+        moreActions += n.cordoned
           ? '<button class="small primary" data-action="cordon" onclick="toggleNodeCordon(' + jsArg(n.id) + ', false)">Uncordon</button>'
           : '<button class="small" data-action="cordon" onclick="toggleNodeCordon(' + jsArg(n.id) + ', true)" title="Prevent new jobs &amp; app placements on this node">Cordon</button>';
-        actionsHtml += '<button class="small" data-action="drain" onclick="drainNodeApps(' + jsArg(n.id) + ')" title="Cordon and migrate managed apps to another node">Drain</button>';
-        actionsHtml += n.quarantined
+        moreActions += '<button class="small" data-action="drain" onclick="drainNodeApps(' + jsArg(n.id) + ')" title="Cordon and migrate managed apps to another node">Drain</button>';
+        moreActions += n.quarantined
           ? '<button class="small primary" data-action="quarantine" onclick="toggleQuarantine(' + jsArg(n.id) + ', false)">Unblock</button>'
           : '<button class="small" data-action="quarantine" onclick="toggleQuarantine(' + jsArg(n.id) + ', true)">Quarantine</button>';
-        actionsHtml += '<button class="small danger" data-action="remove" onclick="removeNode(' + jsArg(n.id) + ')">Remove</button>';
+        moreActions += '<button class="small danger" data-action="remove" onclick="removeNode(' + jsArg(n.id) + ')">Remove</button>';
       }
-      actionsHtml += '</div>';
+      moreActions += '</div>';
+      // Unchecked quarantine/cordon state is always visible as a badge, so its buttons can live under Details.
+      const detailsOpen = openNodeDetails.has(String(n.id)) || (focusedNode === n.id && !['terminal', 'edit', 'ssh'].includes(focusedAction));
+      const detailsHtml = '<details class="node-more"' + (detailsOpen ? ' open' : '') + '>'
+        + '<summary>Details &amp; more actions</summary>' + moreHtml + moreActions + '</details>';
 
       const card = document.createElement('article');
       card.className = cardCls;
       card.dataset.nodeId = n.id;
       card.innerHTML = '<div><div class="node-head">'
-        + '<div><div class="node-title">' + esc(n.id) + ' ' + rolePill + ' ' + tierPillHtml(n.tier, n.pool) + usbPill + cordonPill + trPill + tlsPill + '</div>'
+        + '<div><div class="node-title">' + esc(n.id) + ' ' + rolePill + ' ' + tierPillHtml(n.tier, n.pool) + usbPill + cordonPill + trPill + tlsTitlePill + '</div>'
         + '<div class="node-meta mono">' + esc(hostDisp) + '</div>' + tlsMetaHtml + noteHtml + '</div>'
-        + badge + '</div>' + bodyHtml + '</div>' + actionsHtml;
+        + badge + '</div>' + bodyHtml + '</div>' + '<div>' + actionsHtml + detailsHtml + '</div>';
       grid.appendChild(card);
+      const moreEl = card.querySelector('details.node-more');
+      if (moreEl) {
+        moreEl.addEventListener('toggle', () => {
+          if (moreEl.open) openNodeDetails.add(String(n.id)); else openNodeDetails.delete(String(n.id));
+        });
+      }
       // Append Battery-less SBC & Tier-vs-Runtime Mismatch badges strictly via textContent (zero innerHTML)
       if (n.online && h) {
         const titleEl = card.querySelector('.node-title');
