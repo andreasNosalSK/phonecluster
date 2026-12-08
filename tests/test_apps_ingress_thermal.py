@@ -650,6 +650,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             tcp_srv.close()
             udp_srv.close()
 
+    @mock.patch("phonecluster.telemetry.detect_has_battery", new=lambda *_a, **_k: True)  # a phone, also on battery-less CI runners
     def test_dashboard_apps_ingress_thermal_presets_and_pass15_security(self) -> None:
         token = "dash-apps-secret-token-1234567890"
         tcp_srv = _TcpEchoServer()
