@@ -4791,8 +4791,15 @@ def _cmd_node(args: argparse.Namespace) -> int:
     return 2
 
 
+def _stdin_is_tty() -> bool:
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except Exception:
+        return False
+
+
 def _cmd_onboard(args: argparse.Namespace) -> int:
-    from .onboard import OnboardOptions, run_onboard
+    from .onboard import OnboardOptions, run_onboard, run_onboard_all
 
     cfg_path = resolve_config_path(args.config).resolve()
     opts = OnboardOptions(
@@ -4822,11 +4829,18 @@ def _cmd_onboard(args: argparse.Namespace) -> int:
         rebuild_rootfs=bool(getattr(args, "rebuild_rootfs", False)),
     )
     as_json = bool(getattr(args, "json", False))
+    onboard_all = bool(getattr(args, "onboard_all", False))
+    emit_fn = (lambda _msg: None) if as_json else print
     try:
-        res = run_onboard(
-            opts,
-            print_fn=(lambda _msg: None) if as_json else print,
-        )
+        if onboard_all:
+            res = run_onboard_all(opts, print_fn=emit_fn)
+        else:
+            interactive_input = input if (not opts.non_interactive and not as_json and _stdin_is_tty()) else None
+            res = run_onboard(
+                opts,
+                input_fn=interactive_input,
+                print_fn=emit_fn,
+            )
     except (ValueError, KeyError, OSError) as exc:
         if as_json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
@@ -4835,6 +4849,20 @@ def _cmd_onboard(args: argparse.Namespace) -> int:
         return 2
     if as_json:
         print(json.dumps(res, indent=2))
+    elif onboard_all:
+        status_word = "OK" if res.get("ok") else "FAILED"
+        dry_tag = " [DRY-RUN]" if res.get("dry_run") else ""
+        print(
+            f"\nBatch Onboarding{dry_tag}: {status_word} "
+            f"(succeeded={res.get('succeeded', 0)}/{res.get('total', 0)}, "
+            f"skipped_enrolled={len(res.get('skipped_enrolled') or [])})"
+        )
+        for item in res.get("results") or []:
+            mark = "OK" if item.get("ok") else "FAIL"
+            detail = f"node={item.get('node_id') or '-'}" if item.get("ok") else f"error={item.get('error') or 'failed'}"
+            print(f"  [{mark}] {item.get('serial')} ({item.get('model') or 'Android'}): {detail}")
+        if res.get("error"):
+            print(f"  Error: {res['error']}", file=sys.stderr)
     else:
         status_word = "OK" if res.get("ok") else "FAILED"
         dry_tag = " [DRY-RUN]" if res.get("dry_run") else ""
@@ -6402,6 +6430,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_onb.add_argument("--non-interactive", action="store_true", help="Run non-interactively without stdin prompts")
     p_onb.add_argument("--wifi-host", default="", help="Phone Wi-Fi/LAN IP (used for wifi or dual mode)")
     p_onb.add_argument("--serial", default="", help="Specific ADB device serial when multiple phones are attached")
+    p_onb.add_argument("--all", dest="onboard_all", action="store_true", help="Onboard every newly attached (not yet enrolled) USB ADB phone sequentially")
     p_onb.add_argument("--ssh-user", default="", help="Optional SSH username override")
     p_onb.add_argument("--ssh-port", type=int, default=0, help="Optional SSH port override (0 = OS-aware default)")
     p_onb.add_argument("--master-lan-ip", default="", help="Override Master LAN IP for dual-plane allowlist")

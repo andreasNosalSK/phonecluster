@@ -19,6 +19,8 @@ Choose one of three Master-driven Android onboarding paths over USB ADB, plus op
 | **Primary Command** | `pc onboard usb --mode unrooted-termux` | `pc onboard usb --mode rooted-termux --verify-reboot` | `pc onboard usb --mode tier2-debian --verify-reboot` |
 
 > **Preview before touching any phone:** add `--dry-run` to any `pc onboard` command (`pc onboard usb --mode tier2-debian --dry-run`).
+>
+> **Multiple ADB phones plugged into a hub:** `pc onboard usb` automatically skips phones whose `usb_serial` is already registered in `cluster.json`. If 1 new phone is attached alongside existing cluster nodes, it is auto-selected; if 2+ new phones are attached, an interactive menu lets you choose (or pass `--serial <SERIAL>` for one phone, or `--all` to onboard every new phone sequentially).
 
 ---
 

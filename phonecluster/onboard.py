@@ -920,6 +920,230 @@ def diagnose_adb_devices(
     }
 
 
+def map_enrolled_adb_serials(cfg: Optional[ClusterConfig]) -> dict[str, str]:
+    """Return `{serial: node_id}` for every node in `cfg` with a saved USB/ADB serial."""
+    enrolled: dict[str, str] = {}
+    if cfg is None:
+        return enrolled
+    for node in cfg.nodes:
+        ser = node_usb_serial(node)
+        if ser and ser not in enrolled:
+            enrolled[ser] = node.id
+    return enrolled
+
+
+def _format_adb_dev_entry(dev: dict[str, Any], enrolled: dict[str, str]) -> str:
+    ser = str(dev.get("serial") or "").strip()
+    model = str(dev.get("model") or dev.get("device") or "Android").strip()
+    if ser in enrolled:
+        return f"{ser} ({model}) [already onboarded as {enrolled[ser]}]"
+    return f"{ser} ({model})"
+
+
+def select_adb_target_device(
+    ready_devs: Sequence[dict[str, Any]],
+    *,
+    enrolled_serials: Optional[dict[str, str]] = None,
+    requested_serial: str = "",
+    existing_target_id: str = "",
+    non_interactive: bool = False,
+    allow_enrolled_fallback: bool = False,
+    input_fn: Optional[Callable[[str], str]] = None,
+    emit_fn: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """Select the target ADB device cleanly when one or multiple devices are attached.
+
+    Rules:
+    - Explicit `requested_serial` (from `--serial` or an existing node's saved `usb_serial`)
+      must match a connected ready device or raises `ValueError` listing attached devices.
+    - For fresh onboarding (no `existing_target_id` and no `requested_serial`):
+      - Already-onboarded serials from `cluster.json` are automatically skipped.
+      - If exactly 1 new (unregistered) phone is attached, it is auto-selected cleanly even
+        when already-onboarded phones are also plugged into the same USB hub.
+      - If 0 new phones are attached (all connected devices are already enrolled), raises a
+        clear `ValueError` pointing to `--repair <id>` / `--upgrade-tier2 <id>`.
+      - If 2+ new phones are attached, prompts interactively when a TTY `input_fn` is
+        available, or raises `ValueError` listing serials and suggesting `--serial` / `--all`
+        when non-interactive (never silently guessing device #1).
+    - For `--repair` / `--upgrade-tier2` on a legacy node without a saved `usb_serial`:
+      - Auto-selects if 1 device is attached; prompts interactively or requires `--serial`
+        when 2+ devices are attached.
+    """
+    if not ready_devs:
+        raise ValueError("No ready ADB devices available for selection.")
+
+    enrolled = dict(enrolled_serials or {})
+    emit = emit_fn or (lambda _msg: None)
+    req_ser = str(requested_serial or "").strip()
+    ex_id = str(existing_target_id or "").strip()
+
+    def _prompt_choice(
+        candidates: Sequence[dict[str, Any]],
+        header: str,
+        *,
+        skipped: Sequence[dict[str, str]] = (),
+        mark_new: bool = False,
+    ) -> dict[str, Any]:
+        emit(header)
+        for idx_d, dev in enumerate(candidates, start=1):
+            ser_d = str(dev.get("serial") or "").strip()
+            model_d = str(dev.get("model") or dev.get("device") or "Android").strip()
+            suffix = " [NEW]" if mark_new else (
+                f" [onboarded as {enrolled[ser_d]}]" if ser_d in enrolled else ""
+            )
+            emit(f"  [{idx_d}] {ser_d} ({model_d}){suffix}")
+        if skipped:
+            skipped_str = ", ".join(f"{s['serial']} -> {s['node_id']}" for s in skipped)
+            emit(f"  (Already onboarded — skipped: {skipped_str})")
+
+        by_serial = {str(d.get("serial") or "").strip(): d for d in candidates}
+        for _attempt in range(3):
+            try:
+                ans = str(input_fn(f"Select ADB device [1-{len(candidates)}, default 1, or 'q' to cancel]: ")).strip()
+            except (EOFError, KeyboardInterrupt) as exc:
+                raise ValueError("Onboarding cancelled by user.") from exc
+            if not ans:
+                return dict(candidates[0])
+            if ans.lower() in {"q", "quit", "cancel", "exit"}:
+                raise ValueError("Onboarding cancelled by user.")
+            if ans.isdigit():
+                pick_idx = int(ans)
+                if 1 <= pick_idx <= len(candidates):
+                    return dict(candidates[pick_idx - 1])
+            if ans in by_serial:
+                return dict(by_serial[ans])
+            emit(f"  Invalid selection '{ans}'. Enter a number 1-{len(candidates)}, an exact serial, or 'q' to cancel.")
+        raise ValueError("Too many invalid ADB device selections; pass --serial <SERIAL> to specify a phone.")
+
+    # 1. Explicit serial requested (or saved usb_serial on existing node)
+    if req_ser:
+        matched_dev = next((d for d in ready_devs if str(d.get("serial") or "").strip() == req_ser), None)
+        if matched_dev is None:
+            connected = "\n".join(f"  - {_format_adb_dev_entry(d, enrolled)}" for d in ready_devs)
+            raise ValueError(
+                f"Requested ADB serial '{req_ser}' is not connected/ready.\n"
+                f"Connected ready ADB device(s):\n{connected}"
+            )
+        return {
+            "serial": req_ser,
+            "device": dict(matched_dev),
+            "selection_mode": "explicit_serial",
+            "skipped_enrolled": [],
+            "already_enrolled_node": enrolled.get(req_ser, ""),
+        }
+
+    # 2. Repair / upgrade targeting a legacy node without a saved usb_serial
+    if ex_id:
+        if len(ready_devs) == 1:
+            chosen = dict(ready_devs[0])
+            chosen_ser = str(chosen.get("serial") or "").strip()
+            return {
+                "serial": chosen_ser,
+                "device": chosen,
+                "selection_mode": "single_device",
+                "skipped_enrolled": [],
+                "already_enrolled_node": enrolled.get(chosen_ser, ""),
+            }
+        if not non_interactive and input_fn is not None:
+            chosen = _prompt_choice(
+                ready_devs,
+                f"Multiple ADB devices connected — select the phone for existing node '{ex_id}':",
+            )
+            chosen_ser = str(chosen.get("serial") or "").strip()
+            return {
+                "serial": chosen_ser,
+                "device": chosen,
+                "selection_mode": "interactive_pick",
+                "skipped_enrolled": [],
+                "already_enrolled_node": enrolled.get(chosen_ser, ""),
+            }
+        connected = "\n".join(f"  - {_format_adb_dev_entry(d, enrolled)}" for d in ready_devs)
+        raise ValueError(
+            f"Multiple ADB devices connected ({len(ready_devs)}) while targeting '{ex_id}' "
+            "(no saved usb_serial in cluster.json). Pass --serial <SERIAL> to choose the phone:\n"
+            f"{connected}"
+        )
+
+    # 3. Fresh onboarding: filter out phones already registered in cluster.json
+    unregistered: list[dict[str, Any]] = []
+    skipped_enrolled: list[dict[str, str]] = []
+    for dev in ready_devs:
+        ser = str(dev.get("serial") or "").strip()
+        model = str(dev.get("model") or dev.get("device") or "Android").strip()
+        if ser in enrolled:
+            skipped_enrolled.append({"serial": ser, "node_id": enrolled[ser], "model": model})
+        else:
+            unregistered.append(dict(dev))
+
+    if not unregistered:
+        if allow_enrolled_fallback and len(ready_devs) == 1:
+            chosen = dict(ready_devs[0])
+            chosen_ser = str(chosen.get("serial") or "").strip()
+            return {
+                "serial": chosen_ser,
+                "device": chosen,
+                "selection_mode": "dry_run_enrolled_preview",
+                "skipped_enrolled": [],
+                "already_enrolled_node": enrolled.get(chosen_ser, ""),
+            }
+        lines = [
+            f"  - {s['serial']} ({s['model']}) -> {s['node_id']}"
+            for s in skipped_enrolled
+        ]
+        first_node = skipped_enrolled[0]["node_id"] if skipped_enrolled else "usb1"
+        raise ValueError(
+            "All connected ADB device(s) are already onboarded in cluster.json:\n"
+            + "\n".join(lines)
+            + "\nPlug in a new phone, or repair/upgrade an existing one:\n"
+            + f"  pc onboard --repair {first_node}\n"
+            + f"  pc onboard --upgrade-tier2 {first_node}"
+        )
+
+    if len(unregistered) == 1:
+        chosen = unregistered[0]
+        chosen_ser = str(chosen.get("serial") or "").strip()
+        chosen_model = str(chosen.get("model") or chosen.get("device") or "Android").strip()
+        if skipped_enrolled:
+            skipped_str = ", ".join(f"{s['serial']} ({s['node_id']})" for s in skipped_enrolled)
+            emit(f"Auto-selected new ADB device {chosen_ser} ({chosen_model}); skipped already-onboarded: {skipped_str}")
+        return {
+            "serial": chosen_ser,
+            "device": chosen,
+            "selection_mode": "auto_new_device" if skipped_enrolled else "single_device",
+            "skipped_enrolled": skipped_enrolled,
+            "already_enrolled_node": "",
+        }
+
+    # 2+ new (unregistered) phones connected
+    if not non_interactive and input_fn is not None:
+        chosen = _prompt_choice(
+            unregistered,
+            f"Multiple new ADB devices detected ({len(unregistered)}):",
+            skipped=skipped_enrolled,
+            mark_new=True,
+        )
+        chosen_ser = str(chosen.get("serial") or "").strip()
+        return {
+            "serial": chosen_ser,
+            "device": chosen,
+            "selection_mode": "interactive_pick",
+            "skipped_enrolled": skipped_enrolled,
+            "already_enrolled_node": "",
+        }
+
+    new_lines = "\n".join(f"  - {_format_adb_dev_entry(d, {})}" for d in unregistered)
+    skipped_note = ""
+    if skipped_enrolled:
+        skipped_note = "\nAlready onboarded (skipped): " + ", ".join(
+            f"{s['serial']} -> {s['node_id']}" for s in skipped_enrolled
+        )
+    raise ValueError(
+        f"Multiple new ADB devices connected ({len(unregistered)}). "
+        "Pass --serial <SERIAL> to choose one, or --all to onboard all new devices:\n"
+        f"{new_lines}{skipped_note}"
+    )
+
+
 def plan_onboarding_strategy(
     device_info: dict[str, Any],
     has_root: bool,
@@ -1350,7 +1574,13 @@ def allocate_node_slot(
                 f"Node ID '{clean_req}' already exists in cluster config. "
                 f"Pass --repair {clean_req} to repair it."
             )
-        idx = next((i for i in range(1, 63) if i not in occupied_indices), None)
+        preferred_idx: Optional[int] = None
+        m_usb_req = re.fullmatch(r"usb([1-9][0-9]*)", clean_req)
+        if m_usb_req:
+            cand_idx = int(m_usb_req.group(1))
+            if 1 <= cand_idx <= 62 and cand_idx not in occupied_indices:
+                preferred_idx = cand_idx
+        idx = preferred_idx if preferred_idx is not None else next((i for i in range(1, 63) if i not in occupied_indices), None)
         if idx is None:
             raise ValueError(f"Ran out of available /30 USB subnet indices in {clean_prefix}.0.0/16")
         return {
@@ -2866,6 +3096,7 @@ def run_onboard(
     android_info: dict[str, Any] = {}
     root_info: dict[str, Any] = {"has_root": False, "uid": -1, "timed_out": False, "detail": "not probed"}
     adb_diag: dict[str, Any] = {}
+    adb_selection: dict[str, Any] = {}
     target_serial = clean_serial
 
     needs_adb_probe = (
@@ -2909,18 +3140,24 @@ def run_onboard(
                     extra_secrets=secrets_to_redact,
                 )
         else:
-            if target_serial:
-                matched_dev = next((d for d in ready_devs if d.get("serial") == target_serial), None)
-                if matched_dev is None:
-                    raise ValueError(f"Requested ADB serial '{target_serial}' is not connected/ready.")
-            elif len(ready_devs) == 1 or opts.non_interactive or input_fn is None:
-                target_serial = str(ready_devs[0]["serial"])
-            else:
-                for idx_d, d in enumerate(ready_devs, start=1):
-                    _emit(f"  [{idx_d}] {d.get('serial')} ({d.get('model') or d.get('device') or 'Android'})")
-                ans = input_fn("Select ADB device number [1]: ").strip() or "1"
-                pick = int(ans) - 1 if ans.isdigit() and 1 <= int(ans) <= len(ready_devs) else 0
-                target_serial = str(ready_devs[pick]["serial"])
+            enrolled_serials = map_enrolled_adb_serials(base_cfg)
+            adb_selection = select_adb_target_device(
+                ready_devs,
+                enrolled_serials=enrolled_serials,
+                requested_serial=target_serial,
+                existing_target_id=existing_target_id,
+                non_interactive=bool(opts.non_interactive),
+                allow_enrolled_fallback=is_dry_run,
+                input_fn=input_fn,
+                emit_fn=_emit,
+            )
+            target_serial = str(adb_selection["serial"])
+            if not existing_target_id and adb_selection.get("already_enrolled_node"):
+                warnings.append(
+                    f"ADB serial '{target_serial}' is already registered on node "
+                    f"'{adb_selection['already_enrolled_node']}'; consider using "
+                    f"`pc onboard --repair {adb_selection['already_enrolled_node']}` instead."
+                )
 
             android_info = dict(helpers.adb_get_android_info(target_serial, cmd_runner=cmd_runner, timeout=20.0) or {})
             root_info = dict(helpers.adb_has_root(target_serial, timeout=15.0, cmd_runner=cmd_runner) or {})
@@ -2992,6 +3229,7 @@ def run_onboard(
     stages["stage1_discovery"] = {
         "ok": True,
         "serial": target_serial,
+        "selection": adb_selection,
         "adb_diagnostics": adb_diag,
         "android_info": android_info,
         "root": root_info,
@@ -3989,6 +4227,206 @@ def run_onboard(
     if failure_reasons:
         result["error"] = "; ".join(failure_reasons)
     return redact_secrets(result, extra_secrets=secrets_to_redact)
+
+
+def run_onboard_all(
+    options: Optional[OnboardOptions] = None,
+    *,
+    cmd_runner: Optional[CommandRunner] = None,
+    http_opener: Optional[Any] = None,
+    print_fn: Optional[Callable[[str], None]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    reboot_poll_fn: Optional[Callable[[NodeConfig], dict[str, Any]]] = None,
+    reboot_state_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Onboard every newly attached (not yet enrolled) USB ADB phone sequentially."""
+    opts = copy.copy(options) if options is not None else OnboardOptions()
+    clean_mode = validate_onboard_mode(opts.mode)
+    clean_prefix = validate_subnet_prefix(opts.subnet_prefix or DEFAULT_USB_SUBNET_PREFIX)
+    if clean_mode != "usb":
+        raise ValueError("--all is supported for USB ADB onboarding (`pc onboard usb --all`).")
+    if opts.serial:
+        raise ValueError("--all cannot be combined with --serial.")
+    if opts.node_id:
+        raise ValueError("--all cannot be combined with --node-id.")
+    if opts.repair:
+        raise ValueError("--all cannot be combined with --repair.")
+    if opts.upgrade_tier2:
+        raise ValueError("--all cannot be combined with --upgrade-tier2.")
+    if opts.wifi_host:
+        raise ValueError("--all cannot be combined with --wifi-host.")
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    is_dry_run = bool(opts.dry_run)
+    cfg_path = resolve_config_path(opts.config_path) if opts.config_path else DEFAULT_CONFIG_PATH
+    clean_master_lan = normalize_host(opts.master_lan_ip) if opts.master_lan_ip else ""
+
+    def _emit(msg: str) -> None:
+        if print_fn is not None:
+            print_fn(msg)
+
+    cfg_init = ensure_master_cluster_config(
+        cfg_path,
+        master_host=clean_master_lan,
+        dry_run=is_dry_run,
+    )
+    base_cfg: ClusterConfig = cfg_init["config"]
+    secrets_to_redact: list[str] = [base_cfg.auth_token]
+    for n in base_cfg.nodes:
+        if n.auth_token:
+            secrets_to_redact.append(n.auth_token)
+    if base_cfg.app_secret_key:
+        secrets_to_redact.append(base_cfg.app_secret_key)
+
+    helpers = _get_android_helpers()
+    raw_devices = helpers.adb_list_devices(cmd_runner=cmd_runner, timeout=10.0)
+    adb_diag = diagnose_adb_devices(
+        raw_devices,
+        cmd_runner=cmd_runner,
+        auto_retry_offline=not is_dry_run,
+        dry_run=is_dry_run,
+    )
+    ready_devs = list(adb_diag.get("ready") or [])
+    if not ready_devs:
+        return redact_secrets(
+            {
+                "ok": False,
+                "all_mode": True,
+                "dry_run": is_dry_run,
+                "total": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "skipped_enrolled": [],
+                "adb_diagnostics": adb_diag,
+                "results": [],
+                "error": (adb_diag.get("diagnostics") or [{}])[0].get("message", "No ready ADB device found."),
+                "started_at": started_at,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            },
+            extra_secrets=secrets_to_redact,
+        )
+
+    enrolled = map_enrolled_adb_serials(base_cfg)
+    unregistered: list[dict[str, Any]] = []
+    skipped_enrolled: list[dict[str, str]] = []
+    for dev in ready_devs:
+        ser = str(dev.get("serial") or "").strip()
+        model = str(dev.get("model") or dev.get("device") or "Android").strip()
+        if ser in enrolled:
+            skipped_enrolled.append({"serial": ser, "node_id": enrolled[ser], "model": model})
+        else:
+            unregistered.append(dict(dev))
+
+    if skipped_enrolled:
+        skipped_str = ", ".join(f"{s['serial']} -> {s['node_id']}" for s in skipped_enrolled)
+        _emit(f"Skipping {len(skipped_enrolled)} already-onboarded ADB device(s): {skipped_str}")
+
+    if not unregistered:
+        first_node = skipped_enrolled[0]["node_id"] if skipped_enrolled else "usb1"
+        err_msg = (
+            "All connected ADB device(s) are already onboarded in cluster.json. "
+            f"Plug in a new phone, or run `pc onboard --repair {first_node}`."
+        )
+        return redact_secrets(
+            {
+                "ok": False,
+                "all_mode": True,
+                "dry_run": is_dry_run,
+                "total": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "skipped_enrolled": skipped_enrolled,
+                "adb_diagnostics": adb_diag,
+                "results": [],
+                "error": err_msg,
+                "started_at": started_at,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            },
+            extra_secrets=secrets_to_redact,
+        )
+
+    # In --dry-run, simulate sequential slot allocation in memory so each device
+    # previews its own usbN / 10.77.N.2 slot without writing cluster.json.
+    sim_cfg: Optional[ClusterConfig] = copy.deepcopy(base_cfg) if is_dry_run else None
+    per_device_results: list[dict[str, Any]] = []
+    total = len(unregistered)
+    _emit(f"Found {total} new ADB device(s) to onboard sequentially...")
+
+    for idx, dev in enumerate(unregistered, start=1):
+        ser = str(dev.get("serial") or "").strip()
+        model = str(dev.get("model") or dev.get("device") or "Android").strip()
+        _emit(f"\n=== [{idx}/{total}] Onboarding ADB device {ser} ({model}) ===")
+        dev_opts = copy.copy(opts)
+        dev_opts.serial = ser
+        dev_opts.non_interactive = True
+        if is_dry_run and sim_cfg is not None:
+            sim_slot = allocate_node_slot(sim_cfg, mode="usb", subnet_prefix=clean_prefix)
+            dev_opts.node_id = str(sim_slot["node_id"])
+            sim_cfg.nodes.append(
+                NodeConfig(
+                    id=str(sim_slot["node_id"]),
+                    host=str(sim_slot["phone_ip"]),
+                    usb_host=str(sim_slot["phone_ip"]),
+                    usb_iface=str(sim_slot["usb_iface"]),
+                    usb_serial=ser,
+                    role="worker",
+                )
+            )
+        try:
+            res = run_onboard(
+                dev_opts,
+                cmd_runner=cmd_runner,
+                http_opener=http_opener,
+                print_fn=print_fn,
+                sleep_fn=sleep_fn,
+                which_fn=which_fn,
+                reboot_poll_fn=reboot_poll_fn,
+                reboot_state_dir=reboot_state_dir,
+            )
+            per_device_results.append(
+                {
+                    "serial": ser,
+                    "model": model,
+                    "node_id": str(res.get("node_id") or ""),
+                    "tier": res.get("tier"),
+                    "ok": bool(res.get("ok")),
+                    "error": str(res.get("error") or ""),
+                    "result": res,
+                }
+            )
+        except (ValueError, KeyError, OSError) as exc:
+            _emit(f"  FAILED ({ser}): {exc}")
+            per_device_results.append(
+                {
+                    "serial": ser,
+                    "model": model,
+                    "node_id": "",
+                    "tier": None,
+                    "ok": False,
+                    "error": str(exc),
+                    "result": None,
+                }
+            )
+
+    succeeded = sum(1 for r in per_device_results if r["ok"])
+    failed = total - succeeded
+    out: dict[str, Any] = {
+        "ok": failed == 0 and succeeded > 0,
+        "all_mode": True,
+        "dry_run": is_dry_run,
+        "mode": clean_mode,
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped_enrolled": skipped_enrolled,
+        "results": per_device_results,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if failed:
+        out["error"] = f"{failed} of {total} ADB device(s) failed onboarding."
+    return redact_secrets(out, extra_secrets=secrets_to_redact)
 
 
 # ---------------------------------------------------------------------------

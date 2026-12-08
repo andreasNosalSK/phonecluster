@@ -33,6 +33,7 @@ git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster
 > **What this does automatically:** installs PhoneCluster, detects your connected phone over ADB, sets up key-only SSH, configures USB transport (Zero-Root ADB Peer Mesh on unrooted phones, or Layer-3 `/30` RNDIS + Magisk persistence + safe `vr-25/acc` battery cap on rooted phones), pins worker TLS certificates, and verifies reboot survival.
 >
 > - **Preview first (no changes):** add `--dry-run` (`pc onboard usb --dry-run`).
+> - **Multiple phones plugged in:** already-onboarded phones are auto-skipped; with 2+ new phones, `pc onboard usb` prompts you to choose — or pass `--serial <SERIAL>` for one phone / `--all` to onboard every new phone sequentially.
 > - **Dual-Plane (USB control + Wi-Fi data):** `pc onboard dual --wifi-host <phone-ip> --verify-reboot`.
 > - **No PC / Termux only (Wi-Fi):** run `curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash` directly in Termux (F-Droid/GitHub build — never Google Play), then pair with `pc pair` and `pc join`.
 > - **24/7 Master `systemd` service:** `pc dashboard install-service --apply` (or full Pi setup + optional AdGuard Home: `sudo bash ~/phonecluster/scripts/setup_pi_master.sh`).

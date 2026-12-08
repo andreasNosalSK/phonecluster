@@ -2157,5 +2157,346 @@ class TestThreePathAndTier2DebianOnboard(unittest.TestCase):
             self.assertIn("192.168.1.200", load_config(cfg_path).network.allowed_master_ips)
 
 
+class TestMultiDeviceAdbSelection(unittest.TestCase):
+    """Tests for multi-ADB device selection, auto-skipping enrolled phones, and `pc onboard usb --all`."""
+
+    def test_select_auto_skips_enrolled_device_and_picks_only_new_phone(self) -> None:
+        from phonecluster.onboard import map_enrolled_adb_serials, select_adb_target_device
+
+        cfg = ClusterConfig(
+            cluster_name="hub-lab",
+            auth_token="tok-hub-0123456789abcdef",
+            nodes=[
+                NodeConfig(id="node0", host="192.168.1.200", role="master", auth_token="tok-hub-0123456789abcdef"),
+                NodeConfig(id="usb1", host="10.77.1.2", usb_host="10.77.1.2", usb_serial="SER_OLD1", role="worker", auth_token="tok-u1"),
+            ],
+        )
+        enrolled = map_enrolled_adb_serials(cfg)
+        self.assertEqual(enrolled, {"SER_OLD1": "usb1"})
+
+        emitted: list[str] = []
+        ready = [
+            {"serial": "SER_OLD1", "state": "device", "model": "Redmi Note 10"},
+            {"serial": "SER_NEW2", "state": "device", "model": "Pixel 6a"},
+        ]
+        sel = select_adb_target_device(
+            ready,
+            enrolled_serials=enrolled,
+            non_interactive=True,
+            emit_fn=emitted.append,
+        )
+        self.assertEqual(sel["serial"], "SER_NEW2")
+        self.assertEqual(sel["selection_mode"], "auto_new_device")
+        self.assertEqual(len(sel["skipped_enrolled"]), 1)
+        self.assertEqual(sel["skipped_enrolled"][0]["node_id"], "usb1")
+        self.assertTrue(any("SER_NEW2" in line and "usb1" in line for line in emitted))
+
+    def test_select_interactive_menu_pick_by_number_serial_retry_and_cancel(self) -> None:
+        from phonecluster.onboard import select_adb_target_device
+
+        ready = [
+            {"serial": "SER_OLD1", "state": "device", "model": "Redmi"},
+            {"serial": "SER_NEW2", "state": "device", "model": "Pixel 6a"},
+            {"serial": "SER_NEW3", "state": "device", "model": "Moto G"},
+        ]
+        enrolled = {"SER_OLD1": "usb1"}
+
+        # Pick #2 by number (after one invalid input)
+        answers = iter(["99", "2"])
+        emitted: list[str] = []
+        sel = select_adb_target_device(
+            ready,
+            enrolled_serials=enrolled,
+            non_interactive=False,
+            input_fn=lambda _p: next(answers),
+            emit_fn=emitted.append,
+        )
+        self.assertEqual(sel["serial"], "SER_NEW3")
+        self.assertEqual(sel["selection_mode"], "interactive_pick")
+        self.assertTrue(any("SER_OLD1 -> usb1" in line for line in emitted))
+        self.assertTrue(any("Invalid selection" in line for line in emitted))
+
+        # Paste exact serial directly
+        sel_ser = select_adb_target_device(
+            ready,
+            enrolled_serials=enrolled,
+            non_interactive=False,
+            input_fn=lambda _p: "SER_NEW2",
+        )
+        self.assertEqual(sel_ser["serial"], "SER_NEW2")
+
+        # Empty input defaults to first new device
+        sel_def = select_adb_target_device(
+            ready,
+            enrolled_serials=enrolled,
+            non_interactive=False,
+            input_fn=lambda _p: "",
+        )
+        self.assertEqual(sel_def["serial"], "SER_NEW2")
+
+        # 'q' cancels cleanly
+        with self.assertRaises(ValueError) as ctx_q:
+            select_adb_target_device(
+                ready,
+                enrolled_serials=enrolled,
+                non_interactive=False,
+                input_fn=lambda _p: "q",
+            )
+        self.assertIn("cancelled", str(ctx_q.exception).lower())
+
+        # EOF cancels cleanly
+        def _eof(_p: str) -> str:
+            raise EOFError()
+
+        with self.assertRaises(ValueError) as ctx_eof:
+            select_adb_target_device(
+                ready,
+                enrolled_serials=enrolled,
+                non_interactive=False,
+                input_fn=_eof,
+            )
+        self.assertIn("cancelled", str(ctx_eof.exception).lower())
+
+    def test_select_non_interactive_refuses_guessing_when_multiple_new_devices(self) -> None:
+        from phonecluster.onboard import select_adb_target_device
+
+        ready = [
+            {"serial": "SER_NEW1", "state": "device", "model": "Redmi"},
+            {"serial": "SER_NEW2", "state": "device", "model": "Pixel"},
+        ]
+        with self.assertRaises(ValueError) as ctx:
+            select_adb_target_device(ready, enrolled_serials={}, non_interactive=True)
+        msg = str(ctx.exception)
+        self.assertIn("--serial", msg)
+        self.assertIn("--all", msg)
+        self.assertIn("SER_NEW1", msg)
+        self.assertIn("SER_NEW2", msg)
+
+    def test_select_all_connected_already_enrolled_refuses_duplicate_and_suggests_repair(self) -> None:
+        from phonecluster.onboard import select_adb_target_device
+
+        ready = [{"serial": "SER_OLD1", "state": "device", "model": "Redmi"}]
+        with self.assertRaises(ValueError) as ctx:
+            select_adb_target_device(ready, enrolled_serials={"SER_OLD1": "usb1"}, non_interactive=False, input_fn=lambda _p: "1")
+        msg = str(ctx.exception)
+        self.assertIn("already onboarded", msg.lower())
+        self.assertIn("--repair usb1", msg)
+        self.assertIn("--upgrade-tier2 usb1", msg)
+
+    def test_select_legacy_repair_without_saved_serial_and_explicit_serial_checks(self) -> None:
+        from phonecluster.onboard import select_adb_target_device
+
+        ready = [
+            {"serial": "SER_A", "state": "device", "model": "PhoneA"},
+            {"serial": "SER_B", "state": "device", "model": "PhoneB"},
+        ]
+        # Non-interactive repair on legacy node without saved serial refuses to guess
+        with self.assertRaises(ValueError) as ctx_rep:
+            select_adb_target_device(ready, existing_target_id="usb1", non_interactive=True)
+        self.assertIn("--serial", str(ctx_rep.exception))
+        self.assertIn("usb1", str(ctx_rep.exception))
+
+        # Interactive repair lets user choose #2
+        sel_rep = select_adb_target_device(
+            ready,
+            existing_target_id="usb1",
+            non_interactive=False,
+            input_fn=lambda _p: "2",
+        )
+        self.assertEqual(sel_rep["serial"], "SER_B")
+
+        # Missing explicit serial lists connected devices
+        with self.assertRaises(ValueError) as ctx_miss:
+            select_adb_target_device(ready, requested_serial="SER_MISSING", enrolled_serials={"SER_A": "usb1"})
+        self.assertIn("SER_A", str(ctx_miss.exception))
+        self.assertIn("usb1", str(ctx_miss.exception))
+
+    def test_run_onboard_all_dry_run_skips_enrolled_and_allocates_distinct_slots(self) -> None:
+        from phonecluster.onboard import OnboardOptions, run_onboard_all
+
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "home"
+            hp.mkdir()
+            (hp / ".android").mkdir()
+            adbkey = hp / ".android" / "adbkey"
+            adbkey.write_text("dummy", encoding="utf-8")
+            adbkey.chmod(0o600)
+            cfg_path = Path(td) / "cluster.json"
+            cfg = ClusterConfig(
+                cluster_name="multi-all-lab",
+                auth_token="tok-all-0123456789abcdef",
+                nodes=[
+                    NodeConfig(id="node0", host="192.168.1.200", role="master", auth_token="tok-all-0123456789abcdef"),
+                    NodeConfig(
+                        id="usb1",
+                        host="10.77.1.2",
+                        usb_host="10.77.1.2",
+                        usb_iface="pcusb1",
+                        usb_serial="SER_ENROLLED1",
+                        role="worker",
+                        auth_token="tok-u1-0123456789abcdef",
+                    ),
+                ],
+            )
+            save_config(cfg, cfg_path)
+
+            ready_devs = [
+                {"serial": "SER_ENROLLED1", "state": "device", "model": "RedmiOld"},
+                {"serial": "SER_NEW_A", "state": "device", "model": "PixelNewA"},
+                {"serial": "SER_NEW_B", "state": "device", "model": "MotoNewB"},
+            ]
+
+            def fake_info(serial: str, **_kw):
+                return {
+                    "serial": serial,
+                    "model": "PixelNewA" if serial == "SER_NEW_A" else "MotoNewB",
+                    "sdk_int": 33,
+                    "android_release": "13",
+                    "abi": "arm64-v8a",
+                    "termux_user": "u0_a200",
+                    "os_type": "android",
+                }
+
+            opts = OnboardOptions(
+                mode="usb",
+                dry_run=True,
+                config_path=cfg_path,
+                home_dir=hp,
+                udev_rules_path=Path(td) / "75.rules",
+                systemd_unit_path=Path(td) / "u.service",
+                ifup_script_path=Path(td) / "ifup.sh",
+                nft_persist_path=Path(td) / "iso.nft",
+                apk_cache_dir=Path(td) / "apks",
+            )
+            with mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=ready_devs), \
+                 mock.patch("phonecluster.android_helpers.adb_get_android_info", side_effect=fake_info), \
+                 mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": False, "uid": 2000, "timed_out": False, "detail": "no su"}), \
+                 mock.patch("phonecluster.onboard.detect_local_ip", return_value="192.168.1.200"):
+                res = run_onboard_all(
+                    opts,
+                    cmd_runner=lambda cmd, **_kw: _ok_cp(cmd),
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                )
+
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["all_mode"])
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["total"], 2)
+            self.assertEqual(res["succeeded"], 2)
+            self.assertEqual(res["failed"], 0)
+            self.assertEqual(len(res["skipped_enrolled"]), 1)
+            self.assertEqual(res["skipped_enrolled"][0]["serial"], "SER_ENROLLED1")
+            node_ids = [r["node_id"] for r in res["results"]]
+            self.assertEqual(node_ids, ["usb2", "usb3"])
+            # Check aligned /30 subnets in dry-run previews
+            self.assertEqual(res["results"][0]["result"]["stages"]["stage1_discovery"]["slot"]["phone_ip"], "10.77.2.2")
+            self.assertEqual(res["results"][1]["result"]["stages"]["stage1_discovery"]["slot"]["phone_ip"], "10.77.3.2")
+
+    def test_run_onboard_all_rejects_incompatible_flags_and_handles_partial_failure(self) -> None:
+        from phonecluster.onboard import OnboardOptions, run_onboard_all
+
+        for bad_kwargs in (
+            {"mode": "wifi"},
+            {"serial": "SER12345"},
+            {"node_id": "usb2"},
+            {"repair": "usb1"},
+            {"upgrade_tier2": "usb1"},
+            {"wifi_host": "192.168.1.55"},
+        ):
+            with self.assertRaises(ValueError):
+                run_onboard_all(OnboardOptions(**bad_kwargs))
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cluster.json"
+            cfg = ClusterConfig(
+                cluster_name="partial-lab",
+                auth_token="tok-part-0123456789abcdef",
+                nodes=[NodeConfig(id="node0", host="192.168.1.200", role="master", auth_token="tok-part-0123456789abcdef")],
+            )
+            save_config(cfg, cfg_path)
+            ready = [
+                {"serial": "SER_FAIL1", "state": "device", "model": "BadPhone"},
+                {"serial": "SER_OK2", "state": "device", "model": "GoodPhone"},
+            ]
+
+            def fake_run(dev_opts, **_kw):
+                if dev_opts.serial == "SER_FAIL1":
+                    raise ValueError("cable dropped")
+                return {"ok": True, "node_id": "usb1", "tier": 1}
+
+            with mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=ready), \
+                 mock.patch("phonecluster.onboard.run_onboard", side_effect=fake_run):
+                res = run_onboard_all(OnboardOptions(mode="usb", config_path=cfg_path))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["total"], 2)
+            self.assertEqual(res["succeeded"], 1)
+            self.assertEqual(res["failed"], 1)
+            self.assertIn("cable dropped", res["results"][0]["error"])
+            self.assertTrue(res["results"][1]["ok"])
+
+    def test_cli_onboard_wires_input_fn_on_tty_and_dispatches_all_flag(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from phonecluster.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cluster.json"
+            cfg = ClusterConfig(
+                cluster_name="cli-multi-lab",
+                auth_token="tok-clim-0123456789abcdef",
+                nodes=[NodeConfig(id="node0", host="192.168.1.200", role="master", auth_token="tok-clim-0123456789abcdef")],
+            )
+            save_config(cfg, cfg_path)
+
+            # 1. Interactive TTY -> input_fn is passed
+            seen_kwargs: list[dict[str, object]] = []
+
+            def capture_onboard(_opts, **kw):
+                seen_kwargs.append(kw)
+                return {"ok": True, "dry_run": True, "mode": "usb", "node_id": "usb1", "tier": 1}
+
+            buf = io.StringIO()
+            with mock.patch("phonecluster.cli._stdin_is_tty", return_value=True), \
+                 mock.patch("phonecluster.onboard.run_onboard", side_effect=capture_onboard):
+                with redirect_stdout(buf):
+                    rc = cli_main(["--config", str(cfg_path), "onboard", "usb", "--dry-run"])
+            self.assertEqual(rc, 0)
+            self.assertIs(seen_kwargs[0]["input_fn"], input)
+
+            # 2. --non-interactive -> input_fn is None
+            seen_kwargs.clear()
+            buf = io.StringIO()
+            with mock.patch("phonecluster.cli._stdin_is_tty", return_value=True), \
+                 mock.patch("phonecluster.onboard.run_onboard", side_effect=capture_onboard):
+                with redirect_stdout(buf):
+                    rc2 = cli_main(["--config", str(cfg_path), "onboard", "usb", "--non-interactive", "--dry-run"])
+            self.assertEqual(rc2, 0)
+            self.assertIsNone(seen_kwargs[0]["input_fn"])
+
+            # 3. --all dispatches to run_onboard_all cleanly
+            buf = io.StringIO()
+            fake_all = {
+                "ok": True,
+                "all_mode": True,
+                "dry_run": True,
+                "total": 2,
+                "succeeded": 2,
+                "failed": 0,
+                "skipped_enrolled": [{"serial": "SER1", "node_id": "usb1", "model": "Redmi"}],
+                "results": [
+                    {"serial": "SER2", "model": "Pixel", "node_id": "usb2", "ok": True, "error": ""},
+                    {"serial": "SER3", "model": "Moto", "node_id": "usb3", "ok": True, "error": ""},
+                ],
+            }
+            with mock.patch("phonecluster.onboard.run_onboard_all", return_value=fake_all) as m_all:
+                with redirect_stdout(buf):
+                    rc3 = cli_main(["--config", str(cfg_path), "onboard", "usb", "--all", "--dry-run", "--json"])
+            self.assertEqual(rc3, 0)
+            self.assertTrue(m_all.called)
+            parsed = json.loads(buf.getvalue())
+            self.assertTrue(parsed["all_mode"])
+            self.assertEqual(parsed["succeeded"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
