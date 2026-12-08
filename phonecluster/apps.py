@@ -1572,6 +1572,46 @@ class AppManager:
                 ) from exc
             return new_key
 
+    def preview_placement(
+        self,
+        name: str,
+        *,
+        target_node: str | None = None,
+        target_tier: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Where `deploy` would put the app (or each stack service) right now. Changes nothing.
+
+        Uses the same scoring as deploy; anti-affinity and RAM taken by services deployed earlier in
+        the same stack are not simulated, so the real placement can differ.
+        """
+        profile = self.catalog.get_profile(name)
+        if profile["type"] == "stack":
+            from .scheduling_rules import topological_deploy_order
+
+            steps = [
+                (step["app"], step.get("node") or target_node, step.get("tier") or target_tier)
+                for step in topological_deploy_order(profile["services"], catalog=self.catalog)
+            ]
+        else:
+            steps = [(profile["name"], target_node, target_tier)]
+        snapshots = self.controller.poll_health()
+        out: list[dict[str, Any]] = []
+        for app_name, node_pin, tier_pin in steps:
+            try:
+                member = profile if app_name == profile["name"] else self.catalog.get_profile(app_name)
+                if member["type"] == "stack":
+                    out.append({"app": app_name, "error": "nested stack: its services are placed when it deploys"})
+                    continue
+                with self.controller.config_lock:
+                    snap, adapter, reason = select_node_for_app(
+                        member, snapshots, self.controller.config, target_node=node_pin, target_tier=tier_pin
+                    )
+            except (KeyError, ValueError) as exc:
+                out.append({"app": app_name, "error": str(exc).strip("'\"")})
+                continue
+            out.append({"app": app_name, "node_id": snap.node.id, "adapter": adapter, "reason": reason})
+        return out
+
     def get_credentials(self, name: str) -> dict[str, Any]:
         """Return generated credentials for an app (or every app in a stack) without deploying anything."""
         profile = self.catalog.get_profile(name)

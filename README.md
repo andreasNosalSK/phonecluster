@@ -56,10 +56,12 @@ Pick the exact onboarding path for each phone ([full decision matrix & air-gappe
 
 ```bash
 pc                                    # Interactive menu
-pc dashboard                          # Web Control Center + Mobile PWA (:8080, add --require-auth on shared Wi-Fi)
+pc dashboard                          # Web dashboard + mobile PWA on :8080
+pc dashboard-login on                 # Require a login for every dashboard page (see "Dashboard Login")
 pc dashboard install-service --apply  # Install persistent 24/7 Master Dashboard systemd service
 pc gateway preset debian_apt          # Allowlist Debian APT for air-gapped USB workers (:8888)
-pc top                                # Shared multi-device btop terminal UI
+pc top                                # btop-style live view: per-core CPU, memory, disk, net, temps, processes
+pc apps search mqtt                   # Find an app or stack profile (see "Apps & Stacks")
 pc status --watch                     # Live cluster status table
 pc onboard usb --verify-reboot        # Add another phone over USB ADB (add --mode tier2-debian for direct Debian 13)
 pc onboard --repair usb1              # Re-run/fix setup for an existing node
@@ -75,10 +77,68 @@ pc node remove usb1 --purge-udev      # Cleanly retire a phone
 
 ---
 
+## Dashboard Login
+
+Changes in the web dashboard (deploying, the terminal, settings) always need the dashboard token. Turn on
+**dashboard login** to also require it for viewing any page — do this on any network you share:
+
+```bash
+pc dashboard-login on       # every dashboard page now needs the token
+pc dashboard-login show     # print the token; paste it under "Log in" at the top of the dashboard
+pc dashboard-login status   # is login on? how do I log in?
+pc dashboard-login rotate   # make a new token (then run `pc sync`; browsers log in again)
+pc dashboard-login off      # anyone on your network can view status again (asks first)
+```
+
+The dashboard header shows **🔒 Login on** or **⚠ Login off**; click it (or open **Settings → Dashboard login**) for the same
+switches. A running dashboard applies the change on its next page load. `pc dashboard --require-auth` keeps login on for
+that run whatever `cluster.json` says. With login on, the web UI can also change auto-update, backup, power and HTTPS
+hostname settings. Details: [Security Architecture](docs/SECURITY.md#4-dashboard-login-brute-force-limits--shared-wi-fi).
+
+---
+
+## Apps & Stacks
+
+101 ready-made profiles (apps, toolchains and multi-app stacks) deploy as Docker containers (Tier 3), Debian services
+(Tier 2) or Termux processes (Tier 1):
+
+```bash
+pc apps                       # categories, counts and how to browse
+pc apps search minecraft      # search names, tags and descriptions (every word must match)
+pc apps list --category homelab --type stack
+pc apps info mosquitto        # ports, tiers, generated logins, what deploy will do — and which phone it would use now
+pc apps deploy mosquitto      # deploy (add --dry-run to only show the plan, --node/--tier to choose)
+pc apps ps                    # what is running where
+pc apps logs mosquitto        # its logs
+pc apps credentials mosquitto # the logins PhoneCluster generated for it
+```
+
+The dashboard mirrors this: **Deploy** (pick a profile → details → Deploy), **Apps** (what is running) and
+**Logs & logins**.
+
+---
+
+## Terminal Dashboard (`pc top`)
+
+`pc top` is btop for the whole cluster, on one screen:
+
+- **¹cpu**: a CPU history graph, and every core of every phone grouped by phone, with temperatures, frequency and load.
+- **²mem / disks**: Total, Used, Available, Cached, Free and Swap meters, and every mounted disk with read/write rates.
+- **³net**: download and upload graphs with current, top and total figures, for all phones or one interface (`b` / `n`).
+- **⁴proc**: the busiest processes of all phones with Node, Pid, Program, Command, Threads, User, Mem and Cpu% columns.
+
+Keys work like btop: ← → sort column, `r` reverse, `f` filter, `e` tree (group by phone), `c` per-core cpu%, `1`–`4`
+show or hide boxes, `v` switches the proc box to services or jobs. **Tab** focuses one phone in every box. `x` runs a
+command, `s` opens SSH to the focused phone, `?` lists all keys and `q` quits. Small terminals get a stacked layout
+(down to 36×10); phones running an older PhoneCluster show "not reported" for the parts they don't send.
+`pc top --once` prints one snapshot; `pc top --classic` opens the previous view.
+
+---
+
 ## Highlights
 
 - **Web Dashboard, Mobile PWA & Terminal `btop`:** Live per-core CPU heat bars, cluster sparklines, multi-node browser terminal, Midnight / Daylight / High-Contrast themes, and 100% offline LAN PWA — zero cloud required.
-- **Secure by Default:** Silent on UDP unless pairing; 2048-bit DH + 6-digit PIN pairing; unique per-node tokens; pinned TLS + HMAC-signed Master ↔ worker API; friendly HTTPS hostname proxy (`:9443`) + forward-auth SSO; encrypted `secret://` vault; optional Master Network Guard (`Tab 5`).
+- **Secure by Default:** Silent on UDP unless pairing; 2048-bit DH + 6-digit PIN pairing; unique per-node tokens; pinned TLS + HMAC-signed Master ↔ worker API; one-command dashboard login (`pc dashboard-login on`); friendly HTTPS hostname proxy (`:9443`) + forward-auth SSO; encrypted `secret://` vault; optional Master Network Guard (dashboard → Advanced tools).
 - **Hardware-Safe 24/7 Operation:** Thermal gate (`40 °C` phones / `65 °C` battery-less SBCs), built-in UPS blackout shedding (`pc ups`), and 45–60% battery hysteresis (`vr-25/acc`, `pc charge-loop`, or smart-plug webhook).
 - **Zero Pip Dependencies:** Pure Python 3.9+ standard library across Master, Worker, CLI, Dashboard, Ingress, and Onboarding.
 - **Mixed Tiers & 101 Built-In ARM64 Apps:** Mix unrooted Termux, rooted Debian 13 chroot, Android 16 AVF, Ubuntu Touch, postmarketOS, and `arm64`/`amd64` Linux nodes in one cluster with automatic tier routing and `.cluster` service discovery.

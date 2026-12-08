@@ -64,7 +64,7 @@ pc doctor
    ```bash
    pc pair
    ```
-   *(Or open the Web Dashboard at `http://<phone1-ip>:8080` → Tab 6 → Open Pairing Window.)*
+   *(Or open the Web Dashboard at `http://<phone1-ip>:8080` → Health → **+ Add a phone** → Open Pairing Window.)*
 3. On **Phone #2**, run:
    ```bash
    pc join
@@ -93,7 +93,7 @@ pc run --target tier:3 'docker run -d --restart unless-stopped -p 8088:80 -v "$P
 pc map --target tier:3 --repeat 4 'docker run --rm alpine uname -a'
 ```
 
-You can also manage containers from the **Web Control Center** (`pc dashboard` → **Tab 4: Workloads & Service Mesh** → **Check Docker Containers** / **Init 2-Phone Docker Swarm**).
+You can also manage containers from the **Web Control Center** (`pc dashboard` → **Advanced tools → Services & mesh** → **Check Docker Containers** / **Init 2-Phone Docker Swarm**).
 
 ### 2. Optional: Unite Both Phones in a Docker Swarm
 
@@ -109,7 +109,7 @@ If using a firewall (`ufw` / `nftables`), `pc net-audit --ufw` / `pc net-audit -
 
 ### 3. Using Master Network Guard with Snap & Docker
 
-If you enable optional Master Network Guard (`Tab 5`), apply both the **Docker Hub & GHCR** (`docker`) and **Ubuntu Touch / Snap Store** (`snap`) allowlist presets so container image pulls and Snap refreshes continue smoothly while blocking unauthorized WAN traffic.
+If you enable optional Master Network Guard (dashboard → Advanced tools → Network, gateway & USB), apply both the **Docker Hub & GHCR** (`docker`) and **Ubuntu Touch / Snap Store** (`snap`) allowlist presets so container image pulls and Snap refreshes continue smoothly while blocking unauthorized WAN traffic.
 
 ---
 

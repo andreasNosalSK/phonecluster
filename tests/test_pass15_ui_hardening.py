@@ -356,7 +356,7 @@ class TestPass15FrontendAndTuiHardening(TestCase):
             "AbortController",
             "visibilitychange",
             'autocomplete="off"',
-            "QUARANTINED · OFFLINE",
+            "Quarantined · offline",
             "@media (max-width: 640px)",
             "@media (pointer: coarse)",
             "minmax(min(100%, 340px), 1fr)",

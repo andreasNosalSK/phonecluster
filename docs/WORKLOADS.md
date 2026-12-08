@@ -59,7 +59,7 @@ You can mix different phone OS tiers inside a single `config/cluster.json` (see 
 - **Tier 3 (`docker` pool)** — Custom Kernel + Droidspaces phones for Docker containers (Home Assistant Container, microservices).
 
 ### Automatic Workload Routing
-By default, `pc run`, `pc map`, the Web Terminal (`Tab 2`), and `pc top` (`x` key) use `--target auto`:
+By default, `pc run`, `pc map`, the web terminal (dashboard → Advanced tools → Terminal), and `pc top` (`x` key) use `--target auto`:
 - Commands containing `docker`, `podman`, `k3s`, `kubectl` route **strictly** to **Tier 3 (`docker`)** — never failing on unrooted Termux phones.
 - Commands containing `apt`, `mosquitto_pub`, `systemctl`, `adguardhome`, `psql`, `redis-cli` route **strictly** to **Tier 2 (`services`)** (or Tier 3 Debian).
 - General compute, Python, compilers, and `llama.cpp` prefer **Tier 1 (`compute`)** and automatically **spill over** to cool Tier 2/3 phones if Tier 1 is busy or thermally throttled.
@@ -81,7 +81,7 @@ eval "$(pc services --env)"         # Export $PHONECLUSTER_MQTT_HOST, $PHONECLUS
 pc services --hosts                 # Paste into AdGuard Home DNS Rewrites or /etc/hosts (mqtt.cluster, ha.cluster...)
 pc pipeline examples/cross_tier_pipeline.json   # Run Tier 1 -> Tier 2 -> Tier 3 chained workflow
 ```
-In pipelines, every step automatically receives `$PHONECLUSTER_PREV_STDOUT`, `$PHONECLUSTER_STEP_{N}_STDOUT` (all earlier steps), `$PHONECLUSTER_PREV_NODE`, `$PHONECLUSTER_PREV_TIER`, and all live `$PHONECLUSTER_*` service URLs! You can also build and run pipelines visually without writing JSON in **Web Control Center → Tab 3 (Visual Cross-Tier Pipeline Builder)**.
+In pipelines, every step automatically receives `$PHONECLUSTER_PREV_STDOUT`, `$PHONECLUSTER_STEP_{N}_STDOUT` (all earlier steps), `$PHONECLUSTER_PREV_NODE`, `$PHONECLUSTER_PREV_TIER`, and all live `$PHONECLUSTER_*` service URLs! You can also build and run pipelines visually without writing JSON in **dashboard → Advanced tools → Batch & pipelines (visual pipeline builder)**.
 
 ---
 
@@ -274,8 +274,8 @@ Jobs and pipeline steps receive those service tokens as JSON in `$PHONECLUSTER_A
 - **FRI Student DevKit / DB / Observability / AI**: `fri-student-devkit-stack`, `db-student-stack`, `observability-stack`, `ai-workshop-stack`.
 - Retrieve every generated login in one command: `pc apps credentials <stack-name>`.
 
-### Cross-Tier Pipeline Templates (`examples/pipelines/` & Web Dashboard Tab 3)
-Run with `pc pipeline <file>` or load directly in **Web Control Center → Tab 3 (Starter Templates)**:
+### Cross-Tier Pipeline Templates (`examples/pipelines/` & dashboard Batch & pipelines)
+Run with `pc pipeline <file>` or load directly in **dashboard → Advanced tools → Batch & pipelines (starter templates)**:
 - [`examples/cross_tier_pipeline.json`](../examples/cross_tier_pipeline.json) — Tier 1 Compute → Tier 2 Authenticated MQTT → Tier 3 Docker.
 - [`examples/pipelines/printfarm_health_and_air_audit.json`](../examples/pipelines/printfarm_health_and_air_audit.json) — Print-Lab Fleet & Air-Quality Hub check → Authenticated MQTT audit + Tier 3 `go2rtc` status.
 - [`examples/pipelines/mechatronics_vibration_and_plc.json`](../examples/pipelines/mechatronics_vibration_and_plc.json) — 3-Axis Vibration FFT burst → Klipper Input Shaper recommendation → Authenticated MQTT for Node-RED PLC.

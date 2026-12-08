@@ -744,6 +744,26 @@ def read_load_average() -> tuple[float, float, float]:
     return (0.0, 0.0, 0.0)
 
 
+def read_swap_info(meminfo_path: Path = MEMINFO_PATH) -> dict[str, int]:
+    """Swap (and zram) totals in MB from /proc/meminfo; zeros when there is none or it is unreadable."""
+    total_kb = free_kb = 0
+    try:
+        for line in meminfo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            key, _, rest = line.partition(":")
+            parts = rest.split()
+            if not parts or not (parts[0].isascii() and parts[0].isdigit()):
+                continue
+            if key.strip() == "SwapTotal":
+                total_kb = int(parts[0])
+            elif key.strip() == "SwapFree":
+                free_kb = int(parts[0])
+    except OSError:
+        return {"swap_total_mb": 0, "swap_used_mb": 0}
+    total_mb = total_kb // 1024
+    used_mb = max(0, min(total_mb, (total_kb - free_kb) // 1024))
+    return {"swap_total_mb": total_mb, "swap_used_mb": used_mb}
+
+
 def read_uptime_sec(uptime_path: Path = PROC_UPTIME_PATH) -> int | None:
     """Return system uptime in whole seconds from /proc/uptime."""
     try:
@@ -1169,6 +1189,8 @@ def collect_node_health(
     include_processes: bool = True,
     safety_only: bool = False,
     chroot_path: str = "",
+    disk_io_sampler: Any | None = None,
+    iface_sampler: Any | None = None,
 ) -> dict[str, Any]:
     """Assemble full btop-grade node health payload for `/health` and master scheduling.
 
@@ -1273,6 +1295,17 @@ def collect_node_health(
         disk_free_gb = 0.0
         disk_total_gb = 0.0
 
+    from .sysinfo import read_cpu_info, read_disk_mounts, read_memory_detail, read_process_table
+
+    # btop-style extras for `pc top` (all optional; empty when the phone blocks the source)
+    mounts = read_disk_mounts(extra_paths=(str(workdir),))
+    io_rates = disk_io_sampler.sample() if disk_io_sampler is not None else {}
+    for m in mounts:
+        rate = io_rates.get(m.get("device") or "")
+        if rate is not None:
+            m["read_kbps"], m["write_kbps"] = rate
+    proc_table = read_process_table(limit=15) if include_processes else []
+
     listening_map = _read_listening_tcp_map()
     if listening_map:
         # Prioritize known cluster/service ports (and llama RPC range >= 50050) so busy Docker/k3s hosts never drop them
@@ -1312,6 +1345,11 @@ def collect_node_health(
         "mem_total_mb": mem["total_mb"],
         "mem_available_mb": mem["available_mb"],
         "mem_used_mb": mem["used_mb"],
+        **read_memory_detail(),
+        **read_swap_info(),
+        **read_cpu_info(),
+        "disks": mounts,
+        "net_ifaces": iface_sampler.sample() if iface_sampler is not None else [],
         "disk_free_gb": disk_free_gb,
         "disk_total_gb": disk_total_gb,
         "net_rx_kbps": net_rx_kbps,
@@ -1329,7 +1367,7 @@ def collect_node_health(
         "active_jobs": active_jobs,
         "active_job_list": list(active_job_list) if active_job_list else [],
         "max_concurrency": max_concurrency,
-        "top_processes": read_top_processes(limit=5) if include_processes else [],
+        "top_processes": (proc_table or read_top_processes(limit=8)) if include_processes else [],
         "listening_ports": listening_ports,
         "tools": caps["tools"],
         "services": caps["services"],

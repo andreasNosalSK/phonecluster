@@ -185,6 +185,10 @@ class WorkerState:
         )
         self.cpu_sampler = CpuSampler()
         self.net_sampler = NetSampler()
+        from .sysinfo import DiskIoSampler, NetIfaceSampler
+
+        self.disk_io_sampler = DiskIoSampler()
+        self.iface_sampler = NetIfaceSampler()
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
         self.replay_cache = ReplayCache(ttl_sec=150.0, max_entries=4096)
         self._update_replay_cache = ReplayCache(ttl_sec=600.0, max_entries=1024)
@@ -409,6 +413,8 @@ class WorkerState:
             cpu_sampler=self.cpu_sampler,
             net_sampler=self.net_sampler,
             chroot_path=self.chroot_path,
+            disk_io_sampler=self.disk_io_sampler,
+            iface_sampler=self.iface_sampler,
         )
 
     def get_health(self) -> dict[str, Any]:
@@ -2473,6 +2479,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 }
             health["ram_reserved_mb"] = self.server.state.supervisor.total_reserved_ram_mb()
             health["managed_services_count"] = self.server.state.supervisor.service_count()
+            health["managed_services"] = self.server.state.supervisor.service_summaries()
             # The Master places deploys that need a capability (e.g. allow_from) only on workers listing it.
             health["service_features"] = list(SERVICE_FEATURES)
             health["code_version"] = self.server.state._code_version

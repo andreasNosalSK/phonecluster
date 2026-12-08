@@ -7,7 +7,7 @@ PhoneCluster is built with **security first**: adding a new phone on your Wi-Fi 
 ## 1. Stealth-by-Default LAN Posture
 
 - **Workers are completely silent on UDP by default.** Running phones do **not** advertise their hostname, SSH username, OS, or specs on UDP port `8766` unless you explicitly pass `--discover`.
-- **Pairing is CLOSED by default.** Both `/api/pair/hello` and `/api/pair/complete` reject all requests (`HTTP 403`) outside an explicit, short-lived Pairing Window opened by the authenticated Master owner (`pc pair` or Web UI → Tab 6).
+- **Pairing is CLOSED by default.** Both `/api/pair/hello` and `/api/pair/complete` reject all requests (`HTTP 403`) outside an explicit, short-lived Pairing Window opened by the authenticated Master owner (`pc pair` or dashboard → Advanced tools → Phones, alerts & TLS).
 - **On-demand temporary beacon:** Only while a 2-minute Pairing Window is open does the Master answer UDP `8766` pairing searches (`phonecluster_pair_search_v1`) with non-sensitive info (`cluster_name`, `pair_port`, `session_id`, visual `fingerprint`, seconds remaining). The instant a phone finishes pairing (or the timer expires), the beacon stops and the cluster goes completely silent again.
 
 ---
@@ -54,16 +54,37 @@ Use `pc push-config --node-id node1 --require-persisted --json` when a rollout r
 
 ---
 
-## 4. Brute-Force Rate Limiting & Shared Wi-Fi Lockdown
+## 4. Dashboard Login, Brute-Force Limits & Shared Wi-Fi
 
-- **Brute-Force Protection (`AuthRateLimiter`):** Both the Master Dashboard and every Worker daemon track failed Bearer auth attempts per client IP (`10` failures per `60s` → `HTTP 429 Too Many Requests` for `60s`).
-- **Strict Read-Auth Lockdown (for shared/dorm/campus Wi-Fi):**
-  - By default on a private home LAN, read-only status/telemetry can be viewed in the browser while running commands, terminal, batch jobs, pairing, and settings require unlocking with your Master `auth_token`.
-  - If you are on a **shared or untrusted Wi-Fi**, start the dashboard with:
-    ```bash
-    pc dashboard --require-auth
-    ```
-    (or set `"dashboard_require_auth": true` in `config/cluster.json`). Every `/api/*` endpoint — including `/api/live`, `/api/status`, `/api/jobs`, and `/api/doctor` — will then require your Master `auth_token`.
+The dashboard has two levels of protection. Both use the Master `auth_token` (the "dashboard token"):
+
+| | Login OFF (default) | Login ON |
+| :--- | :--- | :--- |
+| View status, phones, temperatures (`/api/live`, `/api/status`, `/api/jobs`, ...) | anyone on your network | token needed |
+| Deploy, terminal, batch jobs, pairing, settings, logs, logins | token needed | token needed |
+| Auto-update, backups/restore, UPS/charge-loop/WAN failover, HTTPS hostnames, cron triggers | locked (`HTTP 403`) | token needed |
+
+**Turn login on** (recommended on any shared, dorm or campus network):
+
+```bash
+pc dashboard-login on       # sets "dashboard_require_auth": true in cluster.json
+pc dashboard-login show     # prints the token; paste it under "Log in" at the top of the dashboard
+pc dashboard-login status   # shows the setting, the systemd service flag, the token's last 4 characters and the URL
+```
+
+- A running dashboard reloads `cluster.json` and applies the change on its next request; no restart is needed. The
+  header shows **🔒 Login on** / **⚠ Login off**, and **Settings → Dashboard login** has the same on/off switches
+  (changing it from the web needs the token).
+- `pc dashboard --require-auth` (and `pc dashboard install-service --require-auth`) keep login on for that process even
+  if `cluster.json` is edited, reloaded, or changed from the web UI; `pc dashboard-login off` cannot override it.
+- `pc dashboard-login rotate` replaces the token (the same as `pc token --rotate`): workers that shared the old token get
+  their own first, then run `pc sync` as described in [section 3](#3-least-privilege-per-node-token-isolation).
+  Browsers that saved the old token must log in again.
+- `pc dashboard-login off` asks for confirmation (or needs `--yes`).
+- The token is kept in the browser's session storage, or in local storage when you tick **Remember**. Use **Lock** in the
+  header to forget it. `GET /api/auth/status` (no token needed) only says whether login is on; it never returns the token.
+- **Brute-Force Protection (`AuthRateLimiter`):** Both the Master Dashboard and every Worker daemon track failed Bearer
+  auth attempts per client IP (`10` failures per `60s` → `HTTP 429 Too Many Requests` for `60s`).
 - **Over the Internet / Untrusted Networks:** Never port-forward HTTP `8080` or `8765` to the public internet. Use **Tailscale** or **WireGuard** (encrypted WireGuard mesh) for remote access!
 
 ---
@@ -74,7 +95,7 @@ By default, all phones sit on your home Wi-Fi as LAN peers (`gateway.enabled = f
 
 ### Recommended Air-Gapped Worker Topology
 1. **On your home router:** Assign static DHCP leases to all phones, then **block outbound & inbound WAN (internet)** for your older worker phones (via Router Firewall / Parental Controls / VLAN), while keeping **LAN traffic open** so workers talk freely to Master and Cross-Tier Service Mesh peers.
-2. **On your Master (updated modern phone OR Raspberry Pi Zero 2 W):** Enable **Network Guard** in **Web UI → Tab 5 → 4. Optional Network Guard** (or `pc gateway --enable`).
+2. **On your Master (updated modern phone OR Raspberry Pi Zero 2 W):** Enable **Network Guard** in **dashboard → Advanced tools → Network, gateway & USB → Network Guard** (or `pc gateway --enable`).
    - Master runs a lightweight, zero-dependency, **authenticated HTTP/HTTPS (`CONNECT`) Allowlist Proxy** (default port `8888`).
    - Every worker job automatically receives `HTTP_PROXY` / `HTTPS_PROXY` (authenticated with a **separate derived per-node HMAC proxy secret** — never exposing `/exec` or admin tokens) plus `NO_PROXY` excluding `localhost`, `.cluster`, and every LAN phone IP so cross-tier MQTT / Home Assistant / AdGuard traffic stays direct on LAN.
    - **Three policy modes:**
@@ -98,13 +119,13 @@ sudo bash scripts/setup_pi_master.sh --with-adguard --with-firewall --enable-gat
 
 ---
 
-## 6. Master & Worker Deep Network Hardening (`Tab 5: Network & Pi Guard`)
+## 6. Master & Worker Deep Network Hardening (dashboard: Advanced tools → Network, gateway & USB)
 
-- **Worker Master-IP Source Allowlist (`network.enforce_worker_source_ip`):** When enabled (1-click in Tab 5 or `pc net-audit --profile lockdown`), worker daemons reject HTTP `:8765` connections from ANY IP except your Master (`HTTP 403 Forbidden`) before reading the body. Both `pc pair` and `pc sync` automatically propagate your Master's IP into each worker's scoped `cluster.json`.
-- **Per-Worker Instant Quarantine & Rate Quotas:** Click **Quarantine** on any worker in Tab 5 (`POST /api/gateway/quarantine`) to immediately block 100% of its outbound proxy traffic (`HTTP 403`), and cap proxy traffic per phone (`max_requests_per_min_per_node`, default `120 req/min` → `HTTP 429`) so a runaway device cannot flood a Pi Zero 2 W Master.
-- **Listening-Port Attack Surface Audit (`/proc/net/tcp`):** Every online phone reports externally bound listening TCP ports; `pc net-audit` and Tab 5 highlight unexpected ports and compute a 0–100 Hardening Score.
+- **Worker Master-IP Source Allowlist (`network.enforce_worker_source_ip`):** When enabled (1-click in the dashboard's Network section or `pc net-audit --profile lockdown`), worker daemons reject HTTP `:8765` connections from ANY IP except your Master (`HTTP 403 Forbidden`) before reading the body. Both `pc pair` and `pc sync` automatically propagate your Master's IP into each worker's scoped `cluster.json`.
+- **Per-Worker Instant Quarantine & Rate Quotas:** Click **Quarantine** on any worker in the dashboard's Network section (`POST /api/gateway/quarantine`) to immediately block 100% of its outbound proxy traffic (`HTTP 403`), and cap proxy traffic per phone (`max_requests_per_min_per_node`, default `120 req/min` → `HTTP 429`) so a runaway device cannot flood a Pi Zero 2 W Master.
+- **Listening-Port Attack Surface Audit (`/proc/net/tcp`):** Every online phone reports externally bound listening TCP ports; `pc net-audit` and the dashboard's Network section highlight unexpected ports and compute a 0–100 Hardening Score.
 - **Browser CSRF & Security Headers:** Both Master Dashboard and Workers return `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on `/api/*`. Cross-origin browser `POST` requests whose `Origin` mismatches `Host` are rejected (`HTTP 403`).
-- **3 One-Click Security Profiles (`Tab 5` or `pc net-audit --profile ...`):** `standard` (default direct LAN), `airgap_workers` (allowlist proxy + SSRF guard + rate quota), and `lockdown` (air-gap `block_all` + Dashboard read-auth lock + Worker Master-IP allowlist).
+- **3 One-Click Security Profiles (dashboard Network section or `pc net-audit --profile ...`):** `standard` (default direct LAN), `airgap_workers` (allowlist proxy + SSRF guard + rate quota), and `lockdown` (air-gap `block_all` + Dashboard read-auth lock + Worker Master-IP allowlist).
 
 ---
 
@@ -244,7 +265,7 @@ Every Master → worker call runs over TLS pinned to that worker's own certifica
 2. Run `pc tls status --probe`. It lists each node's transport and checks the certificate each worker presents. `pc doctor` and `pc net-audit` also flag nodes that still use plain HTTP.
 3. For a phone you cannot sync yet, re-pair it, pin it by hand, or allow plain HTTP for now with `pc tls allow-http <id>`. Anyone on the same Wi-Fi can read that phone's traffic.
 4. If the dashboard runs during the migration, click **Reload Config from Disk** after `pc sync`, or restart it.
-5. When every node is pinned, run `pc tls deny-http --all` and `pc tls require on`, then `pc push-config` (or `pc sync`) so workers refuse plain HTTP. In the dashboard, tick **Workers refuse plain HTTP** under *Tab 5 → Master & Worker Hardening* and save; it pushes the setting to the workers. This includes the Master's own worker: if `pc sync` skipped it, pin it with `pc tls pin <id> --local` first, or it will refuse the Master too. `pc tls require on` checks this for you.
+5. When every node is pinned, run `pc tls deny-http --all` and `pc tls require on`, then `pc push-config` (or `pc sync`) so workers refuse plain HTTP. In the dashboard, tick **Workers refuse plain HTTP** under *Advanced tools → Network, gateway & USB → Master & Worker Hardening* and save; it pushes the setting to the workers. This includes the Master's own worker: if `pc sync` skipped it, pin it with `pc tls pin <id> --local` first, or it will refuse the Master too. `pc tls require on` checks this for you.
 
 ### Phones without the `openssl` command
 Some Ubuntu Touch images (read-only rootfs) and minimal ROMs lack it. Such a worker can only serve plain HTTP. Choose one:
@@ -266,7 +287,7 @@ PhoneCluster's opt-in auto-updater (`phonecluster/autoupdate.py` + `phonecluster
 3. **Monotonic Anti-Downgrade Floor:** `~/.phonecluster/update_state.json` (`0600`) tracks `min_allowed_version` and `blocked_refs`. Older versions and previously failed tags are automatically rejected.
 4. **Strict Pinned TLS + HMAC Worker Staging:** Auto-update refuses `legacy_http` or unpinned workers (`require_tls=True`, `allow_plaintext=False`). Each worker receives an HMAC-SHA256-signed, replay-guarded (`±300s` + nonce) code-only manifest, stages & verifies SHA-256 checksums under `~/.phonecluster/staging/`, and atomically swaps files without killing independent Tier 3 Docker containers.
 5. **Safe Backup Path Confinement:** Backup directories (`master`, `worker`, `both`, or `storage_node`) must be absolute, outside the repo, outside system paths (`/etc`, `/usr`, `/system`, etc.), free of `..` or escaping symlinks, and strictly confined under `$HOME` on Tier 3 Ubuntu Touch workers. Directories are created `0700` and archives `0600` with SHA-256 `manifest.json` verification on restore (rejecting tar-slip, symlinks, hardlinks, devices, and FIFOs).
-6. **Dashboard Auth Lockout:** All mutating `/api/autoupdate/*` endpoints require Same-Origin + Bearer token **and** return `HTTP 403 Forbidden` unless the dashboard is started with `--require-auth` (`dashboard_require_auth=true`).
+6. **Dashboard Auth Lockout:** All mutating `/api/autoupdate/*` endpoints require Same-Origin + Bearer token **and** return `HTTP 403 Forbidden` unless dashboard login is on (`pc dashboard-login on`, or the dashboard was started with `--require-auth`).
 7. **Privilege Separation:** `scripts/install_autoupdate_timer.sh` defaults to rootless `--user` systemd units and refuses `root` in `--system` mode with full systemd sandboxing (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `CapabilityBoundingSet=`). `scripts/install_apt_hook.sh` drops privileges to a non-root user and always exits `0`. Debian `.deb` packages built by `scripts/build_deb.sh` contain zero CI signing keys and a non-networked, non-destructive `postinst`.
 
 ---
