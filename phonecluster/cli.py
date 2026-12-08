@@ -2066,6 +2066,7 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
         ctrl,
         config_path=cfg_path,
         enable_usb_watchdog=not getattr(args, "no_usb_watchdog", False),
+        force_require_auth=bool(args.require_auth),
     )
     return 0
 
@@ -2383,7 +2384,29 @@ def _cmd_top(args: argparse.Namespace) -> int:
         return 2
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
-    return run_top_tui(ctrl, refresh_sec=args.interval, once=args.once)
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if args.classic:
+        return run_top_tui(ctrl, refresh_sec=args.interval, once=args.once or not interactive)
+    if args.once or not interactive:
+        from .btop import TopModel, UIState, canvas_to_ansi, render_screen
+
+        model = TopModel()
+        model.ingest(ctrl.cluster_summary(), ctrl.get_all_jobs())
+        size = shutil.get_terminal_size((120, 34))
+        canvas = render_screen(model, UIState(interval=args.interval), size.columns, max(10, size.lines - 1))
+        print(canvas_to_ansi(canvas) if sys.stdout.isatty() else canvas.text())
+        return 0
+    try:
+        import curses  # missing on some Python builds (e.g. Windows)
+
+        from .btop import run_btop
+    except ImportError:
+        return run_top_tui(ctrl, refresh_sec=args.interval)
+    try:
+        return run_btop(ctrl, refresh_sec=args.interval)
+    except curses.error as exc:  # e.g. curses cannot drive this terminal (unknown TERM)
+        print(f"pc top: curses unavailable ({exc}); using the classic view.", file=sys.stderr)
+        return run_top_tui(ctrl, refresh_sec=args.interval)
 
 
 def _cmd_jobs(args: argparse.Namespace) -> int:
@@ -2433,29 +2456,91 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
 
 
 def _cmd_token(args: argparse.Namespace) -> int:
+    from .dashboard_login import ROTATE_NEXT_STEPS, rotate_token
+
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
     if args.rotate:
-        if not any(n.role == "master" for n in cfg.nodes):
-            raise ValueError("Rotate credentials using the Master config, then run pc sync.")
-        repairs = cfg.workers_needing_tokens()
-        retired = {n.auth_token for n in repairs} | {cfg.auth_token}
-        for n in repairs:
-            n.auth_token = generate_auth_token()
-        for n in cfg.nodes:
-            if n.role == "master" and n.auth_token in retired:
-                n.auth_token = ""
-        cfg.auth_token = generate_auth_token()
-        save_config(cfg, cfg_path)
-        if repairs:
-            print("Provisioned individual tokens for " + ", ".join(n.id for n in repairs), file=sys.stderr)
-        print(
-            f"Rotated auth_token in {cfg_path}. On the Master, run `pc sync --skip-node <master-id>` "
-            "to sync remote workers. Drain jobs and restart the local worker if enabled, "
-            "the dashboard, and any separately running gateway to load the new credentials.",
-            file=sys.stderr,
-        )
+        repaired = rotate_token(cfg, cfg_path)
+        if repaired:
+            print("Provisioned individual tokens for " + ", ".join(repaired), file=sys.stderr)
+        print(f"Rotated auth_token in {cfg_path}. {ROTATE_NEXT_STEPS}", file=sys.stderr)
     print(cfg.auth_token)
+    return 0
+
+
+def _cmd_dashboard_login(args: argparse.Namespace) -> int:
+    from .dashboard_login import (
+        ROTATE_NEXT_STEPS,
+        dashboard_url,
+        login_status,
+        render_status,
+        rotate_token,
+        set_login,
+    )
+
+    cfg_path = resolve_config_path(args.config)
+    cfg = load_config(cfg_path)
+    action = str(getattr(args, "login_action", None) or "status")
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "show":
+        if as_json:
+            print(json.dumps({"token": cfg.auth_token, "dashboard_url": dashboard_url(cfg)}, indent=2))
+            return 0
+        print(cfg.auth_token)
+        print(f"# Paste this under Log in at {dashboard_url(cfg)}. Keep it secret.", file=sys.stderr)
+        return 0
+
+    if action == "rotate":
+        repaired = rotate_token(cfg, cfg_path)
+        if as_json:
+            print(json.dumps({"rotated": True, "token": cfg.auth_token, "provisioned_workers": repaired}, indent=2))
+            return 0
+        if repaired:
+            print("Gave these workers their own token: " + ", ".join(repaired), file=sys.stderr)
+        print(cfg.auth_token)
+        print(f"# New dashboard token saved to {cfg_path}. {ROTATE_NEXT_STEPS}", file=sys.stderr)
+        return 0
+
+    if action in {"on", "off"}:
+        enable = action == "on"
+        if not enable and not getattr(args, "yes", False):
+            if not sys.stdin.isatty():
+                print("Refusing to turn dashboard login off without --yes.", file=sys.stderr)
+                return 2
+            try:
+                ans = input(
+                    "Turn dashboard login OFF? Anyone on your network will see cluster status. [y/N]: "
+                ).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans not in {"y", "yes"}:
+                print("Dashboard login unchanged.")
+                return 1
+        changed = set_login(cfg, cfg_path, enable)
+        st = login_status(cfg)
+        if as_json:
+            print(json.dumps({"changed": changed, **st}, indent=2))
+            return 0
+        state = "ON" if enable else "OFF"
+        print(f"Dashboard login is now {state}." if changed else f"Dashboard login was already {state}.")
+        if enable:
+            print(f"  Open {st['dashboard_url']}, paste the token under Log in, and press Unlock.")
+            print("  Print the token with: pc dashboard-login show")
+            print("  A running dashboard applies this on its next page load; no restart needed.")
+        elif st["service_forces_login"]:
+            print(
+                f"  Note: {st['service_unit']} starts the dashboard with --require-auth, so login stays ON "
+                "there until you reinstall the service without that flag."
+            )
+        return 0
+
+    st = login_status(cfg)
+    if as_json:
+        print(json.dumps(st, indent=2))
+        return 0
+    print("\n".join(render_status(st)))
     return 0
 
 
@@ -3252,81 +3337,146 @@ def _parse_kv_env_list(items: list[str] | None) -> dict[str, str]:
     return out
 
 
+def _unknown_profile_message(name: str, profiles: list[dict[str, Any]]) -> str:
+    import difflib
+
+    names = [str(p.get("name") or "") for p in profiles]
+    close = difflib.get_close_matches(str(name or "").lower(), names, n=3, cutoff=0.55)
+    hint = f" Did you mean: {', '.join(close)}?" if close else " Search with: pc apps search <words>"
+    return f"No app or stack profile named '{name}'.{hint}"
+
+
+def _apps_browse(args: argparse.Namespace, action: str) -> int:
+    """`pc apps`, `pc apps list|search|categories|tags`: catalog browsing (no cluster access needed)."""
+    from .app_browser import category_label, category_summary, filter_profiles, render_profile_rows, tag_counts
+    from .apps import VALID_APP_CATEGORIES, AppCatalog
+
+    profiles = AppCatalog().list_profiles()
+    as_json = bool(getattr(args, "json", False))
+    width = max(60, min(160, shutil.get_terminal_size((100, 24)).columns))
+
+    if action == "overview":
+        cats = category_summary(profiles)
+        stacks = sum(1 for p in profiles if p.get("type") == "stack")
+        print(f"{len(profiles)} profiles ({len(profiles) - stacks} apps and toolchains, {stacks} stacks) in {len(cats)} categories:")
+        for c in cats:
+            tags = ", ".join(c["top_tags"][:4])
+            print(f"  {c['category']:<13} {c['count']:>3}  {c['label']}" + (f"  ({tags})" if tags else ""))
+        print()
+        print("Browse:  pc apps list --category homelab     pc apps search mqtt     pc apps tags")
+        print("Inspect: pc apps info <name>                 (ports, tiers, logins, what deploy will do)")
+        print("Deploy:  pc apps deploy <name>               pc apps ps    pc apps logs <name>")
+        return 0
+
+    if action == "categories":
+        cats = category_summary(profiles)
+        if as_json:
+            print(json.dumps({"categories": cats}, indent=2))
+            return 0
+        for c in cats:
+            print(f"{c['category']:<13} {c['count']:>3}  {c['label']}")
+            if c["top_tags"]:
+                print(f"{'':<18}tags: {', '.join(c['top_tags'])}")
+        return 0
+
+    if action == "tags":
+        items = tag_counts(profiles)
+        if as_json:
+            print(json.dumps({"tags": [{"tag": t, "count": n} for t, n in items]}, indent=2))
+            return 0
+        cells = [f"{t} ({n})" for t, n in items]
+        line = ""
+        for cell in cells:
+            if line and len(line) + len(cell) + 2 > width:
+                print(line)
+                line = ""
+            line = f"{line}  {cell}" if line else cell
+        if line:
+            print(line)
+        print("\nFilter by tag: pc apps list --tag <tag>")
+        return 0
+
+    cat_filter = str(getattr(args, "category", "") or "").strip().lower()
+    if cat_filter and cat_filter not in {"all", "custom"} and cat_filter not in VALID_APP_CATEGORIES:
+        print(
+            f"Error: unknown category '{cat_filter}' (valid: {', '.join(VALID_APP_CATEGORIES)}, custom, all)",
+            file=sys.stderr,
+        )
+        return 2
+    query = " ".join(getattr(args, "query", None) or []) if action == "search" else str(getattr(args, "search", "") or "")
+    matches = filter_profiles(
+        profiles,
+        query=query,
+        category=cat_filter,
+        tag=str(getattr(args, "tag", "") or ""),
+        kind=str(getattr(args, "kind", "") or ""),
+    )
+    if as_json:
+        print(json.dumps({"profiles": matches, "count": len(matches)}, indent=2))
+        return 0
+    if not matches:
+        print("No app or stack profiles matched. Try `pc apps categories` or `pc apps tags`.")
+        return 0
+    if action == "search":
+        print("\n".join(render_profile_rows(matches, width)))
+        print(f"\n{len(matches)} match(es). Details: pc apps info <name>")
+        return 0
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for p in matches:
+        grouped.setdefault(str(p.get("category") or "it"), []).append(p)
+    order = [c for c in VALID_APP_CATEGORIES if c in grouped] + sorted(c for c in grouped if c not in VALID_APP_CATEGORIES)
+    for idx, cat in enumerate(order):
+        if idx:
+            print()
+        print(f"{category_label(cat)} [{cat}] ({len(grouped[cat])})")
+        for line in render_profile_rows(grouped[cat], width - 2):
+            print("  " + line)
+    print(f"\n{len(matches)} profile(s). Details: pc apps info <name>   Deploy: pc apps deploy <name>")
+    return 0
+
+
+def _apps_info(
+    ctrl: MasterController | None,
+    name: str,
+    *,
+    target_node: str | None = None,
+    target_tier: int | None = None,
+    as_json: bool = False,
+) -> int:
+    """`pc apps info` / `pc apps deploy --dry-run`: describe a profile and where it would run."""
+    from .app_browser import build_app_info, render_app_info
+    from .apps import AppCatalog
+
+    catalog = ctrl.apps.catalog if ctrl is not None else AppCatalog()
+    try:
+        profile = catalog.get_profile(name)
+    except KeyError:
+        print(f"Error: {_unknown_profile_message(name, catalog.list_profiles())}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    placement = None
+    if ctrl is not None:
+        placement = ctrl.apps.preview_placement(profile["name"], target_node=target_node, target_tier=target_tier)
+    info = build_app_info(profile, get_profile=catalog.get_profile, placement=placement)
+    if as_json:
+        print(json.dumps(info, indent=2))
+        return 0
+    print("\n".join(render_app_info(info)))
+    return 0
+
+
 def _cmd_apps(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
-    action = getattr(args, "apps_action", None) or "list"
+    action = getattr(args, "apps_action", None) or "overview"
     if action == "catalog":
         action = "list"
+    elif action == "show":
+        action = "info"
 
-    if action == "list":
-        from .apps import AppCatalog, VALID_APP_CATEGORIES
-        cat_filter = str(getattr(args, "category", "") or "").strip().lower()
-        search_q = str(getattr(args, "search", "") or "").strip()
-        if cat_filter and cat_filter not in {"all", "custom"} and cat_filter not in VALID_APP_CATEGORIES:
-            print(
-                f"Error: unknown category '{cat_filter}' (valid: {', '.join(VALID_APP_CATEGORIES)}, custom, all)",
-                file=sys.stderr,
-            )
-            return 2
-        profiles = AppCatalog().list_profiles(
-            category=cat_filter or None,
-            search=search_q or None,
-        )
-        if getattr(args, "json", False):
-            print(json.dumps({"profiles": profiles, "count": len(profiles)}, indent=2))
-            return 0
-        if not profiles:
-            print("No app or stack profiles matched your filter.")
-            return 0
-        cat_labels = {
-            "embedded": "Computer Eng / Embedded (FRI UNIZA)",
-            "printfarm": "Print Farm & AI Monitoring",
-            "mechatronics": "Mechatronics & Robotics",
-            "materials": "Material Engineering & Physics",
-            "electrical": "Electrical & Electronics",
-            "ai": "Local AI & LLM",
-            "it": "IT, Networking & DevOps",
-            "homelab": "Homelab & Smart Home",
-            "gaming": "Gaming Servers",
-            "compute": "Distributed Compute",
-        }
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for p in profiles:
-            ck = str(p.get("category") or "it")
-            grouped.setdefault(ck, []).append(p)
-        ordered_cats = [c for c in VALID_APP_CATEGORIES if c in grouped] + [
-            c for c in sorted(grouped) if c not in VALID_APP_CATEGORIES
-        ]
-        for idx, ck in enumerate(ordered_cats):
-            if idx > 0:
-                print()
-            print(f"=== {cat_labels.get(ck, ck.title())} [{ck}] ({len(grouped[ck])}) ===")
-            rows: list[list[str]] = []
-            for p in grouped[ck]:
-                mode_s = str(p.get("mode") or ("stack" if p["type"] == "stack" else "service"))
-                if p["type"] == "stack":
-                    tiers_txt = "stack"
-                    ram_txt = "-"
-                    ports_txt = ", ".join(s["app"] for s in p.get("services") or [])
-                    th_txt = "-"
-                else:
-                    tiers_txt = "/".join(f"T{t}" for t in p.get("preferred_tiers") or [])
-                    ram_txt = f"{p.get('min_ram_mb', 0)} MB"
-                    ports_txt = ", ".join(
-                        f"{pt['proto']}:{pt.get('expose') or pt['internal']}" for pt in (p.get("ports") or [])
-                    ) or "-"
-                    th_txt = "TH-PAUSE" if p.get("thermal_pausable") else "-"
-                rows.append([
-                    p["name"],
-                    mode_s,
-                    tiers_txt,
-                    ram_txt,
-                    th_txt,
-                    ports_txt[:34],
-                    str(p.get("description") or "")[:50],
-                ])
-            print(_fmt_table(["NAME", "MODE", "TIERS", "MIN-RAM", "THERMAL", "PORTS / SERVICES", "DESCRIPTION"], rows))
-        return 0
+    if action in {"overview", "list", "search", "categories", "tags"}:
+        return _apps_browse(args, action)
 
     if action == "import":
         from .apps import AppCatalog
@@ -3465,8 +3615,20 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print(render_text(rep))
         return int(rep.get("exit_code", 0))
 
+    if action == "info" and getattr(args, "no_placement", False):
+        return _apps_info(None, args.name, as_json=bool(getattr(args, "json", False)))
+
     cfg = load_config(cfg_path)
     ctrl = MasterController(cfg)
+
+    if action == "info" or (action == "deploy" and getattr(args, "dry_run", False)):
+        return _apps_info(
+            ctrl,
+            args.name,
+            target_node=(getattr(args, "node", "") or None),
+            target_tier=getattr(args, "tier", None),
+            as_json=bool(getattr(args, "json", False)),
+        )
 
     if action == "credentials":
         try:
@@ -3537,40 +3699,33 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 start_ingress_listener=False,
                 config_path=cfg_path,
             )
-        except (KeyError, ValueError) as exc:
+        except KeyError as exc:
+            msg = str(exc).strip("'\"")
+            if "not found in catalog" in msg:
+                msg = _unknown_profile_message(args.name, ctrl.apps.catalog.list_profiles())
+            print(f"Error: {msg}", file=sys.stderr)
+            return 2
+        except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
-        if res.get("type") == "stack":
-            for sr in res.get("services") or []:
-                st = "OK" if sr.get("ok") else f"FAIL: {sr.get('error')}"
-                print(f"  [{sr.get('name')}] -> {sr.get('node_id', '?')} ({sr.get('adapter', '-')}) : {st}")
-                for line in _fmt_guard_lines(sr.get("port_guards")):
-                    print(f"    {line}")
-                for w in sr.get("warnings") or []:
-                    print(f"    WARN: {w}", file=sys.stderr)
-            if any(sr.get("generated_secrets") for sr in res.get("services") or []):
-                print(f"  Generated logins: run `pc apps credentials {res.get('name')}` to show them.")
-            return 0 if res.get("ok") else 1
-        if not res.get("ok"):
-            print(f"Deploy failed for '{args.name}': {res.get('error')}", file=sys.stderr)
-            return 1
-        print(f"Deployed '{res['name']}' on {res['node_id']} via {res['adapter']} ({res.get('placement_reason', '')}).")
-        for line in _fmt_guard_lines(res.get("port_guards")):
-            print(f"  {line}")
-        for rt in res.get("ingress_routes") or []:
-            allow_txt = f", only from {format_allow_from(rt.get('allow_from'))}" if rt.get("allow_from") else ""
-            print(
-                f"  Ingress saved: {str(rt['proto']).upper()} :{rt['listen_port']} -> "
-                f"{rt['target_node']}:{rt['target_port']}{allow_txt} (active in `pc dashboard` or `pc ingress serve`)"
-            )
-        for w in res.get("warnings") or []:
-            print(f"  WARN: {w}", file=sys.stderr)
-        if res.get("credentials_hint"):
-            print(f"  {res['credentials_hint']}")
-        return 0
+        from .app_browser import summarize_deploy
+
+        master = next((n for n in ctrl.config.nodes if n.role == "master"), None)
+        out_lines, warn_lines = summarize_deploy(res, master.host if master is not None else "")
+        for line in out_lines:
+            print(line)
+        guard_sources = [res] + [s for s in res.get("services") or [] if isinstance(s, dict)]
+        for entry in guard_sources:
+            for line in _fmt_guard_lines(entry.get("port_guards")):
+                print(f"  {line}")
+        if any(entry.get("ingress_routes") for entry in guard_sources):
+            print("  (Master ports are served while `pc dashboard` or `pc ingress serve` runs.)")
+        for w in warn_lines:
+            print(f"  WARN: {w}" if res.get("ok") or res.get("type") == "stack" else w, file=sys.stderr)
+        return 0 if res.get("ok") else 1
 
     if action in {"start", "stop", "restart", "remove"}:
         ingress_mgr = IngressManager(ctrl) if action == "remove" else None
@@ -5664,7 +5819,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.set_defaults(func=_cmd_status)
 
     # top (multi-device btop terminal control)
-    p_top = sub.add_parser("top", help="Pretty multi-device btop-style Terminal Control UI")
+    p_top = sub.add_parser(
+        "top",
+        help="btop-style live view: per-core CPU, memory, swap, disk, network, temperature, battery, processes",
+        description="Keys: arrows select a phone (top entry = whole cluster), Tab switches processes/services/jobs, ? shows all keys, q quits.",
+    )
     p_top.add_argument(
         "-i",
         "--interval",
@@ -5677,6 +5836,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Render one snapshot frame and exit (non-interactive)",
     )
+    p_top.add_argument("--classic", action="store_true", help="Use the previous single-list view instead of the btop layout")
     p_top.set_defaults(func=_cmd_top)
 
     # jobs & cancel
@@ -5694,6 +5854,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_tok = sub.add_parser("token", help="Show (or rotate) the cluster auth_token for unlocking the Web UI")
     p_tok.add_argument("--rotate", action="store_true", help="Rotate the Master token and provision missing or shared worker tokens")
     p_tok.set_defaults(func=_cmd_token)
+
+    p_login = sub.add_parser(
+        "dashboard-login",
+        help="Dashboard login: turn it on/off, show or rotate the login token, check status",
+        description=(
+            "Changes in the web dashboard always need the login token. With dashboard login ON, viewing "
+            "any page needs it too. Commands: status (default), on, off, show, rotate."
+        ),
+    )
+    login_sub = p_login.add_subparsers(dest="login_action")
+    p_login_st = login_sub.add_parser("status", help="Is dashboard login on, and how do I log in?")
+    p_login_st.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_login_on = login_sub.add_parser("on", help="Require the login token for every dashboard page")
+    p_login_on.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_login_off = login_sub.add_parser("off", help="Let anyone on your network view status (changes still need the token)")
+    p_login_off.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
+    p_login_off.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_login_show = login_sub.add_parser("show", help="Print the login token to paste into the dashboard")
+    p_login_show.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_login_rot = login_sub.add_parser("rotate", help="Create a new login token (same as `pc token --rotate`)")
+    p_login_rot.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_login.set_defaults(func=_cmd_dashboard_login)
 
     # ssh & copy
     p_ssh = sub.add_parser("ssh", help="Open an SSH session to a phone by node ID or export ~/.ssh/config.d/phonecluster")
@@ -5972,15 +6154,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_list = apps_sub.add_parser(
         "list",
         aliases=["catalog"],
-        help="List built-in and custom app/stack/toolchain profiles (grouped by category)",
+        help="List app/stack/toolchain profiles, one line each, grouped by category",
     )
     p_apps_list.add_argument(
         "--category",
         default="",
         help="Filter by category (embedded, printfarm, mechatronics, materials, electrical, ai, it, homelab, gaming, compute, custom)",
     )
+    p_apps_list.add_argument("--tag", default="", help="Only profiles with this tag (see `pc apps tags`)")
+    p_apps_list.add_argument("--type", dest="kind", choices=["app", "stack", "toolchain"], default="", help="Only apps, stacks or toolchains")
     p_apps_list.add_argument("--search", default="", help="Filter profiles by name, tag, or description keyword")
     p_apps_list.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_search = apps_sub.add_parser("search", help="Search profiles by name, tag or description (all words must match)")
+    p_apps_search.add_argument("query", nargs="+", help="Words to search for, e.g. `pc apps search mqtt broker`")
+    p_apps_search.add_argument("--category", default="", help="Only this category")
+    p_apps_search.add_argument("--tag", default="", help="Only profiles with this tag")
+    p_apps_search.add_argument("--type", dest="kind", choices=["app", "stack", "toolchain"], default="", help="Only apps, stacks or toolchains")
+    p_apps_search.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_cats = apps_sub.add_parser("categories", help="Show categories with profile counts and common tags")
+    p_apps_cats.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_tags = apps_sub.add_parser("tags", help="Show all tags with profile counts")
+    p_apps_tags.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_info = apps_sub.add_parser(
+        "info",
+        aliases=["show"],
+        help="Explain a profile: ports, tiers, generated logins, and what deploy will do (and where)",
+    )
+    p_apps_info.add_argument("name", help="App or stack profile name")
+    p_apps_info.add_argument("--node", default="", help="Preview placement on this node ID")
+    p_apps_info.add_argument("--tier", type=int, choices=[1, 2, 3], default=None, help="Preview placement on this tier")
+    p_apps_info.add_argument("--no-placement", action="store_true", help="Do not contact the phones (catalog details only)")
+    p_apps_info.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_ps = apps_sub.add_parser("ps", help="Show deployed supervised services across all nodes")
     p_apps_ps.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_dep = apps_sub.add_parser("deploy", help="Deploy an app or stack with smart RAM/thermal placement")
@@ -5989,6 +6193,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_dep.add_argument("--tier", type=int, choices=[1, 2, 3], default=None, help="Optional target tier override")
     p_apps_dep.add_argument("--env", action="append", default=[], help="Environment override KEY=VALUE (repeatable)")
     p_apps_dep.add_argument("--no-expose", action="store_true", help="Skip auto-registering Master Ingress ports")
+    p_apps_dep.add_argument("--dry-run", action="store_true", help="Show what would happen and where, without deploying")
     p_apps_dep.add_argument(
         "--allow-from",
         action="append",
@@ -6484,7 +6689,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.add_argument(
         "--require-auth",
         action="store_true",
-        help="Require Bearer auth_token even for read-only stats (recommended on shared/dorm Wi-Fi)",
+        help="Keep dashboard login ON for this run, whatever cluster.json says (see `pc dashboard-login`)",
     )
     p_dash.add_argument(
         "--no-usb-watchdog",

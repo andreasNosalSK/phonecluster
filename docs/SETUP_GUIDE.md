@@ -231,7 +231,7 @@ sudo bash scripts/install_apt_hook.sh --user-account pi
 ```
 
 ### 3. Manage in the Web Control Center
-Start the dashboard with `--require-auth` to unlock Auto-Update, Profile Backup Vault, Alerts, Node Cordon/Drain, and Stack controls in **Tab 6 (Setup)**:
+Turn on dashboard login (`pc dashboard-login on`, or start the dashboard with `--require-auth`) to unlock Auto-Update and the Profile Backup Vault (**Settings**) and Alerts, Node Cordon/Drain and Stack controls (**Advanced tools → Phones, alerts & TLS**):
 
 ```bash
 pc dashboard --require-auth
@@ -314,7 +314,7 @@ pc net-config mikrotik --vlan-subnet 10.50.0.0/24 -o mikrotik-cluster.rsc
 pc net-config wireguard --endpoint vpn.example.com:51820 -o wireguard-cluster.conf
 ```
 
-> **Important Android VLAN Reminder:** On a no-WAN Cluster VLAN, disable Android's captive portal drop check on worker phones with `adb shell settings put global captive_portal_mode 0`, and if Worker Source-IP Allowlist is enabled in Tab 5, allowlist **both** the Master's USB gateway IP and LAN IP.
+> **Important Android VLAN Reminder:** On a no-WAN Cluster VLAN, disable Android's captive portal drop check on worker phones with `adb shell settings put global captive_portal_mode 0`, and if Worker Source-IP Allowlist is enabled in the dashboard's Network section, allowlist **both** the Master's USB gateway IP and LAN IP.
 
 ### 6. Container Hardening & New Curated ARM64 Stacks (`apps/`)
 Tier 3 Docker profiles enforce `--security-opt no-new-privileges:true` by default and support `cap_drop`, `read_only`, `tmpfs`, `pids_limit`, and `run_as_worker_user` (run the container as the worker's own user, for images with a fixed non-root user that must write their data folder). Audit live containers anytime with `pc apps audit` or `pc doctor`.

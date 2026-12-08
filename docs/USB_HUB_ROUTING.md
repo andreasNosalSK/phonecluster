@@ -6,13 +6,13 @@ Connect **2 to 6+ phones** into a single **powered USB 3.0 hub** so they communi
 
 You can pick **Wireless (Wi-Fi/LAN)** or **USB 3.0 Hub (Zero Wi-Fi)** directly in three places:
 - **Guided CLI Wizard:** `pc wizard` (choose `[u] USB 3.0 Hub` at Step 5, or jump straight in with `pc wizard --transport usb`)
-- **Web Dashboard:** Open **Tab 6 → Phones, Safety & Doctor** and switch the top toggle to **🔌 USB 3.0 Hub (Zero Wi-Fi)** for 1-click scan, setup, peer-link verification, and Auto-Heal Watchdog control.
+- **Web Dashboard:** Open **Advanced tools → Phones, alerts & TLS** and switch the top toggle to **🔌 USB 3.0 Hub (Zero Wi-Fi)** for 1-click scan, setup, peer-link verification, and Auto-Heal Watchdog control.
 - **Interactive Menu:** Run `pc` → press `u` (**USB 3.0 Hub Manager**).
 
 ### Built-In Quality-of-Life Features
 - **Automatic Dashboard Watchdog:** `pc dashboard` automatically runs an in-process ADB USB auto-heal watchdog whenever ADB USB phones are configured (pass `--no-usb-watchdog` to disable), so cable reconnects and phone reboots recover automatically without a second terminal.
 - **Mixed OS Auto-Detection:** `pc usb-hub setup --mode adb --auto-detect --write-config` probes each phone over ADB to detect Ubuntu Touch (SSH port `22`, user `phablet`) vs Android Termux (SSH port `8022`) and warns if a phone is discharging on an underpowered hub.
-- **Peer-to-Peer Verification:** `pc usb-hub verify` (or the **Verify Hub & Peer Links** button in Tab 6) tests Master↔Phone latency, ADB tunnels, and live Phone↔Phone connectivity across all USB workers.
+- **Peer-to-Peer Verification:** `pc usb-hub verify` (or the **Verify Hub & Peer Links** button in Advanced tools → Phones, alerts & TLS) tests Master↔Phone latency, ADB tunnels, and live Phone↔Phone connectivity across all USB workers.
 - **Automatic Peer Discovery Env Vars:** Every job on a USB hub phone receives `PHONECLUSTER_USB_MODE` (`adb` or `rndis`), `PHONECLUSTER_USB_HUB_NODES`, and `PHONECLUSTER_USB_PEERS` (sibling RNDIS IPs or ADB peer-mesh `127.0.0.1:<port>` endpoints).
 - **Boot Persistence:** `pc usb-hub systemd-unit --mode adb` (or `--mode rndis`) generates a ready-to-enable `systemd` unit for Raspberry Pi / Linux Master hosts.
 
@@ -79,7 +79,7 @@ For an existing ADB inventory, connect the previously enrolled phones once and r
 Now turn **Airplane Mode / Wi-Fi OFF** on all worker phones!
 - Master controls every phone over USB (`127.0.0.1:18761..18766`).
 - Phones reach each other's `distcc`, `llama-rpc`, `llama-api`, `mqtt`, and `ha` ports over USB via the reversed mesh ports (`25000+`).
-- If Master Network Guard is enabled (`Tab 5`), phones reach allowlisted Docker Hub / PyPI / GitHub domains through Master over `adb reverse` (`127.0.0.1:8888`) with zero Wi-Fi!
+- If Master Network Guard is enabled (dashboard → Advanced tools → Network, gateway & USB), phones reach allowlisted Docker Hub / PyPI / GitHub domains through Master over `adb reverse` (`127.0.0.1:8888`) with zero Wi-Fi!
 
 ---
 
@@ -153,7 +153,7 @@ pc transport status
 - **Normal (`dual_plane`):** Control (`GET /health`, `/exec`, `/jobs`, `/config`, `pc ssh`) flows over **USB**; Data workloads (`DISTCC_HOSTS`, `--rpc`, OpenMPI, Docker Swarm, Service Mesh URLs) flow over **Wi-Fi**.
 - **Wi-Fi drops (`failover_usb_only`):** After `failover_threshold` consecutive failed Wi-Fi probes (default `2`), data traffic fails over to **USB** automatically (no flapping on single dropped packets).
 - **USB drops (`failover_wifi_only`):** After `failover_threshold` consecutive failed USB probes, control traffic fails over to **Wi-Fi** automatically.
-- **Auto-Recovery (`dual_plane`):** Once the recovered plane passes `recovery_threshold` consecutive healthy probes (default `2`), PhoneCluster automatically restores **Dual-Plane Split** and logs the transition in **Tab 5 → 6. Dual-Plane Transport & Automatic Failover** (and `pc transport status` / `pc top`).
+- **Auto-Recovery (`dual_plane`):** Once the recovered plane passes `recovery_threshold` consecutive healthy probes (default `2`), PhoneCluster automatically restores **Dual-Plane Split** and logs the transition in **Advanced tools → Network, gateway & USB → Dual-Plane Transport & Automatic Failover** (and `pc transport status` / `pc top`).
 
 ---
 
@@ -218,7 +218,7 @@ sudo pc usb-hub isolate --remove
 - Lives in its own dedicated **`table inet phonecluster_usb`** — never flushes host, `ufw`, or Docker tables, and never touches `eth0`, `wlan0`, `docker0`, or VPN interfaces.
 - Drops **all IPv6** traffic on `pcusb*` (`meta nfproto ipv6 ... drop`).
 - Preserves `ct state established,related accept` so Master-initiated requests to workers always work.
-- Automatically permits Master's Tab 5 **Network Guard proxy port** (only when `gateway.enabled` is true) and drops all other unsolicited phone→Master inbound traffic (`:22`, `:8080`, etc.).
+- Automatically permits Master's **Network Guard proxy port** (only when `gateway.enabled` is true) and drops all other unsolicited phone→Master inbound traffic (`:22`, `:8080`, etc.).
 - Blocks lateral `pcusb* -> pcusb*` traffic by default unless `--allow-swarm` is explicitly enabled.
 - Automatically falls back to dedicated `PHONECLUSTER_USB_IN` / `PHONECLUSTER_USB_FWD` chains in `iptables` + `ip6tables` if `nft` is unavailable.
 
@@ -262,7 +262,7 @@ sudo groupadd --system phonecluster && sudo usermod -aG phonecluster "$USER"
 sudo systemctl daemon-reload && sudo systemctl enable --now phonecluster-usb-recover.socket
 ```
 
-Turn the opt-in watchdog on in **Tab 5 → Section 7** (needs `pc dashboard --require-auth`), or set it in the Master's `cluster.json` and restart the dashboard:
+Turn the opt-in watchdog on in **Advanced tools → Network, gateway & USB → USB Hardening** (needs dashboard login: `pc dashboard-login on`), or set it in the Master's `cluster.json` and restart the dashboard:
 
 ```json
 "usb_watchdog": {"enabled": true, "usb_fail_threshold": 4, "cooldown_sec": 300, "max_resets_per_hour": 3, "allow_uhubctl": false}
@@ -278,6 +278,6 @@ Turn the opt-in watchdog on in **Tab 5 → Section 7** (needs `pc dashboard --re
   - *Stage 3 (Opt-in `allow_uhubctl: true` ONLY):* Hub port power cycle via `uhubctl`.
 - **Raspberry Pi & Storage Safety Guard for `uhubctl`:** Before running Stage 3, PhoneCluster inspects the USB hub topology and **hard-refuses** any hub that is ganged/non-PPPS, shares a host USB Ethernet chip (`smsc95xx`, `lan78xx`, `r8152`, `asix`, `ax88179_178a` — common on Raspberry Pi 3/4), or shares a mounted USB root/backup drive! Verify your external powered hub supports per-port power switching (`uhubctl` lists `ppps`) before enabling `allow_uhubctl`.
 
-### 6. Dashboard Tab 5 & `pc doctor` Audits
-- Open **Tab 5 → 7. USB Hardening, Health & Watchdog** for live USB driver badges (`cdc_ncm`/`cdc_ether` preferred; `rndis_host` informational), USB speed, `power/control`, RX/TX error spikes, one-click previews of `75-udev` / `nftables` / `USBGuard` / `Socket Helper`, and Watchdog policy controls (mutating controls return **`HTTP 403`** unless the dashboard runs with `--require-auth`).
+### 6. Dashboard & `pc doctor` Audits
+- Open **Advanced tools → Network, gateway & USB → USB Hardening, Link Health & Watchdog** for live USB driver badges (`cdc_ncm`/`cdc_ether` preferred; `rndis_host` informational), USB speed, `power/control`, RX/TX error spikes, one-click previews of `75-udev` / `nftables` / `USBGuard` / `Socket Helper`, and Watchdog policy controls (mutating controls return **`HTTP 403`** unless the dashboard runs with `--require-auth`).
 - Run **`pc doctor`** to audit `75-phonecluster-usb.rules`, USB driver/cable error spikes, IPv4/IPv6 isolation (plus air-gapped NTP check), USBGuard BadUSB rule precedence, `~/.android/adbkey` permissions (`0600`), and mode-aware ADB posture.

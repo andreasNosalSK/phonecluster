@@ -2473,6 +2473,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 }
             health["ram_reserved_mb"] = self.server.state.supervisor.total_reserved_ram_mb()
             health["managed_services_count"] = self.server.state.supervisor.service_count()
+            health["managed_services"] = self.server.state.supervisor.service_summaries()
             # The Master places deploys that need a capability (e.g. allow_from) only on workers listing it.
             health["service_features"] = list(SERVICE_FEATURES)
             health["code_version"] = self.server.state._code_version

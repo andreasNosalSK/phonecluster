@@ -1024,6 +1024,24 @@ class ServiceSupervisor:
         with self._lock:
             return len(self._services)
 
+    def service_summaries(self, limit: int = 32) -> list[dict[str, Any]]:
+        """Compact, secret-free list for `/health` (`pc top` services panel). No Docker calls."""
+        now = time.time()
+        with self._lock:
+            out = [
+                {
+                    "name": svc.name,
+                    "status": svc.status,
+                    "adapter": svc.adapter,
+                    "restarts": int(svc.restarts),
+                    "uptime_sec": max(0, int(now - svc.started_at)) if (svc.status == "running" and svc.started_at > 0) else 0,
+                    "ram_mb_reserved": int(svc.ram_mb_reserved or 0),
+                }
+                for svc in self._services.values()
+            ]
+        out.sort(key=lambda s: s["name"])
+        return out[:limit]
+
     # ------------------------------------------------------------------
     # Persistence: services.json & thermal.json
     # ------------------------------------------------------------------

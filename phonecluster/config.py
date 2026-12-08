@@ -1810,10 +1810,13 @@ class ConfigAutoReloader:
         controller: Any,
         config_path: str | Path | None,
         on_reload: Callable[[ClusterConfig], None] | None = None,
+        prepare: Callable[[ClusterConfig], None] | None = None,
     ) -> None:
         self.controller = controller
         self.config_path: Path | None = Path(config_path) if config_path is not None else None
         self.on_reload = on_reload
+        # Runs on the new config before it replaces the live one (e.g. to keep `--require-auth` on).
+        self.prepare = prepare
         self._lock = threading.Lock()
         self._last_sig: tuple[int, int, str] | None = self._read_signature()
 
@@ -1860,6 +1863,8 @@ class ConfigAutoReloader:
             except (OSError, ValueError, TypeError, KeyError):
                 # Swallow transient partial-write or invalid JSON errors without crashing
                 return False
+            if self.prepare is not None:
+                self.prepare(new_cfg)
             loaded_rev = new_cfg._source[1] if new_cfg._source else sig[2]
             try:
                 target = _canonical_config_path(self.config_path)

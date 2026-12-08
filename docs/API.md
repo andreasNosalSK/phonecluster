@@ -179,6 +179,8 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `GET /api/thermal` | Bearer | Cluster thermal gate, Li-Po warning status, per-node live temperatures, overrides, and worker-reported limits |
 | `POST /api/thermal` | Bearer | Update cluster or per-node (`node_id`) thermal limits (or `clear_override: true`), save atomically, and live-sync to worker(s) |
 | `GET /api/apps/catalog` | Bearer | List built-in (`apps/`) and user-imported (`apps/custom/`) app & stack profiles |
+| `GET /api/apps/info?name=<profile>[&node_id=<id>][&tier=1\|2\|3]` | Bearer | What `pc apps info` shows: ports, tiers, generated login names (never their values), the deploy steps, and where it would be placed right now (`placement`, one entry per app or stack service). `404` for an unknown profile |
+| `GET /api/auth/status` | None | `{"login_required", "forced_by_flag", "enable_command", ...}`: whether dashboard login is on. Never returns a token |
 | `GET /api/apps/deployed` | Bearer | Aggregate deployed supervised services across all online cluster nodes |
 | `GET /api/apps/logs` | Bearer | Fetch bounded rolling logs for a deployed service (`?name=<app>&node_id=<id>&tail=200`) |
 | `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure; optional `allow_from` (list of IPs/CIDRs) restricts every published port and is refused where it cannot be enforced |
@@ -189,7 +191,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `GET /api/ingress` | Bearer | List active Master Dynamic TCP & UDP Ingress routes with live connection/session/byte counters, `allow_from`, and `denied_connections` |
 | `POST /api/ingress/expose` | Bearer | Start & persist a Master TCP/UDP Ingress route (SSRF-restricted to registered cluster nodes; blocks reserved ports); optional `allow_from` limits which peers it accepts |
 | `POST /api/ingress/unexpose` | Bearer | Stop & remove a Master TCP/UDP Ingress route (`listen_port`, `proto`) |
-| `GET /api/gateway/presets` | Bearer | List built-in Tab 5 domain allowlist presets (GitHub, PyPI, Docker, Snap, PaperMC/Minecraft, Home Assistant, etc.) |
+| `GET /api/gateway/presets` | Bearer | List built-in Network Guard domain allowlist presets (GitHub, PyPI, Docker, Snap, PaperMC/Minecraft, Home Assistant, etc.) |
 | `POST /api/gateway/presets` | Bearer | One-click `add` or `remove` a domain allowlist preset in `config/cluster.json` |
 
 ### Master→worker TLS controls

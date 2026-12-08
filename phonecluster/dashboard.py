@@ -307,7 +307,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <link rel="manifest" href="/pwa/manifest.json" />
 <link rel="icon" type="image/svg+xml" href="/pwa/icon.svg" />
 <link rel="stylesheet" href="/pwa/mobile.css" />
-<title>PhoneCluster — Shared btop &amp; Control Center</title>
+<title>PhoneCluster</title>
 <style>
   :root {
     --font-size: 16px;
@@ -456,6 +456,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   button.danger { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
   button.ghost { background: transparent; }
   button.small { padding: 5px 9px; font-size: 0.83rem; }
+  select, input, textarea { max-width: 100%; }
 
   .toast {
     position: fixed; bottom: 18px; right: 18px; max-width: min(440px, calc(100vw - 24px)); z-index: 999;
@@ -475,13 +476,64 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
 
   nav.tabs {
-    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px;
+    display: block; margin-bottom: 16px;
     border-bottom: 1px solid var(--border); padding-bottom: 10px;
   }
+  .tabs-main { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .tabs-primary { display: flex; flex-wrap: wrap; gap: 8px; }
   nav.tabs button[role="tab"] {
     background: var(--surface); border: 1px solid var(--border); color: var(--fg);
-    padding: 8px 14px; border-radius: 10px; font-size: 0.92rem;
+    padding: 8px 16px; border-radius: 10px; font-size: 0.95rem;
   }
+  .adv-toggle { background: transparent; color: var(--muted); font-size: 0.85rem; border-style: dashed; }
+  .adv-toggle[aria-expanded="true"] { color: var(--fg); border-color: var(--border-hi); }
+  .tabs-advanced {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px;
+    padding: 8px 10px; border: 1px dashed var(--border); border-radius: 12px; background: var(--surface-3);
+  }
+  .tabs-advanced[hidden] { display: none; }
+  nav.tabs .tabs-advanced button[role="tab"] { font-size: 0.84rem; padding: 6px 11px; background: transparent; }
+  .adv-label {
+    color: var(--muted); font-size: 0.72rem; font-weight: 800; text-transform: uppercase;
+    letter-spacing: 0.08em; margin-right: 4px;
+  }
+  .login-chip { cursor: pointer; font-family: inherit; }
+  .auth-bar-title { font-size: 0.9rem; }
+  .auth-bar[hidden] { display: none; }
+  .plain-list { margin: 6px 0; padding-left: 20px; font-size: 0.88rem; }
+  pre.code.cmd-list { white-space: pre; overflow-x: auto; }
+  .plain-list li { margin: 3px 0; }
+  .catalog-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 10px;
+  }
+  .app-card {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 13px;
+    display: flex; flex-direction: column; gap: 6px; text-align: left; color: var(--fg); font-weight: 400;
+    min-width: 0;
+  }
+  .app-card:hover, .app-card:focus-within { border-color: var(--accent); }
+  .app-card.selected { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .app-card-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .app-card-head strong { overflow-wrap: anywhere; }
+  .app-card .desc {
+    margin: 0; color: var(--muted); font-size: 0.84rem; line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .app-card .facts { font-size: 0.78rem; color: var(--muted); }
+  .app-detail {
+    background: var(--surface-2); border: 1px solid var(--accent); border-radius: 12px;
+    padding: 14px; margin-bottom: 14px;
+  }
+  .app-detail[hidden] { display: none; }
+  .app-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0; font-size: 0.88rem; }
+  .app-detail dt { color: var(--muted); font-weight: 700; }
+  .app-detail dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .app-detail ol { margin: 4px 0 0; padding-left: 22px; font-size: 0.88rem; }
+  .app-detail ol li { margin: 2px 0; }
+  .cat-pills { flex-wrap: wrap; }
+  details.card > summary { cursor: pointer; list-style-position: inside; }
+  details.card[open] > summary { margin-bottom: 10px; }
+  .svc-sub { color: var(--muted); font-size: 0.76rem; }
   nav.tabs button[role="tab"][aria-selected="true"] {
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
     color: var(--accent-fg); border-color: transparent;
@@ -771,8 +823,22 @@ DASHBOARD_HTML = r"""<!doctype html>
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .kpi-card { padding: 10px 12px; }
     .stat-val { font-size: 1.25rem; }
-    nav.tabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: thin; padding-bottom: 8px; }
-    nav.tabs button[role="tab"] { flex: 0 0 auto; white-space: nowrap; padding: 8px 12px; font-size: 0.86rem; }
+    nav.tabs { display: block; overflow: visible; }
+    .tabs-main { display: block; }
+    .tabs-primary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; width: 100%; }
+    nav.tabs .tabs-primary button[role="tab"] {
+      padding: 6px 2px; font-size: 0.78rem; line-height: 1.15; white-space: normal; min-height: 44px; border-radius: 8px;
+    }
+    .adv-toggle { width: 100%; margin-top: 8px; }
+    .tabs-advanced { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .tabs-advanced[hidden] { display: none; }
+    .adv-label { grid-column: 1 / -1; }
+    nav.tabs .tabs-advanced button[role="tab"] { white-space: normal; line-height: 1.2; }
+    header.topbar .controls { justify-content: flex-start; }
+    .cat-pills { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; -webkit-overflow-scrolling: touch; }
+    .cat-pills button { flex: 0 0 auto; }
+    .app-detail dl { grid-template-columns: 1fr; }
+    .app-detail dt { margin-top: 4px; }
     .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
     .term-screen { height: 320px; }
     .pool-chip { min-width: 145px; }
@@ -800,8 +866,8 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
     <table>
       <tbody>
-        <tr><td><span class="kbd">1</span> – <span class="kbd">6</span></td><td>Switch Control Center tabs</td></tr>
-        <tr><td><span class="kbd">/</span></td><td>Focus Phone Search (Tab 1) or Terminal input (Tab 2)</td></tr>
+        <tr><td><span class="kbd">1</span> – <span class="kbd">5</span></td><td>Health, Apps, Deploy, Logs &amp; logins, Settings</td></tr>
+        <tr><td><span class="kbd">/</span></td><td>Search phones (Health) or focus the terminal input</td></tr>
         <tr><td><span class="kbd">r</span></td><td>Refresh cluster telemetry</td></tr>
         <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">Enter</span></td><td>Run Parallel Batch or Pipeline step command</td></tr>
         <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">C</span></td><td>Cancel running terminal command (when focused in terminal)</td></tr>
@@ -825,19 +891,10 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div class="sub" id="last-updated" aria-live="polite">Connecting to cluster...</div>
       </div>
     </div>
-    <div class="controls" aria-label="Display and refresh controls">
-      <label class="sr-only" for="theme-select">Color theme</label>
-      <select id="theme-select" aria-label="Color theme">
-        <option value="dark">Theme: Midnight</option>
-        <option value="light">Theme: Daylight</option>
-        <option value="contrast">Theme: High Contrast</option>
-      </select>
-      <label class="sr-only" for="scale-select">Text size</label>
-      <select id="scale-select" aria-label="Text size">
-        <option value="normal">Text: Normal</option>
-        <option value="large">Text: Large</option>
-        <option value="xl">Text: XL</option>
-      </select>
+    <div class="controls" aria-label="Login and refresh controls">
+      <button id="login-chip" class="pill neutral login-chip" onclick="openLoginSettings()" title="Dashboard login: click for details">Login: checking</button>
+      <span id="auth-pill" class="pill neutral">Read-only</span>
+      <button id="btn-auth-lock" class="small ghost" onclick="clearToken()" hidden>Lock</button>
       <label class="sr-only" for="poll-select">Refresh rate</label>
       <select id="poll-select" aria-label="Refresh rate">
         <option value="2000">Live: 2s</option>
@@ -851,18 +908,17 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
   </header>
 
-  <section class="auth-bar" aria-label="Cluster authentication">
+  <section id="auth-bar" class="auth-bar" aria-label="Log in">
     <div class="row" style="margin:0; flex:1; min-width:240px;">
-      <span id="auth-pill" class="pill neutral">Read-Only Mode</span>
-      <label class="sr-only" for="auth-token">Cluster auth token</label>
-      <input id="auth-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste token (run `pc token` on Master) to unlock Terminal &amp; Controls" style="flex:1; min-width:200px" />
+      <strong class="auth-bar-title">Log in to make changes</strong>
+      <label class="sr-only" for="auth-token">Dashboard token</label>
+      <input id="auth-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste the token from: pc dashboard-login show" style="flex:1; min-width:180px" />
       <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:4px;">
         <input id="remember-token" type="checkbox" style="width:auto; padding:0;" /> Remember
       </label>
       <button id="btn-auth-unlock" class="small primary" onclick="verifyAndSaveToken()">Unlock</button>
-      <button id="btn-auth-lock" class="small ghost" onclick="clearToken()">Lock</button>
     </div>
-    <div class="hint" id="auth-tip-line" style="margin:0;">Tip: Run <code class="mono">pc top</code> in SSH for the matching terminal btop dashboard. Press <span class="kbd">?</span> for shortcuts.</div>
+    <div class="hint" id="auth-tip-line" style="margin:0;">No token? On the Master run <code class="mono">pc dashboard-login show</code>.</div>
   </section>
 
   <div id="battery-banner" class="banner warn hidden" role="status" aria-live="polite">
@@ -874,18 +930,29 @@ DASHBOARD_HTML = r"""<!doctype html>
     <button class="small primary" onclick="reloadConfigFromDisk()">🔄 Reload Config from Disk</button>
   </div>
 
-  <nav class="tabs" role="tablist" aria-label="Control Center Sections">
-    <button role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" onclick="selectTab('overview')">1. Live btop &amp; Pools</button>
-    <button role="tab" id="tab-terminal" aria-selected="false" tabindex="-1" aria-controls="panel-terminal" onclick="selectTab('terminal')">2. Terminal Control</button>
-    <button role="tab" id="tab-jobs" aria-selected="false" tabindex="-1" aria-controls="panel-jobs" onclick="selectTab('jobs')">3. Parallel Batch &amp; Pipelines</button>
-    <button role="tab" id="tab-workloads" aria-selected="false" tabindex="-1" aria-controls="panel-workloads" onclick="selectTab('workloads')">4. Workloads &amp; Service Mesh</button>
-    <button role="tab" id="tab-network" aria-selected="false" tabindex="-1" aria-controls="panel-network" onclick="selectTab('network')">5. Network &amp; Pi Guard</button>
-    <button role="tab" id="tab-setup" aria-selected="false" tabindex="-1" aria-controls="panel-setup" onclick="selectTab('setup')">6. Phones, Safety &amp; Doctor</button>
-    <button role="tab" id="tab-apps" aria-selected="false" tabindex="-1" aria-controls="panel-apps" onclick="selectTab('apps')">7. Apps &amp; Ingress</button>
+  <nav class="tabs" aria-label="Dashboard sections">
+    <div class="tabs-main">
+      <div class="tabs-primary" role="tablist" aria-label="Main sections">
+        <button role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" onclick="selectTab('overview')">Health</button>
+        <button role="tab" id="tab-apps" aria-selected="false" tabindex="-1" aria-controls="panel-apps" onclick="selectTab('apps')">Apps</button>
+        <button role="tab" id="tab-deploy" aria-selected="false" tabindex="-1" aria-controls="panel-deploy" onclick="selectTab('deploy')">Deploy</button>
+        <button role="tab" id="tab-logs" aria-selected="false" tabindex="-1" aria-controls="panel-logs" onclick="selectTab('logs')">Logs &amp; logins</button>
+        <button role="tab" id="tab-settings" aria-selected="false" tabindex="-1" aria-controls="panel-settings" onclick="selectTab('settings')">Settings</button>
+      </div>
+      <button id="btn-advanced-toggle" class="adv-toggle" aria-expanded="false" aria-controls="tabs-advanced" onclick="toggleAdvancedTabs()">Advanced tools ▾</button>
+    </div>
+    <div id="tabs-advanced" class="tabs-advanced" role="tablist" aria-label="Advanced tools" hidden>
+      <span class="adv-label" aria-hidden="true">Advanced</span>
+      <button role="tab" id="tab-terminal" aria-selected="false" tabindex="-1" aria-controls="panel-terminal" onclick="selectTab('terminal')">Terminal</button>
+      <button role="tab" id="tab-jobs" aria-selected="false" tabindex="-1" aria-controls="panel-jobs" onclick="selectTab('jobs')">Batch &amp; pipelines</button>
+      <button role="tab" id="tab-workloads" aria-selected="false" tabindex="-1" aria-controls="panel-workloads" onclick="selectTab('workloads')">Services &amp; mesh</button>
+      <button role="tab" id="tab-network" aria-selected="false" tabindex="-1" aria-controls="panel-network" onclick="selectTab('network')">Network, gateway &amp; USB</button>
+      <button role="tab" id="tab-setup" aria-selected="false" tabindex="-1" aria-controls="panel-setup" onclick="selectTab('setup')">Phones, alerts &amp; TLS</button>
+      <button role="tab" id="tab-ingress" aria-selected="false" tabindex="-1" aria-controls="panel-ingress" onclick="selectTab('ingress')">Ingress ports</button>
+    </div>
   </nav>
 
   <main id="main-content">
-    <!-- TAB 1: SHARED MULTI-DEVICE BTOP & RUNNING TASKS -->
     <section id="panel-overview" class="panel active" role="tabpanel" aria-labelledby="tab-overview">
       <div class="kpi-grid" aria-label="Unified one-computer telemetry">
         <div class="kpi-card">
@@ -915,13 +982,11 @@ DASHBOARD_HTML = r"""<!doctype html>
         </div>
       </div>
 
-      <div class="quick-strip" aria-label="Quick navigation shortcuts">
-        <span class="hint" style="margin:0 4px 0 0;">Quick actions:</span>
-        <button onclick="selectTab('terminal')">⚡ Auto-Route Terminal</button>
-        <button onclick="selectTab('jobs')">🔗 Cross-Tier Pipeline Builder</button>
-        <button onclick="selectTab('workloads')">🌐 Service Mesh &amp; .cluster DNS</button>
-        <button onclick="selectTab('network')">🛡️ Network &amp; Pi Guard</button>
-        <button onclick="selectTab('setup')">📱 Pair New Phone</button>
+
+      <div class="quick-strip" aria-label="Shortcuts">
+        <button onclick="selectTab('deploy')">+ Deploy an app</button>
+        <button onclick="selectTab('setup')">+ Add a phone</button>
+        <button onclick="selectTab('logs')">Logs &amp; logins</button>
         <button id="overview-transport-pill" style="display:none" onclick="openTransportCard()"></button>
       </div>
 
@@ -961,6 +1026,421 @@ DASHBOARD_HTML = r"""<!doctype html>
           </div>
         </div>
         <div id="tasks-board-wrap" class="hint">Loading cluster tasks...</div>
+      </div>
+
+      <div id="doctor-card" class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Health check (doctor)</h2>
+        </div>
+        <div class="row">
+          <button id="btn-run-doctor" class="primary" onclick="runDoctorUi()">Run Doctor Now</button>
+          <span id="doctor-summary-chips" class="chips" style="margin:0;"></span>
+        </div>
+        <div id="doctor-toolbar" class="row" style="display:none; margin-bottom:8px;">
+          <button id="btn-doc-all" class="small primary" onclick="setDoctorFilter('all')">All Checks</button>
+          <button id="btn-doc-issues" class="small" onclick="setDoctorFilter('issues')">Issues Only</button>
+          <button class="small" onclick="copyDoctorReport()">Copy Report</button>
+        </div>
+        <div id="doctor-list" aria-live="polite" class="hint">Click "Run Doctor Now" to inspect SSH, Termux:API, thermal, and battery safety.</div>
+      </div>
+    </section>
+
+    <!-- APPS: what is deployed -->
+    <section id="panel-apps" class="panel" role="tabpanel" aria-labelledby="tab-apps">
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Deployed apps</h2>
+          <div class="row" style="margin:0;">
+            <button class="small primary" onclick="selectTab('deploy')">+ Deploy an app</button>
+            <button class="small" onclick="openAutoUpdateVaultTab()">Backups &amp; updates</button>
+            <button class="small" onclick="loadDeployedServices()">Refresh Services</button>
+          </div>
+        </div>
+        <p class="hint" style="margin-top:0;">Every app restarts by itself if it crashes, survives reboots, and heavy apps pause while a phone is too hot. Logs and generated logins: <strong>Logs &amp; logins</strong>. Terminal: <code class="mono">pc apps ps</code>.</p>
+        <div id="apps-deployed-table" class="hint" style="margin-bottom:10px;">Log in (top of the page) to inspect and manage supervised services.</div>
+      </div>
+    </section>
+
+    <!-- DEPLOY: catalog, profile details, custom import -->
+    <section id="panel-deploy" class="panel" role="tabpanel" aria-labelledby="tab-deploy">
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Deploy an app or stack</h2>
+          <button class="small" onclick="loadAppCatalog()">Refresh catalog</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Pick a profile to see its ports, where it can run, the logins it creates and exactly what will happen — then deploy. Same as <code class="mono">pc apps info &lt;name&gt;</code> and <code class="mono">pc apps deploy &lt;name&gt;</code> in a terminal.</p>
+        <div class="filter-bar" style="margin-bottom:8px;">
+          <label class="sr-only" for="apps-catalog-search">Search app catalog</label>
+          <input id="apps-catalog-search" type="search" placeholder="Search by name, tag or purpose (mqtt, minecraft, ai...)" aria-label="Search app catalog" oninput="onAppCatalogFilterChange()" />
+          <label class="sr-only" for="apps-kind-filter">Profile type</label>
+          <select id="apps-kind-filter" aria-label="Profile type" onchange="onAppCatalogFilterChange()">
+            <option value="all">Apps, stacks &amp; toolchains</option>
+            <option value="app">Apps only</option>
+            <option value="stack">Stacks only</option>
+            <option value="toolchain">Toolchains only</option>
+          </select>
+          <span id="apps-catalog-count" class="hint mono" style="margin:0;" aria-live="polite"></span>
+        </div>
+        <div id="apps-category-pills" class="chips cat-pills" style="margin-bottom:10px;" role="group" aria-label="Filter apps by category">
+          <button type="button" class="small primary" data-cat="all" aria-pressed="true" onclick="setAppCategory('all')">All</button>
+          <button type="button" class="small" data-cat="embedded" aria-pressed="false" onclick="setAppCategory('embedded')">Computer Eng / Embedded</button>
+          <button type="button" class="small" data-cat="printfarm" aria-pressed="false" onclick="setAppCategory('printfarm')">Print Farm &amp; AI</button>
+          <button type="button" class="small" data-cat="mechatronics" aria-pressed="false" onclick="setAppCategory('mechatronics')">Mechatronics</button>
+          <button type="button" class="small" data-cat="materials" aria-pressed="false" onclick="setAppCategory('materials')">Materials</button>
+          <button type="button" class="small" data-cat="electrical" aria-pressed="false" onclick="setAppCategory('electrical')">Electrical</button>
+          <button type="button" class="small" data-cat="ai" aria-pressed="false" onclick="setAppCategory('ai')">Local AI</button>
+          <button type="button" class="small" data-cat="it" aria-pressed="false" onclick="setAppCategory('it')">IT &amp; DevOps</button>
+          <button type="button" class="small" data-cat="homelab" aria-pressed="false" onclick="setAppCategory('homelab')">Homelab</button>
+          <button type="button" class="small" data-cat="gaming" aria-pressed="false" onclick="setAppCategory('gaming')">Gaming</button>
+          <button type="button" class="small" data-cat="compute" aria-pressed="false" onclick="setAppCategory('compute')">Compute</button>
+          <button type="button" class="small" data-cat="custom" aria-pressed="false" onclick="setAppCategory('custom')">Custom</button>
+        </div>
+        <div id="app-detail" class="app-detail" hidden aria-live="polite">
+          <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+            <h3 id="app-detail-title" style="margin:0;">Profile</h3>
+            <button class="small ghost" onclick="closeAppDetail()" aria-label="Close profile details">✕</button>
+          </div>
+          <div id="app-detail-body" class="hint">Loading...</div>
+          <h3 style="margin:12px 0 6px;">Deploy options</h3>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="app-deploy-node">Phone (optional)</label>
+            <select id="app-deploy-node">
+              <option value="">⚡ Auto-Place (Smart RAM/Thermal/Tier)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="app-deploy-env">Settings (optional <code class="mono">KEY=VAL</code>, comma-separated)</label>
+            <input id="app-deploy-env" placeholder="EULA=TRUE, MEMORY=2G" />
+          </div>
+          <div class="field" style="justify-content:flex-end;">
+            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:6px; margin-top:20px;">
+              <input id="app-deploy-expose" type="checkbox" checked style="width:auto; padding:0;" /> Publish its ports on the Master
+            </label>
+          </div>
+        </div>
+          <div class="row" style="margin:6px 0 0;">
+            <button id="btn-app-detail-deploy" class="primary" onclick="deployFromDetail(this)">Deploy</button>
+            <code id="app-detail-cli" class="mono hint" style="margin:0;"></code>
+          </div>
+          <div id="app-detail-result" class="check-item" style="display:none; margin-top:10px;" aria-live="polite"></div>
+        </div>
+        <div id="apps-catalog-grid" class="catalog-grid"></div>
+      </div>
+
+        <details id="app-import-card" class="card">
+          <summary><strong>Import your own profile</strong> <span class="hint">(advanced: paste a JSON app or stack, reviewed before saving)</span></summary>
+          <p class="hint" style="margin-top:0;">Upload or paste a custom app/stack JSON manifest (max <strong>64 KB</strong>). Step 1 audits Snap-path confinement, blocks <code class="mono">--privileged</code> / <code class="mono">docker.sock</code>, and lists every shell command &amp; port before saving into <code class="mono">apps/custom/</code>.</p>
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <label class="small" style="cursor:pointer; border:1px solid var(--border); border-radius:6px; padding:4px 9px;">
+              Load .json File <input id="app-import-file" type="file" accept=".json" style="display:none" onchange="loadCustomProfileFile(this)" />
+            </label>
+            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+              <input id="app-import-overwrite" type="checkbox" style="width:auto; padding:0;" /> Allow overwriting existing custom profile
+            </label>
+          </div>
+          <label for="app-import-json" class="sr-only">Custom app profile JSON</label>
+          <textarea id="app-import-json" style="min-height:130px;" oninput="onCustomProfileJsonInput()" placeholder='{"name": "my-service", "type": "app", "description": "Custom HTTP service", "preferred_tiers": [3, 2, 1], "min_ram_mb": 256, "ports": [{"internal": 8000, "expose": 8000, "proto": "tcp"}], "adapters": {"tier1_termux": {"start_cmd": "python3 -m http.server 8000"}}}'></textarea>
+          <div class="row" style="margin-top:8px;">
+            <button id="btn-review-import" class="small primary" onclick="reviewCustomProfile()">Step 1: Security Review</button>
+            <button id="btn-confirm-import" class="small" onclick="confirmImportProfile()" disabled>Step 2: Confirm &amp; Save Profile</button>
+          </div>
+          <div id="app-import-review-box" class="check-item" style="display:none; margin-top:8px;"></div>
+        </details>
+    </section>
+
+    <!-- LOGS & LOGINS -->
+    <section id="panel-logs" class="panel" role="tabpanel" aria-labelledby="tab-logs">
+      <div id="logs-card" class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">App logs &amp; logins</h2>
+          <button class="small" onclick="loadLogsTab()">Refresh list</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Logins are the passwords PhoneCluster generated for an app (the same as <code class="mono">pc apps credentials &lt;app&gt;</code>). Logs: <code class="mono">pc apps logs &lt;app&gt;</code>.</p>
+        <div class="form-grid">
+          <div class="field">
+            <label for="logs-service">Deployed app</label>
+            <select id="logs-service"><option value="">Log in to list apps</option></select>
+          </div>
+          <div class="field">
+            <label for="logs-tail">Lines</label>
+            <select id="logs-tail">
+              <option value="100">Last 100</option>
+              <option value="200" selected>Last 200</option>
+              <option value="500">Last 500</option>
+              <option value="1000">Last 1000</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <button class="small primary" onclick="showSelectedAppLogs()">Show logs</button>
+          <button class="small" onclick="showSelectedAppLogins()">Show logins</button>
+        </div>
+      <div id="app-logs-box" style="margin-top:10px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+          <strong id="app-logs-title">Pick an app above</strong>
+          <div class="row" style="margin:0;">
+            <button class="small" onclick="copyEl('app-logs-viewer')">Copy Logs</button>
+            <button class="small ghost" onclick="closeAppLogs()">Close</button>
+          </div>
+        </div>
+        <pre id="app-logs-viewer" class="code" style="max-height:280px;"></pre>
+      </div>
+      </div>
+
+      <div id="cluster-logs-card" class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Cluster log stream</h2>
+        </div>
+        <p class="hint" style="margin-top:0;">Merged, time-sorted logs from every phone and app (<code class="mono">pc logs</code>).</p>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="ops-log-node">Log Filter: Node ID (optional)</label>
+            <input id="ops-log-node" type="text" placeholder="All nodes" />
+          </div>
+          <div class="field">
+            <label for="ops-log-app">Log Filter: App or Stack (optional)</label>
+            <input id="ops-log-app" type="text" placeholder="All apps" />
+          </div>
+          <div class="field">
+            <label for="ops-log-level">Minimum Log Level</label>
+            <select id="ops-log-level">
+              <option value="">All levels</option>
+              <option value="info">info+</option>
+              <option value="warn">warn+</option>
+              <option value="error">error</option>
+            </select>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-logs-recent" class="small" onclick="loadRecentClusterLogs()">Fetch Recent Logs</button>
+          <button id="btn-logs-stream" class="primary small" onclick="toggleClusterLogStream()">Start Live Stream</button>
+        </div>
+        <pre id="ops-live-logs-box" class="code" style="max-height:240px; min-height:60px;">Click "Fetch Recent Logs" or "Start Live Stream" to view merged cluster logs.</pre>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tab-settings">
+      <div class="col-grid">
+        <div id="login-card" class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <h2 style="margin:0;">Dashboard login</h2>
+            <span id="login-status-pill" class="pill neutral">Checking...</span>
+          </div>
+          <p id="login-status-text" class="hint" style="margin-top:0;">Checking whether login is required...</p>
+          <ul class="plain-list">
+            <li><strong>Changes</strong> (deploying, terminal, settings) always need the dashboard token.</li>
+            <li><strong>With login ON</strong> every page needs the token too, and the auto-update, backup, power and HTTPS-hostname controls unlock.</li>
+            <li>The token is the cluster <code class="mono">auth_token</code>. Keep it secret.</li>
+          </ul>
+          <div class="row" style="margin:10px 0;">
+            <button id="btn-login-on" class="small primary" onclick="setDashboardLogin(true)">Turn login on</button>
+            <button id="btn-login-off" class="small danger" onclick="setDashboardLogin(false)">Turn login off</button>
+          </div>
+          <p id="login-forced-note" class="hint" hidden>This dashboard was started with <code class="mono">--require-auth</code>, so login stays on until it is restarted without it.</p>
+          <h3 style="margin:12px 0 6px;">From the Master's terminal</h3>
+          <pre class="code cmd-list">pc dashboard-login on      # turn login on
+pc dashboard-login show    # print the token
+pc dashboard-login rotate  # make a new token
+pc dashboard-login status  # check</pre>
+        </div>
+        <div id="appearance-card" class="card">
+          <h2>Appearance</h2>
+          <div class="form-grid">
+            <div class="field">
+              <label for="theme-select">Color theme</label>
+              <select id="theme-select" aria-label="Color theme">
+                <option value="dark">Midnight</option>
+                <option value="light">Daylight</option>
+                <option value="contrast">High Contrast</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="scale-select">Text size</label>
+              <select id="scale-select" aria-label="Text size">
+                <option value="normal">Normal</option>
+                <option value="large">Large</option>
+                <option value="xl">Extra large</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="margin:0;">
+            <button id="btn-setup-reload-cfg" class="small ghost" onclick="reloadConfigFromDisk()" title="Reload cluster.json if edited via CLI">🔄 Reload config from disk</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Heat &amp; battery safety</h2>
+        <p class="hint">Adjust automatic overheat throttling, heavy-app auto-pause limits, and unrooted smart-plug / Home Assistant webhook alerts.</p>
+        <div id="thermal-lipo-warn" class="banner warn hidden" role="status" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Li-Po Battery Warning:</strong> <span id="thermal-lipo-warn-text"></span></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label for="set-max-temp">Block New Jobs At (°C)</label><input id="set-max-temp" type="number" step="0.5" value="40.0" /></div>
+          <div class="field"><label for="set-res-temp">Resume Jobs/Apps At (°C)</label><input id="set-res-temp" type="number" step="0.5" value="37.0" /></div>
+          <div class="field"><label for="set-pause-temp">Auto-Pause Heavy Apps At (°C)</label><input id="set-pause-temp" type="number" step="0.5" value="45.0" /></div>
+          <div class="field"><label for="set-bat-low">Charge On Below (%)</label><input id="set-bat-low" type="number" min="10" max="80" value="45" /></div>
+          <div class="field"><label for="set-bat-high">Cut Charge Above (%)</label><input id="set-bat-high" type="number" min="40" max="95" value="60" /></div>
+        </div>
+        <div class="field" style="margin-bottom:10px;">
+          <label for="set-webhook">Battery Webhook URL (Home Assistant / ntfy.sh / smart plug)</label>
+          <input id="set-webhook" type="url" placeholder="http://192.168.1.201:8123/api/webhook/phonecluster_battery" />
+        </div>
+        <div class="row">
+          <button class="small primary" onclick="saveSafetySettings()">Save Safety Settings</button>
+          <button class="small" onclick="testSafetyWebhook()">Send Test Webhook</button>
+          <button class="small" onclick="loadThermalControls()">Refresh Thermal Overrides</button>
+        </div>
+
+        <h3 style="margin:14px 0 6px;">Per-Phone Thermal Overrides (Live Worker Sync)</h3>
+        <p class="hint" style="margin-top:0;">Override block/resume/auto-pause thresholds for individual phones (e.g. passively cooled phone vs. fan-cooled phone) and push live via <code class="mono">POST /config/thermal</code>.</p>
+        <div id="thermal-nodes-table" class="hint">Log in (top of the page) to configure per-phone thermal limits.</div>
+
+      </div>
+
+      <div id="autoupdate-card" class="card">
+        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div>
+            <h2 style="margin:0;">Updates &amp; backups</h2>
+            <p class="hint" style="margin:2px 0 0;">Opt-in, signed-tag canary updates with automatic pre-update snapshots across <strong>Master</strong>, <strong>Worker / Slave</strong>, <strong>Both</strong>, or a <strong>Storage Node</strong> — active apps (<code class="mono">homestack</code>, <code class="mono">apps/custom/</code>, volumes, TLS keys) are never deleted or overwritten.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <span id="au-mode-pill" class="pill neutral">DISABLED</span>
+            <button class="small" onclick="loadAutoUpdateSection()">Refresh Vault</button>
+          </div>
+        </div>
+
+        <div id="au-auth-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Mutating Auto-Update &amp; Backup Controls Locked (HTTP 403):</strong> Turn on dashboard login (<code class="mono">pc dashboard-login on</code>, or Settings → Dashboard login) to modify auto-update settings, run updates, create snapshots, or restore backups from the Web UI. Read-only status and path probing remain available.</div>
+        </div>
+
+        <div id="au-status-chips" class="chips" style="margin-bottom:10px;"></div>
+
+        <h3 style="margin:8px 0 6px;">Zero-Trust Canary Policy</h3>
+        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
+          <div class="field">
+            <label for="au-enabled">Unattended Auto-Updates</label>
+            <select id="au-enabled">
+              <option value="false">OFF — Manual Only (Default)</option>
+              <option value="true">ON — Signed Semver Tags Only (vX.Y.Z)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-schedule">Schedule</label>
+            <select id="au-schedule">
+              <option value="daily">Daily</option>
+              <option value="hourly">Hourly</option>
+              <option value="weekly">Weekly</option>
+              <option value="manual">Manual Only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-window">Maintenance Window (<code class="mono">HH:MM-HH:MM</code>)</label>
+            <input id="au-window" placeholder="02:00-05:00 (blank = anytime)" />
+          </div>
+          <div class="field">
+            <label for="au-canary-node">Canary Worker Node</label>
+            <select id="au-canary-node">
+              <option value="">Auto (First Online Pinned Worker)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-signers-file">OpenSSH <code class="mono">allowed_signers</code> File (outside repo)</label>
+            <input id="au-signers-file" placeholder="/etc/phonecluster/allowed_signers (blank = GPG)" />
+          </div>
+          <div class="field">
+            <label for="au-health-timeout">Worker Health Timeout (sec)</label>
+            <input id="au-health-timeout" type="number" min="10" max="600" value="45" />
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-signed-tags" type="checkbox" checked style="width:auto; padding:0;" /> Require cryptographic tag signatures (Zero-Trust)
+          </label>
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-defer-jobs" type="checkbox" checked style="width:auto; padding:0;" /> Defer if active cluster jobs are running
+          </label>
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-verify-profiles" type="checkbox" checked style="width:auto; padding:0;" /> Verify running profiles (<code class="mono">/services</code>) after reload
+          </label>
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-rollback-fail" type="checkbox" checked style="width:auto; padding:0;" /> Auto-rollback Master &amp; Workers on canary failure
+          </label>
+        </div>
+
+        <h3 style="margin:12px 0 6px;">Profile Backup Save Location (Master / Worker / Both / Storage Node)</h3>
+        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
+          <div class="field">
+            <label for="au-backup-target">Profile Save Location</label>
+            <select id="au-backup-target" onchange="onAuBackupTargetChange()">
+              <option value="both">Both Master &amp; Workers (Recommended)</option>
+              <option value="master">Master Only (Centralized)</option>
+              <option value="worker">Worker / Slave Local Storage Only</option>
+              <option value="storage_node">Dedicated Storage Node</option>
+            </select>
+          </div>
+          <div id="au-master-dir-wrap" class="field">
+            <label for="au-master-dir">Master Backup Directory</label>
+            <input id="au-master-dir" placeholder="~/.phonecluster/backups" />
+          </div>
+          <div id="au-worker-dir-wrap" class="field">
+            <label for="au-worker-dir">Worker / Slave Backup Directory</label>
+            <input id="au-worker-dir" placeholder="~/.phonecluster/backups" />
+          </div>
+          <div id="au-storage-node-wrap" class="field" style="display:none;">
+            <label for="au-storage-node">Dedicated Storage Node</label>
+            <select id="au-storage-node">
+              <option value="">Select storage worker...</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-probe-node">Worker for Path Probe (optional)</label>
+            <select id="au-probe-node">
+              <option value="">Master Host (Local)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="au-keep-backups">Keep Last N Snapshots</label>
+            <input id="au-keep-backups" type="number" min="1" max="100" value="7" />
+          </div>
+          <div class="field">
+            <label for="au-min-disk-mb">Min Free Disk Space (MB)</label>
+            <input id="au-min-disk-mb" type="number" min="32" max="102400" value="256" />
+          </div>
+          <div class="field">
+            <label for="au-max-app-mb">Max App Data Per Backup (MB)</label>
+            <input id="au-max-app-mb" type="number" min="1" max="16384" value="256" />
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:8px;">
+          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
+            <input id="au-backup-appdata" type="checkbox" checked style="width:auto; padding:0;" /> Include persistent app data volumes (<code class="mono">docker-data</code> / service configs)
+          </label>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-au-probe-master" class="small" onclick="probeAuBackupPath('master')">Test Master Path &amp; Free Space</button>
+          <button id="btn-au-probe-worker" class="small" onclick="probeAuBackupPath('worker')">Test Worker Path &amp; Free Space</button>
+        </div>
+        <div id="au-probe-feedback" class="check-item" style="display:none; margin-bottom:10px;" aria-live="polite"></div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-au-save" class="primary small" onclick="saveAutoUpdateConfig()">Save Auto-Update &amp; Backup Settings</button>
+          <button id="btn-au-snapshot" class="small" onclick="createProfileSnapshotNow()">Create Profile Snapshot Now</button>
+          <button id="btn-au-dryrun" class="small" onclick="runAutoUpdateUi(true)">Check / Dry-Run Update</button>
+          <button id="btn-au-run" class="small" onclick="runAutoUpdateUi(false)">Run Canary Update Now</button>
+          <button id="btn-au-rollback" class="small danger" onclick="rollbackAutoUpdateUi()">Rollback Previous Version</button>
+          <span id="au-unsaved-pill" class="pill warn" style="display:none">Unsaved edits</span>
+        </div>
+
+        <div id="au-run-output" class="check-item" style="display:none; margin-bottom:10px;" aria-live="polite"></div>
+        <div id="au-alerts-box" style="margin-bottom:10px;"></div>
+
+        <h3 style="margin:10px 0 6px;">Recorded Profile Vault Snapshots</h3>
+        <div id="au-snapshots-table" class="hint">Log in (top of the page) to inspect Auto-Update status and Profile Backup Vault snapshots.</div>
       </div>
     </section>
 
@@ -1233,515 +1713,6 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
           <div id="wl-action-summary" class="wl-summary-box" style="display:none"></div>
           <pre id="wl-action-out" class="code" style="display:none"></pre>
         </div>
-      </div>
-    </section>
-
-    <!-- TAB 6: PHONES, SAFETY & DOCTOR -->
-    <section id="panel-setup" class="panel" role="tabpanel" aria-labelledby="tab-setup">
-      <div class="card" style="margin-bottom:14px;">
-        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <div>
-            <h2 style="margin:0;">How do you want to connect your phones?</h2>
-            <p class="hint" style="margin:2px 0 0;">Pick <strong>Wireless (Wi-Fi / LAN)</strong> for phones on your router, or <strong>USB 3.0 Hub (Zero Wi-Fi)</strong> to connect 2–6 phones through one powered USB 3.0 hub.</p>
-          </div>
-          <div class="row" style="margin:0;">
-            <button id="btn-setup-mode-wifi" class="primary" aria-pressed="true" onclick="setSetupConnectionMode('wifi')">📶 Wireless (Wi-Fi / LAN)</button>
-            <button id="btn-setup-mode-usb" aria-pressed="false" onclick="setSetupConnectionMode('usb')">🔌 USB 3.0 Hub (Zero Wi-Fi)</button>
-            <button id="btn-setup-reload-cfg" class="small ghost" onclick="reloadConfigFromDisk()" title="Reload cluster.json if edited via CLI">🔄 Reload Config</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="col-grid">
-        <div id="setup-wireless-card" class="card">
-          <h2>1. Wireless Pairing — One-Tap PIN (Recommended)</h2>
-          <p class="hint">Cluster is completely silent to strangers on Wi-Fi until you open a temporary 2-minute pairing window.</p>
-          <div class="chips" style="margin-bottom:12px;">
-            <span class="pill ok">✓ 2048-bit DH Encrypted</span>
-            <span class="pill ok">✓ Unique Per-Phone Token</span>
-            <span class="pill neutral">5-Attempt Lockout</span>
-            <span class="pill neutral">Auto-Closes</span>
-          </div>
-          <div class="row">
-            <label for="pair-slots" class="sr-only">How many phones to pair</label>
-            <select id="pair-slots" aria-label="How many phones to pair">
-              <option value="1" selected>Pair 1 Phone (Single-Use)</option>
-              <option value="2">Pair up to 2 Phones</option>
-              <option value="3">Pair up to 3 Phones</option>
-            </select>
-            <button id="btn-pair-open" class="primary" onclick="openPairingWindow()">Open Pairing Window (2 min)</button>
-            <button id="btn-pair-close" class="small danger" onclick="closePairingWindow()" style="display:none">Close Window Now</button>
-          </div>
-          <div id="pair-active-box" class="check-item" style="display:none; border-color:var(--ok);">
-            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-              <div>
-                <div class="stat-label">Type this 6-Digit Code on the New Phone (<code class="mono">pc join</code>)</div>
-                <div id="pair-pin" class="mono" style="font-size:2rem; font-weight:800; letter-spacing:0.12em; color:var(--ok); margin:4px 0;">--- ---</div>
-                <div class="hint">Master Fingerprint: <strong id="pair-fp" class="mono">-</strong> · Attempts left: <strong id="pair-att">5</strong> · Slots left: <strong id="pair-rem">1</strong></div>
-              </div>
-              <div class="row" style="margin:0;">
-                <button id="btn-pair-copy" class="small" onclick="copyPairPin()">Copy PIN</button>
-                <span id="pair-timer" class="pill warn mono" style="font-size:0.95rem;">120s</span>
-              </div>
-            </div>
-          </div>
-
-          <h3 style="margin-top:16px;">One-Line Termux Phone Installer</h3>
-          <div class="row" style="margin-bottom:4px;">
-            <span class="hint" style="margin:0;">Run in Termux on your new phone (auto-finds Master when pairing is open):</span>
-            <button class="small" onclick="copyEl('install-snippet')">Copy</button>
-          </div>
-          <pre id="install-snippet" class="code">curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash</pre>
-
-          <h3 style="margin-top:16px;">Add Phone Manually (Tailscale / Static IP)</h3>
-          <div class="form-grid">
-            <div class="field"><label for="add-host">IP or Tailscale IP</label><input id="add-host" placeholder="192.168.1.204" /></div>
-            <div class="field"><label for="add-user">SSH User</label><input id="add-user" placeholder="u0_a250" /></div>
-            <div class="field"><label for="add-ssh-port">SSH Port</label><input id="add-ssh-port" type="number" value="8022" /></div>
-            <div class="field"><label for="add-conc">Max Parallel Jobs</label><input id="add-conc" type="number" min="1" max="8" value="2" /></div>
-            <div class="field">
-              <label for="add-tier">Tier / Role</label>
-              <select id="add-tier">
-                <option value="0" selected>Auto-Detect</option>
-                <option value="1">Tier 1 · Termux Compute</option>
-                <option value="2">Tier 2 · Debian 13 Services</option>
-                <option value="3">Tier 3 · Docker (Ubuntu Touch / Linux)</option>
-              </select>
-            </div>
-            <div class="field"><label for="add-pool">Pool Name</label><input id="add-pool" value="auto" placeholder="auto / compute / services / docker" /></div>
-          </div>
-          <p class="hint">New phones start <strong>not pinned</strong>: the Master refuses to send them commands until their TLS certificate is pinned. After adding one, run <code class="mono">pc sync --node-id &lt;id&gt;</code> on the Master (pins it over SSH and provisions its token), then click Reload Config. Pairing over Wi-Fi above pins it automatically.</p>
-          <div class="row">
-            <button class="small primary" onclick="addManualNode()">+ Add Phone Manually</button>
-            <button class="small" onclick="scanLan()">Scan Opt-In Workers</button>
-          </div>
-          <div id="add-node-next" aria-live="polite" class="hint" style="display:none;"></div>
-          <div id="discover-list" aria-live="polite" class="hint"></div>
-        </div>
-
-        <div id="setup-usb-card" class="card" style="display:none;">
-          <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
-            <h2 style="margin:0;">1. USB 3.0 Hub Setup (Zero Wi-Fi Multi-Phone)</h2>
-            <span id="setup-usb-wd-badge" class="pill neutral">Watchdog: OFF</span>
-          </div>
-          <p class="hint" style="margin-top:0;">Plug 2–6 phones into a <strong>powered USB 3.0 hub</strong> attached to your Master Host. Phones talk to Master <em>and to each other</em> over USB with Wi-Fi OFF.</p>
-          <div class="chips" style="margin-bottom:10px;">
-            <span class="pill ok">✓ Zero Wi-Fi Needed</span>
-            <span class="pill ok">✓ Phone-to-Phone Peer Mesh</span>
-            <span class="pill neutral">Auto-Detects Termux &amp; Ubuntu Touch</span>
-          </div>
-          <div class="row" style="margin-bottom:10px;">
-            <button class="small primary" onclick="loadUsbHub()">Scan USB Hub</button>
-            <button class="small primary" onclick="applyUsbHubSetup('adb')">⚡ Apply ADB Hub &amp; Save</button>
-            <button class="small" onclick="applyUsbHubSetup('rndis')">🌐 Save RNDIS /30 Phones</button>
-            <button class="small" onclick="verifyUsbHubUi()">✓ Verify Hub &amp; Peer Links</button>
-            <button id="btn-usb-wd-toggle" class="small" onclick="toggleUsbWatchdog()">Enable Auto-Heal Watchdog</button>
-          </div>
-          <div id="setup-usb-status" class="check-item" style="margin-bottom:10px;">Click <strong>Scan USB Hub</strong> to detect attached ADB devices and USB-Ethernet gadgets...</div>
-          <div id="setup-usb-verify-out" class="check-item" style="display:none; margin-bottom:10px;"></div>
-          <div class="row" style="justify-content:space-between; margin-bottom:4px;">
-            <strong>USB Hub Host &amp; Phone Commands</strong>
-            <button class="small" onclick="copyEl('setup-usb-cmds')">Copy</button>
-          </div>
-          <pre id="setup-usb-cmds" class="code">pc wizard --transport usb
-pc usb-hub scan --probe-devices
-pc usb-hub setup --mode adb --auto-detect --write-config
-pc usb-hub verify</pre>
-        </div>
-
-        <div class="card">
-          <h2>2. Thermal &amp; 24/7 Battery Safety</h2>
-          <p class="hint">Adjust automatic overheat throttling, heavy-app auto-pause limits, and unrooted smart-plug / Home Assistant webhook alerts.</p>
-          <div id="thermal-lipo-warn" class="banner warn hidden" role="status" aria-live="polite" style="margin-bottom:10px;">
-            <div><strong>Li-Po Battery Warning:</strong> <span id="thermal-lipo-warn-text"></span></div>
-          </div>
-          <div class="form-grid">
-            <div class="field"><label for="set-max-temp">Block New Jobs At (°C)</label><input id="set-max-temp" type="number" step="0.5" value="40.0" /></div>
-            <div class="field"><label for="set-res-temp">Resume Jobs/Apps At (°C)</label><input id="set-res-temp" type="number" step="0.5" value="37.0" /></div>
-            <div class="field"><label for="set-pause-temp">Auto-Pause Heavy Apps At (°C)</label><input id="set-pause-temp" type="number" step="0.5" value="45.0" /></div>
-            <div class="field"><label for="set-bat-low">Charge On Below (%)</label><input id="set-bat-low" type="number" min="10" max="80" value="45" /></div>
-            <div class="field"><label for="set-bat-high">Cut Charge Above (%)</label><input id="set-bat-high" type="number" min="40" max="95" value="60" /></div>
-          </div>
-          <div class="field" style="margin-bottom:10px;">
-            <label for="set-webhook">Battery Webhook URL (Home Assistant / ntfy.sh / smart plug)</label>
-            <input id="set-webhook" type="url" placeholder="http://192.168.1.201:8123/api/webhook/phonecluster_battery" />
-          </div>
-          <div class="row">
-            <button class="small primary" onclick="saveSafetySettings()">Save Safety Settings</button>
-            <button class="small" onclick="testSafetyWebhook()">Send Test Webhook</button>
-            <button class="small" onclick="loadThermalControls()">Refresh Thermal Overrides</button>
-          </div>
-
-          <h3 style="margin:14px 0 6px;">Per-Phone Thermal Overrides (Live Worker Sync)</h3>
-          <p class="hint" style="margin-top:0;">Override block/resume/auto-pause thresholds for individual phones (e.g. passively cooled phone vs. fan-cooled phone) and push live via <code class="mono">POST /config/thermal</code>.</p>
-          <div id="thermal-nodes-table" class="hint">Unlock with Master token to configure per-phone thermal limits.</div>
-
-          <h2 style="margin-top:18px;">3. Cluster Doctor (Health Audit)</h2>
-          <div class="row">
-            <button id="btn-run-doctor" class="primary" onclick="runDoctorUi()">Run Doctor Now</button>
-            <span id="doctor-summary-chips" class="chips" style="margin:0;"></span>
-          </div>
-          <div id="doctor-toolbar" class="row" style="display:none; margin-bottom:8px;">
-            <button id="btn-doc-all" class="small primary" onclick="setDoctorFilter('all')">All Checks</button>
-            <button id="btn-doc-issues" class="small" onclick="setDoctorFilter('issues')">Issues Only</button>
-            <button class="small" onclick="copyDoctorReport()">Copy Report</button>
-          </div>
-          <div id="doctor-list" aria-live="polite" class="hint">Click "Run Doctor Now" to inspect SSH, Termux:API, thermal, and battery safety.</div>
-        </div>
-      </div>
-
-      <div id="autoupdate-card" class="card" style="margin-top:14px;">
-        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <div>
-            <h2 style="margin:0;">4. Zero-Trust Auto-Update &amp; Profile Backup Vault</h2>
-            <p class="hint" style="margin:2px 0 0;">Opt-in, signed-tag canary updates with automatic pre-update snapshots across <strong>Master</strong>, <strong>Worker / Slave</strong>, <strong>Both</strong>, or a <strong>Storage Node</strong> — active apps (<code class="mono">homestack</code>, <code class="mono">apps/custom/</code>, volumes, TLS keys) are never deleted or overwritten.</p>
-          </div>
-          <div class="row" style="margin:0;">
-            <span id="au-mode-pill" class="pill neutral">DISABLED</span>
-            <button class="small" onclick="loadAutoUpdateSection()">Refresh Vault</button>
-          </div>
-        </div>
-
-        <div id="au-auth-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
-          <div><strong>Mutating Auto-Update &amp; Backup Controls Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> (or enable <code class="mono">dashboard_require_auth</code> in Tab 5 → Hardening) to modify auto-update settings, run updates, create snapshots, or restore backups from the Web UI. Read-only status and path probing remain available.</div>
-        </div>
-
-        <div id="au-status-chips" class="chips" style="margin-bottom:10px;"></div>
-
-        <h3 style="margin:8px 0 6px;">Zero-Trust Canary Policy</h3>
-        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
-          <div class="field">
-            <label for="au-enabled">Unattended Auto-Updates</label>
-            <select id="au-enabled">
-              <option value="false">OFF — Manual Only (Default)</option>
-              <option value="true">ON — Signed Semver Tags Only (vX.Y.Z)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="au-schedule">Schedule</label>
-            <select id="au-schedule">
-              <option value="daily">Daily</option>
-              <option value="hourly">Hourly</option>
-              <option value="weekly">Weekly</option>
-              <option value="manual">Manual Only</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="au-window">Maintenance Window (<code class="mono">HH:MM-HH:MM</code>)</label>
-            <input id="au-window" placeholder="02:00-05:00 (blank = anytime)" />
-          </div>
-          <div class="field">
-            <label for="au-canary-node">Canary Worker Node</label>
-            <select id="au-canary-node">
-              <option value="">Auto (First Online Pinned Worker)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="au-signers-file">OpenSSH <code class="mono">allowed_signers</code> File (outside repo)</label>
-            <input id="au-signers-file" placeholder="/etc/phonecluster/allowed_signers (blank = GPG)" />
-          </div>
-          <div class="field">
-            <label for="au-health-timeout">Worker Health Timeout (sec)</label>
-            <input id="au-health-timeout" type="number" min="10" max="600" value="45" />
-          </div>
-        </div>
-
-        <div class="row" style="margin-bottom:10px;">
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-signed-tags" type="checkbox" checked style="width:auto; padding:0;" /> Require cryptographic tag signatures (Zero-Trust)
-          </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-defer-jobs" type="checkbox" checked style="width:auto; padding:0;" /> Defer if active cluster jobs are running
-          </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-verify-profiles" type="checkbox" checked style="width:auto; padding:0;" /> Verify running profiles (<code class="mono">/services</code>) after reload
-          </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-rollback-fail" type="checkbox" checked style="width:auto; padding:0;" /> Auto-rollback Master &amp; Workers on canary failure
-          </label>
-        </div>
-
-        <h3 style="margin:12px 0 6px;">Profile Backup Save Location (Master / Worker / Both / Storage Node)</h3>
-        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
-          <div class="field">
-            <label for="au-backup-target">Profile Save Location</label>
-            <select id="au-backup-target" onchange="onAuBackupTargetChange()">
-              <option value="both">Both Master &amp; Workers (Recommended)</option>
-              <option value="master">Master Only (Centralized)</option>
-              <option value="worker">Worker / Slave Local Storage Only</option>
-              <option value="storage_node">Dedicated Storage Node</option>
-            </select>
-          </div>
-          <div id="au-master-dir-wrap" class="field">
-            <label for="au-master-dir">Master Backup Directory</label>
-            <input id="au-master-dir" placeholder="~/.phonecluster/backups" />
-          </div>
-          <div id="au-worker-dir-wrap" class="field">
-            <label for="au-worker-dir">Worker / Slave Backup Directory</label>
-            <input id="au-worker-dir" placeholder="~/.phonecluster/backups" />
-          </div>
-          <div id="au-storage-node-wrap" class="field" style="display:none;">
-            <label for="au-storage-node">Dedicated Storage Node</label>
-            <select id="au-storage-node">
-              <option value="">Select storage worker...</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="au-probe-node">Worker for Path Probe (optional)</label>
-            <select id="au-probe-node">
-              <option value="">Master Host (Local)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="au-keep-backups">Keep Last N Snapshots</label>
-            <input id="au-keep-backups" type="number" min="1" max="100" value="7" />
-          </div>
-          <div class="field">
-            <label for="au-min-disk-mb">Min Free Disk Space (MB)</label>
-            <input id="au-min-disk-mb" type="number" min="32" max="102400" value="256" />
-          </div>
-          <div class="field">
-            <label for="au-max-app-mb">Max App Data Per Backup (MB)</label>
-            <input id="au-max-app-mb" type="number" min="1" max="16384" value="256" />
-          </div>
-        </div>
-
-        <div class="row" style="margin-bottom:8px;">
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-backup-appdata" type="checkbox" checked style="width:auto; padding:0;" /> Include persistent app data volumes (<code class="mono">docker-data</code> / service configs)
-          </label>
-        </div>
-
-        <div class="row" style="margin-bottom:10px;">
-          <button id="btn-au-probe-master" class="small" onclick="probeAuBackupPath('master')">Test Master Path &amp; Free Space</button>
-          <button id="btn-au-probe-worker" class="small" onclick="probeAuBackupPath('worker')">Test Worker Path &amp; Free Space</button>
-        </div>
-        <div id="au-probe-feedback" class="check-item" style="display:none; margin-bottom:10px;" aria-live="polite"></div>
-
-        <div class="row" style="margin-bottom:10px;">
-          <button id="btn-au-save" class="primary small" onclick="saveAutoUpdateConfig()">Save Auto-Update &amp; Backup Settings</button>
-          <button id="btn-au-snapshot" class="small" onclick="createProfileSnapshotNow()">Create Profile Snapshot Now</button>
-          <button id="btn-au-dryrun" class="small" onclick="runAutoUpdateUi(true)">Check / Dry-Run Update</button>
-          <button id="btn-au-run" class="small" onclick="runAutoUpdateUi(false)">Run Canary Update Now</button>
-          <button id="btn-au-rollback" class="small danger" onclick="rollbackAutoUpdateUi()">Rollback Previous Version</button>
-          <span id="au-unsaved-pill" class="pill warn" style="display:none">Unsaved edits</span>
-        </div>
-
-        <div id="au-run-output" class="check-item" style="display:none; margin-bottom:10px;" aria-live="polite"></div>
-        <div id="au-alerts-box" style="margin-bottom:10px;"></div>
-
-        <h3 style="margin:10px 0 6px;">Recorded Profile Vault Snapshots</h3>
-        <div id="au-snapshots-table" class="hint">Unlock with Master token to inspect Auto-Update status and Profile Backup Vault snapshots.</div>
-      </div>
-
-      <div id="ops-alerts-card" class="card" style="margin-top:14px;">
-        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <div>
-            <h2 style="margin:0;">5. 24/7 Push Alerts, Dead-Man&#39;s Switch &amp; Cluster-as-Code Stack</h2>
-            <p class="hint" style="margin:2px 0 0;">Zero-dependency notifications (<code class="mono">ntfy</code>, Telegram, Discord, HMAC webhook) for node offline, battery swell-risk, thermal pause, USB watchdog, and canary updates — plus secret-free <code class="mono">cluster-stack.json</code> export &amp; diff.</p>
-          </div>
-          <div class="row" style="margin:0;">
-            <span id="ops-alerts-pill" class="pill neutral">ALERTS: OFF</span>
-            <button class="small" onclick="loadAlertsSection()">Refresh Alerts</button>
-          </div>
-        </div>
-
-        <div id="ops-alerts-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
-          <div><strong>Mutating Alerts, Node Cordon/Drain &amp; Stack Apply Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to modify alert channels, send test alerts, cordon/drain nodes, or apply cluster stacks from the Web UI. Read-only status, history, and stack export/plan previews remain available.</div>
-        </div>
-
-        <div id="ops-alerts-chips" class="chips" style="margin-bottom:10px;"></div>
-
-        <h3 style="margin:8px 0 6px;">Push Channels &amp; Dead-Man&#39;s Switch (Secrets Redacted)</h3>
-        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
-          <div class="field">
-            <label for="al-enabled">Alerting Engine</label>
-            <select id="al-enabled">
-              <option value="false">OFF — Disabled (Default)</option>
-              <option value="true">ON — Async Push Alerts Active</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="al-severity">Minimum Severity</label>
-            <select id="al-severity">
-              <option value="info">info (all events + recoveries)</option>
-              <option value="warning">warning (default)</option>
-              <option value="critical">critical only</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="al-cooldown">Per-Event Cooldown (sec)</label>
-            <input id="al-cooldown" type="number" min="0" max="86400" value="300" />
-          </div>
-          <div class="field">
-            <label for="al-ntfy-url">ntfy Topic URL (remote HTTPS or local <code class="mono">ntfy-alerts</code>)</label>
-            <input id="al-ntfy-url" type="url" placeholder="https://ntfy.sh/my-cluster" />
-          </div>
-          <div class="field">
-            <label for="al-ntfy-token">ntfy Bearer Token (optional)</label>
-            <input id="al-ntfy-token" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
-          </div>
-          <div class="field">
-            <label for="al-tg-token">Telegram Bot Token (optional)</label>
-            <input id="al-tg-token" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
-          </div>
-          <div class="field">
-            <label for="al-tg-chat">Telegram Chat ID</label>
-            <input id="al-tg-chat" type="text" placeholder="e.g. -1001234567890" />
-          </div>
-          <div class="field">
-            <label for="al-discord-url">Discord Webhook URL (optional)</label>
-            <input id="al-discord-url" type="url" placeholder="https://discord.com/api/webhooks/..." />
-          </div>
-          <div class="field">
-            <label for="al-webhook-url">Generic JSON Webhook URL (optional)</label>
-            <input id="al-webhook-url" type="url" placeholder="https://hooks.example.com/phonecluster" />
-          </div>
-          <div class="field">
-            <label for="al-webhook-secret">Webhook HMAC-SHA256 Secret (optional)</label>
-            <input id="al-webhook-secret" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
-          </div>
-          <div class="field">
-            <label for="al-deadman-url">Dead-Man&#39;s Switch Ping URL (Healthchecks / Uptime Kuma)</label>
-            <input id="al-deadman-url" type="url" placeholder="https://hc-ping.com/..." />
-          </div>
-          <div class="field">
-            <label for="al-deadman-interval">Dead-Man&#39;s Interval (sec)</label>
-            <input id="al-deadman-interval" type="number" min="30" max="86400" value="300" />
-          </div>
-        </div>
-
-        <div class="row" style="margin-bottom:10px;">
-          <button id="btn-al-save" class="primary small" onclick="saveAlertsConfig()">Save Alerts Policy</button>
-          <button id="btn-al-test" class="small" onclick="sendTestAlertUi()">Send Test Alert</button>
-          <span id="al-unsaved-pill" class="pill warn" style="display:none">Unsaved edits</span>
-        </div>
-
-        <h3 style="margin:10px 0 6px;">Recent Alert Delivery History</h3>
-        <div id="al-history-table" class="hint" style="margin-bottom:12px;">Unlock with Master token to inspect alerting status and delivery history.</div>
-
-        <h3 style="margin:10px 0 6px;">Declarative Cluster-as-Code (<code class="mono">pc stack</code> — Secret-Free)</h3>
-        <div class="row" style="margin-bottom:8px;">
-          <button id="btn-stack-export" class="small" onclick="exportClusterStackUi()">Export Stack JSON</button>
-          <button id="btn-stack-plan" class="small" onclick="planClusterStackUi()">Preview Plan Diff</button>
-          <button id="btn-stack-copy" class="small" onclick="copyEl('ops-stack-preview')">Copy</button>
-          <button id="btn-stack-dl" class="small" onclick="downloadClusterStackUi()">Download cluster-stack.json</button>
-        </div>
-        <pre id="ops-stack-preview" class="code" style="display:none; max-height:240px;"></pre>
-      </div>
-
-      <div id="ops-tls-storage-card" class="card" style="margin-top:14px;">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">6. Local HTTPS Ingress CA, TLS Rotation &amp; MicroSD Wear Guard</h2>
-          <div class="row" style="margin:0;">
-            <span id="ops-ca-pill" class="pill neutral">CA: checking...</span>
-            <button class="small" onclick="loadHardeningSuiteSection()">Refresh</button>
-          </div>
-        </div>
-        <div id="ops-hardening-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
-          <div><strong>Mutating CA &amp; TLS Rotation Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to initialize the Local Cluster CA, toggle route TLS, or rotate worker TLS certificates from the Web UI. Read-only CA trust info, Caddyfile export, storage wear audit, and image digest checks remain available.</div>
-        </div>
-        <div id="ops-hardening-chips" class="chips" style="margin-bottom:10px;"></div>
-        <div class="form-grid" style="margin-bottom:10px;">
-          <div class="field">
-            <label for="ops-ca-sans">Extra Local CA SANs (comma-separated DNS or IPs)</label>
-            <input id="ops-ca-sans" type="text" placeholder="e.g. lab.local, 192.168.1.200" />
-          </div>
-          <div class="field">
-            <label for="ops-tls-rot-node">Worker TLS Rotation Target</label>
-            <input id="ops-tls-rot-node" type="text" placeholder="Leave blank for --all pinned workers" />
-          </div>
-        </div>
-        <div class="row" style="margin-bottom:10px;">
-          <button id="btn-ca-init" class="primary small" onclick="initLocalCaUi(false)">Init / Renew Local CA</button>
-          <button id="btn-ca-caddy" class="small" onclick="exportCaddyfileUi()">Preview Caddyfile</button>
-          <button id="btn-tls-rot-dry" class="small" onclick="rotateWorkerTlsUi(true)">Dry-Run TLS Rotate</button>
-          <button id="btn-tls-rot-run" class="small" onclick="rotateWorkerTlsUi(false)">Rotate Worker TLS</button>
-        </div>
-        <pre id="ops-hardening-preview" class="code" style="display:none; max-height:240px;"></pre>
-      </div>
-
-      <div id="ops-wave1-card" class="card" style="margin-top:14px;">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">7. Live Cluster Logs, Power Telemetry &amp; Phone-Native Guards</h2>
-          <div class="row" style="margin:0;">
-            <span id="ops-power-pill" class="pill neutral">Power: --</span>
-            <span id="ops-ups-pill" class="pill neutral">UPS: standby</span>
-            <button class="small" onclick="loadWave1OpsSection()">Refresh</button>
-          </div>
-        </div>
-        <div id="ops-wave1-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
-          <div><strong>Phone-Native Power/UPS Controls Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to modify UPS blackout shedding, charge-loop hysteresis, or WAN failover settings. Read-only power telemetry and live log streaming remain available.</div>
-        </div>
-        <div id="ops-wave1-chips" class="chips" style="margin-bottom:10px;"></div>
-        <div class="form-grid" style="margin-bottom:10px;">
-          <div class="field">
-            <label for="ops-log-node">Log Filter: Node ID (optional)</label>
-            <input id="ops-log-node" type="text" placeholder="All nodes" />
-          </div>
-          <div class="field">
-            <label for="ops-log-app">Log Filter: App or Stack (optional)</label>
-            <input id="ops-log-app" type="text" placeholder="All apps" />
-          </div>
-          <div class="field">
-            <label for="ops-log-level">Minimum Log Level</label>
-            <select id="ops-log-level">
-              <option value="">All levels</option>
-              <option value="info">info+</option>
-              <option value="warn">warn+</option>
-              <option value="error">error</option>
-            </select>
-          </div>
-        </div>
-        <div class="row" style="margin-bottom:10px;">
-          <button id="btn-logs-recent" class="small" onclick="loadRecentClusterLogs()">Fetch Recent Logs</button>
-          <button id="btn-logs-stream" class="primary small" onclick="toggleClusterLogStream()">Start Live Stream</button>
-          <button id="btn-ups-toggle" class="small" onclick="toggleUpsGuardUi()">Toggle UPS Guard</button>
-          <button id="btn-charge-loop-toggle" class="small" onclick="toggleChargeLoopUi()">Toggle Charge-Loop</button>
-          <button id="btn-wan-failover-toggle" class="small" onclick="toggleWanFailoverUi()">Toggle WAN Failover</button>
-        </div>
-        <pre id="ops-live-logs-box" class="code" style="max-height:240px; min-height:60px;">Click "Fetch Recent Logs" or "Start Live Stream" to view merged cluster logs.</pre>
-      </div>
-
-      <div id="ops-wave2-card" class="card" style="margin-top:14px;">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">8. Encrypted Secrets, Cluster Cron, Standby &amp; Friendly HTTPS Hostnames</h2>
-          <div class="row" style="margin:0;">
-            <span id="ops-w2-https-pill" class="pill neutral">HTTPS Hostnames: --</span>
-            <button class="small" onclick="loadWave2ResilienceSection()">Refresh</button>
-          </div>
-        </div>
-        <div id="ops-wave2-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
-          <div><strong>Hostname Routing &amp; Built-In Cron Triggers Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to register HTTPS hostnames or trigger/pause built-in maintenance jobs. Arbitrary shell cron jobs and secret plaintext values are strictly CLI-only.</div>
-        </div>
-        <div id="ops-wave2-chips" class="chips" style="margin-bottom:10px;"></div>
-        <div class="form-grid" style="margin-bottom:10px;">
-          <div class="field">
-            <label for="ops-w2-hostname">Friendly Hostname (e.g. grafana.home.arpa)</label>
-            <input id="ops-w2-hostname" type="text" placeholder="app.home.arpa" />
-          </div>
-          <div class="field">
-            <label for="ops-w2-app">App Name</label>
-            <input id="ops-w2-app" type="text" placeholder="e.g. grafana" />
-          </div>
-          <div class="field">
-            <label for="ops-w2-target-host">Target Node IP</label>
-            <input id="ops-w2-target-host" type="text" placeholder="e.g. 10.77.1.2" />
-          </div>
-          <div class="field">
-            <label for="ops-w2-target-port">Target Port</label>
-            <input id="ops-w2-target-port" type="number" min="1" max="65535" placeholder="3002" />
-          </div>
-        </div>
-        <div class="row" style="margin-bottom:10px;">
-          <label class="row" style="gap:6px; margin:0; font-size:0.9rem;">
-            <input id="ops-w2-req-login" type="checkbox" />
-            <span>Require Cluster Login (Forward-Auth, browser UIs only)</span>
-          </label>
-          <button id="btn-w2-host-reg" class="primary small" onclick="registerHostnameRouteUi()">Register HTTPS Hostname</button>
-          <button id="btn-w2-dns-preview" class="small" onclick="previewDnsRewritesUi()">Preview AdGuard DNS Rewrites</button>
-        </div>
-        <pre id="ops-wave2-preview" class="code" style="display:none; max-height:220px;"></pre>
       </div>
     </section>
 
@@ -2019,8 +1990,8 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
         </div>
 
         <h3 style="margin:10px 0 6px;">Per-Phone Control &amp; Data Plane Health</h3>
-        <p class="hint" style="margin-top:0;">Tip: Edit any phone's <strong>USB Control Host</strong> &amp; <strong>Wi-Fi Data Host</strong> in Tab 1 → <em>Tier / Pool</em>, or run <code class="mono">pc transport set-node &lt;id&gt; --usb-host 10.77.1.2 --wifi-host 192.168.1.201</code>.</p>
-        <div id="tr-nodes-table" class="hint" style="margin-bottom:10px;">Unlock with Master token to inspect Dual-Plane transport status.</div>
+        <p class="hint" style="margin-top:0;">Tip: Edit any phone's <strong>USB Control Host</strong> &amp; <strong>Wi-Fi Data Host</strong> in Health → <em>Tier / Pool</em> on the phone's card, or run <code class="mono">pc transport set-node &lt;id&gt; --usb-host 10.77.1.2 --wifi-host 192.168.1.201</code>.</p>
+        <div id="tr-nodes-table" class="hint" style="margin-bottom:10px;">Log in (top of the page) to inspect Dual-Plane transport status.</div>
 
         <h3 style="margin:10px 0 6px;">Failover &amp; Auto-Recovery Event Log</h3>
         <div id="tr-events-table" class="hint">No failover or recovery transitions recorded yet.</div>
@@ -2039,13 +2010,13 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
         </div>
 
         <div id="usbh-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
-          <div><strong>Mutating USB Watchdog Controls Locked (HTTP 403):</strong> Start the dashboard with <code class="mono">pc dashboard --require-auth</code> to modify USB freeze watchdog settings or trigger manual recovery checks from the Web UI. Read-only link telemetry and policy previews remain available.</div>
+          <div><strong>Mutating USB Watchdog Controls Locked (HTTP 403):</strong> Turn on dashboard login (<code class="mono">pc dashboard-login on</code>, or Settings → Dashboard login) to modify USB freeze watchdog settings or trigger manual recovery checks from the Web UI. Read-only link telemetry and policy previews remain available.</div>
         </div>
 
         <div id="usbh-status-chips" class="chips" style="margin-bottom:10px;"></div>
 
         <h3 style="margin:8px 0 6px;">Enrolled USB Nodes — Mode, Serial, Driver &amp; Cable Telemetry</h3>
-        <div id="usbh-nodes-table" class="hint" style="margin-bottom:12px;">Unlock with Master token to inspect USB link health and hardening posture.</div>
+        <div id="usbh-nodes-table" class="hint" style="margin-bottom:12px;">Log in (top of the page) to inspect USB link health and hardening posture.</div>
 
         <h3 style="margin:10px 0 6px;">Opt-In Socket-Isolated USB Freeze Watchdog (<code class="mono">SO_PEERCRED</code>, zero <code class="mono">sudo</code>)</h3>
         <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); align-items:end;">
@@ -2109,124 +2080,338 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
       </div>
     </section>
 
-    <!-- TAB 7: UNIFIED APPS, SERVICE SUPERVISOR, CUSTOM IMPORT & MASTER INGRESS -->
-    <section id="panel-apps" class="panel" role="tabpanel" aria-labelledby="tab-apps">
-      <div class="card">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">1. Unified App &amp; Stack Catalog (Smart Placement Across All Tiers)</h2>
-          <button class="small primary" onclick="loadAppsTab()">Refresh Apps &amp; Ingress</button>
-        </div>
-        <p class="hint" style="margin-top:0;">Deploy 1-click apps &amp; multi-service stacks across <strong>Tier 3 Ubuntu Touch Snap Docker</strong>, <strong>Tier 2 Debian 13 Chroot</strong>, and <strong>Tier 1 Termux</strong>. Smart placement checks available RAM (minus reserved apps), live thermal headroom, and preferred tier automatically.</p>
-        <div class="form-grid" style="margin-bottom:10px;">
-          <div class="field">
-            <label for="app-deploy-node">Target Phone (optional override)</label>
-            <select id="app-deploy-node">
-              <option value="">⚡ Auto-Place (Smart RAM/Thermal/Tier)</option>
-            </select>
+    <!-- ADVANCED: phones, pairing, USB hub, alerts, TLS, power, secrets -->
+    <section id="panel-setup" class="panel" role="tabpanel" aria-labelledby="tab-setup">
+      <div class="card" style="margin-bottom:14px;">
+        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div>
+            <h2 style="margin:0;">How do you want to connect your phones?</h2>
+            <p class="hint" style="margin:2px 0 0;">Pick <strong>Wireless (Wi-Fi / LAN)</strong> for phones on your router, or <strong>USB 3.0 Hub (Zero Wi-Fi)</strong> to connect 2–6 phones through one powered USB 3.0 hub.</p>
           </div>
-          <div class="field">
-            <label for="app-deploy-env">Env Overrides (optional, comma-separated <code class="mono">KEY=VAL</code>)</label>
-            <input id="app-deploy-env" placeholder="EULA=TRUE, MEMORY=2G" />
-          </div>
-          <div class="field" style="justify-content:flex-end;">
-            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:6px; margin-top:20px;">
-              <input id="app-deploy-expose" type="checkbox" checked style="width:auto; padding:0;" /> Auto-expose ports on Master Ingress
-            </label>
-          </div>
-        </div>
-        <div class="filter-bar" style="margin-bottom:8px;">
-          <label class="sr-only" for="apps-catalog-search">Search app catalog</label>
-          <input id="apps-catalog-search" type="search" placeholder="Search apps, stacks, toolchains, tags (vhdl, printfarm, canbus, fea)..." aria-label="Search app catalog" oninput="onAppCatalogFilterChange()" />
-          <span id="apps-catalog-count" class="hint mono" style="margin:0;" aria-live="polite"></span>
-        </div>
-        <div id="apps-category-pills" class="chips" style="margin-bottom:10px;" role="group" aria-label="Filter apps by category">
-          <button type="button" class="small primary" data-cat="all" aria-pressed="true" onclick="setAppCategory('all')">All</button>
-          <button type="button" class="small" data-cat="embedded" aria-pressed="false" onclick="setAppCategory('embedded')">Computer Eng / Embedded</button>
-          <button type="button" class="small" data-cat="printfarm" aria-pressed="false" onclick="setAppCategory('printfarm')">Print Farm &amp; AI</button>
-          <button type="button" class="small" data-cat="mechatronics" aria-pressed="false" onclick="setAppCategory('mechatronics')">Mechatronics</button>
-          <button type="button" class="small" data-cat="materials" aria-pressed="false" onclick="setAppCategory('materials')">Materials</button>
-          <button type="button" class="small" data-cat="electrical" aria-pressed="false" onclick="setAppCategory('electrical')">Electrical</button>
-          <button type="button" class="small" data-cat="ai" aria-pressed="false" onclick="setAppCategory('ai')">Local AI</button>
-          <button type="button" class="small" data-cat="it" aria-pressed="false" onclick="setAppCategory('it')">IT &amp; DevOps</button>
-          <button type="button" class="small" data-cat="homelab" aria-pressed="false" onclick="setAppCategory('homelab')">Homelab</button>
-          <button type="button" class="small" data-cat="gaming" aria-pressed="false" onclick="setAppCategory('gaming')">Gaming</button>
-          <button type="button" class="small" data-cat="compute" aria-pressed="false" onclick="setAppCategory('compute')">Compute</button>
-          <button type="button" class="small" data-cat="custom" aria-pressed="false" onclick="setAppCategory('custom')">Custom</button>
-        </div>
-        <div id="apps-catalog-grid" class="nodes-grid"></div>
-      </div>
-
-      <div class="card">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">2. Deployed Supervised Services &amp; Rolling Logs</h2>
           <div class="row" style="margin:0;">
-            <button class="small" onclick="openAutoUpdateVaultTab()">Backup Vault &amp; Auto-Update →</button>
-            <button class="small" onclick="loadDeployedServices()">Refresh Services</button>
+            <button id="btn-setup-mode-wifi" class="primary" aria-pressed="true" onclick="setSetupConnectionMode('wifi')">📶 Wireless (Wi-Fi / LAN)</button>
+            <button id="btn-setup-mode-usb" aria-pressed="false" onclick="setSetupConnectionMode('usb')">🔌 USB 3.0 Hub (Zero Wi-Fi)</button>
           </div>
-        </div>
-        <p class="hint" style="margin-top:0;">Supervised daemons auto-restart with exponential backoff, persist across reboots, and auto-pause heavy (<code class="mono">thermal_pausable</code>) workloads when a phone exceeds its thermal pause limit.</p>
-        <div id="apps-deployed-table" class="hint" style="margin-bottom:10px;">Unlock with Master token to inspect and manage supervised services.</div>
-        <div id="app-logs-box" style="display:none; margin-top:10px;">
-          <div class="row" style="justify-content:space-between; margin-bottom:4px;">
-            <strong id="app-logs-title">Service Logs</strong>
-            <div class="row" style="margin:0;">
-              <button class="small" onclick="copyEl('app-logs-viewer')">Copy Logs</button>
-              <button class="small ghost" onclick="closeAppLogs()">Close</button>
-            </div>
-          </div>
-          <pre id="app-logs-viewer" class="code" style="max-height:280px;"></pre>
         </div>
       </div>
 
       <div class="col-grid">
-        <div id="app-import-card" class="card">
-          <h2>3. Import Custom App Profile (2-Step Security Review)</h2>
-          <p class="hint" style="margin-top:0;">Upload or paste a custom app/stack JSON manifest (max <strong>64 KB</strong>). Step 1 audits Snap-path confinement, blocks <code class="mono">--privileged</code> / <code class="mono">docker.sock</code>, and lists every shell command &amp; port before saving into <code class="mono">apps/custom/</code>.</p>
-          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-            <label class="small" style="cursor:pointer; border:1px solid var(--border); border-radius:6px; padding:4px 9px;">
-              Load .json File <input id="app-import-file" type="file" accept=".json" style="display:none" onchange="loadCustomProfileFile(this)" />
-            </label>
-            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-              <input id="app-import-overwrite" type="checkbox" style="width:auto; padding:0;" /> Allow overwriting existing custom profile
-            </label>
+        <div id="setup-wireless-card" class="card">
+          <h2>Wireless pairing — one-tap PIN (recommended)</h2>
+          <p class="hint">Cluster is completely silent to strangers on Wi-Fi until you open a temporary 2-minute pairing window.</p>
+          <div class="chips" style="margin-bottom:12px;">
+            <span class="pill ok">✓ 2048-bit DH Encrypted</span>
+            <span class="pill ok">✓ Unique Per-Phone Token</span>
+            <span class="pill neutral">5-Attempt Lockout</span>
+            <span class="pill neutral">Auto-Closes</span>
           </div>
-          <label for="app-import-json" class="sr-only">Custom app profile JSON</label>
-          <textarea id="app-import-json" style="min-height:130px;" oninput="onCustomProfileJsonInput()" placeholder='{"name": "my-service", "type": "app", "description": "Custom HTTP service", "preferred_tiers": [3, 2, 1], "min_ram_mb": 256, "ports": [{"internal": 8000, "expose": 8000, "proto": "tcp"}], "adapters": {"tier1_termux": {"start_cmd": "python3 -m http.server 8000"}}}'></textarea>
-          <div class="row" style="margin-top:8px;">
-            <button id="btn-review-import" class="small primary" onclick="reviewCustomProfile()">Step 1: Security Review</button>
-            <button id="btn-confirm-import" class="small" onclick="confirmImportProfile()" disabled>Step 2: Confirm &amp; Save Profile</button>
+          <div class="row">
+            <label for="pair-slots" class="sr-only">How many phones to pair</label>
+            <select id="pair-slots" aria-label="How many phones to pair">
+              <option value="1" selected>Pair 1 Phone (Single-Use)</option>
+              <option value="2">Pair up to 2 Phones</option>
+              <option value="3">Pair up to 3 Phones</option>
+            </select>
+            <button id="btn-pair-open" class="primary" onclick="openPairingWindow()">Open Pairing Window (2 min)</button>
+            <button id="btn-pair-close" class="small danger" onclick="closePairingWindow()" style="display:none">Close Window Now</button>
           </div>
-          <div id="app-import-review-box" class="check-item" style="display:none; margin-top:8px;"></div>
-        </div>
+          <div id="pair-active-box" class="check-item" style="display:none; border-color:var(--ok);">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <div>
+                <div class="stat-label">Type this 6-Digit Code on the New Phone (<code class="mono">pc join</code>)</div>
+                <div id="pair-pin" class="mono" style="font-size:2rem; font-weight:800; letter-spacing:0.12em; color:var(--ok); margin:4px 0;">--- ---</div>
+                <div class="hint">Master Fingerprint: <strong id="pair-fp" class="mono">-</strong> · Attempts left: <strong id="pair-att">5</strong> · Slots left: <strong id="pair-rem">1</strong></div>
+              </div>
+              <div class="row" style="margin:0;">
+                <button id="btn-pair-copy" class="small" onclick="copyPairPin()">Copy PIN</button>
+                <span id="pair-timer" class="pill warn mono" style="font-size:0.95rem;">120s</span>
+              </div>
+            </div>
+          </div>
 
-        <div id="ingress-card" class="card">
-          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-            <h2 style="margin:0;">4. Master Dynamic TCP &amp; UDP Ingress Router</h2>
-            <button class="small" onclick="loadIngressRoutes()">Refresh Routes</button>
+          <h3 style="margin-top:16px;">One-Line Termux Phone Installer</h3>
+          <div class="row" style="margin-bottom:4px;">
+            <span class="hint" style="margin:0;">Run in Termux on your new phone (auto-finds Master when pairing is open):</span>
+            <button class="small" onclick="copyEl('install-snippet')">Copy</button>
           </div>
-          <p class="hint" style="margin-top:0;">Expose apps running on private USB <code class="mono">/30</code> subnets or Dual-Plane nodes via <code class="mono">&lt;Master-IP&gt;:&lt;port&gt;</code> — zero manual <code class="mono">iptables</code>/<code class="mono">socat</code>. SSRF-locked to registered cluster nodes with FD/session caps.</p>
-          <div class="form-grid" style="margin-bottom:8px;">
-            <div class="field"><label for="ing-listen-port">Master Port</label><input id="ing-listen-port" type="number" min="1" max="65535" placeholder="25565" /></div>
+          <pre id="install-snippet" class="code">curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash</pre>
+
+          <h3 style="margin-top:16px;">Add Phone Manually (Tailscale / Static IP)</h3>
+          <div class="form-grid">
+            <div class="field"><label for="add-host">IP or Tailscale IP</label><input id="add-host" placeholder="192.168.1.204" /></div>
+            <div class="field"><label for="add-user">SSH User</label><input id="add-user" placeholder="u0_a250" /></div>
+            <div class="field"><label for="add-ssh-port">SSH Port</label><input id="add-ssh-port" type="number" value="8022" /></div>
+            <div class="field"><label for="add-conc">Max Parallel Jobs</label><input id="add-conc" type="number" min="1" max="8" value="2" /></div>
             <div class="field">
-              <label for="ing-proto">Protocol</label>
-              <select id="ing-proto">
-                <option value="tcp">TCP</option>
-                <option value="udp">UDP</option>
+              <label for="add-tier">Tier / Role</label>
+              <select id="add-tier">
+                <option value="0" selected>Auto-Detect</option>
+                <option value="1">Tier 1 · Termux Compute</option>
+                <option value="2">Tier 2 · Debian 13 Services</option>
+                <option value="3">Tier 3 · Docker (Ubuntu Touch / Linux)</option>
               </select>
             </div>
-            <div class="field">
-              <label for="ing-target-node">Cluster Node</label>
-              <select id="ing-target-node"></select>
-            </div>
-            <div class="field"><label for="ing-target-port">Node App Port</label><input id="ing-target-port" type="number" min="1" max="65535" placeholder="25565" /></div>
-            <div class="field"><label for="ing-max-conn">Max Conn / Sessions</label><input id="ing-max-conn" type="number" min="1" max="2048" value="128" /></div>
-            <div class="field"><label for="ing-app-name">Label (optional)</label><input id="ing-app-name" placeholder="minecraft-paper" /></div>
+            <div class="field"><label for="add-pool">Pool Name</label><input id="add-pool" value="auto" placeholder="auto / compute / services / docker" /></div>
+          </div>
+          <p class="hint">New phones start <strong>not pinned</strong>: the Master refuses to send them commands until their TLS certificate is pinned. After adding one, run <code class="mono">pc sync --node-id &lt;id&gt;</code> on the Master (pins it over SSH and provisions its token), then click Reload Config. Pairing over Wi-Fi above pins it automatically.</p>
+          <div class="row">
+            <button class="small primary" onclick="addManualNode()">+ Add Phone Manually</button>
+            <button class="small" onclick="scanLan()">Scan Opt-In Workers</button>
+          </div>
+          <div id="add-node-next" aria-live="polite" class="hint" style="display:none;"></div>
+          <div id="discover-list" aria-live="polite" class="hint"></div>
+        </div>
+
+        <div id="setup-usb-card" class="card" style="display:none;">
+          <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
+            <h2 style="margin:0;">USB 3.0 hub setup (no Wi-Fi)</h2>
+            <span id="setup-usb-wd-badge" class="pill neutral">Watchdog: OFF</span>
+          </div>
+          <p class="hint" style="margin-top:0;">Plug 2–6 phones into a <strong>powered USB 3.0 hub</strong> attached to your Master Host. Phones talk to Master <em>and to each other</em> over USB with Wi-Fi OFF.</p>
+          <div class="chips" style="margin-bottom:10px;">
+            <span class="pill ok">✓ Zero Wi-Fi Needed</span>
+            <span class="pill ok">✓ Phone-to-Phone Peer Mesh</span>
+            <span class="pill neutral">Auto-Detects Termux &amp; Ubuntu Touch</span>
           </div>
           <div class="row" style="margin-bottom:10px;">
-            <button id="btn-expose-ingress" class="small primary" onclick="exposeIngressPort()">+ Expose Port on Master</button>
+            <button class="small primary" onclick="loadUsbHub()">Scan USB Hub</button>
+            <button class="small primary" onclick="applyUsbHubSetup('adb')">⚡ Apply ADB Hub &amp; Save</button>
+            <button class="small" onclick="applyUsbHubSetup('rndis')">🌐 Save RNDIS /30 Phones</button>
+            <button class="small" onclick="verifyUsbHubUi()">✓ Verify Hub &amp; Peer Links</button>
+            <button id="btn-usb-wd-toggle" class="small" onclick="toggleUsbWatchdog()">Enable Auto-Heal Watchdog</button>
           </div>
-          <div id="ingress-routes-table" class="hint">Unlock with Master token to manage Master Ingress routes.</div>
+          <div id="setup-usb-status" class="check-item" style="margin-bottom:10px;">Click <strong>Scan USB Hub</strong> to detect attached ADB devices and USB-Ethernet gadgets...</div>
+          <div id="setup-usb-verify-out" class="check-item" style="display:none; margin-bottom:10px;"></div>
+          <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+            <strong>USB Hub Host &amp; Phone Commands</strong>
+            <button class="small" onclick="copyEl('setup-usb-cmds')">Copy</button>
+          </div>
+          <pre id="setup-usb-cmds" class="code">pc wizard --transport usb
+pc usb-hub scan --probe-devices
+pc usb-hub setup --mode adb --auto-detect --write-config
+pc usb-hub verify</pre>
         </div>
+
+      </div>
+
+      <div id="ops-alerts-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div>
+            <h2 style="margin:0;">Push alerts, dead-man&#39;s switch &amp; cluster-as-code</h2>
+            <p class="hint" style="margin:2px 0 0;">Zero-dependency notifications (<code class="mono">ntfy</code>, Telegram, Discord, HMAC webhook) for node offline, battery swell-risk, thermal pause, USB watchdog, and canary updates — plus secret-free <code class="mono">cluster-stack.json</code> export &amp; diff.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <span id="ops-alerts-pill" class="pill neutral">ALERTS: OFF</span>
+            <button class="small" onclick="loadAlertsSection()">Refresh Alerts</button>
+          </div>
+        </div>
+
+        <div id="ops-alerts-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Mutating Alerts, Node Cordon/Drain &amp; Stack Apply Locked (HTTP 403):</strong> Turn on dashboard login (<code class="mono">pc dashboard-login on</code>, or Settings → Dashboard login) to modify alert channels, send test alerts, cordon/drain nodes, or apply cluster stacks from the Web UI. Read-only status, history, and stack export/plan previews remain available.</div>
+        </div>
+
+        <div id="ops-alerts-chips" class="chips" style="margin-bottom:10px;"></div>
+
+        <h3 style="margin:8px 0 6px;">Push Channels &amp; Dead-Man&#39;s Switch (Secrets Redacted)</h3>
+        <div class="form-grid" style="margin-bottom:8px; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); align-items:end;">
+          <div class="field">
+            <label for="al-enabled">Alerting Engine</label>
+            <select id="al-enabled">
+              <option value="false">OFF — Disabled (Default)</option>
+              <option value="true">ON — Async Push Alerts Active</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="al-severity">Minimum Severity</label>
+            <select id="al-severity">
+              <option value="info">info (all events + recoveries)</option>
+              <option value="warning">warning (default)</option>
+              <option value="critical">critical only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="al-cooldown">Per-Event Cooldown (sec)</label>
+            <input id="al-cooldown" type="number" min="0" max="86400" value="300" />
+          </div>
+          <div class="field">
+            <label for="al-ntfy-url">ntfy Topic URL (remote HTTPS or local <code class="mono">ntfy-alerts</code>)</label>
+            <input id="al-ntfy-url" type="url" placeholder="https://ntfy.sh/my-cluster" />
+          </div>
+          <div class="field">
+            <label for="al-ntfy-token">ntfy Bearer Token (optional)</label>
+            <input id="al-ntfy-token" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
+          </div>
+          <div class="field">
+            <label for="al-tg-token">Telegram Bot Token (optional)</label>
+            <input id="al-tg-token" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
+          </div>
+          <div class="field">
+            <label for="al-tg-chat">Telegram Chat ID</label>
+            <input id="al-tg-chat" type="text" placeholder="e.g. -1001234567890" />
+          </div>
+          <div class="field">
+            <label for="al-discord-url">Discord Webhook URL (optional)</label>
+            <input id="al-discord-url" type="url" placeholder="https://discord.com/api/webhooks/..." />
+          </div>
+          <div class="field">
+            <label for="al-webhook-url">Generic JSON Webhook URL (optional)</label>
+            <input id="al-webhook-url" type="url" placeholder="https://hooks.example.com/phonecluster" />
+          </div>
+          <div class="field">
+            <label for="al-webhook-secret">Webhook HMAC-SHA256 Secret (optional)</label>
+            <input id="al-webhook-secret" type="password" autocomplete="off" placeholder="Leave blank to keep existing" />
+          </div>
+          <div class="field">
+            <label for="al-deadman-url">Dead-Man&#39;s Switch Ping URL (Healthchecks / Uptime Kuma)</label>
+            <input id="al-deadman-url" type="url" placeholder="https://hc-ping.com/..." />
+          </div>
+          <div class="field">
+            <label for="al-deadman-interval">Dead-Man&#39;s Interval (sec)</label>
+            <input id="al-deadman-interval" type="number" min="30" max="86400" value="300" />
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-al-save" class="primary small" onclick="saveAlertsConfig()">Save Alerts Policy</button>
+          <button id="btn-al-test" class="small" onclick="sendTestAlertUi()">Send Test Alert</button>
+          <span id="al-unsaved-pill" class="pill warn" style="display:none">Unsaved edits</span>
+        </div>
+
+        <h3 style="margin:10px 0 6px;">Recent Alert Delivery History</h3>
+        <div id="al-history-table" class="hint" style="margin-bottom:12px;">Log in (top of the page) to inspect alerting status and delivery history.</div>
+
+        <h3 style="margin:10px 0 6px;">Declarative Cluster-as-Code (<code class="mono">pc stack</code> — Secret-Free)</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <button id="btn-stack-export" class="small" onclick="exportClusterStackUi()">Export Stack JSON</button>
+          <button id="btn-stack-plan" class="small" onclick="planClusterStackUi()">Preview Plan Diff</button>
+          <button id="btn-stack-copy" class="small" onclick="copyEl('ops-stack-preview')">Copy</button>
+          <button id="btn-stack-dl" class="small" onclick="downloadClusterStackUi()">Download cluster-stack.json</button>
+        </div>
+        <pre id="ops-stack-preview" class="code" style="display:none; max-height:240px;"></pre>
+      </div>
+
+      <div id="ops-tls-storage-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Local HTTPS CA, TLS rotation &amp; microSD wear guard</h2>
+          <div class="row" style="margin:0;">
+            <span id="ops-ca-pill" class="pill neutral">CA: checking...</span>
+            <button class="small" onclick="loadHardeningSuiteSection()">Refresh</button>
+          </div>
+        </div>
+        <div id="ops-hardening-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Mutating CA &amp; TLS Rotation Locked (HTTP 403):</strong> Turn on dashboard login (<code class="mono">pc dashboard-login on</code>, or Settings → Dashboard login) to initialize the Local Cluster CA, toggle route TLS, or rotate worker TLS certificates from the Web UI. Read-only CA trust info, Caddyfile export, storage wear audit, and image digest checks remain available.</div>
+        </div>
+        <div id="ops-hardening-chips" class="chips" style="margin-bottom:10px;"></div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="ops-ca-sans">Extra Local CA SANs (comma-separated DNS or IPs)</label>
+            <input id="ops-ca-sans" type="text" placeholder="e.g. lab.local, 192.168.1.200" />
+          </div>
+          <div class="field">
+            <label for="ops-tls-rot-node">Worker TLS Rotation Target</label>
+            <input id="ops-tls-rot-node" type="text" placeholder="Leave blank for --all pinned workers" />
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-ca-init" class="primary small" onclick="initLocalCaUi(false)">Init / Renew Local CA</button>
+          <button id="btn-ca-caddy" class="small" onclick="exportCaddyfileUi()">Preview Caddyfile</button>
+          <button id="btn-tls-rot-dry" class="small" onclick="rotateWorkerTlsUi(true)">Dry-Run TLS Rotate</button>
+          <button id="btn-tls-rot-run" class="small" onclick="rotateWorkerTlsUi(false)">Rotate Worker TLS</button>
+        </div>
+        <pre id="ops-hardening-preview" class="code" style="display:none; max-height:240px;"></pre>
+      </div>
+
+      <div id="ops-wave1-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Power, UPS &amp; Phone-Native Guards</h2>
+          <div class="row" style="margin:0;">
+            <span id="ops-power-pill" class="pill neutral">Power: --</span>
+            <span id="ops-ups-pill" class="pill neutral">UPS: standby</span>
+            <button class="small" onclick="loadWave1OpsSection()">Refresh</button>
+          </div>
+        </div>
+        <div id="ops-wave1-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Phone-Native Power/UPS Controls Locked (HTTP 403):</strong> Turn on dashboard login (<code class="mono">pc dashboard-login on</code>, or Settings → Dashboard login) to modify UPS blackout shedding, charge-loop hysteresis, or WAN failover settings. Read-only power telemetry and live log streaming remain available.</div>
+        </div>
+        <div id="ops-wave1-chips" class="chips" style="margin-bottom:10px;"></div>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-ups-toggle" class="small" onclick="toggleUpsGuardUi()">Toggle UPS Guard</button>
+          <button id="btn-charge-loop-toggle" class="small" onclick="toggleChargeLoopUi()">Toggle Charge-Loop</button>
+          <button id="btn-wan-failover-toggle" class="small" onclick="toggleWanFailoverUi()">Toggle WAN Failover</button>
+        </div>
+      </div>
+
+      <div id="ops-wave2-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Encrypted secrets, cluster cron, standby &amp; HTTPS hostnames</h2>
+          <div class="row" style="margin:0;">
+            <span id="ops-w2-https-pill" class="pill neutral">HTTPS Hostnames: --</span>
+            <button class="small" onclick="loadWave2ResilienceSection()">Refresh</button>
+          </div>
+        </div>
+        <div id="ops-wave2-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Hostname Routing &amp; Built-In Cron Triggers Locked (HTTP 403):</strong> Turn on dashboard login (<code class="mono">pc dashboard-login on</code>, or Settings → Dashboard login) to register HTTPS hostnames or trigger/pause built-in maintenance jobs. Arbitrary shell cron jobs and secret plaintext values are strictly CLI-only.</div>
+        </div>
+        <div id="ops-wave2-chips" class="chips" style="margin-bottom:10px;"></div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="ops-w2-hostname">Friendly Hostname (e.g. grafana.home.arpa)</label>
+            <input id="ops-w2-hostname" type="text" placeholder="app.home.arpa" />
+          </div>
+          <div class="field">
+            <label for="ops-w2-app">App Name</label>
+            <input id="ops-w2-app" type="text" placeholder="e.g. grafana" />
+          </div>
+          <div class="field">
+            <label for="ops-w2-target-host">Target Node IP</label>
+            <input id="ops-w2-target-host" type="text" placeholder="e.g. 10.77.1.2" />
+          </div>
+          <div class="field">
+            <label for="ops-w2-target-port">Target Port</label>
+            <input id="ops-w2-target-port" type="number" min="1" max="65535" placeholder="3002" />
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <label class="row" style="gap:6px; margin:0; font-size:0.9rem;">
+            <input id="ops-w2-req-login" type="checkbox" />
+            <span>Require Cluster Login (Forward-Auth, browser UIs only)</span>
+          </label>
+          <button id="btn-w2-host-reg" class="primary small" onclick="registerHostnameRouteUi()">Register HTTPS Hostname</button>
+          <button id="btn-w2-dns-preview" class="small" onclick="previewDnsRewritesUi()">Preview AdGuard DNS Rewrites</button>
+        </div>
+        <pre id="ops-wave2-preview" class="code" style="display:none; max-height:220px;"></pre>
+      </div>
+    </section>
+
+    <!-- ADVANCED: Master ingress ports -->
+    <section id="panel-ingress" class="panel" role="tabpanel" aria-labelledby="tab-ingress">
+      <div id="ingress-card" class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Master ports (TCP &amp; UDP ingress)</h2>
+          <button class="small" onclick="loadIngressRoutes()">Refresh Routes</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Expose apps running on private USB <code class="mono">/30</code> subnets or Dual-Plane nodes via <code class="mono">&lt;Master-IP&gt;:&lt;port&gt;</code> — zero manual <code class="mono">iptables</code>/<code class="mono">socat</code>. SSRF-locked to registered cluster nodes with FD/session caps.</p>
+        <div class="form-grid" style="margin-bottom:8px;">
+          <div class="field"><label for="ing-listen-port">Master Port</label><input id="ing-listen-port" type="number" min="1" max="65535" placeholder="25565" /></div>
+          <div class="field">
+            <label for="ing-proto">Protocol</label>
+            <select id="ing-proto">
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ing-target-node">Cluster Node</label>
+            <select id="ing-target-node"></select>
+          </div>
+          <div class="field"><label for="ing-target-port">Node App Port</label><input id="ing-target-port" type="number" min="1" max="65535" placeholder="25565" /></div>
+          <div class="field"><label for="ing-max-conn">Max Conn / Sessions</label><input id="ing-max-conn" type="number" min="1" max="2048" value="128" /></div>
+          <div class="field"><label for="ing-app-name">Label (optional)</label><input id="ing-app-name" placeholder="minecraft-paper" /></div>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btn-expose-ingress" class="small primary" onclick="exposeIngressPort()">+ Expose Port on Master</button>
+        </div>
+        <div id="ingress-routes-table" class="hint">Log in (top of the page) to manage Master Ingress routes.</div>
       </div>
     </section>
   </main>
@@ -2258,7 +2443,10 @@ const inFlightActions = new Set();
 const MAX_UPLOAD_BYTES = 1024 * 1024;
 const MAX_TERM_DOM_ENTRIES = 150;
 const MAX_TERM_TRANSCRIPT_ENTRIES = 300;
-const DEFAULT_TOKEN_PLACEHOLDER = 'Paste token (run `pc token` on Master) to unlock Terminal & Controls';
+const DEFAULT_TOKEN_PLACEHOLDER = 'Paste the token from: pc dashboard-login show';
+const MAIN_TABS = ['overview', 'apps', 'deploy', 'logs', 'settings'];
+const ADVANCED_TABS = ['terminal', 'jobs', 'workloads', 'network', 'setup', 'ingress'];
+let loginStatus = null;
 
 function hasOwn(obj, key) {
   return Boolean(obj && Object.prototype.hasOwnProperty.call(obj, key));
@@ -2652,13 +2840,96 @@ function updateAuthBadge() {
   const inp = document.getElementById('auth-token');
   const rem = document.getElementById('remember-token');
   if (rem) rem.checked = Boolean(localStorage.getItem('pc_token'));
+  const bar = document.getElementById('auth-bar');
+  const lockBtn = document.getElementById('btn-auth-lock');
   if (getToken()) {
     if (pill) { pill.textContent = '✓ Unlocked'; pill.className = 'pill ok'; }
     if (inp) { inp.value = ''; inp.placeholder = 'Unlocked — paste a new token to replace, or click Lock'; }
+    if (bar) bar.hidden = true;
+    if (lockBtn) lockBtn.hidden = false;
   } else {
-    if (pill) { pill.textContent = 'Read-Only Mode'; pill.className = 'pill neutral'; }
+    if (pill) { pill.textContent = 'Read-only'; pill.className = 'pill neutral'; }
     if (inp) { inp.value = ''; inp.placeholder = DEFAULT_TOKEN_PLACEHOLDER; }
+    if (bar) bar.hidden = false;
+    if (lockBtn) lockBtn.hidden = true;
   }
+}
+
+function renderLoginStatus() {
+  const chip = document.getElementById('login-chip');
+  const pill = document.getElementById('login-status-pill');
+  const text = document.getElementById('login-status-text');
+  const forced = document.getElementById('login-forced-note');
+  const btnOn = document.getElementById('btn-login-on');
+  const btnOff = document.getElementById('btn-login-off');
+  if (!loginStatus) {
+    if (chip) { chip.textContent = 'Login: unknown'; chip.className = 'pill neutral login-chip'; }
+    return;
+  }
+  const on = Boolean(loginStatus.login_required);
+  if (chip) {
+    chip.textContent = on ? '🔒 Login on' : '⚠ Login off';
+    chip.className = 'pill ' + (on ? 'ok' : 'warn') + ' login-chip';
+    chip.title = on
+      ? 'Dashboard login is ON: every page needs the token. Click for details.'
+      : 'Dashboard login is OFF: anyone on your network can view status. Click to see how to turn it on.';
+  }
+  if (pill) { pill.textContent = on ? 'ON' : 'OFF'; pill.className = 'pill ' + (on ? 'ok' : 'warn'); }
+  if (text) {
+    text.textContent = on
+      ? 'Login is ON. Every page and API call needs the dashboard token.'
+      : 'Login is OFF. Anyone on your network can view cluster status (changes still need the token). Turn it on below or run: pc dashboard-login on';
+  }
+  if (forced) forced.hidden = !loginStatus.forced_by_flag;
+  if (btnOn) btnOn.disabled = on;
+  if (btnOff) btnOff.disabled = !on || Boolean(loginStatus.forced_by_flag);
+}
+
+async function loadLoginStatus() {
+  try {
+    const r = await apiFetch('/api/auth/status', { timeoutMs: 8000 });
+    const d = await readJsonSafe(r);
+    if (r.ok && d && typeof d.login_required === 'boolean') loginStatus = d;
+  } catch (_e) {
+    // Keep the last known state; the chip says "unknown" until the first answer.
+  }
+  renderLoginStatus();
+}
+
+function openLoginSettings() {
+  selectTab('settings');
+  const card = document.getElementById('login-card');
+  if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function setDashboardLogin(enable) {
+  if (!getToken()) {
+    showToast('Log in first (paste the token at the top of the page).', 'warn');
+    return;
+  }
+  if (!enable && !confirmAction('Turn dashboard login OFF? Anyone on your network will be able to view cluster status.')) return;
+  await withBusyAction('login-toggle', enable ? 'btn-login-on' : 'btn-login-off', 'Saving...', async () => {
+    const data = await authPost('/api/network/hardening', { dashboard_require_auth: Boolean(enable) });
+    if (!data || data.error) {
+      showToast('Could not change login: ' + ((data && data.error) || 'unknown error'), 'bad');
+      return;
+    }
+    showToast(enable ? 'Dashboard login is now ON.' : 'Dashboard login is now OFF.', enable ? 'ok' : 'warn');
+  });
+  await loadLoginStatus();  // after the busy helper restores the buttons, so ON/OFF disables the right one
+}
+
+function toggleAdvancedTabs(force) {
+  const box = document.getElementById('tabs-advanced');
+  const btn = document.getElementById('btn-advanced-toggle');
+  if (!box) return;
+  const open = typeof force === 'boolean' ? force : box.hidden;
+  box.hidden = !open;
+  if (btn) {
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.textContent = open ? 'Advanced tools ▴' : 'Advanced tools ▾';
+  }
+  try { localStorage.setItem('pc_advanced_open', open ? '1' : '0'); } catch (_e) { /* private mode */ }
 }
 
 function scrubSensitiveDom(scrubFleet) {
@@ -2680,7 +2951,7 @@ function scrubSensitiveDom(scrubFleet) {
   const termScr = document.getElementById('term-screen');
   if (termScr) {
     termScr.innerHTML = '<div class="term-entry"><span class="term-cmd-line">PhoneCluster Unified Terminal</span>'
-      + '<div class="hint" style="color:var(--term-muted);">Session cleared on lock. Paste your auth_token above to unlock Terminal &amp; Controls.</div></div>';
+      + '<div class="hint" style="color:var(--term-muted);">Session cleared on lock. Paste the dashboard token above to log in again.</div></div>';
   }
 
   lastMapData = null;
@@ -2713,15 +2984,15 @@ function scrubSensitiveDom(scrubFleet) {
   lastGwEvents = [];
   lastNetAudit = null;
   const gwTbl = document.getElementById('gw-events-table');
-  if (gwTbl) gwTbl.innerHTML = '<p class="hint">Unlock with your Master token to inspect Network Guard traffic logs.</p>';
+  if (gwTbl) gwTbl.innerHTML = '<p class="hint">Log in (top of the page) to inspect Network Guard traffic logs.</p>';
   const netTbl = document.getElementById('net-nodes-table');
-  if (netTbl) netTbl.innerHTML = '<p class="hint">Unlock with your Master token to view cluster network posture.</p>';
+  if (netTbl) netTbl.innerHTML = '<p class="hint">Log in (top of the page) to view cluster network posture.</p>';
   const netChk = document.getElementById('net-checks-list');
-  if (netChk) netChk.innerHTML = '<p class="hint">Unlock with your Master token to view hardening checks.</p>';
+  if (netChk) netChk.innerHTML = '<p class="hint">Log in (top of the page) to view hardening checks.</p>';
   const gwIso = document.getElementById('gw-isolation-box');
   if (gwIso) gwIso.innerHTML = '';
   const appDep = document.getElementById('apps-deployed-table');
-  if (appDep) appDep.innerHTML = '<p class="hint">Unlock with your Master token to manage supervised services.</p>';
+  if (appDep) appDep.innerHTML = '<p class="hint">Log in (top of the page) to manage supervised services.</p>';
   appCatalogCache = [];
   pendingCustomProfileObj = null;
   const appGrid = document.getElementById('apps-catalog-grid');
@@ -2737,11 +3008,11 @@ function scrubSensitiveDom(scrubFleet) {
   const appLogsB = document.getElementById('app-logs-box');
   if (appLogsB) appLogsB.style.display = 'none';
   const ingTbl = document.getElementById('ingress-routes-table');
-  if (ingTbl) ingTbl.innerHTML = '<p class="hint">Unlock with your Master token to manage Master Ingress routes.</p>';
+  if (ingTbl) ingTbl.innerHTML = '<p class="hint">Log in (top of the page) to manage Master Ingress routes.</p>';
   const thTbl = document.getElementById('thermal-nodes-table');
-  if (thTbl) thTbl.innerHTML = '<p class="hint">Unlock with your Master token to configure per-phone thermal limits.</p>';
+  if (thTbl) thTbl.innerHTML = '<p class="hint">Log in (top of the page) to configure per-phone thermal limits.</p>';
   const auSnaps = document.getElementById('au-snapshots-table');
-  if (auSnaps) auSnaps.innerHTML = '<p class="hint">Unlock with Master token to inspect Auto-Update status and Profile Backup Vault snapshots.</p>';
+  if (auSnaps) auSnaps.innerHTML = '<p class="hint">Log in (top of the page) to inspect Auto-Update status and Profile Backup Vault snapshots.</p>';
   const auAlerts = document.getElementById('au-alerts-box');
   if (auAlerts) auAlerts.innerHTML = '';
   const auRunOut = document.getElementById('au-run-output');
@@ -2749,7 +3020,7 @@ function scrubSensitiveDom(scrubFleet) {
   const auProbe = document.getElementById('au-probe-feedback');
   if (auProbe) { auProbe.innerHTML = ''; auProbe.style.display = 'none'; }
   const usbhNodes = document.getElementById('usbh-nodes-table');
-  if (usbhNodes) { usbhNodes.replaceChildren(); usbhNodes.textContent = 'Unlock with Master token to inspect USB link health and hardening posture.'; }
+  if (usbhNodes) { usbhNodes.replaceChildren(); usbhNodes.textContent = 'Log in (top of the page) to inspect USB link health and hardening posture.'; }
   const usbhEvents = document.getElementById('usbh-events-table');
   if (usbhEvents) { usbhEvents.replaceChildren(); usbhEvents.textContent = 'No USB freeze watchdog events recorded yet.'; }
   const usbhPrevWrap = document.getElementById('usbh-preview-wrap');
@@ -2761,7 +3032,7 @@ function scrubSensitiveDom(scrubFleet) {
     if (alInp) alInp.value = '';
   }
   const alHist = document.getElementById('al-history-table');
-  if (alHist) { alHist.replaceChildren(); alHist.textContent = 'Unlock with Master token to inspect alerting status and delivery history.'; }
+  if (alHist) { alHist.replaceChildren(); alHist.textContent = 'Log in (top of the page) to inspect alerting status and delivery history.'; }
   const alChips = document.getElementById('ops-alerts-chips');
   if (alChips) alChips.replaceChildren();
   lastExportedStack = null;
@@ -2771,7 +3042,7 @@ function scrubSensitiveDom(scrubFleet) {
   closeNodeTierEditor();
   lastDoctorChecks = [];
   const docBox = document.getElementById('doctor-list');
-  if (docBox) docBox.innerHTML = '<p class="hint">Unlock with your Master token, then click "Run Doctor Now".</p>';
+  if (docBox) docBox.innerHTML = '<p class="hint">Log in (top of the page), then click "Run Doctor Now".</p>';
   const docBar = document.getElementById('doctor-toolbar');
   if (docBar) docBar.style.display = 'none';
   const docChips = document.getElementById('doctor-summary-chips');
@@ -2814,11 +3085,11 @@ function handleAuthFailure(status, retryAfterSec) {
   scrubSensitiveDom(true);
   updateAuthBadge();
   if (pill) {
-    pill.textContent = hadToken ? '✕ Token Rejected' : '🔒 Auth Required';
+    pill.textContent = hadToken ? '✕ Token rejected' : '🔒 Locked';
     pill.className = hadToken ? 'pill bad' : 'pill warn';
   }
   const lu = document.getElementById('last-updated');
-  if (lu) lu.textContent = 'Dashboard locked — paste auth_token above and click Unlock (auto-refresh paused).';
+  if (lu) lu.textContent = 'Login required — paste the dashboard token at the top and press Unlock (auto-refresh paused).';
 }
 
 async function verifyAndSaveToken() {
@@ -2827,7 +3098,7 @@ async function verifyAndSaveToken() {
     const raw = inp ? inp.value.trim() : '';
     const candidate = raw || getToken();
     if (!candidate) {
-      showToast('Paste your auth_token first (run `pc token` on the Master phone).', 'warn');
+      showToast('Paste the dashboard token first (run `pc dashboard-login show` on the Master).', 'warn');
       return;
     }
     try {
@@ -2842,7 +3113,7 @@ async function verifyAndSaveToken() {
       }
       if (!r.ok) {
         const body = await readJsonSafe(r);
-        showToast((body && body.error) ? body.error : 'Invalid auth_token — check config/cluster.json or run `pc token`.', 'bad');
+        showToast((body && body.error) ? body.error : 'That token was rejected. Print the right one with `pc dashboard-login show` on the Master.', 'bad');
         return;
       }
       if (document.getElementById('remember-token').checked) {
@@ -3060,7 +3331,7 @@ function initPreferences() {
     });
   }
 
-  // Global keyboard shortcuts (1-6 tabs, / search or terminal, r refresh, Esc close, ? help)
+  // Global keyboard shortcuts (1-5 main sections, / search or terminal, r refresh, Esc close, ? help)
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       const modal = document.getElementById('shortcuts-modal');
@@ -3073,7 +3344,7 @@ function initPreferences() {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
-    const tabMap = { '1': 'overview', '2': 'terminal', '3': 'jobs', '4': 'workloads', '5': 'network', '6': 'setup', '7': 'apps' };
+    const tabMap = { '1': 'overview', '2': 'apps', '3': 'deploy', '4': 'logs', '5': 'settings' };
     if (hasOwn(tabMap, e.key)) {
       e.preventDefault();
       selectTab(tabMap[e.key]);
@@ -3104,19 +3375,35 @@ function initPreferences() {
 }
 
 function selectTab(name) {
-  const tabs = ['overview', 'terminal', 'jobs', 'workloads', 'network', 'setup', 'apps'];
+  const tabs = MAIN_TABS.concat(ADVANCED_TABS);
+  if (!tabs.includes(name)) name = 'overview';
   for (const t of tabs) {
     const btn = document.getElementById('tab-' + t);
     const panel = document.getElementById('panel-' + t);
     const active = t === name;
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    btn.tabIndex = active ? 0 : -1;
-    panel.classList.toggle('active', active);
+    if (btn) {
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.tabIndex = active ? 0 : -1;
+    }
+    if (panel) panel.classList.toggle('active', active);
   }
+  if (ADVANCED_TABS.includes(name)) toggleAdvancedTabs(true);
+  try { sessionStorage.setItem('pc_tab', name); } catch (_e) { /* private mode */ }
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') loadNetworkCenter();
-  if (name === 'apps') loadAppsTab();
+  if (name === 'apps') loadDeployedServices();
+  if (name === 'deploy') loadAppCatalog();
+  if (name === 'logs') loadLogsTab();
+  if (name === 'ingress') loadIngressRoutes();
+  if (name === 'settings') {
+    loadLoginStatus();
+    if (getToken()) {
+      loadSafetySettings();
+      loadThermalControls();
+      loadAutoUpdateSection();
+    }
+  }
   if (name === 'setup') {
     const savedMode = localStorage.getItem('pc_setup_mode');
     if (!savedMode && lastLive && Array.isArray(lastLive.summary && lastLive.summary.nodes)) {
@@ -3124,9 +3411,6 @@ function selectTab(name) {
       if (hasUsb) setSetupConnectionMode('usb', { skipSave: true });
     }
     if (getToken()) {
-      loadSafetySettings();
-      loadThermalControls();
-      loadAutoUpdateSection();
       loadAlertsSection();
       loadHardeningSuiteSection();
       loadWave1OpsSection();
@@ -3139,7 +3423,7 @@ function selectTab(name) {
 }
 
 document.querySelector('nav.tabs').addEventListener('keydown', e => {
-  const btns = Array.from(document.querySelectorAll('nav.tabs button[role="tab"]'));
+  const btns = Array.from(document.querySelectorAll('nav.tabs button[role="tab"]')).filter(b => !b.closest('[hidden]'));
   const idx = btns.indexOf(document.activeElement);
   if (idx === -1) return;
   const destinations = {
@@ -3288,7 +3572,7 @@ async function refreshLive(opts) {
       const grid = document.getElementById('nodes-grid');
       const lockMsg = r.status === 429
         ? 'Auth rate-limited — wait for the cooldown before retrying.'
-        : 'Dashboard locked — paste auth_token above and click Unlock.';
+        : 'Login required — paste the dashboard token at the top and press Unlock.';
       if (grid) grid.innerHTML = '<div class="card"><p class="hint">' + esc(lockMsg) + '</p></div>';
       const tasks = document.getElementById('tasks-board-wrap');
       if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
@@ -3320,7 +3604,7 @@ async function refreshLive(opts) {
     const resTemp = safety.resume_temp_c ?? 37;
     const batHigh = safety.battery_high_pct ?? 60;
 
-    document.getElementById('cluster-title').textContent = (d.cluster_name || 'PhoneCluster') + ' — Shared btop';
+    document.getElementById('cluster-title').textContent = d.cluster_name || 'PhoneCluster';
     document.getElementById('last-updated').textContent = 'Sampled ' + new Date((d.timestamp || Date.now() / 1000) * 1000).toLocaleTimeString() + ' · ' + (d.nodes_online ?? 0) + '/' + (d.nodes_total ?? nodesArr.length) + ' phones connected';
 
     // Hero KPIs + Sparklines
@@ -3437,7 +3721,7 @@ async function refreshLive(opts) {
       }
     }
 
-    // Keep Tab 7 Apps target node & Ingress target node dropdowns synced with fleet
+    // Keep the Deploy target node & Ingress target node dropdowns synced with fleet
     const appNodeSel = document.getElementById('app-deploy-node');
     if (appNodeSel && appNodeSel.dataset.sig !== termSig && document.activeElement !== appNodeSel) {
       const prevA = appNodeSel.value || '';
@@ -3495,7 +3779,7 @@ async function refreshLive(opts) {
     const banner = document.getElementById('battery-banner');
     if (batWarnings.length) {
       document.getElementById('battery-banner-text').textContent = batWarnings.join('; ')
-        + '. Avoid leaving Li-Po batteries pinned at 100% 24/7 (configure a smart-plug webhook in Tab 6 or use rooted ACC).';
+        + '. Avoid leaving Li-Po batteries pinned at 100% 24/7 (configure a smart-plug webhook in Settings → Heat & battery safety, or use rooted ACC).';
       banner.classList.remove('hidden');
     } else {
       banner.classList.add('hidden');
@@ -4831,7 +5115,7 @@ async function loadWorkloads() {
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
-        document.getElementById('wl-distcc').textContent = '# Dashboard locked — paste auth_token above and click Unlock.';
+        document.getElementById('wl-distcc').textContent = '# Login required — paste the dashboard token at the top and press Unlock.';
         return;
       }
       if (!r.ok) {
@@ -5158,7 +5442,7 @@ async function pollPairingStatus() {
 async function scanLan() {
   const box = document.getElementById('discover-list');
   if (!getToken()) {
-    box.innerHTML = '<p class="hint">Unlock with your Master token in the top bar to scan Wi-Fi for opt-in workers.</p>';
+    box.innerHTML = '<p class="hint">Log in (top of the page) to scan Wi-Fi for opt-in workers.</p>';
     return;
   }
   await withBusyAction('scan-lan', null, '', async () => {
@@ -5168,7 +5452,7 @@ async function scanLan() {
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
-        box.innerHTML = '<p class="hint">Dashboard locked — paste auth_token above and click Unlock.</p>';
+        box.innerHTML = '<p class="hint">Login required — paste the dashboard token at the top and press Unlock.</p>';
         return;
       }
       if (!r.ok) {
@@ -5339,7 +5623,7 @@ async function loadThermalControls() {
   const tbl = document.getElementById('thermal-nodes-table');
   if (!tbl) return;
   if (!getToken()) {
-    tbl.innerHTML = '<p class="hint">Unlock with Master token to configure per-phone thermal limits.</p>';
+    tbl.innerHTML = '<p class="hint">Log in (top of the page) to configure per-phone thermal limits.</p>';
     return;
   }
   try {
@@ -5473,7 +5757,7 @@ function copyDoctorReport() {
 async function runDoctorUi() {
   const box = document.getElementById('doctor-list');
   if (!getToken()) {
-    box.innerHTML = '<p class="hint">Unlock with your Master token in the top bar to run Cluster Doctor diagnostics.</p>';
+    box.innerHTML = '<p class="hint">Log in (top of the page) to run Cluster Doctor diagnostics.</p>';
     return;
   }
   await withBusyAction('run-doctor', 'btn-run-doctor', 'Running Doctor...', async () => {
@@ -5483,7 +5767,7 @@ async function runDoctorUi() {
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
-        box.innerHTML = '<p class="hint">Dashboard locked — paste auth_token above and click Unlock.</p>';
+        box.innerHTML = '<p class="hint">Login required — paste the dashboard token at the top and press Unlock.</p>';
         return;
       }
       if (!r.ok) {
@@ -5558,8 +5842,8 @@ async function loadNetworkAudit() {
   const cb = document.getElementById('net-checks-list');
   const hero = document.getElementById('net-hero-chips');
   if (!getToken()) {
-    const lockHtml = '<p class="hint">Unlock with your Master token in the top bar to view cluster network posture, open ports, and hardening guides.</p>';
-    if (hero) hero.innerHTML = '<span class="pill warn">🔒 Unlock with Master token to inspect Network Audit</span>';
+    const lockHtml = '<p class="hint">Log in (top of the page) to view cluster network posture, open ports, and hardening guides.</p>';
+    if (hero) hero.innerHTML = '<span class="pill warn">🔒 Log in (top of the page) to inspect Network Audit</span>';
     if (nb) nb.innerHTML = lockHtml;
     if (cb) cb.innerHTML = lockHtml;
     return;
@@ -5569,7 +5853,7 @@ async function loadNetworkAudit() {
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
-      const msg = '<p class="hint">Dashboard locked — paste auth_token above and click Unlock.</p>';
+      const msg = '<p class="hint">Login required — paste the dashboard token at the top and press Unlock.</p>';
       if (nb) nb.innerHTML = msg;
       if (cb) cb.innerHTML = msg;
       return;
@@ -5670,7 +5954,7 @@ async function loadNetworkAudit() {
     if (tlsStatusEl) {
       const notPinned = nodes.filter(x => x && x.transport !== 'tls').map(x => String(x.id));
       tlsStatusEl.textContent = notPinned.length
-        ? ('Pin every phone first, including the Master’s own. Not pinned yet: ' + notPinned.join(', ') + ' (TLS button on each card in Tab 1, or pc sync).')
+        ? ('Pin every phone first, including the Master’s own. Not pinned yet: ' + notPinned.join(', ') + ' (TLS button on each phone card in Health, or pc sync).')
         : (nodes.length ? 'Every phone is pinned, so workers can refuse plain HTTP.' : '');
     }
 
@@ -5750,7 +6034,7 @@ async function loadUsbHub(opts) {
   const setupCmdEl = document.getElementById('setup-usb-cmds');
   if (!box && !setupBox) return;
   if (!getToken()) {
-    const msg = 'Unlock with Master token to scan local USB hub devices.';
+    const msg = 'Log in (top of the page) to scan local USB hub devices.';
     if (box) box.textContent = msg;
     if (setupBox) setupBox.textContent = msg;
     return;
@@ -5760,7 +6044,7 @@ async function loadUsbHub(opts) {
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
-      const msg = 'Unlock with Master token to scan local USB hub devices.';
+      const msg = 'Log in (top of the page) to scan local USB hub devices.';
       if (box) box.textContent = msg;
       if (setupBox) setupBox.textContent = msg;
       return;
@@ -6022,7 +6306,7 @@ async function loadTransportStatus() {
   const ntbl = document.getElementById('tr-nodes-table');
   if (!ntbl) return;
   if (!getToken()) {
-    ntbl.innerHTML = '<p class="hint">Unlock with your Master token to manage Dual-Plane transport &amp; failover.</p>';
+    ntbl.innerHTML = '<p class="hint">Log in (top of the page) to manage Dual-Plane transport &amp; failover.</p>';
     return;
   }
   try {
@@ -6233,7 +6517,7 @@ function copyGatewayLog() {
 async function loadGatewayStatus() {
   const tbl = document.getElementById('gw-events-table');
   if (!getToken()) {
-    if (tbl) tbl.innerHTML = '<p class="hint">Unlock with your Master token in the top bar to view Network Guard status and live traffic logs.</p>';
+    if (tbl) tbl.innerHTML = '<p class="hint">Log in (top of the page) to view Network Guard status and live traffic logs.</p>';
     return;
   }
   try {
@@ -6241,7 +6525,7 @@ async function loadGatewayStatus() {
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
-      if (tbl) tbl.innerHTML = '<p class="hint">Dashboard locked — paste auth_token above and click Unlock.</p>';
+      if (tbl) tbl.innerHTML = '<p class="hint">Login required — paste the dashboard token at the top and press Unlock.</p>';
       return;
     }
     if (!r.ok) {
@@ -6445,11 +6729,11 @@ function parseEnvOverridesInput(raw) {
 async function loadAppsTab() {
   if (!getToken()) {
     const cg = document.getElementById('apps-catalog-grid');
-    if (cg) cg.innerHTML = '<div class="card"><p class="hint">Unlock with your Master token to browse &amp; deploy apps.</p></div>';
+    if (cg) cg.innerHTML = '<div class="card"><p class="hint">Log in (top of the page) to browse &amp; deploy apps.</p></div>';
     const dt = document.getElementById('apps-deployed-table');
-    if (dt) dt.innerHTML = '<p class="hint">Unlock with your Master token to manage supervised services.</p>';
+    if (dt) dt.innerHTML = '<p class="hint">Log in (top of the page) to manage supervised services.</p>';
     const it = document.getElementById('ingress-routes-table');
-    if (it) it.innerHTML = '<p class="hint">Unlock with your Master token to manage Master Ingress routes.</p>';
+    if (it) it.innerHTML = '<p class="hint">Log in (top of the page) to manage Master Ingress routes.</p>';
     return;
   }
   await Promise.all([loadAppCatalog(), loadDeployedServices(), loadIngressRoutes()]);
@@ -6482,108 +6766,95 @@ function _mkPill(text, cls) {
   return sp;
 }
 
+function appKind(p) {
+  if (p.type === 'stack') return 'stack';
+  return p.mode === 'toolchain' ? 'toolchain' : 'app';
+}
+
 function renderAppCatalog() {
   const grid = document.getElementById('apps-catalog-grid');
   const cntEl = document.getElementById('apps-catalog-count');
   if (!grid) return;
   const q = (document.getElementById('apps-catalog-search')?.value || '').trim().toLowerCase();
+  const words = q.split(/\s+/).filter(Boolean);
+  const kindFilter = document.getElementById('apps-kind-filter')?.value || 'all';
   const filtered = appCatalogCache.filter(p => {
     if (activeAppCategory === 'custom') {
       if (p.source !== 'custom') return false;
     } else if (activeAppCategory !== 'all') {
       if ((p.category || 'it') !== activeAppCategory) return false;
     }
-    if (q) {
+    if (kindFilter !== 'all' && appKind(p) !== kindFilter) return false;
+    if (words.length) {
       const hay = [
         p.name, p.description, p.category, p.mode, p.hardware_notes,
         Array.isArray(p.tags) ? p.tags.join(' ') : '',
+        Array.isArray(p.services) ? p.services.map(s => s.app).join(' ') : '',
       ].join(' ').toLowerCase();
-      if (!hay.includes(q)) return false;
+      if (!words.every(w => hay.includes(w))) return false;
     }
     return true;
   });
-  if (cntEl) cntEl.textContent = filtered.length + ' / ' + appCatalogCache.length + ' profiles';
+  if (words.length) {
+    const nameScore = p => {
+      const n = String(p.name || '').toLowerCase();
+      return words.reduce((acc, w) => acc + (n === w ? -100 : (n.startsWith(w) ? -30 : (n.includes(w) ? -20 : 0))), 0);
+    };
+    filtered.sort((a, b) => nameScore(a) - nameScore(b) || String(a.name).localeCompare(String(b.name)));
+  }
+  if (cntEl) cntEl.textContent = filtered.length + ' / ' + appCatalogCache.length;
   grid.replaceChildren();
   if (!filtered.length) {
-    const empty = document.createElement('div');
-    empty.className = 'card';
     const ep = document.createElement('p');
     ep.className = 'hint';
     ep.textContent = 'No app, stack, or toolchain profiles match the current category/search filter.';
-    empty.appendChild(ep);
-    grid.appendChild(empty);
+    grid.appendChild(ep);
     return;
   }
   for (const p of filtered) {
-    const isStack = p.type === 'stack';
+    const kind = appKind(p);
     const isCustom = p.source === 'custom';
     const card = document.createElement('div');
-    card.className = 'node-card';
+    card.className = 'app-card' + (p.name === activeAppDetail ? ' selected' : '');
+    card.dataset.app = p.name || '';
 
     const head = document.createElement('div');
-    head.className = 'node-head';
+    head.className = 'app-card-head';
     const title = document.createElement('strong');
     title.textContent = p.name || '';
     head.appendChild(title);
-    const headBadges = document.createElement('span');
-    headBadges.style.display = 'inline-flex';
-    headBadges.style.gap = '4px';
-    if (p.mode === 'toolchain') headBadges.appendChild(_mkPill('Toolchain', 'accent'));
-    else if (isStack) headBadges.appendChild(_mkPill('Stack', 'accent'));
-    if (isCustom) headBadges.appendChild(_mkPill('Custom', 'ok'));
-    head.appendChild(headBadges);
+    const badges = document.createElement('span');
+    badges.style.display = 'inline-flex';
+    badges.style.gap = '4px';
+    if (kind !== 'app') badges.appendChild(_mkPill(kind === 'stack' ? 'Stack' : 'Toolchain', 'accent'));
+    if (isCustom) badges.appendChild(_mkPill('Custom', 'ok'));
+    head.appendChild(badges);
     card.appendChild(head);
 
     const desc = document.createElement('p');
-    desc.className = 'hint';
-    desc.style.margin = '4px 0 8px';
+    desc.className = 'desc';
     desc.textContent = p.description || '';
     card.appendChild(desc);
 
-    const chips = document.createElement('div');
-    chips.className = 'chips';
-    chips.style.marginBottom = '8px';
-    if (isStack) {
-      const svcsList = Array.isArray(p.services) ? p.services.map(s => s.app).join(' → ') : '';
-      chips.appendChild(_mkPill(svcsList, 'accent'));
+    const facts = document.createElement('div');
+    facts.className = 'facts mono';
+    if (kind === 'stack') {
+      facts.textContent = (Array.isArray(p.services) ? p.services.map(s => s.app).join(' → ') : '');
     } else {
-      for (const t of (p.preferred_tiers || [])) {
-        chips.appendChild(_mkPill('T' + t, 'neutral'));
-      }
-      chips.appendChild(_mkPill((p.min_ram_mb || 0) + ' MB min', 'neutral mono'));
-      if (p.thermal_pausable) chips.appendChild(_mkPill('Thermal Auto-Pause', 'warn'));
+      const tiers = (p.preferred_tiers || []).map(t => 'T' + t).join('/');
+      const ports = (Array.isArray(p.ports) ? p.ports : []).map(pt => String(pt.proto || 'tcp').toUpperCase() + ' ' + (pt.expose || pt.internal)).join(', ');
+      facts.textContent = [tiers, (p.min_ram_mb || 0) + ' MB', ports].filter(Boolean).join(' · ');
     }
-    if (Array.isArray(p.tags)) {
-      for (const tag of p.tags.slice(0, 5)) {
-        chips.appendChild(_mkPill('#' + tag, 'neutral'));
-      }
-    }
-    card.appendChild(chips);
-
-    if (!isStack && Array.isArray(p.ports) && p.ports.length) {
-      const pLine = document.createElement('div');
-      pLine.className = 'hint mono';
-      pLine.style.margin = '0 0 6px';
-      pLine.textContent = 'Ports: ' + p.ports.map(pt => String(pt.proto || 'tcp').toUpperCase() + ':' + (pt.expose || pt.internal)).join(', ');
-      card.appendChild(pLine);
-    }
-
-    if (p.hardware_notes) {
-      const hw = document.createElement('div');
-      hw.className = 'hint';
-      hw.style.margin = '0 0 8px';
-      hw.textContent = 'Hardware: ' + p.hardware_notes;
-      card.appendChild(hw);
-    }
+    card.appendChild(facts);
 
     const row = document.createElement('div');
     row.className = 'row';
-    row.style.margin = '0';
-    const depBtn = document.createElement('button');
-    depBtn.className = 'small primary';
-    depBtn.textContent = p.mode === 'toolchain' ? 'Install Toolchain' : (isStack ? 'Deploy Stack' : 'Deploy');
-    depBtn.addEventListener('click', () => deployCatalogApp(p.name, Boolean(p.opt_in), depBtn));
-    row.appendChild(depBtn);
+    row.style.margin = '2px 0 0';
+    const infoBtn = document.createElement('button');
+    infoBtn.className = 'small primary';
+    infoBtn.textContent = 'Details & deploy';
+    infoBtn.addEventListener('click', () => openAppDetail(p.name));
+    row.appendChild(infoBtn);
     if (isCustom) {
       const delBtn = document.createElement('button');
       delBtn.className = 'small danger';
@@ -6596,9 +6867,178 @@ function renderAppCatalog() {
   }
 }
 
+let activeAppDetail = '';
+let activeAppDetailOptIn = false;
+
+function _detailRow(dl, label, value) {
+  if (value === null || value === undefined || value === '') return;
+  const dt = document.createElement('dt');
+  dt.textContent = label;
+  const dd = document.createElement('dd');
+  if (value instanceof Node) dd.appendChild(value); else dd.textContent = String(value);
+  dl.appendChild(dt);
+  dl.appendChild(dd);
+}
+
+function renderAppDetail(info) {
+  const body = document.getElementById('app-detail-body');
+  if (!body) return;
+  body.className = '';
+  body.replaceChildren();
+  const p = appCatalogCache.find(x => x.name === info.name) || {};
+  if (info.description) {
+    const d = document.createElement('p');
+    d.style.margin = '0 0 4px';
+    d.textContent = info.description;
+    body.appendChild(d);
+  }
+  if (info.hardware_notes) {
+    const hw = document.createElement('p');
+    hw.className = 'hint';
+    hw.style.margin = '0 0 4px';
+    hw.textContent = 'Hardware: ' + p.hardware_notes;
+    if (!p.hardware_notes) hw.textContent = 'Hardware: ' + info.hardware_notes;
+    body.appendChild(hw);
+  }
+  const dl = document.createElement('dl');
+  _detailRow(dl, 'Type', info.kind + ' · ' + info.category_label);
+  if (info.kind === 'stack') {
+    const ul = document.createElement('ul');
+    ul.className = 'plain-list';
+    ul.style.margin = '0';
+    for (const m of (info.services || [])) {
+      const li = document.createElement('li');
+      const ports = (m.ports || []).map(pt => String(pt.proto || 'tcp').toUpperCase() + ' ' + pt.expose).join(', ');
+      li.textContent = m.app + (m.error ? (': ' + m.error) : ('  (' + ((m.tiers || []).map(t => 'T' + t).join('/') || '-') + (ports ? ', ' + ports : '') + ')'));
+      ul.appendChild(li);
+    }
+    _detailRow(dl, 'Services', ul);
+  } else {
+    _detailRow(dl, 'Runs on', (info.tiers || []).map(t => t.label + (t.preferred ? '' : ' (fallback)') + ': ' + t.detail).join('\n') || 'no tier adapters');
+    let needs = (info.min_ram_mb || 0) + ' MB RAM';
+    if (info.max_ram_mb) needs += ' (capped at ' + info.max_ram_mb + ' MB)';
+    if (info.max_cpus) needs += ', up to ' + info.max_cpus + ' CPU';
+    if (info.thermal_pausable) needs += '; pauses when the phone is too hot';
+    _detailRow(dl, 'Needs', needs);
+    _detailRow(dl, 'Ports', (info.ports || []).map(pt => String(pt.proto || 'tcp').toUpperCase() + ' ' + pt.expose + (pt.allow_from && pt.allow_from.length ? ' (only from ' + pt.allow_from.join(', ') + ')' : '')).join(', ') || 'none');
+  }
+  const creds = Array.isArray(info.credentials) ? info.credentials : [];
+  _detailRow(dl, 'Logins', creds.length
+    ? creds.map(c => c.kind === 'username' ? (c.env + '=' + c.value) : (c.env + ' (generated)')).join(', ') + ' — see Logs & logins after deploying'
+    : 'none generated');
+  if (Array.isArray(info.placement)) {
+    _detailRow(dl, 'Would run on', info.placement.map(pl => pl.error
+      ? (pl.app + ': cannot place (' + pl.error + ')')
+      : (pl.app + ' → ' + pl.node_id + ' (' + pl.adapter + ')')).join('\n') || 'no phones checked');
+  }
+  for (const dd of dl.querySelectorAll('dd')) dd.style.whiteSpace = 'pre-line';
+  body.appendChild(dl);
+  const h = document.createElement('strong');
+  h.textContent = 'What deploy will do';
+  body.appendChild(h);
+  const ol = document.createElement('ol');
+  for (const step of (info.steps || [])) {
+    const li = document.createElement('li');
+    li.textContent = step;
+    ol.appendChild(li);
+  }
+  body.appendChild(ol);
+}
+
+async function openAppDetail(name) {
+  const box = document.getElementById('app-detail');
+  const title = document.getElementById('app-detail-title');
+  const body = document.getElementById('app-detail-body');
+  const cli = document.getElementById('app-detail-cli');
+  const result = document.getElementById('app-detail-result');
+  const btn = document.getElementById('btn-app-detail-deploy');
+  if (!box || !body) return;
+  const p = appCatalogCache.find(x => x.name === name) || {};
+  activeAppDetail = String(name || '');
+  activeAppDetailOptIn = Boolean(p.opt_in);
+  if (title) title.textContent = activeAppDetail;
+  if (cli) cli.textContent = 'pc apps deploy ' + activeAppDetail;
+  if (btn) btn.textContent = appKind(p) === 'stack' ? 'Deploy stack' : (appKind(p) === 'toolchain' ? 'Install toolchain' : 'Deploy');
+  if (result) { result.style.display = 'none'; result.replaceChildren(); }
+  body.className = 'hint';
+  body.textContent = 'Checking ports, logins and which phone it would run on...';
+  box.hidden = false;
+  for (const c of document.querySelectorAll('#apps-catalog-grid .app-card')) c.classList.toggle('selected', c.dataset.app === activeAppDetail);
+  if (typeof box.scrollIntoView === 'function') box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  try {
+    const nodeSel = document.getElementById('app-deploy-node')?.value || '';
+    const r = await apiFetch('/api/apps/info?name=' + encodeURIComponent(activeAppDetail) + (nodeSel ? '&node_id=' + encodeURIComponent(nodeSel) : ''), { timeoutMs: 15000 });
+    if (r.status === 401 || r.status === 429) {
+      const b = await readJsonSafe(r);
+      handleAuthFailure(r.status, b && b.retry_after_sec);
+      return;
+    }
+    const d = await readJsonSafe(r);
+    if (!r.ok || !d || d.error) throw new Error((d && d.error) || ('HTTP ' + r.status));
+    if (d.name !== activeAppDetail) return;
+    renderAppDetail(d);
+  } catch (e) {
+    body.className = 'hint';
+    body.textContent = 'Could not load details: ' + (e && e.message ? e.message : String(e));
+  }
+}
+
+function closeAppDetail() {
+  const box = document.getElementById('app-detail');
+  if (box) box.hidden = true;
+  activeAppDetail = '';
+  for (const c of document.querySelectorAll('#apps-catalog-grid .app-card')) c.classList.remove('selected');
+}
+
+function deployFromDetail(btnEl) {
+  if (!activeAppDetail) return;
+  deployCatalogApp(activeAppDetail, activeAppDetailOptIn, btnEl);
+}
+
+function showDeployResult(data, name) {
+  const box = document.getElementById('app-detail-result');
+  if (!box) return;
+  const lines = [];
+  const hostOf = () => (location && location.hostname) ? location.hostname : '<master>';
+  const routes = entry => (Array.isArray(entry.ingress_routes) ? entry.ingress_routes : []).map(rt =>
+    'Open: ' + String(rt.proto || 'tcp').toUpperCase() + ' ' + hostOf() + ':' + rt.listen_port + ' → ' + rt.target_node + ':' + rt.target_port);
+  if (data.type === 'stack') {
+    const svcs = Array.isArray(data.services) ? data.services : [];
+    lines.push((data.ok ? 'Deployed' : 'Stopped') + ' stack ' + name + ': ' + svcs.filter(s => s && s.ok).length + '/' + svcs.length + ' services running.');
+    for (const s of svcs) {
+      if (!s) continue;
+      lines.push('• ' + s.name + ' on ' + (s.node_id || '?') + (s.ok ? '' : (' — FAILED: ' + (s.error || 'error'))));
+      for (const r of routes(s)) lines.push('    ' + r);
+    }
+  } else if (data.ok) {
+    lines.push('Deployed ' + name + ' on ' + data.node_id + ' (' + data.adapter + ').');
+    lines.push(...routes(data));
+  } else {
+    lines.push('Deploy failed: ' + (data.error || 'unknown error'));
+  }
+  const hasLogins = Boolean(data.generated_secrets && data.generated_secrets.length)
+    || (Array.isArray(data.services) && data.services.some(s => s && s.generated_secrets && s.generated_secrets.length));
+  if (hasLogins) lines.push('Logins: open "Logs & logins" and pick ' + name + ' (or run: pc apps credentials ' + name + ').');
+  box.replaceChildren();
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    box.appendChild(div);
+  }
+  box.style.display = 'block';
+}
+
 async function loadAppCatalog() {
   const grid = document.getElementById('apps-catalog-grid');
-  if (!grid || !getToken()) return;
+  if (!grid) return;
+  if (!getToken()) {
+    grid.replaceChildren();
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = 'Log in (top of the page) to browse and deploy apps. In a terminal: pc apps';
+    grid.appendChild(hint);
+    return;
+  }
   try {
     const r = await apiFetch('/api/apps/catalog', { timeoutMs: 12000 });
     if (r.status === 401 || r.status === 429) {
@@ -6641,6 +7081,7 @@ async function deployCatalogApp(name, isOptIn, btnEl) {
     try {
       showToast('Deploying "' + name + '"...', 'neutral');
       const data = await authPost('/api/apps/deploy', { name, node_id: nodeId, env: envObj, expose });
+      if (activeAppDetail === name && data && typeof data === 'object') showDeployResult(data, name);
       if (data.error || !data.ok) {
         let detail = data.error || '';
         if (!detail && Array.isArray(data.services)) {
@@ -6662,7 +7103,7 @@ async function deployCatalogApp(name, isOptIn, btnEl) {
       }
       const hasLogins = Boolean(data.generated_secrets && data.generated_secrets.length)
         || (Array.isArray(data.services) && data.services.some(s => s && s.generated_secrets && s.generated_secrets.length));
-      const loginHint = hasLogins ? ' Generated logins: click Login in the services table.' : '';
+      const loginHint = hasLogins ? ' Generated logins: see Logs & logins.' : '';
       if (warns.length) {
         showToast('Deployed "' + name + '" on ' + where + ' (warning: ' + warns[0] + ')' + loginHint, 'warn');
       } else {
@@ -6693,31 +7134,34 @@ async function loadDeployedServices() {
       return;
     }
     const svcs = Array.isArray(d.services) ? d.services : [];
+    deployedServicesCache = svcs;
+    populateLogsPicker();
     if (!svcs.length) {
-      tbl.innerHTML = '<p class="hint">No supervised services deployed yet. Pick an app from the catalog above.</p>';
+      tbl.innerHTML = '<p class="hint">Nothing deployed yet. Open <strong>Deploy</strong> to pick an app.</p>';
       return;
     }
     tbl.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr>'
-      + '<th>Service</th><th>Node</th><th>Adapter</th><th>Status</th><th>Restarts</th><th>Uptime</th><th>Ports</th><th>Controls</th>'
+      + '<th>App</th><th>Phone</th><th>Status</th><th>Ports</th><th>Actions</th>'
       + '</tr></thead><tbody>'
       + svcs.map(s => {
           const st = String(s.status || 'stopped');
           const stCls = st === 'running' ? 'ok' : (st === 'thermal_paused' || st === 'restarting' ? 'warn' : (st === 'failed' ? 'bad' : 'neutral'));
           const ports = (s.ports || []).map(p => String(p.proto || 'tcp').toUpperCase() + ':' + (p.expose || p.internal)).join(', ') || '-';
+          const sub = [String(s.adapter || ''), 'up ' + fmtUptime(s.uptime_sec), (s.restarts ?? 0) + ' restarts'].filter(Boolean).join(' · ');
+          const running = st === 'running' || st === 'restarting' || st === 'starting';
           return '<tr>'
-            + '<td><strong>' + esc(s.name) + '</strong>' + (s.thermal_pausable ? ' <span class="pill warn" title="Thermal auto-pausable">TH</span>' : '') + '</td>'
+            + '<td><strong>' + esc(s.name) + '</strong>' + (s.thermal_pausable ? ' <span class="pill warn" title="Pauses while the phone is too hot">TH</span>' : '')
+            + '<div class="svc-sub mono">' + esc(sub) + '</div></td>'
             + '<td class="mono">' + esc(s.node_id) + '</td>'
-            + '<td class="mono">' + esc(s.adapter) + '</td>'
             + '<td><span class="pill ' + stCls + '">' + esc(st.toUpperCase()) + '</span></td>'
-            + '<td class="mono">' + esc(s.restarts ?? 0) + '</td>'
-            + '<td class="mono">' + esc(fmtUptime(s.uptime_sec)) + '</td>'
             + '<td class="mono">' + esc(ports) + '</td>'
             + '<td style="white-space:nowrap;">'
-            + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'start\')">Start</button> '
-            + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'stop\')">Stop</button> '
-            + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'restart\')">Restart</button> '
             + '<button class="small" onclick="viewAppLogs(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ')">Logs</button> '
             + '<button class="small" title="Show generated logins (MQTT, Redis, passwords)" onclick="viewAppCredentials(' + jsArg(s.name) + ')">Login</button> '
+            + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'restart\')">Restart</button> '
+            + (running
+              ? '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'stop\')">Stop</button> '
+              : '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'start\')">Start</button> ')
             + '<button class="small danger" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'remove\')">Remove</button>'
             + '</td></tr>';
         }).join('')
@@ -6743,11 +7187,13 @@ async function viewAppLogs(name, nodeId) {
   const title = document.getElementById('app-logs-title');
   const viewer = document.getElementById('app-logs-viewer');
   if (!box || !viewer) return;
+  showLogsPanelFor(name, nodeId);
+  const tail = Number(document.getElementById('logs-tail')?.value || 200) || 200;
   title.textContent = 'Logs: ' + name + ' (' + nodeId + ')';
   viewer.textContent = 'Loading bounded service logs...';
   box.style.display = 'block';
   try {
-    const r = await apiFetch('/api/apps/logs?name=' + encodeURIComponent(name) + '&node_id=' + encodeURIComponent(nodeId) + '&tail=200', { timeoutMs: 12000 });
+    const r = await apiFetch('/api/apps/logs?name=' + encodeURIComponent(name) + '&node_id=' + encodeURIComponent(nodeId) + '&tail=' + encodeURIComponent(tail), { timeoutMs: 12000 });
     const d = await readJsonSafe(r);
     if (!r.ok || !d || !d.ok) {
       viewer.textContent = 'Error loading logs: ' + ((d && d.error) || ('HTTP ' + r.status));
@@ -6764,6 +7210,7 @@ async function viewAppCredentials(name) {
   const title = document.getElementById('app-logs-title');
   const viewer = document.getElementById('app-logs-viewer');
   if (!box || !viewer) return;
+  showLogsPanelFor(name, null);
   title.textContent = 'Generated logins: ' + name;
   viewer.textContent = 'Loading...';
   box.style.display = 'block';
@@ -6791,10 +7238,63 @@ async function viewAppCredentials(name) {
 }
 
 function closeAppLogs() {
-  const box = document.getElementById('app-logs-box');
+  const title = document.getElementById('app-logs-title');
   const viewer = document.getElementById('app-logs-viewer');
-  if (box) box.style.display = 'none';
+  if (title) title.textContent = 'Pick an app above';
   if (viewer) viewer.textContent = '';
+}
+
+let deployedServicesCache = [];
+
+function populateLogsPicker() {
+  const sel = document.getElementById('logs-service');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.replaceChildren();
+  const first = document.createElement('option');
+  first.value = '';
+  first.textContent = deployedServicesCache.length ? 'Choose an app...' : (getToken() ? 'Nothing deployed yet' : 'Log in to list apps');
+  sel.appendChild(first);
+  deployedServicesCache.forEach((s, idx) => {
+    const opt = document.createElement('option');
+    opt.value = String(idx);
+    opt.textContent = String(s.name || '?') + ' on ' + String(s.node_id || '?') + ' (' + String(s.status || 'unknown') + ')';
+    sel.appendChild(opt);
+  });
+  if (prev && Number(prev) < deployedServicesCache.length) sel.value = prev;
+}
+
+function showLogsPanelFor(name, nodeId) {
+  if (!document.getElementById('panel-logs')?.classList.contains('active')) selectTab('logs');
+  const idx = deployedServicesCache.findIndex(s => s && s.name === name && (nodeId === null || s.node_id === nodeId));
+  const sel = document.getElementById('logs-service');
+  if (sel && idx >= 0) sel.value = String(idx);
+}
+
+function selectedLogsService() {
+  const raw = document.getElementById('logs-service')?.value || '';
+  const svc = raw === '' ? null : deployedServicesCache[Number(raw)];
+  if (!svc) showToast('Pick a deployed app first.', 'warn');
+  return svc || null;
+}
+
+function showSelectedAppLogs() {
+  const svc = selectedLogsService();
+  if (svc) viewAppLogs(String(svc.name), String(svc.node_id));
+}
+
+function showSelectedAppLogins() {
+  const svc = selectedLogsService();
+  if (svc) viewAppCredentials(String(svc.name));
+}
+
+async function loadLogsTab() {
+  if (!getToken()) {
+    deployedServicesCache = [];
+    populateLogsPicker();
+    return;
+  }
+  await loadDeployedServices();
 }
 
 function onCustomProfileJsonInput() {
@@ -6978,7 +7478,7 @@ async function unexposeIngressPort(listenPort, proto) {
 /* ---------------- Zero-Trust Auto-Update & Profile Backup Vault ---------------- */
 
 function openAutoUpdateVaultTab() {
-  selectTab('setup');
+  selectTab('settings');
   const card = document.getElementById('autoupdate-card');
   if (card && typeof card.scrollIntoView === 'function') {
     card.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -7266,7 +7766,7 @@ async function unblockAuRef(ref) {
   });
 }
 
-/* ---------------- Tab 5: USB Hardening, Link Health & Watchdog (STRICT ZERO-innerHTML) ---------------- */
+/* ---------------- Network section: USB Hardening, Link Health & Watchdog (STRICT ZERO-innerHTML) ---------------- */
 
 function _usbhEl(tag, className, text) {
   const el = document.createElement(tag);
@@ -8160,11 +8660,19 @@ function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
   if (document.getElementById('panel-network').classList.contains('active')) loadNetworkCenter();
-  if (document.getElementById('panel-apps')?.classList.contains('active')) loadAppsTab();
+  if (document.getElementById('panel-apps')?.classList.contains('active')) loadDeployedServices();
+  if (document.getElementById('panel-deploy')?.classList.contains('active')) loadAppCatalog();
+  if (document.getElementById('panel-logs')?.classList.contains('active')) loadLogsTab();
+  if (document.getElementById('panel-ingress')?.classList.contains('active')) loadIngressRoutes();
+  if (document.getElementById('panel-settings')?.classList.contains('active')) {
+    loadLoginStatus();
+    if (getToken()) {
+      loadSafetySettings();
+      loadThermalControls();
+      loadAutoUpdateSection();
+    }
+  }
   if (document.getElementById('panel-setup').classList.contains('active') && getToken()) {
-    loadSafetySettings();
-    loadThermalControls();
-    loadAutoUpdateSection();
     loadAlertsSection();
     loadHardeningSuiteSection();
     loadWave1OpsSection();
@@ -8179,6 +8687,16 @@ initPreferences();
 updateAuthBadge();
 onTermTargetChange();
 renderPipeBuilder();
+try {
+  if (localStorage.getItem('pc_advanced_open') === '1') toggleAdvancedTabs(true);
+} catch (_e) { /* private mode */ }
+loadLoginStatus();
+setInterval(loadLoginStatus, 60000);
+(function restoreTab() {
+  let saved = '';
+  try { saved = sessionStorage.getItem('pc_tab') || ''; } catch (_e) { saved = ''; }
+  if (saved && saved !== 'overview' && MAIN_TABS.concat(ADVANCED_TABS).includes(saved)) selectTab(saved);
+})();
 refreshLive({ fresh: false });
 scheduleRefresh();
 </script>
@@ -8202,9 +8720,14 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         enable_transport_prober: bool = True,
         enable_ingress: bool = True,
         enable_alerts: bool = True,
+        force_require_auth: bool = False,
     ) -> None:
         self.controller = controller
         self.config_path = config_path
+        # `pc dashboard --require-auth`: login stays required even if cluster.json says otherwise.
+        self.force_require_auth = bool(force_require_auth)
+        if self.force_require_auth:
+            controller.config.dashboard_require_auth = True
         self.sample_live_in_background = False
         self.latest_live: dict[str, Any] | None = None
         self._live_sampled_mono: float = 0.0
@@ -8282,10 +8805,40 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         if enable_alerts and controller.config.alerts.enabled:
             controller.alerts.start()
         self._config_reloader: ConfigAutoReloader | None = (
-            ConfigAutoReloader(controller, config_path, on_reload=self._on_auto_config_reload)
+            ConfigAutoReloader(
+                controller,
+                config_path,
+                on_reload=self._on_auto_config_reload,
+                prepare=self.pin_forced_settings,
+            )
             if config_path is not None
             else None
         )
+
+    def login_required(self) -> bool:
+        """True when every dashboard page and API call needs the Master token (dashboard login ON)."""
+        return self.force_require_auth or bool(self.controller.config.dashboard_require_auth)
+
+    def pin_forced_settings(self, cfg: ClusterConfig) -> None:
+        """Keep `--require-auth` in force on configs loaded or edited while the dashboard runs."""
+        if self.force_require_auth:
+            cfg.dashboard_require_auth = True
+
+    def login_status(self) -> dict[str, Any]:
+        """Public, secret-free description of dashboard login for the header indicator."""
+        required = self.login_required()
+        return {
+            "login_required": required,
+            "forced_by_flag": self.force_require_auth,
+            "enable_command": "pc dashboard-login on",
+            "show_token_command": "pc dashboard-login show",
+            "hint": (
+                "Login is ON: every page needs the dashboard token."
+                if required
+                else "Login is OFF: anyone on your network can view cluster status. "
+                "Changes still need the token. Turn login on with: pc dashboard-login on"
+            ),
+        }
 
     def _on_auto_config_reload(self, fresh_cfg: ClusterConfig) -> None:
         """Propagate externally updated `cluster.json` (e.g. from CLI) into live Dashboard managers."""
@@ -8738,19 +9291,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _require_read_auth_if_locked(self) -> bool:
-        if self.server.controller.config.dashboard_require_auth:
+        if self.server.login_required():
             return self._require_auth()
         return True
 
     def _require_strict_dashboard_auth_lock(self) -> bool:
         """Enforce HTTP 403 lockout on sensitive mutating routes unless `--require-auth` is enabled."""
-        if not self.server.controller.config.dashboard_require_auth:
+        if not self.server.login_required():
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {
                     "error": (
-                        "forbidden: auto-update and backup mutations require starting the dashboard "
-                        "with --require-auth (dashboard_require_auth=true)"
+                        "forbidden: this change needs dashboard login. Turn it on with "
+                        "`pc dashboard-login on` (or start the dashboard with --require-auth)"
                     )
                 },
             )
@@ -8848,6 +9401,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/auth/verify":
             if self._require_auth():
                 self._send_json(HTTPStatus.OK, {"valid": True})
+        elif path == "/api/auth/status":
+            self._send_json(HTTPStatus.OK, self.server.login_status())
         elif path == "/api/settings":
             if not self._require_auth():
                 return
@@ -8872,6 +9427,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/transport",
             "/api/discover",
             "/api/apps/catalog",
+            "/api/apps/info",
             "/api/apps/deployed",
             "/api/apps/logs",
             "/api/ingress",
@@ -9172,6 +9728,32 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     search=search_q,
                 )
                 self._send_json(HTTPStatus.OK, {"profiles": profs, "count": len(profs)})
+            elif path == "/api/apps/info":
+                from .app_browser import build_app_info
+
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                raw_name = (qs.get("name") or [""])[0].strip()
+                raw_node = (qs.get("node_id") or [""])[0].strip()
+                raw_tier = (qs.get("tier") or [""])[0].strip()
+                catalog = self.server.controller.apps.catalog
+                try:
+                    clean_name = validate_app_name(raw_name)
+                    tier = int(raw_tier) if raw_tier else None
+                    if tier is not None and tier not in (1, 2, 3):
+                        raise ValueError("tier must be 1, 2 or 3")
+                    profile = catalog.get_profile(clean_name)
+                except KeyError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"No app or stack profile named '{raw_name}'"})
+                    return
+                except (ValueError, TypeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                placement = self.server.controller.apps.preview_placement(
+                    profile["name"], target_node=raw_node or None, target_tier=tier
+                )
+                self._send_json(
+                    HTTPStatus.OK, build_app_info(profile, get_profile=catalog.get_profile, placement=placement)
+                )
             elif path == "/api/apps/deployed":
                 self._send_json(HTTPStatus.OK, {"services": self.server.controller.apps.list_deployed()})
             elif path == "/api/apps/logs":
@@ -10036,6 +10618,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 ctrl.gateway_port_override = (
                     self.server.gateway_manager.bound_port if ctrl.config.gateway.enabled else None
                 )
+                self.server.pin_forced_settings(ctrl.config)
 
                 def _rb_profile() -> None:
                     ctrl.config.gateway = prev_gw
@@ -10185,6 +10768,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     ctrl.config.dashboard_require_auth = prev_req_auth
                     ctrl.config.network = prev_net_obj
 
+                self.server.pin_forced_settings(ctrl.config)
                 if not self._save_config_or_rollback(_rb_hardening):
                     return
                 resp_hardening = {
@@ -12119,6 +12703,7 @@ def serve_dashboard(
     config_path: Path | None = None,
     enable_usb_watchdog: bool = True,
     enable_transport_prober: bool = True,
+    force_require_auth: bool = False,
 ) -> None:
     """Start the Master Phone's accessible btop Web Control Center."""
     server = DashboardHTTPServer(
@@ -12127,6 +12712,7 @@ def serve_dashboard(
         config_path=config_path,
         enable_usb_watchdog=enable_usb_watchdog,
         enable_transport_prober=enable_transport_prober,
+        force_require_auth=force_require_auth,
     )
     stop_event = threading.Event()
     _start_background_sampler(server, stop_event, interval_sec=4.0)
@@ -12159,7 +12745,12 @@ def serve_dashboard(
     lan_ip = detect_local_ip()
     actual_port = server.server_address[1]
     print(f"PhoneCluster Web Control Center -> http://{format_host_port(lan_ip, actual_port)}")
-    print("Unlock controls with your token (run `pc token` to view it). Press Ctrl+C to stop.")
+    if server.login_required():
+        print("Dashboard login is ON: log in with the token from `pc dashboard-login show`.")
+    else:
+        print("Dashboard login is OFF: status is visible on your network (turn it on: pc dashboard-login on).")
+        print("Changes in the web UI need the token from `pc dashboard-login show`.")
+    print("Press Ctrl+C to stop.")
     LOG.info(
         "PhoneCluster Web Control Center listening on http://%s (LAN: http://%s)",
         format_host_port(bind_host, actual_port),
