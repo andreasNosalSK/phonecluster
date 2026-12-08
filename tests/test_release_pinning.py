@@ -437,37 +437,79 @@ class _UpdateScenarios:
         self.assertRefused(outcome, "v0.2.0 is not signed, and signed releases are required")
         self.assertEqual(fx.head(phone), c1)
 
-    def test_tag_signed_by_an_untrusted_key_is_refused(self):
+    def test_tag_signed_by_an_untrusted_key_counts_as_unsigned(self):
         self.requireSshSigning()
         fx = self.fx
-        release_key, attacker_key = fx.ssh_key("release"), fx.ssh_key("attacker")
+        release_key, other_key = fx.ssh_key("release"), fx.ssh_key("other")
         c1 = fx.commit("first")
         c2 = fx.commit("second")
-        fx.tag("v0.2.0", c2, sign_key=attacker_key)
+        fx.tag("v0.2.0", c2, sign_key=other_key)
         fx.push()
         no_trust = fx.clone("phone-without-trust", at=c1)
         trusting = fx.clone("phone-trusting-release-key", at=c1)
         fx.trust(trusting, release_key)
 
         for phone in (no_trust, trusting):
-            outcome = self.update(phone)
+            outcome = self.update(phone, require_signed=True)
             self.assertRefused(outcome, "the signature on v0.2.0 could not be verified against a trusted key")
             self.assertEqual(fx.head(phone), c1)
+            # Without --require-signed it is a fast-forward like any unsigned release, with a warning.
+            outcome = self.update(phone)
+            self.assertTrue(outcome.ok, outcome.output)
+            self.assertIn("signed by a key this machine does not trust", outcome.output)
+            self.assertEqual(fx.head(phone), c2)
 
-    def test_commit_signed_by_an_untrusted_key_is_refused(self):
+    def test_commit_signed_by_an_untrusted_key_counts_as_unsigned(self):
+        # GitHub signs the merge commits it creates with its own web-flow key.
         self.requireSshSigning()
         fx = self.fx
-        release_key, attacker_key = fx.ssh_key("release"), fx.ssh_key("attacker")
+        release_key, github_key = fx.ssh_key("release"), fx.ssh_key("github")
         c1 = fx.commit("first")
-        c2 = fx.commit("signed by someone else", sign_key=attacker_key)
+        c2 = fx.commit("Merge pull request #3", sign_key=github_key)
         fx.push()
         phone = fx.clone(at=c1)
         fx.trust(phone, release_key)
 
-        for ref in (None, c2[:12]):  # main fallback and an explicit commit
-            outcome = self.update(phone, ref)
-            self.assertRefused(outcome, "could not be verified against a trusted key")
-            self.assertEqual(fx.head(phone), c1)
+        outcome = self.update(phone, c2[:12], require_signed=True)
+        self.assertRefused(outcome, "could not be verified against a trusted key")
+        self.assertEqual(fx.head(phone), c1)
+        outcome = self.update(phone)
+        self.assertTrue(outcome.ok, outcome.output)
+        self.assertIn("GitHub's own key", outcome.output)
+        self.assertEqual(fx.head(phone), c2)
+
+    def test_untrusted_signature_does_not_allow_going_back(self):
+        self.requireSshSigning()
+        fx = self.fx
+        c1 = fx.commit("first", sign_key=fx.ssh_key("other"))
+        c2 = fx.commit("second")
+        fx.push()
+        phone = fx.clone(at=c2)
+
+        outcome = self.update(phone, c1[:12])
+        self.assertRefused(outcome, "is not a fast-forward")
+        self.assertEqual(fx.head(phone), c2)
+
+    def test_tampered_signature_is_refused_even_without_require_signed(self):
+        self.requireSshSigning()
+        fx = self.fx
+        release_key = fx.ssh_key("release")
+        c1 = fx.commit("first")
+        signed = fx.commit("reviewed change", sign_key=release_key)
+        # Same signature, different content: what an attacker gets by editing a signed commit.
+        body = fx.git(fx.upstream, "cat-file", "commit", signed).replace("reviewed change", "evil change")
+        forged = subprocess.run(
+            ["git", "-C", str(fx.upstream), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=body + "\n", capture_output=True, text=True, check=True, env=fx.env,
+        ).stdout.strip()
+        fx.git(fx.upstream, "update-ref", "refs/heads/main", forged)
+        fx.push(force=True)
+        phone = fx.clone(at=c1)
+        fx.trust(phone, release_key)
+
+        outcome = self.update(phone)
+        self.assertRefused(outcome, "is invalid")
+        self.assertEqual(fx.head(phone), c1)
 
     def test_trusted_signed_tag_verifies_and_may_roll_back(self):
         self.requireSshSigning()
@@ -695,7 +737,7 @@ class InstallerUpdateTests(_UpdateScenarios, unittest.TestCase):
         self.assertEqual(list(empty_dir.iterdir()), [])
         self.assertFalse((Path(fx.env["HOME"]) / ".local" / "bin" / "pc").exists())
 
-    def test_fresh_install_refuses_a_release_signed_by_an_untrusted_key(self):
+    def test_fresh_install_requiring_signatures_refuses_an_untrusted_key(self):
         self.requireSshSigning()
         fx = self.fx
         c1 = fx.commit("first")
@@ -703,6 +745,7 @@ class InstallerUpdateTests(_UpdateScenarios, unittest.TestCase):
         fx.push()
         fx.trust(None, fx.ssh_key("release"))  # global config: there is no checkout yet
         fx.env["PHONECLUSTER_REPO_URL"] = str(fx.origin)
+        fx.env["PHONECLUSTER_REQUIRE_SIGNED"] = "1"
         target = fx.root / "phone"
 
         proc = _run_installer(fx, target)

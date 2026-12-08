@@ -44,8 +44,9 @@ Options:
   --non-interactive   Skip prompts and use flags/defaults
   -h, --help          Show this help
 
-Signed tags and commits must pass `git tag -v` / `git verify-commit`. Unsigned ones must be a
-fast-forward of the current checkout, and the incoming commits are listed before switching.
+A signature from a trusted key must pass `git tag -v` / `git verify-commit`; an invalid one is refused.
+A signature from an unknown key (e.g. GitHub's merge key) counts as unsigned unless --require-signed.
+Unsigned refs must be a fast-forward of the current checkout, and the incoming commits are listed first.
 EOF
 }
 
@@ -76,7 +77,8 @@ ask() {
 #     points elsewhere is refused, so it cannot redirect a pinned install.
 #   * Otherwise the newest vMAJOR.MINOR.PATCH tag is used, or origin/main with a
 #     warning while no release tag exists.
-#   * Signed tags must pass `git tag -v` and signed commits `git verify-commit`.
+#   * Signed tags must pass `git tag -v` and signed commits `git verify-commit`. An invalid
+#     signature is refused; one from an unknown key counts as unsigned unless REQUIRE_SIGNED=1.
 #   * Unsigned targets must fast-forward the current checkout, and the incoming
 #     commits are printed first. REQUIRE_SIGNED=1 refuses unsigned targets.
 #   * The checkout ends on a detached HEAD at the verified commit.
@@ -205,15 +207,36 @@ pc_is_signed() {
   fi
 }
 
+# Returns 0 when a trusted key verifies the signature. Otherwise sets PC_SIG_BAD=1 when the signature
+# does not match the content or its key was revoked, and PC_SIG_BAD=0 when the key is unknown/untrusted.
 pc_verify_signature() {
-  local mode="${1:-auto}" out rc=0
+  local mode="${1:-auto}" out rc=0 status=""
+  PC_SIG_BAD=0
   if [[ "${mode}" != "commit" && "${PC_KIND}" == "tag" ]]; then
     out="$(pc_git -c gpg.minTrustLevel=fully tag -v "${PC_NAME}" 2>&1 >/dev/null)" || rc=$?
   else
     out="$(pc_git -c gpg.minTrustLevel=fully verify-commit "${PC_COMMIT}" 2>&1 >/dev/null)" || rc=$?
+    [[ "${rc}" -eq 0 ]] || status="$(pc_git log -1 --format=%G? "${PC_COMMIT}" 2>/dev/null || true)"
   fi
   [[ -z "${out}" ]] || printf '%s\n' "${out}" | pc_indent
+  if [[ "${rc}" -ne 0 ]] && { [[ "${status}" == "B" || "${status}" == "R" ]] || grep -qE 'BAD signature|incorrect signature' <<<"${out}"; }; then
+    PC_SIG_BAD=1
+  fi
   return "${rc}"
+}
+
+pc_untrusted_signature() {  # $1: refuse (1) or continue as unsigned (0)
+  if [[ "${PC_SIG_BAD}" -eq 1 ]]; then
+    echo "Error: the signature on ${PC_NAME} is invalid (it does not match the content, or its key was revoked); refusing to switch." >&2
+    return 1
+  fi
+  if [[ "$1" -eq 1 ]]; then
+    echo "Error: the signature on ${PC_NAME} could not be verified against a trusted key; refusing to switch." >&2
+    echo "  Import the maintainer's key (gpg --import KEYFILE with full/ultimate trust, or set gpg.ssh.allowedSignersFile for SSH signatures) and retry." >&2
+    return 1
+  fi
+  echo "WARNING: ${PC_NAME} is signed by a key this machine does not trust (commits merged on github.com carry GitHub's own key). Treating it as unsigned: it must fast-forward the current checkout." >&2
+  echo "WARNING: Use pc update --require-signed (or PHONECLUSTER_REQUIRE_SIGNED=1) to refuse such updates instead." >&2
 }
 
 pc_print_incoming() {  # <from> <to>
@@ -259,24 +282,21 @@ pc_checkout_release() {
     echo "WARNING: Pin a reviewed commit with PHONECLUSTER_REF=<commit> or pc update --ref <commit>." >&2
   fi
 
+  # Only a signature from a trusted key counts; one from an unknown key (such as GitHub's merge key)
+  # is treated like no signature unless signed releases are required.
   if pc_is_signed; then
     echo "Verifying the signature on ${PC_NAME}..."
-    if ! pc_verify_signature; then
-      echo "Error: the signature on ${PC_NAME} could not be verified against a trusted key; refusing to switch." >&2
-      echo "  Import the maintainer's key (gpg --import KEYFILE, or set gpg.ssh.allowedSignersFile for SSH signatures) and retry." >&2
-      return 1
+    if pc_verify_signature; then
+      signed=1
+    else
+      pc_untrusted_signature "${REQUIRE_SIGNED}" || return 1
     fi
-    signed=1
   elif [[ "${REQUIRE_SIGNED}" -eq 1 ]]; then
     echo "Error: ${PC_NAME} is not signed, and signed releases are required (--require-signed / PHONECLUSTER_REQUIRE_SIGNED)." >&2
     return 1
   elif [[ "${PC_KIND}" == "tag" ]] && pc_commit_is_signed; then
     echo "Verifying the commit signature referenced by unsigned tag ${PC_NAME}..."
-    if ! pc_verify_signature commit; then
-      echo "Error: the signature on ${PC_NAME} could not be verified against a trusted key; refusing to switch." >&2
-      echo "  Import the maintainer's key (gpg --import KEYFILE with full/ultimate trust, or set gpg.ssh.allowedSignersFile for SSH signatures) and retry." >&2
-      return 1
-    fi
+    pc_verify_signature commit || pc_untrusted_signature 0 || return 1
   fi
 
   if [[ "${mode}" == "fresh" ]]; then

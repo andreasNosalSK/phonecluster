@@ -12,6 +12,8 @@ same scenarios, so change their rules and messages together.
 * Without a ref the newest ``vMAJOR.MINOR.PATCH`` tag is used. While no release
   tag exists, the tip of ``origin/main`` is used with a warning.
 * A signed tag must pass ``git tag -v`` and a signed commit ``git verify-commit``.
+  An invalid signature is refused. One from an unknown key (such as GitHub's
+  merge key) counts as unsigned, unless ``require_signed`` is set.
 * An unsigned target must fast-forward the current checkout, and the incoming
   commits are printed first. ``require_signed`` refuses unsigned targets.
 * The checkout ends on a detached HEAD at the verified commit.
@@ -229,19 +231,49 @@ def is_signed(repo: Path, target: Target) -> bool:
     return _commit_has_signature(repo, target.commit)
 
 
-def _verify_signature(repo: Path, target: Target, *, verify_commit_only: bool = False) -> None:
-    if target.kind == "tag" and not verify_commit_only:
-        proc = _git(repo, "-c", "gpg.minTrustLevel=fully", "tag", "-v", target.name, check=False)
-    else:
+# Output of a signature that exists but does not match the content (gpg, ssh-keygen).
+_BAD_SIGNATURE_MARKERS = ("BAD signature", "incorrect signature")
+
+
+def _untrusted_error(target: Target) -> UpdateError:
+    return UpdateError(
+        f"the signature on {target.name} could not be verified against a trusted key; refusing to switch.\n"
+        "  Import the maintainer's key (gpg --import KEYFILE with full/ultimate trust, or set"
+        " gpg.ssh.allowedSignersFile for SSH signatures) and retry."
+    )
+
+
+def _verify_signature(repo: Path, target: Target, *, verify_commit_only: bool = False) -> bool:
+    """True when a trusted key verifies the signature, False when its key is unknown or untrusted.
+
+    Raises :class:`UpdateError` for a signature that does not match the content or whose key was revoked.
+    """
+    commit_only = verify_commit_only or target.kind != "tag"
+    if commit_only:
         proc = _git(repo, "-c", "gpg.minTrustLevel=fully", "verify-commit", target.commit, check=False)
+    else:
+        proc = _git(repo, "-c", "gpg.minTrustLevel=fully", "tag", "-v", target.name, check=False)
     if proc.stderr.strip():
         print(_indented(proc.stderr))
-    if proc.returncode != 0:
+    if proc.returncode == 0:
+        return True
+    bad = any(marker in proc.stderr for marker in _BAD_SIGNATURE_MARKERS)
+    if commit_only:
+        bad = bad or _git(repo, "log", "-1", "--format=%G?", target.commit, check=False).stdout.strip() in ("B", "R")
+    if bad:
         raise UpdateError(
-            f"the signature on {target.name} could not be verified against a trusted key; refusing to switch.\n"
-            "  Import the maintainer's key (gpg --import KEYFILE with full/ultimate trust, or set"
-            " gpg.ssh.allowedSignersFile for SSH signatures) and retry."
+            f"the signature on {target.name} is invalid (it does not match the content, or its key was revoked);"
+            " refusing to switch."
         )
+    return False
+
+
+def _warn_untrusted(target: Target) -> None:
+    _warn(
+        f"{target.name} is signed by a key this machine does not trust (commits merged on github.com carry"
+        " GitHub's own key). Treating it as unsigned: it must fast-forward the current checkout."
+    )
+    _warn("Use pc update --require-signed (or PHONECLUSTER_REQUIRE_SIGNED=1) to refuse such updates instead.")
 
 
 def _print_incoming(repo: Path, base: str, tip: str) -> None:
@@ -289,10 +321,17 @@ def update_checkout(
             _warn(f"No PhoneCluster release tags (vX.Y.Z) exist yet; using the unreviewed tip of '{FALLBACK_BRANCH}'.")
         _warn("Pin a reviewed commit with PHONECLUSTER_REF=<commit> or pc update --ref <commit>.")
 
-    signed = is_signed(repo, target)
-    if signed:
+    # Only a signature from a trusted key counts. One from an unknown key (such as GitHub's merge key)
+    # proves nothing a missing signature would not, so it is treated like no signature, unless signed
+    # releases are required.
+    signed = False
+    if is_signed(repo, target):
         print(f"Verifying the signature on {target.name}...")
-        _verify_signature(repo, target)
+        signed = _verify_signature(repo, target)
+        if not signed:
+            if require_signed:
+                raise _untrusted_error(target)
+            _warn_untrusted(target)
     elif require_signed:
         raise UpdateError(
             f"{target.name} is not signed, and signed releases are required"
@@ -300,7 +339,8 @@ def update_checkout(
         )
     elif target.kind == "tag" and _commit_has_signature(repo, target.commit):
         print(f"Verifying the commit signature referenced by unsigned tag {target.name}...")
-        _verify_signature(repo, target, verify_commit_only=True)
+        if not _verify_signature(repo, target, verify_commit_only=True):
+            _warn_untrusted(target)
 
     quoted_repo = shlex.quote(str(repo))
     if head == target.commit:

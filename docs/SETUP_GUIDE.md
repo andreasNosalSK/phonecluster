@@ -143,7 +143,8 @@ pc update --ref v1.2.3  # or a specific tag or commit id (also read from PHONECL
 ```
 
 Before switching, PhoneCluster:
-- verifies a signed tag with `git tag -v` and a signed commit with `git verify-commit`;
+- verifies a signed tag with `git tag -v` and a signed commit with `git verify-commit`, and refuses an invalid signature;
+- treats a signature from a key the phone does not trust (for example GitHub's key on commits merged on github.com) like no signature, with a warning;
 - for an unsigned ref, allows only a fast-forward of what is installed, and prints the incoming commits and a diff summary first;
 - refuses a release tag that moved on GitHub, and a checkout with local edits to tracked files.
 
@@ -160,7 +161,7 @@ git -C ~/phonecluster config gpg.ssh.allowedSignersFile ~/.config/phonecluster/a
 export PHONECLUSTER_REQUIRE_SIGNED=1   # e.g. in ~/.bashrc, or pass --require-signed
 ```
 
-Without the key, a signed release is refused rather than installed unverified. With the requirement on, unsigned refs are refused too.
+With the requirement on, a ref is installed only when a trusted key verifies it: unsigned refs and refs signed by other keys (including GitHub's merge key) are refused. Without it, those are treated as unsigned and must fast-forward the current checkout.
 
 **Rolling back.** A signed older release can be selected with `pc update --ref <tag>`. Moving back to an older *unsigned* release is refused automatically. Review it, switch by hand, then sync:
 
@@ -182,7 +183,8 @@ pc sync
 | `HTTP 401 unauthorized` | The worker's local credential differs from its entry on the Master. | Run `pc sync` on the Master. If it reports shared or missing credentials, follow the [credential migration steps](SECURITY.md#migrating-a-cluster-that-used-shared-credentials). |
 | `WARNING: No PhoneCluster release tags (vX.Y.Z) exist yet` | No release has been published, so the installer used the tip of `main` | Expected until the first release. Pin a commit you reviewed with `PHONECLUSTER_REF=<commit>`. |
 | Update refused: `not a fast-forward of the current checkout` | `origin`'s history was rewritten, or the ref is an older unsigned release | Ask the maintainer what changed. To go back on purpose, see **Rolling back** in [section 6](#6-updating-safely). |
-| Update refused: `could not be verified against a trusted key` | The release is signed by a key this phone does not trust, or no key is configured | Import the maintainer's key ([section 6](#6-updating-safely)). Do not work around the check. |
+| Update refused: `could not be verified against a trusted key` | Signed releases are required (`--require-signed`), and the release is signed by a key this phone does not trust | Import the maintainer's key ([section 6](#6-updating-safely)). Do not work around the check. |
+| Update refused: `signature ... is invalid` | The commit or tag was changed after it was signed, or its key was revoked | Do not install it; check the repository on GitHub. |
 | Update refused: `refusing the ambiguous ref` | A tag or branch named like the commit id you pinned points to a different commit | Treat it as tampering and ask the maintainer. Do not delete the tag to get past the check; pin a commit or signed release you have reviewed. |
 | Update refused: `origin moved a release tag` | A published tag was changed on GitHub | Ask the maintainer. Delete the local tag (`git -C ~/phonecluster tag -d <tag>`) only once you trust the new one. |
 | Update refused: `has local changes to tracked files` | Files in `~/phonecluster` were edited, or a Master on another version synced its code over this checkout | Discard the edits (`git -C ~/phonecluster checkout -- .`) or keep updating this phone from the Master with `pc sync`. |

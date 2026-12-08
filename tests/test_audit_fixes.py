@@ -1092,10 +1092,13 @@ class UpdaterInstallAndLaunchersTests(unittest.TestCase):
             _git(checkout, "config", "gpg.ssh.allowedSignersFile", str(allowed))
             _git(checkout, "checkout", "--detach", c1)
 
-            # 1. Unsigned tag pointing to untrusted signed commit MUST be refused!
+            # 1. Unsigned tag over a commit signed by an untrusted key: refused when signatures are required,
+            #    otherwise treated as unsigned (a fast-forward here), never as verified.
             with self.assertRaises(UpdateError) as ctx_u:
-                update_checkout(checkout, ref="v0.2.0")
-            self.assertIn("signature", str(ctx_u.exception).lower())
+                update_checkout(checkout, ref="v0.2.0", require_signed=True)
+            self.assertIn("not signed", str(ctx_u.exception).lower())
+            update_checkout(checkout, ref="v0.2.0", dry_run=True)
+            self.assertEqual(_git(checkout, "rev-parse", "HEAD").stdout.strip(), c1)
 
             # 2. Uppercase hex pin MUST detect same-named lowercase colliding tag and refuse ambiguous redirect
             with self.assertRaises(UpdateError) as ctx_hex:
