@@ -120,11 +120,18 @@ The dashboard mirrors this: **Deploy** (pick a profile → details → Deploy), 
 
 ## Terminal Dashboard (`pc top`)
 
-`pc top` is a btop-style live view of the whole cluster: a CPU graph with one bar per core, memory/swap/disk meters,
-download/upload graphs, temperature and battery, a phone list, and a processes / services / jobs list. Use ↑/↓ to pick a
-phone (the top entry is the whole cluster), Tab to switch the bottom list, `r` to run a command on the selected phone,
-`?` for all keys and `q` to quit. It adapts to small terminals (down to 36×10) and shows total CPU only for phones that
-do not report per-core usage. `pc top --once` prints one snapshot; `pc top --classic` opens the previous view.
+`pc top` is btop for the whole cluster, on one screen:
+
+- **¹cpu**: a CPU history graph, and every core of every phone grouped by phone, with temperatures, frequency and load.
+- **²mem / disks**: Total, Used, Available, Cached, Free and Swap meters, and every mounted disk with read/write rates.
+- **³net**: download and upload graphs with current, top and total figures, for all phones or one interface (`b` / `n`).
+- **⁴proc**: the busiest processes of all phones with Node, Pid, Program, Command, Threads, User, Mem and Cpu% columns.
+
+Keys work like btop: ← → sort column, `r` reverse, `f` filter, `e` tree (group by phone), `c` per-core cpu%, `1`–`4`
+show or hide boxes, `v` switches the proc box to services or jobs. **Tab** focuses one phone in every box. `x` runs a
+command, `s` opens SSH to the focused phone, `?` lists all keys and `q` quits. Small terminals get a stacked layout
+(down to 36×10); phones running an older PhoneCluster show "not reported" for the parts they don't send.
+`pc top --once` prints one snapshot; `pc top --classic` opens the previous view.
 
 ---
 

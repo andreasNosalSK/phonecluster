@@ -1,13 +1,25 @@
-"""btop-style curses dashboard for `pc top`.
+"""btop for the whole phone cluster (`pc top`): one combined screen, laid out like btop.
 
-Layout (wide terminals): a CPU box with a history graph and one bar per core, then memory/swap/disk,
-network, temperature/battery, a phone list, and a process / service / job list. Narrower terminals get
-a compact stacked view; tiny ones a one-line summary. Phones that do not report per-core CPU (Android
-often blocks /proc/stat) show total CPU only.
+    ╭¹cpu┐all phones┌──────────── clock ──────────┐BAT 60% ■■■■┌┐2000ms┌╮
+    │ CPU history graph (cluster or focused phone)  ╭ cpu model ── GHz ╮│
+    │                                               │CPU ■■■■■■■  19% °C││
+    │                                               │phone-a ■■■ 30% °C ││
+    │                                               │C0 ▂▃▅ 40%  C1 … % ││
+    ╰───────────────────────────────────────────────╰──────────────────╯╯
+    ╭²mem─────────╮╭disks───── io╮╭⁴proc┐filter┌──── per-core reverse tree < cpu >╮
+    │Total/Used/  ││mount ▲r ▼w  ││Node Pid Program Command Threads User MemB Cpu%  │
+    │Available... ││Used: 20% ■■ ││...                                              │
+    ╭³net──── ←b iface n→╮       ...
+    │download / upload graphs, rate, top and total                                   │
 
-Rendering is split from curses: `render_screen()` draws into a `Canvas` (text + style per cell) so it
-can be tested without a terminal; `run_btop()` paints the canvas with curses and handles keys. Cluster
-data is polled in a background thread so the UI never freezes on a slow phone. Stdlib only.
+Everything is cluster-wide by default: every core of every phone, memory and disks summed with a
+per-phone breakdown, network for all phones or one interface, and the processes of all phones with a
+node column. Tab focuses a single phone. Older workers that do not report per-core CPU, mounts,
+interfaces or process details show "not reported" for that part.
+
+`render_screen()` draws into a `Canvas` (text + style per cell) so layouts are testable without a
+terminal; `run_btop()` paints it with curses and handles keys. A background thread polls the
+cluster so the UI never freezes on a slow phone. Stdlib only.
 """
 
 from __future__ import annotations
@@ -23,15 +35,18 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
-from .tui import _TUI_SORT_MODES, _clean_term_text, _format_uptime, _safe_int, _safe_num, _sort_nodes_for_tui
+from .tui import _clean_term_text, _format_uptime, _safe_int, _safe_num
 
 CLUSTER_KEY = "__cluster__"
+ALL_NET = "__all__"
 GRAPH_CHARS = " ▁▂▃▄▅▆▇█"
 METER_CHAR = "■"
-PANELS = ("procs", "services", "jobs")
-PANEL_TITLES = {"procs": "processes", "services": "services", "jobs": "jobs"}
 MIN_W, MIN_H = 36, 10
 HISTORY_LEN = 300
+BOXES = ("cpu", "mem", "net", "proc")
+BOX_NUM = {"cpu": "¹", "mem": "²", "net": "³", "proc": "⁴"}
+PROC_VIEWS = ("procs", "services", "jobs")
+PROC_SORTS = ("cpu", "mem", "threads", "pid", "program", "user", "node")
 
 # ---------------------------------------------------------------------------
 # Canvas
@@ -77,7 +92,8 @@ class Canvas:
     def fill(self, y: int, x: int, w: int, ch: str = " ", style: str = "default") -> None:
         self.put(y, x, ch * max(0, w), style)
 
-    def box(self, y: int, x: int, h: int, w: int, title: str = "", style: str = "border", subtitle: str = "") -> None:
+    def box(self, y: int, x: int, h: int, w: int, title: str = "", style: str = "border", num: str = "") -> None:
+        """Rounded box; `num` is btop's superscript hotkey shown before the title."""
         if h < 2 or w < 4:
             return
         self.put(y, x, "╭" + "─" * (w - 2) + "╮", style)
@@ -86,13 +102,20 @@ class Canvas:
             self.put(row, x + w - 1, "│", style)
         self.put(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", style)
         if title:
-            self.put(y, x + 2, f" {title} ", "title", max_w=w - 4)
-        if subtitle:
-            sub = f" {subtitle} "
-            room = w - 4 - (len(title) + 3 if title else 0)
-            if room > 6:
-                sub = sub[:room]
-                self.put(y, x + w - 2 - len(sub), sub, "dim")
+            nx = x + 2
+            if num:
+                nx = self.put(y, nx, num, "hotkey")
+            self.put(y, nx, title, "title", max_w=w - (nx - x) - 2)
+
+    def label(self, y: int, x: int, text: str, style: str = "default", hot: str = "") -> int:
+        """btop-style border label `┐text┌` (a leading `hot` letter highlighted). Returns the next x."""
+        x = self.put(y, x, "┐", "border")
+        if hot and text.startswith(hot):
+            x = self.put(y, x, hot, "hotkey")
+            x = self.put(y, x, text[len(hot):], style)
+        else:
+            x = self.put(y, x, text, style)
+        return self.put(y, x, "┌", "border")
 
     def text(self) -> str:
         """Plain text (no colors). Empty meter cells become '·' so bars stay readable."""
@@ -115,7 +138,7 @@ class Canvas:
 
 
 # ---------------------------------------------------------------------------
-# Metrics model
+# Metrics
 # ---------------------------------------------------------------------------
 
 
@@ -131,25 +154,11 @@ def _level_style(pct: float, warn_at: float = 60.0, bad_at: float = 85.0) -> str
     return "ok"
 
 
-class NodeHistory:
-    """Ring buffers of one phone's (or the cluster's) metrics."""
-
-    def __init__(self, maxlen: int = HISTORY_LEN) -> None:
-        self.maxlen = maxlen
-        self.cpu: collections.deque[float] = collections.deque(maxlen=maxlen)
-        self.mem: collections.deque[float] = collections.deque(maxlen=maxlen)
-        self.swap: collections.deque[float] = collections.deque(maxlen=maxlen)
-        self.rx: collections.deque[float] = collections.deque(maxlen=maxlen)
-        self.tx: collections.deque[float] = collections.deque(maxlen=maxlen)
-        self.temp: collections.deque[float] = collections.deque(maxlen=maxlen)
-        self.battery: collections.deque[float] = collections.deque(maxlen=maxlen)
-        self.cores: list[collections.deque[float]] = []
-
-    def add_cores(self, per_core: list[float]) -> None:
-        if len(self.cores) != len(per_core):
-            self.cores = [collections.deque(maxlen=self.maxlen) for _ in per_core]
-        for buf, val in zip(self.cores, per_core):
-            buf.append(val)
+def _num_or_none(val: Any, lo: float, hi: float) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    num = _safe_num(val, float("nan"))
+    return num if (not math.isnan(num) and lo <= num <= hi) else None
 
 
 def node_metrics(node: dict[str, Any]) -> dict[str, Any]:
@@ -157,151 +166,195 @@ def node_metrics(node: dict[str, Any]) -> dict[str, Any]:
     h = node.get("health") if isinstance(node.get("health"), dict) else {}
     online = bool(node.get("online"))
     cores_raw = h.get("per_core_pct")
-    per_core = (
-        [max(0.0, min(100.0, _safe_num(v, 0.0))) for v in cores_raw[:256]]
-        if isinstance(cores_raw, list)
-        else []
-    )
-    cpu = h.get("cpu_pct")
-    cpu_val = max(0.0, min(100.0, _safe_num(cpu, 0.0))) if cpu is not None else None
+    per_core = [max(0.0, min(100.0, _safe_num(v, 0.0))) for v in cores_raw[:256]] if isinstance(cores_raw, list) else []
     mem_tot = max(0, _safe_int(h.get("mem_total_mb"), 0))
     mem_avail = max(0, _safe_int(h.get("mem_available_mb"), 0))
     swap_tot = max(0, _safe_int(h.get("swap_total_mb"), 0))
-    swap_used = max(0, _safe_int(h.get("swap_used_mb"), 0))
-    disk_tot = max(0.0, _safe_num(h.get("disk_total_gb"), 0.0))
-    disk_free = max(0.0, _safe_num(h.get("disk_free_gb"), 0.0))
-    temp = h.get("temp_c")
-    temp_val = _safe_num(temp, -999.0) if temp is not None else None
-    if temp_val is not None and not (-40.0 <= temp_val <= 150.0):
-        temp_val = None
-    bat = h.get("battery_pct")
-    bat_val = _safe_int(bat, -1) if bat is not None else -1
+    swap_used = min(swap_tot, max(0, _safe_int(h.get("swap_used_mb"), 0)))
+    disks: list[dict[str, Any]] = []
+    for d in h.get("disks") or []:
+        if not isinstance(d, dict):
+            continue
+        tot = max(0.0, _safe_num(d.get("total_gb"), 0.0))
+        used = max(0.0, _safe_num(d.get("used_gb"), 0.0))
+        disks.append(
+            {
+                "mount": _clean_term_text(d.get("mount") or d.get("device") or "?", 40),
+                "total_gb": tot,
+                "used_gb": used,
+                "pct": _pct(used, tot),
+                "read_kbps": _num_or_none(d.get("read_kbps"), 0, 1e9),
+                "write_kbps": _num_or_none(d.get("write_kbps"), 0, 1e9),
+            }
+        )
+    if not disks and _safe_num(h.get("disk_total_gb"), 0.0) > 0:  # older workers: one work-dir disk
+        tot = _safe_num(h.get("disk_total_gb"), 0.0)
+        used = max(0.0, tot - _safe_num(h.get("disk_free_gb"), 0.0))
+        disks.append({"mount": "workdir", "total_gb": tot, "used_gb": used, "pct": _pct(used, tot),
+                      "read_kbps": None, "write_kbps": None})
+    ifaces = []
+    for i in h.get("net_ifaces") or []:
+        if isinstance(i, dict) and i.get("name"):
+            ifaces.append(
+                {
+                    "name": _clean_term_text(i.get("name"), 16),
+                    "rx_kbps": max(0.0, _safe_num(i.get("rx_kbps"), 0.0)),
+                    "tx_kbps": max(0.0, _safe_num(i.get("tx_kbps"), 0.0)),
+                    "rx_total_mb": max(0.0, _safe_num(i.get("rx_total_mb"), 0.0)),
+                    "tx_total_mb": max(0.0, _safe_num(i.get("tx_total_mb"), 0.0)),
+                }
+            )
     rx = h.get("net_rx_kbps")
     tx = h.get("net_tx_kbps")
+    bat = _safe_int(h.get("battery_pct"), -1) if h.get("battery_pct") is not None else -1
+    temp = _num_or_none(h.get("temp_c"), -40, 150)
     return {
+        "id": _clean_term_text(node.get("id", "?"), 24) or "?",
         "online": online,
-        "cpu": cpu_val if online else None,
+        "ready": bool(node.get("ready_for_jobs")),
+        "cpu": max(0.0, min(100.0, _safe_num(h.get("cpu_pct"), 0.0))) if (online and h.get("cpu_pct") is not None) else None,
         "per_core": per_core if online else [],
-        "cores": max(0, _safe_int(h.get("cpu_cores"), 0)),
+        "cores": max(0, _safe_int(h.get("cpu_cores"), 0)) or len(per_core),
         "load": tuple(_safe_num(h.get(k), 0.0) for k in ("load_1m", "load_5m", "load_15m")),
+        "cpu_model": _clean_term_text(h.get("cpu_model") or "", 48),
+        "cpu_freq_mhz": _num_or_none(h.get("cpu_freq_mhz"), 1, 20000),
+        "cpu_temp_c": _num_or_none(h.get("cpu_temp_c"), 0, 150),
         "mem_total_mb": mem_tot,
         "mem_used_mb": max(0, mem_tot - mem_avail),
-        "mem_pct": _pct(mem_tot - mem_avail, mem_tot) if online else None,
+        "mem_avail_mb": mem_avail,
+        "mem_cached_mb": max(0, _safe_int(h.get("mem_cached_mb"), 0)) if h.get("mem_cached_mb") is not None else None,
+        "mem_free_mb": max(0, _safe_int(h.get("mem_free_mb"), 0)) if h.get("mem_free_mb") is not None else None,
         "swap_total_mb": swap_tot,
-        "swap_used_mb": min(swap_used, swap_tot),
-        "swap_pct": _pct(swap_used, swap_tot) if online else None,
-        "disk_total_gb": disk_tot,
-        "disk_used_gb": max(0.0, disk_tot - disk_free),
-        "disk_pct": _pct(disk_tot - disk_free, disk_tot) if online else None,
+        "swap_used_mb": swap_used,
+        "disks": disks if online else [],
+        "ifaces": ifaces if online else [],
         "rx_kbps": max(0.0, _safe_num(rx, 0.0)) if (online and rx is not None) else None,
         "tx_kbps": max(0.0, _safe_num(tx, 0.0)) if (online and tx is not None) else None,
-        "temp_c": temp_val if online else None,
-        "battery_pct": bat_val if (online and 0 <= bat_val <= 100) else None,
+        "temp_c": temp if online else None,
+        "battery_pct": bat if (online and 0 <= bat <= 100 and h.get("has_battery", True) is not False) else None,
         "battery_status": _clean_term_text(h.get("battery_status") or "", 16),
-        "battery_health": _clean_term_text(h.get("battery_health") or "", 16),
         "uptime_sec": _safe_int(h.get("uptime_sec"), -1) if h.get("uptime_sec") is not None else None,
         "active_jobs": max(0, _safe_int(h.get("active_jobs"), 0)),
         "max_concurrency": max(1, _safe_int(h.get("max_concurrency", node.get("max_concurrency", 2)), 2)),
-        "ready": bool(node.get("ready_for_jobs")),
         "reasons": [_clean_term_text(r, 40) for r in (h.get("not_ready_reasons") or []) if isinstance(r, str)],
-        "top_processes": [p for p in (h.get("top_processes") or []) if isinstance(p, dict)],
-        "managed_services": [s for s in (h.get("managed_services") or []) if isinstance(s, dict)],
-        "os": _clean_term_text(h.get("os_env") or "", 16),
-        "arch": _clean_term_text(h.get("arch") or "", 12),
+        "processes": [p for p in (h.get("top_processes") or []) if isinstance(p, dict)] if online else [],
+        "services": [s for s in (h.get("managed_services") or []) if isinstance(s, dict)] if online else [],
     }
 
 
-def cluster_metrics(nodes: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate of every online phone, in the same shape as `node_metrics()`."""
-    ms = [node_metrics(n) for n in nodes]
+def combined_metrics(ms: list[dict[str, Any]]) -> dict[str, Any]:
+    """Cluster totals over the online phones in `ms` (outputs of `node_metrics`)."""
     online = [m for m in ms if m["online"]]
-    cpus = [m["cpu"] for m in online if m["cpu"] is not None]
-    weights = [max(1, m["cores"]) for m in online if m["cpu"] is not None]
-    mem_tot = sum(m["mem_total_mb"] for m in online)
-    mem_used = sum(m["mem_used_mb"] for m in online)
-    swap_tot = sum(m["swap_total_mb"] for m in online)
-    swap_used = sum(m["swap_used_mb"] for m in online)
-    disk_tot = sum(m["disk_total_gb"] for m in online)
-    disk_used = sum(m["disk_used_gb"] for m in online)
+    cpus = [(m["cpu"], max(1, m["cores"])) for m in online if m["cpu"] is not None]
+
+    def total(key: str) -> int:
+        return sum(m[key] or 0 for m in online)
+
+    cached = [m["mem_cached_mb"] for m in online if m["mem_cached_mb"] is not None]
+    free = [m["mem_free_mb"] for m in online if m["mem_free_mb"] is not None]
     rx = [m["rx_kbps"] for m in online if m["rx_kbps"] is not None]
     tx = [m["tx_kbps"] for m in online if m["tx_kbps"] is not None]
-    temps = [m["temp_c"] for m in online if m["temp_c"] is not None]
+    temps = [t for t in ((m["cpu_temp_c"] if m["cpu_temp_c"] is not None else m["temp_c"]) for m in online) if t is not None]
     bats = [m["battery_pct"] for m in online if m["battery_pct"] is not None]
+    freqs = [m["cpu_freq_mhz"] for m in online if m["cpu_freq_mhz"]]
+    ups = [m["uptime_sec"] for m in online if m["uptime_sec"]]
     return {
-        "online": bool(online),
-        "cpu": (sum(c * w for c, w in zip(cpus, weights)) / sum(weights)) if cpus else None,
-        "per_core": [],
-        "cores": sum(m["cores"] for m in online),
-        "load": (0.0, 0.0, 0.0),
-        "mem_total_mb": mem_tot,
-        "mem_used_mb": mem_used,
-        "mem_pct": _pct(mem_used, mem_tot),
-        "swap_total_mb": swap_tot,
-        "swap_used_mb": swap_used,
-        "swap_pct": _pct(swap_used, swap_tot),
-        "disk_total_gb": disk_tot,
-        "disk_used_gb": disk_used,
-        "disk_pct": _pct(disk_used, disk_tot),
-        "rx_kbps": sum(rx) if rx else None,
-        "tx_kbps": sum(tx) if tx else None,
-        "temp_c": max(temps) if temps else None,
-        "battery_pct": min(bats) if bats else None,
-        "battery_status": "lowest" if bats else "",
-        "battery_health": "",
-        "uptime_sec": None,
-        "active_jobs": sum(m["active_jobs"] for m in online),
-        "max_concurrency": sum(m["max_concurrency"] for m in online) or 1,
-        "ready": any(m["ready"] for m in online),
-        "reasons": [],
-        "top_processes": [],
-        "managed_services": [],
-        "os": "",
-        "arch": "",
         "online_count": len(online),
         "total_count": len(ms),
+        "cpu": (sum(c * w for c, w in cpus) / sum(w for _, w in cpus)) if cpus else None,
+        "cores": total("cores"),
+        "load": tuple(sum(m["load"][i] for m in online) for i in range(3)),
+        "cpu_freq_mhz": (sum(freqs) / len(freqs)) if freqs else None,
+        "cpu_temp_c": max(temps) if temps else None,
+        "mem_total_mb": total("mem_total_mb"),
+        "mem_used_mb": total("mem_used_mb"),
+        "mem_avail_mb": total("mem_avail_mb"),
+        "mem_cached_mb": sum(cached) if cached else None,
+        "mem_free_mb": sum(free) if free else None,
+        "swap_total_mb": total("swap_total_mb"),
+        "swap_used_mb": total("swap_used_mb"),
+        "rx_kbps": sum(rx) if rx else None,
+        "tx_kbps": sum(tx) if tx else None,
+        "battery_pct": min(bats) if bats else None,
+        "uptime_sec": max(ups) if ups else None,
     }
+
+
+class Series:
+    """A ring buffer plus the highest value seen (btop's "Top")."""
+
+    def __init__(self, maxlen: int = HISTORY_LEN) -> None:
+        self.values: collections.deque[float] = collections.deque(maxlen=maxlen)
+        self.peak = 0.0
+
+    def add(self, val: float) -> None:
+        self.values.append(val)
+        self.peak = max(self.peak, val)
 
 
 class TopModel:
-    """Latest cluster data plus per-phone history, updated from the poller thread."""
+    """Latest cluster data plus history (CPU per phone and per core, network per interface)."""
 
     def __init__(self, maxlen: int = HISTORY_LEN) -> None:
         self.maxlen = maxlen
         self.lock = threading.Lock()
         self.summary: dict[str, Any] = {}
         self.jobs: list[dict[str, Any]] = []
-        self.history: dict[str, NodeHistory] = {}
+        self.cpu: dict[str, Series] = {}  # CLUSTER_KEY or node id
+        self.cores: dict[str, list[Series]] = {}
+        self.net: dict[str, tuple[Series, Series]] = {}  # ALL_NET, "node" or "node:iface" -> (down, up)
+        self.net_totals: dict[str, tuple[float, float]] = {}
         self.updated_at: float = 0.0
         self.error: str = ""
 
+    def _series(self, key: str) -> Series:
+        return self.cpu.setdefault(key, Series(self.maxlen))
+
+    def _net(self, key: str, rx: float, tx: float, totals: tuple[float, float] | None = None) -> None:
+        down, up = self.net.setdefault(key, (Series(self.maxlen), Series(self.maxlen)))
+        down.add(rx)
+        up.add(tx)
+        if totals is not None:
+            self.net_totals[key] = totals
+
     def ingest(self, summary: dict[str, Any], jobs: list[dict[str, Any]] | None = None) -> None:
         nodes = [n for n in (summary.get("nodes") or []) if isinstance(n, dict)]
+        ms = [node_metrics(n) for n in nodes]
         with self.lock:
             self.summary = summary
             self.jobs = [j for j in (jobs or []) if isinstance(j, dict)]
             self.updated_at = time.time()
             self.error = ""
-            seen = {CLUSTER_KEY}
-            for key, metrics in [(CLUSTER_KEY, cluster_metrics(nodes))] + [
-                (str(n.get("id") or "?"), node_metrics(n)) for n in nodes
-            ]:
-                seen.add(key)
-                hist = self.history.setdefault(key, NodeHistory(self.maxlen))
-                if not metrics["online"]:
+            comb = combined_metrics(ms)
+            if comb["online_count"]:
+                self._series(CLUSTER_KEY).add(comb["cpu"] or 0.0)
+                all_tot = (
+                    sum(i["rx_total_mb"] for m in ms for i in m["ifaces"]),
+                    sum(i["tx_total_mb"] for m in ms for i in m["ifaces"]),
+                )
+                self._net(ALL_NET, comb["rx_kbps"] or 0.0, comb["tx_kbps"] or 0.0, all_tot if any(m["ifaces"] for m in ms) else None)
+            seen = {CLUSTER_KEY, ALL_NET}
+            for m in ms:
+                nid = m["id"]
+                seen.add(nid)
+                if not m["online"]:
                     continue
-                hist.cpu.append(metrics["cpu"] if metrics["cpu"] is not None else 0.0)
-                hist.mem.append(metrics["mem_pct"] or 0.0)
-                hist.swap.append(metrics["swap_pct"] or 0.0)
-                hist.rx.append(metrics["rx_kbps"] or 0.0)
-                hist.tx.append(metrics["tx_kbps"] or 0.0)
-                if metrics["temp_c"] is not None:
-                    hist.temp.append(metrics["temp_c"])
-                if metrics["battery_pct"] is not None:
-                    hist.battery.append(float(metrics["battery_pct"]))
-                if metrics["per_core"]:
-                    hist.add_cores(metrics["per_core"])
-            for stale in [k for k in self.history if k not in seen]:
-                self.history.pop(stale, None)
+                self._series(nid).add(m["cpu"] or 0.0)
+                if m["per_core"]:
+                    buf = self.cores.get(nid)
+                    if buf is None or len(buf) != len(m["per_core"]):
+                        buf = self.cores[nid] = [Series(self.maxlen) for _ in m["per_core"]]
+                    for s, v in zip(buf, m["per_core"]):
+                        s.add(v)
+                node_tot = (sum(i["rx_total_mb"] for i in m["ifaces"]), sum(i["tx_total_mb"] for i in m["ifaces"]))
+                self._net(nid, m["rx_kbps"] or 0.0, m["tx_kbps"] or 0.0, node_tot if m["ifaces"] else None)
+                for i in m["ifaces"]:
+                    key = f"{nid}:{i['name']}"
+                    seen.add(key)
+                    self._net(key, i["rx_kbps"], i["tx_kbps"], (i["rx_total_mb"], i["tx_total_mb"]))
+            for store in (self.cpu, self.cores, self.net, self.net_totals):
+                for stale in [k for k in store if k not in seen]:
+                    store.pop(stale, None)
 
     def record_error(self, message: str) -> None:
         with self.lock:
@@ -310,10 +363,16 @@ class TopModel:
 
 @dataclass
 class UIState:
-    selected: int = 0  # 0 = whole cluster, 1.. = phones in list order
-    panel: str = "procs"
-    sort_by: str = "config"
-    pool: str = "all"
+    focus: str = ""  # "" = whole cluster, else a node id (Tab cycles)
+    boxes: set[str] = field(default_factory=lambda: set(BOXES))
+    net_sel: str = ALL_NET  # ALL_NET, "node" or "node:iface" (b / n cycle)
+    proc_view: str = "procs"
+    proc_sort: str = "cpu"
+    proc_reverse: bool = False
+    proc_tree: bool = False
+    per_core: bool = False
+    proc_filter: str = ""
+    proc_sel: int = 0
     paused: bool = False
     interval: float = 2.0
     show_help: bool = False
@@ -322,32 +381,53 @@ class UIState:
     prompt_text: str = ""
 
 
-def visible_nodes(summary: dict[str, Any], ui: UIState) -> list[dict[str, Any]]:
-    nodes = [n for n in (summary.get("nodes") or []) if isinstance(n, dict)]
-    if ui.pool != "all":
-        nodes = [n for n in nodes if str(n.get("pool", "")) == ui.pool]
-    return _sort_nodes_for_tui(nodes, sort_by=ui.sort_by)
-
-
 # ---------------------------------------------------------------------------
 # Drawing helpers
 # ---------------------------------------------------------------------------
 
 
-def fmt_mb(mb: float) -> str:
-    return f"{mb / 1024:.1f}G" if mb >= 1024 else f"{int(mb)}M"
+def fmt_mb(mb: float | None) -> str:
+    if mb is None:
+        return "n/a"
+    if mb >= 1024 * 1024:
+        return f"{mb / 1024 / 1024:.2f} TiB"
+    if mb >= 1024:
+        return f"{mb / 1024:.2f} GiB"
+    return f"{mb:.0f} MiB"
+
+
+def fmt_gb(gb: float) -> str:
+    return fmt_mb(gb * 1024)
 
 
 def fmt_rate(kbps: float | None) -> str:
     if kbps is None:
         return "n/a"
     if kbps >= 1024:
-        return f"{kbps / 1024:.1f} MB/s"
-    return f"{kbps:.1f} KB/s"
+        return f"{kbps / 1024:.1f} MiB/s"
+    if kbps >= 1:
+        return f"{kbps:.1f} KiB/s"
+    return f"{kbps * 1024:.0f} Byte/s"
+
+
+def fmt_short_rate(kbps: float | None) -> str:
+    if kbps is None:
+        return "-"
+    if kbps >= 1024:
+        return f"{kbps / 1024:.0f}M"
+    return f"{kbps:.0f}K"
+
+
+def fmt_short_mem(mb: float) -> str:
+    if mb >= 1024:
+        return f"{mb / 1024:.1f}G"
+    if mb >= 1:
+        return f"{mb:.0f}M"
+    return f"{mb * 1024:.0f}K"
 
 
 def draw_meter(cv: Canvas, y: int, x: int, width: int, pct: float | None) -> None:
-    """btop-style meter: colored squares up to pct, dim squares after (gradient green -> red)."""
+    """btop meter: colored squares up to pct (gradient green -> red along the bar), dim squares after."""
     if width <= 0:
         return
     if pct is None:
@@ -355,18 +435,14 @@ def draw_meter(cv: Canvas, y: int, x: int, width: int, pct: float | None) -> Non
         return
     filled = int(round(max(0.0, min(100.0, pct)) / 100.0 * width))
     for i in range(width):
-        if i < filled:
-            style = _level_style((i + 1) / width * 100.0)
-            cv.put(y, x + i, METER_CHAR, style)
-        else:
-            cv.put(y, x + i, METER_CHAR, "meter_empty")
+        cv.put(y, x + i, METER_CHAR, _level_style((i + 1) / width * 100.0) if i < filled else "meter_empty")
 
 
 def draw_graph(
     cv: Canvas, y: int, x: int, height: int, width: int, values: Iterable[float], max_val: float = 100.0,
-    styles: tuple[str, str, str] = ("ok", "warn", "bad"),
+    styles: tuple[str, str, str] = ("ok", "warn", "bad"), downward: bool = False,
 ) -> None:
-    """Multi-row block graph, newest sample on the right. Row color by height (low/mid/high)."""
+    """Multi-row block graph, newest sample on the right. `downward` hangs bars from the top (btop upload)."""
     if height <= 0 or width <= 0:
         return
     vals = list(values)[-width:]
@@ -374,16 +450,16 @@ def draw_graph(
     offset = width - len(vals)
     for col, v in enumerate(vals):
         units = max(0.0, min(1.0, _safe_num(v, 0.0) / top)) * height * 8
-        for row in range(height):  # row 0 = bottom
-            cell_units = max(0.0, min(8.0, units - row * 8))
-            idx = int(round(cell_units))
+        for row in range(height):  # row 0 = baseline
+            idx = int(round(max(0.0, min(8.0, units - row * 8))))
             if idx <= 0:
                 continue
             frac = (row + 1) / height
             style = styles[0] if frac <= 0.5 else (styles[1] if frac <= 0.8 else styles[2])
-            cv.put(y + height - 1 - row, x + offset + col, GRAPH_CHARS[idx], style)
-    if not vals:
-        cv.put(y + height - 1, x, "·" * width, "dim")
+            if downward:
+                cv.put(y + row, x + offset + col, "█" if idx >= 6 else "▀", style)
+            else:
+                cv.put(y + height - 1 - row, x + offset + col, GRAPH_CHARS[idx], style)
 
 
 def sparkline(values: Iterable[float], width: int, max_val: float = 100.0) -> str:
@@ -393,396 +469,542 @@ def sparkline(values: Iterable[float], width: int, max_val: float = 100.0) -> st
     return ("·" * (width - len(chars))) + "".join(chars)
 
 
-def _label_value(cv: Canvas, y: int, x: int, w: int, label: str, value: str, style: str = "default") -> None:
-    cv.put(y, x, label, "dim", max_w=w)
-    cv.put(y, x + max(0, w - len(value)), value, style, max_w=w)
+def _lr(cv: Canvas, y: int, x: int, w: int, left: str, right: str, ls: str = "default", rs: str = "default") -> None:
+    cv.put(y, x, left, ls, max_w=w)
+    if right:
+        cv.put(y, x + max(len(left) + 1, w - len(right)), right, rs, max_w=max(0, w - len(left) - 1))
 
 
-def _status_dot(node: dict[str, Any]) -> tuple[str, str]:
-    if not node.get("online"):
-        return "✕", "bad"
-    if node.get("quarantined"):
-        return "✕", "bad"
-    if node.get("ready_for_jobs"):
-        return "●", "ok"
-    return "●", "warn"
+def _scope(ms: list[dict[str, Any]], ui: UIState) -> list[dict[str, Any]]:
+    if ui.focus:
+        picked = [m for m in ms if m["id"] == ui.focus]
+        if picked:
+            return picked
+        ui.focus = ""
+    return ms
 
 
 # ---------------------------------------------------------------------------
-# Panels
+# ¹cpu
 # ---------------------------------------------------------------------------
 
 
-def _entry_title(entry: dict[str, Any] | None, m: dict[str, Any]) -> str:
-    if entry is None:
-        return f"cluster · {m.get('online_count', 0)}/{m.get('total_count', 0)} online · {m['cores']} cores"
-    nid = _clean_term_text(entry.get("id", "?"), 24)
-    parts = [nid]
-    if m["cores"]:
-        parts.append(f"{m['cores']} cores")
-    if m["arch"]:
-        parts.append(m["arch"])
-    if any(m["load"]):
-        parts.append("load " + " ".join(f"{v:.2f}" for v in m["load"]))
-    return " · ".join(parts)
+def _core_lines(scope: list[dict[str, Any]], model: TopModel) -> list[tuple[str, Any]]:
+    """Per phone: a header line, then its cores as (label, history, value) cells."""
+    out: list[tuple[str, Any]] = []
+    for m in scope:
+        if len(scope) > 1:  # with one phone focused, the CPU line above already is that phone
+            out.append(("node", m))
+        if not m["online"]:
+            continue
+        if not m["per_core"]:
+            out.append(("note", "  per-core usage not reported"))
+            continue
+        hist = model.cores.get(m["id"]) or []
+        cells = [(f"C{i}", list(hist[i].values) if i < len(hist) else [v], v) for i, v in enumerate(m["per_core"])]
+        out.append(("cells", (m, cells)))
+    return out
+
+
+def _fit_core_lines(lines: list[tuple[str, Any]], avail: int, inner_w: int) -> list[tuple[str, Any]]:
+    """Lay cores out in as many columns as fit; fall back to one-line strips, then to headers only."""
+    if avail <= 0:
+        return []
+    for min_cell in (20, 15, 12):
+        cols = max(1, inner_w // min_cell)
+        out: list[tuple[str, Any]] = []
+        for kind, payload in lines:
+            if kind == "cells":
+                cells = payload[1]
+                for i in range(0, len(cells), cols):
+                    out.append(("cores", (cols, cells[i:i + cols])))
+            else:
+                out.append((kind, payload))
+        if len(out) <= avail:
+            return out
+    strips = [("strip", (p[0], [c[2] for c in p[1]])) if k == "cells" else (k, p) for k, p in lines]
+    if len(strips) <= avail:
+        return strips
+    headers = [x for x in lines if x[0] == "node"]
+    if len(headers) <= avail:
+        return headers
+    # Not even one line per phone: pack "name cpu%" for every phone into the lines we have
+    cells = []
+    for _k, m in headers:
+        cpu = f"{m['cpu']:.0f}%" if m["cpu"] is not None else ("off" if not m["online"] else "-")
+        cells.append(f"{m['id'][:10]} {cpu}")
+    packed: list[tuple[str, Any]] = []
+    line = ""
+    for idx, cell in enumerate(cells):
+        rest = len(cells) - idx
+        if line and len(line) + len(cell) + 2 > inner_w:
+            if len(packed) + 1 >= avail:  # last line: say how many phones did not fit
+                line = f"{line}  +{rest}" if len(line) + len(str(rest)) + 3 <= inner_w else line
+                break
+            packed.append(("note", line))
+            line = ""
+        line = f"{line}  {cell}" if line else cell
+    if line:
+        packed.append(("note", line))
+    return packed
 
 
 def draw_cpu_box(
-    cv: Canvas, y: int, x: int, h: int, w: int, entry: dict[str, Any] | None, m: dict[str, Any],
-    hist: NodeHistory | None, nodes: list[dict[str, Any]],
+    cv: Canvas, y: int, h: int, w: int, model: TopModel, ms: list[dict[str, Any]], ui: UIState,
+    updated: float, error: str,
 ) -> None:
-    cv.box(y, x, h, w, "cpu", subtitle=_entry_title(entry, m))
-    iy, ix, ih, iw = y + 1, x + 2, h - 2, w - 4
-    if ih <= 0 or iw <= 0:
+    cv.box(y, 0, h, w, "cpu", num=BOX_NUM["cpu"])
+    scope = _scope(ms, ui)
+    comb = combined_metrics(scope)
+    # Top border like btop: focus, clock (centered), battery meter and refresh interval
+    x = cv.label(y, 6, ui.focus or "all phones", "accent")
+    clock = time.strftime("%H:%M:%S", time.localtime(updated or time.time()))
+    cx = max(x + 1, (w - len(clock)) // 2)
+    cv.put(y, cx, clock, "bold")
+    right = "! " + error[:40] if error else ("paused" if ui.paused else f"{ui.interval * 1000:.0f}ms")
+    rx = max(cx + len(clock) + 2, w - len(right) - 4)
+    cv.label(y, rx, right, "bad" if error else ("warn" if ui.paused else "default"))
+    if comb["battery_pct"] is not None:
+        bat_txt = f"BAT {comb['battery_pct']:3d}% "
+        bx = rx - len(bat_txt) - 13
+        if bx > cx + len(clock) + 1:
+            nx = cv.put(y, bx, "┐", "border")
+            nx = cv.put(y, nx, bat_txt, "default")
+            draw_meter(cv, y, nx, 10, float(comb["battery_pct"]))
+            cv.put(y, nx + 10, "┌", "border")
+    iy, ih = y + 1, h - 2
+    if ih <= 1:
         return
-    if entry is None:
-        rows = [
-            (_clean_term_text(n.get("id", "?"), 14), node_metrics(n)["cpu"], node_metrics(n)["online"])
-            for n in nodes
-        ]
-    else:
-        rows = [(f"C{i}", v, True) for i, v in enumerate(m["per_core"])]
-    label_w = max([len(r[0]) for r in rows] + [3])
-    cell_w = label_w + 1 + 10 + 5  # "C0 ■■■■■■■■■■ 45%"
-    want_cols = 1 if not rows else max(1, math.ceil(len(rows) / max(1, ih - 1)))
-    right_w = min(iw - 10, max(want_cols * (cell_w + 1), 0 if rows else 44)) if iw >= 50 else iw
-    graph_w = iw - right_w - 2
-    total = m["cpu"]
-    if graph_w >= 10:
-        draw_graph(cv, iy, ix, ih, graph_w, hist.cpu if hist else [], 100.0)
-        rx = ix + graph_w + 2
-    else:
-        rx = ix
-        right_w = iw
-    # Total line
-    total_txt = f"{total:5.1f}%" if total is not None else "  n/a"
-    cv.put(iy, rx, "CPU".ljust(label_w + 1), "bold")
-    meter_w = max(4, min(30, right_w - label_w - 8)) if want_cols == 1 else max(4, right_w - label_w - 8)
-    draw_meter(cv, iy, rx + label_w + 1, meter_w, total)
-    cv.put(iy, rx + label_w + 2 + meter_w, total_txt, _level_style(total or 0.0))
-    if not rows:
-        msg = (
-            "per-core usage not reported by this phone"
-            if entry is not None and m["online"]
-            else ("offline" if entry is not None else "no phones online")
-        )
-        cv.put(iy + 1, rx, msg, "dim", max_w=right_w)
-        return
-    lines_avail = ih - 1
-    cols = max(1, math.ceil(len(rows) / max(1, lines_avail)))
-    col_w = max(label_w + 10, right_w // cols)
-    bar_w = max(3, min(20, col_w - label_w - 7))
-    for i, (label, val, online) in enumerate(rows):
-        col, row = divmod(i, max(1, lines_avail))
-        if col >= cols or row >= lines_avail:
+    panel_w = min(w - 4, max(34, int(w * 0.42)))
+    show_graph = w - panel_w - 4 >= 16
+    if not show_graph:
+        panel_w = w - 2
+    px = w - panel_w - 1
+    title = scope[0]["cpu_model"] if (len(scope) == 1 and scope[0]["cpu_model"]) else (
+        f"{comb['online_count']}/{comb['total_count']} phones · {comb['cores']} cores")
+    freq = f"{comb['cpu_freq_mhz'] / 1000:.1f} GHz" if comb["cpu_freq_mhz"] else ""
+    cv.box(iy, px, ih, panel_w)
+    cv.put(iy, px + 2, title, "title", max_w=panel_w - len(freq) - 6)
+    if freq:
+        cv.put(iy, px + panel_w - len(freq) - 2, freq, "default")
+    inner_x, inner_w, inner_h = px + 1, panel_w - 2, ih - 2
+    row = iy + 1
+    if inner_h >= 1:
+        temp = comb["cpu_temp_c"]
+        tail = f"{comb['cpu']:4.0f}%" if comb["cpu"] is not None else "  n/a"
+        temp_txt = f" {temp:3.0f}°C" if temp is not None else ""
+        meter_w = max(4, inner_w - 4 - len(tail) - len(temp_txt) - 1)
+        cv.put(row, inner_x, "CPU ", "bold")
+        draw_meter(cv, row, inner_x + 4, meter_w, comb["cpu"])
+        cv.put(row, inner_x + 4 + meter_w, tail, _level_style(comb["cpu"] or 0.0))
+        if temp_txt:
+            cv.put(row, inner_x + inner_w - len(temp_txt), temp_txt, "bad" if (temp or 0) >= 70 else "cyan")
+        row += 1
+    reserve = 1 if inner_h >= 4 else 0  # load average line
+    last_row = iy + inner_h - reserve  # last usable row (inclusive)
+    for kind, payload in _fit_core_lines(_core_lines(scope, model), last_row - row + 1, inner_w):
+        if row > last_row:
             break
-        cx = rx + col * col_w
-        cy = iy + 1 + row
-        if cx + label_w + 6 > rx + right_w:
-            continue
-        cv.put(cy, cx, label.ljust(label_w), "dim")
-        if not online or val is None:
-            cv.put(cy, cx + label_w + 1, "offline" if not online else "n/a", "dim", max_w=bar_w + 5)
-            continue
-        draw_meter(cv, cy, cx + label_w + 1, bar_w, val)
-        cv.put(cy, cx + label_w + 2 + bar_w, f"{val:3.0f}%", _level_style(val), max_w=4)
+        if kind == "node":
+            m = payload
+            name = m["id"][: max(4, inner_w - 22)]
+            cv.put(row, inner_x, name, "accent" if m["online"] else "bad")
+            if m["online"]:
+                mw = max(3, min(12, inner_w - len(name) - 14))
+                draw_meter(cv, row, inner_x + len(name) + 1, mw, m["cpu"])
+                state = f"{m['cpu']:4.0f}%" if m["cpu"] is not None else "  n/a"
+                cv.put(row, inner_x + len(name) + 1 + mw, state, _level_style(m["cpu"] or 0.0))
+                temp = m["cpu_temp_c"] if m["cpu_temp_c"] is not None else m["temp_c"]
+                if temp is not None:
+                    t_txt = f"{temp:3.0f}°C"
+                    cv.put(row, inner_x + inner_w - len(t_txt), t_txt, "bad" if temp >= 70 else "cyan")
+            else:
+                cv.put(row, inner_x + inner_w - 7, "offline", "bad")
+        elif kind == "cores":
+            cols, cells = payload
+            col_w = inner_w // cols
+            for c, (label, series, val) in enumerate(cells):
+                ccx = inner_x + c * col_w
+                bar_w = max(1, col_w - 4 - 7)  # label, sparkline, " 100%", one space gap
+                cv.put(row, ccx, label.ljust(4), "dim")
+                cv.put(row, ccx + 4, sparkline(series, bar_w), "cyan")
+                cv.put(row, ccx + 4 + bar_w, f"{val:5.0f}%", _level_style(val))
+        elif kind == "strip":
+            m, vals = payload
+            head = f"  {len(vals)}c "
+            cv.put(row, inner_x, head, "dim")
+            cv.put(row, inner_x + len(head), "".join(GRAPH_CHARS[max(1, int(round(v / 100 * 8)))] for v in vals),
+                   "cyan", max_w=inner_w - len(head))
+        elif kind == "note":
+            cv.put(row, inner_x, payload, "dim", max_w=inner_w)
+        row += 1
+    if reserve:
+        _lr(cv, iy + inner_h, inner_x, inner_w, "", "Load avg: " + " ".join(f"{v:.2f}" for v in comb["load"]))
+    if show_graph:
+        gx, gw = 2, px - 3
+        series = model.cpu.get(ui.focus or CLUSTER_KEY)
+        draw_graph(cv, iy, gx, ih - 1, gw, series.values if series else [], 100.0)
+        foot = (f"up {_format_uptime(comb['uptime_sec'])}   " if comb["uptime_sec"] else "") + (
+            f"{comb['online_count']}/{comb['total_count']} phones online")
+        cv.put(iy + ih - 1, gx, foot, "dim", max_w=gw)
 
 
-def draw_mem_box(cv: Canvas, y: int, x: int, h: int, w: int, m: dict[str, Any], hist: NodeHistory | None) -> None:
-    cv.box(y, x, h, w, "mem")
-    iy, ix, iw = y + 1, x + 2, w - 4
+# ---------------------------------------------------------------------------
+# ²mem + disks
+# ---------------------------------------------------------------------------
+
+
+def draw_mem_box(cv: Canvas, y: int, x: int, h: int, w: int, ms: list[dict[str, Any]], ui: UIState) -> None:
+    cv.box(y, x, h, w, "mem", num=BOX_NUM["mem"])
+    c = combined_metrics(_scope(ms, ui))
+    ix, iw, iy, ih = x + 1, w - 2, y + 1, h - 2
+    tot = c["mem_total_mb"]
     rows = [
-        ("RAM", m["mem_pct"], f"{fmt_mb(m['mem_used_mb'])}/{fmt_mb(m['mem_total_mb'])}", hist.mem if hist else []),
-        ("Swap", m["swap_pct"], f"{fmt_mb(m['swap_used_mb'])}/{fmt_mb(m['swap_total_mb'])}" if m["swap_total_mb"] else "none", hist.swap if hist else []),
-        ("Disk", m["disk_pct"], f"{m['disk_used_gb']:.0f}/{m['disk_total_gb']:.0f}G" if m["disk_total_gb"] else "n/a", []),
+        ("Total:", fmt_mb(tot) if tot else "n/a", None),
+        ("Used:", fmt_mb(c["mem_used_mb"]), _pct(c["mem_used_mb"], tot)),
+        ("Available:", fmt_mb(c["mem_avail_mb"]), _pct(c["mem_avail_mb"], tot)),
+        ("Cached:", fmt_mb(c["mem_cached_mb"]), _pct(c["mem_cached_mb"], tot) if c["mem_cached_mb"] is not None else None),
+        ("Free:", fmt_mb(c["mem_free_mb"]), _pct(c["mem_free_mb"], tot) if c["mem_free_mb"] is not None else None),
+        ("Swap:", (fmt_mb(c["swap_used_mb"]) + " / " + fmt_mb(c["swap_total_mb"])) if c["swap_total_mb"] else "none",
+         _pct(c["swap_used_mb"], c["swap_total_mb"]) if c["swap_total_mb"] else None),
     ]
-    line = 0
-    for label, pct, detail, series in rows:
-        if line >= h - 2:
+    two_line = ih >= len(rows) * 2 - 1
+    row = iy
+    for label, value, pct in rows:
+        if row >= iy + ih:
             break
-        pct_txt = f"{pct:3.0f}%" if pct is not None else " n/a"
-        head = f"{label:<5}"
-        meter_w = max(3, min(24, iw - len(head) - len(detail) - 8))
-        cv.put(iy + line, ix, head, "dim")
-        draw_meter(cv, iy + line, ix + len(head), meter_w, pct if (label != "Swap" or m["swap_total_mb"]) else None)
-        cv.put(iy + line, ix + len(head) + meter_w + 1, pct_txt, _level_style(pct or 0.0))
-        cv.put(iy + line, ix + iw - len(detail), detail, "default")
-        line += 1
-        if series and line < h - 2 and h - 2 >= 6:
-            cv.put(iy + line, ix + len(head), sparkline(series, iw - len(head), 100.0), "cyan")
-            line += 1
+        if two_line or label == "Total:":
+            _lr(cv, row, ix, iw, label, value, "bold" if label == "Total:" else "default")
+            row += 1
+            if label == "Total:" or row >= iy + ih:
+                continue
+            cv.put(row, ix + 1, f"{pct:3.0f}%" if pct is not None else "n/a", "default")
+            draw_meter(cv, row, ix + 6, max(3, iw - 7), pct)
+        else:  # one line per row: label, meter, value
+            cv.put(row, ix, label, "default")
+            mw = max(3, iw - 11 - len(value) - 1)
+            draw_meter(cv, row, ix + 11, mw, pct)
+            cv.put(row, ix + iw - len(value), value, "default")
+        row += 1
 
 
-def draw_net_box(cv: Canvas, y: int, x: int, h: int, w: int, m: dict[str, Any], hist: NodeHistory | None) -> None:
-    cv.box(y, x, h, w, "net")
-    iy, ix, ih, iw = y + 1, x + 2, h - 2, w - 4
+def draw_disks_box(cv: Canvas, y: int, x: int, h: int, w: int, ms: list[dict[str, Any]], ui: UIState) -> None:
+    cv.box(y, x, h, w, "disks")
+    if w > 12:
+        cv.put(y, x + w - 5, "io", "dim")
+    scope = _scope(ms, ui)
+    ix, iw, iy, ih = x + 1, w - 2, y + 1, h - 2
+    entries = [(m["id"], d) for m in scope for d in m["disks"]]
+    if not entries:
+        cv.put(iy, ix, "no disks reported", "dim", max_w=iw)
+        return
+    two_line = ih >= len(entries) * 2
+    row = iy
+    for nid, d in entries:
+        if row >= iy + ih:
+            break
+        name = d["mount"] if len(scope) == 1 else f"{nid}:{d['mount']}"
+        pct = d["pct"]
+        if two_line:
+            io = ""
+            if d["read_kbps"] is not None or d["write_kbps"] is not None:
+                io = f"▲{fmt_short_rate(d['read_kbps'])} ▼{fmt_short_rate(d['write_kbps'])}  "
+            right = io + fmt_gb(d["total_gb"])
+            if len(name) + len(right) + 1 > iw:  # the name matters more than the IO rates
+                right = fmt_gb(d["total_gb"])
+            _lr(cv, row, ix, iw, name[: max(4, iw - len(right) - 1)], right, "bold")
+            row += 1
+            if row < iy + ih:
+                used_txt = f"Used: {pct:3.0f}%" if pct is not None else "Used:  n/a"
+                used_sz = fmt_gb(d["used_gb"])
+                cv.put(row, ix, used_txt)
+                mw = max(3, iw - len(used_txt) - len(used_sz) - 2)
+                draw_meter(cv, row, ix + len(used_txt) + 1, mw, pct)
+                cv.put(row, ix + iw - len(used_sz), used_sz)
+                row += 1
+        else:
+            pct_txt = f"{pct:4.0f}%" if pct is not None else "  n/a"
+            mw = max(3, min(12, iw - len(pct_txt) - 10))
+            cv.put(row, ix, name[: max(4, iw - mw - len(pct_txt) - 2)], "bold")
+            draw_meter(cv, row, ix + iw - mw - len(pct_txt), mw, pct)
+            cv.put(row, ix + iw - len(pct_txt), pct_txt, _level_style(pct or 0.0))
+            row += 1
+
+
+# ---------------------------------------------------------------------------
+# ³net
+# ---------------------------------------------------------------------------
+
+
+def net_options(ms: list[dict[str, Any]], ui: UIState) -> list[tuple[str, str]]:
+    """(key, label) choices for the net box: all phones, then each phone and each of its interfaces."""
+    opts: list[tuple[str, str]] = [] if ui.focus else [(ALL_NET, "all phones")]
+    for m in _scope(ms, ui):
+        if not m["online"]:
+            continue
+        opts.append((m["id"], m["id"] + " (all)"))
+        for i in m["ifaces"]:
+            opts.append((f"{m['id']}:{i['name']}", f"{m['id']}:{i['name']}"))
+    return opts or [(ALL_NET, "all phones")]
+
+
+def draw_net_box(cv: Canvas, y: int, x: int, h: int, w: int, model: TopModel, ms: list[dict[str, Any]], ui: UIState) -> None:
+    cv.box(y, x, h, w, "net", num=BOX_NUM["net"])
+    opts = net_options(ms, ui)
+    keys = [k for k, _ in opts]
+    if ui.net_sel not in keys:
+        ui.net_sel = keys[0]
+    label = dict(opts)[ui.net_sel][: max(6, w - 18)]
+    lx = max(x + 8, x + w - len(label) - 10)
+    nx = cv.put(y, lx, "┐←", "border")
+    nx = cv.put(y, nx, "b", "hotkey")
+    nx = cv.put(y, nx + 1, label, "default")
+    nx = cv.put(y, nx + 1, "n", "hotkey")
+    cv.put(y, nx, "→┌", "border")
+    ix, iw, iy, ih = x + 1, w - 2, y + 1, h - 2
     if ih <= 0:
         return
-    rx_s = list(hist.rx) if hist else []
-    tx_s = list(hist.tx) if hist else []
-    peak = max(rx_s + tx_s + [1.0])
-    if m["rx_kbps"] is None and m["tx_kbps"] is None:
-        cv.put(iy, ix, "network rate not reported", "dim", max_w=iw)
+    pair = model.net.get(ui.net_sel)
+    if pair is None or not pair[0].values:
+        cv.put(iy, ix + 1, "network rate not reported", "dim", max_w=iw)
         return
-    if ih >= 4:
-        gh = (ih - 2) // 2
-        _label_value(cv, iy, ix, iw, "↓ download", fmt_rate(m["rx_kbps"]), "cyan")
-        draw_graph(cv, iy + 1, ix, gh, iw, rx_s, peak, styles=("cyan", "cyan", "cyan"))
-        _label_value(cv, iy + 1 + gh, ix, iw, "↑ upload", fmt_rate(m["tx_kbps"]), "purple")
-        draw_graph(cv, iy + 2 + gh, ix, ih - 2 - gh, iw, tx_s, peak, styles=("purple", "purple", "purple"))
-    else:
-        _label_value(cv, iy, ix, iw, "↓ " + sparkline(rx_s, max(4, iw - 14), peak), fmt_rate(m["rx_kbps"]), "cyan")
-        if ih > 1:
-            _label_value(cv, iy + 1, ix, iw, "↑ " + sparkline(tx_s, max(4, iw - 14), peak), fmt_rate(m["tx_kbps"]), "purple")
-
-
-def draw_sensors_box(
-    cv: Canvas, y: int, x: int, h: int, w: int, m: dict[str, Any], hist: NodeHistory | None, safety: dict[str, Any]
-) -> None:
-    cv.box(y, x, h, w, "sensors")
-    iy, ix, iw = y + 1, x + 2, w - 4
-    limit = _safe_num(safety.get("max_temp_c", 40.0), 40.0)
-    lines = 0
-    temp = m["temp_c"]
-    if temp is not None:
-        style = "bad" if temp >= limit else ("warn" if temp >= limit - 3 else "ok")
-        val = f"{temp:.1f}°C / limit {limit:.0f}°C"
-    else:
-        style, val = "dim", "not reported"
-    _label_value(cv, iy, ix, iw, "Temp", val, style)
-    lines += 1
-    if hist and hist.temp and lines < h - 2 and h - 2 >= 4:
-        cv.put(iy + lines, ix + 5, sparkline(hist.temp, iw - 5, max(limit + 10.0, 1.0)), style)
-        lines += 1
-    if lines < h - 2:
-        bat = m["battery_pct"]
-        status = " ".join(s for s in (m["battery_status"].lower(), m["battery_health"].lower()) if s and s != "unknown")
-        cv.put(iy + lines, ix, "Batt", "dim")
-        if bat is not None:
-            meter_w = max(3, min(16, iw - 12 - len(status)))
-            draw_meter(cv, iy + lines, ix + 5, meter_w, float(bat))
-            cv.put(iy + lines, ix + 6 + meter_w, f"{bat:3d}%", "ok" if bat >= 30 else "warn")
-            cv.put(iy + lines, ix + iw - len(status), status, "dim", max_w=max(0, iw - meter_w - 11))
-        else:
-            cv.put(iy + lines, ix + iw - 12, "not reported", "dim")
-        lines += 1
-    if lines < h - 2:
-        up = _format_uptime(m["uptime_sec"]) if m["uptime_sec"] is not None and m["uptime_sec"] >= 0 else "-"
-        jobs = f"{m['active_jobs']}/{m['max_concurrency']}"
-        _label_value(cv, iy + lines, ix, iw, "Up " + up, "jobs " + jobs, "accent")
-        lines += 1
-    if lines < h - 2 and m["reasons"]:
-        cv.put(iy + lines, ix, "! " + ", ".join(m["reasons"]), "warn", max_w=iw)
-
-
-def draw_nodes_box(
-    cv: Canvas, y: int, x: int, h: int, w: int, nodes: list[dict[str, Any]], ui: UIState, summary: dict[str, Any]
-) -> None:
-    sub = f"sort {ui.sort_by}" + (f" · pool {ui.pool}" if ui.pool != "all" else "")
-    cv.box(y, x, h, w, "phones", subtitle=sub)
-    iy, ix, ih, iw = y + 1, x + 1, h - 2, w - 2
-    if ih <= 0:
-        return
-    entries: list[dict[str, Any] | None] = [None] + nodes
-    show_cols = iw >= 40
-    name_w = max(8, min(22, iw - (26 if show_cols else 6)))
-    with_header = ih >= 3
-    if with_header:
-        head = f"  {'name':<{name_w}}" + ("  cpu  mem temp  bat" if show_cols else "")
-        cv.put(iy, ix, head[:iw], "dim")
-        iy += 1
-    rows = ih - 1 if with_header else ih
-    start = max(0, min(ui.selected - rows // 2, len(entries) - rows))
-    for row, idx in enumerate(range(start, min(len(entries), start + rows))):
-        entry = entries[idx]
-        cy = iy + row
-        sel = idx == ui.selected
-        base = "sel" if sel else "default"
-        if sel:
-            cv.fill(cy, ix, iw, " ", "sel")
-        if entry is None:
-            cm = cluster_metrics(nodes)
-            cv.put(cy, ix, "◆ ", "sel" if sel else "accent")
-            cv.put(cy, ix + 2, f"{'all phones':<{name_w}}", base, max_w=name_w)
-            m = cm
-        else:
-            dot, dstyle = _status_dot(entry)
-            cv.put(cy, ix, dot + " ", "sel" if sel else dstyle)
-            cv.put(cy, ix + 2, f"{_clean_term_text(entry.get('id', '?'), name_w):<{name_w}}", base, max_w=name_w)
-            m = node_metrics(entry)
-        if not show_cols:
-            continue
-        cx = ix + 2 + name_w
-        if entry is not None and not m["online"]:
-            cv.put(cy, cx, "  offline", "sel" if sel else "bad")
-            continue
-        cells = [
-            (f"{m['cpu']:4.0f}%" if m["cpu"] is not None else "   - ", m["cpu"]),
-            (f"{m['mem_pct']:4.0f}%" if m["mem_pct"] is not None else "   - ", m["mem_pct"]),
-            (f"{m['temp_c']:4.0f}°" if m["temp_c"] is not None else "   - ", None),
-            (f"{m['battery_pct']:4d}%" if m["battery_pct"] is not None else "   - ", None),
+    down, up = pair
+    peak = max(down.peak, up.peak, 1.0)
+    info_w = 26 if iw >= 56 else 0
+    gw = iw - info_w
+    half = max(1, ih // 2)
+    draw_graph(cv, iy, ix, half, gw, down.values, peak, styles=("cyan", "cyan", "accent"))
+    draw_graph(cv, iy + half, ix, ih - half, gw, up.values, peak, styles=("purple", "purple", "bad"), downward=True)
+    cv.put(iy, ix, fmt_short_rate(peak), "dim")
+    tot = model.net_totals.get(ui.net_sel)
+    if info_w:
+        lines = [
+            ("download", "", "title"),
+            ("▼ " + fmt_rate(down.values[-1]), "", "cyan"),
+            ("▼ Top:", fmt_rate(down.peak), "cyan"),
+            ("▼ Total:", fmt_mb(tot[0]) if tot else "n/a", "cyan"),
+            ("▲ " + fmt_rate(up.values[-1]), "", "purple"),
+            ("▲ Top:", fmt_rate(up.peak), "purple"),
+            ("▲ Total:", fmt_mb(tot[1]) if tot else "n/a", "purple"),
+            ("upload", "", "title"),
         ]
-        for text, pct in cells:
-            style = "sel" if sel else (_level_style(pct) if pct is not None else "default")
-            cx = cv.put(cy, cx, " " + text, style)
+        if ih < len(lines):
+            lines = [ln for ln in lines if ln[2] != "title"][:ih]
+        top = iy + max(0, (ih - len(lines)) // 2)
+        bx = ix + gw + 1
+        for i, (left, right, style) in enumerate(lines):
+            _lr(cv, top + i, bx, info_w - 2, left, right, style, style)
+    else:
+        _lr(cv, iy + ih - 1, ix + 5, gw - 6, "▼" + fmt_rate(down.values[-1]), "▲" + fmt_rate(up.values[-1]), "cyan", "purple")
 
 
-def _proc_rows(entry: dict[str, Any] | None, m: dict[str, Any], nodes: list[dict[str, Any]]) -> list[tuple[str, ...]]:
-    rows: list[tuple[str, float, float, str, str]] = []
-    sources = [(entry, m)] if entry is not None else [(n, node_metrics(n)) for n in nodes]
-    for node, nm in sources:
-        nid = _clean_term_text((node or {}).get("id", ""), 14)
-        for p in nm["top_processes"]:
+# ---------------------------------------------------------------------------
+# ⁴proc
+# ---------------------------------------------------------------------------
+
+
+def proc_rows(ms: list[dict[str, Any]], ui: UIState) -> list[dict[str, Any]]:
+    """Process rows of the phones in scope, filtered and sorted like btop."""
+    rows: list[dict[str, Any]] = []
+    for m in _scope(ms, ui):
+        cores = max(1, m["cores"])
+        for p in m["processes"]:
+            cpu = max(0.0, _safe_num(p.get("cpu_pct"), 0.0))
             rows.append(
+                {
+                    "node": m["id"],
+                    "pid": _safe_int(p.get("pid"), 0),
+                    "program": _clean_term_text(p.get("name", "?"), 32),
+                    "command": _clean_term_text(p.get("command") or p.get("name") or "", 200),
+                    "threads": _safe_int(p.get("threads"), 0) if p.get("threads") is not None else None,
+                    "user": _clean_term_text(p.get("user") or "", 16),
+                    "mem_mb": _num_or_none(p.get("mem_mb"), 0, 1e9),
+                    "mem_pct": max(0.0, _safe_num(p.get("mem_pct"), 0.0)),
+                    "cpu": cpu if ui.per_core else cpu / cores,
+                }
+            )
+    q = ui.proc_filter.strip().lower()
+    if q:
+        rows = [r for r in rows if q in f"{r['node']} {r['program']} {r['command']} {r['user']} {r['pid']}".lower()]
+    keys: dict[str, Callable[[dict[str, Any]], Any]] = {
+        "cpu": lambda r: (r["cpu"], r["mem_pct"]),
+        "mem": lambda r: (r["mem_mb"] if r["mem_mb"] is not None else r["mem_pct"], r["cpu"]),
+        "threads": lambda r: (r["threads"] or 0, r["cpu"]),
+        "pid": lambda r: r["pid"],
+        "program": lambda r: r["program"].lower(),
+        "user": lambda r: r["user"].lower(),
+        "node": lambda r: r["node"],
+    }
+    numeric = ui.proc_sort in {"cpu", "mem", "threads"}
+    rows.sort(key=keys.get(ui.proc_sort, keys["cpu"]), reverse=numeric != ui.proc_reverse)
+    if ui.proc_tree:  # group by phone, keeping the chosen order inside each group
+        order: dict[str, int] = {}
+        for r in rows:
+            order.setdefault(r["node"], len(order))
+        rows.sort(key=lambda r: order[r["node"]])
+    return rows
+
+
+def _service_rows(ms: list[dict[str, Any]], ui: UIState) -> list[tuple[str, ...]]:
+    out = []
+    for m in _scope(ms, ui):
+        for s in m["services"]:
+            out.append(
                 (
-                    str(_safe_int(p.get("pid"), 0)),
-                    _safe_num(p.get("cpu_pct"), 0.0),
-                    _safe_num(p.get("mem_pct"), 0.0),
-                    _clean_term_text(p.get("name", "?"), 32),
-                    nid,
+                    m["id"],
+                    _clean_term_text(s.get("name", "?"), 28),
+                    _clean_term_text(s.get("status", "?"), 14),
+                    _clean_term_text(str(s.get("adapter", "")), 14),
+                    str(_safe_int(s.get("restarts"), 0)),
+                    _format_uptime(_safe_int(s.get("uptime_sec"), 0)),
                 )
             )
-    rows.sort(key=lambda r: (r[1], r[2]), reverse=True)
-    return [(pid, f"{cpu:5.1f}", f"{mem:5.1f}", name, nid) for pid, cpu, mem, name, nid in rows]
+    q = ui.proc_filter.strip().lower()
+    return [r for r in out if not q or q in " ".join(r).lower()]
 
 
-def draw_list_box(
-    cv: Canvas, y: int, x: int, h: int, w: int, ui: UIState, entry: dict[str, Any] | None, m: dict[str, Any],
-    nodes: list[dict[str, Any]], jobs: list[dict[str, Any]],
-) -> None:
-    tabs = "  ".join(("[" + PANEL_TITLES[p] + "]") if p == ui.panel else PANEL_TITLES[p] for p in PANELS)
-    cv.box(y, x, h, w, PANEL_TITLES[ui.panel], subtitle=tabs + " (Tab)")
-    iy, ix, ih, iw = y + 1, x + 2, h - 2, w - 4
-    if ih <= 0:
-        return
-    show_node = entry is None
-    if ui.panel == "procs":
-        rows = _proc_rows(entry, m, nodes)
-        node_w = 12 if show_node and iw >= 50 else 0
-        name_w = max(8, iw - 7 - 7 - 7 - (node_w + 1 if node_w else 0))
-        header = f"{'pid':>6} {'name':<{name_w}}{' ' + 'phone'.ljust(node_w) if node_w else ''} {'cpu%':>6} {'mem%':>6}"
-        cv.put(iy, ix, header, "dim", max_w=iw)
-        if not rows:
-            cv.put(iy + 1, ix, "no process list reported (needs `ps` on the phone)", "dim", max_w=iw)
-        for i, (pid, cpu, mem, name, nid) in enumerate(rows[: ih - 1]):
-            line = f"{pid:>6} {name:<{name_w}}{' ' + nid[:node_w].ljust(node_w) if node_w else ''} {cpu:>6} {mem:>6}"
-            cv.put(iy + 1 + i, ix, line, _level_style(_safe_num(cpu, 0.0), 30.0, 70.0) if i < 3 else "default", max_w=iw)
-        return
-    if ui.panel == "services":
-        rows_s: list[tuple[str, str, str, str, str]] = []
-        sources = [(entry, m)] if entry is not None else [(n, node_metrics(n)) for n in nodes]
-        for node, nm in sources:
-            nid = _clean_term_text((node or {}).get("id", ""), 14)
-            for s in nm["managed_services"]:
-                rows_s.append(
-                    (
-                        _clean_term_text(s.get("name", "?"), 28),
-                        _clean_term_text(s.get("status", "?"), 14),
-                        _clean_term_text(str(s.get("adapter", "")).replace("tier", "T").split("_")[0], 4),
-                        _format_uptime(_safe_int(s.get("uptime_sec"), 0)),
-                        nid,
-                    )
-                )
-        node_w = 12 if show_node and iw >= 50 else 0
-        name_w = max(8, iw - 15 - 5 - 8 - (node_w + 1 if node_w else 0))
-        cv.put(iy, ix, f"{'service':<{name_w}}{' ' + 'phone'.ljust(node_w) if node_w else ''} {'status':<14} {'tier':<4} {'up':>6}", "dim", max_w=iw)
-        if not rows_s:
-            cv.put(iy + 1, ix, "no managed services reported (deploy one: pc apps deploy <name>)", "dim", max_w=iw)
-        for i, (name, status, tier, up, nid) in enumerate(rows_s[: ih - 1]):
-            style = "ok" if status == "running" else ("warn" if status in {"thermal_paused", "restarting", "starting"} else "bad")
-            cv.put(iy + 1 + i, ix, f"{name:<{name_w}}{' ' + nid[:node_w].ljust(node_w) if node_w else ''} ", "default", max_w=iw)
-            cv.put(iy + 1 + i, ix + name_w + (node_w + 1 if node_w else 0) + 1, f"{status:<14} {tier:<4} {up:>6}", style, max_w=iw - name_w)
-        return
-    # jobs
-    rows_j: list[tuple[str, str, str, str]] = []
-    want = None if entry is None else str(entry.get("id", ""))
+def _job_rows(jobs: list[dict[str, Any]], ui: UIState) -> list[tuple[str, ...]]:
+    out = []
     for nj in jobs:
-        nid = str(nj.get("node_id", ""))
-        if want is not None and nid != want:
+        nid = _clean_term_text(nj.get("node_id", ""), 20)
+        if ui.focus and nid != ui.focus:
             continue
         for j in nj.get("active") or []:
             if not isinstance(j, dict):
                 continue
             text_lines = str(j.get("last_output") or j.get("command") or "").strip().splitlines()
-            out_line = _clean_term_text(text_lines[-1] if text_lines else "", 200)
-            rows_j.append(
-                (
-                    _clean_term_text(nid, 14),
-                    _clean_term_text(j.get("job_id", "?"), 20),
-                    f"{_safe_int(j.get('running_sec'), 0)}s",
-                    out_line,
-                )
-            )
-    cv.put(iy, ix, f"{'phone':<14} {'job':<20} {'time':>6}  output", "dim", max_w=iw)
-    if not rows_j:
-        cv.put(iy + 1, ix, "no running jobs (run one: press r, or `pc run <command>`)", "dim", max_w=iw)
-    for i, (nid, jid, secs, out_line) in enumerate(rows_j[: ih - 1]):
-        cv.put(iy + 1 + i, ix, f"{nid:<14} {jid:<20} {secs:>6}  {out_line}", "default", max_w=iw)
+            out.append((nid, _clean_term_text(j.get("job_id", "?"), 24), f"{_safe_int(j.get('running_sec'), 0)}s",
+                        _clean_term_text(text_lines[-1] if text_lines else "", 200)))
+    return out
 
 
-def draw_header(cv: Canvas, summary: dict[str, Any], ui: UIState, error: str, updated_at: float) -> None:
-    cv.fill(0, 0, cv.w, " ", "header")
-    live = "⏸ paused" if ui.paused else f"● {ui.interval:g}s"
-    if error:
-        live = "! " + error
-    right = f"{live}  {time.strftime('%H:%M:%S', time.localtime(updated_at or time.time()))} "
-    right = right[-max(0, cv.w - 14):] if len(right) > cv.w - 14 else right
-    right_x = cv.w - len(right)
-    cv.put(0, right_x, right, "header_warn" if (ui.paused or error) else "header")
-    limit = right_x - 1
-    name = _clean_term_text(summary.get("cluster_name", "phonecluster"), 24) or "phonecluster"
-    ready = _safe_int(summary.get("nodes_ready"), 0)
-    total = _safe_int(summary.get("nodes_total"), 0)
-    jobs = _safe_int(summary.get("total_active_jobs"), 0)
-    x = 1
-    for text, style in (
-        ("PhoneCluster", "header_title"),
-        (f" · {name}", "header"),
-        (f"  {ready}/{total} ready", "header_ok" if ready == total and total else "header_warn"),
-        (f"  {jobs} jobs", "header"),
-    ):
-        if x + len(text) > limit:
-            break
-        x = cv.put(0, x, text, style)
+def draw_proc_box(
+    cv: Canvas, y: int, x: int, h: int, w: int, ms: list[dict[str, Any]], jobs: list[dict[str, Any]], ui: UIState
+) -> None:
+    title = "proc" if ui.proc_view == "procs" else ui.proc_view
+    cv.box(y, x, h, w, title, num=BOX_NUM["proc"])
+    tx = x + 2 + len(BOX_NUM["proc"]) + len(title)
+    if ui.proc_filter:
+        tx = cv.label(y, tx, ui.proc_filter[: max(6, w // 4)], "warn")
+    else:
+        tx = cv.label(y, tx, "filter", "default", hot="f")
+    if ui.proc_view == "procs":
+        flags = [("per-core", "c", ui.per_core), ("reverse", "r", ui.proc_reverse), ("tree", "e", ui.proc_tree)]
+        sort_lbl = f"← {ui.proc_sort} →"
+        need = sum(len(t) + 2 for t, _, _ in flags) + len(sort_lbl) + 2
+        rx = x + w - need - 2
+        if rx > tx + 1:
+            for text, hot, on in flags:
+                rx = cv.label(y, rx, text, "bold" if on else "dim", hot=hot)
+            cv.label(y, rx, sort_lbl, "default")
+    ix, iw, iy, ih = x + 1, w - 2, y + 1, h - 2
+    if ih <= 1:
+        return
+    multi = len(_scope(ms, ui)) > 1
+    if ui.proc_view == "services":
+        rows_s = _service_rows(ms, ui)
+        cv.put(iy, ix, f"{'Node:':<12} {'Service:':<22} {'Status:':<14} {'Adapter:':<14} {'Rst:':>4} {'Up:':>7}", "bold", max_w=iw)
+        if not rows_s:
+            cv.put(iy + 1, ix, "no managed services reported (deploy one: pc apps deploy <name>)", "dim", max_w=iw)
+        for i, (nid, name, st, ad, rs, up) in enumerate(rows_s[: ih - 1]):
+            style = "ok" if st == "running" else ("warn" if st in {"thermal_paused", "restarting", "starting"} else "bad")
+            left = f"{nid[:12]:<12} {name[:22]:<22} "
+            cv.put(iy + 1 + i, ix, left, "default", max_w=iw)
+            cv.put(iy + 1 + i, ix + len(left), f"{st:<14} {ad:<14} {rs:>4} {up:>7}", style, max_w=max(0, iw - len(left)))
+        return
+    if ui.proc_view == "jobs":
+        rows_j = _job_rows(jobs, ui)
+        cv.put(iy, ix, f"{'Node:':<12} {'Job:':<22} {'Time:':>6}  Output:", "bold", max_w=iw)
+        if not rows_j:
+            cv.put(iy + 1, ix, "no running jobs (press x to run one, or `pc run <command>`)", "dim", max_w=iw)
+        for i, (nid, jid, secs, out_line) in enumerate(rows_j[: ih - 1]):
+            cv.put(iy + 1 + i, ix, f"{nid[:12]:<12} {jid[:22]:<22} {secs:>6}  {out_line}", "default", max_w=iw)
+        return
+    rows = proc_rows(ms, ui)
+    # Columns drop out from the right-hand side as the box narrows (like btop)
+    cols: list[tuple[str, int, str]] = []
+    if multi and not ui.proc_tree:
+        cols.append(("node", 10, "<"))
+    cols += [("pid", 7, ">"), ("program", 15, "<")]
+    tail = [("threads", 8, ">"), ("user", 9, "<"), ("mem", 6, ">"), ("cpu", 6, ">")]
+    while len(tail) > 2 and sum(c[1] + 1 for c in cols + tail) + 20 > iw:
+        tail.pop(0)  # keep Command at least 20 wide: drop Threads, then User
+    cmd_w = iw - sum(c[1] + 1 for c in cols + tail)
+    if cmd_w >= 10:
+        cols.append(("command", cmd_w - 1, "<"))
+    cols += tail
+    titles = {"node": "Node:", "pid": "Pid:", "program": "Program:", "command": "Command:", "threads": "Threads:",
+              "user": "User:", "mem": "MemB", "cpu": "Cpu%"}
+    hx = ix
+    for key, cw, align in cols:
+        cv.put(iy, hx, f"{titles[key][:cw]:{align}{cw}}", "hotkey" if key == ui.proc_sort else "bold")
+        hx += cw + 1
+    if not rows:
+        msg = "no processes match the filter" if ui.proc_filter else "no process list reported (needs `ps` on the phone)"
+        cv.put(iy + 1, ix, msg, "dim", max_w=iw)
+        return
+    body_h = ih - 1
+    display: list[Any] = []
+    last_node = None
+    for r in rows:
+        if ui.proc_tree and r["node"] != last_node:
+            display.append(r["node"])
+            last_node = r["node"]
+        display.append(r)
+    proc_idx = [i for i, d in enumerate(display) if isinstance(d, dict)]
+    ui.proc_sel = max(0, min(ui.proc_sel, len(proc_idx) - 1))
+    sel_line = proc_idx[ui.proc_sel]
+    start = max(0, min(sel_line - body_h // 2, len(display) - body_h))
+    for row_i, item in enumerate(display[start:start + body_h]):
+        cy = iy + 1 + row_i
+        if isinstance(item, str):
+            count = sum(1 for d in rows if d["node"] == item)
+            cv.put(cy, ix, f"▼ {item}  ({count} processes)", "accent", max_w=iw)
+            continue
+        selected = (start + row_i) == sel_line
+        if selected:
+            cv.fill(cy, ix, iw, " ", "sel")
+        hx = ix
+        for key, cw, align in cols:
+            if key == "cpu":
+                val, style = f"{item['cpu']:.1f}", _level_style(item["cpu"], 30.0, 70.0)
+            elif key == "mem":
+                val = fmt_short_mem(item["mem_mb"]) if item["mem_mb"] is not None else f"{item['mem_pct']:.1f}%"
+                style = "default"
+            elif key == "threads":
+                val, style = ("" if item["threads"] is None else str(item["threads"])), "default"
+            elif key == "program":
+                val, style = ("  " if ui.proc_tree else "") + item["program"], "accent"
+            else:
+                val, style = str(item[key]), ("dim" if key in {"user", "command"} else "default")
+            cv.put(cy, hx, f"{val[:cw]:{align}{cw}}", "sel" if selected else style)
+            hx += cw + 1
 
 
-FOOTER_KEYS = [
-    ("↑↓", "select"), ("Tab", "procs/services/jobs"), ("o", "sort"), ("p", "pool"), ("Space", "pause"),
-    ("+/-", "speed"), ("r", "run"), ("?", "help"), ("q", "quit"),
-]
+# ---------------------------------------------------------------------------
+# Help / overlays / bottom line
+# ---------------------------------------------------------------------------
 
 HELP_LINES = [
-    ("↑ ↓  j k  PgUp PgDn  Home End", "select a phone (top entry = whole cluster)"),
-    ("Tab  d", "switch the bottom list: processes, services, jobs"),
-    ("o", "sort phones: config, cpu, temp, ram, jobs"),
-    ("p", "show one pool / tier only"),
-    ("Space", "pause or resume updates"),
-    ("f", "refresh now"),
-    ("+  -", "faster / slower updates"),
-    ("r", "run a command on the selected phone"),
+    ("Tab  Shift+Tab", "focus one phone (or all phones) in every box"),
+    ("1 2 3 4", "show / hide the cpu, mem, net and proc boxes"),
+    ("↑ ↓  PgUp PgDn", "select a process"),
+    ("← →", "change the process sort column"),
+    ("r", "reverse the sort order"),
+    ("f", "filter processes (Esc clears)"),
+    ("e", "tree: group processes by phone"),
+    ("c", "per-core cpu% (100% = one core) or share of the phone"),
+    ("v", "proc box: processes, services, jobs"),
+    ("b  n", "previous / next network interface"),
+    ("x", "run a command (focused phone, or auto-route)"),
     ("a", "run a command on all ready phones"),
-    ("x", "run a command where it fits best (auto-route)"),
-    ("c", "cancel the selected phone's running job"),
-    ("s", "SSH to the selected phone"),
+    ("C", "cancel the focused phone's running job"),
+    ("s", "SSH to the focused phone"),
     ("t  T", "cycle transport mode / probe USB + Wi-Fi"),
-    ("Esc", "close help or message"),
+    ("Space  + -", "pause / resume, faster / slower updates"),
+    ("Esc", "close help or message, clear the filter"),
     ("q", "quit"),
 ]
-
-
-def draw_footer(cv: Canvas, ui: UIState) -> None:
-    y = cv.h - 1
-    cv.fill(y, 0, cv.w, " ", "footer")
-    if ui.prompt:
-        x = cv.put(y, 1, ui.prompt, "footer_key")
-        cv.put(y, x, ui.prompt_text + "▏", "footer", max_w=cv.w - x - 1)
-        return
-    x = 1
-    for key, label in FOOTER_KEYS:
-        if x + len(key) + len(label) + 2 > cv.w:
-            break
-        x = cv.put(y, x, key, "footer_key")
-        x = cv.put(y, x + 1, label, "footer") + 2
 
 
 def draw_overlay(cv: Canvas, title: str, lines: Iterable[tuple[str, str] | str]) -> None:
@@ -798,20 +1020,28 @@ def draw_overlay(cv: Canvas, title: str, lines: Iterable[tuple[str, str] | str])
     cv.box(y, x, height, width, title, style="accent")
     for i, (k, v) in enumerate(rows[: height - 2]):
         if v:
-            cv.put(y + 1 + i, x + 2, k.ljust(key_w), "footer_key", max_w=width - 4)
+            cv.put(y + 1 + i, x + 2, k.ljust(key_w), "hotkey", max_w=width - 4)
             cv.put(y + 1 + i, x + 4 + key_w, v, "default", max_w=width - 6 - key_w)
         else:
             cv.put(y + 1 + i, x + 2, k, "default", max_w=width - 4)
 
 
+def draw_bottom_line(cv: Canvas, ui: UIState) -> None:
+    """Prompt, or key hints drawn into the bottom border like btop's border labels."""
+    y = cv.h - 1
+    if ui.prompt:
+        cv.fill(y, 0, cv.w, " ", "default")
+        x = cv.put(y, 1, ui.prompt, "hotkey")
+        cv.put(y, x, ui.prompt_text + "▏", "bold", max_w=cv.w - x - 1)
+        return
+    hint = "? help  Tab phone  q quit"
+    if cv.w > len(hint) + 12:
+        cv.label(y, cv.w - len(hint) - 4, hint, "dim")
+
+
 # ---------------------------------------------------------------------------
 # Screen layout
 # ---------------------------------------------------------------------------
-
-
-def selected_entry(nodes: list[dict[str, Any]], ui: UIState) -> dict[str, Any] | None:
-    ui.selected = max(0, min(ui.selected, len(nodes)))
-    return None if ui.selected == 0 else nodes[ui.selected - 1]
 
 
 def render_screen(model: TopModel, ui: UIState, width: int, height: int) -> Canvas:
@@ -822,162 +1052,150 @@ def render_screen(model: TopModel, ui: UIState, width: int, height: int) -> Canv
         jobs = list(model.jobs)
         error = model.error
         updated = model.updated_at
-        nodes = visible_nodes(summary, ui)
-        entry = selected_entry(nodes, ui)
-        key = CLUSTER_KEY if entry is None else str(entry.get("id") or "?")
-        hist = model.history.get(key)
-        m = cluster_metrics(nodes) if entry is None else node_metrics(entry)
-        safety = summary.get("safety") if isinstance(summary.get("safety"), dict) else {}
-
+        ms = [node_metrics(n) for n in (summary.get("nodes") or []) if isinstance(n, dict)]
+        if ui.focus and ui.focus not in {m["id"] for m in ms}:
+            ui.focus = ""
         if width < MIN_W or height < MIN_H:
-            msg = [f"pc top needs {MIN_W}x{MIN_H}", f"(now {width}x{height})"]
-            cpu = f"cpu {m['cpu']:.0f}%" if m["cpu"] is not None else "cpu -"
-            msg.append(f"{_safe_int(summary.get('nodes_ready'), 0)}/{_safe_int(summary.get('nodes_total'), 0)} ready {cpu}")
-            for i, line in enumerate(msg[:height]):
+            comb = combined_metrics(ms)
+            cpu = f"cpu {comb['cpu']:.0f}%" if comb["cpu"] is not None else "cpu -"
+            for i, line in enumerate([f"pc top needs {MIN_W}x{MIN_H}", f"(now {width}x{height})",
+                                      f"{comb['online_count']}/{comb['total_count']} up {cpu}"][:height]):
                 cv.put(i, 0, line, "warn" if i == 0 else "default")
             return cv
-
-        draw_header(cv, summary, ui, error, updated)
-        draw_footer(cv, ui)
-        body_y, body_h = 1, height - 2
-
         if not summary:
-            cv.put(body_y + 1, 2, "Waiting for the first health sample from your phones...", "dim")
-        elif width >= 100 and height >= 28:
-            _layout_wide(cv, body_y, body_h, entry, m, hist, nodes, jobs, ui, summary, safety)
-        else:
-            _layout_compact(cv, body_y, body_h, entry, m, hist, nodes, jobs, ui, summary, safety)
-
+            cv.box(0, 0, height, width, "cpu", num=BOX_NUM["cpu"])
+            cv.put(2, 3, "Waiting for the first health sample from your phones...", "dim")
+            draw_bottom_line(cv, ui)
+            return cv
+        boxes = ui.boxes or {"proc"}
+        wide = width >= 80 and height >= 22
+        cpu_h = 0
+        if "cpu" in boxes:
+            scope = _scope(ms, ui)
+            # borders (2) + inner panel borders (2) + CPU line + load line, then per phone a header and its core rows
+            needed = sum((1 if len(scope) > 1 else 0) + (math.ceil(len(m["per_core"]) / 3) if m["per_core"] else (1 if m["online"] else 0))
+                         for m in scope) + 6
+            cpu_h = height if boxes == {"cpu"} else max(6, min(needed, int(height * (0.42 if wide else 0.34))))
+            draw_cpu_box(cv, 0, cpu_h, width, model, ms, ui, updated, error)
+        rest_y, rest_h = cpu_h, height - cpu_h
+        if rest_h >= 4:
+            left = [b for b in ("mem", "net") if b in boxes]
+            has_proc = "proc" in boxes
+            if wide:
+                left_w = (width if not has_proc else max(40, int(width * 0.47))) if left else 0
+                if left:
+                    mem_h = rest_h if ("net" not in left or "mem" not in left) else max(6, int(rest_h * 0.56))
+                    if "mem" in left:
+                        mem_w = left_w // 2 if left_w >= 60 else left_w
+                        draw_mem_box(cv, rest_y, 0, mem_h, mem_w, ms, ui)
+                        if mem_w < left_w:
+                            draw_disks_box(cv, rest_y, mem_w, mem_h, left_w - mem_w, ms, ui)
+                    if "net" in left:
+                        ny = rest_y + (mem_h if "mem" in left else 0)
+                        nh = rest_h - (mem_h if "mem" in left else 0)
+                        if nh >= 3:
+                            draw_net_box(cv, ny, 0, nh, left_w, model, ms, ui)
+                if has_proc and width - left_w >= 20:
+                    draw_proc_box(cv, rest_y, left_w, rest_h, width - left_w, ms, jobs, ui)
+            else:  # narrow or short terminal: stacked boxes
+                stack_y = rest_y
+                if "mem" in boxes and rest_h >= 10:
+                    mh = min(8, max(4, rest_h // 3))
+                    half = width // 2 if width >= 60 else width
+                    draw_mem_box(cv, stack_y, 0, mh, half, ms, ui)
+                    if half < width:
+                        draw_disks_box(cv, stack_y, half, mh, width - half, ms, ui)
+                    stack_y += mh
+                if "net" in boxes and height - stack_y >= 9:
+                    nh = min(6, (height - stack_y) // 3)
+                    draw_net_box(cv, stack_y, 0, nh, width, model, ms, ui)
+                    stack_y += nh
+                if "proc" in boxes and height - stack_y >= 4:
+                    draw_proc_box(cv, stack_y, 0, height - stack_y, width, ms, jobs, ui)
+        draw_bottom_line(cv, ui)
         if ui.show_help:
-            draw_overlay(cv, "keys (Esc closes)", HELP_LINES)
+            draw_overlay(cv, "pc top keys (Esc closes)", HELP_LINES)
         elif ui.banner:
-            draw_overlay(cv, "result (Esc closes)", [line for line in ui.banner[: max(1, height - 6)]])
+            draw_overlay(cv, "result (Esc closes)", ui.banner[: max(1, height - 6)])
     return cv
 
 
-def _layout_wide(
-    cv: Canvas, y: int, h: int, entry: dict[str, Any] | None, m: dict[str, Any], hist: NodeHistory | None,
-    nodes: list[dict[str, Any]], jobs: list[dict[str, Any]], ui: UIState, summary: dict[str, Any], safety: dict[str, Any],
-) -> None:
-    w = cv.w
-    rows_needed = (len(nodes) if entry is None else len(m["per_core"])) + 3
-    cpu_h = max(7, min(max(rows_needed, int(h * 0.3)), int(h * 0.4), 16))
-    draw_cpu_box(cv, y, 0, cpu_h, w, entry, m, hist, nodes)
-    y2 = y + cpu_h
-    rest = h - cpu_h
-    left_w = max(40, int(w * 0.42))
-    right_w = w - left_w
-    mem_h = 8 if rest >= 22 else 5
-    sens_h = 7 if rest >= 22 else 5
-    net_h = max(4, rest - mem_h - sens_h)
-    draw_mem_box(cv, y2, 0, mem_h, left_w, m, hist)
-    draw_net_box(cv, y2 + mem_h, 0, net_h, left_w, m, hist)
-    draw_sensors_box(cv, y2 + mem_h + net_h, 0, sens_h, left_w, m, hist, safety)
-    nodes_h = max(5, min(len(nodes) + 4, rest // 2))
-    draw_nodes_box(cv, y2, left_w, nodes_h, right_w, nodes, ui, summary)
-    draw_list_box(cv, y2 + nodes_h, left_w, rest - nodes_h, right_w, ui, entry, m, nodes, jobs)
+def cycle_focus(model: TopModel, ui: UIState, step: int) -> None:
+    with model.lock:
+        ids = [""] + [_clean_term_text(n.get("id", "?"), 24) or "?" for n in (model.summary.get("nodes") or []) if isinstance(n, dict)]
+    pos = ids.index(ui.focus) if ui.focus in ids else 0
+    ui.focus = ids[(pos + step) % len(ids)]
+    ui.proc_sel = 0
 
 
-def _layout_compact(
-    cv: Canvas, y: int, h: int, entry: dict[str, Any] | None, m: dict[str, Any], hist: NodeHistory | None,
-    nodes: list[dict[str, Any]], jobs: list[dict[str, Any]], ui: UIState, summary: dict[str, Any], safety: dict[str, Any],
-) -> None:
-    w = cv.w
-    nodes_h = max(3, min(len(nodes) + 3, h // 4))
-    draw_nodes_box(cv, y, 0, nodes_h, w, nodes, ui, summary)
-    y += nodes_h
-    h -= nodes_h
-    labels = [_clean_term_text(n.get("id", "?"), 10) for n in nodes] if entry is None else [f"C{i}" for i in range(len(m["per_core"]))]
-    per_line = _compact_per_line(w - 4, labels)
-    cpu_h = min(max(4, math.ceil(len(labels) / per_line) + 3), max(4, (h * 2) // 5))
-    _draw_cpu_compact(cv, y, cpu_h, entry, m, hist, nodes)
-    y += cpu_h
-    h -= cpu_h
-    stats_h = min(6, max(3, h - 4)) if h >= 7 else h
-    _draw_stats_compact(cv, y, stats_h, m, hist, safety)
-    y += stats_h
-    h -= stats_h
-    if h >= 3:
-        draw_list_box(cv, y, 0, h, w, ui, entry, m, nodes, jobs)
+def cycle_net(model: TopModel, ui: UIState, step: int) -> None:
+    with model.lock:
+        ms = [node_metrics(n) for n in (model.summary.get("nodes") or []) if isinstance(n, dict)]
+    keys = [k for k, _ in net_options(ms, ui)]
+    pos = keys.index(ui.net_sel) if ui.net_sel in keys else 0
+    ui.net_sel = keys[(pos + step) % len(keys)]
 
 
-def _compact_per_line(inner_w: int, labels: list[str]) -> int:
-    """How many 'label meter pct' cells fit on one line (meter at least 3 wide, 2-space gap)."""
-    label_w = max([len(x) for x in labels] + [2])
-    return max(1, inner_w // (label_w + 1 + 3 + 5 + 2))
+def handle_key(key: Any, ui: UIState, model: TopModel, keys: Any = None) -> str:
+    """Apply a navigation/view key. Returns "quit", "handled", or "" for action keys the caller runs."""
 
+    def k(name: str) -> Any:
+        return getattr(keys, name, f"<{name}>")
 
-def _draw_cpu_compact(
-    cv: Canvas, y: int, h: int, entry: dict[str, Any] | None, m: dict[str, Any], hist: NodeHistory | None,
-    nodes: list[dict[str, Any]],
-) -> None:
-    w = cv.w
-    cv.box(y, 0, h, w, "cpu", subtitle=_entry_title(entry, m) if w >= 60 else "")
-    ix, iw = 2, w - 4
-    total = m["cpu"]
-    spark_w = max(0, iw - 22)
-    cv.put(y + 1, ix, "CPU ", "bold")
-    draw_meter(cv, y + 1, ix + 4, 10, total)
-    cv.put(y + 1, ix + 15, f"{total:5.1f}%" if total is not None else "  n/a", _level_style(total or 0.0))
-    if spark_w >= 6 and hist:
-        cv.put(y + 1, ix + 22, sparkline(hist.cpu, spark_w), "cyan")
-    if entry is None:
-        cells = [(_clean_term_text(n.get("id", "?"), 10), node_metrics(n)["cpu"]) for n in nodes]
+    if key in ("q", "Q", "\x03"):
+        return "quit"
+    if key in ("?", "h", "H", k("KEY_F1")):
+        ui.show_help = not ui.show_help
+        return "handled"
+    if key == "\x1b":
+        if ui.show_help or ui.banner:
+            ui.show_help, ui.banner = False, []
+        else:
+            ui.proc_filter = ""
+        return "handled"
+    if ui.show_help:
+        return "handled"
+    if key in ("1", "2", "3", "4"):
+        name = BOXES[int(key) - 1]
+        ui.boxes = ui.boxes ^ {name} or {name}
+    elif key == "\t":
+        cycle_focus(model, ui, 1)
+    elif key == k("KEY_BTAB"):
+        cycle_focus(model, ui, -1)
+    elif key in (k("KEY_UP"), "k"):
+        ui.proc_sel = max(0, ui.proc_sel - 1)
+    elif key in (k("KEY_DOWN"), "j"):
+        ui.proc_sel += 1
+    elif key == k("KEY_PPAGE"):
+        ui.proc_sel = max(0, ui.proc_sel - 10)
+    elif key == k("KEY_NPAGE"):
+        ui.proc_sel += 10
+    elif key == k("KEY_HOME"):
+        ui.proc_sel = 0
+    elif key in (k("KEY_LEFT"), k("KEY_RIGHT")):
+        step = -1 if key == k("KEY_LEFT") else 1
+        ui.proc_sort = PROC_SORTS[(PROC_SORTS.index(ui.proc_sort) + step) % len(PROC_SORTS)]
+    elif key == "r":
+        ui.proc_reverse = not ui.proc_reverse
+    elif key == "e":
+        ui.proc_tree = not ui.proc_tree
+    elif key == "c":
+        ui.per_core = not ui.per_core
+    elif key == "v":
+        ui.proc_view = PROC_VIEWS[(PROC_VIEWS.index(ui.proc_view) + 1) % len(PROC_VIEWS)]
+    elif key == "b":
+        cycle_net(model, ui, -1)
+    elif key == "n":
+        cycle_net(model, ui, 1)
+    elif key == " ":
+        ui.paused = not ui.paused
+    elif key == "+":
+        ui.interval = max(0.5, round(ui.interval - 0.5, 1))
+    elif key == "-":
+        ui.interval = min(15.0, round(ui.interval + 0.5, 1))
     else:
-        cells = [(f"C{i}", v) for i, v in enumerate(m["per_core"])]
-    if not cells:
-        if h > 3:
-            cv.put(y + 2, ix, "per-core usage not reported by this phone" if entry is not None else "no phones", "dim", max_w=iw)
-        return
-    label_w = max([len(c[0]) for c in cells] + [2])
-    per_line = _compact_per_line(iw, [c[0] for c in cells])
-    cell_w = max(1, iw // per_line)
-    meter_w = max(3, min(10, cell_w - label_w - 7))
-    for i, (label, val) in enumerate(cells):
-        row, col = divmod(i, per_line)
-        cy = y + 2 + row
-        if cy >= y + h - 1:
-            break
-        cx = ix + col * cell_w
-        cv.put(cy, cx, label.ljust(label_w), "dim")
-        draw_meter(cv, cy, cx + label_w + 1, meter_w, val)
-        cv.put(cy, cx + label_w + 2 + meter_w, f"{val:3.0f}%" if val is not None else "  -", _level_style(val or 0.0))
-
-
-def _draw_stats_compact(
-    cv: Canvas, y: int, h: int, m: dict[str, Any], hist: NodeHistory | None, safety: dict[str, Any]
-) -> None:
-    w = cv.w
-    cv.box(y, 0, h, w, "mem · net · sensors")
-    ix, iw = 2, w - 4
-    lines: list[list[tuple[str, str]]] = []
-
-    def meter_line(label: str, pct: float | None, detail: str) -> list[tuple[str, str]]:
-        return [(label, "dim"), ("@meter", str(pct if pct is not None else "")), (f" {pct:3.0f}% " if pct is not None else "  n/a ", _level_style(pct or 0.0)), (detail, "default")]
-
-    lines.append(meter_line("RAM  ", m["mem_pct"], f"{fmt_mb(m['mem_used_mb'])}/{fmt_mb(m['mem_total_mb'])}"))
-    swap_detail = f"{fmt_mb(m['swap_used_mb'])}/{fmt_mb(m['swap_total_mb'])}" if m["swap_total_mb"] else "none"
-    lines.append(meter_line("Swap ", m["swap_pct"] if m["swap_total_mb"] else None, swap_detail))
-    lines.append(meter_line("Disk ", m["disk_pct"], f"{m['disk_used_gb']:.0f}/{m['disk_total_gb']:.0f}G" if m["disk_total_gb"] else "n/a"))
-    limit = _safe_num(safety.get("max_temp_c", 40.0), 40.0)
-    temp = m["temp_c"]
-    t_style = "dim" if temp is None else ("bad" if temp >= limit else ("warn" if temp >= limit - 3 else "ok"))
-    bat = m["battery_pct"]
-    lines.append(
-        [
-            ("Net  ", "dim"), (f"↓{fmt_rate(m['rx_kbps'])} ", "cyan"), (f"↑{fmt_rate(m['tx_kbps'])}  ", "purple"),
-            ("Temp ", "dim"), (f"{temp:.1f}°C  " if temp is not None else "n/a  ", t_style),
-            ("Bat ", "dim"), (f"{bat}%" if bat is not None else "n/a", "ok" if (bat or 0) >= 30 else "warn"),
-        ]
-    )
-    for i, parts in enumerate(lines[: max(0, h - 2)]):
-        x = ix
-        for text, style in parts:
-            if text == "@meter":
-                draw_meter(cv, y + 1 + i, x, max(4, min(16, iw // 4)), float(style) if style else None)
-                x += max(4, min(16, iw // 4))
-                continue
-            x = cv.put(y + 1 + i, x, text, style, max_w=max(0, ix + iw - x))
+        return ""
+    return "handled"
 
 
 # ---------------------------------------------------------------------------
@@ -985,12 +1203,10 @@ def _draw_stats_compact(
 # ---------------------------------------------------------------------------
 
 _ANSI = {
-    "default": "", "dim": "\033[2m", "bold": "\033[1m", "title": "\033[1;38;5;75m", "border": "\033[38;5;240m",
-    "ok": "\033[38;5;78m", "warn": "\033[38;5;214m", "bad": "\033[38;5;203m", "accent": "\033[38;5;75m",
-    "cyan": "\033[38;5;80m", "purple": "\033[38;5;141m", "sel": "\033[1;30;48;5;75m", "meter_empty": "\033[38;5;238m",
-    "header": "\033[38;5;252;48;5;236m", "header_title": "\033[1;38;5;75;48;5;236m",
-    "header_ok": "\033[38;5;78;48;5;236m", "header_warn": "\033[38;5;214;48;5;236m",
-    "footer": "\033[38;5;250;48;5;236m", "footer_key": "\033[1;38;5;214;48;5;236m",
+    "default": "", "dim": "\033[2m", "bold": "\033[1m", "title": "\033[1;38;5;252m", "border": "\033[38;5;240m",
+    "hotkey": "\033[1;38;5;203m", "ok": "\033[38;5;78m", "warn": "\033[38;5;214m", "bad": "\033[38;5;203m",
+    "accent": "\033[38;5;75m", "cyan": "\033[38;5;80m", "purple": "\033[38;5;141m",
+    "sel": "\033[1;30;48;5;75m", "meter_empty": "\033[38;5;238m",
 }
 
 
@@ -1042,10 +1258,8 @@ def _init_colors(curses: Any) -> dict[str, int]:
     attrs["bold"] = curses.A_BOLD
     attrs["dim"] = curses.A_DIM
     attrs["title"] = curses.A_BOLD
+    attrs["hotkey"] = curses.A_BOLD | curses.A_UNDERLINE
     attrs["sel"] = curses.A_REVERSE | curses.A_BOLD
-    attrs["header"] = attrs["footer"] = curses.A_REVERSE
-    attrs["header_title"] = attrs["footer_key"] = curses.A_REVERSE | curses.A_BOLD
-    attrs["header_ok"] = attrs["header_warn"] = curses.A_REVERSE
     if not curses.has_colors():
         return attrs
     try:
@@ -1064,27 +1278,16 @@ def _init_colors(curses: Any) -> dict[str, int]:
         "purple": 141 if rich else curses.COLOR_MAGENTA,
         "border": 240 if rich else curses.COLOR_WHITE,
         "meter_empty": 238 if rich else curses.COLOR_WHITE,
-        "title": 75 if rich else curses.COLOR_CYAN,
+        "title": 252 if rich else curses.COLOR_WHITE,
+        "hotkey": 203 if rich else curses.COLOR_RED,
     }
-    bar_bg = 236 if rich else curses.COLOR_BLACK
     pair = 1
     try:
         for name, fg in palette.items():
             curses.init_pair(pair, fg, bg)
-            attrs[name] = curses.color_pair(pair) | (curses.A_BOLD if name == "title" else 0)
+            attrs[name] = curses.color_pair(pair) | (curses.A_BOLD if name in {"title", "hotkey"} else 0)
             if name == "meter_empty" and not rich:
                 attrs[name] |= curses.A_DIM
-            pair += 1
-        for name, fg, bold in (
-            ("header", 252 if rich else curses.COLOR_WHITE, False),
-            ("header_title", 75 if rich else curses.COLOR_CYAN, True),
-            ("header_ok", 78 if rich else curses.COLOR_GREEN, False),
-            ("header_warn", 214 if rich else curses.COLOR_YELLOW, False),
-            ("footer", 250 if rich else curses.COLOR_WHITE, False),
-            ("footer_key", 214 if rich else curses.COLOR_YELLOW, True),
-        ):
-            curses.init_pair(pair, fg, bar_bg)
-            attrs[name] = curses.color_pair(pair) | (curses.A_BOLD if bold else 0)
             pair += 1
         curses.init_pair(pair, curses.COLOR_BLACK, 75 if rich else curses.COLOR_CYAN)
         attrs["sel"] = curses.color_pair(pair) | curses.A_BOLD
@@ -1132,11 +1335,13 @@ def run_btop(controller: Any, refresh_sec: float = 2.0) -> int:
     poller = Poller(fetch, model, ui)
     poller.start()
 
-    def _prompt(stdscr: Any, label: str, attrs: dict[str, int]) -> str:
-        ui.prompt, ui.prompt_text = label, ""
+    def _prompt(stdscr: Any, label: str, attrs: dict[str, int], live_filter: bool = False) -> str:
+        ui.prompt, ui.prompt_text = label, (ui.proc_filter if live_filter else "")
         try:
             while True:
                 h, w = stdscr.getmaxyx()
+                if live_filter:
+                    ui.proc_filter = ui.prompt_text
                 _paint(stdscr, curses, render_screen(model, ui, w, h), attrs)
                 try:
                     ch = stdscr.get_wch()
@@ -1163,92 +1368,51 @@ def run_btop(controller: Any, refresh_sec: float = 2.0) -> int:
         stdscr.timeout(250)
         while True:
             h, w = stdscr.getmaxyx()
-            with model.lock:
-                nodes = visible_nodes(model.summary, ui)
-                all_nodes = [n for n in (model.summary.get("nodes") or []) if isinstance(n, dict)]
-                jobs = list(model.jobs)
             _paint(stdscr, curses, render_screen(model, ui, w, h), attrs)
             try:
                 key = stdscr.get_wch()
             except curses.error:
                 continue
-            entry = None if ui.selected == 0 or ui.selected > len(nodes) else nodes[ui.selected - 1]
-            if key in ("q", "Q", "\x03"):
+            if key == curses.KEY_RESIZE:
+                continue
+            res = handle_key(key, ui, model, curses)
+            if res == "quit":
                 return 0
-            if key in ("?", "h", "H"):
-                ui.show_help = not ui.show_help
-            elif key == "\x1b":
-                ui.show_help = False
-                ui.banner = []
-            elif ui.show_help:
+            if res == "handled":
+                if key in (" ", "+"):
+                    poller.wake.set()
                 continue
-            elif key in (curses.KEY_UP, "k"):
-                ui.selected = (ui.selected - 1) % (len(nodes) + 1)
-            elif key in (curses.KEY_DOWN, "j"):
-                ui.selected = (ui.selected + 1) % (len(nodes) + 1)
-            elif key == curses.KEY_PPAGE:
-                ui.selected = max(0, ui.selected - 5)
-            elif key == curses.KEY_NPAGE:
-                ui.selected = min(len(nodes), ui.selected + 5)
-            elif key == curses.KEY_HOME:
-                ui.selected = 0
-            elif key == curses.KEY_END:
-                ui.selected = len(nodes)
-            elif key in ("\t", "d", "D"):
-                ui.panel = PANELS[(PANELS.index(ui.panel) + 1) % len(PANELS)]
-            elif key == curses.KEY_BTAB:
-                ui.panel = PANELS[(PANELS.index(ui.panel) - 1) % len(PANELS)]
-            elif key in ("o", "O"):
-                pos = _TUI_SORT_MODES.index(ui.sort_by) if ui.sort_by in _TUI_SORT_MODES else 0
-                ui.sort_by = _TUI_SORT_MODES[(pos + 1) % len(_TUI_SORT_MODES)]
-            elif key in ("p", "P"):
-                pools = ["all"] + sorted({str(n.get("pool", "compute")) for n in all_nodes})
-                pos = pools.index(ui.pool) if ui.pool in pools else 0
-                ui.pool = pools[(pos + 1) % len(pools)]
-                ui.selected = 0
-            elif key == " ":
-                ui.paused = not ui.paused
-                poller.wake.set()
-            elif key in ("f", "F"):
-                poller.wake.set()
-            elif key == "+":
-                ui.interval = max(0.5, round(ui.interval - 0.5, 1))
-                poller.wake.set()
-            elif key == "-":
-                ui.interval = min(15.0, round(ui.interval + 0.5, 1))
-            elif key == curses.KEY_RESIZE:
-                continue
-            elif key in ("r", "R", "a", "A", "x", "X"):
-                if key in ("r", "R") and entry is None:
-                    ui.banner = ["Select a phone first (↑/↓), or press a to run on all ready phones."]
-                    continue
-                target = {"r": None, "a": "all", "x": "auto"}[str(key).lower()] or str(entry["id"])
-                label = {"all": "Run on all ready phones> ", "auto": "Auto-route> "}.get(
-                    target, f"Run on {_clean_term_text(target, 24)}> "
-                )
+            with model.lock:
+                jobs = list(model.jobs)
+            focus = ui.focus
+            if key == "f":
+                ui.proc_filter = _prompt(stdscr, "filter> ", attrs, live_filter=True)
+            elif key in ("x", "X", "a", "A"):
+                target = "all" if key in ("a", "A") else (focus or "auto")
+                label = {"all": "Run on all ready phones> ", "auto": "Auto-route> "}.get(target, f"Run on {target}> ")
                 cmd = _prompt(stdscr, label, attrs)
                 if cmd:
                     ui.banner = [f"Running: {_clean_term_text(cmd, 120)} ..."]
-                    _paint(stdscr, curses, render_screen(model, ui, *reversed(stdscr.getmaxyx())), attrs)
+                    hh, ww = stdscr.getmaxyx()
+                    _paint(stdscr, curses, render_screen(model, ui, ww, hh), attrs)
                     try:
                         ui.banner = _run_command(controller, target, cmd, "top")
                     except Exception as exc:
                         ui.banner = [f"Command failed: {_clean_term_text(exc, 200)}"]
                     poller.wake.set()
-            elif key in ("c", "C"):
-                if entry is None:
-                    ui.banner = ["Select a phone first to cancel its job."]
+            elif key == "C":
+                if not focus:
+                    ui.banner = ["Focus a phone first (Tab) to cancel its job."]
                     continue
-                sel_id = str(entry.get("id"))
-                node_jobs = next((n for n in jobs if n.get("node_id") == sel_id), {})
+                node_jobs = next((n for n in jobs if n.get("node_id") == focus), {})
                 active = [j for j in (node_jobs.get("active") or []) if isinstance(j, dict)]
                 if not active:
-                    ui.banner = [f"No running job on {_clean_term_text(sel_id, 20)}."]
+                    ui.banner = [f"No running job on {focus}."]
                     continue
                 jid = str(active[0].get("job_id") or "")
                 try:
-                    res = controller.cancel_node_job(sel_id, jid)
-                    ui.banner = [f"Cancel {jid} on {sel_id}: " + ("done" if res.get("cancelled") else _clean_term_text(res.get("error", "failed"), 120))]
+                    res2 = controller.cancel_node_job(focus, jid)
+                    ui.banner = [f"Cancel {jid} on {focus}: " + ("done" if res2.get("cancelled") else _clean_term_text(res2.get("error", "failed"), 120))]
                 except KeyError as exc:
                     ui.banner = [f"Cancel failed: {exc}"]
                 poller.wake.set()
@@ -1269,12 +1433,12 @@ def run_btop(controller: Any, refresh_sec: float = 2.0) -> int:
                     f"failover {st.get('failover_nodes', 0)}, offline {st.get('offline_nodes', 0)}"
                 ]
             elif key in ("s", "S"):
-                if entry is None:
-                    ui.banner = ["Select a phone first to open SSH."]
+                if not focus:
+                    ui.banner = ["Focus a phone first (Tab) to open SSH."]
                     continue
                 try:
                     with controller.config_lock:
-                        node_cfg = controller.config.get_node(str(entry["id"]))
+                        node_cfg = controller.config.get_node(focus)
                     host, port, _plane = controller.transport.control_ssh_endpoint(node_cfg)
                 except (KeyError, ValueError) as exc:
                     ui.banner = [f"SSH failed: {exc}"]

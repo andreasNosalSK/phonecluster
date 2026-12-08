@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -39,8 +40,10 @@ from phonecluster.btop import (
     TopModel,
     UIState,
     canvas_to_ansi,
-    cluster_metrics,
+    combined_metrics,
+    handle_key,
     node_metrics,
+    proc_rows,
     render_screen,
     sparkline,
 )
@@ -49,6 +52,14 @@ from phonecluster.config import ConfigAutoReloader, create_default_config, load_
 from phonecluster.dashboard import DASHBOARD_HTML, DashboardHTTPServer
 from phonecluster.master import MasterController, NodeSnapshot
 from phonecluster.supervisor import ServiceSupervisor
+from phonecluster.sysinfo import (
+    DiskIoSampler,
+    NetIfaceSampler,
+    read_cpu_info,
+    read_disk_mounts,
+    read_memory_detail,
+    read_process_table,
+)
 from phonecluster.telemetry import read_swap_info
 
 
@@ -470,16 +481,28 @@ class TestTelemetryAdditions(unittest.TestCase):
             self.assertNotIn("hunter2", json.dumps(rows))
 
 
-def _node(nid: str, *, online: bool = True, cores: int = 4, per_core: bool = True, **extra) -> dict:
+def _node(nid: str, *, online: bool = True, cores: int = 4, per_core: bool = True, extras: bool = True, **extra) -> dict:
     health = {
         "cpu_pct": 40.0, "cpu_cores": cores, "per_core_pct": [10.0 * (i + 1) for i in range(cores)] if per_core else [],
         "load_1m": 1.0, "mem_total_mb": 4096, "mem_available_mb": 1024, "swap_total_mb": 1024, "swap_used_mb": 256,
         "disk_total_gb": 64.0, "disk_free_gb": 16.0, "net_rx_kbps": 120.0, "net_tx_kbps": 30.0, "temp_c": 36.5,
-        "battery_pct": 80, "battery_status": "CHARGING", "battery_health": "GOOD", "uptime_sec": 7200,
-        "active_jobs": 1, "max_concurrency": 2,
+        "battery_pct": 80, "battery_status": "CHARGING", "uptime_sec": 7200, "active_jobs": 1, "max_concurrency": 2,
         "top_processes": [{"pid": 42, "cpu_pct": 55.0, "mem_pct": 3.0, "name": "python3"}],
-        "managed_services": [{"name": "mosquitto", "status": "running", "adapter": "tier2_debian", "uptime_sec": 600}],
     }
+    if extras:
+        health.update({
+            "cpu_model": "Snapdragon 855", "cpu_freq_mhz": 1800, "cpu_temp_c": 51.0,
+            "mem_cached_mb": 900, "mem_free_mb": 300,
+            "disks": [{"mount": "/data", "device": "sda17", "total_gb": 100.0, "used_gb": 25.0, "read_kbps": 4.0, "write_kbps": 64.0}],
+            "net_ifaces": [{"name": "wlan0", "rx_kbps": 100.0, "tx_kbps": 20.0, "rx_total_mb": 2048.0, "tx_total_mb": 512.0}],
+            "top_processes": [
+                {"pid": 42, "cpu_pct": 180.0, "mem_pct": 3.0, "mem_mb": 120.0, "threads": 12, "user": "u0_a1",
+                 "name": "python3", "command": "python3 train.py --epochs 10"},
+                {"pid": 7, "cpu_pct": 4.0, "mem_pct": 9.0, "mem_mb": 400.0, "threads": 3, "user": "root",
+                 "name": "dockerd", "command": "/usr/bin/dockerd"},
+            ],
+            "managed_services": [{"name": "mosquitto", "status": "running", "adapter": "tier2_debian", "uptime_sec": 600}],
+        })
     health.update(extra)
     return {"id": nid, "host": "10.0.0.2", "online": online, "ready_for_jobs": online, "pool": "compute",
             "health": health if online else {}}
@@ -488,6 +511,75 @@ def _node(nid: str, *, online: bool = True, cores: int = 4, per_core: bool = Tru
 def _summary(nodes: list[dict]) -> dict:
     return {"cluster_name": "lab", "nodes": nodes, "nodes_ready": sum(1 for n in nodes if n["online"]),
             "nodes_total": len(nodes), "total_active_jobs": 1, "safety": {"max_temp_c": 40.0}}
+
+
+class TestSysinfo(unittest.TestCase):
+    def test_memory_mounts_cpu_and_samplers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "meminfo").write_text("MemTotal: 4096000 kB\nMemFree: 512000 kB\nBuffers: 1024 kB\nCached: 1024000 kB\n", encoding="utf-8")
+            self.assertEqual(read_memory_detail(root / "meminfo"), {"mem_cached_mb": 1001, "mem_free_mb": 500})
+            self.assertEqual(read_memory_detail(root / "missing"), {"mem_cached_mb": 0, "mem_free_mb": 0})
+            # Only real filesystems, one entry per device, unreadable mounts skipped
+            (root / "mounts").write_text(
+                f"/dev/sda1 {tmp} ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 {tmp}/again ext4 rw 0 0\n"
+                "/dev/sdb1 /definitely/not/here f2fs rw 0 0\ntmpfs /run tmpfs rw 0 0\n", encoding="utf-8")
+            mounts = read_disk_mounts(root / "mounts")
+            self.assertEqual([m["mount"] for m in mounts], [tmp])
+            self.assertGreater(mounts[0]["total_gb"], 0)
+            # CPU model, frequency and thermal zones (fake sysfs)
+            (root / "cpuinfo").write_text("processor : 0\nHardware : Qualcomm SM8150\n", encoding="utf-8")
+            cpu0 = root / "cpu" / "cpu0" / "cpufreq"
+            cpu0.mkdir(parents=True)
+            (cpu0 / "scaling_cur_freq").write_text("1800000\n", encoding="utf-8")
+            zone = root / "thermal" / "thermal_zone0"
+            zone.mkdir(parents=True)
+            (zone / "type").write_text("cpu-0-0\n", encoding="utf-8")
+            (zone / "temp").write_text("48500\n", encoding="utf-8")
+            info = read_cpu_info(root / "cpuinfo", root / "cpu", root / "thermal", root / "hwmon")
+            self.assertEqual(info, {"cpu_model": "Qualcomm SM8150", "cpu_freq_mhz": 1800, "cpu_temp_c": 48.5})
+            self.assertEqual(read_cpu_info(root / "x", root / "x", root / "x", root / "x"),
+                             {"cpu_model": "", "cpu_freq_mhz": None, "cpu_temp_c": None})
+            # Disk IO and per-interface samplers compute rates from deltas
+            stats = root / "diskstats"
+            stats.write_text("   8       1 sda1 10 0 1000 0 20 0 2000 0 0 0 0\n", encoding="utf-8")
+            io = DiskIoSampler(stats)
+            stats.write_text("   8       1 sda1 10 0 3048 0 20 0 6096 0 0 0 0\n", encoding="utf-8")
+            with mock.patch("phonecluster.sysinfo.time.monotonic", side_effect=[time.monotonic() + 1.0]):
+                rates = io.sample()
+            self.assertAlmostEqual(rates["sda1"][0], 1024.0, delta=60)
+            self.assertAlmostEqual(rates["sda1"][1], 2048.0, delta=120)
+            dev = root / "netdev"
+            header = "Inter-|   Receive\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n"
+            dev.write_text(header + "    lo: 99 0 0 0 0 0 0 0 99 0 0 0 0 0 0 0\n wlan0: 1048576 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", encoding="utf-8")
+            net = NetIfaceSampler(dev)
+            dev.write_text(header + " wlan0: 2097152 0 0 0 0 0 0 0 524288 0 0 0 0 0 0 0\n", encoding="utf-8")
+            with mock.patch("phonecluster.sysinfo.time.monotonic", side_effect=[time.monotonic() + 1.0]):
+                rows = net.sample()
+            self.assertEqual([r["name"] for r in rows], ["wlan0"])  # loopback skipped
+            self.assertAlmostEqual(rows[0]["rx_kbps"], 1024.0, delta=60)
+            self.assertEqual(rows[0]["rx_total_mb"], 2.0)
+
+    def test_process_table_parses_ps_and_falls_back(self) -> None:
+        out = (b"    PID %CPU %MEM   RSS NLWP USER     COMMAND         COMMAND\n"
+               b"   4242 12.5  1.2 20480    7 alice    python3         python3 -m http.server 8000\n"
+               b"      9  0.0  0.0     0    1 root     ps              ps -eo\n")
+        with mock.patch("shutil.which", return_value="/bin/ps"), mock.patch("subprocess.check_output", return_value=out):
+            rows = read_process_table()
+        self.assertEqual(rows, [{"pid": 4242, "cpu_pct": 12.5, "mem_pct": 1.2, "mem_mb": 20.0, "threads": 7, "user": "alice",
+                                 "name": "python3", "command": "python3 -m http.server 8000"}])
+        with mock.patch("shutil.which", return_value="/bin/ps"), \
+                mock.patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "ps")):
+            self.assertEqual(read_process_table(), [])  # e.g. toybox ps without these columns
+
+    def test_unauthenticated_viewers_do_not_see_commands_users_or_mounts(self) -> None:
+        from phonecluster.dashboard import _redact_unauthenticated_summary
+
+        red = _redact_unauthenticated_summary(_summary([_node("phone-a")]))
+        h = red["nodes"][0]["health"]
+        self.assertTrue(all("command" not in p and "user" not in p for p in h["top_processes"]))
+        self.assertEqual(h["top_processes"][0]["name"], "python3")
+        self.assertTrue(all("mount" not in d for d in h["disks"]))
 
 
 class TestBtopRenderer(unittest.TestCase):
@@ -500,93 +592,153 @@ class TestBtopRenderer(unittest.TestCase):
     def test_metrics_and_cluster_aggregate(self) -> None:
         m = node_metrics(_node("a"))
         self.assertEqual(m["per_core"], [10.0, 20.0, 30.0, 40.0])
-        self.assertEqual(m["mem_pct"], 75.0)
-        self.assertEqual(m["swap_pct"], 25.0)
-        self.assertEqual(m["disk_pct"], 75.0)
+        self.assertEqual(m["mem_used_mb"], 3072)
+        self.assertEqual(m["disks"][0]["pct"], 25.0)
+        self.assertEqual(m["ifaces"][0]["name"], "wlan0")
         off = node_metrics(_node("b", online=False))
         self.assertIsNone(off["cpu"])
         self.assertEqual(off["per_core"], [])
-        old_worker = node_metrics(_node("c", per_core=False, swap_total_mb=None, net_rx_kbps=None, battery_pct=None))
-        self.assertEqual(old_worker["per_core"], [])
-        self.assertIsNone(old_worker["rx_kbps"])
-        self.assertIsNone(old_worker["battery_pct"])
-        agg = cluster_metrics([_node("a"), _node("b", online=False), _node("c", cores=8)])
-        self.assertEqual(agg["online_count"], 2)
-        self.assertEqual(agg["total_count"], 3)
-        self.assertEqual(agg["cores"], 12)
-        self.assertEqual(agg["mem_total_mb"], 8192)
+        old = node_metrics(_node("c", per_core=False, extras=False, swap_total_mb=None, net_rx_kbps=None, battery_pct=None))
+        self.assertEqual(old["per_core"], [])
+        self.assertEqual(old["disks"][0]["mount"], "workdir")  # older workers: the work-dir disk
+        self.assertIsNone(old["mem_cached_mb"])
+        self.assertIsNone(old["rx_kbps"])
+        comb = combined_metrics([node_metrics(_node("a")), node_metrics(_node("b", online=False)), node_metrics(_node("c", cores=8))])
+        self.assertEqual((comb["online_count"], comb["total_count"], comb["cores"]), (2, 3, 12))
+        self.assertEqual(comb["mem_total_mb"], 8192)
+        self.assertEqual(comb["mem_cached_mb"], 1800)
+        self.assertEqual(comb["cpu_temp_c"], 51.0)
 
-    def test_history_and_stale_nodes(self) -> None:
+    def test_history_net_and_stale_nodes(self) -> None:
         m = self.model([_node("phone-a"), _node("phone-b")], samples=4)
-        self.assertEqual(len(m.history["phone-a"].cpu), 4)
-        self.assertEqual(len(m.history["phone-a"].cores), 4)
-        self.assertEqual(len(m.history["__cluster__"].mem), 4)
+        self.assertEqual(len(m.cpu["phone-a"].values), 4)
+        self.assertEqual(len(m.cores["phone-a"]), 4)
+        self.assertEqual(len(m.net["__all__"][0].values), 4)
+        self.assertEqual(m.net["__all__"][0].peak, 240.0)
+        self.assertEqual(m.net_totals["phone-a:wlan0"], (2048.0, 512.0))
         m.ingest(_summary([_node("phone-a")]), [])
-        self.assertNotIn("phone-b", m.history)
+        self.assertNotIn("phone-b", m.cpu)
+        self.assertNotIn("phone-b:wlan0", m.net)
 
-    def test_wide_layout_per_core_and_panels(self) -> None:
-        m = self.model([_node("phone-a", cores=8), _node("phone-b", per_core=False), _node("phone-c", online=False)])
-        ui = UIState(selected=1)
-        text = render_screen(m, ui, 130, 36).text()
-        for needle in ("PhoneCluster", "cpu", "phone-a · 8 cores", "C0", "C7", "mem", "RAM", "Swap", "Disk",
-                       "net", "download", "upload", "sensors", "36.5°C", "Batt", "phones", "all phones",
-                       "processes", "python3", "q quit"):
+    def test_combined_btop_layout(self) -> None:
+        m = self.model([_node("phone-a", cores=8), _node("phone-b", per_core=False, extras=False), _node("phone-c", online=False)])
+        text = render_screen(m, UIState(), 150, 42).text()
+        for needle in ("¹cpu", "all phones", "2000ms", "BAT", "CPU ", "phone-a", "C0", "C7", "51°C", "Load avg:",
+                       "²mem", "Total:", "Used:", "Available:", "Cached:", "Free:", "Swap:",
+                       "disks", "phone-a:/data", "Used:  25%",
+                       "³net", "all phones", "download", "▼ Top:", "▲ Total:", "upload",
+                       "⁴proc", "filter", "per-core", "reverse", "tree", "← cpu →",
+                       "Node:", "Pid:", "Program:", "Command:", "MemB", "Cpu%",
+                       "python3 train.py", "per-core usage not reported", "offline", "? help"):
             self.assertIn(needle, text)
-        self.assertIn("offline", text)
-        ui.panel = "services"
-        self.assertIn("mosquitto", render_screen(m, ui, 130, 36).text())
-        ui.panel = "jobs"
-        self.assertIn("job-1", render_screen(m, ui, 130, 36).text())
-        # A phone that does not report per-core usage
-        ui = UIState(selected=2)
-        self.assertIn("per-core usage not reported", render_screen(m, ui, 130, 36).text())
-        # Whole cluster: one bar per phone instead of per core
-        cluster = render_screen(m, UIState(selected=0), 130, 36).text()
-        self.assertIn("cluster · 2/3 online", cluster)
-        self.assertIn("phone-c", cluster)
+        lines = text.split("\n")
+        self.assertEqual(len(lines), 42)
+        self.assertTrue(all(len(line) <= 150 for line in lines))
+        # Processes of every phone, CPU shown as share of the phone by default (180% on 8 cores = 22.5%)
+        self.assertIn("22.5", text)
 
-    def test_compact_tiny_and_overlays(self) -> None:
+    def test_focus_proc_controls_and_views(self) -> None:
         m = self.model([_node("phone-a", cores=8), _node("phone-b")])
-        compact = render_screen(m, UIState(selected=1), 70, 24).text()
-        self.assertIn("mem · net · sensors", compact)
-        self.assertIn("C7", compact)
+        ui = UIState(focus="phone-b")
+        text = render_screen(m, ui, 150, 42).text()
+        self.assertIn("┐phone-b┌", text)
+        self.assertIn("Snapdragon 855", text)
+        self.assertIn("▲4K ▼64K", text)  # disk IO fits once the mount name is short (one phone)
+        self.assertNotIn("phone-a", text.split("⁴proc")[1])  # proc box only lists the focused phone
+        ui = UIState(per_core=True)
+        self.assertIn("180.0", render_screen(m, ui, 150, 42).text())
+        rows = proc_rows([node_metrics(_node("a"))], UIState(proc_sort="mem"))
+        self.assertEqual([r["program"] for r in rows], ["dockerd", "python3"])
+        rows = proc_rows([node_metrics(_node("a"))], UIState(proc_sort="mem", proc_reverse=True))
+        self.assertEqual([r["program"] for r in rows], ["python3", "dockerd"])
+        self.assertEqual([r["program"] for r in proc_rows([node_metrics(_node("a"))], UIState(proc_filter="docker"))], ["dockerd"])
+        tree = render_screen(m, UIState(proc_tree=True), 150, 42).text()
+        self.assertIn("▼ phone-a  (2 processes)", tree)
+        self.assertIn("mosquitto", render_screen(m, UIState(proc_view="services"), 150, 42).text())
+        self.assertIn("job-1", render_screen(m, UIState(proc_view="jobs"), 150, 42).text())
+        filtered = render_screen(m, UIState(proc_filter="zzz"), 150, 42).text()
+        self.assertIn("no processes match the filter", filtered)
+
+    def test_keys(self) -> None:
+        m = self.model([_node("phone-a"), _node("phone-b")])
+        ui = UIState()
+        self.assertEqual(handle_key("\t", ui, m), "handled")
+        self.assertEqual(ui.focus, "phone-a")
+        handle_key("\t", ui, m)
+        handle_key("\t", ui, m)
+        self.assertEqual(ui.focus, "")  # back to all phones
+        handle_key("<KEY_RIGHT>", ui, m)
+        self.assertEqual(ui.proc_sort, "mem")
+        handle_key("<KEY_LEFT>", ui, m)
+        handle_key("<KEY_LEFT>", ui, m)
+        self.assertEqual(ui.proc_sort, "node")
+        for key, attr in (("r", "proc_reverse"), ("e", "proc_tree"), ("c", "per_core")):
+            handle_key(key, ui, m)
+            self.assertTrue(getattr(ui, attr))
+        handle_key("2", ui, m)
+        self.assertNotIn("mem", ui.boxes)
+        self.assertNotIn("²mem", render_screen(m, ui, 150, 42).text())
+        for k in ("1", "3", "4"):
+            handle_key(k, ui, m)
+        self.assertEqual(ui.boxes, {"proc"})  # the last box can't be hidden
+        handle_key("2", ui, m)
+        self.assertEqual(ui.boxes, {"proc", "mem"})
+        ui = UIState()
+        handle_key("n", ui, m)
+        self.assertEqual(ui.net_sel, "phone-a")
+        handle_key("n", ui, m)
+        self.assertEqual(ui.net_sel, "phone-a:wlan0")
+        self.assertIn("phone-a:wlan0", render_screen(m, ui, 150, 42).text())
+        handle_key("b", ui, m)
+        handle_key("b", ui, m)
+        self.assertEqual(ui.net_sel, "__all__")
+        ui.proc_filter = "x"
+        handle_key("\x1b", ui, m)
+        self.assertEqual(ui.proc_filter, "")
+        self.assertEqual(handle_key("x", ui, m), "")  # action keys are left to the caller
+        self.assertEqual(handle_key("q", ui, m), "quit")
+
+    def test_small_terminals_and_overlays(self) -> None:
+        nodes = [_node(f"phone-{i}", cores=8) for i in range(6)]
+        m = self.model(nodes)
+        compact = render_screen(m, UIState(), 70, 24).text()
+        self.assertIn("⁴proc", compact)
         lines = compact.split("\n")
         self.assertEqual(len(lines), 24)
         self.assertTrue(all(len(line) <= 70 for line in lines))
+        squeezed = render_screen(m, UIState(), 50, 16).text()
+        self.assertIn("phone-0 40%", squeezed)  # one packed line when cores can't fit
         tiny = render_screen(m, UIState(), 30, 8).text()
         self.assertIn("pc top needs", tiny)
-        helped = render_screen(m, UIState(show_help=True), 100, 30).text()
-        self.assertIn("SSH to the selected phone", helped)
-        banner = render_screen(m, UIState(banner=["phone-a: ok in 0.10s", "  Linux"]), 100, 30).text()
-        self.assertIn("phone-a: ok in 0.10s", banner)
-        prompt = render_screen(m, UIState(prompt="Run on phone-a> ", prompt_text="uname"), 100, 30).text()
-        self.assertIn("Run on phone-a> uname", prompt)
-        waiting = render_screen(TopModel(), UIState(), 100, 30).text()
-        self.assertIn("Waiting for the first health sample", waiting)
+        self.assertIn("SSH to the focused phone", render_screen(m, UIState(show_help=True), 100, 30).text())
+        self.assertIn("phone-a: ok", render_screen(m, UIState(banner=["phone-a: ok"]), 100, 30).text())
+        self.assertIn("filter> pyth", render_screen(m, UIState(prompt="filter> ", prompt_text="pyth"), 100, 30).text())
+        self.assertIn("Waiting for the first health sample", render_screen(TopModel(), UIState(), 100, 30).text())
 
     def test_hostile_names_are_sanitized(self) -> None:
-        evil = _node("ph\x1b[2Jone\x9b31m", top_processes=[{"pid": 1, "cpu_pct": 1, "mem_pct": 1, "name": "x\x1b]52;c;evil\x07y"}])
+        evil = _node("ph\x1b[2Jone\x9b31m", top_processes=[{"pid": 1, "cpu_pct": 1, "mem_pct": 1,
+                                                          "name": "x\x1b]52;c;evil\x07y", "command": "a\x1b[31mb"}])
         m = self.model([evil])
-        for w, h in ((130, 36), (70, 24)):
-            cv = render_screen(m, UIState(selected=1), w, h)
-            text = cv.text()
+        for w, h in ((150, 42), (70, 24)):
+            text = render_screen(m, UIState(), w, h).text()
             self.assertNotIn("\x1b", text)
             self.assertNotIn("\x9b", text)
             self.assertNotIn("\x07", text)
-        self.assertNotIn("\x1b]52", canvas_to_ansi(render_screen(m, UIState(selected=1), 130, 36)))
+        self.assertNotIn("\x1b]52", canvas_to_ansi(render_screen(m, UIState(), 150, 42)))
         wide = Canvas(10, 1)
         wide.put(0, 0, "a界b")
         self.assertEqual(wide.text(), "a?b")
 
     def test_canvas_and_sparkline(self) -> None:
-        cv = Canvas(12, 3)
-        cv.box(0, 0, 3, 12, "t")
-        self.assertTrue(cv.text().startswith("╭─ t ─"))
+        cv = Canvas(14, 3)
+        cv.box(0, 0, 3, 14, "cpu", num="¹")
+        self.assertTrue(cv.text().startswith("╭─¹cpu─"))
+        cv.label(2, 2, "tree", hot="t")
+        self.assertIn("┐tree┌", cv.text())
         cv.put(1, 1, "■■", "ok")
         cv.put(1, 3, "■", "meter_empty")
         self.assertIn("■■·", cv.text())
-        runs = list(cv.runs(1))
-        self.assertIn((1, "■■", "ok"), runs)
+        self.assertIn((1, "■■", "ok"), list(cv.runs(1)))
         self.assertEqual(len(sparkline([0, 50, 100], 6)), 6)
         self.assertTrue(sparkline([], 4).startswith("····"))
 
@@ -615,21 +767,20 @@ class TestBtopRenderer(unittest.TestCase):
             poller.join(timeout=2.0)
         self.assertGreaterEqual(calls["n"], 2)
         self.assertEqual(m.error, "")
-        self.assertIn("phone-a", m.history)
+        self.assertIn("phone-a", m.cpu)
 
     def test_pc_top_once_uses_btop_layout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "cluster.json"
-            cfg = create_default_config(master_host="127.0.0.1", worker_hosts=[])
-            save_config(cfg, cfg_path)
+            save_config(create_default_config(master_host="127.0.0.1", worker_hosts=[]), cfg_path)
             fake = _summary([_node("phone-a")])
             with mock.patch.object(MasterController, "cluster_summary", return_value=fake), \
                     mock.patch.object(MasterController, "get_all_jobs", return_value=[]), \
                     mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((120, 35))):
                 rc, out, _ = _run_cli(["--config", str(cfg_path), "top", "--once"])
             self.assertEqual(rc, 0)
-            self.assertIn("all phones", out)
-            self.assertIn("RAM", out)
+            self.assertIn("¹cpu", out)
+            self.assertIn("⁴proc", out)
             self.assertNotIn("\x1b[", out)  # not a terminal: plain text
 
 

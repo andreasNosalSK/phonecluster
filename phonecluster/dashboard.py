@@ -173,9 +173,20 @@ def _redact_unauthenticated_summary(summary: dict[str, Any]) -> dict[str, Any]:
             nc = dict(n)
             nc.pop("ssh_user", None)
             h = nc.get("health")
-            if isinstance(h, dict) and "docker_volume_root" in h:
+            if isinstance(h, dict):
                 hc = dict(h)
                 hc.pop("docker_volume_root", None)
+                # Command lines can carry secrets and user names; mount points can show home folders.
+                if isinstance(hc.get("top_processes"), list):
+                    hc["top_processes"] = [
+                        {k: v for k, v in p.items() if k not in {"command", "user"}}
+                        for p in hc["top_processes"]
+                        if isinstance(p, dict)
+                    ]
+                if isinstance(hc.get("disks"), list):
+                    hc["disks"] = [
+                        {k: v for k, v in d.items() if k != "mount"} for d in hc["disks"] if isinstance(d, dict)
+                    ]
                 nc["health"] = hc
             redacted_nodes.append(nc)
         out["nodes"] = redacted_nodes

@@ -185,6 +185,10 @@ class WorkerState:
         )
         self.cpu_sampler = CpuSampler()
         self.net_sampler = NetSampler()
+        from .sysinfo import DiskIoSampler, NetIfaceSampler
+
+        self.disk_io_sampler = DiskIoSampler()
+        self.iface_sampler = NetIfaceSampler()
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
         self.replay_cache = ReplayCache(ttl_sec=150.0, max_entries=4096)
         self._update_replay_cache = ReplayCache(ttl_sec=600.0, max_entries=1024)
@@ -409,6 +413,8 @@ class WorkerState:
             cpu_sampler=self.cpu_sampler,
             net_sampler=self.net_sampler,
             chroot_path=self.chroot_path,
+            disk_io_sampler=self.disk_io_sampler,
+            iface_sampler=self.iface_sampler,
         )
 
     def get_health(self) -> dict[str, Any]:
