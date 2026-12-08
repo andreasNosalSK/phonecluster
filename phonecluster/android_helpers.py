@@ -308,10 +308,13 @@ def adb_run_root(
     script_text: str,
     *,
     timeout: float = 30.0,
+    mount_master: bool = False,
     cmd_runner: CommandRunner | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a root shell script on Android by streaming `script_text` over stdin to `su -c sh`.
 
+    When `mount_master=True`, invokes `su -mm -c sh` so mounts enter PID 1's global mount namespace
+    (required for Magisk isolated mount namespaces), falling back to `su -c sh` only if `su` rejects `-mm`.
     NEVER passes multi-line quoted blocks to `adb shell su -c '...'`.
     """
     clean_serial = validate_usb_pin_serial(serial)
@@ -320,6 +323,20 @@ def adb_run_root(
         raise ValueError("script_text must be a string without NUL bytes")
     payload = script_text if script_text.endswith("\n") else f"{script_text}\n"
     runner = cmd_runner or subprocess.run
+    if mount_master:
+        res_mm = runner(
+            ["adb", "-s", clean_serial, "shell", "su", "-mm", "-c", "sh"],
+            input=payload,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+        )
+        err_low = f"{res_mm.stderr or ''} {res_mm.stdout or ''}".lower()
+        if res_mm.returncode == 0 or not any(
+            tok in err_low for tok in ("invalid option", "unknown option", "unrecognized option", "usage:")
+        ):
+            return res_mm
     return runner(
         ["adb", "-s", clean_serial, "shell", "su", "-c", "sh"],
         input=payload,

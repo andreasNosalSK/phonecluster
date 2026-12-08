@@ -8,14 +8,19 @@ import json
 import logging
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from contextlib import ExitStack
 from dataclasses import replace
@@ -51,7 +56,13 @@ from .config import (
 from .dashboard import serve_dashboard
 from .discovery import detect_local_ip, discover_lan_nodes
 from .doctor import run_doctor
-from .gateway import GatewayManager, _rndis_master_host_for_node
+from .gateway import (
+    GATEWAY_PRESETS,
+    GatewayManager,
+    _rndis_master_host_for_node,
+    apply_gateway_preset,
+    get_worker_proxy_credentials,
+)
 from .ingress import IngressManager
 from .master import JobOutcome, JobSpec, MasterController
 from .netguard import apply_security_profile, audit_cluster_network
@@ -1526,9 +1537,157 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
     return 2
 
 
+_SYSTEMD_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+
+
+def _poll_local_tcp_port(port: int, *, timeout_sec: float = 3.0, interval_sec: float = 0.2) -> bool:
+    """Poll `127.0.0.1:<port>` until accepting connections or `timeout_sec` elapses."""
+    if port <= 0 or port > 65535:
+        return False
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.4):
+                return True
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(interval_sec, max(0.05, deadline - time.monotonic())))
+
+
+def _reload_running_dashboard_gateway(
+    cfg: ClusterConfig,
+    *,
+    timeout_sec: float = 2.5,
+    cmd_runner: Any = None,
+) -> dict[str, Any]:
+    """Wake a running local Dashboard to hot-reload `cluster.json` & sync Network Guard `:8888`."""
+    dash_port = int(cfg.dashboard_port or 8080)
+    gw_port = int(cfg.gateway.port or 8888)
+    reloaded = False
+    method = "none"
+
+    # 1. Poke local Dashboard `/api/auth/verify` (bypasses system proxy) to trigger ConfigAutoReloader immediately
+    if dash_port > 0 and _poll_local_tcp_port(dash_port, timeout_sec=0.3):
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{dash_port}/api/auth/verify",
+                headers={"Authorization": f"Bearer {cfg.auth_token}"},
+                method="GET",
+            )
+            with opener.open(req, timeout=1.5) as resp:
+                if int(resp.status) in (200, 401):
+                    reloaded = True
+                    method = "dashboard_auto_reload"
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+
+    # 2. If still not listening and gateway is enabled, check systemd services as fallback
+    gw_listening = _poll_local_tcp_port(gw_port, timeout_sec=min(1.0, timeout_sec)) if (cfg.gateway.enabled and gw_port > 0) else False
+    if cfg.gateway.enabled and not gw_listening and not reloaded:
+        runner = cmd_runner or subprocess.run
+        for unit in ("phonecluster-dashboard.service", "phonecluster-master.service"):
+            try:
+                chk = runner(
+                    ["systemctl", "is-active", "--quiet", unit],
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if chk.returncode == 0:
+                    rst = runner(
+                        ["systemctl", "restart", unit],
+                        shell=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=10.0,
+                    )
+                    if rst.returncode == 0:
+                        reloaded = True
+                        method = f"systemd_restart:{unit}"
+                        gw_listening = _poll_local_tcp_port(gw_port, timeout_sec=timeout_sec)
+                    break
+            except (OSError, subprocess.SubprocessError):
+                break
+
+    if cfg.gateway.enabled and not gw_listening and gw_port > 0 and reloaded:
+        gw_listening = _poll_local_tcp_port(gw_port, timeout_sec=timeout_sec)
+
+    return {
+        "reloaded": reloaded,
+        "method": method,
+        "gateway_enabled": bool(cfg.gateway.enabled),
+        "gateway_port": gw_port,
+        "gateway_listening": gw_listening,
+    }
+
+
 def _cmd_gateway(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
+
+    gw_action = str(getattr(args, "gw_action", "") or "").strip().lower()
+    gw_arg = str(getattr(args, "gw_arg", "") or "").strip()
+
+    if gw_action == "preset":
+        if not gw_arg or gw_arg.lower() == "list":
+            presets_out = {
+                k: {"label": str(v["label"]), "domains": list(v["domains"])}
+                for k, v in sorted(GATEWAY_PRESETS.items())
+            }
+            if args.json:
+                print(json.dumps({"presets": presets_out, "allowed_domains": list(cfg.gateway.allowed_domains)}, indent=2))
+                return 0
+            rows = [[k, str(v["label"]), ", ".join(v["domains"][:4]) + (" ..." if len(v["domains"]) > 4 else "")] for k, v in sorted(GATEWAY_PRESETS.items())]
+            print(_fmt_table(["PRESET", "DESCRIPTION", "DOMAINS"], rows))
+            print("\nApply a preset with: pc gateway preset <name>  (e.g. pc gateway preset debian_apt)")
+            return 0
+        try:
+            res = apply_gateway_preset(cfg, gw_arg)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        save_config(cfg, cfg_path)
+        reload_info = _reload_running_dashboard_gateway(cfg)
+        out = {"ok": True, **res, "config_path": str(cfg_path), "reload": reload_info}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            added_txt = ", ".join(res["added_domains"]) if res["added_domains"] else "(all domains already present)"
+            print(f"Applied Network Guard preset '{res['preset']}' ({res['label']}): added {added_txt}")
+            print(f"Saved -> {cfg_path} (allowlist total: {res['total_domains']} domain(s))")
+            if cfg.gateway.enabled and reload_info["gateway_listening"]:
+                print(f"Network Guard live on port {reload_info['gateway_port']} ({reload_info['method']}).")
+            elif cfg.gateway.enabled:
+                print(f"Note: Network Guard is enabled but port {reload_info['gateway_port']} is not listening yet; start `pc dashboard` or `pc gateway --serve`.")
+        return 0
+
+    if gw_action == "creds":
+        if not gw_arg:
+            print("Error: `pc gateway creds <node_id>` requires a worker node ID.", file=sys.stderr)
+            return 2
+        try:
+            node = cfg.get_node(gw_arg)
+            creds = get_worker_proxy_credentials(cfg, node)
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "apt_conf", False):
+            print(creds["apt_conf_content"], end="")
+            return 0
+        if args.json:
+            print(json.dumps(creds, indent=2))
+            return 0
+        print(f"Worker Node  : {creds['node_id']}")
+        print(f"Proxy Host   : {creds['proxy_host']}:{creds['proxy_port']} (gateway={'ENABLED' if creds['gateway_enabled'] else 'DISABLED'})")
+        print(f"Username     : {creds['username']}")
+        print(f"Password     : {creds['password']}")
+        print(f"Proxy URL    : {creds['proxy_url']}")
+        print(f"APT Drop-in  : {creds['apt_conf_path']}  (use --apt-conf for raw file)")
+        return 0
 
     if args.enable and args.disable:
         print("Error: --enable and --disable cannot be used together", file=sys.stderr)
@@ -1561,11 +1720,22 @@ def _cmd_gateway(args: argparse.Namespace) -> int:
             cfg.gateway.bind_host = args.bind
         save_config(cfg, cfg_path)
         mutated = True
+        reload_info = _reload_running_dashboard_gateway(cfg) if not args.serve else None
         state_txt = "ENABLED" if cfg.gateway.enabled else "DISABLED"
         print(
             f"Saved Network Guard config ({state_txt}, mode={cfg.gateway.mode}, "
             f"port={cfg.gateway.port}) -> {cfg_path}"
         )
+        if reload_info is not None:
+            if cfg.gateway.enabled and reload_info["gateway_listening"]:
+                print(f"Network Guard proxy is now listening on port {reload_info['gateway_port']} ({reload_info['method']}).")
+            elif cfg.gateway.enabled:
+                print(
+                    f"Note: Port {reload_info['gateway_port']} is not listening yet — start `pc dashboard` "
+                    "(or `pc gateway --serve`) so workers can connect."
+                )
+            elif reload_info["reloaded"]:
+                print(f"Stopped Network Guard proxy on running Dashboard ({reload_info['method']}).")
 
     if args.check_isolation:
         ctrl = MasterController(cfg)
@@ -1704,16 +1874,192 @@ def _cmd_net_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def render_dashboard_systemd_unit(
+    *,
+    user: str,
+    repo_dir: Path,
+    config_path: Path,
+    bind: str = "0.0.0.0",
+    port: int = 8080,
+    require_auth: bool = False,
+    python_bin: str = "/usr/bin/python3",
+) -> str:
+    """Render a hardened non-root systemd unit for `pc dashboard` (+ optional Network Guard)."""
+    clean_user = str(user or "").strip()
+    if not clean_user or not _SYSTEMD_USER_RE.fullmatch(clean_user):
+        raise ValueError(f"Invalid systemd --user {user!r}")
+    clean_bind = validate_host(bind)
+    clean_port = int(port)
+    if not (1 <= clean_port <= 65535):
+        raise ValueError(f"--port must be between 1 and 65535 (got {port})")
+    for p_label, p_val in (("repo_dir", str(repo_dir)), ("config_path", str(config_path)), ("python_bin", str(python_bin))):
+        if any(ch in p_val for ch in ("\x00", "\n", "\r", '"', "$", "`")):
+            raise ValueError(f"Unsupported characters in {p_label}: {p_val!r}")
+    auth_flag = " --require-auth" if require_auth else ""
+    return (
+        "[Unit]\n"
+        "Description=PhoneCluster Master Web Control Center & Optional Network Guard\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"User={clean_user}\n"
+        f"WorkingDirectory={repo_dir}\n"
+        f'ExecStart={python_bin} "{repo_dir}/phonecluster_cli.py" --config "{config_path}" '
+        f"dashboard --bind {clean_bind} --port {clean_port}{auth_flag}\n"
+        "Restart=always\n"
+        "RestartSec=3\n"
+        "NoNewPrivileges=yes\n"
+        "PrivateTmp=true\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def _install_dashboard_systemd_service(
+    cfg: ClusterConfig,
+    cfg_path: Path,
+    *,
+    user: str = "",
+    bind: str = "0.0.0.0",
+    port: int = 8080,
+    require_auth: bool = False,
+    apply_changes: bool = False,
+    dry_run: bool = False,
+    unit_path: Path = Path("/etc/systemd/system/phonecluster-dashboard.service"),
+    cmd_runner: Any = None,
+    poll_timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """Preview or install + start `phonecluster-dashboard.service` with socket readiness polling."""
+    eff_user = str(user or os.environ.get("SUDO_USER") or os.environ.get("USER") or "").strip()
+    if not eff_user:
+        try:
+            import getpass
+
+            eff_user = getpass.getuser()
+        except Exception:
+            eff_user = "pi"
+    repo_dir = Path(__file__).resolve().parent.parent
+    py_bin = shutil.which("python3") or sys.executable or "/usr/bin/python3"
+    unit_text = render_dashboard_systemd_unit(
+        user=eff_user,
+        repo_dir=repo_dir,
+        config_path=cfg_path.resolve(),
+        bind=bind,
+        port=port,
+        require_auth=require_auth or bool(cfg.dashboard_require_auth),
+        python_bin=py_bin,
+    )
+    target = Path(unit_path)
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink systemd unit path: {target}")
+    unit_name = target.name
+    do_apply = bool(apply_changes) and not bool(dry_run)
+    result: dict[str, Any] = {
+        "ok": True,
+        "applied": False,
+        "dry_run": not do_apply,
+        "unit_name": unit_name,
+        "unit_path": str(target),
+        "user": eff_user,
+        "bind": bind,
+        "port": int(port),
+        "require_auth": bool(require_auth or cfg.dashboard_require_auth),
+        "unit_content": unit_text,
+        "dashboard_listening": False,
+        "gateway_listening": False,
+    }
+    if not do_apply:
+        return result
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{unit_name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(unit_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    runner = cmd_runner or subprocess.run
+    for argv in (
+        ["systemctl", "daemon-reload"],
+        ["systemctl", "enable", unit_name],
+        ["systemctl", "restart", unit_name],
+    ):
+        proc = runner(argv, shell=False, capture_output=True, text=True, timeout=20.0)
+        if proc.returncode != 0:
+            result["ok"] = False
+            result["error"] = f"{' '.join(argv)} failed: {(proc.stderr or proc.stdout or f'rc={proc.returncode}').strip()[:240]}"
+            return result
+
+    result["applied"] = True
+    # Poll sockets cleanly so startup latency (1-2s) never produces false connection-refused errors
+    dash_ready = _poll_local_tcp_port(int(port), timeout_sec=poll_timeout_sec)
+    result["dashboard_listening"] = dash_ready
+    if cfg.gateway.enabled and int(cfg.gateway.port or 0) > 0:
+        gw_ready = _poll_local_tcp_port(int(cfg.gateway.port), timeout_sec=poll_timeout_sec)
+        result["gateway_listening"] = gw_ready
+        result["gateway_port"] = int(cfg.gateway.port)
+    return result
+
+
 def _cmd_dashboard(args: argparse.Namespace) -> int:
     if args.port is not None and not (0 <= int(args.port) <= 65535):
         print(f"Error: --port must be between 0 and 65535 (got {args.port})", file=sys.stderr)
         return 2
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
+    dash_action = str(getattr(args, "dash_action", "serve") or "serve").strip().lower()
+    port = args.port if args.port is not None else cfg.dashboard_port
+    if dash_action == "install-service":
+        unit_p = Path(getattr(args, "unit_path", "") or "/etc/systemd/system/phonecluster-dashboard.service")
+        try:
+            res = _install_dashboard_systemd_service(
+                cfg,
+                cfg_path,
+                user=str(getattr(args, "user", "") or ""),
+                bind=str(args.bind or "0.0.0.0"),
+                port=int(port or 8080),
+                require_auth=bool(args.require_auth),
+                apply_changes=bool(getattr(args, "apply", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                unit_path=unit_p,
+            )
+        except (ValueError, PermissionError, OSError) as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"Error: {exc}", file=sys.stderr)
+                if isinstance(exc, PermissionError):
+                    print("Tip: Re-run with sudo: sudo pc dashboard install-service --apply", file=sys.stderr)
+            return 1 if isinstance(exc, PermissionError) else 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if res.get("dry_run"):
+            print(f"# Preview systemd unit ({res['unit_path']}) — pass --apply (as root/sudo) to install:\n")
+            print(res["unit_content"])
+            return 0
+        if not res.get("ok"):
+            print(f"Error installing {res['unit_name']}: {res.get('error')}", file=sys.stderr)
+            return 1
+        print(f"Installed & started {res['unit_name']} -> {res['unit_path']} (user={res['user']})")
+        print(f"  Dashboard :{res['port']} -> {'LISTENING' if res['dashboard_listening'] else 'starting (check journalctl)'}")
+        if cfg.gateway.enabled:
+            print(f"  Network Guard :{res.get('gateway_port', cfg.gateway.port)} -> {'LISTENING' if res['gateway_listening'] else 'starting (check journalctl)'}")
+        return 0
+
     if args.require_auth:
         cfg.dashboard_require_auth = True
     ctrl = MasterController(cfg)
-    port = args.port if args.port is not None else cfg.dashboard_port
     serve_dashboard(
         args.bind,
         port,
@@ -4468,7 +4814,12 @@ def _cmd_onboard(args: argparse.Namespace) -> int:
         ssh_port=int(getattr(args, "ssh_port", 0) or 0),
         master_lan_ip=str(getattr(args, "master_lan_ip", "") or ""),
         device_type=str(getattr(args, "device_type", "auto") or "auto"),
-        chroot_path=str(getattr(args, "chroot_path", "/data/local/linux/debian13") or "/data/local/linux/debian13"),
+        chroot_path=str(getattr(args, "chroot_path", "") or ""),
+        setup_mode=str(getattr(args, "setup_mode", "") or ""),
+        uninstall_termux=bool(getattr(args, "uninstall_termux", False)),
+        airgap_apt=getattr(args, "airgap_apt", None),
+        rootfs_cache=str(getattr(args, "rootfs_cache", "") or "") or None,
+        rebuild_rootfs=bool(getattr(args, "rebuild_rootfs", False)),
     )
     as_json = bool(getattr(args, "json", False))
     try:
@@ -5923,9 +6274,11 @@ def build_parser() -> argparse.ArgumentParser:
     # gateway (optional Master Network Guard / Watchguard proxy)
     p_gw = sub.add_parser(
         "gateway",
-        help="Optional Master Network Guard (allowlist HTTP/HTTPS proxy & WAN isolation check for old workers)",
+        help="Optional Master Network Guard (allowlist HTTP/HTTPS proxy, presets, creds & WAN isolation check)",
     )
-    p_gw.add_argument("--enable", action="store_true", help="Enable Network Guard in cluster.json")
+    p_gw.add_argument("gw_action", nargs="?", choices=["preset", "creds"], default=None, help="Optional sub-action: `preset` (list/apply allowlist preset) or `creds` (print worker proxy credentials)")
+    p_gw.add_argument("gw_arg", nargs="?", default="", help="Preset name (e.g. debian_apt, list) for `preset`, or worker node ID for `creds`")
+    p_gw.add_argument("--enable", action="store_true", help="Enable Network Guard in cluster.json (and reload running Dashboard)")
     p_gw.add_argument("--disable", action="store_true", help="Disable Network Guard in cluster.json (OFF by default)")
     p_gw.add_argument(
         "--mode",
@@ -5938,6 +6291,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gw.add_argument("--serve", action="store_true", help="Also run standalone proxy in foreground after saving")
     p_gw.add_argument("--status", action="store_true", help="Show Network Guard configuration")
     p_gw.add_argument("--check-isolation", action="store_true", help="Test if router blocks direct WAN on workers")
+    p_gw.add_argument("--apt-conf", action="store_true", help="With `creds <node_id>`: print raw `/etc/apt/apt.conf.d/99-phonecluster-proxy` drop-in")
     p_gw.add_argument("--json", action="store_true", help="Output raw JSON")
     p_gw.set_defaults(func=_cmd_gateway)
 
@@ -6024,12 +6378,24 @@ def build_parser() -> argparse.ArgumentParser:
     # onboard (Unified single-command Master-driven device onboarding & repair)
     p_onb = sub.add_parser("onboard", help="Unified one-command Android, Ubuntu Touch, or Linux worker onboarding & repair")
     p_onb.add_argument("mode", nargs="?", choices=["usb", "wifi", "dual"], default="usb", help="Transport mode: usb (default), wifi, or dual (USB control + Wi-Fi data)")
+    p_onb.add_argument(
+        "--mode",
+        dest="setup_mode",
+        choices=["unrooted-termux", "rooted-termux", "tier2-debian"],
+        default=None,
+        help="Explicit 3-path Android setup mode: unrooted-termux (Path 1), rooted-termux (Path 2), or tier2-debian (Path 3 direct Debian 13, zero Termux)",
+    )
     p_onb.add_argument("--tier", choices=["auto", "1", "2", "3"], default="auto", help="Target runtime tier: auto (default), 1 (Termux), 2 (Debian 13 chroot), or 3 (Ubuntu Touch / Docker)")
     p_onb.add_argument("--node-id", default="", help="Explicit node ID override (default: auto usb1/usb2/... or node1/...)")
     p_onb.add_argument("--subnet-prefix", "--prefix", dest="subnet_prefix", default=DEFAULT_USB_SUBNET_PREFIX, help="Private /16 subnet prefix for /30 USB links (default: 10.77)")
     p_onb.add_argument("--apk-dir", default="", help="Local Termux APK cache directory override (default: ~/.cache/phonecluster/apks)")
     p_onb.add_argument("--termux-mirror", default="", help="Optional Termux APT mirror URL (e.g. https://packages-cf.termux.dev/apt/termux-main)")
     p_onb.add_argument("--upgrade-tier2", default="", metavar="NODE_ID", help="Upgrade an existing rooted Android node to Tier 2 Debian 13 ARM64 chroot")
+    p_onb.add_argument("--uninstall-termux", action="store_true", help="With --upgrade-tier2: uninstall Termux APKs via ADB after Debian 13 is verified live")
+    p_onb.add_argument("--airgap-apt", dest="airgap_apt", action="store_true", default=None, help="Auto-configure Master Network Guard (:8888, debian_apt preset) for air-gapped USB Tier 2 APT (default ON for USB Tier 2)")
+    p_onb.add_argument("--no-airgap-apt", dest="airgap_apt", action="store_false", help="Skip air-gapped USB APT proxy setup during Tier 2 Debian onboarding")
+    p_onb.add_argument("--rootfs-cache", default="", help="Custom cached Debian 13 ARM64 rootfs tarball path (default: ~/.cache/phonecluster/debian13-arm64-rootfs.tar.gz)")
+    p_onb.add_argument("--rebuild-rootfs", action="store_true", help="Force rebuilding the cached Debian 13 ARM64 rootfs tarball")
     p_onb.add_argument("--repair", default="", metavar="NODE_ID", help="Idempotently repair pre-flight, SSH, USB persistence, ACC, udev & pinned TLS for an existing node")
     p_onb.add_argument("--verify-reboot", action="store_true", help="Run automated 5-layer hands-free reboot verification after onboarding")
     p_onb.add_argument("--dry-run", action="store_true", help="Preview full onboarding plan without modifying phone, host, or cluster.json")
@@ -6040,7 +6406,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_onb.add_argument("--ssh-port", type=int, default=0, help="Optional SSH port override (0 = OS-aware default)")
     p_onb.add_argument("--master-lan-ip", default="", help="Override Master LAN IP for dual-plane allowlist")
     p_onb.add_argument("--device-type", choices=["auto", "android", "ubuntu-touch", "linux"], default="auto", help="Device OS type override (default: auto)")
-    p_onb.add_argument("--chroot-path", default="/data/local/linux/debian13", help="Debian 13 chroot directory on rooted Android (default: /data/local/linux/debian13)")
+    p_onb.add_argument("--chroot-path", default="", help="Debian 13 chroot directory on rooted Android (default: /data/local/debian for Tier 2 engine)")
     p_onb.add_argument("--json", action="store_true", help="Output raw JSON")
     p_onb.set_defaults(func=_cmd_onboard)
 
@@ -6082,7 +6448,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_nc.set_defaults(func=_cmd_net_config)
 
     # dashboard
-    p_dash = sub.add_parser("dashboard", help="Start the Master web dashboard UI")
+    p_dash = sub.add_parser("dashboard", help="Start the Master web dashboard UI (or install its systemd service)")
+    p_dash.add_argument("dash_action", nargs="?", choices=["serve", "install-service"], default="serve", help="Optional action: serve (default) or install-service (hardened systemd unit)")
     p_dash.add_argument("--bind", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
     p_dash.add_argument("--port", type=int, default=None, help="Dashboard HTTP port (default from config: 8080)")
     p_dash.add_argument(
@@ -6095,6 +6462,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable automatic background ADB USB-hub tunnel auto-healing inside the dashboard",
     )
+    p_dash.add_argument("--user", default="", help="With `install-service`: non-root Linux user for phonecluster-dashboard.service")
+    p_dash.add_argument("--unit-path", default="", help="With `install-service`: custom systemd unit path (default: /etc/systemd/system/phonecluster-dashboard.service)")
+    p_dash.add_argument("--apply", action="store_true", help="With `install-service`: write unit, enable & restart service, and wait for socket readiness")
+    p_dash.add_argument("--dry-run", action="store_true", help="With `install-service`: preview rendered unit without modifying disk")
+    p_dash.add_argument("--json", action="store_true", help="With `install-service`: output raw JSON")
     p_dash.set_defaults(func=_cmd_dashboard)
 
     # Wave 1 Ops CLI & Phone-Native Hardware Powers

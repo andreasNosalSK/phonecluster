@@ -30,12 +30,24 @@ git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster
 ```
 <sub>Need tools first? Run `winget install Google.PlatformTools; winget install Git.Git; winget install Python.Python.3.12` and reopen PowerShell (or run the Linux command inside **Git Bash**).</sub>
 
-> **What this does automatically:** installs PhoneCluster, detects your connected phone over ADB, installs SHA-256-verified Termux APKs (cached locally for phones #2+), sets up key-only SSH, configures USB transport (Zero-Root ADB Peer Mesh on unrooted phones, or Layer-3 `/30` RNDIS + Magisk persistence + safe `vr-25/acc` battery cap on rooted phones), pins worker TLS certificates, and verifies reboot survival.
+> **What this does automatically:** installs PhoneCluster, detects your connected phone over ADB, sets up key-only SSH, configures USB transport (Zero-Root ADB Peer Mesh on unrooted phones, or Layer-3 `/30` RNDIS + Magisk persistence + safe `vr-25/acc` battery cap on rooted phones), pins worker TLS certificates, and verifies reboot survival.
 >
 > - **Preview first (no changes):** add `--dry-run` (`pc onboard usb --dry-run`).
 > - **Dual-Plane (USB control + Wi-Fi data):** `pc onboard dual --wifi-host <phone-ip> --verify-reboot`.
-> - **No PC / Termux only (Wi-Fi):** run `curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash` directly in Termux (F-Droid/GitHub build — never Google Play), then add phones with `pc pair` and `pc join`.
-> - **Optional 24/7 Pi systemd + AdGuard Home:** `sudo bash ~/phonecluster/scripts/setup_pi_master.sh`.
+> - **No PC / Termux only (Wi-Fi):** run `curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash` directly in Termux (F-Droid/GitHub build — never Google Play), then pair with `pc pair` and `pc join`.
+> - **24/7 Master `systemd` service:** `pc dashboard install-service --apply` (or full Pi setup + optional AdGuard Home: `sudo bash ~/phonecluster/scripts/setup_pi_master.sh`).
+
+---
+
+## 3-Path Android Setup
+
+Pick the exact onboarding path for each phone ([full decision matrix & air-gapped APT guide](docs/INSTALL_PATHS.md)):
+
+| Path | Command | Highlights |
+| :--- | :--- | :--- |
+| **1. Unrooted Termux** *(5 min)* | `pc onboard usb --mode unrooted-termux` | Zero bootloader unlock, ADB Peer Mesh, Tier 1 compute |
+| **2. Rooted + Termux** | `pc onboard usb --mode rooted-termux --verify-reboot` | Layer-3 `/30` USB, Magisk boot persistence, `vr-25/acc` 45–60% cap |
+| **3. Direct Tier 2 Debian 13** *(no Termux)* | `pc onboard usb --mode tier2-debian --verify-reboot` | Native `apt`/glibc + `sshd` `:22`, USB APT proxy (`--airgap-apt`); or migrate: `pc onboard --upgrade-tier2 usb1 --uninstall-termux` |
 
 ---
 
@@ -44,9 +56,11 @@ git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster
 ```bash
 pc                                    # Interactive menu
 pc dashboard                          # Web Control Center + Mobile PWA (:8080, add --require-auth on shared Wi-Fi)
+pc dashboard install-service --apply  # Install persistent 24/7 Master Dashboard systemd service
+pc gateway preset debian_apt          # Allowlist Debian APT for air-gapped USB workers (:8888)
 pc top                                # Shared multi-device btop terminal UI
 pc status --watch                     # Live cluster status table
-pc onboard usb --verify-reboot        # Add another phone over USB ADB
+pc onboard usb --verify-reboot        # Add another phone over USB ADB (add --mode tier2-debian for direct Debian 13)
 pc onboard --repair usb1              # Re-run/fix setup for an existing node
 pc pair                               # (Master) Open 2-min encrypted Wi-Fi pairing window (6-digit PIN)
 pc join                               # (Worker) Auto-find Master on Wi-Fi & join securely
@@ -78,7 +92,7 @@ pc node remove usb1 --purge-udev      # Cleanly retire a phone
 | **Tier 2: Debian 13 chroot / Android 16 AVF** | Yes (chroot) / No (AVF) | Full `apt`/glibc services (MQTT, AdGuard Home, Home Assistant Core, Tailscale), kernel `vr-25/acc` |
 | **Tier 3: Ubuntu Touch / postmarketOS / Linux Docker** | No (UT/Linux) | Snap Docker / Docker Engine containers, Docker Swarm, 101 catalog apps |
 
-Upgrade any rooted Android worker from Tier 1 to Tier 2 anytime with `pc onboard --upgrade-tier2 <node_id>`.
+Install Tier 2 Debian 13 directly with `pc onboard usb --mode tier2-debian --verify-reboot`, or migrate a rooted Termux worker anytime with `pc onboard --upgrade-tier2 <node_id> --uninstall-termux`.
 
 ---
 
@@ -95,6 +109,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 
 | Topic | Guide |
 | :--- | :--- |
+| **3-Path Android setup & air-gapped APT proxy** | [3-Path Install & Air-Gapped APT Guide](docs/INSTALL_PATHS.md) |
 | **New to Android clustering?** | [Android Beginner Guide](docs/ANDROID_BEGINNER_GUIDE.md) · [1-Page Pre-Flight Checklist](docs/ANDROID_PREFLIGHT.md) |
 | **Hardware recipes (Pi 5, Orange Pi, Redmi)** | [Tested Hardware Playbook](docs/DEVICES.md) |
 | **Manual setup, Wi-Fi pairing & verified updates** | [Complete Setup Guide](docs/SETUP_GUIDE.md) |

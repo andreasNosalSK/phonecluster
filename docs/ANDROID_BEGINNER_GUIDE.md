@@ -17,7 +17,7 @@ Pick the path that matches your comfort level and phone hardware:
 > **Tier Reality Box — Why a Rooted Android Phone Is Still Tier 1 Until Debian Chroot Is Installed**
 > - **Tier 1 (`termux`):** Unrooted Android running Python/compute/LLMs inside Termux.
 > - **Tier 1+Root (`termux` + Magisk):** Rooted stock ROM or LineageOS running the worker inside Termux. Root unlocks Layer-3 `/30` USB networking (`rndis0`), Magisk boot scripts, and `vr-25/acc` battery limiting — **but the worker is still running in Termux (`tier: 1`), NOT glibc Debian!**
-> - **Tier 2 (`debian-chroot`):** Rooted Android with a verified native glibc **Debian 13 (Trixie) ARM64 chroot** (`/data/local/linux/debian13`) installed via `pc onboard --upgrade-tier2 <node>` (or `--tier 2`). Only nodes with an active Debian chroot should carry `tier: 2` (`T2:services`). `pc doctor`, `pc status`, and the Web Dashboard automatically warn if a `tier: 2` node is still running plain Termux.
+> - **Tier 2 (`debian-chroot`):** Rooted Android with a verified native glibc **Debian 13 (Trixie) ARM64 chroot** (`/data/local/debian`) installed via `pc onboard usb --mode tier2-debian` or `pc onboard --upgrade-tier2 <node>`. Only nodes with an active Debian chroot should carry `tier: 2` (`T2:services`). `pc doctor`, `pc status`, and the Web Dashboard automatically warn if a `tier: 2` node is still running plain Termux.
 > - **Tier 3 (`ubuntu-touch` Snap Docker / Linux Docker):** Native Linux kernel with Docker namespaces/cgroups (e.g., Ubuntu Touch 24.04 with Snap Docker confined to `$HOME/phonecluster/docker-data/`, or standard Linux SBCs).
 
 ---

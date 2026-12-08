@@ -18,8 +18,15 @@ Thank you for helping improve PhoneCluster! Every contribution must preserve our
    - Never downgrade workers to plain HTTP during sync or onboarding; preserve `network.require_worker_tls = true`.
    - Keep sensitive mutating Web Dashboard endpoints behind `--require-auth` (`403 Forbidden` lockout when disabled) and same-origin/CSRF checks.
 4. **Canary Auto-Update, Packaging & Profile Vault Compatibility:**
-   - Keep Python modules flat under `phonecluster/*.py` so `state_vault.collect_code_only_files()` and `scripts/build_deb.sh` include them automatically (`^phonecluster/[A-Za-z0-9_]+\.py$`, `^scripts/[A-Za-z0-9._-]+\.sh$`, `^apps/[a-z0-9][a-z0-9_-]{0,47}\.json$`).
+   - Keep Python modules flat under `phonecluster/*.py` (including `phonecluster/tier2_debian.py`) so `state_vault.collect_code_only_files()` and `scripts/build_deb.sh` include them automatically (`^phonecluster/[A-Za-z0-9_]+\.py$`, `^scripts/[A-Za-z0-9._-]+\.sh$`, `^apps/[a-z0-9][a-z0-9_-]{0,47}\.json$`).
    - Never overwrite protected user state (`config/`, `apps/custom/`, `~/.phonecluster/services.json`, or persistent app data volumes).
+5. **Tier 2 Debian 13 Chroot & Magisk Safety (`phonecluster/tier2_debian.py` & `phonecluster/android_helpers.py`):**
+   - Stream root shell actions over stdin via `adb_run_root()` (`shell=False`, zero multi-line quoted `su -c '...'` strings) and install files into `/data/adb/service.d/` via staged `cp`+`chown`+`chmod`+`restorecon` (never `mv /sdcard/...`).
+   - Preserve Linux 4.14 `CONFIG_ANDROID_PARANOID_NETWORK` compatibility inside the chroot: `aid_inet` (`GID 3003`, plus `aid_net_raw` `GID 3004`), `APT::Sandbox::User "root";`, and `UsePAM no` for OpenSSH (`sshd` on port `22`).
+   - Always apply the `/data/local/debian` `exec,dev,suid` bind-mount before mounting `proc`, `sys`, `dev`, `dev/pts`, and `dev/shm`, keeping every mount idempotent (`mountpoint -q`).
+   - Keep unified Magisk `/data/adb/service.d/99-phonecluster-usb.sh` liveness checks strictly **UID-0-only** for Debian `sshd` and worker processes so Android/Termux `UID 10xxx` processes never collide with or mask chroot services.
+   - Preserve pinned TLS certificates, worker identity, and clean port `8765` handoff during `--upgrade-tier2` migration; uninstall Termux APKs (`--uninstall-termux`) only after verifying live `OS: debian-13` telemetry.
+   - Keep cached ARM64 rootfs tarballs (`~/.cache/phonecluster/debian13-arm64-rootfs.tar.gz`) verified/non-world-writable and redact derived Network Guard proxy credentials (`pc gateway creds`, APT proxy URLs) in logs and diagnostics.
 
 ---
 
@@ -27,7 +34,7 @@ Thank you for helping improve PhoneCluster! Every contribution must preserve our
 
 Use the built-in scaffolder to auto-pick a collision-free port and enforce Snap-safe defaults:
 ```bash
-pc apps scaffold my-app --image ghcr.io/org/my-app:1.2.3 --port 8080
+pc apps scaffold my-app --image ghcr.io/org/my-app:1.2.3 --port 8090
 ```
 - **Reserved Ports & Zero Collisions:** Never allocate `8080`, `8765`, `8766`, `8767`, `8888`, or `9443` (and keep `8443` reserved for `code-server`). Every `(proto, expose)` pair across `apps/*.json` must be unique.
 - **Snap-Safe Tier 3 Docker Paths:** Every `tier3_docker.mounts[].subpath` must stay confined under `~/phonecluster/docker-data/<app>/`. Never use `--privileged`, `/var/run/docker.sock`, `cap_add: ALL`, `cap_add: DAC_OVERRIDE`, `/dev/net/tun`, or `--env-file /run/...`.

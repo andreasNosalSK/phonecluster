@@ -204,7 +204,34 @@ EOF
 systemctl daemon-reload
 systemctl enable phonecluster-worker.service phonecluster-master.service
 systemctl restart phonecluster-worker.service phonecluster-master.service
-echo "[OK] Installed & restarted phonecluster-worker.service + phonecluster-master.service (http://${MASTER_IP}:8080)"
+
+# Wait cleanly for Dashboard (:8080) and optional Network Guard (:8888) sockets to accept connections
+wait_tcp_port() {
+  local _port="$1"
+  local _label="$2"
+  local _max_attempts="${3:-20}"
+  local _i=0
+  while [[ "${_i}" -lt "${_max_attempts}" ]]; do
+    if python3 -c "import socket, sys; s=socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=0.5); s.close()" "${_port}" 2>/dev/null; then
+      echo "[OK] ${_label} listening on 127.0.0.1:${_port}"
+      return 0
+    fi
+    sleep 0.5
+    _i=$((_i + 1))
+  done
+  echo "[WARN] ${_label} did not answer on 127.0.0.1:${_port} within $((_max_attempts / 2))s (check: journalctl -u phonecluster-master -n 30)" >&2
+  return 1
+}
+
+DASH_PORT="$(python3 -c 'import json, sys; c=json.load(open(sys.argv[1], encoding="utf-8")); print(int(c.get("dashboard_port", 8080)))' "${CFG_PATH}" 2>/dev/null || echo "8080")"
+GW_ENABLED_CFG="$(python3 -c 'import json, sys; c=json.load(open(sys.argv[1], encoding="utf-8")); print("1" if (c.get("gateway") or {}).get("enabled") else "0")' "${CFG_PATH}" 2>/dev/null || echo "0")"
+GW_PORT_CFG="$(python3 -c 'import json, sys; c=json.load(open(sys.argv[1], encoding="utf-8")); print(int((c.get("gateway") or {}).get("port", 8888)))' "${CFG_PATH}" 2>/dev/null || echo "8888")"
+
+wait_tcp_port "${DASH_PORT}" "Master Dashboard" 20 || true
+if [[ "${ENABLE_GATEWAY}" -eq 1 || "${GW_ENABLED_CFG}" == "1" ]]; then
+  wait_tcp_port "${GW_PORT_CFG}" "Master Network Guard" 20 || true
+fi
+echo "[OK] Installed & restarted phonecluster-worker.service + phonecluster-master.service (http://${MASTER_IP}:${DASH_PORT})"
 
 # 5. Optional: Native AdGuard Home (NO Docker required — single ~12 MB Go binary!)
 if [[ "${WITH_ADGUARD}" -eq 1 ]]; then

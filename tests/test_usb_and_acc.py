@@ -15,7 +15,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from phonecluster import telemetry as pc_telemetry
+from phonecluster import usb_hardening as pc_usb_hardening
 from phonecluster.android_helpers import (
     DEFAULT_ACC_CONFIG_PATH,
     adb_get_android_info,
@@ -31,17 +34,28 @@ from phonecluster.android_helpers import (
     validate_file_mode,
     validate_file_owner,
 )
-from phonecluster.config import AdbNodeConfig, ClusterConfig, NodeConfig
+from phonecluster.config import AdbNodeConfig, ClusterConfig, GatewayConfig, NodeConfig
 from phonecluster.master import MasterController
+from phonecluster.telemetry import (
+    DEBIAN_CHROOT_CANDIDATE_PATHS,
+    DEFAULT_DEBIAN_CHROOT_PATH,
+    detect_runtime_env,
+    is_debian_chroot_installed,
+)
 from phonecluster.usb_hardening import (
+    DEFAULT_USB_ISOLATION_PERSIST_PATH,
+    DEFAULT_USB_ISOLATION_SERVICE_PATH,
     apply_udev_pin_artifacts,
+    apply_usb_isolation,
     check_adb_disable_interlock,
     generate_phone_persist_bundle,
     generate_udev_pin_artifacts,
+    generate_usb_isolation_rules,
     get_reboot_verified_at,
     inspect_usb_isolation_status,
     record_reboot_verified,
     remove_udev_pin,
+    render_usb_isolation_systemd_unit,
     verify_node_reboot,
 )
 
@@ -1182,6 +1196,448 @@ class TestRebootVerifierAndAdbInterlock(unittest.TestCase):
             by_name = {c["name"]: c for c in res["checks"]}
             self.assertFalse(by_name["worker_tls_telemetry"]["ok"])
             self.assertIsNone(get_reboot_verified_at("usb1", state_dir=sdir))
+
+    def test_verify_node_reboot_tier2_debian13_chroot_adb_and_ssh_fallback(self) -> None:
+        deb_node = NodeConfig(
+            id="deb1",
+            role="worker",
+            host="10.77.3.2",
+            usb_host="10.77.3.2",
+            wifi_host="192.168.1.203",
+            worker_port=8765,
+            ssh_port=22,
+            ssh_user="root",
+            tier=2,
+            usb_serial="SERDEB03",
+            usb_vendor_id="2717",
+            usb_iface="pcusb3",
+            tls_fingerprint="e" * 64,
+            tags=["usb-hub", "usb-mode:rndis", "debian-chroot", "usb-serial:SERDEB03", "usb-vid:2717"],
+            auth_token="tok-deb1-" + "e" * 24,
+        )
+        master = NodeConfig(
+            id="master",
+            role="master",
+            host="127.0.0.1",
+            worker_port=8765,
+            auth_token="tok-master-" + "m" * 24,
+        )
+        cfg = ClusterConfig(
+            cluster_name="tier2-debian-test",
+            auth_token="admin-" + "x" * 24,
+            nodes=[master, deb_node],
+        )
+        ctrl = MasterController(cfg)
+
+        # (a) Rooted Android + Tier 2 Debian 13 chroot (/data/local/debian) via ADB
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "state"
+            sys_usb, sys_net = _create_fake_sysfs_usb_net(
+                root, serial="SERDEB03", driver="rndis_host", iface="pcusb3"
+            )
+            now_ts = time.time()
+            poll_seq = [
+                {"online": False, "error": "rebooting"},
+                {
+                    "online": True,
+                    "status": 200,
+                    "tls": True,
+                    "plain_http_refused": True,
+                    "health": {
+                        "ready_for_jobs": True,
+                        "os_env": "debian-13",
+                        "runtime_env": "debian-chroot",
+                        "chroot_installed": True,
+                        "tier": 2,
+                        "cpu_cores": 8,
+                        "load_1m": 0.25,
+                        "mem_available_mb": 2200,
+                        "temp_c": 30.5,
+                        "battery_pct": 58,
+                        "battery_status": "DISCHARGING",
+                        "services": {"sshd_22": True, "sshd_8022": False},
+                    },
+                },
+            ]
+            idx_p = [0]
+
+            def fake_poll(node: NodeConfig) -> dict:
+                item = poll_seq[min(idx_p[0], len(poll_seq) - 1)]
+                idx_p[0] += 1
+                return item
+
+            captured_probe_scripts: list[str] = []
+
+            def fake_runner_adb(argv, **kwargs):
+                self.assertFalse(kwargs.get("shell", True))
+                if argv == ["adb", "-s", "SERDEB03", "reboot"]:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv == ["ip", "-br", "addr", "show", "dev", "pcusb3"]:
+                    return subprocess.CompletedProcess(argv, 0, "pcusb3 UP 10.77.3.1/30\n", "")
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"{now_ts + 8.0:.6f} pi5 systemd[1]: Finished phonecluster-usb@pcusb3.service.\n", ""
+                    )
+                if argv == ["adb", "-s", "SERDEB03", "shell", "su", "-c", "sh"]:
+                    captured_probe_scripts.append(str(kwargs.get("input") or ""))
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        "---ADDR---\n"
+                        "14: rndis0: <BROADCAST,MULTICAST,UP> mtu 1500\n"
+                        "    inet 10.77.3.2/30 scope global rndis0\n"
+                        "---RULE---\n"
+                        "5000:\tfrom all to 10.77.0.0/16 lookup main\n"
+                        "---BOOTLOG---\n"
+                        f"BOOTLOG_MTIME={int(now_ts) + 8}\n"
+                        "2026-12-08T08:00:10 [pc-usb] Configured rndis0=10.77.3.2/30\n"
+                        "---ACC---\n"
+                        "ACC_INSTALLED=1\n"
+                        "ACC_BAT_PCT=58\n"
+                        "ACC_BAT_STATUS=Discharging\n"
+                        "---RUNTIME---\n"
+                        "PROBE_UID=0\n"
+                        "DEBIAN_CHROOT_PATH=/data/local/debian\n"
+                        "DEBIAN_CHROOT=1\n"
+                        "OS_ENV=debian-13\n"
+                        "SSHD_RUNNING=1\n"
+                        "WORKER_RUNNING=1\n",
+                        "",
+                    )
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            res = verify_node_reboot(
+                ctrl,
+                "deb1",
+                timeout_sec=45.0,
+                state_dir=sdir,
+                cmd_runner=fake_runner_adb,
+                sleep_fn=lambda _: None,
+                poll_fn=fake_poll,
+                sys_bus_usb=sys_usb,
+                sys_net_dir=sys_net,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(all(c["ok"] for c in res["checks"]))
+            self.assertEqual(res["os_env"], "debian-13")
+            self.assertEqual(res["runtime_env"], "debian-chroot")
+            self.assertEqual(res["debian_chroot_path"], "/data/local/debian")
+            self.assertEqual(res["probe_uid"], 0)
+            self.assertTrue(res["sshd_ok"])
+            self.assertTrue(res["worker_running"])
+            self.assertIsNotNone(get_reboot_verified_at("deb1", state_dir=sdir))
+
+            # Streamed ADB probe script must pass POSIX sh -n
+            self.assertEqual(len(captured_probe_scripts), 1)
+            chk_sh = subprocess.run(["sh", "-n"], input=captured_probe_scripts[0], capture_output=True, text=True)
+            self.assertEqual(chk_sh.returncode, 0, chk_sh.stderr)
+
+        # (b) Tier 2 Debian 13 chroot via SSH fallback (ADB disabled; Android bootlog outside chroot)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "state"
+            sys_usb, sys_net = _create_fake_sysfs_usb_net(
+                root, serial="SERDEB03", driver="cdc_ncm", iface="pcusb3"
+            )
+            now_ts = time.time()
+            poll_seq = [
+                {"online": False, "error": "rebooting"},
+                {
+                    "online": True,
+                    "status": 200,
+                    "tls": True,
+                    "plain_http_refused": True,
+                    "health": {
+                        "ready_for_jobs": True,
+                        "os_env": "debian-13",
+                        "runtime_env": "debian-chroot",
+                        "chroot_installed": True,
+                        "cpu_cores": 8,
+                        "mem_available_mb": 2048,
+                        "temp_c": 31.0,
+                        "battery_pct": 54,
+                        "battery_status": "DISCHARGING",
+                        "services": {"sshd_22": True},
+                    },
+                },
+            ]
+            idx_p = [0]
+            ssh_probe_cmds: list[str] = []
+
+            def fake_poll_ssh(node: NodeConfig) -> dict:
+                item = poll_seq[min(idx_p[0], len(poll_seq) - 1)]
+                idx_p[0] += 1
+                return item
+
+            def fake_runner_ssh(argv, **kwargs):
+                self.assertFalse(kwargs.get("shell", True))
+                if argv[0] == "adb":
+                    return subprocess.CompletedProcess(argv, 1, "", "error: device 'SERDEB03' not found")
+                if argv[0] == "ssh" and "sudo reboot || reboot" in argv[-1]:
+                    self.assertIn("root@10.77.3.2", argv)
+                    return subprocess.CompletedProcess(argv, 255, "", "Connection to 10.77.3.2 closed by remote host.\n")
+                if argv[0] == "ssh":
+                    ssh_probe_cmds.append(argv[-1])
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        "---ADDR---\n"
+                        "14: rndis0: <BROADCAST,MULTICAST,UP> mtu 1500\n"
+                        "    inet 10.77.3.2/30 scope global rndis0\n"
+                        "---RULE---\n"
+                        "5000:\tfrom all to 10.77.0.0/16 lookup main\n"
+                        "---BOOTLOG---\n"
+                        "---ACC---\n"
+                        "ACC_INSTALLED=0\n"
+                        "ACC_BAT_PCT=54\n"
+                        "ACC_BAT_STATUS=Discharging\n"
+                        "---RUNTIME---\n"
+                        "PROBE_UID=0\n"
+                        "OS_ENV=debian-13\n"
+                        "DEBIAN_CHROOT=1\n"
+                        "SSHD_RUNNING=1\n"
+                        "WORKER_RUNNING=1\n",
+                        "",
+                    )
+                if argv == ["ip", "-br", "addr", "show", "dev", "pcusb3"]:
+                    return subprocess.CompletedProcess(argv, 0, "pcusb3 UP 10.77.3.1/30\n", "")
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"{now_ts + 9.0:.6f} pi5 systemd[1]: Finished phonecluster-usb@pcusb3.service.\n", ""
+                    )
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            res_ssh = verify_node_reboot(
+                ctrl,
+                "deb1",
+                timeout_sec=45.0,
+                state_dir=sdir,
+                cmd_runner=fake_runner_ssh,
+                sleep_fn=lambda _: None,
+                poll_fn=fake_poll_ssh,
+                sys_bus_usb=sys_usb,
+                sys_net_dir=sys_net,
+            )
+            self.assertTrue(res_ssh["ok"], res_ssh)
+            self.assertEqual(res_ssh["probe_via"], "ssh")
+            self.assertEqual(res_ssh["probe_uid"], 0)
+            self.assertEqual(res_ssh["os_env"], "debian-13")
+            self.assertEqual(res_ssh["runtime_env"], "debian-chroot")
+            self.assertTrue(res_ssh["sshd_ok"])
+            self.assertTrue(all(c["ok"] for c in res_ssh["checks"]))
+            self.assertEqual(len(ssh_probe_cmds), 1)
+            chk_ssh_sh = subprocess.run(["sh", "-n"], input=ssh_probe_cmds[0], capture_output=True, text=True)
+            self.assertEqual(chk_ssh_sh.returncode, 0, chk_ssh_sh.stderr)
+
+
+class TestUsbIsolationPersistenceAndDebianChrootDetection(unittest.TestCase):
+    def test_apply_usb_isolation_persistence_systemd_unit_and_permission_error(self) -> None:
+        self.assertEqual(
+            DEFAULT_USB_ISOLATION_SERVICE_PATH,
+            Path("/etc/systemd/system/phonecluster-usb-isolation.service"),
+        )
+        cfg = _make_multi_usb_config()
+        cfg.gateway = GatewayConfig(enabled=True, port=8888)
+        spec = generate_usb_isolation_rules(cfg, allow_ntp=True)
+        self.assertIn("tcp dport 8888 accept", spec["nft_ruleset"])
+        self.assertIn("udp dport 123 accept", spec["nft_ruleset"])
+
+        # Direct systemd unit rendering + strict path validation
+        default_unit = render_usb_isolation_systemd_unit()
+        self.assertIn("Type=oneshot", default_unit)
+        self.assertIn("RemainAfterExit=yes", default_unit)
+        self.assertIn("After=network-pre.target", default_unit)
+        self.assertIn("Before=network.target", default_unit)
+        self.assertIn(f"ConditionPathExists={DEFAULT_USB_ISOLATION_PERSIST_PATH}", default_unit)
+        self.assertIn(f"ExecStart=/usr/sbin/nft -f {DEFAULT_USB_ISOLATION_PERSIST_PATH}", default_unit)
+        for bad_path in ("", "/", "relative/usb.nft", "/etc/../etc/usb.nft", "/etc/usb.nft\nExecStart=/bin/sh", "/etc/usb%i.nft"):
+            with self.assertRaises(ValueError):
+                render_usb_isolation_systemd_unit(Path(bad_path))
+
+        # 1. Explicit persist_path + isolation_service_path -> persisted=True, persist_error="", unit installed & enabled
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            persist_p = root / "etc" / "phonecluster" / "usb_isolation.nft"
+            service_p = root / "etc" / "systemd" / "system" / "phonecluster-usb-isolation.service"
+            seen_cmds: list[list[str]] = []
+
+            def fake_nft_ok(argv, **kwargs):
+                self.assertFalse(kwargs.get("shell", True))
+                seen_cmds.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            res = apply_usb_isolation(
+                spec,
+                dry_run=False,
+                persist_path=persist_p,
+                isolation_service_path=service_p,
+                prefer_nft=True,
+                cmd_runner=fake_nft_ok,
+            )
+            self.assertTrue(res["applied"])
+            self.assertTrue(res["persisted"])
+            self.assertEqual(res["persist_path"], str(persist_p))
+            self.assertEqual(res["persist_error"], "")
+            self.assertTrue(persist_p.is_file())
+            self.assertEqual(stat.S_IMODE(persist_p.stat().st_mode), 0o644)
+            self.assertIn("table inet phonecluster_usb", persist_p.read_text(encoding="utf-8"))
+
+            self.assertTrue(res["systemd_unit_installed"])
+            self.assertEqual(res["systemd_unit_path"], str(service_p))
+            self.assertTrue(res["systemd_unit_enabled"])
+            self.assertEqual(res["systemd_unit_error"], "")
+            self.assertTrue(service_p.is_file())
+            self.assertEqual(stat.S_IMODE(service_p.stat().st_mode), 0o644)
+            unit_txt = service_p.read_text(encoding="utf-8")
+            self.assertIn(f"ConditionPathExists={persist_p}", unit_txt)
+            self.assertIn(f"ExecStart=/usr/sbin/nft -f {persist_p}", unit_txt)
+            self.assertEqual(
+                seen_cmds,
+                [
+                    ["nft", "-f", "-"],
+                    ["systemctl", "daemon-reload"],
+                    ["systemctl", "enable", "phonecluster-usb-isolation.service"],
+                ],
+            )
+
+            # 2. Temp persist_path WITHOUT isolation_service_path does NOT touch host /etc/systemd/system
+            seen_cmds.clear()
+            persist_only = root / "only.nft"
+            res_only = apply_usb_isolation(
+                spec,
+                dry_run=False,
+                persist_path=persist_only,
+                prefer_nft=True,
+                cmd_runner=fake_nft_ok,
+            )
+            self.assertTrue(res_only["applied"])
+            self.assertTrue(res_only["persisted"])
+            self.assertEqual(res_only["persist_error"], "")
+            self.assertFalse(res_only["systemd_unit_installed"])
+            self.assertEqual(seen_cmds, [["nft", "-f", "-"]])
+
+            # 3. Auto-install when persist_path == DEFAULT_USB_ISOLATION_PERSIST_PATH & unit dir writable
+            auto_persist = root / "auto_etc" / "phonecluster" / "usb_isolation.nft"
+            auto_sysd_dir = root / "auto_etc" / "systemd" / "system"
+            auto_sysd_dir.mkdir(parents=True)
+            auto_service = auto_sysd_dir / "phonecluster-usb-isolation.service"
+            seen_cmds.clear()
+            with (
+                mock.patch.object(pc_usb_hardening, "DEFAULT_USB_ISOLATION_PERSIST_PATH", auto_persist),
+                mock.patch.object(pc_usb_hardening, "DEFAULT_USB_ISOLATION_SERVICE_PATH", auto_service),
+            ):
+                res_auto = apply_usb_isolation(
+                    spec,
+                    dry_run=False,
+                    persist_path=auto_persist,
+                    prefer_nft=True,
+                    cmd_runner=fake_nft_ok,
+                )
+            self.assertTrue(res_auto["applied"])
+            self.assertTrue(res_auto["persisted"])
+            self.assertTrue(res_auto["systemd_unit_installed"])
+            self.assertTrue(auto_service.is_file())
+
+            # 4. PermissionError on persist write -> applied=True, persisted=False, non-empty persist_error
+            seen_cmds.clear()
+            with mock.patch.object(
+                pc_usb_hardening,
+                "_atomic_write_text",
+                side_effect=PermissionError("Permission denied: '/etc/phonecluster/usb_isolation.nft'"),
+            ):
+                res_perm = apply_usb_isolation(
+                    spec,
+                    dry_run=False,
+                    persist_path=persist_p,
+                    isolation_service_path=service_p,
+                    prefer_nft=True,
+                    cmd_runner=fake_nft_ok,
+                )
+            self.assertTrue(res_perm["applied"])
+            self.assertFalse(res_perm["persisted"])
+            self.assertEqual(res_perm["persist_path"], str(persist_p))
+            self.assertIn("Permission denied", res_perm["persist_error"])
+            self.assertFalse(res_perm["systemd_unit_installed"])
+            self.assertEqual(seen_cmds, [["nft", "-f", "-"]])
+
+    def test_telemetry_is_debian_chroot_installed_detects_both_candidate_paths(self) -> None:
+        self.assertEqual(DEFAULT_DEBIAN_CHROOT_PATH, "/data/local/linux/debian13")
+        self.assertEqual(
+            DEBIAN_CHROOT_CANDIDATE_PATHS,
+            ("/data/local/debian", "/data/local/linux/debian13"),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cand_primary = root / "data" / "local" / "debian"
+            cand_legacy = root / "data" / "local" / "linux" / "debian13"
+            real_path = Path
+
+            def _mapped_path(arg: str | Path) -> Path:
+                s = str(arg)
+                if s == "/data/local/debian":
+                    return cand_primary
+                if s == "/data/local/linux/debian13":
+                    return cand_legacy
+                return real_path(arg)
+
+            with mock.patch.object(pc_telemetry, "Path", side_effect=_mapped_path):
+                # Neither candidate exists yet
+                self.assertFalse(is_debian_chroot_installed())
+                self.assertFalse(is_debian_chroot_installed(DEFAULT_DEBIAN_CHROOT_PATH))
+                self.assertEqual(detect_runtime_env(os_env="termux"), "termux")
+
+                # 1. /data/local/debian/etc/os-release containing debian -> detected by None & DEFAULT_DEBIAN_CHROOT_PATH
+                (cand_primary / "etc").mkdir(parents=True)
+                (cand_primary / "etc" / "os-release").write_text(
+                    'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nID=debian\nVERSION_ID="13"\n',
+                    encoding="utf-8",
+                )
+                self.assertTrue(is_debian_chroot_installed())
+                self.assertTrue(is_debian_chroot_installed(None))
+                self.assertTrue(is_debian_chroot_installed(DEFAULT_DEBIAN_CHROOT_PATH))
+                self.assertTrue(is_debian_chroot_installed("/data/local/debian"))
+                self.assertEqual(detect_runtime_env(os_env="termux"), "debian-chroot")
+
+                # Explicit missing custom path stays False even when candidate exists
+                self.assertFalse(is_debian_chroot_installed(str(root / "custom_missing")))
+
+                # Non-debian os-release is rejected
+                (cand_primary / "etc" / "os-release").write_text(
+                    'NAME="Alpine Linux"\nID=alpine\n',
+                    encoding="utf-8",
+                )
+                self.assertFalse(is_debian_chroot_installed())
+                self.assertFalse(is_debian_chroot_installed("/data/local/debian"))
+
+                # 2. /data/local/linux/debian13/etc/os-release (including relative in-chroot symlink) -> detected
+                (cand_legacy / "usr" / "lib").mkdir(parents=True)
+                (cand_legacy / "etc").mkdir(parents=True)
+                (cand_legacy / "usr" / "lib" / "os-release").write_text(
+                    'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nID=debian\nVERSION_ID="13"\n',
+                    encoding="utf-8",
+                )
+                (cand_legacy / "etc" / "os-release").symlink_to("../usr/lib/os-release")
+                self.assertTrue(is_debian_chroot_installed())
+                self.assertTrue(is_debian_chroot_installed(DEFAULT_DEBIAN_CHROOT_PATH))
+                self.assertTrue(is_debian_chroot_installed("/data/local/linux/debian13"))
+
+                # Escaping symlink in etc/os-release must be rejected
+                esc_dir = root / "escape_debian"
+                (esc_dir / "etc").mkdir(parents=True)
+                outside = root / "outside_os_release"
+                outside.write_text("ID=debian\n", encoding="utf-8")
+                (esc_dir / "etc" / "os-release").symlink_to(outside)
+                self.assertFalse(is_debian_chroot_installed(str(esc_dir)))
+
+    def test_07_usb_hub_router_contains_add_move_pref5000_now_and_nft_reload(self) -> None:
+        text = USB_HUB_ROUTER_SH.read_text(encoding="utf-8")
+        self.assertIn('ACTION=="add"', text)
+        self.assertIn('ACTION=="move"', text)
+        self.assertIn("lookup main pref 5000", text)
+        self.assertIn('"--now"', text)
+        self.assertIn("/etc/phonecluster/usb_isolation.nft", text)
 
 
 if __name__ == "__main__":

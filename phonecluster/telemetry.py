@@ -41,6 +41,10 @@ SNAP_DOCKER_VAR_DIR = Path("/var/snap/docker")
 DOCKER_SOCKET_PATHS = (Path("/var/run/docker.sock"), Path("/run/docker.sock"))
 PODMAN_SOCKET_PATH = Path("/run/podman/podman.sock")
 DEFAULT_DEBIAN_CHROOT_PATH = "/data/local/linux/debian13"
+DEBIAN_CHROOT_CANDIDATE_PATHS: tuple[str, ...] = (
+    "/data/local/debian",
+    "/data/local/linux/debian13",
+)
 
 
 @dataclass
@@ -575,8 +579,8 @@ def detect_has_battery(power_supply_dir: Path | None = None) -> bool:
     return False
 
 
-def is_debian_chroot_installed(chroot_path: str = DEFAULT_DEBIAN_CHROOT_PATH) -> bool:
-    """Return True if a non-symlinked Debian chroot rootfs exists at `chroot_path`."""
+def _is_single_debian_chroot_dir(chroot_path: str) -> bool:
+    """Return True if a single non-symlinked directory looks like a Debian chroot rootfs."""
     clean = str(chroot_path or "").strip()
     if not clean or clean == "/":
         return False
@@ -585,6 +589,16 @@ def is_debian_chroot_installed(chroot_path: str = DEFAULT_DEBIAN_CHROOT_PATH) ->
         if root.is_symlink() or not root.is_dir():
             return False
         resolved_root = root.resolve()
+        os_rel = root / "etc" / "os-release"
+        if os_rel.exists():
+            try:
+                resolved_os_rel = os_rel.resolve()
+                resolved_os_rel.relative_to(resolved_root)
+            except (ValueError, OSError):
+                return False
+            if resolved_os_rel.is_file():
+                text = resolved_os_rel.read_text(encoding="utf-8", errors="ignore").lower()
+                return "debian" in text
         for rel in (Path("etc/debian_version"), Path("bin/bash"), Path("usr/bin/bash")):
             cand = root / rel
             if not cand.exists() or cand.is_symlink():
@@ -599,6 +613,27 @@ def is_debian_chroot_installed(chroot_path: str = DEFAULT_DEBIAN_CHROOT_PATH) ->
     except OSError:
         return False
     return False
+
+
+def is_debian_chroot_installed(chroot_path: str | None = None) -> bool:
+    """Return True if a non-symlinked Debian chroot rootfs exists.
+
+    When `chroot_path` is omitted, `None`, or equal to `DEFAULT_DEBIAN_CHROOT_PATH`,
+    checks all `DEBIAN_CHROOT_CANDIDATE_PATHS` (`/data/local/debian` and
+    `/data/local/linux/debian13`). When a custom `chroot_path` is explicitly provided,
+    checks only that path.
+    """
+    if chroot_path is None:
+        candidates: tuple[str, ...] = DEBIAN_CHROOT_CANDIDATE_PATHS
+    else:
+        clean = str(chroot_path).strip()
+        if not clean:
+            return False
+        if clean == DEFAULT_DEBIAN_CHROOT_PATH:
+            candidates = tuple(dict.fromkeys((*DEBIAN_CHROOT_CANDIDATE_PATHS, clean)))
+        else:
+            candidates = (clean,)
+    return any(_is_single_debian_chroot_dir(cand) for cand in candidates)
 
 
 def detect_runtime_env(

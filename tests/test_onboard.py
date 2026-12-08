@@ -9,6 +9,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from typing import Optional
@@ -22,6 +23,7 @@ from phonecluster.config import (
 )
 from phonecluster.onboard import (
     DEFAULT_MAGISK_USB_BOOT_PATH,
+    VALID_SETUP_MODES,
     OnboardOptions,
     allocate_node_slot,
     apply_android_adb_hardening,
@@ -38,11 +40,14 @@ from phonecluster.onboard import (
     render_unrooted_termux_bootstrap_script,
     resolve_cached_apk,
     run_onboard,
+    select_onboarding_strategy,
     select_termux_release_asset,
     validate_apk_dir,
     validate_onboard_mode,
     validate_onboard_node_id,
     validate_onboard_tier,
+    validate_rootfs_cache,
+    validate_setup_mode,
     validate_termux_mirror,
     validate_termux_suite_signatures,
     verify_apk_sha256,
@@ -1034,6 +1039,7 @@ class TestFullOnboardPipelines(unittest.TestCase):
             ]
 
             with base_patches[0], base_patches[1], base_patches[2], base_patches[3], base_patches[4], \
+                 mock.patch("phonecluster.onboard._get_tier2_debian", return_value=None), \
                  mock.patch("phonecluster.android_helpers.adb_run_root", side_effect=root_fail_verify):
                 res_fail = run_onboard(
                     upgrade_tier2="usb1",
@@ -1052,6 +1058,7 @@ class TestFullOnboardPipelines(unittest.TestCase):
             self.assertEqual(load_config(cfg_path).get_node("usb1").tier, 1)
 
             with base_patches[0], base_patches[1], base_patches[2], base_patches[3], base_patches[4], \
+                 mock.patch("phonecluster.onboard._get_tier2_debian", return_value=None), \
                  mock.patch("phonecluster.android_helpers.adb_run_root", side_effect=root_pass_verify):
                 res_ok = run_onboard(
                     upgrade_tier2="usb1",
@@ -1377,6 +1384,777 @@ class TestRemoveClusterNodeAndWrapper(unittest.TestCase):
             self.assertTrue(any("99-phonecluster-usb.sh --now" in c for c in root_cmds))
             self.assertIn("pc sync failed", res.get("error", ""))
             self.assertIn("usb1", [n.id for n in load_config(cfg_path).nodes])
+
+
+class TestThreePathAndTier2DebianOnboard(unittest.TestCase):
+    def _write_fake_ssh_keys(self, home_dir: Path) -> None:
+        ssh_dir = home_dir / ".ssh"
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        (ssh_dir / "id_ed25519").write_text(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nTESTPRIVATEKEYDATA\n-----END OPENSSH PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        (ssh_dir / "id_ed25519.pub").write_text(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForUnitTest master@pi\n",
+            encoding="utf-8",
+        )
+
+    def test_validate_setup_mode_and_rootfs_cache(self) -> None:
+        self.assertEqual(VALID_SETUP_MODES, ("", "unrooted-termux", "rooted-termux", "tier2-debian"))
+        for valid in ("", "unrooted-termux", "ROOTED-TERMUX", " tier2-debian ", None):
+            cleaned = validate_setup_mode(valid)
+            self.assertIn(cleaned, VALID_SETUP_MODES)
+        for bad in ("docker", "termux", "debian", "tier2;id", 123):
+            with self.assertRaises(ValueError, msg=f"Should reject setup_mode={bad!r}"):
+                validate_setup_mode(bad)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_tar = root / "debian13-arm64-rootfs.tar.gz"
+            real_tar.write_bytes(b"tar-bytes")
+            link_tar = root / "link.tar.gz"
+            link_tar.symlink_to(real_tar)
+            self.assertEqual(validate_rootfs_cache(real_tar), real_tar)
+            self.assertIsNone(validate_rootfs_cache(None))
+            self.assertIsNone(validate_rootfs_cache(""))
+            with self.assertRaises(ValueError):
+                validate_rootfs_cache(link_tar)
+            with self.assertRaises(ValueError):
+                validate_rootfs_cache("/tmp/bad\x00rootfs.tar.gz")
+            with self.assertRaises(ValueError):
+                validate_rootfs_cache("/tmp/bad\nrootfs.tar.gz")
+
+    def test_select_onboarding_strategy_three_paths(self) -> None:
+        self.assertIs(select_onboarding_strategy, plan_onboarding_strategy)
+
+        # Path 1: --mode unrooted-termux forces Zero-Root ADB Peer Mesh even on a rooted phone
+        p1 = select_onboarding_strategy(
+            {"model": "Redmi Note 9T", "termux_user": "u0_a118"},
+            has_root=True,
+            mode="usb",
+            setup_mode="unrooted-termux",
+        )
+        self.assertTrue(p1["use_adb_peer_mesh"])
+        self.assertFalse(p1["l3_rndis_allowed"])
+        self.assertFalse(p1["use_magisk"])
+        self.assertFalse(p1["use_acc"])
+        self.assertEqual(p1["tier"], 1)
+        self.assertTrue(p1["install_termux"])
+        self.assertFalse(p1["direct_tier2_debian"])
+        self.assertEqual(p1["transport_mode"], "adb")
+
+        # Path 2: --mode rooted-termux requires root (clear actionable error when unrooted)
+        with self.assertRaises(ValueError) as ctx_p2:
+            select_onboarding_strategy({"model": "Redmi 9"}, has_root=False, mode="usb", setup_mode="rooted-termux")
+        self.assertIn("rooted-termux", str(ctx_p2.exception))
+        self.assertIn("unrooted-termux", str(ctx_p2.exception))
+
+        p2 = select_onboarding_strategy(
+            {"model": "Redmi Note 9T", "termux_user": "u0_a118"},
+            has_root=True,
+            mode="usb",
+            setup_mode="rooted-termux",
+        )
+        self.assertFalse(p2["use_adb_peer_mesh"])
+        self.assertTrue(p2["l3_rndis_allowed"])
+        self.assertTrue(p2["use_magisk"])
+        self.assertTrue(p2["use_acc"])
+        self.assertEqual(p2["tier"], 1)
+        self.assertTrue(p2["install_termux"])
+        self.assertFalse(p2["direct_tier2_debian"])
+        self.assertEqual(p2["transport_mode"], "rndis")
+
+        # Path 3: --mode tier2-debian requires root (clear actionable error when unrooted)
+        with self.assertRaises(ValueError) as ctx_p3:
+            select_onboarding_strategy({"model": "Redmi 9"}, has_root=False, mode="usb", setup_mode="tier2-debian")
+        self.assertIn("tier2-debian", str(ctx_p3.exception))
+        self.assertIn("root", str(ctx_p3.exception).lower())
+
+        p3 = select_onboarding_strategy(
+            {"model": "Redmi Note 9T"},
+            has_root=True,
+            mode="usb",
+            setup_mode="tier2-debian",
+        )
+        self.assertTrue(p3["direct_tier2_debian"])
+        self.assertFalse(p3["install_termux"])
+        self.assertTrue(p3["l3_rndis_allowed"])
+        self.assertTrue(p3["use_magisk"])
+        self.assertTrue(p3["use_acc"])
+        self.assertEqual(p3["tier"], 2)
+        self.assertEqual(p3["target_tier"], 2)
+        self.assertEqual(p3["ssh_port"], 22)
+        self.assertEqual(p3["default_ssh_user"], "root")
+
+        # Auto mode with usb + tier="2" on rooted Android also selects direct_tier2_debian (zero Termux)
+        auto_t2 = select_onboarding_strategy(
+            {"model": "Redmi Note 9T"},
+            has_root=True,
+            mode="usb",
+            requested_tier="2",
+        )
+        self.assertTrue(auto_t2["direct_tier2_debian"])
+        self.assertFalse(auto_t2["install_termux"])
+        self.assertEqual(auto_t2["target_tier"], 2)
+
+        # Android setup_mode rejected on non-Android platforms
+        with self.assertRaises(ValueError):
+            select_onboarding_strategy({"os_type": "ubuntu-touch"}, has_root=True, mode="usb", setup_mode="tier2-debian")
+
+    def test_mode_unrooted_termux_forces_adb_mesh_even_when_phone_has_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config" / "cluster.json"
+            _make_base_config(cfg_path, master_host="192.168.1.200")
+            hp = root / "home"
+            self._write_fake_ssh_keys(hp)
+            cmd_log: list[list[str]] = []
+
+            def fake_runner(argv, **kwargs):
+                cmd = list(argv)
+                cmd_log.append(cmd)
+                if len(cmd) >= 2 and cmd[0] == "bash" and cmd[1].endswith("03_sync_cluster.sh"):
+                    c = load_config(cfg_path)
+                    c.get_node("usb1").tls_fingerprint = FAKE_FP
+                    save_config(c, cfg_path)
+                return _cp(cmd, 0, "")
+
+            opener = _FakeOpener({"/health": json.dumps({"ok": True}).encode("utf-8")})
+
+            with mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=[{"serial": "ROOTEDBUTP1", "state": "device"}]), \
+                 mock.patch(
+                     "phonecluster.android_helpers.adb_get_android_info",
+                     return_value={
+                         "sdk_int": 33, "abi": "arm64-v8a", "model": "Redmi", "device": "cannon",
+                         "lineage_version": "", "miui_version": "", "is_lineage": False, "is_miui": False,
+                         "packages": {"com.termux": True, "com.termux.api": True, "com.termux.boot": True},
+                         "termux_user": "u0_a118", "usb_functions": "rndis,adb", "usb_vid": "2717",
+                     },
+                 ), \
+                 mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": True, "uid": 0, "timed_out": False, "detail": "root"}), \
+                 mock.patch("phonecluster.android_helpers.adb_install_root_file") as mock_root_inst, \
+                 mock.patch("phonecluster.android_helpers.adb_run_root") as mock_root_run, \
+                 mock.patch("phonecluster.android_helpers.configure_acc_safely") as mock_acc:
+                res = run_onboard(
+                    mode="usb",
+                    setup_mode="unrooted-termux",
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    cmd_runner=fake_runner,
+                    http_opener=opener,
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["setup_mode"], "unrooted-termux")
+            self.assertEqual(res["transport_mode"], "adb")
+            self.assertEqual(res["tier"], 1)
+            self.assertFalse(res["direct_tier2_debian"])
+            self.assertFalse(mock_root_inst.called)
+            self.assertFalse(mock_root_run.called)
+            self.assertFalse(mock_acc.called)
+            self.assertIn("bootstrap_script", res["stages"]["stage3_runtime_ssh"])
+            self.assertEqual(res["stages"]["stage5_battery_guard"]["mode"], "smart_plug_advisory")
+
+    def test_mode_rooted_termux_errors_when_unrooted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config" / "cluster.json"
+            _make_base_config(cfg_path, master_host="192.168.1.200")
+            hp = root / "home"
+            self._write_fake_ssh_keys(hp)
+
+            with mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=[{"serial": "NOROOT01", "state": "device"}]), \
+                 mock.patch(
+                     "phonecluster.android_helpers.adb_get_android_info",
+                     return_value={"sdk_int": 33, "abi": "arm64-v8a", "model": "Redmi", "device": "merlin"},
+                 ), \
+                 mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": False, "uid": 2000, "timed_out": False, "detail": "no su"}):
+                with self.assertRaises(ValueError) as ctx:
+                    run_onboard(
+                        mode="usb",
+                        setup_mode="rooted-termux",
+                        config_path=cfg_path,
+                        home_dir=hp,
+                        which_fn=lambda name: f"/usr/bin/{name}",
+                        non_interactive=True,
+                    )
+            self.assertIn("rooted-termux", str(ctx.exception))
+            self.assertIn("unrooted-termux", str(ctx.exception))
+
+    def test_mode_tier2_debian_skips_termux_completely_and_delegates_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config" / "cluster.json"
+            _make_base_config(cfg_path, master_host="192.168.1.200")
+            hp = root / "home"
+            self._write_fake_ssh_keys(hp)
+            udev_path = root / "75-phonecluster-usb.rules"
+            unit_path = root / "phonecluster-usb@.service"
+            ifup_path = root / "phonecluster-usb-ifup.sh"
+            nft_path = root / "usb_isolation.nft"
+            rootfs_tar = root / "cache" / "debian13-arm64-rootfs.tar.gz"
+            rootfs_tar.parent.mkdir(parents=True)
+            rootfs_tar.write_bytes(b"fake-rootfs")
+
+            prov_calls: list[dict[str, object]] = []
+
+            def fake_provision(
+                serial,
+                node_id,
+                config_path,
+                *,
+                slot_idx=1,
+                prefix="10.77",
+                wifi_host="",
+                dual_plane=False,
+                chroot_dir="/data/local/debian",
+                rootfs_cache=None,
+                rebuild_rootfs=False,
+                airgap_apt=True,
+                repo_root=None,
+                home_dir=None,
+                dry_run=False,
+                cmd_runner=None,
+                which_fn=None,
+                sleep_fn=None,
+            ):
+                prov_calls.append(
+                    {
+                        "serial": serial,
+                        "node_id": node_id,
+                        "config_path": Path(config_path),
+                        "slot_idx": slot_idx,
+                        "prefix": prefix,
+                        "wifi_host": wifi_host,
+                        "dual_plane": dual_plane,
+                        "chroot_dir": chroot_dir,
+                        "rootfs_cache": rootfs_cache,
+                        "rebuild_rootfs": rebuild_rootfs,
+                        "airgap_apt": airgap_apt,
+                        "dry_run": dry_run,
+                    }
+                )
+                if not dry_run:
+                    c = load_config(config_path)
+                    c.nodes.append(
+                        NodeConfig(
+                            id=node_id,
+                            host=f"{prefix}.{slot_idx}.2",
+                            usb_host=f"{prefix}.{slot_idx}.2",
+                            wifi_host=wifi_host,
+                            ssh_port=22,
+                            ssh_user="root",
+                            tier=2,
+                            pool="services",
+                            chroot_path=chroot_dir,
+                            auth_token="tier2-unique-token-abcdef0123456789",
+                            tls_fingerprint=FAKE_FP,
+                            legacy_http=False,
+                            usb_serial=serial,
+                            usb_iface=f"pcusb{slot_idx}",
+                            tags=["worker", "debian-chroot", "usb-hub", "usb-mode:rndis"],
+                        )
+                    )
+                    save_config(c, config_path)
+                return {
+                    "ok": True,
+                    "verified": not dry_run,
+                    "dry_run": dry_run,
+                    "node_id": node_id,
+                    "tier": 2,
+                    "chroot_dir": chroot_dir,
+                }
+
+            fake_tier2_mod = types.SimpleNamespace(
+                DEFAULT_DEBIAN_CHROOT_DIR="/data/local/debian",
+                provision_tier2_debian=fake_provision,
+            )
+
+            adb_cmds: list[list[str]] = []
+
+            def fake_runner(argv, **kwargs):
+                self.assertFalse(kwargs.get("shell", False))
+                adb_cmds.append(list(argv))
+                return _cp(argv, 0, "")
+
+            opener = _FakeOpener({"/health": json.dumps({"ok": True, "runtime_env": "debian-chroot"}).encode("utf-8")})
+
+            android_no_termux = {
+                "sdk_int": 33, "abi": "arm64-v8a", "model": "Redmi Note 9T", "device": "cannon",
+                "lineage_version": "20.0", "miui_version": "", "is_lineage": True, "is_miui": False,
+                "packages": {"com.termux": False, "com.termux.api": False, "com.termux.boot": False},
+                "termux_user": "", "usb_functions": "rndis,adb", "usb_vid": "2717",
+            }
+
+            with mock.patch("phonecluster.onboard._get_tier2_debian", return_value=fake_tier2_mod), \
+                 mock.patch("phonecluster.onboard.resolve_cached_apk", side_effect=AssertionError("MUST NOT fetch Termux APKs in tier2-debian mode")), \
+                 mock.patch("phonecluster.onboard._inject_rooted_termux_ssh_and_boot", side_effect=AssertionError("MUST NOT inject Termux SSH in tier2-debian mode")), \
+                 mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=[{"serial": "SERT2DIR1", "state": "device"}]), \
+                 mock.patch("phonecluster.android_helpers.adb_get_android_info", return_value=android_no_termux), \
+                 mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": True, "uid": 0, "timed_out": False, "detail": "root"}), \
+                 mock.patch("phonecluster.android_helpers.configure_acc_safely", return_value={"ok": True, "installed": True}) as mock_acc:
+                # 1. USB Direct Tier 2 Debian: airgap_apt defaults to True, zero Termux!
+                res = run_onboard(
+                    mode="usb",
+                    setup_mode="tier2-debian",
+                    rootfs_cache=rootfs_tar,
+                    rebuild_rootfs=True,
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    udev_rules_path=udev_path,
+                    systemd_unit_path=unit_path,
+                    ifup_script_path=ifup_path,
+                    nft_persist_path=nft_path,
+                    cmd_runner=fake_runner,
+                    http_opener=opener,
+                    sleep_fn=lambda _s: None,
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+
+                # 2. --no-airgap-apt (`airgap_apt=False`) & --dry-run
+                res_dry = run_onboard(
+                    mode="usb",
+                    setup_mode="tier2-debian",
+                    airgap_apt=False,
+                    rootfs_cache=rootfs_tar,
+                    rebuild_rootfs=False,
+                    dry_run=True,
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    udev_rules_path=udev_path,
+                    systemd_unit_path=unit_path,
+                    ifup_script_path=ifup_path,
+                    nft_persist_path=nft_path,
+                    cmd_runner=lambda argv, **kw: (_ for _ in ()).throw(AssertionError(f"dry-run called {argv}")),
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["direct_tier2_debian"])
+            self.assertTrue(res["airgap_apt"])
+            self.assertEqual(res["tier"], 2)
+            self.assertEqual(res["node"]["ssh_user"], "root")
+            self.assertEqual(res["node"]["ssh_port"], 22)
+            self.assertEqual(res["node"]["chroot_path"], "/data/local/debian")
+            self.assertEqual(
+                res["stages"]["stage3_termux"],
+                {"ok": True, "skipped": True, "reason": "Direct Tier 2 Debian mode (zero Termux)"},
+            )
+            self.assertTrue(udev_path.is_file())
+            self.assertIn("udp dport 123", nft_path.read_text(encoding="utf-8"))
+            self.assertTrue(mock_acc.called)
+            # Zero adb install / Termux Doze whitelist calls
+            joined_cmds = " ".join(" ".join(c) for c in adb_cmds)
+            self.assertNotIn("install -r", joined_cmds)
+            self.assertNotIn("com.termux", joined_cmds)
+            # Verify exact args forwarded to provision_tier2_debian
+            self.assertEqual(len(prov_calls), 2)
+            self.assertEqual(prov_calls[0]["serial"], "SERT2DIR1")
+            self.assertEqual(prov_calls[0]["node_id"], "usb1")
+            self.assertEqual(prov_calls[0]["chroot_dir"], "/data/local/debian")
+            self.assertTrue(prov_calls[0]["airgap_apt"])
+            self.assertEqual(prov_calls[0]["rootfs_cache"], rootfs_tar)
+            self.assertTrue(prov_calls[0]["rebuild_rootfs"])
+            self.assertFalse(prov_calls[0]["dry_run"])
+
+            # Verify --no-airgap-apt + --dry-run call
+            self.assertTrue(res_dry["ok"])
+            self.assertTrue(res_dry["dry_run"])
+            self.assertFalse(res_dry["airgap_apt"])
+            self.assertFalse(prov_calls[1]["airgap_apt"])
+            self.assertTrue(prov_calls[1]["dry_run"])
+
+            # Verify strict pinned TLS + secret redaction
+            final_cfg = load_config(cfg_path)
+            node = final_cfg.get_node("usb1")
+            self.assertEqual(node.tier, 2)
+            self.assertEqual(node.ssh_user, "root")
+            self.assertEqual(node.ssh_port, 22)
+            self.assertFalse(node.legacy_http)
+            self.assertTrue(final_cfg.network.require_worker_tls)
+            self.assertTrue(opener.requests[0][0].startswith("https://10.77.1.2:8765/health"))
+            self.assertNotIn("tier2-unique-token-abcdef0123456789", json.dumps(res))
+
+    def test_upgrade_tier2_delegates_to_migrate_termux_to_debian_and_gates_on_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config" / "cluster.json"
+            existing = NodeConfig(
+                id="usb1",
+                host="10.77.1.2",
+                usb_host="10.77.1.2",
+                ssh_port=8022,
+                ssh_user="u0_a118",
+                usb_serial="SERMIG01",
+                usb_vendor_id="2717",
+                usb_iface="pcusb1",
+                tags=["worker", "termux", "usb-hub", "usb-mode:rndis"],
+                auth_token="tok-mig-" + "m" * 24,
+                tls_fingerprint=FAKE_FP,
+                tier=1,
+            )
+            _make_base_config(cfg_path, master_host="192.168.1.200", extra_nodes=[existing])
+            hp = root / "home"
+            self._write_fake_ssh_keys(hp)
+            udev_path = root / "75-phonecluster-usb.rules"
+            unit_path = root / "phonecluster-usb@.service"
+            ifup_path = root / "phonecluster-usb-ifup.sh"
+            nft_path = root / "usb_isolation.nft"
+            opener = _FakeOpener({"/health": json.dumps({"ok": True}).encode("utf-8")})
+
+            mig_calls: list[dict[str, object]] = []
+            verify_flag = {"pass": False}
+
+            def fake_migrate(
+                serial,
+                node_id,
+                config_path,
+                *,
+                slot_idx=1,
+                prefix="10.77",
+                dual_plane=False,
+                chroot_dir="/data/local/debian",
+                rootfs_cache=None,
+                rebuild_rootfs=False,
+                airgap_apt=True,
+                uninstall_termux=False,
+                home_dir=None,
+                dry_run=False,
+                cmd_runner=None,
+                which_fn=None,
+                sleep_fn=None,
+            ):
+                mig_calls.append(
+                    {
+                        "serial": serial,
+                        "node_id": node_id,
+                        "slot_idx": slot_idx,
+                        "prefix": prefix,
+                        "dual_plane": dual_plane,
+                        "chroot_dir": chroot_dir,
+                        "airgap_apt": airgap_apt,
+                        "uninstall_termux": uninstall_termux,
+                        "dry_run": dry_run,
+                    }
+                )
+                if not verify_flag["pass"]:
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "dry_run": dry_run,
+                        "node_id": node_id,
+                        "tier": 1,
+                        "termux_uninstalled": False,
+                        "error": "UID-0 verification failed",
+                    }
+                return {
+                    "ok": True,
+                    "dry_run": dry_run,
+                    "node_id": node_id,
+                    "tier": 2,
+                    "chroot_dir": chroot_dir,
+                    "termux_uninstalled": bool(uninstall_termux),
+                    "verification": {"verified": True, "debian13_detected": True, "uid0_only": True},
+                }
+
+            fake_tier2_mod = types.SimpleNamespace(
+                DEFAULT_DEBIAN_CHROOT_DIR="/data/local/debian",
+                migrate_termux_to_debian=fake_migrate,
+            )
+
+            common_patches = [
+                mock.patch("phonecluster.onboard._get_tier2_debian", return_value=fake_tier2_mod),
+                mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=[{"serial": "SERMIG01", "state": "device"}]),
+                mock.patch(
+                    "phonecluster.android_helpers.adb_get_android_info",
+                    return_value={
+                        "sdk_int": 33, "abi": "arm64-v8a", "model": "Redmi", "device": "cannon",
+                        "lineage_version": "", "miui_version": "", "is_lineage": False, "is_miui": False,
+                        "packages": {"com.termux": True, "com.termux.api": True, "com.termux.boot": True},
+                        "termux_user": "u0_a118", "usb_functions": "rndis,adb", "usb_vid": "2717",
+                    },
+                ),
+                mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": True, "uid": 0, "timed_out": False, "detail": "root"}),
+                mock.patch("phonecluster.android_helpers.configure_acc_safely", return_value={"ok": True, "installed": True}),
+            ]
+
+            # 1. Verification fails -> MUST refuse tier=2 promotion, preserve Termux settings & pinned TLS!
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4]:
+                res_fail = run_onboard(
+                    upgrade_tier2="usb1",
+                    uninstall_termux=True,
+                    airgap_apt=True,
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    udev_rules_path=udev_path,
+                    systemd_unit_path=unit_path,
+                    ifup_script_path=ifup_path,
+                    nft_persist_path=nft_path,
+                    cmd_runner=lambda argv, **kw: _cp(argv, 0, ""),
+                    http_opener=opener,
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+            self.assertFalse(res_fail["ok"])
+            self.assertEqual(res_fail["tier"], 1)
+            node_fail = load_config(cfg_path).get_node("usb1")
+            self.assertEqual(node_fail.tier, 1)
+            self.assertEqual(node_fail.ssh_port, 8022)
+            self.assertEqual(node_fail.ssh_user, "u0_a118")
+            self.assertEqual(node_fail.tls_fingerprint, FAKE_FP)
+            self.assertFalse(node_fail.legacy_http)
+
+            # 2. Verification succeeds (nested verification.verified=True) + --verify-reboot
+            verify_flag["pass"] = True
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4], \
+                 mock.patch("phonecluster.usb_hardening.verify_node_reboot", return_value={"ok": True, "node_id": "usb1"}) as mock_reb:
+                res_ok = run_onboard(
+                    upgrade_tier2="usb1",
+                    uninstall_termux=True,
+                    airgap_apt=True,
+                    verify_reboot=True,
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    udev_rules_path=udev_path,
+                    systemd_unit_path=unit_path,
+                    ifup_script_path=ifup_path,
+                    nft_persist_path=nft_path,
+                    cmd_runner=lambda argv, **kw: _cp(argv, 0, ""),
+                    http_opener=opener,
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertEqual(res_ok["tier"], 2)
+            self.assertTrue(mock_reb.called)
+            self.assertTrue(res_ok["stages"]["stage6_tier2_chroot"]["termux_uninstalled"])
+            node_ok = load_config(cfg_path).get_node("usb1")
+            self.assertEqual(node_ok.tier, 2)
+            self.assertEqual(node_ok.pool, "services")
+            self.assertEqual(node_ok.chroot_path, "/data/local/debian")
+            self.assertEqual(node_ok.ssh_port, 22)
+            self.assertEqual(node_ok.ssh_user, "root")
+            self.assertEqual(node_ok.tls_fingerprint, FAKE_FP)
+            self.assertFalse(node_ok.legacy_http)
+            self.assertTrue(mig_calls[-1]["uninstall_termux"])
+            self.assertTrue(mig_calls[-1]["airgap_apt"])
+            self.assertEqual(mig_calls[-1]["chroot_dir"], "/data/local/debian")
+
+    def test_real_tier2_debian_module_dry_run_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config" / "cluster.json"
+            existing = NodeConfig(
+                id="usb1",
+                host="10.77.1.2",
+                usb_host="10.77.1.2",
+                ssh_port=8022,
+                ssh_user="u0_a118",
+                usb_serial="SERREAL01",
+                usb_vendor_id="2717",
+                usb_iface="pcusb1",
+                tags=["worker", "termux", "usb-hub", "usb-mode:rndis"],
+                auth_token="tok-real-" + "r" * 24,
+                tls_fingerprint=FAKE_FP,
+                tier=1,
+            )
+            _make_base_config(cfg_path, master_host="192.168.1.200", extra_nodes=[existing])
+            hp = root / "home"
+            self._write_fake_ssh_keys(hp)
+            udev_path = root / "75-phonecluster-usb.rules"
+            unit_path = root / "phonecluster-usb@.service"
+            ifup_path = root / "phonecluster-usb-ifup.sh"
+            nft_path = root / "usb_isolation.nft"
+            before_cfg = cfg_path.read_bytes()
+
+            def forbid_cmd(argv, **kw):
+                raise AssertionError(f"Dry-run must not run commands: {argv}")
+
+            with mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=[{"serial": "SERREAL01", "state": "device"}]), \
+                 mock.patch(
+                     "phonecluster.android_helpers.adb_get_android_info",
+                     return_value={
+                         "sdk_int": 33, "abi": "arm64-v8a", "model": "Redmi", "device": "cannon",
+                         "lineage_version": "", "miui_version": "", "is_lineage": False, "is_miui": False,
+                         "packages": {"com.termux": False, "com.termux.api": False, "com.termux.boot": False},
+                         "termux_user": "", "usb_functions": "rndis,adb", "usb_vid": "2717",
+                     },
+                 ), \
+                 mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": True, "uid": 0, "timed_out": False, "detail": "root"}), \
+                 mock.patch("phonecluster.android_helpers.configure_acc_safely", return_value={"ok": True, "dry_run": True, "installed": True}):
+                res_prov = run_onboard(
+                    mode="usb",
+                    setup_mode="tier2-debian",
+                    dry_run=True,
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    udev_rules_path=udev_path,
+                    systemd_unit_path=unit_path,
+                    ifup_script_path=ifup_path,
+                    nft_persist_path=nft_path,
+                    cmd_runner=forbid_cmd,
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+                res_mig = run_onboard(
+                    upgrade_tier2="usb1",
+                    uninstall_termux=True,
+                    airgap_apt=True,
+                    chroot_path="/data/local/custom-debian",
+                    dry_run=True,
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    udev_rules_path=udev_path,
+                    systemd_unit_path=unit_path,
+                    ifup_script_path=ifup_path,
+                    nft_persist_path=nft_path,
+                    cmd_runner=forbid_cmd,
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+
+            self.assertTrue(res_prov["ok"], res_prov)
+            self.assertTrue(res_prov["dry_run"])
+            self.assertTrue(res_prov["direct_tier2_debian"])
+            self.assertEqual(res_prov["stages"]["stage6_tier2_chroot"]["chroot_dir"], "/data/local/debian")
+            self.assertTrue(res_mig["ok"], res_mig)
+            self.assertTrue(res_mig["dry_run"])
+            self.assertEqual(res_mig["stages"]["stage6_tier2_chroot"]["chroot_dir"], "/data/local/custom-debian")
+            self.assertEqual(cfg_path.read_bytes(), before_cfg)
+            self.assertFalse(udev_path.exists())
+            self.assertFalse(nft_path.exists())
+
+    def test_mode_tier2_debian_unrooted_error_unverified_refusal_dual_airgap_and_tls_pin_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config" / "cluster.json"
+            _make_base_config(cfg_path, master_host="192.168.1.200")
+            hp = root / "home"
+            self._write_fake_ssh_keys(hp)
+            udev_path = root / "75-phonecluster-usb.rules"
+            unit_path = root / "phonecluster-usb@.service"
+            ifup_path = root / "phonecluster-usb-ifup.sh"
+            nft_path = root / "usb_isolation.nft"
+
+            # 1. Unrooted phone with --mode tier2-debian MUST raise clear actionable ValueError
+            with mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=[{"serial": "NOROOT2", "state": "device"}]), \
+                 mock.patch("phonecluster.android_helpers.adb_get_android_info", return_value={"sdk_int": 33, "abi": "arm64-v8a", "model": "Redmi", "device": "merlin"}), \
+                 mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": False, "uid": 2000, "timed_out": False, "detail": "no su"}):
+                with self.assertRaises(ValueError) as ctx:
+                    run_onboard(
+                        mode="usb",
+                        setup_mode="tier2-debian",
+                        config_path=cfg_path,
+                        home_dir=hp,
+                        which_fn=lambda name: f"/usr/bin/{name}",
+                        non_interactive=True,
+                    )
+            self.assertIn("tier2-debian", str(ctx.exception))
+
+            # 2. Unverified provision_tier2_debian MUST refuse tier=2 promotion and return ok=False
+            fail_mod = types.SimpleNamespace(
+                DEFAULT_DEBIAN_CHROOT_DIR="/data/local/debian",
+                provision_tier2_debian=lambda *a, **kw: {
+                    "ok": False,
+                    "verified": False,
+                    "dry_run": False,
+                    "node_id": "usb1",
+                    "tier": 1,
+                    "error": "Debian SSH failed",
+                },
+            )
+            with mock.patch("phonecluster.onboard._get_tier2_debian", return_value=fail_mod), \
+                 mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=[{"serial": "SERT2FAIL", "state": "device"}]), \
+                 mock.patch(
+                     "phonecluster.android_helpers.adb_get_android_info",
+                     return_value={"sdk_int": 33, "abi": "arm64-v8a", "model": "Redmi", "device": "cannon", "usb_functions": "rndis,adb", "usb_vid": "2717"},
+                 ), \
+                 mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": True, "uid": 0, "timed_out": False, "detail": "root"}), \
+                 mock.patch("phonecluster.android_helpers.configure_acc_safely", return_value={"ok": True, "installed": True}):
+                res_fail = run_onboard(
+                    mode="usb",
+                    setup_mode="tier2-debian",
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    udev_rules_path=udev_path,
+                    systemd_unit_path=unit_path,
+                    ifup_script_path=ifup_path,
+                    nft_persist_path=nft_path,
+                    cmd_runner=lambda argv, **kw: _cp(argv, 0, ""),
+                    http_opener=_FakeOpener({}),
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+            self.assertFalse(res_fail["ok"])
+            self.assertEqual(res_fail["tier"], 1)
+            self.assertEqual(load_config(cfg_path).get_node("usb1").tier, 1)
+
+            # 3. Dual-plane Tier 2 Debian defaults airgap_apt=False and runs 03_sync_cluster.sh to pin TLS when fingerprint is empty
+            dual_calls: list[dict[str, object]] = []
+
+            def fake_prov_no_fp(serial, node_id, config_path, **kw):
+                dual_calls.append(dict(kw))
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "node_id": node_id,
+                    "tier": 2,
+                    "chroot_dir": kw.get("chroot_dir", "/data/local/debian"),
+                    "verification": {"verified": True, "debian13_detected": True, "uid0_only": True},
+                }
+
+            sync_invoked: list[list[str]] = []
+
+            def pin_on_sync(argv, **kw):
+                cmd = list(argv)
+                if len(cmd) >= 2 and cmd[0] == "bash" and cmd[1].endswith("03_sync_cluster.sh"):
+                    sync_invoked.append(cmd)
+                    c = load_config(cfg_path)
+                    c.get_node("usb2").tls_fingerprint = FAKE_FP
+                    save_config(c, cfg_path)
+                return _cp(cmd, 0, "")
+
+            dual_mod = types.SimpleNamespace(
+                DEFAULT_DEBIAN_CHROOT_DIR="/data/local/debian",
+                provision_tier2_debian=fake_prov_no_fp,
+            )
+            opener = _FakeOpener({"/health": json.dumps({"ok": True}).encode("utf-8")})
+            with mock.patch("phonecluster.onboard._get_tier2_debian", return_value=dual_mod), \
+                 mock.patch("phonecluster.android_helpers.adb_list_devices", return_value=[{"serial": "SERT2DUAL", "state": "device"}]), \
+                 mock.patch(
+                     "phonecluster.android_helpers.adb_get_android_info",
+                     return_value={"sdk_int": 33, "abi": "arm64-v8a", "model": "Redmi", "device": "cannon", "usb_functions": "rndis,adb", "usb_vid": "2717"},
+                 ), \
+                 mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": True, "uid": 0, "timed_out": False, "detail": "root"}), \
+                 mock.patch("phonecluster.android_helpers.configure_acc_safely", return_value={"ok": True, "installed": True}):
+                res_dual = run_onboard(
+                    mode="dual",
+                    setup_mode="tier2-debian",
+                    wifi_host="192.168.1.219",
+                    master_lan_ip="192.168.1.200",
+                    config_path=cfg_path,
+                    home_dir=hp,
+                    udev_rules_path=udev_path,
+                    systemd_unit_path=unit_path,
+                    ifup_script_path=ifup_path,
+                    nft_persist_path=nft_path,
+                    cmd_runner=pin_on_sync,
+                    http_opener=opener,
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    non_interactive=True,
+                )
+            self.assertTrue(res_dual["ok"], res_dual)
+            self.assertFalse(res_dual["airgap_apt"])
+            self.assertFalse(dual_calls[0]["airgap_apt"])
+            self.assertTrue(dual_calls[0]["dual_plane"])
+            self.assertEqual(len(sync_invoked), 1)
+            self.assertEqual(load_config(cfg_path).get_node("usb2").tls_fingerprint, FAKE_FP)
+            self.assertIn("10.77.2.1", load_config(cfg_path).network.allowed_master_ips)
+            self.assertIn("192.168.1.200", load_config(cfg_path).network.allowed_master_ips)
 
 
 if __name__ == "__main__":

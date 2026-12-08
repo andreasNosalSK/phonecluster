@@ -100,6 +100,9 @@ case "${CMD}" in
         echo "nftables table inet phonecluster_usb (IPv4+IPv6): not installed (run: pc usb-hub isolate --apply)"
       fi
     fi
+    if [[ -f /etc/phonecluster/usb_isolation.nft ]]; then
+      echo "Persisted nftables ruleset : /etc/phonecluster/usb_isolation.nft (present)"
+    fi
     if command -v iptables >/dev/null 2>&1; then
       if iptables -S PHONECLUSTER_USB_FWD >/dev/null 2>&1; then
         echo
@@ -287,6 +290,11 @@ PY
       echo "  WAN & LAN isolation enforced: Phones can talk to each other (${CLUSTER_CIDR}) and Master Gateway (:${GW_PORT}) ONLY."
     fi
 
+    # Reapply persisted dedicated nftables isolation table if present
+    if command -v nft >/dev/null 2>&1 && [[ -f /etc/phonecluster/usb_isolation.nft ]]; then
+      run_cmd_best_effort nft -f /etc/phonecluster/usb_isolation.nft
+    fi
+
     echo
     echo "Next: Run the matching phone-side command on each Ubuntu Touch / Linux phone:"
     DP_FLAG=""
@@ -415,12 +423,18 @@ apply_once() {
       sysctl -w \"net.ipv4.conf.\${c}.rp_filter=${RP_VAL}\" >/dev/null 2>&1 || true
 ${STRIP_USB_DEFAULT}
       ip route replace \"\${CLUSTER_CIDR}\" via \"\${HOST_IP}\" dev \"\${c}\" src \"\${PHONE_IP}\"${ROUTE_METRIC} 2>/dev/null || true
+      if [ -d /data/adb ] || [ -x /system/bin/svc ]; then
+        ip rule del to \"\${CLUSTER_CIDR}\" 2>/dev/null || true
+        ip rule add to \"\${CLUSTER_CIDR}\" lookup main pref 5000 2>/dev/null || true
+      fi
       break
     fi
   done
 }
 if [ \"\${1:-}\" = '--watch' ]; then
   while true; do apply_once; sleep 5; done
+elif [ \"\${1:-}\" = '--now' ]; then
+  apply_once
 else
   apply_once
 fi
@@ -485,7 +499,11 @@ MAGISK_EOF
           chmod 0755 /data/adb/service.d/99-phonecluster-usb.sh
           echo "Installed Tier 2 Magisk boot reconciler: /data/adb/service.d/99-phonecluster-usb.sh"
         elif [[ -d "/etc/udev/rules.d" ]]; then
-          printf 'ACTION=="add|change", SUBSYSTEM=="net", KERNEL=="rndis0|usb0|ncm0", RUN+="%s"\n' "${RECON_PATH}" > /etc/udev/rules.d/85-phonecluster-phone-usb.rules
+          {
+            printf 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="rndis0|usb0|ncm0", RUN+="%s"\n' "${RECON_PATH}"
+            printf 'ACTION=="change", SUBSYSTEM=="net", KERNEL=="rndis0|usb0|ncm0", RUN+="%s"\n' "${RECON_PATH}"
+            printf 'ACTION=="move", SUBSYSTEM=="net", KERNEL=="rndis0|usb0|ncm0", RUN+="%s"\n' "${RECON_PATH}"
+          } > /etc/udev/rules.d/85-phonecluster-phone-usb.rules
           udevadm control --reload-rules >/dev/null 2>&1 || true
           echo "Installed Ubuntu Touch / Linux persistent USB /30 udev hook: /etc/udev/rules.d/85-phonecluster-phone-usb.rules"
         fi

@@ -125,6 +125,14 @@ GATEWAY_PRESETS: dict[str, dict[str, Any]] = {
             "codeload.github.com",
         ],
     },
+    "debian_apt": {
+        "label": "Debian APT Repositories (Air-Gapped Tier 2)",
+        "domains": [
+            "deb.debian.org",
+            "security.debian.org",
+            "ftp.debian.org",
+        ],
+    },
     "termux_debian": {
         "label": "Termux & Debian Packages",
         "domains": [
@@ -247,10 +255,52 @@ def _is_local_no_proxy_host(host_val: str) -> bool:
     return h.endswith((".cluster", ".local", ".lan", ".internal", ".home.arpa"))
 
 
+_PRESET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")
+
+
+def validate_gateway_preset_name(preset_name: str) -> str:
+    """Strictly validate a Network Guard allowlist preset key."""
+    clean = str(preset_name or "").strip().lower()
+    if not clean or not _PRESET_NAME_RE.fullmatch(clean) or clean not in GATEWAY_PRESETS:
+        valid = ", ".join(sorted(GATEWAY_PRESETS))
+        raise ValueError(f"Unknown gateway preset {preset_name!r} (valid presets: {valid})")
+    return clean
+
+
+def apply_gateway_preset(config: ClusterConfig, preset_name: str) -> dict[str, Any]:
+    """Merge a named preset's domains into `config.gateway.allowed_domains` (deduplicated)."""
+    key = validate_gateway_preset_name(preset_name)
+    preset = GATEWAY_PRESETS[key]
+    existing = list(config.gateway.allowed_domains)
+    seen = {d.strip().lower() for d in existing if d.strip()}
+    added: list[str] = []
+    for dom in preset["domains"]:
+        norm_dom = str(dom).strip().lower()
+        if norm_dom and norm_dom not in seen:
+            existing.append(norm_dom)
+            seen.add(norm_dom)
+            added.append(norm_dom)
+    config.gateway.allowed_domains = existing
+    return {
+        "preset": key,
+        "label": str(preset["label"]),
+        "added_domains": added,
+        "domains": list(preset["domains"]),
+        "total_domains": len(existing),
+    }
+
+
 def _rndis_master_host_for_node(node: NodeConfig) -> str:
     """For an RNDIS USB-hub worker (`10.x.y.2` in a `/30`), return Master's `.1` gateway IP."""
-    is_rndis = "usb-mode:rndis" in (node.tags or []) or (bool(node.usb_host) and node.adb is None)
-    if not is_rndis:
+    tags = set(node.tags or [])
+    has_usb_meta = bool(
+        "usb-mode:rndis" in tags
+        or "usb-hub" in tags
+        or node.usb_host
+        or node.usb_iface
+        or node.usb_serial
+    )
+    if node.adb is not None:
         return ""
     norm = normalize_host(node.effective_usb_host() or node.host)
     try:
@@ -259,11 +309,65 @@ def _rndis_master_host_for_node(node: NodeConfig) -> str:
         return ""
     if not addr.is_private:
         return ""
+    # Match explicit USB/RNDIS nodes OR dedicated `/30` `.2` USB-subnet addresses (e.g. 10.77.x.2)
+    is_usb_host_offset = (int(addr) & 0x3) == 2
+    if not has_usb_meta and not (norm.startswith("10.77.") and is_usb_host_offset):
+        return ""
+    if not is_usb_host_offset:
+        return ""
     net = ipaddress.IPv4Network(f"{addr}/30", strict=False)
     gw_ip = net.network_address + 1
     if gw_ip != addr:
         return str(gw_ip)
     return ""
+
+
+def get_worker_proxy_credentials(
+    config: ClusterConfig,
+    node: NodeConfig,
+    *,
+    master_host: str | None = None,
+    port_override: int | None = None,
+) -> dict[str, Any]:
+    """Derive a worker's dedicated Network Guard credentials, USB/LAN proxy URL, and APT drop-in."""
+    if node.role == "master":
+        raise ValueError(f"Node '{node.id}' is the Master host and does not use worker proxy credentials.")
+    m_host = normalize_host(master_host) if master_host else ""
+    if (node.adb is not None or "usb-hub" in (node.tags or [])) and is_loopback_or_unspecified_host(node.host):
+        m_host = "127.0.0.1"
+    else:
+        rndis_gw = _rndis_master_host_for_node(node)
+        if rndis_gw:
+            m_host = rndis_gw
+    if not m_host and config.nodes:
+        master_node = next((n for n in config.nodes if n.role == "master"), config.nodes[0])
+        m_host = normalize_host(master_node.host)
+    if is_loopback_or_unspecified_host(m_host) and not is_loopback_or_unspecified_host(node.host):
+        lan_ip = normalize_host(detect_local_ip())
+        if lan_ip and not is_loopback_or_unspecified_host(lan_ip):
+            m_host = lan_ip
+    port = int(port_override) if port_override is not None else int(config.gateway.port or 8888)
+    if not m_host or port <= 0:
+        raise ValueError(f"Cannot resolve Network Guard proxy endpoint for '{node.id}' (host={m_host!r}, port={port})")
+    secret = derive_proxy_password(config.token_for_node(node), node.id)
+    user_enc = urllib.parse.quote(node.id, safe="")
+    proxy_url = f"http://{user_enc}:{secret}@{format_host_port(m_host, port)}"
+    apt_conf = (
+        f'Acquire::http::Proxy "{proxy_url}/";\n'
+        f'Acquire::https::Proxy "{proxy_url}/";\n'
+    )
+    return {
+        "node_id": node.id,
+        "username": node.id,
+        "password": secret,
+        "proxy_host": m_host,
+        "proxy_port": port,
+        "proxy_url": proxy_url,
+        "apt_conf_path": "/etc/apt/apt.conf.d/99-phonecluster-proxy",
+        "apt_conf_content": apt_conf,
+        "gateway_enabled": bool(config.gateway.enabled),
+        "gateway_mode": str(config.gateway.mode),
+    }
 
 
 def build_worker_proxy_env(

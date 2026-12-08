@@ -57,6 +57,7 @@ DEFAULT_USB_SYSTEMD_UNIT_PATH = Path("/etc/systemd/system/phonecluster-usb@.serv
 DEFAULT_USB_IFUP_SCRIPT_PATH = Path("/usr/local/libexec/phonecluster-usb-ifup.sh")
 DEFAULT_USBGUARD_RULES_PATH = Path("/etc/usbguard/rules.conf")
 DEFAULT_USB_ISOLATION_PERSIST_PATH = Path("/etc/phonecluster/usb_isolation.nft")
+DEFAULT_USB_ISOLATION_SERVICE_PATH = Path("/etc/systemd/system/phonecluster-usb-isolation.service")
 DEFAULT_NFT_TABLE = "phonecluster_usb"
 REBOOT_VERIFIED_FILENAME = "reboot_verified.json"
 
@@ -64,6 +65,7 @@ VALID_VID_RE = re.compile(r"^[0-9a-fA-F]{4}$")
 VALID_PIN_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{4,64}$")
 VALID_PCUSB_IFACE_RE = re.compile(r"^pcusb([1-9][0-9]*)$")
 VALID_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
 
 PREFERRED_USB_NET_DRIVERS = frozenset({"cdc_ncm", "cdc_ether"})
 SUPPORTED_USB_NET_DRIVERS = frozenset({"cdc_ncm", "cdc_ether", "rndis_host", "cdc_eem", "ipheth"})
@@ -1251,17 +1253,90 @@ def generate_usb_isolation_rules(
     }
 
 
+def _validate_abs_file_path(path: Path | str, name: str) -> str:
+    """Validate an absolute filesystem path for safe systemd unit / script rendering."""
+    raw = str(path or "")
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"Invalid {name} {path!r} (control characters forbidden)")
+    clean = raw.strip()
+    p = Path(clean)
+    if (
+        not clean
+        or clean == "/"
+        or not clean.startswith("/")
+        or ".." in p.parts
+        or not _SAFE_ABS_PATH_RE.fullmatch(clean)
+    ):
+        raise ValueError(f"Invalid {name} {path!r} (expected safe absolute path)")
+    return clean
+
+
+def render_usb_isolation_systemd_unit(
+    persist_path: Path = DEFAULT_USB_ISOLATION_PERSIST_PATH,
+) -> str:
+    """Render boot-time `phonecluster-usb-isolation.service` oneshot unit for `nft -f <persist_path>`."""
+    clean_path = _validate_abs_file_path(persist_path, "persist_path")
+    return (
+        "[Unit]\n"
+        f"Description=PhoneCluster USB IPv4/IPv6 Isolation (table inet {DEFAULT_NFT_TABLE})\n"
+        "After=network-pre.target\n"
+        "Before=network.target\n"
+        f"ConditionPathExists={clean_path}\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        f"ExecStart=/usr/sbin/nft -f {clean_path}\n"
+        f"ExecReload=/usr/sbin/nft -f {clean_path}\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
 def apply_usb_isolation(
     spec: dict[str, Any],
     *,
     dry_run: bool = True,
-    persist_path: Path = Path("/etc/phonecluster/usb_isolation.nft"),
+    persist_path: Path = DEFAULT_USB_ISOLATION_PERSIST_PATH,
+    isolation_service_path: Path | None = None,
+    install_systemd_unit: bool = False,
     prefer_nft: bool | None = None,
     cmd_runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
-    """Apply `table inet phonecluster_usb` via `nft -f -` (falling back to iptables/ip6tables if `nft` absent)."""
+    """Apply `table inet phonecluster_usb` via `nft -f -` (falling back to iptables/ip6tables if `nft` absent).
+
+    Persists the nftables ruleset atomically to `persist_path` and optionally installs + enables the
+    boot-restore oneshot unit (`phonecluster-usb-isolation.service`). Never silently swallows
+    persistence errors: always returns `persisted`, `persist_path`, and `persist_error`.
+    """
+    persist_dst = Path(persist_path)
+    unit_target: Path | None
+    if isolation_service_path is not None:
+        unit_target = Path(isolation_service_path)
+    elif install_systemd_unit:
+        unit_target = DEFAULT_USB_ISOLATION_SERVICE_PATH
+    elif (
+        persist_dst == DEFAULT_USB_ISOLATION_PERSIST_PATH
+        and DEFAULT_USB_ISOLATION_SERVICE_PATH.parent.is_dir()
+        and os.access(DEFAULT_USB_ISOLATION_SERVICE_PATH.parent, os.W_OK)
+    ):
+        unit_target = DEFAULT_USB_ISOLATION_SERVICE_PATH
+    else:
+        unit_target = None
+
     if dry_run:
-        return {"applied": False, "dry_run": True, **spec}
+        return {
+            "applied": False,
+            "dry_run": True,
+            "persisted": False,
+            "persist_path": str(persist_dst),
+            "persist_error": "",
+            "systemd_unit_installed": False,
+            "systemd_unit_path": str(unit_target or DEFAULT_USB_ISOLATION_SERVICE_PATH),
+            "systemd_unit": render_usb_isolation_systemd_unit(persist_dst),
+            **spec,
+        }
     runner = cmd_runner or subprocess.run
     if prefer_nft is None:
         has_nft = bool(shutil.which("nft")) if cmd_runner is None else True
@@ -1277,12 +1352,75 @@ def apply_usb_isolation(
             timeout=15.0,
         )
         if res.returncode != 0:
-            return {"applied": False, "backend": "nftables", "error": (res.stderr or res.stdout or "nft failed").strip()[:300]}
+            return {
+                "applied": False,
+                "backend": "nftables",
+                "persisted": False,
+                "persist_path": str(persist_dst),
+                "persist_error": "",
+                "error": (res.stderr or res.stdout or "nft failed").strip()[:300],
+            }
+        persisted = False
+        persist_error = ""
         try:
-            _atomic_write_text(persist_path, str(spec["nft_ruleset"]), mode=0o644)
-        except OSError:
-            pass
-        return {"applied": True, "backend": "nftables", "table": spec["table"], "options": spec["options"]}
+            _atomic_write_text(persist_dst, str(spec["nft_ruleset"]), mode=0o644)
+            persisted = True
+        except OSError as exc:
+            persist_error = str(exc)
+            LOG.warning("Failed to persist USB isolation ruleset to %s: %s", persist_dst, exc)
+
+        systemd_unit_installed = False
+        systemd_unit_enabled = False
+        systemd_unit_path_str = ""
+        systemd_unit_error = ""
+        if persisted and unit_target is not None:
+            systemd_unit_path_str = str(unit_target)
+            try:
+                unit_text = render_usb_isolation_systemd_unit(persist_dst)
+                _atomic_write_text(unit_target, unit_text, mode=0o644)
+                systemd_unit_installed = True
+            except (OSError, ValueError) as exc:
+                systemd_unit_error = str(exc)
+                LOG.warning("Failed to install USB isolation systemd unit %s: %s", unit_target, exc)
+            if systemd_unit_installed and (cmd_runner is not None or shutil.which("systemctl")):
+                enable_errs: list[str] = []
+                for argv in (
+                    ["systemctl", "daemon-reload"],
+                    ["systemctl", "enable", unit_target.name],
+                ):
+                    try:
+                        r_sys = runner(
+                            argv,
+                            shell=False,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=15.0,
+                        )
+                        if r_sys.returncode != 0:
+                            enable_errs.append(
+                                f"{' '.join(argv)}: {(r_sys.stderr or r_sys.stdout or f'rc={r_sys.returncode}').strip()[:160]}"
+                            )
+                        elif argv[1] == "enable":
+                            systemd_unit_enabled = True
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        enable_errs.append(f"{' '.join(argv)}: {exc}")
+                if enable_errs:
+                    systemd_unit_error = "; ".join(enable_errs)
+
+        return {
+            "applied": True,
+            "backend": "nftables",
+            "table": spec["table"],
+            "options": spec["options"],
+            "persisted": persisted,
+            "persist_path": str(persist_dst),
+            "persist_error": persist_error,
+            "systemd_unit_installed": systemd_unit_installed,
+            "systemd_unit_path": systemd_unit_path_str,
+            "systemd_unit_enabled": systemd_unit_enabled,
+            "systemd_unit_error": systemd_unit_error,
+        }
 
     # Fallback to iptables + ip6tables (BOTH required so IPv6 link-local is never left open!)
     if cmd_runner is None:
@@ -1291,6 +1429,9 @@ def apply_usb_isolation(
             return {
                 "applied": False,
                 "backend": "iptables",
+                "persisted": False,
+                "persist_path": str(persist_dst),
+                "persist_error": "",
                 "error": f"Cannot apply complete IPv4+IPv6 USB isolation: missing {', '.join(missing_bins)} (and nft not available)",
             }
     for argv in spec.get("iptables_fallback") or []:
@@ -1301,6 +1442,9 @@ def apply_usb_isolation(
             return {
                 "applied": False,
                 "backend": "iptables",
+                "persisted": False,
+                "persist_path": str(persist_dst),
+                "persist_error": "",
                 "error": f"{' '.join(argv)} failed: {(res.stderr or res.stdout or f'rc={res.returncode}').strip()[:240]}",
             }
     for tbl_bin, hook, chain in (
@@ -1316,9 +1460,24 @@ def apply_usb_isolation(
                 return {
                     "applied": False,
                     "backend": "iptables",
+                    "persisted": False,
+                    "persist_path": str(persist_dst),
+                    "persist_error": "",
                     "error": f"{tbl_bin} -I {hook} 1 -j {chain} failed: {(ins.stderr or ins.stdout or f'rc={ins.returncode}').strip()[:240]}",
                 }
-    return {"applied": True, "backend": "iptables", "table": spec["table"], "options": spec["options"]}
+    return {
+        "applied": True,
+        "backend": "iptables",
+        "table": spec["table"],
+        "options": spec["options"],
+        "persisted": False,
+        "persist_path": str(persist_dst),
+        "persist_error": "",
+        "systemd_unit_installed": False,
+        "systemd_unit_path": "",
+        "systemd_unit_enabled": False,
+        "systemd_unit_error": "",
+    }
 
 
 def remove_usb_isolation(
@@ -2189,6 +2348,29 @@ def _is_ubuntu_touch_node(node: NodeConfig) -> bool:
     return False
 
 
+def _is_debian_chroot_context(
+    node: NodeConfig,
+    *,
+    health: dict[str, Any] | None = None,
+    probe_runtime: dict[str, str] | None = None,
+) -> bool:
+    """Return True when a node represents a Tier 2 Debian chroot worker."""
+    h = health or {}
+    rt = str(h.get("runtime_env") or "").strip().lower()
+    os_env = str(h.get("os_env") or "").strip().lower()
+    if rt == "debian-chroot" or os_env.startswith("debian") or bool(h.get("chroot_installed")):
+        return True
+    pr = probe_runtime or {}
+    if pr.get("DEBIAN_CHROOT") == "1" or str(pr.get("OS_ENV") or "").strip().lower().startswith("debian"):
+        return True
+    tags = {str(t).lower() for t in (node.tags or [])}
+    if tags & {"debian-chroot", "debian-13", "debian", "chroot"}:
+        return True
+    if str(getattr(node, "os_type", "") or "").strip().lower().startswith("debian"):
+        return True
+    return False
+
+
 def _build_ssh_target(node: NodeConfig) -> tuple[str, int]:
     host = node.effective_usb_host() or node.host
     user = str(node.ssh_user or "").strip()
@@ -2467,27 +2649,67 @@ def verify_node_reboot(
         }
     )
 
-    # Layer 3: phone_usb_persistence (+ inspect vr-25/acc presence for Layer 5)
+    # Layer 3: phone_usb_persistence (+ inspect Tier 2 Debian chroot runtime & vr-25/acc for Layers 4-5)
+    health = last_poll.get("health") if isinstance(last_poll.get("health"), dict) else {}
     phone_probe_script = (
+        "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/system/bin:/system/xbin:$PATH\n"
         "echo '---ADDR---'\n"
         "(/system/bin/ip -4 addr show 2>/dev/null || ip -4 addr show 2>/dev/null || true)\n"
         "echo '---RULE---'\n"
         "(/system/bin/ip rule show 2>/dev/null || ip rule show 2>/dev/null || true)\n"
         "echo '---BOOTLOG---'\n"
-        "echo \"BOOTLOG_MTIME=$(stat -c %Y /data/local/tmp/pc-usb-boot.log 2>/dev/null || true)\"\n"
-        "tail -n 20 /data/local/tmp/pc-usb-boot.log 2>/dev/null || true\n"
+        "BOOTLOG_FILE=''\n"
+        "for cand in /data/local/tmp/pc-usb-boot.log /data/local/debian/root/.phonecluster/worker-boot.log /data/local/linux/debian13/root/.phonecluster/worker-boot.log; do\n"
+        "  if [ -f \"$cand\" ]; then BOOTLOG_FILE=\"$cand\"; break; fi\n"
+        "done\n"
+        "if [ -n \"$BOOTLOG_FILE\" ]; then\n"
+        "  echo \"BOOTLOG_MTIME=$(stat -c %Y \"$BOOTLOG_FILE\" 2>/dev/null || true)\"\n"
+        "  tail -n 20 \"$BOOTLOG_FILE\" 2>/dev/null || true\n"
+        "fi\n"
         "echo '---ACC---'\n"
         "if [ -f /data/adb/vr25/acc-data/config.txt ]; then echo 'ACC_INSTALLED=1'; else echo 'ACC_INSTALLED=0'; fi\n"
         "echo \"ACC_BAT_PCT=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || true)\"\n"
         "echo \"ACC_BAT_STATUS=$(cat /sys/class/power_supply/battery/status 2>/dev/null || true)\"\n"
+        "echo '---RUNTIME---'\n"
+        "echo \"PROBE_UID=$(id -u 2>/dev/null || true)\"\n"
+        "for d in /data/local/debian /data/local/linux/debian13; do\n"
+        "  if [ -f \"$d/etc/os-release\" ] && grep -qi debian \"$d/etc/os-release\" 2>/dev/null; then\n"
+        "    echo \"DEBIAN_CHROOT_PATH=$d\"\n"
+        "    echo 'DEBIAN_CHROOT=1'\n"
+        "    OS_ID=$(sed -n 's/^ID=//p' \"$d/etc/os-release\" 2>/dev/null | tr -d '\"' | head -n 1)\n"
+        "    OS_VER=$(sed -n 's/^VERSION_ID=//p' \"$d/etc/os-release\" 2>/dev/null | tr -d '\"' | head -n 1)\n"
+        "    [ -n \"$OS_ID\" ] && echo \"OS_ENV=${OS_ID}${OS_VER:+-$OS_VER}\"\n"
+        "    break\n"
+        "  fi\n"
+        "done\n"
+        "_has_uid0_proc() {\n"
+        "  _pat=\"$1\"\n"
+        "  for _p in /proc/[0-9]*; do\n"
+        "    [ -r \"$_p/status\" ] && [ -r \"$_p/cmdline\" ] || continue\n"
+        "    _uid=$(awk '/^Uid:/ {print $2; exit}' \"$_p/status\" 2>/dev/null || true)\n"
+        "    [ \"$_uid\" = \"0\" ] || continue\n"
+        "    _cmd=$(tr '\\0' ' ' < \"$_p/cmdline\" 2>/dev/null || true)\n"
+        "    printf '%s\\n' \"$_cmd\" | grep -qE \"$_pat\" && return 0\n"
+        "  done\n"
+        "  return 1\n"
+        "}\n"
+        + (
+            "if _has_uid0_proc '(^|/)sshd($|[[:space:]])'; then echo 'SSHD_RUNNING=1'; else echo 'SSHD_RUNNING=0'; fi\n"
+            "if _has_uid0_proc 'phonecluster_cli\\.py.*worker'; then echo 'WORKER_RUNNING=1'; else echo 'WORKER_RUNNING=0'; fi\n"
+            if int(getattr(node, "tier", 1) or 1) == 2
+            else "if pidof sshd >/dev/null 2>&1 || pgrep -x sshd >/dev/null 2>&1; then echo 'SSHD_RUNNING=1'; else echo 'SSHD_RUNNING=0'; fi\n"
+            "if pgrep -f 'phonecluster.*worker' >/dev/null 2>&1; then echo 'WORKER_RUNNING=1'; else echo 'WORKER_RUNNING=0'; fi\n"
+        )
     )
     phone_probe_out = ""
     phone_probe_err = ""
+    probe_via = ""
     if clean_serial and is_android:
         try:
             r_ph = adb_run_root(clean_serial, phone_probe_script, timeout=15.0, cmd_runner=cmd_runner)
             if r_ph.returncode == 0 and r_ph.stdout:
                 phone_probe_out = r_ph.stdout
+                probe_via = "adb"
             else:
                 phone_probe_err = (r_ph.stderr or r_ph.stdout or f"rc={r_ph.returncode}").strip()[:160]
         except (OSError, subprocess.SubprocessError) as exc:
@@ -2497,14 +2719,44 @@ def verify_node_reboot(
         try:
             ssh_target, ssh_port = _build_ssh_target(node)
             ssh_probe_cmd = (
+                "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/system/bin:$PATH; "
                 "echo '---ADDR---'; ip -4 addr show 2>/dev/null || true; "
                 "echo '---RULE---'; ip rule show 2>/dev/null || true; "
                 "echo '---BOOTLOG---'; "
-                "if [ -f /data/local/tmp/pc-usb-boot.log ]; then "
-                "echo \"BOOTLOG_MTIME=$(stat -c %Y /data/local/tmp/pc-usb-boot.log 2>/dev/null || true)\"; "
-                "tail -n 20 /data/local/tmp/pc-usb-boot.log 2>/dev/null || true; fi; "
+                "BOOTLOG_FILE=''; "
+                "for cand in /data/local/tmp/pc-usb-boot.log /root/.phonecluster/worker-boot.log; do "
+                "if [ -f \"$cand\" ]; then BOOTLOG_FILE=\"$cand\"; break; fi; done; "
+                "if [ -n \"$BOOTLOG_FILE\" ]; then "
+                "echo \"BOOTLOG_MTIME=$(stat -c %Y \"$BOOTLOG_FILE\" 2>/dev/null || true)\"; "
+                "tail -n 20 \"$BOOTLOG_FILE\" 2>/dev/null || true; fi; "
                 "echo '---ACC---'; "
-                "if [ -f /data/adb/vr25/acc-data/config.txt ]; then echo 'ACC_INSTALLED=1'; else echo 'ACC_INSTALLED=0'; fi"
+                "if [ -f /data/adb/vr25/acc-data/config.txt ]; then echo 'ACC_INSTALLED=1'; else echo 'ACC_INSTALLED=0'; fi; "
+                "echo \"ACC_BAT_PCT=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || true)\"; "
+                "echo \"ACC_BAT_STATUS=$(cat /sys/class/power_supply/battery/status 2>/dev/null || true)\"; "
+                "echo '---RUNTIME---'; "
+                "echo \"PROBE_UID=$(id -u 2>/dev/null || true)\"; "
+                "if [ -f /etc/os-release ]; then "
+                "OS_ID=$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '\"' | head -n 1); "
+                "OS_VER=$(sed -n 's/^VERSION_ID=//p' /etc/os-release 2>/dev/null | tr -d '\"' | head -n 1); "
+                "[ -n \"$OS_ID\" ] && echo \"OS_ENV=${OS_ID}${OS_VER:+-$OS_VER}\"; "
+                "if grep -qi debian /etc/os-release 2>/dev/null; then echo 'DEBIAN_CHROOT=1'; fi; "
+                "fi; "
+                "for d in /data/local/debian /data/local/linux/debian13; do "
+                "if [ -f \"$d/etc/os-release\" ] && grep -qi debian \"$d/etc/os-release\" 2>/dev/null; then "
+                "echo \"DEBIAN_CHROOT_PATH=$d\"; echo 'DEBIAN_CHROOT=1'; break; fi; done; "
+                + (
+                    "_has_uid0_proc() { _pat=\"$1\"; for _p in /proc/[0-9]*; do "
+                    "[ -r \"$_p/status\" ] && [ -r \"$_p/cmdline\" ] || continue; "
+                    "_uid=$(awk '/^Uid:/ {print $2; exit}' \"$_p/status\" 2>/dev/null || true); "
+                    "[ \"$_uid\" = \"0\" ] || continue; "
+                    "_cmd=$(tr '\\0' ' ' < \"$_p/cmdline\" 2>/dev/null || true); "
+                    "printf '%s\\n' \"$_cmd\" | grep -qE \"$_pat\" && return 0; done; return 1; }; "
+                    "if _has_uid0_proc '(^|/)sshd($|[[:space:]])'; then echo 'SSHD_RUNNING=1'; else echo 'SSHD_RUNNING=0'; fi; "
+                    "if _has_uid0_proc 'phonecluster_cli\\.py.*worker'; then echo 'WORKER_RUNNING=1'; else echo 'WORKER_RUNNING=0'; fi"
+                    if int(getattr(node, "tier", 1) or 1) == 2
+                    else "if pidof sshd >/dev/null 2>&1 || pgrep -x sshd >/dev/null 2>&1; then echo 'SSHD_RUNNING=1'; else echo 'SSHD_RUNNING=0'; fi; "
+                    "if pgrep -f 'phonecluster.*worker' >/dev/null 2>&1; then echo 'WORKER_RUNNING=1'; else echo 'WORKER_RUNNING=0'; fi"
+                )
             )
             r_sh = runner(
                 [
@@ -2526,6 +2778,7 @@ def verify_node_reboot(
             )
             if r_sh.returncode == 0 and r_sh.stdout:
                 phone_probe_out = r_sh.stdout
+                probe_via = "ssh"
             elif not phone_probe_err:
                 phone_probe_err = (r_sh.stderr or r_sh.stdout or f"ssh rc={r_sh.returncode}").strip()[:160]
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -2536,8 +2789,9 @@ def verify_node_reboot(
     rule_sec = ""
     bootlog_sec = ""
     acc_sec = ""
+    runtime_sec = ""
     if phone_probe_out:
-        sec_map: dict[str, list[str]] = {"ADDR": [], "RULE": [], "BOOTLOG": [], "ACC": []}
+        sec_map: dict[str, list[str]] = {"ADDR": [], "RULE": [], "BOOTLOG": [], "ACC": [], "RUNTIME": []}
         cur_sec = ""
         for ln in phone_probe_out.splitlines():
             s = ln.strip()
@@ -2549,12 +2803,58 @@ def verify_node_reboot(
                 cur_sec = "BOOTLOG"
             elif s == "---ACC---":
                 cur_sec = "ACC"
+            elif s == "---RUNTIME---":
+                cur_sec = "RUNTIME"
             elif cur_sec:
                 sec_map[cur_sec].append(ln)
         addr_sec = "\n".join(sec_map["ADDR"])
         rule_sec = "\n".join(sec_map["RULE"])
         bootlog_sec = "\n".join(sec_map["BOOTLOG"])
         acc_sec = "\n".join(sec_map["ACC"])
+        runtime_sec = "\n".join(sec_map["RUNTIME"])
+
+    runtime_kv: dict[str, str] = {}
+    for ln in runtime_sec.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            runtime_kv[k.strip()] = v.strip()
+
+    is_debian_chroot = (not is_ut) and _is_debian_chroot_context(
+        node, health=health, probe_runtime=runtime_kv
+    )
+    probe_uid: int | None = None
+    if runtime_kv.get("PROBE_UID", "").isdigit():
+        probe_uid = int(runtime_kv["PROBE_UID"])
+    elif isinstance(health.get("uid"), int) and not isinstance(health.get("uid"), bool):
+        probe_uid = int(health["uid"])
+    debian_chroot_path = runtime_kv.get("DEBIAN_CHROOT_PATH", "")
+    effective_os_env = str(health.get("os_env") or runtime_kv.get("OS_ENV") or "").strip()
+    effective_runtime_env = str(
+        health.get("runtime_env")
+        or ("debian-chroot" if is_debian_chroot else ("ubuntu-touch" if is_ut else ""))
+    ).strip()
+    health_services = health.get("services") if isinstance(health.get("services"), dict) else {}
+    sshd_from_probe: bool | None = (
+        True
+        if runtime_kv.get("SSHD_RUNNING") == "1"
+        else (False if runtime_kv.get("SSHD_RUNNING") == "0" else None)
+    )
+    sshd_from_health: bool | None = (
+        True
+        if (health_services.get("sshd_22") or health_services.get("sshd_8022"))
+        else (False if ("sshd_22" in health_services or "sshd_8022" in health_services) else None)
+    )
+    if probe_via == "ssh" or sshd_from_probe is True or sshd_from_health is True:
+        sshd_ok: bool | None = True
+    elif sshd_from_probe is False or sshd_from_health is False:
+        sshd_ok = False
+    else:
+        sshd_ok = None
+    worker_from_probe: bool | None = (
+        True
+        if runtime_kv.get("WORKER_RUNNING") == "1"
+        else (False if runtime_kv.get("WORKER_RUNNING") == "0" else None)
+    )
 
     # Verify phone USB gadget interface holds <prefix>.<idx>.2/30
     has_phone_iface_ip = False
@@ -2590,16 +2890,38 @@ def verify_node_reboot(
     if is_android:
         has_entries = bool(bootlog_content_lines)
         mtime_fresh = (bootlog_mtime is None) or (bootlog_mtime >= int(reboot_epoch) - 60)
-        bootlog_ok = has_entries and mtime_fresh
+        if is_debian_chroot and probe_via == "ssh" and not has_entries:
+            # Inside a Tier 2 Debian chroot over SSH, Android's /data/local/tmp/pc-usb-boot.log
+            # resides outside the chroot rootfs; rely on live rndis0/usb0 /30 + pref 5000 checks.
+            bootlog_ok = True
+        else:
+            bootlog_ok = has_entries and mtime_fresh
 
     layer3_ok = bool(has_phone_iface_ip and has_pref_5000 and bootlog_ok)
+    l3_suffix = ""
+    if is_debian_chroot:
+        rt_parts: list[str] = []
+        if effective_os_env:
+            rt_parts.append(f"os={effective_os_env}")
+        if debian_chroot_path:
+            rt_parts.append(f"chroot={debian_chroot_path}")
+        if probe_uid is not None:
+            rt_parts.append(f"uid={probe_uid}")
+        if sshd_ok is not None:
+            rt_parts.append(f"sshd={'up' if sshd_ok else 'down'}")
+        if bootlog_content_lines:
+            rt_parts.append("fresh bootlog")
+        if rt_parts:
+            l3_suffix = f" ({', '.join(rt_parts)})"
+    elif is_android:
+        l3_suffix = " and fresh /data/local/tmp/pc-usb-boot.log"
+
     checks.append(
         {
             "name": "phone_usb_persistence",
             "ok": layer3_ok,
             "detail": (
-                f"Phone holds {phone_ip}/30 on USB gadget with pref 5000 rule for {cluster_cidr}"
-                + (" and fresh /data/local/tmp/pc-usb-boot.log" if is_android else "")
+                f"Phone holds {phone_ip}/30 on USB gadget with pref 5000 rule for {cluster_cidr}{l3_suffix}"
                 if layer3_ok
                 else (
                     f"phone_ip_ok={has_phone_iface_ip}, pref_5000_ok={has_pref_5000}, bootlog_ok={bootlog_ok}"
@@ -2609,25 +2931,36 @@ def verify_node_reboot(
         }
     )
 
-    # Layer 4: worker_tls_telemetry
-    health = last_poll.get("health") if isinstance(last_poll.get("health"), dict) else {}
+    # Layer 4: worker_tls_telemetry (supports Termux & Tier 2 Debian chroot workers cleanly)
     has_cpu = any(health.get(k) is not None for k in ("cpu_cores", "cpu_pct", "load_1m"))
     has_ram = any(health.get(k) is not None for k in ("mem_available_mb", "mem_total_mb"))
     has_temp = health.get("temp_c") is not None
     has_bat = health.get("battery_pct") is not None
+    bat_ok = has_bat or (health.get("has_battery") is False)
     ready_ok = bool(health.get("ready_for_jobs") is True)
     https_200 = bool(last_poll.get("online") and last_poll.get("status") == 200 and last_poll.get("tls_ok"))
     plain_refused = bool(last_poll.get("plain_http_refused"))
-    telemetry_ok = bool(has_cpu and has_ram and has_temp and has_bat)
+    telemetry_ok = bool(has_cpu and has_ram and has_temp and bat_ok)
     layer4_ok = bool(https_200 and ready_ok and plain_refused and telemetry_ok)
-    missing_tel = [lbl for lbl, ok_flag in (("CPU", has_cpu), ("RAM", has_ram), ("TEMP", has_temp), ("BAT", has_bat)) if not ok_flag]
+    missing_tel = [lbl for lbl, ok_flag in (("CPU", has_cpu), ("RAM", has_ram), ("TEMP", has_temp), ("BAT", bat_ok)) if not ok_flag]
+    l4_meta: list[str] = [f"temp={health.get('temp_c')}C"]
+    if has_bat:
+        l4_meta.append(f"bat={health.get('battery_pct')}%")
+    if effective_os_env:
+        l4_meta.append(f"os={effective_os_env}")
+    if effective_runtime_env:
+        l4_meta.append(f"runtime={effective_runtime_env}")
+    if probe_uid == 0 and is_debian_chroot:
+        l4_meta.append("uid=0")
+    if sshd_ok is True:
+        l4_meta.append("sshd=ok")
     checks.append(
         {
             "name": "worker_tls_telemetry",
             "ok": layer4_ok,
             "detail": (
                 f"Pinned HTTPS /health 200 OK, ready_for_jobs=True, plain HTTP refused, telemetry live "
-                f"(temp={health.get('temp_c')}C, bat={health.get('battery_pct')}%)"
+                f"({', '.join(l4_meta)})"
                 if layer4_ok
                 else (
                     f"https_200={https_200}, ready_for_jobs={ready_ok}, plain_http_refused={plain_refused}, "
@@ -2700,6 +3033,13 @@ def verify_node_reboot(
         "saw_disconnect": saw_disconnect,
         "reconnected": reconnected,
         "checks": checks,
+        "os_env": effective_os_env,
+        "runtime_env": effective_runtime_env,
+        "debian_chroot_path": debian_chroot_path,
+        "probe_via": probe_via,
+        "probe_uid": probe_uid,
+        "sshd_ok": sshd_ok,
+        "worker_running": True if (https_200 and ready_ok) else worker_from_probe,
         "last_reboot_verified_at": verified_at,
         "duration_sec": round(time.monotonic() - start_mono, 2),
     }

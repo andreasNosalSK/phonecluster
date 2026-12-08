@@ -411,8 +411,8 @@ elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
   if ! command -v git >/dev/null 2>&1; then
     if [[ "${IS_TERMUX}" -eq 1 ]]; then
       echo "Installing git in Termux..."
-      DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confold" && \
-        DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" git
+      DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && \
+        DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" git
     else
       echo "Error: 'git' is required to download PhoneCluster from ${REPO_URL}." >&2
       exit 1
@@ -504,6 +504,11 @@ pc_guard_master_overwrite() {
     echo "       Set PHONECLUSTER_CONFIRM_OVERWRITE_MASTER=1 explicitly if you intend to replace this Master." >&2
     exit 1
   fi
+  if ! has_tty && [[ ! -t 0 ]]; then
+    echo "Aborted: Cannot prompt for 'OVERWRITE MASTER' confirmation without a TTY." >&2
+    echo "         Set PHONECLUSTER_CONFIRM_OVERWRITE_MASTER=1 explicitly if you intend to replace this Master." >&2
+    exit 1
+  fi
   CONFIRM_OVERWRITE="$(ask "Confirm Master overwrite — type 'OVERWRITE MASTER' to continue: " "")"
   if [[ "${CONFIRM_OVERWRITE}" != "OVERWRITE MASTER" ]]; then
     echo "Aborted: Master configuration at ${INSTALL_DIR}/config/cluster.json was left untouched." >&2
@@ -525,11 +530,11 @@ pc_guard_master_overwrite
 # 1. Install OS packages cleanly
 if [[ "${IS_TERMUX}" -eq 1 ]]; then
   echo "[1/4] Installing Termux packages (openssh, termux-api, python, jq, tmux, git, openssl-tool)..."
-  DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confold"
-  DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" openssh termux-api python jq tmux git openssl-tool
+  DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+  DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" openssh termux-api python jq tmux git openssl-tool
   if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
     echo "[1b/4] Installing native ARM64 compute & compiler tools..."
-    DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" clang cmake make distcc openmpi htop
+    DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" clang cmake make distcc openmpi htop
   fi
 else
   echo "[1/4] Checking Python 3..."
@@ -632,7 +637,9 @@ if [[ "${IS_TERMUX}" -eq 1 && "${ROLE}" != "cli-only" && -n "${ROLE}" ]]; then
   EXTRA_ARGS=(--node-id "${NODE_ID}" --repo-dir "${INSTALL_DIR}")
   [[ "${ROLE}" == "master" ]] && EXTRA_ARGS+=(--master)
   [[ "${WITH_COMPUTE}" -eq 1 ]] && EXTRA_ARGS+=(--with-compute)
-  if has_tty; then
+  if [[ "${NON_INTERACTIVE}" -eq 1 ]]; then
+    bash "${INSTALL_DIR}/scripts/02_termux_node_setup.sh" "${EXTRA_ARGS[@]}" < /dev/null
+  elif has_tty; then
     bash "${INSTALL_DIR}/scripts/02_termux_node_setup.sh" "${EXTRA_ARGS[@]}" < /dev/tty
   else
     bash "${INSTALL_DIR}/scripts/02_termux_node_setup.sh" "${EXTRA_ARGS[@]}"
@@ -641,7 +648,9 @@ elif [[ "${IS_UBUNTU_TOUCH}" -eq 1 && "${ROLE}" != "cli-only" && -n "${ROLE}" ]]
   echo "[4/4] Setting up Ubuntu Touch SSH + Snap Docker + systemd --user auto-start for '${NODE_ID}' (${ROLE})..."
   EXTRA_ARGS=(--node-id "${NODE_ID}" --repo-dir "${INSTALL_DIR}")
   [[ "${ROLE}" == "master" ]] && EXTRA_ARGS+=(--master)
-  if has_tty; then
+  if [[ "${NON_INTERACTIVE}" -eq 1 ]]; then
+    bash "${INSTALL_DIR}/scripts/06_ubuntu_touch_node_setup.sh" "${EXTRA_ARGS[@]}" < /dev/null
+  elif has_tty; then
     bash "${INSTALL_DIR}/scripts/06_ubuntu_touch_node_setup.sh" "${EXTRA_ARGS[@]}" < /dev/tty
   else
     bash "${INSTALL_DIR}/scripts/06_ubuntu_touch_node_setup.sh" "${EXTRA_ARGS[@]}"
@@ -656,6 +665,7 @@ echo "  PhoneCluster Installed!"
 echo "============================================================"
 echo "Commands ready anywhere:"
 echo "  pc                  -> Open friendly interactive menu (Wireless & USB Hub)"
+echo "  pc onboard          -> One-command Android/Linux worker setup (Unrooted, Rooted, or Tier 2 Debian)"
 echo "  pc wizard           -> Guided setup: choose Wireless (Wi-Fi/LAN) or USB 3.0 Hub"
 echo "  pc usb-hub scan     -> Zero-Wi-Fi USB 3.0 hub setup (2-6 phones on one hub)"
 echo "  pc top              -> Pretty multi-device shared btop Terminal UI"

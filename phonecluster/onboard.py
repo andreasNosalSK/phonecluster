@@ -116,6 +116,7 @@ LOG = logging.getLogger("phonecluster.onboard")
 CommandRunner = Callable[..., subprocess.CompletedProcess]
 
 VALID_ONBOARD_MODES: tuple[str, ...] = ("usb", "wifi", "dual")
+VALID_SETUP_MODES: tuple[str, ...] = ("", "unrooted-termux", "rooted-termux", "tier2-debian")
 VALID_ONBOARD_TIERS: tuple[str, ...] = ("auto", "1", "2", "3")
 VALID_DEVICE_TYPES: tuple[str, ...] = ("auto", "android", "ubuntu-touch", "linux")
 
@@ -126,6 +127,7 @@ _MIRROR_FORBIDDEN_CHARS = frozenset(";|&$`\\\"'<>(){}[]!*?#")
 _PCUSB_IFACE_RE = re.compile(r"^pcusb([1-9][0-9]*)$")
 
 DEFAULT_CHROOT_PATH = "/data/local/linux/debian13"
+DEFAULT_TIER2_DEBIAN_CHROOT_DIR = "/data/local/debian"
 DEFAULT_MAGISK_USB_BOOT_PATH = "/data/adb/service.d/99-phonecluster-usb.sh"
 DEFAULT_APK_CACHE_SUBDIR = Path(".cache") / "phonecluster" / "apks"
 
@@ -314,6 +316,39 @@ def validate_apk_dir(path: Optional[Union[str, Path]]) -> Optional[Path]:
     return expanded
 
 
+def validate_setup_mode(setup_mode: Optional[str]) -> str:
+    """Validate Android onboarding setup mode (`''`, `'unrooted-termux'`, `'rooted-termux'`, or `'tier2-debian'`)."""
+    if setup_mode is None:
+        return ""
+    if not isinstance(setup_mode, str):
+        raise ValueError(
+            f"Invalid setup_mode {setup_mode!r} "
+            "(expected '', 'unrooted-termux', 'rooted-termux', or 'tier2-debian')"
+        )
+    clean = setup_mode.strip().lower()
+    if clean not in VALID_SETUP_MODES:
+        raise ValueError(
+            f"Invalid setup_mode {setup_mode!r} "
+            "(expected '', 'unrooted-termux', 'rooted-termux', or 'tier2-debian')"
+        )
+    return clean
+
+
+def validate_rootfs_cache(path: Optional[Union[str, Path]]) -> Optional[Path]:
+    """Validate an optional Debian 13 rootfs cache path (rejects NUL, newlines, and symlinks)."""
+    if path is None:
+        return None
+    raw = str(path)
+    if not raw.strip():
+        return None
+    if any(ch in raw for ch in ("\x00", "\n", "\r")):
+        raise ValueError("Invalid rootfs_cache (NUL or newline characters are forbidden)")
+    expanded = Path(raw).expanduser()
+    if expanded.is_symlink():
+        raise ValueError(f"Refusing symlink rootfs_cache: {expanded}")
+    return expanded
+
+
 def validate_device_type(device_type: str) -> str:
     """Validate device_type hint (`auto`, `android`, `ubuntu-touch`, or `linux`)."""
     clean = str(device_type or "auto").strip().lower() or "auto"
@@ -362,6 +397,51 @@ def _get_android_helpers() -> Any:
     from . import android_helpers
 
     return android_helpers
+
+
+def _get_tier2_debian() -> Any:
+    """Lazily import `phonecluster.tier2_debian` (returns None if unavailable)."""
+    try:
+        from . import tier2_debian
+
+        return tier2_debian
+    except ImportError:
+        return None
+
+
+def _is_tier2_result_verified(res: Any) -> bool:
+    """Return True iff a Tier 2 Debian provisioning/migration payload reports live verification."""
+    if not isinstance(res, dict):
+        return False
+    if "verified" in res:
+        return res.get("verified") is True
+    ver = res.get("verification")
+    if isinstance(ver, dict) and "verified" in ver:
+        return ver.get("verified") is True
+    return False
+
+
+def _call_tier2_fn(
+    fn: Callable[..., Any],
+    *args: Any,
+    rootfs_cache: Optional[Path] = None,
+    **kwargs: Any,
+) -> Any:
+    """Invoke a `tier2_debian` entry point adapting `cache_path` / `rootfs_cache` and supported kwargs."""
+    call_kw = dict(kwargs)
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        accepts_var_kw = True
+
+    if "cache_path" in params:
+        call_kw["cache_path"] = rootfs_cache
+    if "rootfs_cache" in params or (accepts_var_kw and "cache_path" not in params):
+        call_kw["rootfs_cache"] = rootfs_cache
+    return _call_with_supported_kwargs(fn, *args, **call_kw)
 
 
 def _get_remove_udev_pin() -> Callable[..., dict[str, Any]]:
@@ -845,22 +925,36 @@ def plan_onboarding_strategy(
     has_root: bool,
     mode: str,
     requested_tier: str = "auto",
+    setup_mode: str = "",
 ) -> dict[str, Any]:
-    """Mandatory root-aware and OS-aware onboarding strategy planner.
+    """Mandatory root-aware, OS-aware, and 3-Path Android onboarding strategy planner.
 
-    Guarantees:
+    Supports explicit 3-Path Android `setup_mode`:
+    - `'unrooted-termux'` (Path 1): forces Zero-Root ADB Peer Mesh (`use_adb_peer_mesh=True`,
+      `l3_rndis_allowed=False`, `use_magisk=False`, `use_acc=False`, `tier=1`,
+      `install_termux=True`, `direct_tier2_debian=False`).
+    - `'rooted-termux'` (Path 2): requires root, installs Termux + Layer-3 `/30` RNDIS +
+      Magisk + `vr-25/acc` (`tier=1`, `install_termux=True`, `direct_tier2_debian=False`).
+    - `'tier2-debian'` (Path 3 — or `mode in {'usb', 'dual'}` with `requested_tier == '2'`
+      on a rooted Android device): Direct Tier 2 Debian 13 (Zero Termux!)
+      (`direct_tier2_debian=True`, `install_termux=False`, `l3_rndis_allowed=True`,
+      `use_magisk=True`, `use_acc=True`, `tier=2` for explicit `setup_mode='tier2-debian'`,
+      requires root with a clear actionable error if unrooted).
+
+    Auto-detection guarantees (when `setup_mode == ''`):
     - Unrooted Android (`has_root=False`) NEVER attempts Layer-3 `ip addr replace` on `rndis0`,
       branches `usb` mode to Zero-Root ADB Peer Mesh (`transport_mode="adb"`), tags `tier=1`
       (`termux`), and emits the 45-60% smart-plug/Home Assistant cycling note.
     - Rooted Android (`has_root=True`) uses Layer-3 `/30` RNDIS + Magisk + `vr-25/acc`, defaults
-      to `tier=1` (`termux` + Root), and only enables Tier 2 Debian 13 chroot upgrade when
-      explicitly requested (`requested_tier == "2"`). Never falsely tags Termux as `tier=2`.
+      to `tier=1` (`termux` + Root), and enables Tier 2 Debian 13 when `requested_tier == "2"`.
+      Never falsely tags Termux as `tier=2`.
     - Ubuntu Touch -> Tier 3 (`06_ubuntu_touch_node_setup.sh` + Snap Docker
       `$HOME/phonecluster/docker-data/` guard + `systemd --user` + `repowerd`).
     - Standard Linux / SBC -> Linux worker (`docker` or `services`).
     """
     clean_mode = validate_onboard_mode(mode)
     clean_tier = validate_onboard_tier(requested_tier)
+    clean_setup_mode = validate_setup_mode(setup_mode)
     info = device_info if isinstance(device_info, dict) else {}
 
     os_raw = str(info.get("os_type") or info.get("os_env") or "android").strip().lower()
@@ -878,6 +972,10 @@ def plan_onboarding_strategy(
     warnings: list[str] = []
 
     if is_ut:
+        if clean_setup_mode:
+            raise ValueError(
+                f"--mode {clean_setup_mode} is only supported on Android devices (detected Ubuntu Touch)."
+            )
         transport_mode = "rndis" if clean_mode in {"usb", "dual"} else "wifi"
         notes.append(
             "Ubuntu Touch detected: configuring Tier 3 worker via scripts/06_ubuntu_touch_node_setup.sh "
@@ -886,7 +984,9 @@ def plan_onboarding_strategy(
         return {
             "platform": "ubuntu-touch",
             "mode": clean_mode,
+            "setup_mode": "",
             "has_root": bool(has_root),
+            "device_has_root": bool(has_root),
             "transport_mode": transport_mode,
             "l3_rndis_allowed": clean_mode in {"usb", "dual"},
             "use_adb_peer_mesh": False,
@@ -895,6 +995,8 @@ def plan_onboarding_strategy(
             "tier": 3,
             "target_tier": 3,
             "install_tier2_chroot": False,
+            "install_termux": False,
+            "direct_tier2_debian": False,
             "runtime": "ubuntu-touch",
             "pool": "docker",
             "ssh_port": 22,
@@ -908,6 +1010,10 @@ def plan_onboarding_strategy(
         }
 
     if is_linux:
+        if clean_setup_mode:
+            raise ValueError(
+                f"--mode {clean_setup_mode} is only supported on Android devices (detected Linux/SBC)."
+            )
         docker_installed = bool(info.get("docker_installed")) or clean_tier == "3"
         tier = 3 if docker_installed else 2
         pool = "docker" if docker_installed else "services"
@@ -916,7 +1022,9 @@ def plan_onboarding_strategy(
         return {
             "platform": "linux",
             "mode": clean_mode,
+            "setup_mode": "",
             "has_root": bool(has_root),
+            "device_has_root": bool(has_root),
             "transport_mode": transport_mode,
             "l3_rndis_allowed": transport_mode == "rndis",
             "use_adb_peer_mesh": False,
@@ -925,6 +1033,8 @@ def plan_onboarding_strategy(
             "tier": tier,
             "target_tier": tier,
             "install_tier2_chroot": False,
+            "install_termux": False,
+            "direct_tier2_debian": False,
             "runtime": "linux",
             "pool": pool,
             "ssh_port": 22,
@@ -934,7 +1044,140 @@ def plan_onboarding_strategy(
             "warnings": warnings,
         }
 
-    # Android branch
+    # Android Path 1 — Explicit --mode unrooted-termux (forces Zero-Root ADB Peer Mesh)
+    if clean_setup_mode == "unrooted-termux":
+        use_adb = clean_mode in {"usb", "dual"}
+        transport_mode = "adb" if use_adb else "wifi"
+        notes.append(
+            "Path 1 (--mode unrooted-termux): forcing Zero-Root ADB Peer Mesh "
+            "(skipping Layer-3 RNDIS, Magisk, and vr-25/acc)."
+            if use_adb
+            else "Path 1 (--mode unrooted-termux): configuring unrooted Termux over Wi-Fi."
+        )
+        if clean_tier in {"2", "3"}:
+            warnings.append(
+                f"Ignoring --tier {clean_tier} under --mode unrooted-termux; staying strictly at tier=1 (termux)."
+            )
+        notes.append(UNROOTED_BATTERY_NOTE)
+        return {
+            "platform": "android",
+            "mode": clean_mode,
+            "setup_mode": "unrooted-termux",
+            "has_root": False,
+            "device_has_root": bool(has_root),
+            "transport_mode": transport_mode,
+            "l3_rndis_allowed": False,
+            "use_adb_peer_mesh": use_adb,
+            "use_magisk": False,
+            "use_acc": False,
+            "tier": 1,
+            "target_tier": 1,
+            "install_tier2_chroot": False,
+            "install_termux": True,
+            "direct_tier2_debian": False,
+            "runtime": "termux",
+            "pool": "compute",
+            "ssh_port": DEFAULT_SSH_PORT,
+            "default_ssh_user": str(info.get("termux_user") or ""),
+            "setup_script": "",
+            "battery_note": UNROOTED_BATTERY_NOTE,
+            "notes": notes,
+            "warnings": warnings,
+        }
+
+    # Android Path 2 — Explicit --mode rooted-termux (requires root)
+    if clean_setup_mode == "rooted-termux":
+        if not has_root:
+            raise ValueError(
+                "--mode rooted-termux requires root access (Magisk/KernelSU) on the Android device, "
+                "but root was not detected. Root the phone and grant shell superuser access first, "
+                "or re-run with `--mode unrooted-termux` for Zero-Root ADB Peer Mesh."
+            )
+        l3_allowed = clean_mode in {"usb", "dual"}
+        transport_mode = "rndis" if l3_allowed else "wifi"
+        if clean_tier == "2":
+            warnings.append(
+                "--mode rooted-termux installs Termux at tier=1; pass `--mode tier2-debian` for "
+                "Direct Tier 2 Debian 13 (zero Termux) or `--upgrade-tier2 <node>` to migrate later."
+            )
+        notes.append(
+            "Path 2 (--mode rooted-termux): configuring Termux (tier=1) with Layer-3 /30 RNDIS, "
+            "Magisk persistence, and vr-25/acc battery guard."
+            if l3_allowed
+            else "Path 2 (--mode rooted-termux, Wi-Fi): configuring Termux (tier=1) with vr-25/acc battery guard."
+        )
+        return {
+            "platform": "android",
+            "mode": clean_mode,
+            "setup_mode": "rooted-termux",
+            "has_root": True,
+            "device_has_root": True,
+            "transport_mode": transport_mode,
+            "l3_rndis_allowed": l3_allowed,
+            "use_adb_peer_mesh": False,
+            "use_magisk": l3_allowed,
+            "use_acc": True,
+            "tier": 1,
+            "target_tier": 1,
+            "install_tier2_chroot": False,
+            "install_termux": True,
+            "direct_tier2_debian": False,
+            "runtime": "termux",
+            "pool": "compute",
+            "ssh_port": DEFAULT_SSH_PORT,
+            "default_ssh_user": str(info.get("termux_user") or ""),
+            "setup_script": "",
+            "notes": notes,
+            "warnings": warnings,
+        }
+
+    # Android Path 3 — Explicit --mode tier2-debian (Direct Tier 2 Debian 13, Zero Termux, requires root)
+    if clean_setup_mode == "tier2-debian":
+        if not has_root:
+            raise ValueError(
+                "--mode tier2-debian requires root access (Magisk/KernelSU) on the Android device "
+                "to mount and boot the Debian 13 ARM64 chroot, but root was not detected. "
+                "Root the phone with Magisk/KernelSU first, or re-run with `--mode unrooted-termux` "
+                "for Zero-Root ADB Peer Mesh."
+            )
+        if clean_mode == "wifi":
+            raise ValueError(
+                "--mode tier2-debian requires USB transport (`usb` or `dual`) for ADB rootfs push, "
+                "Layer-3 /30 RNDIS networking, and Magisk boot persistence. "
+                "Run `pc onboard usb --mode tier2-debian` or `pc onboard dual --mode tier2-debian --wifi-host <phone-ip>`."
+            )
+        l3_allowed = True
+        transport_mode = "rndis"
+        notes.append(
+            "Path 3 (--mode tier2-debian): Direct Tier 2 Debian 13 (Zero Termux) with native OpenSSH "
+            "(root@:22), Layer-3 /30 RNDIS, unified Magisk boot persistence, and vr-25/acc battery guard."
+        )
+        return {
+            "platform": "android",
+            "mode": clean_mode,
+            "setup_mode": "tier2-debian",
+            "has_root": True,
+            "device_has_root": True,
+            "transport_mode": transport_mode,
+            "l3_rndis_allowed": l3_allowed,
+            "use_adb_peer_mesh": False,
+            "use_magisk": True,
+            "use_acc": True,
+            "tier": 2,
+            "target_tier": 2,
+            "install_tier2_chroot": True,
+            "install_termux": False,
+            "direct_tier2_debian": True,
+            "runtime": "debian-chroot",
+            "pool": "services",
+            "ssh_port": 22,
+            "default_ssh_user": "root",
+            "setup_script": "",
+            "notes": notes,
+            "warnings": warnings,
+        }
+
+    # Auto Android branch (`setup_mode == ""`)
     if not has_root:
         if clean_mode == "usb":
             transport_mode = "adb"
@@ -961,7 +1204,9 @@ def plan_onboarding_strategy(
         return {
             "platform": "android",
             "mode": clean_mode,
+            "setup_mode": "unrooted-termux",
             "has_root": False,
+            "device_has_root": False,
             "transport_mode": transport_mode,
             "l3_rndis_allowed": False,
             "use_adb_peer_mesh": clean_mode in {"usb", "dual"},
@@ -970,6 +1215,8 @@ def plan_onboarding_strategy(
             "tier": 1,
             "target_tier": 1,
             "install_tier2_chroot": False,
+            "install_termux": True,
+            "direct_tier2_debian": False,
             "runtime": "termux",
             "pool": "compute",
             "ssh_port": DEFAULT_SSH_PORT,
@@ -980,16 +1227,22 @@ def plan_onboarding_strategy(
             "warnings": warnings,
         }
 
-    # Rooted Android branch
+    # Auto Rooted Android branch
     l3_allowed = clean_mode in {"usb", "dual"}
     transport_mode = "rndis" if l3_allowed else "wifi"
     install_tier2 = clean_tier == "2"
+    direct_tier2 = bool(install_tier2 and l3_allowed)
     if clean_tier == "3":
         warnings.append(
             "Tier 3 native Docker on Android requires a custom namespace-enabled kernel (Droidspaces) or Ubuntu Touch; "
-            "keeping rooted Termux at tier=1 (pass --tier 2 for Debian 13 ARM64 chroot)."
+            "keeping rooted Termux at tier=1 (pass --tier 2 or --mode tier2-debian for Debian 13 ARM64 chroot)."
         )
-    if install_tier2:
+    if direct_tier2:
+        notes.append(
+            "Rooted Android with --tier 2: Direct Tier 2 Debian 13 (Zero Termux), promoting to tier=2 ONLY after "
+            "Debian 13 ARM64 chroot execution is verified live."
+        )
+    elif install_tier2:
         notes.append(
             "Rooted Android with --tier 2: starting at tier=1 (termux) and promoting to tier=2 ONLY after "
             "Debian 13 ARM64 chroot execution is verified live."
@@ -1005,23 +1258,31 @@ def plan_onboarding_strategy(
     return {
         "platform": "android",
         "mode": clean_mode,
+        "setup_mode": "tier2-debian" if direct_tier2 else "rooted-termux",
         "has_root": True,
+        "device_has_root": True,
         "transport_mode": transport_mode,
         "l3_rndis_allowed": l3_allowed,
         "use_adb_peer_mesh": False,
-        "use_magisk": l3_allowed,
+        "use_magisk": True if direct_tier2 else l3_allowed,
         "use_acc": True,
         "tier": 1,
         "target_tier": 2 if install_tier2 else 1,
         "install_tier2_chroot": install_tier2,
-        "runtime": "termux",
-        "pool": "compute",
-        "ssh_port": DEFAULT_SSH_PORT,
-        "default_ssh_user": str(info.get("termux_user") or ""),
-        "setup_script": "scripts/04_debian13_chroot_setup.sh" if install_tier2 else "",
+        "install_termux": not direct_tier2,
+        "direct_tier2_debian": direct_tier2,
+        "runtime": "debian-chroot" if direct_tier2 else "termux",
+        "pool": "services" if direct_tier2 else "compute",
+        "ssh_port": 22 if direct_tier2 else DEFAULT_SSH_PORT,
+        "default_ssh_user": "root" if direct_tier2 else str(info.get("termux_user") or ""),
+        "setup_script": "" if direct_tier2 else ("scripts/04_debian13_chroot_setup.sh" if install_tier2 else ""),
         "notes": notes,
         "warnings": warnings,
     }
+
+
+# Public alias matching the 3-Path onboarding planner contract
+select_onboarding_strategy = plan_onboarding_strategy
 
 
 def allocate_node_slot(
@@ -1140,6 +1401,8 @@ def evaluate_android_preflight(
     android_info: dict[str, Any],
     mode: str,
     has_root: bool,
+    *,
+    direct_tier2_debian: bool = False,
 ) -> list[dict[str, Any]]:
     """Return `[OK]` / `[ACTION NEEDED]` checklist for Android OS prerequisites."""
     clean_mode = validate_onboard_mode(mode)
@@ -1221,6 +1484,18 @@ def evaluate_android_preflight(
             }
         )
 
+    if direct_tier2_debian:
+        checklist.append(
+            {
+                "id": "magisk_unattended_boot",
+                "title": "Magisk/KernelSU unattended Debian 13 boot (Zero Termux)",
+                "status": "OK",
+                "detail": "Debian 13 chroot + sshd + worker start via Magisk /data/adb/service.d/ before Android lock-screen.",
+                "action": "",
+            }
+        )
+        return checklist
+
     # 4. Screen lock -> None (Android FBE + Termux:Boot)
     lock_none = bool(info.get("screen_lock_none", False))
     checklist.append(
@@ -1293,6 +1568,7 @@ def apply_android_adb_hardening(
     sdk_int: int = 0,
     cmd_runner: Optional[CommandRunner] = None,
     dry_run: bool = False,
+    include_termux_whitelist: bool = True,
 ) -> dict[str, Any]:
     """Apply Android Phantom Process Killer disable, Doze whitelist, and captive-portal disable via `shell=False` ADB."""
     clean_serial = validate_usb_serial(serial)
@@ -1309,23 +1585,30 @@ def apply_android_adb_hardening(
             "phantom_monitor_off",
             ["adb", "-s", clean_serial, "shell", "settings", "put", "global", "settings_enable_monitor_phantom_procs", "false"],
         ),
-        (
-            "doze_whitelist_termux",
-            ["adb", "-s", clean_serial, "shell", "dumpsys", "deviceidle", "whitelist", "+com.termux"],
-        ),
-        (
-            "doze_whitelist_termux_api",
-            ["adb", "-s", clean_serial, "shell", "dumpsys", "deviceidle", "whitelist", "+com.termux.api"],
-        ),
-        (
-            "doze_whitelist_termux_boot",
-            ["adb", "-s", clean_serial, "shell", "dumpsys", "deviceidle", "whitelist", "+com.termux.boot"],
-        ),
+    ]
+    if include_termux_whitelist:
+        commands.extend(
+            [
+                (
+                    "doze_whitelist_termux",
+                    ["adb", "-s", clean_serial, "shell", "dumpsys", "deviceidle", "whitelist", "+com.termux"],
+                ),
+                (
+                    "doze_whitelist_termux_api",
+                    ["adb", "-s", clean_serial, "shell", "dumpsys", "deviceidle", "whitelist", "+com.termux.api"],
+                ),
+                (
+                    "doze_whitelist_termux_boot",
+                    ["adb", "-s", clean_serial, "shell", "dumpsys", "deviceidle", "whitelist", "+com.termux.boot"],
+                ),
+            ]
+        )
+    commands.append(
         (
             "captive_portal_off",
             ["adb", "-s", clean_serial, "shell", "settings", "put", "global", "captive_portal_mode", "0"],
-        ),
-    ]
+        )
+    )
 
     warnings: list[str] = []
     if int(sdk_int or 0) >= 34:
@@ -2390,7 +2673,7 @@ class OnboardOptions:
     ssh_port: int = 0
     master_lan_ip: str = ""
     device_type: str = "auto"
-    chroot_path: str = DEFAULT_CHROOT_PATH
+    chroot_path: str = ""
     home_dir: Optional[Path] = None
     repo_root: Optional[Path] = None
     udev_rules_path: Optional[Path] = None
@@ -2398,6 +2681,11 @@ class OnboardOptions:
     ifup_script_path: Optional[Path] = None
     nft_persist_path: Optional[Path] = None
     apk_cache_dir: Optional[Path] = None
+    setup_mode: str = ""
+    uninstall_termux: bool = False
+    airgap_apt: Optional[bool] = None
+    rootfs_cache: Optional[Union[str, Path]] = None
+    rebuild_rootfs: bool = False
 
 
 def run_onboard(
@@ -2421,7 +2709,7 @@ def run_onboard(
     ssh_port: int = 0,
     master_lan_ip: str = "",
     device_type: str = "auto",
-    chroot_path: str = DEFAULT_CHROOT_PATH,
+    chroot_path: str = "",
     home_dir: Optional[Path] = None,
     repo_root: Optional[Path] = None,
     udev_rules_path: Optional[Path] = None,
@@ -2429,6 +2717,11 @@ def run_onboard(
     ifup_script_path: Optional[Path] = None,
     nft_persist_path: Optional[Path] = None,
     apk_cache_dir: Optional[Path] = None,
+    setup_mode: str = "",
+    uninstall_termux: bool = False,
+    airgap_apt: Optional[bool] = None,
+    rootfs_cache: Optional[Union[str, Path]] = None,
+    rebuild_rootfs: bool = False,
     cmd_runner: Optional[CommandRunner] = None,
     http_opener: Optional[Any] = None,
     input_fn: Optional[Callable[[str], str]] = None,
@@ -2466,20 +2759,32 @@ def run_onboard(
         ifup_script_path=ifup_script_path,
         nft_persist_path=nft_persist_path,
         apk_cache_dir=apk_cache_dir,
+        setup_mode=setup_mode,
+        uninstall_termux=uninstall_termux,
+        airgap_apt=airgap_apt,
+        rootfs_cache=rootfs_cache,
+        rebuild_rootfs=rebuild_rootfs,
     )
 
     # Strict input validation upfront (fail-fast before any I/O)
     clean_mode = validate_onboard_mode(opts.mode)
+    clean_setup_mode = validate_setup_mode(opts.setup_mode)
     clean_tier = validate_onboard_tier(opts.tier)
     clean_prefix = validate_subnet_prefix(opts.subnet_prefix)
     clean_mirror = validate_termux_mirror(opts.termux_mirror)
     clean_apk_dir = validate_apk_dir(opts.apk_dir)
+    clean_rootfs_cache = validate_rootfs_cache(opts.rootfs_cache)
     clean_device_type = validate_device_type(opts.device_type)
     clean_wifi_host = validate_host(opts.wifi_host) if opts.wifi_host else ""
     clean_master_lan = validate_host(opts.master_lan_ip) if opts.master_lan_ip else ""
-    clean_ssh_user = validate_ssh_user(opts.ssh_user) if opts.ssh_user else ""
+    explicit_ssh_user = validate_ssh_user(opts.ssh_user) if opts.ssh_user else ""
+    clean_ssh_user = explicit_ssh_user
     clean_serial = validate_usb_serial(opts.serial) if opts.serial else ""
-    clean_chroot = validate_chroot_path(opts.chroot_path or DEFAULT_CHROOT_PATH)
+    explicit_chroot = validate_chroot_path(opts.chroot_path) if opts.chroot_path else ""
+    legacy_chroot = explicit_chroot or DEFAULT_CHROOT_PATH
+
+    if opts.airgap_apt is not None and not isinstance(opts.airgap_apt, bool):
+        raise ValueError(f"Invalid airgap_apt {opts.airgap_apt!r} (expected bool or None)")
 
     repair_target = validate_node_id(opts.repair) if opts.repair else ""
     upgrade_target = validate_node_id(opts.upgrade_tier2) if opts.upgrade_tier2 else ""
@@ -2514,7 +2819,7 @@ def run_onboard(
     # ------------------------------------------------------------------
     # Stage 0 — Master Host Pre-Flight
     # ------------------------------------------------------------------
-    _emit(f"[Stage 0] Master pre-flight check (mode={clean_mode}, dry_run={is_dry_run})...")
+    _emit(f"[Stage 0] Master pre-flight check (mode={clean_mode}, setup_mode={clean_setup_mode or 'auto'}, dry_run={is_dry_run})...")
     preflight = check_master_preflight(clean_mode, which_fn=which_fn, home_dir=hp)
     cfg_init = ensure_master_cluster_config(
         cfg_path,
@@ -2544,7 +2849,7 @@ def run_onboard(
             clean_serial = node_usb_serial(existing_node)
         if not clean_wifi_host and existing_node.wifi_host:
             clean_wifi_host = existing_node.wifi_host
-        if not clean_ssh_user and existing_node.ssh_user:
+        if not clean_ssh_user and existing_node.ssh_user and not (clean_setup_mode == "tier2-debian"):
             clean_ssh_user = existing_node.ssh_user
         if clean_mode == "usb":
             if existing_node.has_dual_plane():
@@ -2565,7 +2870,12 @@ def run_onboard(
 
     needs_adb_probe = (
         clean_device_type in {"auto", "android"}
-        and (clean_mode in {"usb", "dual"} or bool(clean_serial))
+        and (
+            clean_mode in {"usb", "dual"}
+            or bool(clean_serial)
+            or clean_setup_mode in {"rooted-termux", "tier2-debian"}
+            or bool(upgrade_target)
+        )
     )
 
     if needs_adb_probe:
@@ -2579,7 +2889,7 @@ def run_onboard(
         )
         ready_devs = list(adb_diag.get("ready") or [])
         if not ready_devs:
-            if clean_mode == "wifi" and clean_wifi_host:
+            if clean_mode == "wifi" and clean_wifi_host and clean_setup_mode != "tier2-debian" and not upgrade_target:
                 warnings.append("No ready ADB device found; proceeding with Wi-Fi-only onboarding.")
             else:
                 stages["stage1_discovery"] = {
@@ -2626,8 +2936,44 @@ def run_onboard(
     if clean_wifi_host and not device_info.get("wifi_ip"):
         device_info["wifi_ip"] = clean_wifi_host
 
-    strategy = plan_onboarding_strategy(device_info, has_root, clean_mode, clean_tier)
+    strategy = plan_onboarding_strategy(
+        device_info,
+        has_root,
+        clean_mode,
+        clean_tier,
+        setup_mode=clean_setup_mode,
+    )
     warnings.extend(strategy.get("warnings") or [])
+
+    if upgrade_target and strategy["platform"] == "android" and not has_root:
+        raise ValueError(
+            f"--upgrade-tier2 {upgrade_target} requires root access (Magisk/KernelSU) on the Android device "
+            "to install and run the Debian 13 ARM64 chroot, but root was not detected."
+        )
+
+    effective_has_root = bool(strategy.get("has_root", False))
+    is_direct_tier2 = bool(strategy.get("direct_tier2_debian")) and not bool(upgrade_target)
+    tier2_mod = _get_tier2_debian() if (is_direct_tier2 or upgrade_target) else None
+    use_tier2_migration = bool(
+        upgrade_target
+        and strategy["platform"] == "android"
+        and tier2_mod is not None
+        and callable(getattr(tier2_mod, "migrate_termux_to_debian", None))
+    )
+    delegated_to_tier2 = is_direct_tier2 or use_tier2_migration
+
+    tier2_default_dir = str(
+        getattr(tier2_mod, "DEFAULT_DEBIAN_CHROOT_DIR", DEFAULT_TIER2_DEBIAN_CHROOT_DIR)
+        or DEFAULT_TIER2_DEBIAN_CHROOT_DIR
+    )
+    eff_tier2_chroot_dir = explicit_chroot or tier2_default_dir
+
+    if opts.airgap_apt is not None:
+        effective_airgap_apt = bool(opts.airgap_apt)
+    elif delegated_to_tier2 and clean_mode == "usb":
+        effective_airgap_apt = True
+    else:
+        effective_airgap_apt = False
 
     slot = allocate_node_slot(
         base_cfg,
@@ -2658,12 +3004,18 @@ def run_onboard(
     # ------------------------------------------------------------------
     if strategy["platform"] == "android" and target_serial:
         _emit(f"[Stage 2] Android OS pre-flight & ADB hardening on {target_serial}...")
-        checklist = evaluate_android_preflight(device_info, clean_mode, has_root)
+        checklist = evaluate_android_preflight(
+            device_info,
+            clean_mode,
+            effective_has_root,
+            direct_tier2_debian=is_direct_tier2,
+        )
         hardening_res = apply_android_adb_hardening(
             target_serial,
             sdk_int=int(android_info.get("sdk_int") or 0),
             cmd_runner=cmd_runner,
             dry_run=is_dry_run,
+            include_termux_whitelist=not is_direct_tier2,
         )
         warnings.extend(hardening_res.get("warnings") or [])
         stages["stage2_android_preflight"] = {
@@ -2682,114 +3034,156 @@ def run_onboard(
     # ------------------------------------------------------------------
     # Stage 3 — Termux Suite (Cached & Verified), Packages & Key-Only SSH
     # ------------------------------------------------------------------
-    _emit(f"[Stage 3] Provisioning runtime & key-only SSH for '{allocated_id}'...")
     ssh_key_res = ensure_master_ssh_key(home_dir=hp, cmd_runner=cmd_runner, dry_run=is_dry_run)
     pub_key = str(ssh_key_res.get("public_key") or "")
 
-    eff_ssh_user = clean_ssh_user or str(android_info.get("termux_user") or strategy.get("default_ssh_user") or "")
-    eff_ssh_port = int(opts.ssh_port) if opts.ssh_port else int(strategy.get("ssh_port") or DEFAULT_SSH_PORT)
+    if is_direct_tier2:
+        eff_ssh_user = clean_ssh_user or str(strategy.get("default_ssh_user") or "root")
+        eff_ssh_port = int(opts.ssh_port) if opts.ssh_port else int(strategy.get("ssh_port") or 22)
+    elif upgrade_target:
+        eff_ssh_user = (
+            clean_ssh_user
+            or (existing_node.ssh_user if existing_node else "")
+            or str(android_info.get("termux_user") or "")
+        )
+        eff_ssh_port = (
+            int(opts.ssh_port)
+            if opts.ssh_port
+            else (int(existing_node.ssh_port) if existing_node and existing_node.ssh_port else DEFAULT_SSH_PORT)
+        )
+    else:
+        eff_ssh_user = clean_ssh_user or str(android_info.get("termux_user") or strategy.get("default_ssh_user") or "")
+        eff_ssh_port = int(opts.ssh_port) if opts.ssh_port else int(strategy.get("ssh_port") or DEFAULT_SSH_PORT)
 
-    stage3: dict[str, Any] = {
-        "ok": True,
-        "ssh_key": {k: v for k, v in ssh_key_res.items() if k != "private_key"},
-    }
-
-    if strategy["platform"] == "android":
-        abi = _normalize_abi(str(android_info.get("abi") or "arm64-v8a"))
-        raw_pkgs = android_info.get("packages")
-        if isinstance(raw_pkgs, dict):
-            installed_pkgs = {str(k) for k, v in raw_pkgs.items() if v}
-        elif isinstance(raw_pkgs, (list, tuple, set, frozenset)):
-            installed_pkgs = {str(k) for k in raw_pkgs if k}
-        else:
-            installed_pkgs = set()
-        apk_results: dict[str, Any] = {}
-        resolved_names: list[str] = []
-
-        for app_kind, pkg_name in TERMUX_PACKAGES.items():
-            if pkg_name in installed_pkgs and clean_apk_dir is None:
-                apk_results[app_kind] = {"ok": True, "already_installed": True, "package": pkg_name}
-                continue
-            apk_res = resolve_cached_apk(
-                app_kind,
-                abi=abi,
-                apk_dir=clean_apk_dir,
-                cache_dir=opts.apk_cache_dir,
-                http_opener=http_opener,
-                dry_run=is_dry_run,
-                home_dir=hp,
-            )
-            apk_results[app_kind] = apk_res
-            if apk_res.get("asset_name"):
-                resolved_names.append(str(apk_res["asset_name"]))
-
-        if resolved_names:
-            sig_check = validate_termux_suite_signatures(resolved_names)
-            warnings.extend(sig_check.get("warnings") or [])
-            stage3["signature_check"] = sig_check
-
-        # Install missing APKs via `adb install -r` (skipped in dry-run)
-        installed_apks: list[str] = []
-        if target_serial and not is_dry_run:
-            for app_kind, apk_res in apk_results.items():
-                apk_path_str = str(apk_res.get("path") or "")
-                if apk_path_str and not apk_res.get("already_installed"):
-                    inst = _run_cmd(
-                        ["adb", "-s", target_serial, "install", "-r", apk_path_str],
-                        cmd_runner=cmd_runner,
-                        timeout=120.0,
-                    )
-                    if inst.returncode == 0:
-                        installed_apks.append(app_kind)
-                    else:
-                        warnings.append(
-                            f"Failed to install {app_kind} APK: {(inst.stderr or inst.stdout or f'rc={inst.returncode}').strip()[:160]}"
-                        )
-
-        stage3["apks"] = apk_results
-        stage3["installed_apks"] = installed_apks
-        stage3["termux_boot_script"] = render_termux_boot_script(allocated_id)
-
-        if has_root and target_serial:
-            inj = _inject_rooted_termux_ssh_and_boot(
-                target_serial,
-                allocated_id,
-                eff_ssh_user,
-                pub_key,
-                termux_mirror=clean_mirror,
-                cmd_runner=cmd_runner,
-                dry_run=is_dry_run,
-            )
-            stage3["ssh_injection"] = inj
-            if not inj.get("ok", True):
-                warnings.append(f"Rooted Termux SSH/package bootstrap warning: {inj.get('detail', '')}")
-        else:
-            bootstrap_sh = render_unrooted_termux_bootstrap_script(
-                allocated_id,
-                pub_key,
-                termux_mirror=clean_mirror,
-                rooted=False,
-            )
-            stage3["bootstrap_script"] = bootstrap_sh
-            stage3["bootstrap_instruction"] = (
-                "Run the generated bootstrap script INSIDE Termux on the phone (NOT on the Linux Master)."
-            )
-    elif strategy["platform"] == "ubuntu-touch":
-        stage3["ubuntu_touch_setup"] = {
-            "script": "scripts/06_ubuntu_touch_node_setup.sh",
-            "command": f"bash scripts/06_ubuntu_touch_node_setup.sh --node-id {allocated_id}",
-            "snap_docker_data_dir": "$HOME/phonecluster/docker-data/",
-            "service_manager": "systemd --user",
-            "wakelock_tool": "repowerd",
+    if is_direct_tier2:
+        _emit(f"[Stage 3] Skipping Termux completely — Direct Tier 2 Debian mode for '{allocated_id}'.")
+        stages["stage3_termux"] = {
+            "ok": True,
+            "skipped": True,
+            "reason": "Direct Tier 2 Debian mode (zero Termux)",
+        }
+        stages["stage3_runtime_ssh"] = {
+            "ok": True,
+            "skipped": True,
+            "reason": "Direct Tier 2 Debian mode (zero Termux)",
+            "ssh_key": {k: v for k, v in ssh_key_res.items() if k != "private_key"},
+        }
+    elif use_tier2_migration:
+        _emit(f"[Stage 3] Skipping Termux setup — migrating '{allocated_id}' to Tier 2 Debian 13.")
+        stages["stage3_termux"] = {
+            "ok": True,
+            "skipped": True,
+            "reason": "Termux-to-Debian Tier 2 migration",
+        }
+        stages["stage3_runtime_ssh"] = {
+            "ok": True,
+            "skipped": True,
+            "reason": "Termux-to-Debian Tier 2 migration",
+            "ssh_key": {k: v for k, v in ssh_key_res.items() if k != "private_key"},
         }
     else:
-        stage3["linux_worker"] = {
-            "ssh_port": eff_ssh_port,
-            "ssh_user": eff_ssh_user,
-            "pool": strategy["pool"],
+        _emit(f"[Stage 3] Provisioning runtime & key-only SSH for '{allocated_id}'...")
+        stage3: dict[str, Any] = {
+            "ok": True,
+            "ssh_key": {k: v for k, v in ssh_key_res.items() if k != "private_key"},
         }
 
-    stages["stage3_runtime_ssh"] = stage3
+        if strategy["platform"] == "android":
+            abi = _normalize_abi(str(android_info.get("abi") or "arm64-v8a"))
+            raw_pkgs = android_info.get("packages")
+            if isinstance(raw_pkgs, dict):
+                installed_pkgs = {str(k) for k, v in raw_pkgs.items() if v}
+            elif isinstance(raw_pkgs, (list, tuple, set, frozenset)):
+                installed_pkgs = {str(k) for k in raw_pkgs if k}
+            else:
+                installed_pkgs = set()
+            apk_results: dict[str, Any] = {}
+            resolved_names: list[str] = []
+
+            for app_kind, pkg_name in TERMUX_PACKAGES.items():
+                if pkg_name in installed_pkgs and clean_apk_dir is None:
+                    apk_results[app_kind] = {"ok": True, "already_installed": True, "package": pkg_name}
+                    continue
+                apk_res = resolve_cached_apk(
+                    app_kind,
+                    abi=abi,
+                    apk_dir=clean_apk_dir,
+                    cache_dir=opts.apk_cache_dir,
+                    http_opener=http_opener,
+                    dry_run=is_dry_run,
+                    home_dir=hp,
+                )
+                apk_results[app_kind] = apk_res
+                if apk_res.get("asset_name"):
+                    resolved_names.append(str(apk_res["asset_name"]))
+
+            if resolved_names:
+                sig_check = validate_termux_suite_signatures(resolved_names)
+                warnings.extend(sig_check.get("warnings") or [])
+                stage3["signature_check"] = sig_check
+
+            # Install missing APKs via `adb install -r` (skipped in dry-run)
+            installed_apks: list[str] = []
+            if target_serial and not is_dry_run:
+                for app_kind, apk_res in apk_results.items():
+                    apk_path_str = str(apk_res.get("path") or "")
+                    if apk_path_str and not apk_res.get("already_installed"):
+                        inst = _run_cmd(
+                            ["adb", "-s", target_serial, "install", "-r", apk_path_str],
+                            cmd_runner=cmd_runner,
+                            timeout=120.0,
+                        )
+                        if inst.returncode == 0:
+                            installed_apks.append(app_kind)
+                        else:
+                            warnings.append(
+                                f"Failed to install {app_kind} APK: {(inst.stderr or inst.stdout or f'rc={inst.returncode}').strip()[:160]}"
+                            )
+
+            stage3["apks"] = apk_results
+            stage3["installed_apks"] = installed_apks
+            stage3["termux_boot_script"] = render_termux_boot_script(allocated_id)
+
+            if effective_has_root and target_serial:
+                inj = _inject_rooted_termux_ssh_and_boot(
+                    target_serial,
+                    allocated_id,
+                    eff_ssh_user,
+                    pub_key,
+                    termux_mirror=clean_mirror,
+                    cmd_runner=cmd_runner,
+                    dry_run=is_dry_run,
+                )
+                stage3["ssh_injection"] = inj
+                if not inj.get("ok", True):
+                    warnings.append(f"Rooted Termux SSH/package bootstrap warning: {inj.get('detail', '')}")
+            else:
+                bootstrap_sh = render_unrooted_termux_bootstrap_script(
+                    allocated_id,
+                    pub_key,
+                    termux_mirror=clean_mirror,
+                    rooted=False,
+                )
+                stage3["bootstrap_script"] = bootstrap_sh
+                stage3["bootstrap_instruction"] = (
+                    "Run the generated bootstrap script INSIDE Termux on the phone (NOT on the Linux Master)."
+                )
+        elif strategy["platform"] == "ubuntu-touch":
+            stage3["ubuntu_touch_setup"] = {
+                "script": "scripts/06_ubuntu_touch_node_setup.sh",
+                "command": f"bash scripts/06_ubuntu_touch_node_setup.sh --node-id {allocated_id}",
+                "snap_docker_data_dir": "$HOME/phonecluster/docker-data/",
+                "service_manager": "systemd --user",
+                "wakelock_tool": "repowerd",
+            }
+        else:
+            stage3["linux_worker"] = {
+                "ssh_port": eff_ssh_port,
+                "ssh_user": eff_ssh_user,
+                "pool": strategy["pool"],
+            }
+
+        stages["stage3_runtime_ssh"] = stage3
 
     # ------------------------------------------------------------------
     # Build Staged Config in Memory (NEVER mutates disk during dry-run)
@@ -2824,7 +3218,9 @@ def run_onboard(
         warnings.append("Dual mode requested without --wifi-host (or detected wlan0 IP); Wi-Fi data plane will be unset until configured.")
 
     node_tags: list[str] = ["worker"]
-    if strategy["runtime"]:
+    if upgrade_target:
+        node_tags.append("termux")
+    elif strategy["runtime"]:
         node_tags.append(str(strategy["runtime"]))
     if strategy["l3_rndis_allowed"]:
         node_tags.extend(["usb-hub", "usb-mode:rndis"])
@@ -2861,15 +3257,19 @@ def run_onboard(
         wifi_host_val = eff_wifi_host
         worker_port_val = DEFAULT_WORKER_PORT
 
-    preserved_tier = int(strategy["tier"])
-    preserved_pool = str(strategy["pool"])
-    if existing_node is not None and clean_tier == "auto":
-        if existing_node.tier == 2 and existing_node.chroot_path:
-            preserved_tier = 2
-            preserved_pool = existing_node.pool or "services"
-        elif existing_node.tier == 3 and strategy["platform"] in {"ubuntu-touch", "linux"}:
-            preserved_tier = 3
-            preserved_pool = existing_node.pool or "docker"
+    if upgrade_target:
+        preserved_tier = existing_node.tier if (existing_node and existing_node.tier < 2) else 1
+        preserved_pool = (existing_node.pool or "compute") if existing_node else "compute"
+    else:
+        preserved_tier = int(strategy["tier"])
+        preserved_pool = str(strategy["pool"])
+        if existing_node is not None and clean_tier == "auto":
+            if existing_node.tier == 2 and existing_node.chroot_path:
+                preserved_tier = 2
+                preserved_pool = existing_node.pool or "services"
+            elif existing_node.tier == 3 and strategy["platform"] in {"ubuntu-touch", "linux"}:
+                preserved_tier = 3
+                preserved_pool = existing_node.pool or "docker"
 
     staged_node = NodeConfig(
         id=allocated_id,
@@ -2888,7 +3288,11 @@ def run_onboard(
         adb=existing_node.adb if (existing_node and strategy["use_adb_peer_mesh"]) else None,
         usb_host=usb_host_val,
         wifi_host=wifi_host_val,
-        chroot_path=existing_node.chroot_path if existing_node else "",
+        chroot_path=(
+            eff_tier2_chroot_dir
+            if (is_direct_tier2 and is_dry_run)
+            else (existing_node.chroot_path if existing_node else "")
+        ),
         tls_fingerprint=existing_node.tls_fingerprint if existing_node else "",
         legacy_http=False,  # Strict invariant: NEVER downgrade to plain HTTP
         usb_serial=valid_pin_serial,
@@ -2977,7 +3381,7 @@ def run_onboard(
             "iface": pinned_iface,
         }
 
-        if strategy["use_magisk"] and target_serial:
+        if strategy["use_magisk"] and target_serial and not delegated_to_tier2:
             helpers = _get_android_helpers()
             magisk_script = helpers.render_magisk_usb_boot_script(
                 subnet_idx,
@@ -3018,6 +3422,8 @@ def run_onboard(
                     warnings.append(f"Ping to {phone_ip} did not succeed yet; verify USB tethering is ON.")
             else:
                 stage4["ping_ok"] = None
+        elif delegated_to_tier2:
+            stage4["magisk_delegated_to_tier2"] = True
     elif strategy["use_adb_peer_mesh"] and target_serial:
         # Unrooted Android: Zero-Root ADB Peer Mesh ONLY (NEVER Layer-3 ip addr replace!)
         existing_for_plan = [n for n in base_cfg.nodes if n.id != allocated_id or (existing_node and existing_node.adb is not None)]
@@ -3078,7 +3484,7 @@ def run_onboard(
         acc_res = dict(
             helpers.configure_acc_safely(
                 target_serial,
-                usb_ip=phone_ip if strategy["l3_rndis_allowed"] else "",
+                usb_ip=phone_ip if (strategy["l3_rndis_allowed"] and not delegated_to_tier2) else "",
                 cmd_runner=cmd_runner,
                 sleep_fn=sleep_fn,
                 dry_run=is_dry_run,
@@ -3112,13 +3518,169 @@ def run_onboard(
         }
 
     # ------------------------------------------------------------------
-    # Stage 6 — Optional Tier 2 Debian 13 ARM64 Chroot Upgrade
+    # Stage 6 — Tier 2 Debian 13 Direct Provisioning / Migration / Upgrade
     # ------------------------------------------------------------------
-    if strategy["install_tier2_chroot"] and has_root and target_serial:
+    t2_res: dict[str, Any] = {}
+    if delegated_to_tier2 and effective_has_root and target_serial:
+        # Ensure Master allowlist + strict TLS are persisted before tier2_debian builds worker scoped config
+        if not is_dry_run and cfg_path.exists():
+            pre_cfg = load_config(cfg_path)
+            pre_added = ensure_dual_plane_allowed_master_ips(
+                pre_cfg,
+                mode=clean_mode,
+                master_usb_ip=host_ip if strategy["l3_rndis_allowed"] else "",
+                master_lan_ip=clean_master_lan,
+            )
+            pre_dirty = bool(pre_added)
+            if clean_mode == "dual" and pre_cfg.transport.mode != "dual_plane":
+                pre_cfg.transport.mode = "dual_plane"
+                pre_dirty = True
+            if not pre_cfg.network.require_worker_tls:
+                pre_cfg.network.require_worker_tls = True
+                pre_dirty = True
+            if pre_dirty:
+                save_config(pre_cfg, cfg_path)
+
+        if is_direct_tier2:
+            _emit(f"[Stage 6] Provisioning Direct Tier 2 Debian 13 (zero Termux) for '{allocated_id}'...")
+            if tier2_mod is None or not callable(getattr(tier2_mod, "provision_tier2_debian", None)):
+                if is_dry_run:
+                    t2_res = {
+                        "ok": True,
+                        "verified": False,
+                        "dry_run": True,
+                        "node_id": allocated_id,
+                        "tier": staged_node.tier,
+                        "chroot_dir": eff_tier2_chroot_dir,
+                        "airgap_apt": effective_airgap_apt,
+                        "would_provision": True,
+                    }
+                else:
+                    t2_res = {
+                        "ok": False,
+                        "verified": False,
+                        "dry_run": False,
+                        "node_id": allocated_id,
+                        "tier": 1,
+                        "chroot_dir": eff_tier2_chroot_dir,
+                        "error": "phonecluster.tier2_debian.provision_tier2_debian is unavailable",
+                    }
+            else:
+                try:
+                    t2_res = dict(
+                        _call_tier2_fn(
+                            tier2_mod.provision_tier2_debian,
+                            target_serial,
+                            allocated_id,
+                            cfg_path,
+                            slot_idx=subnet_idx,
+                            prefix=eff_prefix,
+                            wifi_host=eff_wifi_host if clean_mode in {"dual", "wifi"} else "",
+                            dual_plane=(clean_mode == "dual"),
+                            usb_vendor_id=valid_vid,
+                            usb_iface=pinned_iface if strategy["l3_rndis_allowed"] else "",
+                            ssh_pubkey=pub_key,
+                            chroot_dir=eff_tier2_chroot_dir,
+                            rootfs_cache=clean_rootfs_cache,
+                            rebuild_rootfs=bool(opts.rebuild_rootfs),
+                            airgap_apt=effective_airgap_apt,
+                            repo_root=repo,
+                            home_dir=hp,
+                            dry_run=is_dry_run,
+                            cmd_runner=cmd_runner,
+                            which_fn=which_fn,
+                            sleep_fn=sleep_fn,
+                            nft_persist_path=opts.nft_persist_path,
+                        )
+                        or {}
+                    )
+                except FileNotFoundError:
+                    if not is_dry_run or cfg_path.exists():
+                        raise
+                    t2_res = {
+                        "ok": True,
+                        "verified": False,
+                        "dry_run": True,
+                        "node_id": allocated_id,
+                        "tier": staged_node.tier,
+                        "chroot_dir": eff_tier2_chroot_dir,
+                        "airgap_apt": effective_airgap_apt,
+                        "would_provision": True,
+                    }
+
+            t2_verified = _is_tier2_result_verified(t2_res)
+            if t2_verified:
+                staged_node.tier = 2
+                staged_node.pool = "services"
+                staged_node.ssh_user = eff_ssh_user or "root"
+                staged_node.ssh_port = eff_ssh_port or 22
+                staged_node.chroot_path = str(t2_res.get("chroot_dir") or eff_tier2_chroot_dir)
+                if "debian-chroot" not in staged_node.tags:
+                    staged_node.tags.append("debian-chroot")
+                if t2_res.get("tls_fingerprint"):
+                    staged_node.tls_fingerprint = str(t2_res["tls_fingerprint"])
+                _upsert_staged_node(staged_cfg, staged_node)
+            elif not is_dry_run:
+                staged_node.tier = 1
+                warnings.append(
+                    f"Direct Tier 2 Debian 13 provisioning was not verified live "
+                    f"({t2_res.get('error') or t2_res.get('detail') or 'verification failed'}); "
+                    "refusing tier=2 promotion."
+                )
+        else:
+            # Termux-to-Debian migration via phonecluster.tier2_debian.migrate_termux_to_debian
+            _emit(f"[Stage 6] Migrating '{allocated_id}' from Termux to Tier 2 Debian 13...")
+            t2_res = dict(
+                _call_tier2_fn(
+                    tier2_mod.migrate_termux_to_debian,
+                    target_serial,
+                    allocated_id,
+                    cfg_path,
+                    slot_idx=subnet_idx,
+                    prefix=eff_prefix,
+                    dual_plane=(clean_mode == "dual"),
+                    ssh_pubkey=pub_key,
+                    chroot_dir=eff_tier2_chroot_dir,
+                    rootfs_cache=clean_rootfs_cache,
+                    rebuild_rootfs=bool(opts.rebuild_rootfs),
+                    airgap_apt=effective_airgap_apt,
+                    uninstall_termux=bool(opts.uninstall_termux),
+                    home_dir=hp,
+                    dry_run=is_dry_run,
+                    cmd_runner=cmd_runner,
+                    which_fn=which_fn,
+                    sleep_fn=sleep_fn,
+                    nft_persist_path=opts.nft_persist_path,
+                )
+                or {}
+            )
+            # Strict invariant: promote node.tier = 2 ONLY when verified!
+            t2_verified = _is_tier2_result_verified(t2_res)
+            if t2_verified:
+                staged_node.tier = 2
+                staged_node.pool = "services"
+                staged_node.chroot_path = str(t2_res.get("chroot_dir") or eff_tier2_chroot_dir)
+                staged_node.ssh_user = explicit_ssh_user or "root"
+                staged_node.ssh_port = int(opts.ssh_port) if opts.ssh_port else 22
+                staged_node.tags = [t for t in staged_node.tags if t != "termux"]
+                if "debian-chroot" not in staged_node.tags:
+                    staged_node.tags.append("debian-chroot")
+                if t2_res.get("tls_fingerprint"):
+                    staged_node.tls_fingerprint = str(t2_res["tls_fingerprint"])
+                _upsert_staged_node(staged_cfg, staged_node)
+            elif not is_dry_run:
+                staged_node.tier = 1
+                warnings.append(
+                    f"Tier 2 Debian 13 migration was not verified live "
+                    f"({t2_res.get('error') or t2_res.get('detail') or 'verification failed'}); "
+                    "keeping node.tier = 1 (termux)."
+                )
+        stages["stage6_tier2_chroot"] = t2_res
+    elif strategy["install_tier2_chroot"] and effective_has_root and target_serial:
         _emit(f"[Stage 6] Upgrading '{allocated_id}' to Tier 2 Debian 13 ARM64 chroot...")
         t2_res = _run_tier2_debian_upgrade(
             target_serial,
-            chroot_path=clean_chroot,
+            chroot_path=legacy_chroot,
             repo_root=repo,
             cmd_runner=cmd_runner,
             dry_run=is_dry_run,
@@ -3127,7 +3689,7 @@ def run_onboard(
         if t2_res.get("verified") is True:
             staged_node.tier = 2
             staged_node.pool = "services"
-            staged_node.chroot_path = clean_chroot
+            staged_node.chroot_path = legacy_chroot
             if "debian-chroot" not in staged_node.tags:
                 staged_node.tags.append("debian-chroot")
             _upsert_staged_node(staged_cfg, staged_node)
@@ -3180,25 +3742,134 @@ def run_onboard(
         )
 
     if not is_dry_run:
-        save_config(staged_cfg, cfg_path)
-        stage7["config_saved"] = True
+        if delegated_to_tier2:
+            t2_verified_live = _is_tier2_result_verified(t2_res)
+            # Reload cluster.json written by tier2_debian so we preserve its auth_token and pinned tls_fingerprint
+            disk_cfg = load_config(cfg_path)
+            disk_node: Optional[NodeConfig] = None
+            for cand in disk_cfg.nodes:
+                if cand.id == allocated_id:
+                    disk_node = cand
+                    break
+            if disk_node is not None:
+                if disk_node.auth_token:
+                    secrets_to_redact.append(disk_node.auth_token)
+                if not disk_node.usb_serial and staged_node.usb_serial:
+                    disk_node.usb_serial = staged_node.usb_serial
+                if not disk_node.usb_vendor_id and staged_node.usb_vendor_id:
+                    disk_node.usb_vendor_id = staged_node.usb_vendor_id
+                if not disk_node.usb_iface and staged_node.usb_iface:
+                    disk_node.usb_iface = staged_node.usb_iface
+                if not disk_node.usb_host and staged_node.usb_host:
+                    disk_node.usb_host = staged_node.usb_host
+                if not disk_node.wifi_host and staged_node.wifi_host:
+                    disk_node.wifi_host = staged_node.wifi_host
+                if not disk_node.tls_fingerprint and staged_node.tls_fingerprint:
+                    disk_node.tls_fingerprint = staged_node.tls_fingerprint
+                if t2_verified_live:
+                    disk_node.tier = 2
+                    if not disk_node.pool or disk_node.pool in {"auto", "compute"}:
+                        disk_node.pool = "services"
+                    disk_node.chroot_path = disk_node.chroot_path or staged_node.chroot_path or eff_tier2_chroot_dir
+                    if is_direct_tier2 or use_tier2_migration:
+                        if not disk_node.ssh_user:
+                            disk_node.ssh_user = staged_node.ssh_user or "root"
+                        if not disk_node.ssh_port or (use_tier2_migration and disk_node.ssh_port == DEFAULT_SSH_PORT and not opts.ssh_port):
+                            disk_node.ssh_port = staged_node.ssh_port or 22
+                        if use_tier2_migration and not explicit_ssh_user and existing_node is not None and disk_node.ssh_user == existing_node.ssh_user:
+                            disk_node.ssh_user = "root"
+                        elif use_tier2_migration and explicit_ssh_user:
+                            disk_node.ssh_user = explicit_ssh_user
+                    if use_tier2_migration:
+                        disk_node.tags = [t for t in disk_node.tags if t != "termux"]
+                    if "debian-chroot" not in disk_node.tags:
+                        disk_node.tags.append("debian-chroot")
+                else:
+                    disk_node.tier = 1
+                    if use_tier2_migration and existing_node is not None:
+                        disk_node.pool = existing_node.pool or "compute"
+                        disk_node.ssh_user = existing_node.ssh_user
+                        disk_node.ssh_port = existing_node.ssh_port
+                        disk_node.chroot_path = existing_node.chroot_path
+                        disk_node.tags = list(existing_node.tags)
+                disk_node.legacy_http = False
+                disk_cfg.network.require_worker_tls = True
+                more_ips = ensure_dual_plane_allowed_master_ips(
+                    disk_cfg,
+                    mode=clean_mode,
+                    master_usb_ip=host_ip if strategy["l3_rndis_allowed"] else "",
+                    master_lan_ip=clean_master_lan,
+                )
+                if clean_mode == "dual":
+                    disk_cfg.transport.mode = "dual_plane"
+                save_config(disk_cfg, cfg_path)
+                stage7["added_allowed_master_ips"] = list(dict.fromkeys(added_master_ips + more_ips))
+                stage7["allowed_master_ips"] = list(disk_cfg.network.allowed_master_ips)
+            else:
+                _upsert_staged_node(disk_cfg, staged_node)
+                more_ips = ensure_dual_plane_allowed_master_ips(
+                    disk_cfg,
+                    mode=clean_mode,
+                    master_usb_ip=host_ip if strategy["l3_rndis_allowed"] else "",
+                    master_lan_ip=clean_master_lan,
+                )
+                if clean_mode == "dual":
+                    disk_cfg.transport.mode = "dual_plane"
+                disk_cfg.network.require_worker_tls = True
+                save_config(disk_cfg, cfg_path)
+                stage7["added_allowed_master_ips"] = list(dict.fromkeys(added_master_ips + more_ips))
+                stage7["allowed_master_ips"] = list(disk_cfg.network.allowed_master_ips)
 
-        # Run pc sync (code + scoped config + SSH TLS certificate pinning)
-        sync_script = repo / "scripts" / "03_sync_cluster.sh"
-        sync_argv = ["bash", str(sync_script), "--config", str(cfg_path), "--node-id", allocated_id]
-        sync_env = {**os.environ, "PHONECLUSTER_MODULE_ROOT": str(repo)}
-        sync_proc = _run_cmd(sync_argv, cmd_runner=cmd_runner, timeout=180.0, env=sync_env)
-        stage7["sync"] = {
-            "ok": sync_proc.returncode == 0,
-            "returncode": sync_proc.returncode,
-            "detail": (sync_proc.stderr or sync_proc.stdout or "").strip()[:300],
-        }
-        if sync_proc.returncode != 0:
-            warnings.append(f"pc sync returned rc={sync_proc.returncode}: {stage7['sync']['detail']}")
+            stage7["config_saved"] = True
+            live_cfg = load_config(cfg_path)
+            live_node = live_cfg.get_node(allocated_id)
 
-        # Reload config after sync so pinned tls_fingerprint is reflected and re-enforce strict TLS
-        live_cfg = load_config(cfg_path)
-        live_node = live_cfg.get_node(allocated_id)
+            # For fresh Direct Tier 2 Debian nodes whose TLS certificate is not yet pinned,
+            # run `03_sync_cluster.sh` over native Debian SSH (root@:22) to pin tls_fingerprint.
+            if bool(t2_res.get("ok")) and t2_verified_live and not live_node.tls_fingerprint:
+                sync_script = repo / "scripts" / "03_sync_cluster.sh"
+                sync_argv = ["bash", str(sync_script), "--config", str(cfg_path), "--node-id", allocated_id]
+                sync_env = {**os.environ, "PHONECLUSTER_MODULE_ROOT": str(repo)}
+                sync_proc = _run_cmd(sync_argv, cmd_runner=cmd_runner, timeout=180.0, env=sync_env)
+                stage7["sync"] = {
+                    "ok": sync_proc.returncode == 0,
+                    "returncode": sync_proc.returncode,
+                    "delegated_to": "tier2_debian+sync_tls_pin",
+                    "detail": (sync_proc.stderr or sync_proc.stdout or "").strip()[:300],
+                }
+                if sync_proc.returncode != 0:
+                    warnings.append(f"pc sync (TLS pin) returned rc={sync_proc.returncode}: {stage7['sync']['detail']}")
+                live_cfg = load_config(cfg_path)
+                live_node = live_cfg.get_node(allocated_id)
+            else:
+                stage7["sync"] = {
+                    "ok": bool(t2_res.get("ok")),
+                    "delegated_to": "tier2_debian",
+                    "detail": str(t2_res.get("detail") or t2_res.get("error") or ""),
+                }
+            staged_node = live_node
+            stage7["tier"] = live_node.tier
+        else:
+            save_config(staged_cfg, cfg_path)
+            stage7["config_saved"] = True
+
+            # Run pc sync (code + scoped config + SSH TLS certificate pinning)
+            sync_script = repo / "scripts" / "03_sync_cluster.sh"
+            sync_argv = ["bash", str(sync_script), "--config", str(cfg_path), "--node-id", allocated_id]
+            sync_env = {**os.environ, "PHONECLUSTER_MODULE_ROOT": str(repo)}
+            sync_proc = _run_cmd(sync_argv, cmd_runner=cmd_runner, timeout=180.0, env=sync_env)
+            stage7["sync"] = {
+                "ok": sync_proc.returncode == 0,
+                "returncode": sync_proc.returncode,
+                "detail": (sync_proc.stderr or sync_proc.stdout or "").strip()[:300],
+            }
+            if sync_proc.returncode != 0:
+                warnings.append(f"pc sync returned rc={sync_proc.returncode}: {stage7['sync']['detail']}")
+
+            # Reload config after sync so pinned tls_fingerprint is reflected and re-enforce strict TLS
+            live_cfg = load_config(cfg_path)
+            live_node = live_cfg.get_node(allocated_id)
+
         if live_node.legacy_http or not live_cfg.network.require_worker_tls:
             live_node.legacy_http = False
             live_cfg.network.require_worker_tls = True
@@ -3253,11 +3924,19 @@ def run_onboard(
                 )
             else:
                 failure_reasons.append("Stage 4 transport/Magisk setup failed")
+        t2_ok = True
+        if delegated_to_tier2:
+            t2_ok = bool(t2_res.get("ok")) and _is_tier2_result_verified(t2_res)
+            if not t2_ok:
+                op_label = "migration" if use_tier2_migration else "provisioning"
+                failure_reasons.append(
+                    f"Tier 2 Debian 13 {op_label} failed ({t2_res.get('error') or t2_res.get('detail') or 'verification failed'})"
+                )
         sync_ok = bool((stage7.get("sync") or {}).get("ok"))
         tls_ok = bool(stage7.get("tls_pinned"))
         smoke_ok = bool((stage7.get("smoke_test") or {}).get("ok"))
         reboot_ok = True if not opts.verify_reboot else bool((stage7.get("verify_reboot") or {}).get("ok"))
-        if not sync_ok:
+        if not sync_ok and not delegated_to_tier2:
             failure_reasons.append(f"pc sync failed (rc={(stage7.get('sync') or {}).get('returncode')})")
         if not tls_ok:
             failure_reasons.append("worker TLS certificate was not pinned")
@@ -3266,9 +3945,9 @@ def run_onboard(
         if opts.verify_reboot and not reboot_ok:
             failure_reasons.append("automated reboot verification (--verify-reboot) failed")
         stage7["ok"] = bool(sync_ok and tls_ok and smoke_ok and reboot_ok)
-        overall_ok = bool(stage4.get("ok", True) and stage7["ok"])
+        overall_ok = bool(stage4.get("ok", True) and t2_ok and stage7["ok"])
     else:
-        overall_ok = True
+        overall_ok = bool(t2_res.get("ok", True)) if delegated_to_tier2 else True
 
     stages["stage7_registration_verify"] = stage7
 
@@ -3278,6 +3957,9 @@ def run_onboard(
         "repair": bool(repair_target),
         "upgrade_tier2": bool(upgrade_target),
         "mode": clean_mode,
+        "setup_mode": str(strategy.get("setup_mode") or clean_setup_mode),
+        "direct_tier2_debian": is_direct_tier2,
+        "airgap_apt": effective_airgap_apt,
         "node_id": allocated_id,
         "tier": staged_node.tier,
         "transport_mode": strategy["transport_mode"],
@@ -3292,6 +3974,7 @@ def run_onboard(
             "ssh_user": staged_node.ssh_user,
             "tier": staged_node.tier,
             "pool": staged_node.pool,
+            "chroot_path": staged_node.chroot_path,
             "usb_serial": staged_node.usb_serial,
             "usb_vendor_id": staged_node.usb_vendor_id,
             "usb_iface": staged_node.usb_iface,

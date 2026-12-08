@@ -8294,14 +8294,26 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 self.pairing_manager.config = fresh_cfg
             self.gateway_manager.config = fresh_cfg
         try:
+            gw_ok, gw_msg = self.gateway_manager.sync_with_config()
+            with self.controller.config_lock:
+                if fresh_cfg.gateway.enabled:
+                    self.controller.gateway_port_override = self.gateway_manager.bound_port if gw_ok else -1
+                else:
+                    self.controller.gateway_port_override = None
+            if not gw_ok and fresh_cfg.gateway.enabled:
+                LOG.warning("Auto-reload failed syncing Network Guard gateway: %s", gw_msg)
+        except Exception as exc:
+            LOG.warning("Auto-reload error syncing Network Guard gateway: %s", exc)
+        try:
             self.controller.transport.sync_nodes()
         except Exception:
             pass
         self.invalidate_live()
         LOG.info(
-            "Auto-reloaded updated config from %s (%d node(s))",
+            "Auto-reloaded updated config from %s (%d node(s), gateway=%s)",
             self.config_path,
             len(fresh_cfg.nodes),
+            "on" if fresh_cfg.gateway.enabled else "off",
         )
 
     def maybe_reload_config(self) -> bool:
@@ -11132,6 +11144,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if not self._save_config_or_rollback(_rb_gw_preset):
                     return
                 updated_domains = list(ctrl.config.gateway.allowed_domains)
+            if self.server._config_reloader is not None:
+                try:
+                    self.server._config_reloader.sync_signature()
+                except Exception:
+                    pass
             self._send_json(
                 HTTPStatus.OK,
                 {"preset": preset_key, "action": act, "allowed_domains": updated_domains},

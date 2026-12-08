@@ -632,6 +632,23 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                                 f"Enabled & listening (mode={cfg.gateway.mode}, port={gw_port}, SSRF guard=ON)",
                             )
                         )
+                # Verify Debian APT domains are allowlisted when air-gapped USB Tier 2 nodes exist
+                usb_t2_nodes = [
+                    n.id for n in cfg.nodes
+                    if n.role != "master" and n.tier == 2 and (bool(n.usb_host) or "usb-mode:rndis" in (n.tags or []) or "usb-hub" in (n.tags or []))
+                ]
+                if usb_t2_nodes and cfg.gateway.mode == "allowlist":
+                    allowed_low = {str(d).strip().lower() for d in (cfg.gateway.allowed_domains or [])}
+                    missing_apt = [d for d in ("deb.debian.org", "security.debian.org") if d not in allowed_low]
+                    if missing_apt:
+                        checks.append(
+                            CheckResult(
+                                "USB Tier 2 APT Proxy Allowlist",
+                                "warn",
+                                f"USB Tier 2 node(s) ({', '.join(usb_t2_nodes)}) are configured, but Network Guard allowlist is missing: {', '.join(missing_apt)}",
+                                "Run `pc gateway preset debian_apt` so air-gapped Tier 2 Debian nodes can run `apt update` via Master :8888.",
+                            )
+                        )
             else:
                 checks.append(
                     CheckResult(
