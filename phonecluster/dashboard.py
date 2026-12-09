@@ -9103,15 +9103,22 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self._conn_sem.release()
 
     def server_close(self) -> None:
+        # Also runs when binding the port fails inside __init__, before these helpers exist.
         try:
-            self._shutdown_event.set()
-            self.ingress_manager.stop_all()
-            self.controller.transport.stop_background_prober()
-            self.controller.alerts.stop()
-            self.stop_usb_watchdog()
-            self.usb_freeze_watchdog.stop()
-            self.pairing_manager.close_session()
-            self.gateway_manager.stop()
+            if hasattr(self, "_shutdown_event"):
+                self._shutdown_event.set()
+            if hasattr(self, "ingress_manager"):
+                self.ingress_manager.stop_all()
+            if hasattr(self, "_usb_watchdog_lock"):
+                self.controller.transport.stop_background_prober()
+                self.controller.alerts.stop()
+                self.stop_usb_watchdog()
+            if hasattr(self, "usb_freeze_watchdog"):
+                self.usb_freeze_watchdog.stop()
+            if hasattr(self, "pairing_manager"):
+                self.pairing_manager.close_session()
+            if hasattr(self, "gateway_manager"):
+                self.gateway_manager.stop()
         finally:
             super().server_close()
 
