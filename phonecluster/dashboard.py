@@ -313,10 +313,16 @@ DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en" data-theme="dark" data-scale="normal">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
 <meta name="theme-color" content="#0f1012" />
 <link rel="manifest" href="/pwa/manifest.json" />
 <link rel="icon" type="image/svg+xml" href="/pwa/icon.svg" />
+<link rel="icon" type="image/png" sizes="192x192" href="/pwa/icon-192.png" />
+<link rel="apple-touch-icon" href="/pwa/apple-touch-icon.png" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="PhoneCluster" />
 <link rel="stylesheet" href="/pwa/mobile.css" />
 <title>PhoneCluster</title>
 <style>
@@ -333,6 +339,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     --fg: #ebe8e4;
     --muted: #9d9893;
     --accent: #e2574c;
+    --accent-fill: #c94236;
     --accent-2: #b6a8ff;
     --accent-fg: #ffffff;
     --ok: #50e08f;
@@ -370,16 +377,17 @@ DASHBOARD_HTML = r"""<!doctype html>
     --border-hi: #c2b6aa;
     --fg: #22201d;
     --muted: #6e665e;
-    --accent: #c0392b;
+    --accent: #b5352a;
+    --accent-fill: #b5352a;
     --accent-2: #6c5ce7;
     --accent-fg: #ffffff;
-    --ok: #1f9d55;
+    --ok: #136b35;
     --ok-bg: #e2f5ea;
-    --warn: #b7791f;
+    --warn: #8f5d12;
     --warn-bg: #fbf0d9;
-    --bad: #c53030;
+    --bad: #b42a2a;
     --bad-bg: #fbe3e3;
-    --focus: #c0392b;
+    --focus: #b5352a;
     --term-bg: #1d1b19;
     --term-input-bg: #2a2724;
     --term-fg: #f1ede8;
@@ -408,6 +416,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     --fg: #ffffff;
     --muted: #e5e5e5;
     --accent: #ffea00;
+    --accent-fill: #ffea00;
     --accent-2: #00ffff;
     --accent-fg: #000000;
     --ok: #00ff66;
@@ -443,7 +452,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
   .skip-link {
     position: absolute; left: -9999px; top: 8px;
-    background: var(--accent); color: var(--accent-fg);
+    background: var(--accent-fill, var(--accent)); color: var(--accent-fg);
     padding: 8px 14px; border-radius: 6px; font-weight: 700; z-index: 1000;
   }
   .skip-link:focus { left: 12px; }
@@ -481,7 +490,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   button:hover { border-color: var(--border-hi); }
   button:active { transform: translateY(1px); }
   button:disabled { opacity: 0.48; cursor: not-allowed; transform: none; }
-  button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  button.primary { background: var(--accent-fill, var(--accent)); color: var(--accent-fg); border-color: var(--accent-fill, var(--accent)); }
   button.danger { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
   button.ghost { background: transparent; }
   button.small { padding: 5px 9px; font-size: 0.83rem; }
@@ -815,6 +824,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem;
   }
   .term-input-bar input:focus { outline: none; }
+  .term-input-bar input { min-width: 0; }
 
   .wl-summary-box {
     margin-top: 8px; padding: 10px 12px; border-radius: 10px;
@@ -854,7 +864,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .wrap { max-width: 1200px; padding: 20px 18px 40px; }
   header.topbar { background: transparent; border: none; box-shadow: none; padding: 4px 2px 10px; margin-bottom: 6px; }
   .brand h1 { font-size: 1.2rem; }
-  .logo-badge { width: 36px; height: 36px; border-radius: 10px; background: var(--accent); }
+  .logo-badge { width: 36px; height: 36px; border-radius: 10px; background: var(--accent-fill, var(--accent)); }
   .card, .kpi-card, .node-card { box-shadow: var(--shadow); border-radius: var(--radius); }
   .card { padding: 18px; margin-bottom: 16px; }
   .card h2 { font-size: 1.08rem; letter-spacing: -0.01em; }
@@ -869,7 +879,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   nav.tabs .tabs-primary button[role="tab"]:hover { color: var(--fg); background: var(--surface-2); }
   nav.tabs button[role="tab"][aria-selected="true"],
   nav.tabs .tabs-primary button[role="tab"][aria-selected="true"] {
-    background: var(--accent); color: var(--accent-fg); border-color: var(--accent);
+    background: var(--accent-fill, var(--accent)); color: var(--accent-fg); border-color: var(--accent-fill, var(--accent));
   }
   .adv-toggle { border: none; font-weight: 600; }
   .adv-toggle:hover { color: var(--fg); background: var(--surface); }
@@ -1001,6 +1011,47 @@ DASHBOARD_HTML = r"""<!doctype html>
     .term-screen { height: 320px; }
     .pool-chip { min-width: 145px; }
   }
+  /* review pass: phone layout, tap targets, empty states */
+  #btn-shortcuts { min-width: 40px; }
+  button.small[aria-label^="Move step"], button.small[aria-label="Remove step"] { min-width: 40px; }
+  .place-list { list-style: none; padding-left: 0; }
+  .place-list li { margin: 2px 0; }
+  .place-list .place-ok::first-letter { color: var(--ok); }
+  .place-list .place-bad { color: var(--bad); }
+  .place-list details { color: var(--muted); margin: 2px 0 4px 18px; }
+  .place-list summary { cursor: pointer; font-size: 0.82rem; }
+  .place-warn { margin: 10px 0; }
+  .offline-why { margin: 6px 0 0; color: var(--fg); }
+  .offline-why strong { color: var(--bad); }
+  @media (max-width: 640px) {
+    .svc-table, .svc-table tbody { display: block; }
+    .svc-table thead { display: none; }
+    .svc-table tr { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+    .svc-table td { display: block; border: none; padding: 0; min-width: 0; }
+    .svc-table td:first-child, .svc-table td.svc-actions { grid-column: 1 / -1; }
+    .svc-table td[data-label]::before { content: attr(data-label); display: block; font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .svc-table td.svc-actions { white-space: normal !important; display: flex; flex-wrap: wrap; gap: 6px; }
+  }
+  details.node-more > summary { padding: 8px 0; }
+  #panel-network .pill { white-space: normal; max-width: 100%; }
+  #app-logs-viewer:empty { display: none; }
+  #app-logs-box:has(#app-logs-viewer:empty) #btn-copy-app-logs { display: none; }
+  #app-logs-box:has(#app-logs-viewer:empty):has(#app-logins-list:empty) .row .row { display: none; }
+  #app-logins-list .login-box { border-top: none; margin-top: 0; }
+  .login-row code { overflow-wrap: anywhere; max-width: 100%; }
+  #app-logs-box:has(#app-logs-viewer:empty):has(#app-logins-list:empty) #app-logs-title { font-weight: 500; color: var(--muted); }
+  #battery-banner { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }
+  #battery-banner.hidden { display: none; }
+  #battery-banner > div:first-child { flex: 1 1 260px; }
+  #battery-banner .row { margin: 0; flex-wrap: nowrap; }
+  @media (max-width: 640px) {
+    .kpi-top { flex-wrap: wrap; gap: 4px 6px; }
+    .kpi-top .pill { max-width: 100%; font-size: 0.72rem; }
+    .stat-val { font-size: 1.1rem; overflow-wrap: anywhere; }
+    header.topbar .controls { gap: 6px; }
+    .term-prompt-label { display: none; }
+    #battery-banner { font-size: 0.86rem; padding: 10px 12px; }
+  }
   @media (pointer: coarse) {
     button, input, select { min-height: 40px; }
     button.small { min-height: 36px; padding: 6px 11px; }
@@ -1080,7 +1131,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   </section>
 
   <div id="battery-banner" class="banner warn hidden" role="status" aria-live="polite">
-    <div><strong>24/7 Battery Safety Alert:</strong> <span id="battery-banner-text"></span></div>
+    <div><strong>Battery care:</strong> <span id="battery-banner-text"></span></div>
+    <div class="row"><button class="small" onclick="openBatterySettings()">How to fix</button><button class="small ghost" onclick="dismissBatteryBanner()">Hide</button></div>
   </div>
 
   <div id="config-conflict-banner" class="banner warn hidden" role="status" aria-live="polite">
@@ -1091,11 +1143,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   <nav class="tabs" aria-label="Dashboard sections">
     <div class="tabs-main">
       <div class="tabs-primary" role="tablist" aria-label="Main sections">
-        <button role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" onclick="selectTab('overview')">Health</button>
-        <button role="tab" id="tab-apps" aria-selected="false" tabindex="-1" aria-controls="panel-apps" onclick="selectTab('apps')">Apps</button>
-        <button role="tab" id="tab-deploy" aria-selected="false" tabindex="-1" aria-controls="panel-deploy" onclick="selectTab('deploy')">Deploy</button>
-        <button role="tab" id="tab-logs" aria-selected="false" tabindex="-1" aria-controls="panel-logs" onclick="selectTab('logs')">Logs &amp; logins</button>
-        <button role="tab" id="tab-settings" aria-selected="false" tabindex="-1" aria-controls="panel-settings" onclick="selectTab('settings')">Settings</button>
+        <button role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" onclick="selectTab('overview', { fromUser: true })">Health</button>
+        <button role="tab" id="tab-apps" aria-selected="false" tabindex="-1" aria-controls="panel-apps" onclick="selectTab('apps', { fromUser: true })">Apps</button>
+        <button role="tab" id="tab-deploy" aria-selected="false" tabindex="-1" aria-controls="panel-deploy" onclick="selectTab('deploy', { fromUser: true })">Deploy</button>
+        <button role="tab" id="tab-logs" aria-selected="false" tabindex="-1" aria-controls="panel-logs" onclick="selectTab('logs', { fromUser: true })">Logs &amp; logins</button>
+        <button role="tab" id="tab-settings" aria-selected="false" tabindex="-1" aria-controls="panel-settings" onclick="selectTab('settings', { fromUser: true })">Settings</button>
       </div>
       <button id="btn-advanced-toggle" class="adv-toggle" aria-expanded="false" aria-controls="tabs-advanced" onclick="toggleAdvancedTabs()">Advanced tools ▾</button>
     </div>
@@ -1364,10 +1416,11 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div class="row" style="justify-content:space-between; margin-bottom:4px;">
           <strong id="app-logs-title">Pick an app above</strong>
           <div class="row" style="margin:0;">
-            <button class="small" onclick="copyEl('app-logs-viewer')">Copy Logs</button>
+            <button id="btn-copy-app-logs" class="small" onclick="copyEl('app-logs-viewer')">Copy</button>
             <button class="small ghost" onclick="closeAppLogs()">Close</button>
           </div>
         </div>
+        <div id="app-logins-list"></div>
         <pre id="app-logs-viewer" class="code" style="max-height:280px;"></pre>
       </div>
       </div>
@@ -3256,6 +3309,19 @@ async function setDashboardLogin(enable) {
   await loadLoginStatus();  // after the busy helper restores the buttons, so ON/OFF disables the right one
 }
 
+function openBatterySettings() {
+  selectTab('settings', { fromUser: true });
+  const h = [...document.querySelectorAll('#panel-settings h2')].find(e => /battery/i.test(e.textContent));
+  if (h) h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function dismissBatteryBanner() {
+  const banner = document.getElementById('battery-banner');
+  if (!banner) return;
+  try { sessionStorage.setItem('pc_bat_dismissed', banner.dataset.key || ''); } catch (_e) { /* private mode */ }
+  banner.classList.add('hidden');
+}
+
 function toggleAdvancedTabs(force) {
   const box = document.getElementById('tabs-advanced');
   const btn = document.getElementById('btn-advanced-toggle');
@@ -3713,7 +3779,7 @@ function initPreferences() {
   updateMapJobCount();
 }
 
-function selectTab(name) {
+function selectTab(name, opts) {
   const tabs = MAIN_TABS.concat(ADVANCED_TABS);
   if (!tabs.includes(name)) name = 'overview';
   for (const t of tabs) {
@@ -3727,6 +3793,7 @@ function selectTab(name) {
     if (panel) panel.classList.toggle('active', active);
   }
   if (ADVANCED_TABS.includes(name)) toggleAdvancedTabs(true);
+  else if (opts && opts.fromUser) toggleAdvancedTabs(false);
   try { sessionStorage.setItem('pc_tab', name); } catch (_e) { /* private mode */ }
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
@@ -3777,6 +3844,16 @@ document.querySelector('nav.tabs').addEventListener('keydown', e => {
   next.focus();
   next.click();
 });
+
+function friendlyNodeError(raw) {
+  const s = String(raw || '').toLowerCase();
+  if (!s || s.includes('refused')) return 'The PhoneCluster worker is not running there, or the phone is off.';
+  if (s.includes('timed out') || s.includes('timeout')) return 'It did not answer in time. It may be asleep, off Wi-Fi, or overloaded.';
+  if (s.includes('no route') || s.includes('unreachable') || s.includes('name or service') || s.includes('nodename')) return 'It is not on the network right now (check its Wi-Fi or address).';
+  if (s.includes('401') || s.includes('403') || s.includes('token')) return 'It refused the Master\'s token. Run pc sync for this phone.';
+  if (s.includes('ssl') || s.includes('certificate') || s.includes('tls')) return 'Its TLS certificate does not match the pinned one.';
+  return 'The connection failed.';
+}
 
 function metricBar(label, valueText, pct, tone) {
   const numPct = Number(pct);
@@ -3961,8 +4038,9 @@ async function refreshLive(opts) {
 
     const memTot = Number(d.mem_total_mb || 0);
     const memAvail = Number(d.mem_available_mb || 0);
-    const usedGb = (Math.max(0, memTot - memAvail) / 1024).toFixed(2);
-    const totGb = (Math.max(0, memTot) / 1024).toFixed(2);
+    const gbFmt = mb => { const g = Math.max(0, mb) / 1024; return g >= 100 ? g.toFixed(0) : g.toFixed(1); };
+    const usedGb = gbFmt(memTot - memAvail);
+    const totGb = gbFmt(memTot);
     document.getElementById('k-ram').textContent = usedGb + ' / ' + totGb + ' GB';
     const clusterRamNum = Number(d.cluster_ram_pct ?? 0);
     document.getElementById('k-ram-pct').textContent = (Number.isFinite(clusterRamNum) ? clusterRamNum : 0).toFixed(0) + '%';
@@ -4115,14 +4193,19 @@ async function refreshLive(opts) {
     for (const n of nodesArr) {
       const h = n.health || {};
       if (n.online && h.has_battery !== false && h.battery_pct != null && h.battery_pct >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL')) {
-        batWarnings.push(n.id + ' is at ' + h.battery_pct + '% (' + h.battery_status + ')');
+        batWarnings.push({ id: n.id, pct: h.battery_pct });
       }
     }
 
     const banner = document.getElementById('battery-banner');
-    if (batWarnings.length) {
-      document.getElementById('battery-banner-text').textContent = batWarnings.join('; ')
-        + '. Avoid leaving Li-Po batteries pinned at 100% 24/7 (configure a smart-plug webhook in Settings → Heat & battery safety, or use rooted ACC).';
+    const batKey = batWarnings.map(w => w.id).sort().join(',');
+    let batDismissed = '';
+    try { batDismissed = sessionStorage.getItem('pc_bat_dismissed') || ''; } catch (_e) { /* private mode */ }
+    if (batWarnings.length && batKey !== batDismissed) {
+      const who = batWarnings.map(w => w.id + ' ' + w.pct + '%').join(', ');
+      document.getElementById('battery-banner-text').textContent = (batWarnings.length === 1 ? '1 phone is' : batWarnings.length + ' phones are')
+        + ' charging above ' + batHigh + '% (' + who + '). Keeping Li-Po batteries full all the time wears them out; a smart plug or a charge limit helps.';
+      banner.dataset.key = batKey;
       banner.classList.remove('hidden');
     } else {
       banner.classList.add('hidden');
@@ -4287,8 +4370,9 @@ function renderNodesGrid(live) {
           + '<p class="hint mono" style="font-size:0.78rem; margin-top:4px;">Pin it: <code>' + esc('pc sync --node-id ' + n.id) + '</code>, then Reload Config from Disk; or click TLS and type the fingerprint from <code>pc tls show</code> on the phone.</p>';
       } else if (!n.online) {
         const fixCmd = isUsbNode ? ('pc usb-hub verify && pc sync --node-id ' + n.id) : ('pc sync --node-id ' + n.id);
-        bodyHtml = '<p class="hint">Unreachable: ' + esc(n.error || 'connection refused') + '</p>'
-          + '<p class="hint mono" style="font-size:0.78rem; margin-top:4px;">Tip: start worker via <code>' + esc(fixCmd) + '</code></p>';
+        bodyHtml = '<p class="offline-why"><strong>Can\'t reach this phone.</strong> ' + esc(friendlyNodeError(n.error)) + '</p>'
+          + '<p class="hint" style="font-size:0.8rem; margin-top:4px;">To start its worker again, run on the Master: <code class="mono">' + esc(fixCmd) + '</code></p>'
+          + (n.error ? '<details class="node-more"><summary>Technical details</summary><pre class="code" style="white-space:pre-wrap;">' + esc(n.error) + '</pre></details>' : '');
       } else {
         const rawCores = Number(h.cpu_cores);
         const cores = (Number.isFinite(rawCores) && rawCores > 0) ? Math.floor(rawCores) : 1;
@@ -5139,10 +5223,10 @@ function renderPipeBuilder() {
       + '<select aria-label="Step ' + (idx + 1) + ' target" onchange="updatePipeStep(' + idx + ',\'target\',this.value)">' + optsHtml + customOpt + '</select>'
       + '</div>'
       + '<div class="row" style="margin:0;">'
-      + '<button type="button" class="small" title="Move up" onclick="movePipeStep(' + idx + ',-1)"' + (idx === 0 ? ' disabled' : '') + '>↑</button>'
-      + '<button type="button" class="small" title="Move down" onclick="movePipeStep(' + idx + ',1)"' + (idx === pipeSteps.length - 1 ? ' disabled' : '') + '>↓</button>'
+      + '<button type="button" class="small" title="Move up" aria-label="Move step up" onclick="movePipeStep(' + idx + ',-1)"' + (idx === 0 ? ' disabled' : '') + '>↑</button>'
+      + '<button type="button" class="small" title="Move down" aria-label="Move step down" onclick="movePipeStep(' + idx + ',1)"' + (idx === pipeSteps.length - 1 ? ' disabled' : '') + '>↓</button>'
       + '<button type="button" class="small" title="Duplicate step" onclick="dupPipeStep(' + idx + ')">Copy</button>'
-      + '<button type="button" class="small danger" title="Remove step" onclick="removePipeStep(' + idx + ')"' + (pipeSteps.length <= 1 ? ' disabled' : '') + '>✕</button>'
+      + '<button type="button" class="small danger" title="Remove step" aria-label="Remove step" onclick="removePipeStep(' + idx + ')"' + (pipeSteps.length <= 1 ? ' disabled' : '') + '>✕</button>'
       + '</div></div>'
       + '<textarea id="pipe-cmd-' + idx + '" aria-label="Step ' + (idx + 1) + ' command" style="min-height:58px;" placeholder="Enter shell command (Ctrl+Enter to run pipeline)..." oninput="updatePipeStep(' + idx + ',\'command\',this.value)" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key===\'Enter\'){event.preventDefault();if(!event.repeat)runCrossTierPipeline();}">' + esc(st.command || '') + '</textarea>'
       + '<div class="row" style="justify-content:space-between; margin:6px 0 0;">'
@@ -7366,13 +7450,46 @@ function renderAppDetail(info) {
   _detailRow(dl, 'Logins', creds.length
     ? creds.map(c => c.kind === 'username' ? (c.env + '=' + c.value) : (c.env + ' (generated)')).join(', ') + ' — see Logs & logins after deploying'
     : 'none generated');
-  if (Array.isArray(info.placement)) {
-    _detailRow(dl, 'Would run on', info.placement.map(pl => pl.error
-      ? (pl.app + ': cannot place (' + pl.error + ')')
-      : (pl.app + ' → ' + pl.node_id + ' (' + pl.adapter + ')')).join('\n') || 'no phones checked');
+  let unplaced = 0;
+  const placement = Array.isArray(info.placement) ? info.placement : null;
+  if (placement) {
+    const ul = document.createElement('ul');
+    ul.className = 'plain-list place-list';
+    ul.style.margin = '0';
+    for (const pl of placement) {
+      const li = document.createElement('li');
+      if (pl.error) {
+        unplaced++;
+        li.className = 'place-bad';
+        li.textContent = '✗ ' + pl.app + ': no phone can run it right now';
+        const det = document.createElement('details');
+        const sum = document.createElement('summary');
+        sum.textContent = 'Why';
+        const why = document.createElement('div');
+        why.className = 'hint';
+        why.style.whiteSpace = 'pre-line';
+        why.textContent = String(pl.error).replace(/^No eligible node found for '[^']*':\s*/, '').split('; ').join('\n');
+        det.append(sum, why);
+        li.appendChild(det);
+      } else {
+        li.className = 'place-ok';
+        li.textContent = '✓ ' + pl.app + ' → ' + pl.node_id + ' (' + pl.adapter + ')';
+      }
+      ul.appendChild(li);
+    }
+    _detailRow(dl, 'Would run on', placement.length ? ul : 'no phones checked');
   }
-  for (const dd of dl.querySelectorAll('dd')) dd.style.whiteSpace = 'pre-line';
+  for (const dd of dl.querySelectorAll('dd')) if (!dd.querySelector('ul')) dd.style.whiteSpace = 'pre-line';
   body.appendChild(dl);
+  if (unplaced) {
+    const warn = document.createElement('div');
+    warn.className = 'banner warn place-warn';
+    warn.setAttribute('role', 'status');
+    warn.textContent = placement.length > 1
+      ? ('⚠ ' + unplaced + ' of ' + placement.length + ' services cannot be placed right now. Free up a phone (uncordon it, let it cool down, or bring it online) before deploying.')
+      : '⚠ No phone can run this right now. Free up a phone (uncordon it, let it cool down, or bring it online) before deploying.';
+    body.appendChild(warn);
+  }
   const h = document.createElement('strong');
   h.textContent = 'What deploy will do';
   body.appendChild(h);
@@ -7419,6 +7536,7 @@ async function openAppDetail(name) {
     const d = await readJsonSafe(r);
     if (!r.ok || !d || d.error) throw new Error((d && d.error) || ('HTTP ' + r.status));
     if (d.name !== activeAppDetail) return;
+    if (btn) btn.textContent = d.kind === 'stack' ? 'Deploy stack now' : (d.kind === 'toolchain' ? 'Install toolchain now' : 'Deploy now');
     renderAppDetail(d);
   } catch (e) {
     body.className = 'hint';
@@ -7496,7 +7614,7 @@ function showDeployResult(data, name) {
   if (hasLogins && ok) showDeployLogins(name, box);
 }
 
-async function showDeployLogins(name, box) {
+async function showDeployLogins(name, box, opts) {
   const wrap = document.createElement('div');
   wrap.className = 'login-box';
   wrap.textContent = 'Loading the generated logins...';
@@ -7506,9 +7624,11 @@ async function showDeployLogins(name, box) {
     wrap.replaceChildren();
     const apps = (d && Array.isArray(d.apps)) ? d.apps : [];
     if (!apps.length) { wrap.textContent = String((d && (d.error || d.note)) || 'No generated logins.'); return; }
-    const title = document.createElement('strong');
-    title.textContent = '🔑 Your logins (also under Logs & logins)';
-    wrap.appendChild(title);
+    if (!opts || opts.title !== false) {
+      const title = document.createElement('strong');
+      title.textContent = '🔑 Your logins (also under Logs & logins)';
+      wrap.appendChild(title);
+    }
     for (const a of apps) {
       for (const [k, v] of Object.entries(a.credentials || {})) {
         const row = document.createElement('div');
@@ -7649,22 +7769,29 @@ async function loadDeployedServices() {
         '<button class="small primary" onclick="selectTab(\'deploy\')">Browse apps</button>');
       return;
     }
-    tbl.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr>'
+    tbl.innerHTML = '<div style="overflow-x:auto;"><table class="svc-table"><thead><tr>'
       + '<th>App</th><th>Phone</th><th>Status</th><th>Ports</th><th>Actions</th>'
       + '</tr></thead><tbody>'
       + svcs.map(s => {
           const st = String(s.status || 'stopped');
           const stCls = st === 'running' ? 'ok' : (st === 'thermal_paused' || st === 'restarting' ? 'warn' : (st === 'failed' ? 'bad' : 'neutral'));
-          const ports = (s.ports || []).map(p => String(p.proto || 'tcp').toUpperCase() + ':' + (p.expose || p.internal)).join(', ') || '-';
+          const portsHtml = (s.ports || []).map(p => {
+            const proto = String(p.proto || 'tcp').toLowerCase();
+            const port = Number(p.expose || p.internal);
+            const label = esc(proto.toUpperCase() + ':' + (p.expose || p.internal));
+            return (proto === 'tcp' && Number.isInteger(port) && port > 0 && port < 65536)
+              ? '<a class="open-link" href="' + esc(location.protocol + '//' + location.hostname + ':' + port + '/') + '" target="_blank" rel="noopener noreferrer" title="Open in a new tab">' + label + ' ↗</a>'
+              : label;
+          }).join(' ') || '-';
           const sub = [String(s.adapter || ''), 'up ' + fmtUptime(s.uptime_sec), (s.restarts ?? 0) + ' restarts'].filter(Boolean).join(' · ');
           const running = st === 'running' || st === 'restarting' || st === 'starting';
           return '<tr>'
             + '<td><strong>' + esc(s.name) + '</strong>' + (s.thermal_pausable ? ' <span class="pill warn" title="Pauses while the phone is too hot">TH</span>' : '')
             + '<div class="svc-sub mono">' + esc(sub) + '</div></td>'
-            + '<td class="mono">' + esc(s.node_id) + '</td>'
-            + '<td><span class="pill ' + stCls + '">' + esc(st.toUpperCase()) + '</span></td>'
-            + '<td class="mono">' + esc(ports) + '</td>'
-            + '<td style="white-space:nowrap;">'
+            + '<td class="mono" data-label="Phone">' + esc(s.node_id) + '</td>'
+            + '<td data-label="Status"><span class="pill ' + stCls + '">' + esc(st.replace(/_/g, ' ').toUpperCase()) + '</span></td>'
+            + '<td class="mono" data-label="Ports">' + portsHtml + '</td>'
+            + '<td class="svc-actions" style="white-space:nowrap;">'
             + '<button class="small" onclick="viewAppLogs(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ')">Logs</button> '
             + '<button class="small" title="Show generated logins (MQTT, Redis, passwords)" onclick="viewAppCredentials(' + jsArg(s.name) + ')">Login</button> '
             + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'restart\')">Restart</button> '
@@ -7699,7 +7826,8 @@ async function viewAppLogs(name, nodeId) {
   showLogsPanelFor(name, nodeId);
   const tail = Number(document.getElementById('logs-tail')?.value || 200) || 200;
   title.textContent = 'Logs: ' + name + ' (' + nodeId + ')';
-  viewer.textContent = 'Loading bounded service logs...';
+  document.getElementById('app-logins-list')?.replaceChildren();
+  viewer.textContent = 'Loading logs...';
   box.style.display = 'block';
   try {
     const r = await apiFetch('/api/apps/logs?name=' + encodeURIComponent(name) + '&node_id=' + encodeURIComponent(nodeId) + '&tail=' + encodeURIComponent(tail), { timeoutMs: 12000 });
@@ -7720,30 +7848,13 @@ async function viewAppCredentials(name) {
   const viewer = document.getElementById('app-logs-viewer');
   if (!box || !viewer) return;
   showLogsPanelFor(name, null);
-  title.textContent = 'Generated logins: ' + name;
-  viewer.textContent = 'Loading...';
+  title.textContent = 'Logins: ' + name;
+  viewer.textContent = '';
   box.style.display = 'block';
-  try {
-    const d = await authPost('/api/apps/credentials', { name });
-    if (!d || d.error) {
-      viewer.textContent = 'Error: ' + ((d && d.error) || 'unknown error');
-      return;
-    }
-    const apps = Array.isArray(d.apps) ? d.apps : [];
-    if (!apps.length) {
-      viewer.textContent = String(d.note || 'No generated credentials.');
-      return;
-    }
-    const lines = [];
-    for (const a of apps) {
-      lines.push('[' + String(a.name) + ']');
-      for (const [k, v] of Object.entries(a.credentials || {})) lines.push('  ' + k + '=' + String(v));
-    }
-    lines.push('', '# ' + String(d.note || ''));
-    viewer.textContent = lines.join('\n');
-  } catch (e) {
-    viewer.textContent = 'Error loading credentials: ' + (e && e.message ? e.message : String(e));
-  }
+  const list = document.getElementById('app-logins-list');
+  if (!list) return;
+  list.replaceChildren();
+  await showDeployLogins(name, list, { title: false });
 }
 
 function closeAppLogs() {
@@ -7751,6 +7862,7 @@ function closeAppLogs() {
   const viewer = document.getElementById('app-logs-viewer');
   if (title) title.textContent = 'Pick an app above';
   if (viewer) viewer.textContent = '';
+  document.getElementById('app-logins-list')?.replaceChildren();
 }
 
 let deployedServicesCache = [];
