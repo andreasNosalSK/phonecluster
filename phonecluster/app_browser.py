@@ -10,7 +10,7 @@ from collections import Counter
 from typing import Any, Callable, Iterable
 
 from .apps import VALID_APP_CATEGORIES
-from .appsecrets import _USERNAME_KEY_RE, collect_secret_refs, profile_secret_env
+from .appsecrets import _USERNAME_KEY_RE, _looks_like_username, collect_secret_refs, profile_secret_env
 
 CATEGORY_LABELS: dict[str, str] = {
     "embedded": "Computer Eng / Embedded",
@@ -167,7 +167,7 @@ def app_credentials(profile: dict[str, Any]) -> list[dict[str, str]]:
     for key in sorted(env):
         if key in refs:
             out.append({"app": name, "env": key, "kind": "generated"})
-        elif _USERNAME_KEY_RE.search(key) and env[key] and not env[key].startswith("{{"):
+        elif _USERNAME_KEY_RE.search(key) and _looks_like_username(env[key]):
             out.append({"app": name, "env": key, "kind": "username", "value": env[key]})
     return out
 

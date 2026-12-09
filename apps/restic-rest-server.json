@@ -3,22 +3,41 @@
   "type": "app",
   "mode": "service",
   "category": "homelab",
-  "tags": ["restic", "backup", "storage", "encryption", "homelab"],
+  "tags": [
+    "restic",
+    "backup",
+    "storage",
+    "encryption",
+    "homelab"
+  ],
   "hardware_notes": "Encrypted Restic REST backup server (8000/tcp) with fail-closed --private-repos auth (`pc apps credentials restic-rest-server`). Non-browser API (require_cluster_login=false).",
   "description": "Restic REST Server Encrypted Deduplicated Backup Target (8000/tcp, --private-repos)",
   "arch": "any",
-  "arches": ["arm64", "amd64"],
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
   "min_ram_mb": 128,
   "max_ram_mb": 512,
   "max_cpus": 1.5,
   "thermal_pausable": false,
   "require_cluster_login": false,
-  "preferred_tiers": [3, 2],
+  "preferred_tiers": [
+    3,
+    2
+  ],
   "persistent_dir": "restic-rest-server",
   "ports": [
-    { "proto": "tcp", "internal": 8000, "expose": 8000 }
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8000
+    }
   ],
-  "healthcheck": { "tcp": 8000, "interval_sec": 30 },
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
   "env_defaults": {
     "TZ": "UTC",
     "OPTIONS": "--private-repos",
@@ -27,26 +46,47 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "restic/rest-server:0.13.0",
+      "image": "restic/rest-server:0.15.0",
       "network_mode": "bridge",
-      "cap_drop": ["ALL"],
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "CHOWN",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETGID",
+        "SETPCAP",
+        "SETUID",
+        "SYS_CHROOT"
+      ],
       "no_new_privileges": true,
       "pids_limit": 128,
       "entrypoint": "/bin/sh",
       "command": [
         "-c",
-        "case \"${RESTIC_REST_PASSWORD:-}\" in ''|'{{'*) echo 'Error: RESTIC_REST_PASSWORD is not set' >&2; exit 1;; esac; if command -v htpasswd >/dev/null 2>&1; then htpasswd -Bbc /data/.htpasswd \"${RESTIC_REST_USER:-phonecluster}\" \"${RESTIC_REST_PASSWORD}\"; elif [ ! -f /data/.htpasswd ]; then echo 'Error: htpasswd missing and /data/.htpasswd absent' >&2; exit 1; fi; exec /usr/bin/rest-server --path /data --listen :8000 --private-repos"
+        "case \"${RESTIC_REST_PASSWORD:-}\" in ''|'{{'*) echo 'Error: RESTIC_REST_PASSWORD is not set; refusing to start without a login' >&2; exit 1;; esac; umask 027; printf '%s\\n' \"$RESTIC_REST_PASSWORD\" | htpasswd -B -i -c /data/.htpasswd \"${RESTIC_REST_USER:-phonecluster}\" && exec /entrypoint.sh"
       ],
       "mounts": [
-        { "subpath": "data", "container": "/data" }
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
       ],
       "env": {}
     },
     "tier2_debian": {
-      "apt": ["restic", "apache2-utils", "ca-certificates"],
+      "apt": [
+        "restic",
+        "apache2-utils",
+        "ca-certificates"
+      ],
       "workdir": "/srv/phonecluster/restic-rest-server",
       "install_cmd": "mkdir -p /srv/phonecluster/restic-rest-server/data",
-      "start_cmd": "case \"${RESTIC_REST_PASSWORD:-}\" in ''|'{{'*) echo 'Error: RESTIC_REST_PASSWORD is not set' >&2; exit 1;; esac; mkdir -p /srv/phonecluster/restic-rest-server/data && htpasswd -Bbc /srv/phonecluster/restic-rest-server/data/.htpasswd \"${RESTIC_REST_USER:-phonecluster}\" \"${RESTIC_REST_PASSWORD}\" && exec /srv/phonecluster/restic-rest-server/rest-server --path /srv/phonecluster/restic-rest-server/data --listen :8000 --private-repos"
+      "start_cmd": "case \"${RESTIC_REST_PASSWORD:-}\" in ''|'{{'*) echo 'Error: RESTIC_REST_PASSWORD is not set; refusing to start without a login' >&2; exit 1;; esac; mkdir -p /srv/phonecluster/restic-rest-server/data && umask 027 && printf '%s\\n' \"$RESTIC_REST_PASSWORD\" | htpasswd -B -i -c /srv/phonecluster/restic-rest-server/data/.htpasswd \"${RESTIC_REST_USER:-phonecluster}\" && exec /srv/phonecluster/restic-rest-server/rest-server --path /srv/phonecluster/restic-rest-server/data --listen :8000 --private-repos"
     }
   }
 }

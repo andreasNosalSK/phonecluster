@@ -3,35 +3,72 @@
   "type": "app",
   "mode": "service",
   "category": "embedded",
-  "tags": ["esphome", "esp32", "esp8266", "iot", "firmware", "embedded"],
-  "hardware_notes": "ESPHome dashboard & firmware compiler (6052/tcp, thermal-pausable). C++ PlatformIO builds spike CPU/RAM; use OTA updates without USB passthrough (`pc apps credentials esphome-builder`).",
+  "tags": [
+    "esphome",
+    "esp32",
+    "esp8266",
+    "iot",
+    "firmware",
+    "embedded"
+  ],
+  "hardware_notes": "ESPHome dashboard & firmware compiler (6052/tcp, thermal-pausable). Devices and the API need the login from `pc apps credentials esphome-builder`. PlatformIO builds spike CPU/RAM; flash devices over the air.",
   "description": "ESPHome ESP32/ESP8266 Firmware Dashboard & OTA Compiler (6052/tcp, thermal-pausable)",
   "arch": "any",
-  "arches": ["arm64", "amd64"],
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
   "min_ram_mb": 384,
   "max_ram_mb": 1536,
   "max_cpus": 2.0,
   "thermal_pausable": true,
-  "preferred_tiers": [3],
+  "preferred_tiers": [
+    3
+  ],
   "persistent_dir": "esphome-builder",
   "ports": [
-    { "proto": "tcp", "internal": 6052, "expose": 6052 }
+    {
+      "proto": "tcp",
+      "internal": 6052,
+      "expose": 6052
+    }
   ],
-  "healthcheck": { "tcp": 6052, "interval_sec": 30 },
+  "healthcheck": {
+    "tcp": 6052,
+    "interval_sec": 30
+  },
   "env_defaults": {
     "TZ": "UTC",
-    "USERNAME": "phonecluster",
-    "PASSWORD": "{{secret:esphome-builder}}"
+    "ESPHOME_DASHBOARD_USE_PING": "true",
+    "ESPHOME_USERNAME": "phonecluster",
+    "ESPHOME_PASSWORD": "{{secret:esphome-builder}}"
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/esphome/esphome:2025.2.0",
+      "image": "ghcr.io/esphome/esphome:2026.11.2",
       "network_mode": "bridge",
-      "cap_drop": ["ALL"],
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "CHOWN",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETGID",
+        "SETPCAP",
+        "SETUID",
+        "SYS_CHROOT"
+      ],
       "no_new_privileges": true,
       "pids_limit": 256,
       "mounts": [
-        { "subpath": "config", "container": "/config" }
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
       ],
       "env": {}
     }

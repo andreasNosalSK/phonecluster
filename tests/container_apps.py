@@ -117,6 +117,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_HTTPException = http.client.HTTPException  # `def http` below shadows the http module
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _OPENER_NO_REDIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
@@ -141,7 +142,7 @@ def http(method: str, url: str, body: Any = None, *, headers: dict[str, str] | N
             return exc.code, exc.read().decode("utf-8", "replace"), list((exc.headers or {}).items())
         finally:
             exc.close()
-    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+    except (urllib.error.URLError, OSError, ValueError, _HTTPException) as exc:
         return 0, str(exc), []
 
 
@@ -818,20 +819,118 @@ def check_zigbee2mqtt(ctx: Ctx) -> None:
                next((ln for ln in logs.splitlines() if "onboarding" in ln.lower()), "")[:200])
 
 
+def check_esphome(ctx: Ctx) -> None:
+    base = ctx.base(6052)
+    ctx.expect("dashboard answers", wait_http(base + "/", 120) in (200, 401))
+    user, password = ctx.env["ESPHOME_USERNAME"], ctx.env["ESPHOME_PASSWORD"]
+    code = http("GET", base + "/devices", follow=False)[0]
+    ctx.expect("/devices refuses anonymous access", code == 401, f"HTTP {code}")
+    code = http("GET", base + "/devices", headers=basic(user, password), follow=False)[0]
+    ctx.expect("generated login opens /devices", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/devices", headers=basic(user, "wrong-password"), follow=False)[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+
+
+def check_freshrss(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("web UI answers", wait_http(base + "/i/", 120) in (200, 302, 403))
+    login = base + "/api/greader.php/accounts/ClientLogin"
+    user = ctx.env["FRESHRSS_ADMIN_USER"]
+
+    def client_login(password: str) -> tuple[int, str]:
+        body = urllib.parse.urlencode({"Email": user, "Passwd": password}).encode()
+        code, text, _ = http("POST", login, body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        return code, text
+
+    code, text = poll(lambda: client_login(ctx.env["FRESHRSS_API_PASSWORD"]), lambda r: "Auth=" in r[1], 60, 3)
+    ctx.expect("API password logs in (Google Reader ClientLogin)", code == 200 and "Auth=" in text, f"HTTP {code} {text[:80]!r}")
+    code, text = client_login("wrong-password")
+    ctx.expect("wrong API password is refused", "Auth=" not in text and code in (401, 403), f"HTTP {code}")
+    code, text = client_login(ctx.env["FRESHRSS_ADMIN_PASSWORD"])
+    ctx.expect("the web password is not an API password", "Auth=" not in text, f"HTTP {code}")
+
+
+def check_jellyfin(ctx: Ctx) -> None:
+    base = ctx.base(8096)
+    seen = ctx.wait_for_log(("created the Jellyfin admin", "already has an admin", "setup failed"), 300)
+    ctx.expect("launcher created the admin", seen in ("created the Jellyfin admin", "already has an admin"), seen or "no launcher line")
+    code, body, _ = http("GET", base + "/System/Info/Public")
+    ctx.expect("setup wizard is complete", code == 200 and '"StartupWizardCompleted":true' in body.replace(" ", ""), f"HTTP {code}")
+    code = http("POST", base + "/Startup/Configuration", {"UICulture": "en-US"})[0]
+    ctx.expect("startup API is locked for visitors", code in (401, 403), f"HTTP {code}")
+    auth = {"Authorization": 'MediaBrowser Client="PhoneCluster", Device="x", DeviceId="x", Version="1.0"'}
+    user, password = ctx.env["JELLYFIN_ADMIN_USER"], ctx.env["JELLYFIN_ADMIN_PASSWORD"]
+    code = http("POST", base + "/Users/AuthenticateByName", {"Username": user, "Pw": password}, headers=auth)[0]
+    ctx.expect("generated admin login works", code == 200, f"HTTP {code}")
+    code = http("POST", base + "/Users/AuthenticateByName", {"Username": user, "Pw": "wrong-password"}, headers=auth)[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+
+
+def check_librespeed(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("speed test page answers", wait_http(base + "/", 60) == 200)
+    code = http("GET", base + "/backend/empty.php")[0]
+    ctx.expect("test backend answers", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/results/stats.php")[0]
+    ctx.expect("no results/stats page with telemetry off", code in (403, 404), f"HTTP {code}")
+
+
+def check_restic(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    ctx.expect("server answers", wait_http(base + "/", 60) in (401, 404))
+    user, password = ctx.env["RESTIC_REST_USER"], ctx.env["RESTIC_REST_PASSWORD"]
+    code = http("GET", base + f"/{user}/config")[0]
+    ctx.expect("anonymous access is refused", code == 401, f"HTTP {code}")
+    code = http("GET", base + f"/{user}/config", headers=basic(user, "wrong-password"))[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code = http("GET", base + f"/{user}/config", headers=basic(user, password))[0]
+    ctx.expect("generated login reaches its repository (none yet: 404)", code == 404, f"HTTP {code}")
+    code = http("POST", base + f"/{user}/?create=true", b"", headers=basic(user, password))[0]
+    ctx.expect("generated login can create its repository", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/someone-else/config", headers=basic(user, password))[0]
+    ctx.expect("--private-repos keeps other repositories closed", code in (401, 403), f"HTTP {code}")
+    ctx.expect("password never passed as an argument", "-Bbc" not in json.dumps(load_profile("restic-rest-server")))
+
+
+def check_samba(ctx: Ctx) -> None:
+    user, password, share = ctx.env["USER"], ctx.env["PASS"], ctx.env["NAME"]
+
+    def smb(args: str) -> subprocess.CompletedProcess[str]:
+        # test-only: the throwaway password is passed in the container's environment for smbclient
+        return ctx.exec(["sh", "-c", f"PASSWD=\"$1\" smbclient {args}", "sh", password], timeout=60)
+
+    ok = poll(lambda: smb(f"-L //127.0.0.1 -U {user}").returncode, lambda rc: rc == 0, 60, 3) == 0
+    ctx.expect("generated login lists the shares", ok)
+    res = smb(f"//127.0.0.1/{share} -U {user} -c 'put /etc/hostname phonecluster-test.txt; ls'")
+    ctx.expect("generated login can write to the share", res.returncode == 0 and "phonecluster-test.txt" in res.stdout,
+               (res.stdout + res.stderr)[-200:])
+    res = ctx.exec(["smbclient", f"//127.0.0.1/{share}", "-N", "-c", "ls"], timeout=60)
+    ctx.expect("guests cannot open the share", res.returncode != 0 and "phonecluster-test.txt" not in res.stdout,
+               (res.stdout + res.stderr)[-200:])
+    res = ctx.exec(["sh", "-c", f"PASSWD=wrong-password smbclient -L //127.0.0.1 -U {user}"], timeout=60)
+    ctx.expect("wrong password is refused", res.returncode != 0, (res.stdout + res.stderr)[-200:])
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
     "caddy-local-https": AppSpec(tiers=(3, 2), check=check_caddy),
     "devops-forgejo": AppSpec(check=check_forgejo, settle=300),
+    "esphome-builder": AppSpec(check=check_esphome),
     "filebrowser": AppSpec(tiers=(3, 2), check=check_filebrowser),
+    "freshrss": AppSpec(check=check_freshrss),
     "forgejo-runner": AppSpec(check=check_forgejo_runner, needs="devops-forgejo", prepare=prepare_forgejo_runner),
     "homebox": AppSpec(check=check_homebox),
+    "jellyfin": AppSpec(check=check_jellyfin, settle=300),
     "kiwix-offline-wiki": AppSpec(tiers=(3, 2), known_issue="kiwix-serve exits until a .zim file is added"),
+    "librespeed": AppSpec(check=check_librespeed),
     "memos-notes": AppSpec(check=check_memos),
     "mosquitto": AppSpec(tiers=(3, 2), check=check_mosquitto),
     "navidrome": AppSpec(tiers=(3, 2), check=check_navidrome),
     "ntfy-alerts": AppSpec(tiers=(3, 2), check=check_ntfy),
     "redis-cache": AppSpec(tiers=(3, 2), check=check_redis),
+    "restic-rest-server": AppSpec(check=check_restic),
+    "samba-share": AppSpec(check=check_samba),
     "syncthing": AppSpec(tiers=(3, 2), check=check_syncthing, ready=(8384,)),
     "uptime-kuma": AppSpec(check=check_uptime_kuma, settle=300),
     "vaultwarden": AppSpec(tiers=(3, 2), check=check_vaultwarden,

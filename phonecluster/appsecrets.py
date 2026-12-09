@@ -148,6 +148,11 @@ def profile_secret_env(profile: Mapping[str, Any]) -> dict[str, str]:
     return merged
 
 
+def _looks_like_username(value: str) -> bool:
+    """A literal user name (not a placeholder, nor a command-line template such as FRESHRSS_USER)."""
+    return bool(value) and not value.startswith("{{") and "$" not in value and not any(c.isspace() for c in value)
+
+
 def describe_app_credentials(profile: Mapping[str, Any], key: str) -> dict[str, str]:
     """Return the generated credentials (plus companion username values) for one app profile."""
     name = str(profile.get("name") or "")
@@ -159,7 +164,7 @@ def describe_app_credentials(profile: Mapping[str, Any], key: str) -> dict[str, 
     for env_key, value in sorted(env.items()):
         if env_key in refs:
             out[env_key] = derive_secret_value(key, refs[env_key])
-        elif _USERNAME_KEY_RE.search(env_key) and value and not value.startswith("{{"):
+        elif _USERNAME_KEY_RE.search(env_key) and _looks_like_username(value):
             out[env_key] = value
     return out
 

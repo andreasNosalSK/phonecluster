@@ -1,0 +1,32 @@
+{
+  "name": "nas-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "stack",
+    "homelab",
+    "nas"
+  ],
+  "hardware_notes": "Samba (445), File Browser (8086) and Syncthing (8384) on your phones. Each keeps its own data folder; logins: `pc apps credentials nas-stack`.",
+  "description": "Home NAS Stack: Samba file share + File Browser web UI + Syncthing sync",
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "filebrowser",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}
