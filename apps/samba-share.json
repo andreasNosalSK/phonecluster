@@ -1,0 +1,73 @@
+{
+  "name": "samba-share",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "samba",
+    "smb",
+    "nas",
+    "files",
+    "windows",
+    "homelab"
+  ],
+  "hardware_notes": "SMB/Windows file share (445/tcp) of the app's storage folder. The login comes from `pc apps credentials samba-share`; guests are refused. Port 445 on the Master needs root, so connect to the phone's IP if the Master can't publish it.",
+  "description": "Samba SMB File Share for Windows, macOS and Linux (445/tcp, login required)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "samba-share",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 445,
+      "expose": 445
+    }
+  ],
+  "healthcheck": {
+    "tcp": 445,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "NAME": "Data",
+    "USER": "phonecluster",
+    "PASS": "{{secret:samba-share}}",
+    "RW": "true",
+    "UID": "auto",
+    "GID": "auto"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "dockurr/samba:4.23.10",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [
+        {
+          "subpath": "storage",
+          "container": "/storage"
+        }
+      ],
+      "env": {}
+    }
+  }
+}

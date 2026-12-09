@@ -1,0 +1,93 @@
+{
+  "name": "jellyfin",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "jellyfin",
+    "media",
+    "video",
+    "music",
+    "streaming",
+    "homelab"
+  ],
+  "hardware_notes": "Media server (8096/tcp, published on 8097). The admin is created on first start, so the setup wizard is never open (`pc apps credentials jellyfin`). Put media in the app's media folder. Transcoding is CPU-heavy on phones.",
+  "description": "Jellyfin Media Server for Movies, Shows and Music (8097/tcp, admin created on first start)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 768,
+  "max_ram_mb": 2048,
+  "max_cpus": 3.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "jellyfin",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8096,
+      "expose": 8097
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8096,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "JELLYFIN_ADMIN_USER": "phonecluster",
+    "JELLYFIN_ADMIN_PASSWORD": "{{secret:jellyfin}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "jellyfin/jellyfin:10.11.11",
+      "network_mode": "bridge",
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/jellyfin_start.sh",
+      "command": [
+        "/opt/phonecluster/jellyfin_start.sh",
+        "/jellyfin/jellyfin"
+      ],
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "CHOWN",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETGID",
+        "SETPCAP",
+        "SETUID",
+        "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "cache",
+          "container": "/cache"
+        },
+        {
+          "subpath": "media",
+          "container": "/media"
+        }
+      ],
+      "env": {}
+    }
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "name": "freshrss",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "freshrss",
+    "rss",
+    "feeds",
+    "reader",
+    "news",
+    "homelab"
+  ],
+  "hardware_notes": "RSS/Atom feed reader (8093/tcp) with the Google Reader API for mobile apps. The admin is created on first start; web and API passwords: `pc apps credentials freshrss`. Feeds refresh every 20 minutes.",
+  "description": "FreshRSS Self-Hosted Feed Reader with Mobile API (8093/tcp, admin created on first start)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "freshrss",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8093
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "LISTEN": "8080",
+    "CRON_MIN": "*/20",
+    "FRESHRSS_ADMIN_USER": "phonecluster",
+    "FRESHRSS_ADMIN_PASSWORD": "{{secret:freshrss}}",
+    "FRESHRSS_API_PASSWORD": "{{secret:freshrss-api}}",
+    "FRESHRSS_INSTALL": "--api-enabled --db-type sqlite --default-user $FRESHRSS_ADMIN_USER --language en",
+    "FRESHRSS_USER": "--user $FRESHRSS_ADMIN_USER --password $FRESHRSS_ADMIN_PASSWORD --api-password $FRESHRSS_API_PASSWORD"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "freshrss/freshrss:1.31.0",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/www/FreshRSS/data"
+        },
+        {
+          "subpath": "extensions",
+          "container": "/var/www/FreshRSS/extensions"
+        }
+      ],
+      "env": {}
+    }
+  }
+}

@@ -863,6 +863,96 @@ class TestBtopRenderer(unittest.TestCase):
             self.assertNotIn("\x1b[", out)  # not a terminal: plain text
 
 
+class TestNewAppProfiles(unittest.TestCase):
+    ALL_CAPS = {"AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",
+                "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"}
+
+    def test_profiles_use_generated_logins_and_minimal_capabilities(self) -> None:
+        cat = AppCatalog()
+        expected = {
+            "samba-share": ("PASS", {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"}),
+            "jellyfin": ("JELLYFIN_ADMIN_PASSWORD", {"DAC_OVERRIDE"}),
+            "freshrss": ("FRESHRSS_ADMIN_PASSWORD", {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"}),
+            "librespeed": ("PASSWORD", {"DAC_OVERRIDE", "CHOWN", "SETUID", "SETGID", "KILL"}),
+            "esphome-builder": ("ESPHOME_PASSWORD", {"DAC_OVERRIDE"}),
+            "restic-rest-server": ("RESTIC_REST_PASSWORD", {"DAC_OVERRIDE"}),
+        }
+        for name, (secret_env, kept_caps) in expected.items():
+            with self.subTest(app=name):
+                prof = cat.get_profile(name)
+                self.assertTrue(prof["env_defaults"][secret_env].startswith("{{secret:"), secret_env)
+                dk = prof["adapters"]["tier3_docker"]
+                self.assertEqual(self.ALL_CAPS - set(dk["cap_drop"]), kept_caps)
+                self.assertTrue(dk["no_new_privileges"])
+                self.assertLessEqual(len(prof["hardware_notes"]), 240)
+                creds = {c["env"] for c in build_app_info(prof, get_profile=cat.get_profile)["credentials"] if c["kind"] == "generated"}
+                self.assertIn(secret_env, creds)
+        logins = {c["env"] for c in build_app_info(cat.get_profile("freshrss"), get_profile=cat.get_profile)["credentials"]}
+        self.assertEqual(logins, {"FRESHRSS_ADMIN_USER", "FRESHRSS_ADMIN_PASSWORD", "FRESHRSS_API_PASSWORD"})  # not the CLI template
+        fresh = cat.get_profile("freshrss")["env_defaults"]
+        self.assertEqual(fresh["FRESHRSS_API_PASSWORD"], "{{secret:freshrss-api}}")
+        self.assertIn("--api-password $FRESHRSS_API_PASSWORD", fresh["FRESHRSS_USER"])
+        self.assertEqual(cat.get_profile("esphome-builder")["env_defaults"]["ESPHOME_DASHBOARD_USE_PING"], "true")
+        self.assertEqual(cat.get_profile("librespeed")["env_defaults"]["TELEMETRY"], "false")
+        self.assertEqual(cat.get_profile("samba-share")["adapters"]["tier3_docker"]["mounts"][0]["container"], "/storage")
+
+    def test_passwords_never_travel_as_arguments(self) -> None:
+        restic = json.dumps(AppCatalog().get_profile("restic-rest-server"))
+        self.assertNotIn("-Bbc", restic)
+        self.assertIn("htpasswd -B -i -c", restic)
+        launcher = (Path(__file__).resolve().parent.parent / "scripts" / "apps" / "jellyfin_start.sh").read_text()
+        self.assertIn("--data-binary @-", launcher)  # request bodies (with the password) go on stdin
+        self.assertIn("refusing to start Jellyfin with an open setup wizard", launcher)
+        self.assertIn("kill -TERM", launcher)  # a failed setup stops the server
+        for step in ("/Startup/Configuration", "/Startup/User", "/Startup/RemoteAccess", "/Startup/Complete"):
+            self.assertIn(step, launcher)
+        with tempfile.TemporaryDirectory() as tmp:
+            res = subprocess.run(["sh", str(Path(__file__).resolve().parent.parent / "scripts" / "apps" / "jellyfin_start.sh"), "true"],
+                                 env={"PATH": os.environ.get("PATH", ""), "HOME": tmp}, capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("JELLYFIN_ADMIN_PASSWORD is not set", res.stderr)
+
+    def test_new_stacks(self) -> None:
+        cat = AppCatalog()
+        stacks = {"nas-stack": ["samba-share", "filebrowser", "syncthing"],
+                  "media-center-stack": ["jellyfin", "navidrome"],
+                  "reading-stack": ["freshrss", "kiwix-offline-wiki"]}
+        for name, apps in stacks.items():
+            prof = cat.get_profile(name)
+            self.assertEqual([s["app"] for s in prof["services"]], apps)
+            for app in apps:
+                cat.get_profile(app)  # every member exists
+        info = build_app_info(cat.get_profile("media-center-stack"), get_profile=cat.get_profile)
+        self.assertIn("JELLYFIN_ADMIN_PASSWORD", {c["env"] for c in info["credentials"]})
+
+    def test_container_checks_cover_the_new_apps(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("container_apps", Path(__file__).resolve().parent / "container_apps.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for app in ("samba-share", "jellyfin", "freshrss", "librespeed", "esphome-builder", "restic-rest-server"):
+            self.assertIn(app, mod.SPECS)
+            self.assertIsNotNone(mod.SPECS[app].check)
+
+
+class TestDashboardRedesign(unittest.TestCase):
+    def test_graphs_palette_deploy_flow_and_empty_states(self) -> None:
+        html = DASHBOARD_HTML
+        for needle in ('id="cluster-graphs"', 'id="chart-cpu"', 'id="chart-mem"', 'id="chart-net"', 'id="chart-temp"',
+                       "function chartSvg(", "function renderClusterGraphs(", "function nodeMiniCharts(", "function nodeDiskBars(",
+                       "--c-cpu-lo", "--c-net-down", 'id="app-detail-backdrop"', "function showDeployLogins(",
+                       "function emptyStateEl(", "Nothing deployed yet", "Welcome to PhoneCluster", "No profiles match",
+                       "open-link", "APP_CAT_ICONS"):
+            self.assertIn(needle, html)
+        # Still a single self-contained page
+        self.assertNotIn("<script src=", html)
+        self.assertNotIn("cdn", html.split("<script>", 1)[0].lower())
+        # Charts build SVG from numbers only; labels go through esc()
+        chart_js = html.split("function chartSvg(", 1)[1].split("\nfunction chartHtml(", 1)[0]
+        self.assertIn("esc(", chart_js)
+
+
 class TestDashboardLayout(unittest.TestCase):
     def test_main_sections_and_advanced_tools(self) -> None:
         html = DASHBOARD_HTML

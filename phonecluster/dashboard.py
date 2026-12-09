@@ -314,70 +314,88 @@ DASHBOARD_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<meta name="theme-color" content="#0b111c" />
+<meta name="theme-color" content="#0f1012" />
 <link rel="manifest" href="/pwa/manifest.json" />
 <link rel="icon" type="image/svg+xml" href="/pwa/icon.svg" />
 <link rel="stylesheet" href="/pwa/mobile.css" />
 <title>PhoneCluster</title>
 <style>
+  /* Palette: warm "btop" look (matches `pc top`), dark by default, with a light variant. */
   :root {
     --font-size: 16px;
-    --bg: #090d14;
-    --bg-grad: radial-gradient(circle at 12% 0%, rgba(88, 166, 255, 0.12), transparent 36%),
-               radial-gradient(circle at 88% 8%, rgba(163, 113, 247, 0.11), transparent 34%);
-    --surface: #111824;
-    --surface-2: #182232;
-    --surface-3: #0c121c;
-    --border: #263348;
-    --border-hi: #3a4f70;
-    --fg: #eaf1fb;
-    --muted: #93a4bc;
-    --accent: #58a6ff;
-    --accent-2: #a371f7;
-    --accent-fg: #08101b;
-    --ok: #3fb950;
-    --ok-bg: rgba(63, 185, 80, 0.16);
-    --warn: #e3b341;
-    --warn-bg: rgba(227, 179, 65, 0.18);
-    --bad: #f85149;
-    --bad-bg: rgba(248, 81, 73, 0.18);
-    --focus: #ffd33d;
-    --term-bg: #070b11;
-    --term-input-bg: #0c121b;
-    --term-fg: #dce6f5;
-    --term-prompt: #3fb950;
+    --bg: #0f1012;
+    --bg-grad: none;
+    --surface: #17191c;
+    --surface-2: #1f2226;
+    --surface-3: #131417;
+    --border: #2a2d32;
+    --border-hi: #464b53;
+    --fg: #ebe8e4;
+    --muted: #9d9893;
+    --accent: #e2574c;
+    --accent-2: #b6a8ff;
+    --accent-fg: #ffffff;
+    --ok: #50e08f;
+    --ok-bg: rgba(80, 224, 143, 0.13);
+    --warn: #f2c14e;
+    --warn-bg: rgba(242, 193, 78, 0.14);
+    --bad: #ff5d5d;
+    --bad-bg: rgba(255, 93, 93, 0.14);
+    --focus: #f2c14e;
+    --term-bg: #0b0b0c;
+    --term-input-bg: #141517;
+    --term-fg: #e6e3df;
+    --term-prompt: #50e08f;
     --term-err: #ff7b72;
-    --term-muted: #8b9bb4;
-    --shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+    --term-muted: #8d8984;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    /* chart colours (btop: cpu green->yellow->red, mem red/pink, net lavender/pink) */
+    --c-cpu-lo: #50e08f;
+    --c-cpu-mid: #f2c14e;
+    --c-cpu-hi: #ff4d4d;
+    --c-mem: #ff5c8a;
+    --c-net-down: #a99bff;
+    --c-net-up: #e39fe6;
+    --c-temp: #ff9b54;
+    --c-disk: #6cc6ff;
+    --c-grid: rgba(255, 255, 255, 0.06);
   }
   [data-theme="light"] {
-    --bg: #eef2f7;
-    --bg-grad: radial-gradient(circle at 10% 0%, rgba(37, 99, 235, 0.08), transparent 40%),
-               radial-gradient(circle at 90% 10%, rgba(124, 58, 237, 0.07), transparent 38%);
+    --bg: #f4f1ed;
+    --bg-grad: none;
     --surface: #ffffff;
-    --surface-2: #f3f6fb;
-    --surface-3: #e8eef6;
-    --border: #cbd5e1;
-    --border-hi: #94a3b8;
-    --fg: #0f172a;
-    --muted: #475569;
-    --accent: #1d4ed8;
-    --accent-2: #7c3aed;
+    --surface-2: #f3efea;
+    --surface-3: #ece6df;
+    --border: #e0d8cf;
+    --border-hi: #c2b6aa;
+    --fg: #22201d;
+    --muted: #6e665e;
+    --accent: #c0392b;
+    --accent-2: #6c5ce7;
     --accent-fg: #ffffff;
-    --ok: #15803d;
-    --ok-bg: #dcfce7;
-    --warn: #a16207;
-    --warn-bg: #fef3c7;
-    --bad: #b91c1c;
-    --bad-bg: #fee2e2;
-    --focus: #1d4ed8;
-    --term-bg: #0f172a;
-    --term-input-bg: #1e293b;
-    --term-fg: #e2e8f0;
-    --term-prompt: #4ade80;
-    --term-err: #fca5a5;
-    --term-muted: #94a3b8;
-    --shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+    --ok: #1f9d55;
+    --ok-bg: #e2f5ea;
+    --warn: #b7791f;
+    --warn-bg: #fbf0d9;
+    --bad: #c53030;
+    --bad-bg: #fbe3e3;
+    --focus: #c0392b;
+    --term-bg: #1d1b19;
+    --term-input-bg: #2a2724;
+    --term-fg: #f1ede8;
+    --term-prompt: #6fdc9b;
+    --term-err: #ff9a8f;
+    --term-muted: #b7aea5;
+    --shadow: 0 1px 2px rgba(60, 40, 20, 0.07);
+    --c-cpu-lo: #1f9d55;
+    --c-cpu-mid: #d69e2e;
+    --c-cpu-hi: #e53e3e;
+    --c-mem: #d53f6e;
+    --c-net-down: #6c5ce7;
+    --c-net-up: #b83fbf;
+    --c-temp: #dd6b20;
+    --c-disk: #2b8ac6;
+    --c-grid: rgba(0, 0, 0, 0.06);
   }
   [data-theme="contrast"] {
     --bg: #000000;
@@ -879,8 +897,73 @@ DASHBOARD_HTML = r"""<!doctype html>
   table th { background: transparent; }
   .app-card { background: var(--surface); }
   .app-card:hover { box-shadow: 0 0 0 1px var(--accent); }
+  /* ---- Graphs ---- */
+  .graphs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; }
+  .chart-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px 8px; min-width: 0; }
+  .chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+  .chart-title { font-weight: 700; font-size: 0.86rem; display: inline-flex; align-items: center; gap: 6px; }
+  .chart-title .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .chart-value { font-weight: 700; font-size: 0.92rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .chart-title { flex-shrink: 0; }
+  .chart-box { position: relative; height: 96px; }
+  .chart-svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  .chart-scale { position: absolute; top: 0; left: 2px; font-size: 0.68rem; color: var(--muted); pointer-events: none; }
+  .kpi-card .spark-wrap { height: 36px; }
+  .mini-charts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 4px 0 8px; }
+  .mini-chart { background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 6px 7px 4px; min-width: 0; }
+  .mini-chart-head { display: flex; justify-content: space-between; gap: 4px; font-size: 0.72rem; color: var(--muted); }
+  .mini-chart-head .mono { color: var(--fg); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mini-chart-head .ok { color: var(--ok); } .mini-chart-head .warn { color: var(--warn); } .mini-chart-head .bad { color: var(--bad); }
+  .mini-chart-box { height: 40px; margin-top: 3px; }
+  .mini-chart-empty { height: 40px; display: grid; place-items: center; font-size: 0.72rem; color: var(--muted); }
+  .bar > span { background: var(--accent); }
+  .bar.disk > span { background: var(--c-disk); }
+  .bar.ok > span { background: var(--ok); }
+  .bar.warn > span { background: var(--warn); }
+  .bar.bad > span { background: var(--bad); }
+  .core-col > span { background: var(--c-cpu-lo); }
+  .core-col > span.warn { background: var(--c-cpu-mid); }
+  .core-col > span.bad { background: var(--c-cpu-hi); }
+
+  /* ---- App catalog ---- */
+  .cat-head {
+    grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin: 10px 0 0;
+    font-weight: 800; font-size: 1rem; border-bottom: 1px solid var(--border); padding-bottom: 6px;
+  }
+  .cat-head:first-child { margin-top: 0; }
+  .cat-icon { font-size: 1.1rem; }
+  .app-card-name { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+  .app-icon {
+    width: 30px; height: 30px; flex-shrink: 0; border-radius: 9px; display: grid; place-items: center;
+    background: var(--surface-2); border: 1px solid var(--border); font-size: 1rem;
+  }
+  .detail-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); z-index: 890; }
+  .app-detail:not([hidden]) {
+    position: fixed; z-index: 900; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: min(720px, calc(100vw - 24px)); max-height: calc(100vh - 32px); overflow-y: auto;
+    background: var(--surface); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); margin: 0;
+  }
+  body.modal-open { overflow: hidden; }
+  .deploy-result.ok { border-left: 4px solid var(--ok); }
+  .deploy-result.bad { border-left: 4px solid var(--bad); }
+  .open-link {
+    display: inline-block; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--accent);
+    color: var(--accent); font-weight: 700; font-size: 0.85rem; text-decoration: none;
+  }
+  .open-link:hover { background: var(--accent); color: var(--accent-fg); }
+  .login-box { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); display: grid; gap: 6px; }
+  .login-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .login-row code { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; user-select: all; }
+
+  /* ---- Empty states ---- */
+  .empty-state { text-align: center; padding: 28px 16px; }
+  .empty-icon { font-size: 2.2rem; line-height: 1; margin-bottom: 8px; }
+  .empty-title { font-weight: 800; font-size: 1.08rem; margin-bottom: 4px; }
+  .empty-state .hint { max-width: 460px; margin: 0 auto 12px; }
+
   /* Logged out with login ON: one clear message instead of empty "-" cards */
   body.locked #panel-overview .kpi-grid,
+  body.locked #panel-overview #cluster-graphs,
   body.locked #panel-overview .quick-strip,
   body.locked #panel-overview #pool-strip,
   body.locked #panel-overview #fleet-filter-bar,
@@ -892,6 +975,8 @@ DASHBOARD_HTML = r"""<!doctype html>
     .wrap { padding: 10px; }
     nav.tabs .tabs-primary button[role="tab"] { padding: 6px 2px; }
     .kpi-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    .mini-charts { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+    .chart-box { height: 80px; }
     header.topbar { padding: 12px; gap: 10px; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .kpi-card { padding: 10px 12px; }
@@ -1055,6 +1140,31 @@ DASHBOARD_HTML = r"""<!doctype html>
         </div>
       </div>
 
+      <section id="cluster-graphs" class="card graphs-card" aria-label="Live cluster graphs">
+        <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+          <h2 style="margin:0;">Live graphs</h2>
+          <span id="graphs-span" class="hint mono" style="margin:0;">waiting for samples...</span>
+        </div>
+        <div class="graphs-grid">
+          <div class="chart-card">
+            <div class="chart-head"><span class="chart-title"><span class="dot" style="background:var(--c-cpu-lo)"></span>CPU</span><span id="cv-cpu" class="chart-value mono">-</span></div>
+            <div id="chart-cpu" class="chart-box" aria-hidden="true"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-head"><span class="chart-title"><span class="dot" style="background:var(--c-mem)"></span>Memory</span><span id="cv-mem" class="chart-value mono">-</span></div>
+            <div id="chart-mem" class="chart-box" aria-hidden="true"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-head"><span class="chart-title"><span class="dot" style="background:var(--c-net-down)"></span>Network</span><span id="cv-net" class="chart-value mono">-</span></div>
+            <div id="chart-net" class="chart-box" aria-hidden="true"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-head"><span class="chart-title"><span class="dot" style="background:var(--c-temp)"></span>Hottest phone</span><span id="cv-temp" class="chart-value mono">-</span></div>
+            <div id="chart-temp" class="chart-box" aria-hidden="true"></div>
+          </div>
+        </div>
+      </section>
+
 
       <div class="quick-strip" aria-label="Shortcuts">
         <button onclick="selectTab('deploy')">+ Deploy an app</button>
@@ -1168,7 +1278,8 @@ DASHBOARD_HTML = r"""<!doctype html>
           <button type="button" class="small" data-cat="compute" aria-pressed="false" onclick="setAppCategory('compute')">Compute</button>
           <button type="button" class="small" data-cat="custom" aria-pressed="false" onclick="setAppCategory('custom')">Custom</button>
         </div>
-        <div id="app-detail" class="app-detail" hidden aria-live="polite">
+        <div id="app-detail-backdrop" class="detail-backdrop" hidden onclick="closeAppDetail()"></div>
+        <div id="app-detail" class="app-detail" hidden aria-live="polite" role="dialog" aria-modal="true" aria-labelledby="app-detail-title">
           <div class="row" style="justify-content:space-between; margin-bottom:4px;">
             <h3 id="app-detail-title" style="margin:0;">Profile</h3>
             <button class="small ghost" onclick="closeAppDetail()" aria-label="Close profile details">✕</button>
@@ -1193,7 +1304,7 @@ DASHBOARD_HTML = r"""<!doctype html>
           </div>
         </div>
           <div class="row" style="margin:6px 0 0;">
-            <button id="btn-app-detail-deploy" class="primary" onclick="deployFromDetail(this)">Deploy</button>
+            <button id="btn-app-detail-deploy" class="primary" onclick="deployFromDetail(this)">Deploy now</button>
             <code id="app-detail-cli" class="mono hint" style="margin:0;"></code>
           </div>
           <div id="app-detail-result" class="check-item" style="display:none; margin-top:10px;" aria-live="polite"></div>
@@ -1324,8 +1435,8 @@ pc dashboard-login status  # check</pre>
             <div class="field">
               <label for="theme-select">Color theme</label>
               <select id="theme-select" aria-label="Color theme">
-                <option value="dark">Midnight</option>
-                <option value="light">Daylight</option>
+                <option value="dark">Ember (dark)</option>
+                <option value="light">Paper (light)</option>
                 <option value="contrast">High Contrast</option>
               </select>
             </div>
@@ -2879,6 +2990,159 @@ function renderSparklineSvg(values, maxVal, strokeColor, fillColor) {
     + '</svg>';
 }
 
+function cssVar(name, fallback) {
+  try {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+  } catch (_e) {
+    return fallback;
+  }
+}
+
+let chartSeq = 0;
+// SVG area chart. series: [{values, color, heat}] (heat = btop's green->yellow->red by height).
+// opts: {max, height, points, grid, limit}. Colours come from the theme's CSS variables.
+function chartSvg(series, opts) {
+  const o = opts || {};
+  const w = 300, h = o.height || 96, pad = 2;
+  const cap = Math.max(2, o.points || 60);
+  let max = Number(o.max) || 0;
+  if (!max) {
+    for (const s of series) for (const v of (s.values || [])) { const n = Number(v); if (Number.isFinite(n) && n > max) max = n; }
+    max = max > 0 ? max * 1.2 : 1;
+  }
+  const step = w / (cap - 1);
+  const id = 'cg' + (++chartSeq);
+  let defs = '';
+  let body = '';
+  if (o.grid !== false) {
+    const gridC = cssVar('--c-grid', 'rgba(128,128,128,0.15)');
+    for (const f of [0.25, 0.5, 0.75]) {
+      const y = (h * f).toFixed(1);
+      body += '<line x1="0" x2="' + w + '" y1="' + y + '" y2="' + y + '" stroke="' + esc(gridC) + '" stroke-width="1" vector-effect="non-scaling-stroke" />';
+    }
+  }
+  series.forEach((s, si) => {
+    const vals = (Array.isArray(s.values) ? s.values : []).slice(-cap).map(v => (Number.isFinite(Number(v)) ? Number(v) : 0));
+    if (!vals.length) return;
+    const off = cap - vals.length;
+    const pts = vals.map((v, i) => [(off + i) * step, h - pad - Math.max(0, Math.min(1, v / max)) * (h - 2 * pad)]);
+    if (pts.length === 1) pts.unshift([Math.max(0, pts[0][0] - step), pts[0][1]]);
+    const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ');
+    const area = line + ' L' + pts[pts.length - 1][0].toFixed(1) + ',' + h + ' L' + pts[0][0].toFixed(1) + ',' + h + ' Z';
+    const gid = id + 's' + si;
+    let stroke;
+    if (s.heat) {
+      const lo = cssVar('--c-cpu-lo', '#50e08f'), mid = cssVar('--c-cpu-mid', '#f2c14e'), hi = cssVar('--c-cpu-hi', '#ff4d4d');
+      defs += '<linearGradient id="' + gid + '" x1="0" y1="' + h + '" x2="0" y2="0" gradientUnits="userSpaceOnUse">'
+        + '<stop offset="0" stop-color="' + esc(lo) + '" /><stop offset="0.6" stop-color="' + esc(mid) + '" />'
+        + '<stop offset="1" stop-color="' + esc(hi) + '" /></linearGradient>';
+      body += '<path d="' + area + '" fill="url(#' + gid + ')" fill-opacity="0.32" />';
+      stroke = 'url(#' + gid + ')';
+    } else {
+      const c = esc(s.color || '#888');
+      defs += '<linearGradient id="' + gid + '" x1="0" y1="0" x2="0" y2="1">'
+        + '<stop offset="0" stop-color="' + c + '" stop-opacity="0.5" /><stop offset="1" stop-color="' + c + '" stop-opacity="0.03" /></linearGradient>';
+      body += '<path d="' + area + '" fill="url(#' + gid + ')" />';
+      stroke = c;
+    }
+    body += '<path d="' + line + '" fill="none" stroke="' + stroke + '" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />';
+  });
+  if (Number(o.limit) > 0 && Number(o.limit) <= max) {
+    const y = (h - pad - (Number(o.limit) / max) * (h - 2 * pad)).toFixed(1);
+    body += '<line x1="0" x2="' + w + '" y1="' + y + '" y2="' + y + '" stroke="' + esc(cssVar('--bad', '#ff5d5d')) + '" stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />';
+  }
+  return '<svg class="chart-svg" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none" role="img">' + '<defs>' + defs + '</defs>' + body + '</svg>';
+}
+
+function chartHtml(series, opts, scaleLabel) {
+  return (scaleLabel ? '<span class="chart-scale mono">' + esc(scaleLabel) + '</span>' : '') + chartSvg(series, opts);
+}
+
+function fmtKbps(v) {
+  const n = Number(v) || 0;
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' MB/s';
+  return (n >= 10 ? Math.round(n) : n.toFixed(1)) + ' KB/s';
+}
+
+function renderClusterGraphs(cHist, d, tempLimit) {
+  const box = document.getElementById('cluster-graphs');
+  if (!box) return;
+  const pts = Array.isArray(cHist) ? cHist : [];
+  const span = pts.length > 1 ? Math.max(0, Number(pts[pts.length - 1].ts || 0) - Number(pts[0].ts || 0)) : 0;
+  const spanEl = document.getElementById('graphs-span');
+  if (spanEl) spanEl.textContent = span ? ('last ' + (span >= 120 ? Math.round(span / 60) + ' min' : span + ' s')) : 'collecting samples...';
+  const cpu = Number(d.cluster_cpu_pct || 0);
+  const ram = Number(d.cluster_ram_pct || 0);
+  document.getElementById('cv-cpu').textContent = cpu.toFixed(0) + '%';
+  document.getElementById('chart-cpu').innerHTML = chartHtml([{ values: pts.map(p => p.cpu_pct), heat: true }], { max: 100 }, '100%');
+  document.getElementById('cv-mem').textContent = ram.toFixed(0) + '%';
+  document.getElementById('chart-mem').innerHTML = chartHtml([{ values: pts.map(p => p.ram_pct), color: cssVar('--c-mem', '#ff5c8a') }], { max: 100 }, '100%');
+  const down = pts.map(p => Number(p.net_rx_kbps) || 0), up = pts.map(p => Number(p.net_tx_kbps) || 0);
+  const netMax = Math.max(1, ...down, ...up) * 1.2;
+  document.getElementById('cv-net').textContent = '↓' + fmtKbps(d.total_net_rx_kbps).replace('/s', '') + ' ↑' + fmtKbps(d.total_net_tx_kbps).replace('/s', '');
+  document.getElementById('chart-net').innerHTML = chartHtml(
+    [{ values: down, color: cssVar('--c-net-down', '#a99bff') }, { values: up, color: cssVar('--c-net-up', '#e39fe6') }],
+    { max: netMax }, fmtKbps(netMax));
+  const temps = pts.map(p => (p.max_temp_c == null ? null : Number(p.max_temp_c))).filter(v => v != null);
+  const tNow = typeof d.max_temp_c === 'number' ? d.max_temp_c : null;
+  const tMax = Math.max(Number(tempLimit) + 10 || 60, ...temps, 50);
+  document.getElementById('cv-temp').textContent = tNow == null ? 'n/a' : tNow.toFixed(1) + ' °C';
+  document.getElementById('chart-temp').innerHTML = chartHtml([{ values: temps, color: cssVar('--c-temp', '#ff9b54') }],
+    { max: tMax, limit: tempLimit }, Math.round(tMax) + ' °C');
+}
+
+const nodeNetHist = new Map();  // node id -> {ts, rx: [], tx: []} (per-phone network history, kept in the page)
+
+function nodeNetSeries(n) {
+  const h = n.health || {};
+  let rec = nodeNetHist.get(n.id);
+  if (!rec) { rec = { ts: 0, rx: [], tx: [] }; nodeNetHist.set(n.id, rec); }
+  const ts = Number(h.timestamp || 0);
+  if (ts && ts !== rec.ts && h.net_rx_kbps != null) {
+    rec.ts = ts;
+    rec.rx.push(Number(h.net_rx_kbps) || 0);
+    rec.tx.push(Number(h.net_tx_kbps) || 0);
+    if (rec.rx.length > 60) { rec.rx.shift(); rec.tx.shift(); }
+  }
+  return rec;
+}
+
+function nodeMiniCharts(n, h, nHist, info) {
+  const net = nodeNetSeries(n);
+  const netMax = Math.max(1, ...net.rx, ...net.tx) * 1.2;
+  const cell = (label, value, svg, tone) => '<div class="mini-chart">'
+    + '<div class="mini-chart-head"><span>' + esc(label) + '</span><span class="mono ' + esc(tone || '') + '">' + esc(value) + '</span></div>'
+    + '<div class="mini-chart-box">' + svg + '</div></div>';
+  const memSvg = chartSvg([{ values: nHist.map(p => p.ram_pct), color: cssVar('--c-mem', '#ff5c8a') }], { max: 100, height: 40, grid: false });
+  const netSvg = net.rx.length
+    ? chartSvg([{ values: net.rx, color: cssVar('--c-net-down', '#a99bff') }, { values: net.tx, color: cssVar('--c-net-up', '#e39fe6') }], { max: netMax, height: 40, grid: false })
+    : '<div class="mini-chart-empty">not reported</div>';
+  const temps = nHist.map(p => (p.temp_c == null ? 0 : p.temp_c));
+  const tempSvg = info.hasTemp
+    ? chartSvg([{ values: temps, color: cssVar('--c-temp', '#ff9b54') }], { max: Math.max(50, info.effBlock + 10), height: 40, grid: false, limit: info.effBlock })
+    : '<div class="mini-chart-empty">no sensor</div>';
+  const short = v => { const x = Number(v) || 0; return x >= 1024 ? (x / 1024).toFixed(1) + 'M' : Math.round(x) + 'K'; };
+  return '<div class="mini-charts">'
+    + cell('Mem', info.ramUsedPct.toFixed(0) + '%', memSvg, info.ramUsedPct > 85 ? 'bad' : '')
+    + cell('Net', h.net_rx_kbps == null ? 'n/a' : ('↓' + short(h.net_rx_kbps) + ' ↑' + short(h.net_tx_kbps)), netSvg, '')
+    + cell('Temp', info.hasTemp ? info.tempNum.toFixed(0) + '°C' : 'n/a', tempSvg, info.tempTone)
+    + '</div>';
+}
+
+function nodeDiskBars(h) {
+  let disks = Array.isArray(h.disks) ? h.disks.filter(dk => dk && typeof dk === 'object' && Number(dk.total_gb) > 0) : [];
+  if (!disks.length && Number(h.disk_total_gb) > 0) {
+    disks = [{ mount: 'storage', total_gb: Number(h.disk_total_gb), used_gb: Math.max(0, Number(h.disk_total_gb) - Number(h.disk_free_gb || 0)) }];
+  }
+  return disks.slice(0, 2).map(dk => {
+    const tot = Number(dk.total_gb) || 0, used = Number(dk.used_gb) || 0;
+    const pct = tot ? Math.min(100, (used / tot) * 100) : 0;
+    const label = 'Disk ' + String(dk.mount || dk.device || '');
+    return metricBar(label, used.toFixed(1) + ' / ' + tot.toFixed(0) + ' GB (' + pct.toFixed(0) + '%)', pct, pct > 90 ? 'bad' : (pct > 75 ? 'warn' : 'disk'));
+  }).join('');
+}
+
 function showToast(msg, tone) {
   const el = document.getElementById('toast');
   document.getElementById('toast-msg').textContent = msg;
@@ -3409,6 +3673,8 @@ function initPreferences() {
     if (e.key === 'Escape') {
       const modal = document.getElementById('shortcuts-modal');
       if (modal && !modal.hidden) { toggleShortcutsModal(false); return; }
+      const detail = document.getElementById('app-detail');
+      if (detail && !detail.hidden) { closeAppDetail(); return; }
       const ed = document.getElementById('node-tier-editor');
       if (ed && ed.style.display !== 'none') { closeNodeTierEditor(); return; }
       hideToast();
@@ -3691,9 +3957,7 @@ async function refreshLive(opts) {
     const clusterCpuNum = Number(d.cluster_cpu_pct ?? 0);
     document.getElementById('k-cpu').textContent = (Number.isFinite(clusterCpuNum) ? clusterCpuNum : 0).toFixed(1) + '%';
     document.getElementById('k-cores').textContent = (d.total_cores ?? 0) + ' cores';
-    document.getElementById('spark-cpu').innerHTML = renderSparklineSvg(
-      cHist.map(p => p.cpu_pct), 100, '#58a6ff', 'rgba(88,166,255,0.18)'
-    );
+    document.getElementById('spark-cpu').innerHTML = chartSvg([{ values: cHist.map(p => p.cpu_pct), heat: true }], { max: 100, height: 34, grid: false });
 
     const memTot = Number(d.mem_total_mb || 0);
     const memAvail = Number(d.mem_available_mb || 0);
@@ -3702,9 +3966,7 @@ async function refreshLive(opts) {
     document.getElementById('k-ram').textContent = usedGb + ' / ' + totGb + ' GB';
     const clusterRamNum = Number(d.cluster_ram_pct ?? 0);
     document.getElementById('k-ram-pct').textContent = (Number.isFinite(clusterRamNum) ? clusterRamNum : 0).toFixed(0) + '%';
-    document.getElementById('spark-ram').innerHTML = renderSparklineSvg(
-      cHist.map(p => p.ram_pct), 100, '#a371f7', 'rgba(163,113,247,0.18)'
-    );
+    document.getElementById('spark-ram').innerHTML = chartSvg([{ values: cHist.map(p => p.ram_pct), color: cssVar('--c-mem', '#ff5c8a') }], { max: 100, height: 34, grid: false });
 
     const peakT = d.max_temp_c;
     const hasPeakT = typeof peakT === 'number' && Number.isFinite(peakT);
@@ -3728,15 +3990,16 @@ async function refreshLive(opts) {
     else if (anyNodeHot) { tp.textContent = '⚠ HOT'; tp.className = 'pill bad'; }
     else if (anyNodeWarm) { tp.textContent = 'Warm'; tp.className = 'pill warn'; }
     else { tp.textContent = '✓ Cool'; tp.className = 'pill ok'; }
-    document.getElementById('spark-temp').innerHTML = renderSparklineSvg(
-      cHist.map(p => p.max_temp_c ?? 0), maxTempScale, anyNodeHot ? '#f85149' : (anyNodeWarm ? '#d29922' : '#3fb950'),
-      anyNodeHot ? 'rgba(248,81,73,0.18)' : (anyNodeWarm ? 'rgba(210,153,34,0.18)' : 'rgba(63,185,80,0.16)')
-    );
+    document.getElementById('spark-temp').innerHTML = chartSvg(
+      [{ values: cHist.map(p => p.max_temp_c ?? 0), color: anyNodeHot ? cssVar('--bad', '#ff5d5d') : (anyNodeWarm ? cssVar('--warn', '#f2c14e') : cssVar('--c-temp', '#ff9b54')) }],
+      { max: maxTempScale, height: 34, grid: false });
+    renderClusterGraphs(cHist, d, maxTemp);
 
     document.getElementById('k-tasks').textContent = String(d.total_active_jobs || 0);
     document.getElementById('k-tasks-sub').textContent = d.total_active_jobs ? 'Active across cluster' : 'Idle · ready for work';
     const fmtRate = v => { const n = Number(v) || 0; return n >= 1024 ? (n / 1024).toFixed(1) + 'M' : Math.round(n) + 'K'; };
-    document.getElementById('k-net').textContent = '↓' + fmtRate(d.total_net_rx_kbps) + ' ↑' + fmtRate(d.total_net_tx_kbps) + 'B/s';
+    document.getElementById('k-net').textContent = '↓' + fmtRate(d.total_net_rx_kbps) + ' ↑' + fmtRate(d.total_net_tx_kbps);
+    document.getElementById('k-net').title = 'Network: download / upload per second, all phones';
 
     document.getElementById('k-nodes').textContent = (d.nodes_ready ?? 0) + ' / ' + (d.nodes_total ?? nodesArr.length);
     document.getElementById('k-ping').textContent = (d.avg_latency_ms ?? 0) + ' ms';
@@ -3981,12 +4244,10 @@ function renderNodesGrid(live) {
     }
 
     if (!allNodes.length) {
-      grid.innerHTML = '<div class="card"><h3>Welcome to PhoneCluster</h3>'
-        + '<p class="hint">No phones configured yet. Connect phones over Wi-Fi PIN pairing or a powered USB 3.0 Hub:</p>'
-        + '<div class="row" style="margin:8px 0 0;">'
-        + '<button class="small primary" onclick="selectTab(\'setup\'); setSetupConnectionMode(\'wifi\')">📶 Pair Over Wi-Fi</button>'
-        + '<button class="small" onclick="openUsbHubSetupTab()">🔌 Setup USB 3.0 Hub</button>'
-        + '</div></div>';
+      grid.innerHTML = '<div class="card" style="grid-column:1/-1">' + emptyStateHtml('📱', 'Welcome to PhoneCluster',
+        'No phones yet. Add one over Wi-Fi with a PIN, or connect several through a powered USB hub.',
+        '<button class="small primary" onclick="selectTab(\'setup\'); setSetupConnectionMode(\'wifi\')">📶 Pair over Wi-Fi</button>'
+        + '<button class="small" onclick="openUsbHubSetupTab()">🔌 Set up a USB hub</button>') + '</div>';
       return;
     }
 
@@ -4047,7 +4308,7 @@ function renderNodesGrid(live) {
           + '<div class="cpu-btop-top"><span><strong>CPU</strong> ' + esc(cores) + ' cores · load ' + esc(h.load_1m ?? 0) + '</span>'
           + '<span class="mono"><strong>' + cpuPct.toFixed(1) + '%</strong></span></div>'
           + '<div class="spark-wrap" style="height:28px;margin-top:0">'
-          + renderSparklineSvg(nHist.map(p => p.cpu_pct), 100, '#58a6ff', 'rgba(88,166,255,0.18)')
+          + chartSvg([{ values: nHist.map(p => p.cpu_pct), heat: true }], { max: 100, height: 34, grid: false })
           + '</div>' + coreCols + '</div>';
 
         const memTotNum = Number.isFinite(Number(h.mem_total_mb)) ? Math.max(0, Number(h.mem_total_mb)) : 0;
@@ -4074,8 +4335,8 @@ function renderNodesGrid(live) {
           ? 'SBC (No Battery)'
           : (bat != null ? bat + '% · ' + (h.battery_status || '?') + batMeta : 'N/A');
 
-        bodyHtml += metricBar('Memory', ramUsedMb + ' / ' + memTotNum + ' MB (' + ramUsedPct.toFixed(0) + '%)', ramUsedPct, ramUsedPct > 85 ? 'bad' : '');
-        bodyHtml += metricBar('Temperature', hasTemp ? tempNum.toFixed(1) + ' °C' : 'N/A', hasTemp ? (tempNum / Math.max(50, effBlock)) * 100 : 0, tempTone);
+        bodyHtml += nodeMiniCharts(n, h, nHist, { ramUsedPct, ramUsedMb, memTotNum, tempNum, hasTemp, effBlock, tempTone });
+        bodyHtml += nodeDiskBars(h);
         bodyHtml += metricBar('Battery', batLabel, hasBattery ? (bat ?? 0) : 0, batTone);
 
         // Inline running tasks badge
@@ -6908,14 +7169,31 @@ function renderAppCatalog() {
   if (cntEl) cntEl.textContent = filtered.length + ' / ' + appCatalogCache.length;
   grid.replaceChildren();
   if (!filtered.length) {
-    const ep = document.createElement('p');
-    ep.className = 'hint';
-    ep.textContent = 'No app, stack, or toolchain profiles match the current category/search filter.';
-    grid.appendChild(ep);
+    grid.appendChild(emptyStateEl('🔎', 'No profiles match',
+      'Try another word or category, or clear the search box. In a terminal: pc apps search <words>'));
     return;
   }
-  for (const p of filtered) {
+  const grouped = activeAppCategory === 'all' && !words.length && kindFilter === 'all';
+  let lastCat = null;
+  for (const p of filtered.slice().sort((a, b) => grouped
+      ? (catOrder(a) - catOrder(b) || String(a.name).localeCompare(String(b.name))) : 0)) {
     const kind = appKind(p);
+    const cat = p.source === 'custom' ? 'custom' : (p.category || 'it');
+    if (grouped && cat !== lastCat) {
+      lastCat = cat;
+      const head = document.createElement('div');
+      head.className = 'cat-head';
+      const ic = document.createElement('span');
+      ic.className = 'cat-icon';
+      ic.textContent = APP_CAT_ICONS[cat] || '📦';
+      const label = document.createElement('span');
+      label.textContent = APP_CAT_LABELS[cat] || cat;
+      const count = document.createElement('span');
+      count.className = 'hint mono';
+      count.textContent = String(filtered.filter(x => (x.source === 'custom' ? 'custom' : (x.category || 'it')) === cat).length);
+      head.append(ic, label, count);
+      grid.appendChild(head);
+    }
     const isCustom = p.source === 'custom';
     const card = document.createElement('div');
     card.className = 'app-card' + (p.name === activeAppDetail ? ' selected' : '');
@@ -6923,9 +7201,15 @@ function renderAppCatalog() {
 
     const head = document.createElement('div');
     head.className = 'app-card-head';
+    const nameWrap = document.createElement('span');
+    nameWrap.className = 'app-card-name';
+    const icon = document.createElement('span');
+    icon.className = 'app-icon';
+    icon.textContent = APP_CAT_ICONS[cat] || '📦';
     const title = document.createElement('strong');
     title.textContent = p.name || '';
-    head.appendChild(title);
+    nameWrap.append(icon, title);
+    head.appendChild(nameWrap);
     const badges = document.createElement('span');
     badges.style.display = 'inline-flex';
     badges.style.gap = '4px';
@@ -6955,7 +7239,8 @@ function renderAppCatalog() {
     row.style.margin = '2px 0 0';
     const infoBtn = document.createElement('button');
     infoBtn.className = 'small primary';
-    infoBtn.textContent = 'Details & deploy';
+    infoBtn.textContent = kind === 'stack' ? 'Deploy stack…' : (kind === 'toolchain' ? 'Install…' : 'Deploy…');
+    infoBtn.title = 'Shows what will happen first; nothing is deployed until you confirm';
     infoBtn.addEventListener('click', () => openAppDetail(p.name));
     row.appendChild(infoBtn);
     if (isCustom) {
@@ -6972,6 +7257,58 @@ function renderAppCatalog() {
 
 let activeAppDetail = '';
 let activeAppDetailOptIn = false;
+
+const APP_CAT_ICONS = {
+  printfarm: '🖨️', embedded: '🔌', mechatronics: '🤖', materials: '🧪', electrical: '⚡', ai: '🧠',
+  it: '🛠️', homelab: '🏠', gaming: '🎮', compute: '🧮', custom: '⭐',
+};
+const APP_CAT_LABELS = {
+  printfarm: 'Print farm & AI', embedded: 'Computer eng / embedded', mechatronics: 'Mechatronics & robotics',
+  materials: 'Materials & physics', electrical: 'Electrical', ai: 'Local AI', it: 'IT & DevOps',
+  homelab: 'Homelab & smart home', gaming: 'Gaming', compute: 'Compute', custom: 'Your profiles',
+};
+const APP_CAT_ORDER = ['homelab', 'ai', 'it', 'gaming', 'printfarm', 'embedded', 'mechatronics', 'electrical', 'materials', 'compute', 'custom'];
+
+function catOrder(p) {
+  const c = p.source === 'custom' ? 'custom' : (p.category || 'it');
+  const i = APP_CAT_ORDER.indexOf(c);
+  return i < 0 ? 99 : i;
+}
+
+// Friendly empty state: big icon, a title, one line of help and optional buttons ([label, onclick fn]).
+function emptyStateEl(icon, title, text, buttons) {
+  const box = document.createElement('div');
+  box.className = 'empty-state';
+  const ic = document.createElement('div');
+  ic.className = 'empty-icon';
+  ic.textContent = icon;
+  const h = document.createElement('div');
+  h.className = 'empty-title';
+  h.textContent = title;
+  const p = document.createElement('p');
+  p.className = 'hint';
+  p.textContent = text;
+  box.append(ic, h, p);
+  if (Array.isArray(buttons) && buttons.length) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.justifyContent = 'center';
+    for (const [label, fn, primary] of buttons) {
+      const b = document.createElement('button');
+      b.className = 'small' + (primary ? ' primary' : '');
+      b.textContent = label;
+      b.addEventListener('click', fn);
+      row.appendChild(b);
+    }
+    box.appendChild(row);
+  }
+  return box;
+}
+
+function emptyStateHtml(icon, title, text, buttonHtml) {
+  return '<div class="empty-state"><div class="empty-icon">' + esc(icon) + '</div><div class="empty-title">' + esc(title)
+    + '</div><p class="hint">' + esc(text) + '</p>' + (buttonHtml ? '<div class="row" style="justify-content:center;">' + buttonHtml + '</div>' : '') + '</div>';
+}
 
 function _detailRow(dl, label, value) {
   if (value === null || value === undefined || value === '') return;
@@ -7061,11 +7398,14 @@ async function openAppDetail(name) {
   activeAppDetailOptIn = Boolean(p.opt_in);
   if (title) title.textContent = activeAppDetail;
   if (cli) cli.textContent = 'pc apps deploy ' + activeAppDetail;
-  if (btn) btn.textContent = appKind(p) === 'stack' ? 'Deploy stack' : (appKind(p) === 'toolchain' ? 'Install toolchain' : 'Deploy');
+  if (btn) btn.textContent = appKind(p) === 'stack' ? 'Deploy stack now' : (appKind(p) === 'toolchain' ? 'Install toolchain now' : 'Deploy now');
   if (result) { result.style.display = 'none'; result.replaceChildren(); }
   body.className = 'hint';
   body.textContent = 'Checking ports, logins and which phone it would run on...';
   box.hidden = false;
+  const backdrop = document.getElementById('app-detail-backdrop');
+  if (backdrop) backdrop.hidden = false;
+  document.body.classList.add('modal-open');
   for (const c of document.querySelectorAll('#apps-catalog-grid .app-card')) c.classList.toggle('selected', c.dataset.app === activeAppDetail);
   if (typeof box.scrollIntoView === 'function') box.scrollIntoView({ behavior: 'smooth', block: 'start' });
   try {
@@ -7089,6 +7429,9 @@ async function openAppDetail(name) {
 function closeAppDetail() {
   const box = document.getElementById('app-detail');
   if (box) box.hidden = true;
+  const backdrop = document.getElementById('app-detail-backdrop');
+  if (backdrop) backdrop.hidden = true;
+  document.body.classList.remove('modal-open');
   activeAppDetail = '';
   for (const c of document.querySelectorAll('#apps-catalog-grid .app-card')) c.classList.remove('selected');
 }
@@ -7123,12 +7466,73 @@ function showDeployResult(data, name) {
     || (Array.isArray(data.services) && data.services.some(s => s && s.generated_secrets && s.generated_secrets.length));
   if (hasLogins) lines.push('Logins: open "Logs & logins" and pick ' + name + ' (or run: pc apps credentials ' + name + ').');
   box.replaceChildren();
+  const ok = data.type === 'stack' ? Boolean(data.ok) : Boolean(data.ok);
+  box.className = 'check-item deploy-result ' + (ok ? 'ok' : 'bad');
   for (const line of lines) {
     const div = document.createElement('div');
     div.textContent = line;
     box.appendChild(div);
   }
   box.style.display = 'block';
+  // Clickable links for the ports the Master now publishes (most catalog apps are web apps)
+  const allRoutes = [].concat(Array.isArray(data.ingress_routes) ? data.ingress_routes : [],
+    ...(Array.isArray(data.services) ? data.services.map(s => (s && Array.isArray(s.ingress_routes)) ? s.ingress_routes : []) : []));
+  const tcp = allRoutes.filter(rt => rt && String(rt.proto || 'tcp') === 'tcp' && safePort(rt.listen_port));
+  if (ok && tcp.length) {
+    const links = document.createElement('div');
+    links.className = 'row';
+    links.style.margin = '8px 0 0';
+    for (const rt of tcp.slice(0, 6)) {
+      const a = document.createElement('a');
+      a.className = 'open-link';
+      a.href = location.protocol + '//' + location.hostname + ':' + safePort(rt.listen_port) + '/';
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = 'Open :' + safePort(rt.listen_port) + ' ↗';
+      links.appendChild(a);
+    }
+    box.appendChild(links);
+  }
+  if (hasLogins && ok) showDeployLogins(name, box);
+}
+
+async function showDeployLogins(name, box) {
+  const wrap = document.createElement('div');
+  wrap.className = 'login-box';
+  wrap.textContent = 'Loading the generated logins...';
+  box.appendChild(wrap);
+  try {
+    const d = await authPost('/api/apps/credentials', { name });
+    wrap.replaceChildren();
+    const apps = (d && Array.isArray(d.apps)) ? d.apps : [];
+    if (!apps.length) { wrap.textContent = String((d && (d.error || d.note)) || 'No generated logins.'); return; }
+    const title = document.createElement('strong');
+    title.textContent = '🔑 Your logins (also under Logs & logins)';
+    wrap.appendChild(title);
+    for (const a of apps) {
+      for (const [k, v] of Object.entries(a.credentials || {})) {
+        const row = document.createElement('div');
+        row.className = 'login-row';
+        const key = document.createElement('span');
+        key.className = 'mono hint';
+        key.textContent = (apps.length > 1 ? a.name + ' · ' : '') + k;
+        const val = document.createElement('code');
+        val.className = 'mono';
+        val.textContent = String(v);
+        const copy = document.createElement('button');
+        copy.className = 'small ghost';
+        copy.textContent = 'Copy';
+        copy.addEventListener('click', () => {
+          try { navigator.clipboard.writeText(String(v)); showToast('Copied ' + k + '.', 'ok'); }
+          catch (_e) { showToast('Copy is not available here; select the value instead.', 'warn'); }
+        });
+        row.append(key, val, copy);
+        wrap.appendChild(row);
+      }
+    }
+  } catch (e) {
+    wrap.textContent = 'Could not load the logins: ' + (e && e.message ? e.message : String(e));
+  }
 }
 
 async function loadAppCatalog() {
@@ -7240,7 +7644,9 @@ async function loadDeployedServices() {
     deployedServicesCache = svcs;
     populateLogsPicker();
     if (!svcs.length) {
-      tbl.innerHTML = '<p class="hint">Nothing deployed yet. Open <strong>Deploy</strong> to pick an app.</p>';
+      tbl.innerHTML = emptyStateHtml('📦', 'Nothing deployed yet',
+        'Pick an app or a ready-made stack from the catalog. It is placed on the best phone automatically.',
+        '<button class="small primary" onclick="selectTab(\'deploy\')">Browse apps</button>');
       return;
     }
     tbl.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr>'

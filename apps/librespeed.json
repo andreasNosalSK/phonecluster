@@ -1,0 +1,67 @@
+{
+  "name": "librespeed",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "speedtest",
+    "network",
+    "wifi",
+    "diagnostics",
+    "it"
+  ],
+  "hardware_notes": "LAN speed test in the browser (8095/tcp) to compare Wi-Fi, USB and phones. Results are not stored (telemetry off). There is no login: anyone on the LAN can run a test unless you deploy with --allow-from.",
+  "description": "LibreSpeed LAN Speed Test for Wi-Fi and USB Links (8095/tcp, no telemetry)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "librespeed",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8095
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "MODE": "standalone",
+    "WEBPORT": "8080",
+    "TELEMETRY": "false",
+    "PASSWORD": "{{secret:librespeed}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/librespeed/speedtest:6.3.1",
+      "network_mode": "bridge",
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FOWNER",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "mounts": [],
+      "env": {}
+    }
+  }
+}

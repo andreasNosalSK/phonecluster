@@ -75,7 +75,12 @@ class TestInfraProfilesSchemaAndSecurity(unittest.TestCase):
 
                 if "tier3_docker" in clean["adapters"]:
                     dk = clean["adapters"]["tier3_docker"]
-                    self.assertEqual(dk["cap_drop"], ["ALL"])
+                    # Every capability dropped, except DAC_OVERRIDE for root images that write the worker-owned
+                    # data folder (docs/SECURITY.md, "Known limitations").
+                    all_caps = {"AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
+                                "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"}
+                    kept = set() if dk["cap_drop"] == ["ALL"] else all_caps - set(dk["cap_drop"])
+                    self.assertLessEqual(kept, {"DAC_OVERRIDE"}, name)
                     self.assertTrue(dk["no_new_privileges"])
                     self.assertFalse(dk.get("privileged", False))
                     for m in dk.get("mounts", []):
@@ -208,7 +213,9 @@ class TestIndividualInfraProfileContracts(unittest.TestCase):
         self.assertEqual(esp["category"], "embedded")
         self.assertTrue(esp["thermal_pausable"])
         self.assertEqual(esp["ports"][0]["expose"], 6052)
-        self.assertEqual(esp["env_defaults"]["PASSWORD"], "{{secret:esphome-builder}}")
+        # ESPHome only honours ESPHOME_USERNAME / ESPHOME_PASSWORD (plain USERNAME / PASSWORD left it open)
+        self.assertEqual(esp["env_defaults"]["ESPHOME_PASSWORD"], "{{secret:esphome-builder}}")
+        self.assertNotIn("PASSWORD", esp["env_defaults"])
 
         osc = validate_profile(_load_raw("openscad-render-farm"))
         self.assertEqual(osc["mode"], "toolchain")
