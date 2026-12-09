@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import ipaddress
 import json
 import logging
@@ -2060,15 +2061,54 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
     if args.require_auth:
         cfg.dashboard_require_auth = True
     ctrl = MasterController(cfg)
-    serve_dashboard(
-        args.bind,
-        port,
-        ctrl,
-        config_path=cfg_path,
-        enable_usb_watchdog=not getattr(args, "no_usb_watchdog", False),
-        force_require_auth=bool(args.require_auth),
-    )
+    try:
+        serve_dashboard(
+            args.bind,
+            port,
+            ctrl,
+            config_path=cfg_path,
+            enable_usb_watchdog=not getattr(args, "no_usb_watchdog", False),
+            force_require_auth=bool(args.require_auth),
+        )
+    except OSError as exc:
+        if exc.errno not in (errno.EADDRINUSE, errno.EACCES):
+            raise
+        print(_dashboard_port_help(exc, int(port or 0), cfg_path), file=sys.stderr)
+        return 1
     return 0
+
+
+def _dashboard_port_help(exc: OSError, port: int, cfg_path: Path) -> str:
+    """Plain-English advice when the dashboard cannot listen on its port."""
+    if exc.errno == errno.EACCES:
+        return (
+            f"Error: not allowed to use port {port} (ports below 1024 need root).\n"
+            f"  Use a higher port: pc dashboard --port 8081"
+        )
+    lan = format_host_port(detect_local_ip(), port)
+    if _phonecluster_dashboard_answers(port):
+        return (
+            f"A PhoneCluster dashboard is already running on port {port}: open http://{lan}\n"
+            "  It is probably the background service (sudo systemctl status phonecluster-dashboard).\n"
+            "  After updating PhoneCluster, restart it: sudo systemctl restart phonecluster-dashboard"
+        )
+    return (
+        f"Error: port {port} is already used by another program (for example Pi-hole's web interface).\n"
+        f"  See which program:   sudo ss -ltnp 'sport = :{port}'\n"
+        f"  Use another port:    pc dashboard --port 8081\n"
+        f"  Keep that port:      set \"dashboard_port\": 8081 in {cfg_path}"
+    )
+
+
+def _phonecluster_dashboard_answers(port: int) -> bool:
+    """True when the program on `port` is a PhoneCluster dashboard (it answers /api/auth/status)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/api/auth/status", timeout=1.5) as resp:
+            data = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
+        return isinstance(data, dict) and "login_required" in data
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
 
 
 def _cmd_pair(args: argparse.Namespace) -> int:

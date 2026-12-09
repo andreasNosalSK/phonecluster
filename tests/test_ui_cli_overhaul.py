@@ -277,6 +277,41 @@ class TestDashboardLoginServer(unittest.TestCase):
         self.assertEqual(info["placement"][0]["app"], "code-server")
 
 
+class TestDashboardPortInUse(unittest.TestCase):
+    def test_busy_port_gives_a_clear_message_not_a_traceback(self) -> None:
+        import socket
+
+        from phonecluster.cli import _dashboard_port_help
+
+        cfg = create_default_config(master_host="127.0.0.1", worker_hosts=[])
+        blocker = socket.socket()
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        self.addCleanup(blocker.close)
+        port = blocker.getsockname()[1]
+        # The server must fail with the OSError itself (server_close used to raise AttributeError)
+        with self.assertRaises(OSError) as ctx:
+            DashboardHTTPServer(("127.0.0.1", port), MasterController(cfg), enable_pairing_beacon=False,
+                                enable_usb_watchdog=False, enable_transport_prober=False, enable_ingress=False,
+                                enable_alerts=False)
+        msg = _dashboard_port_help(ctx.exception, port, Path("/tmp/cluster.json"))
+        self.assertIn(f"port {port} is already used by another program", msg)
+        self.assertIn("pc dashboard --port 8081", msg)
+        self.assertIn('"dashboard_port": 8081', msg)
+        with mock.patch("phonecluster.cli._phonecluster_dashboard_answers", return_value=True):
+            msg = _dashboard_port_help(ctx.exception, port, Path("/tmp/cluster.json"))
+        self.assertIn("A PhoneCluster dashboard is already running", msg)
+        self.assertIn("systemctl restart phonecluster-dashboard", msg)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "cluster.json"
+            save_config(cfg, cfg_path)
+            rc, out, err = _run_cli(["--config", str(cfg_path), "dashboard", "--bind", "127.0.0.1", "--port", str(port),
+                                     "--no-usb-watchdog"])
+        self.assertEqual(rc, 1)
+        self.assertIn("already used by another program", err)
+        self.assertNotIn("Traceback", err)
+
+
 class TestReloaderPrepareHook(unittest.TestCase):
     def test_prepare_runs_before_config_goes_live(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
