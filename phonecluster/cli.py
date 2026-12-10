@@ -3507,6 +3507,77 @@ def _apps_info(
     return 0
 
 
+def _apps_import_compose(args: argparse.Namespace, src: Path) -> int | None:
+    """`pc apps import <compose file>`; None when `src` is not a compose file."""
+    from .compose_import import (
+        MAX_COMPOSE_BYTES,
+        ComposeError,
+        convert_compose_service,
+        looks_like_compose,
+        parse_compose,
+        write_imported_profile,
+    )
+
+    try:
+        with src.open("rb") as fh:
+            raw = fh.read(MAX_COMPOSE_BYTES + 1)
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None if src.suffix.lower() not in {".yml", ".yaml"} else _print_err(f"cannot read {src} as UTF-8 text")
+    if not looks_like_compose(src, text):
+        return None
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if len(raw) > MAX_COMPOSE_BYTES:
+            raise ComposeError(f"compose file is larger than {MAX_COMPOSE_BYTES // 1024} KB")
+        result = convert_compose_service(
+            parse_compose(text),
+            service=getattr(args, "service", None),
+            name=getattr(args, "name", None),
+            category=getattr(args, "category", "homelab") or "homelab",
+        )
+        path = None
+        if getattr(args, "write", False) or getattr(args, "yes", False):
+            path = write_imported_profile(result, overwrite=bool(args.overwrite), allow_latest=bool(getattr(args, "allow_latest", False)))
+    except (ComposeError, FileExistsError, ValueError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if as_json:
+        out = {k: v for k, v in result.items() if k != "security"}
+        out.update({"ok": True, "saved": bool(path), "path": str(path) if path else ""})
+        print(json.dumps(out, indent=2))
+        return 0
+    prof = result["profile"]
+    print(f"Converted compose service '{result['service']}' -> app profile '{result['name']}'\n")
+    print(json.dumps(prof, indent=2))
+    print()
+    ports = ", ".join(f"{p['internal']}/{p['proto']} -> {p['expose']}" for p in prof["ports"]) or "none"
+    print(f"Ports     : {ports}")
+    mounts = prof["adapters"]["tier3_docker"]["mounts"]
+    print("Data      : " + (", ".join(f"{m['container']} <- data folder '{m['subpath']}'" for m in mounts) or "none"))
+    if result["secrets"]:
+        print("Generated : " + ", ".join(f"{k} -> {v}" for k, v in result["secrets"].items()))
+        print(f"            (after deploying: pc apps credentials {result['name']})")
+    for w in result["warnings"]:
+        print(f"WARN      : {w}")
+    for n in result["notes"]:
+        print(f"Note      : {n}")
+    if path:
+        print(f"\nSaved to {path}. Test it: python3 tests/container_apps.py run {result['name']} (needs Docker or Podman)")
+        print(f"Deploy it: pc apps deploy {result['name']}")
+    else:
+        print("\nPreview only. Re-run with --write to save it to apps/custom/.")
+    return 0
+
+
+def _print_err(msg: str) -> int:
+    print(f"Error: {msg}", file=sys.stderr)
+    return 2
+
+
 def _cmd_apps(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     action = getattr(args, "apps_action", None) or "overview"
@@ -3523,6 +3594,12 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         src = Path(args.file)
         if not src.is_file():
             print(f"Error: profile file not found: {src}", file=sys.stderr)
+            return 2
+        compose_rc = _apps_import_compose(args, src)
+        if compose_rc is not None:
+            return compose_rc
+        if getattr(args, "service", None) or getattr(args, "name", None) or getattr(args, "write", False):
+            print("Error: --service, --name and --write are for docker-compose files; profile JSON uses --yes.", file=sys.stderr)
             return 2
         try:
             if src.stat().st_size > MAX_PROFILE_BYTES:
@@ -6269,10 +6346,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_logs.add_argument("--node", default="", help="Optional node ID")
     p_apps_logs.add_argument("--tail", type=int, default=200, help="Lines to tail (1..1000, default 200)")
     p_apps_logs.add_argument("--json", action="store_true", help="Output raw JSON")
-    p_apps_imp = apps_sub.add_parser("import", help="Import a custom JSON app/stack profile with 2-step security review")
-    p_apps_imp.add_argument("file", help="Path to custom profile JSON (max 64 KB)")
-    p_apps_imp.add_argument("--yes", action="store_true", help="Approve security review and save to apps/custom/")
+    p_apps_imp = apps_sub.add_parser(
+        "import",
+        help="Import a profile JSON, or convert a docker-compose service into a hardened profile",
+        description=(
+            "Profile JSON: security review, then --yes saves it to apps/custom/. "
+            "docker-compose.yml (or compose JSON): converts one service into a hardened profile and shows it; "
+            "--write saves it to apps/custom/<name>.json. Passwords and tokens become generated secrets."
+        ),
+    )
+    p_apps_imp.add_argument("file", help="Profile JSON (max 64 KB) or docker-compose.yml / compose JSON (max 256 KB)")
+    p_apps_imp.add_argument("--yes", action="store_true", help="Profile JSON: approve the security review and save")
     p_apps_imp.add_argument("--overwrite", action="store_true", help="Overwrite an existing custom profile")
+    p_apps_imp.add_argument("--service", default=None, help="Compose: the service to convert (needed when there are several)")
+    p_apps_imp.add_argument("--name", default=None, help="Compose: profile name (default: the service name)")
+    p_apps_imp.add_argument("--category", default="homelab", help="Compose: catalog category (default: homelab)")
+    p_apps_imp.add_argument("--write", action="store_true", help="Compose: save the converted profile to apps/custom/")
+    p_apps_imp.add_argument("--allow-latest", action="store_true", help="Compose: save even if the image is :latest or untagged")
     p_apps_imp.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_del = apps_sub.add_parser("delete-profile", help="Delete a user-imported custom profile from apps/custom/")
     p_apps_del.add_argument("name", help="Custom profile name")

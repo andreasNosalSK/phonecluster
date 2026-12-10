@@ -1,0 +1,72 @@
+{
+  "name": "minecraft-neoforge",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "minecraft",
+    "neoforge",
+    "forge",
+    "modded",
+    "java",
+    "gaming"
+  ],
+  "hardware_notes": "Needs a 12 GB+ phone: the cap is 6 GB and NeoForge packs are heavy. Big Forge packs (100+ mods) will not run well on phones. Mods go in data/mods. Players join on 25568.",
+  "description": "NeoForge Minecraft Java Server for Forge-style mods (25568/tcp, RCON with a generated password)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 5120,
+  "max_ram_mb": 6144,
+  "max_cpus": 4.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "minecraft-neoforge",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 25565,
+      "expose": 25568
+    }
+  ],
+  "healthcheck": {
+    "tcp": 25565,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "EULA": "TRUE",
+    "MEMORY": "",
+    "JVM_XX_OPTS": "-XX:MaxRAMPercentage=75",
+    "ENABLE_RCON": "true",
+    "RCON_PASSWORD": "{{secret:minecraft-neoforge-rcon}}",
+    "ONLINE_MODE": "TRUE",
+    "VIEW_DISTANCE": "8",
+    "SIMULATION_DISTANCE": "6",
+    "VERSION": "1.21.1"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "itzg/minecraft-server:2026.11.1-java21",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "TYPE": "NEOFORGE"
+      },
+      "run_as_worker_user": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 512
+    }
+  }
+}
