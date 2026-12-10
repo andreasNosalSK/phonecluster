@@ -1,0 +1,34 @@
+{
+  "name": "team-comms-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "mumble",
+    "gotify",
+    "microbin",
+    "chat",
+    "stack"
+  ],
+  "hardware_notes": "Mumble voice (64738), Gotify notifications (8070) and MicroBin pastes (8071), all small (under 1 GB together). Passwords: pc apps credentials team-comms-stack.",
+  "description": "Team Comms Stack: Mumble voice + Gotify push alerts + MicroBin pastes",
+  "services": [
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "microbin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

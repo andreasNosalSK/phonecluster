@@ -1,0 +1,35 @@
+{
+  "name": "local-ai-rag-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "qdrant",
+    "open-webui",
+    "rag",
+    "ai",
+    "stack"
+  ],
+  "hardware_notes": "Ollama (11434), Qdrant (6333) and Open WebUI (3008), each on the phone with the most free RAM; Ollama wants a 6 GB+ phone. Logins and keys: pc apps credentials local-ai-rag-stack.",
+  "description": "Local AI Chat with Document Search: Ollama models + Qdrant vectors + Open WebUI",
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "qdrant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "open-webui",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+{
+  "name": "meilisearch",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "meilisearch",
+    "search",
+    "full-text",
+    "api"
+  ],
+  "hardware_notes": "Typo-tolerant search API (7700) for your apps and documents. Runs in production mode with a generated master key (pc apps credentials meilisearch); analytics off.",
+  "description": "Meilisearch Fast Full-Text Search Engine (7700/tcp, generated master key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "meilisearch",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 7700,
+      "expose": 7700
+    }
+  ],
+  "healthcheck": {
+    "tcp": 7700,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "MEILI_MASTER_KEY": "{{secret:meilisearch}}",
+    "MEILI_ENV": "production",
+    "MEILI_NO_ANALYTICS": "true",
+    "MEILI_DB_PATH": "/meili_data/data.ms"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "getmeili/meilisearch:v1.60.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/meili_data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "name": "nextcloud",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "nextcloud",
+    "cloud",
+    "files",
+    "calendar",
+    "contacts",
+    "homelab"
+  ],
+  "hardware_notes": "Your own cloud (8073): files, calendar, contacts. The admin is created on first start with a generated password (pc apps credentials nextcloud); SQLite storage. Needs a 4 GB+ phone.",
+  "description": "Nextcloud Files, Calendar and Contacts (8073/tcp, admin created on first start)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 3.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "nextcloud",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 8073
+    }
+  ],
+  "healthcheck": {
+    "tcp": 80,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "NEXTCLOUD_ADMIN_USER": "phonecluster",
+    "NEXTCLOUD_ADMIN_PASSWORD": "{{secret:nextcloud}}",
+    "SQLITE_DATABASE": "nextcloud",
+    "NEXTCLOUD_TRUSTED_DOMAINS": "localhost 127.0.0.1 *.lan *.local 192.168.*.* 10.*.*.* 172.*.*.*",
+    "PHP_MEMORY_LIMIT": "512M",
+    "PHP_UPLOAD_LIMIT": "2G"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "nextcloud:35.0.3-apache",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "html",
+          "container": "/var/www/html"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

@@ -977,6 +977,134 @@ def check_samba(ctx: Ctx) -> None:
     ctx.expect("wrong password is refused", res.returncode != 0, (res.stdout + res.stderr)[-200:])
 
 
+def _login_checks(ctx: Ctx, url: str, ok_codes: tuple[int, ...], user: str, password: str, *,
+                  anon_codes: tuple[int, ...] = (401,), method: str = "GET", extra: dict[str, str] | None = None) -> None:
+    """Anonymous and wrong-password requests are refused; the generated login gets in."""
+    hdr = dict(extra or {})
+    code = http(method, url, b"" if method == "POST" else None, headers=hdr)[0]
+    ctx.expect("anonymous access is refused", code in anon_codes, f"HTTP {code}")
+    code = http(method, url, b"" if method == "POST" else None, headers={**hdr, **basic(user, "wrong-password")})[0]
+    ctx.expect("wrong password is refused", code in anon_codes, f"HTTP {code}")
+    code = http(method, url, b"" if method == "POST" else None, headers={**hdr, **basic(user, password)})[0]
+    ctx.expect("generated login is accepted", code in ok_codes, f"HTTP {code}")
+
+
+def check_gotify(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("server answers /version", wait_http(base + "/version", 60) == 200)
+    _login_checks(ctx, base + "/current/user", (200,), ctx.env["GOTIFY_DEFAULTUSER_NAME"], ctx.env["GOTIFY_DEFAULTUSER_PASS"])
+    code = http("POST", base + "/user", {"name": "intruder", "pass": "intruder-pass", "admin": False})[0]
+    ctx.expect("sign-up is closed", code in (401, 403), f"HTTP {code}")
+
+
+def check_microbin(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("server answers", wait_http(base + "/", 60) in (200, 401))
+    # MicroBin answers a wrong Basic password with 400 (still refused)
+    _login_checks(ctx, base + "/", (200,), ctx.env["MICROBIN_BASIC_AUTH_USERNAME"], ctx.env["MICROBIN_BASIC_AUTH_PASSWORD"],
+                  anon_codes=(400, 401))
+
+
+def check_privatebin(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("page answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("PrivateBin page is served", code == 200 and "PrivateBin" in body, f"HTTP {code}")
+
+
+def check_lldap(ctx: Ctx) -> None:
+    base = ctx.base(17170)
+    ctx.expect("web UI answers /health", wait_http(base + "/health", 90) == 200)
+    login = base + "/auth/simple/login"
+    code, body, _ = http("POST", login, {"username": "admin", "password": ctx.env["LLDAP_LDAP_USER_PASS"]})
+    ctx.expect("generated admin login works", code == 200 and "token" in body, f"HTTP {code}")
+    code = http("POST", login, {"username": "admin", "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (401, 403), f"HTTP {code}")
+    ctx.expect("LDAP port answers", tcp_ready(ctx.ports[3890]))
+
+
+def check_mariadb(ctx: Ctx) -> None:
+    def sql(user: str, password: str) -> subprocess.CompletedProcess[str]:
+        # test-only: MYSQL_PWD keeps the throwaway password out of the client's argv
+        return ctx.exec(["sh", "-c", 'MYSQL_PWD="$2" mariadb -h127.0.0.1 -u"$1" -N -e "SELECT CURRENT_USER()"', "sh", user, password], timeout=60)
+
+    res = poll(lambda: sql(ctx.env["MARIADB_USER"], ctx.env["MARIADB_PASSWORD"]), lambda r: r.returncode == 0, 120, 3)
+    ctx.expect("generated user login works", res.returncode == 0 and ctx.env["MARIADB_USER"] in res.stdout, (res.stdout + res.stderr)[-200:])
+    res = sql("root", ctx.env["MARIADB_ROOT_PASSWORD"])
+    ctx.expect("generated root password works", res.returncode == 0, (res.stdout + res.stderr)[-200:])
+    res = sql(ctx.env["MARIADB_USER"], "wrong-password")
+    ctx.expect("wrong password is refused", res.returncode != 0 and "denied" in res.stderr.lower(), res.stderr[-200:])
+
+
+def check_transmission(ctx: Ctx) -> None:
+    base = ctx.base(9091)
+    ctx.expect("web UI answers", wait_http(base + "/transmission/web/", 90) in (200, 401))
+    _login_checks(ctx, base + "/transmission/rpc", (409,), ctx.env["USER"], ctx.env["PASS"])  # 409: asks for a session id
+
+
+def check_nextcloud(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    code, body, _ = poll(lambda: http("GET", base + "/status.php"), lambda r: '"installed":true' in r[1], 600, 5)
+    ctx.expect("installed on first start", '"installed":true' in body, f"HTTP {code} {body[:120]}")
+    _login_checks(ctx, base + "/ocs/v1.php/cloud/user?format=json", (200,), ctx.env["NEXTCLOUD_ADMIN_USER"],
+                  ctx.env["NEXTCLOUD_ADMIN_PASSWORD"], anon_codes=(401, 997), extra={"OCS-APIRequest": "true"})
+
+
+def check_mumble(ctx: Ctx) -> None:
+    ctx.expect("server is listening", bool(ctx.wait_for_log(("Server listening on", "listening on"), 60)), ctx.logs()[-300:])
+    ctx.expect("server password is set", bool(ctx.wait_for_log(("serverpassword",), 5)) or tcp_ready(ctx.ports[64738]),
+               "voice clients need it; checked via the config")
+    res = ctx.exec(["sh", "-c", 'grep -rh "^serverpassword=" /data 2>/dev/null | head -1'], timeout=30)
+    ctx.expect("join password comes from the generated value",
+               res.stdout.strip() == f"serverpassword={ctx.env['MUMBLE_CONFIG_SERVERPASSWORD']}", res.stdout[:80].replace(ctx.env["MUMBLE_CONFIG_SERVERPASSWORD"], "<generated>"))
+
+
+def check_influxdb(ctx: Ctx) -> None:
+    base = ctx.base(8086)
+    ctx.expect("server answers /health", wait_http(base + "/health", 120) == 200)
+    url = base + "/api/v2/buckets"
+    code = poll(lambda: http("GET", url, headers={"Authorization": "Token " + ctx.env["DOCKER_INFLUXDB_INIT_ADMIN_TOKEN"]})[0],
+                lambda c: c == 200, 90, 3)
+    ctx.expect("generated admin token works", code == 200, f"HTTP {code}")
+    code = http("GET", url)[0]
+    ctx.expect("anonymous access is refused", code == 401, f"HTTP {code}")
+    code = http("GET", url, headers={"Authorization": "Token wrong-token"})[0]
+    ctx.expect("wrong token is refused", code == 401, f"HTTP {code}")
+    code = http("POST", base + "/api/v2/signin", b"", headers=basic(ctx.env["DOCKER_INFLUXDB_INIT_USERNAME"], ctx.env["DOCKER_INFLUXDB_INIT_PASSWORD"]))[0]
+    ctx.expect("generated admin password works", code == 204, f"HTTP {code}")
+
+
+def _key_checks(ctx: Ctx, url: str, header: str, key: str, prefix: str = "") -> None:
+    code = http("GET", url)[0]
+    ctx.expect("requests without the key are refused", code in (401, 403), f"HTTP {code}")
+    code = http("GET", url, headers={header: prefix + "wrong-key-0000000000000000"})[0]
+    ctx.expect("a wrong key is refused", code in (401, 403), f"HTTP {code}")
+    code = http("GET", url, headers={header: prefix + key})[0]
+    ctx.expect("the generated key works", code == 200, f"HTTP {code}")
+
+
+def check_meilisearch(ctx: Ctx) -> None:
+    base = ctx.base(7700)
+    ctx.expect("server answers /health", wait_http(base + "/health", 60) == 200)
+    _key_checks(ctx, base + "/indexes", "Authorization", ctx.env["MEILI_MASTER_KEY"], "Bearer ")
+
+
+def check_qdrant(ctx: Ctx) -> None:
+    base = ctx.base(6333)
+    ctx.expect("server answers", wait_http(base + "/healthz", 60) == 200)
+    _key_checks(ctx, base + "/collections", "api-key", ctx.env["QDRANT__SERVICE__API_KEY"])
+
+
+def check_loki(ctx: Ctx) -> None:
+    code = poll(lambda: http("GET", ctx.base(3100) + "/ready")[0], lambda c: c == 200, 180, 5)
+    ctx.expect("Loki is ready", code == 200, f"HTTP {code}")
+
+
+def check_ollama(ctx: Ctx) -> None:
+    code, body, _ = poll(lambda: http("GET", ctx.base(11434) + "/api/version"), lambda r: r[0] == 200, 60)
+    ctx.expect("API answers /api/version", code == 200 and "version" in body, f"HTTP {code}")
+
+
 def minecraft_check(loader: str) -> Callable[[Ctx], None]:
     """The server answers a status ping, its log names the loader, and RCON takes only the generated password."""
     def check(ctx: Ctx) -> None:
@@ -1028,6 +1156,19 @@ SPECS: dict[str, AppSpec] = {
     "kiwix-offline-wiki": AppSpec(tiers=(3, 2), known_issue="kiwix-serve exits until a .zim file is added"),
     "librespeed": AppSpec(check=check_librespeed),
     "memos-notes": AppSpec(check=check_memos),
+    "meilisearch": AppSpec(check=check_meilisearch),
+    "microbin": AppSpec(check=check_microbin),
+    "mumble-server": AppSpec(check=check_mumble),
+    "mariadb-db": AppSpec(check=check_mariadb),
+    "lldap": AppSpec(check=check_lldap, ready=(17170, 3890)),
+    "loki": AppSpec(check=check_loki),
+    "influxdb": AppSpec(check=check_influxdb),
+    "gotify": AppSpec(check=check_gotify),
+    "nextcloud": AppSpec(check=check_nextcloud, settle=600),
+    "ollama": AppSpec(check=check_ollama),
+    "privatebin": AppSpec(check=check_privatebin),
+    "qdrant": AppSpec(check=check_qdrant),
+    "transmission": AppSpec(check=check_transmission),
     "mindustry": AppSpec(check=check_mindustry),
     "minecraft-fabric": AppSpec(check=minecraft_check("Fabric"), settle=900),
     "minecraft-modrinth-pack": AppSpec(check=minecraft_check("Downloading modpack for Adrenaserver"), settle=1200),
