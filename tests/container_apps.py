@@ -1074,11 +1074,12 @@ def check_influxdb(ctx: Ctx) -> None:
     ctx.expect("generated admin password works", code == 204, f"HTTP {code}")
 
 
-def _key_checks(ctx: Ctx, url: str, header: str, key: str, prefix: str = "") -> None:
+def _key_checks(ctx: Ctx, url: str, header: str, key: str, prefix: str = "",
+                refused: tuple[int, ...] = (401, 403)) -> None:
     code = http("GET", url)[0]
-    ctx.expect("requests without the key are refused", code in (401, 403), f"HTTP {code}")
+    ctx.expect("requests without the key are refused", code in refused, f"HTTP {code}")
     code = http("GET", url, headers={header: prefix + "wrong-key-0000000000000000"})[0]
-    ctx.expect("a wrong key is refused", code in (401, 403), f"HTTP {code}")
+    ctx.expect("a wrong key is refused", code in refused, f"HTTP {code}")
     code = http("GET", url, headers={header: prefix + key})[0]
     ctx.expect("the generated key works", code == 200, f"HTTP {code}")
 
@@ -1376,6 +1377,147 @@ def steam_check(needles: tuple[str, ...]) -> Callable[[Ctx], None]:
     return check
 
 
+def check_wikijs(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    code = poll(lambda: http("GET", base + "/")[0], lambda c: c == 200, 180, 3)
+    body = http("GET", base + "/")[1]
+    ctx.expect("fresh install opens the setup page", code == 200 and "setup" in body.lower(), f"HTTP {code}")
+
+
+def check_whoami(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("server answers", wait_http(base + "/", 60) == 200)
+    body = http("GET", base + "/pc-test")[1]
+    ctx.expect("echoes the request", "GET /pc-test" in body, body[:80])
+
+
+def check_httpbin(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("server answers /get", wait_http(base + "/get", 60) == 200)
+    code = http("GET", base + "/status/418")[0]
+    ctx.expect("returns the requested status", code == 418, f"HTTP {code}")
+
+
+def check_mailpit(ctx: Ctx) -> None:
+    import smtplib
+
+    base = ctx.base(8025)
+    ctx.expect("web UI answers", wait_http(base + "/api/v1/info", 60) == 200)
+    try:
+        with smtplib.SMTP("127.0.0.1", ctx.ports[1025], timeout=15) as smtp:
+            smtp.sendmail("app@phonecluster.cluster", ["you@phonecluster.cluster"],
+                          "Subject: pc-test\r\n\r\nhello from phonecluster\r\n")
+        sent = True
+    except (OSError, smtplib.SMTPException):
+        sent = False
+    ctx.expect("accepts mail over SMTP", sent)
+    body = poll(lambda: http("GET", base + "/api/v1/messages")[1], lambda b: "pc-test" in b, 20, 1)
+    ctx.expect("the message shows up in the inbox", "pc-test" in body, body[:80])
+
+
+def check_libretranslate(ctx: Ctx) -> None:
+    base = ctx.base(5000)
+    code = poll(lambda: http("GET", base + "/languages")[0], lambda c: c == 200, 900, 10)
+    ctx.expect("models are loaded", code == 200, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/translate", {"q": "Good morning", "source": "en", "target": "de", "format": "text"}, timeout=120)
+    ctx.expect("translates English to German", code == 200 and "translatedText" in body, f"HTTP {code} {body[:120]}")
+
+
+def check_registry(ctx: Ctx) -> None:
+    base = ctx.base(5000)
+    ctx.expect("registry API answers /v2/", wait_http(base + "/v2/", 60) == 200)
+    code, body, _ = http("GET", base + "/v2/_catalog")
+    ctx.expect("catalog is served", code == 200 and "repositories" in body, f"HTTP {code}")
+
+
+def check_sftpgo(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("server answers /healthz", wait_http(base + "/healthz", 90) == 200)
+    _login_checks(ctx, base + "/api/v2/token", (200,), ctx.env["SFTPGO_DEFAULT_ADMIN_USERNAME"], ctx.env["SFTPGO_DEFAULT_ADMIN_PASSWORD"])
+    ctx.expect("SFTP port answers", bool(poll(lambda: tcp_ready(ctx.ports[2022]), bool, 30, 2)))
+
+
+def check_chromadb(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    ctx.expect("server answers /api/v2/heartbeat", wait_http(base + "/api/v2/heartbeat", 90) == 200)
+    url = base + "/api/v2/tenants/default_tenant/databases/default_database/collections"
+    code = http("POST", url, {"name": "pc-test"})[0]
+    ctx.expect("creates a collection", code == 200, f"HTTP {code}")
+
+
+def check_litellm(ctx: Ctx) -> None:
+    base = ctx.base(4000)
+    code = poll(lambda: http("GET", base + "/health/liveliness")[0], lambda c: c == 200, 240, 3)
+    ctx.expect("server answers /health/liveliness", code == 200, f"HTTP {code}")
+    ctx.expect("master key has the sk- prefix", ctx.env["LITELLM_MASTER_KEY"].startswith("sk-"))
+    # LiteLLM answers a key that is not sk-... with 400 (still refused)
+    _key_checks(ctx, base + "/v1/models", "Authorization", ctx.env["LITELLM_MASTER_KEY"], "Bearer ", refused=(400, 401, 403))
+
+
+def check_flowise(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    code = poll(lambda: http("GET", base + "/api/v1/ping")[0], lambda c: c == 200, 240, 3)
+    ctx.expect("server answers /api/v1/ping", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/api/v1/chatflows")[0]
+    ctx.expect("flows need a login", code in (401, 403), f"HTTP {code}")
+
+
+def check_technitium(ctx: Ctx) -> None:
+    base = ctx.base(5380)
+    ctx.expect("web UI answers", wait_http(base + "/", 120) == 200)
+
+    def login(password: str) -> str:
+        form = urllib.parse.urlencode({"user": "admin", "pass": password, "includeInfo": "false"}).encode()
+        body = http("POST", base + "/api/user/login", form, headers={"Content-Type": "application/x-www-form-urlencoded"})[1]
+        try:
+            return str(json.loads(body).get("status"))
+        except ValueError:
+            return body[:60]
+
+    ctx.expect("admin/admin is refused", login("admin") != "ok")
+    ctx.expect("generated admin password works", login(ctx.env["DNS_SERVER_ADMIN_PASSWORD"]) == "ok")
+    query = bytes.fromhex("1234010000010000000000000964617368626f61726404746573740000010001")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(10)
+            udp.sendto(query, ("127.0.0.1", ctx.ports[53]))
+            answer = udp.recv(512)
+        ok = answer[:2] == query[:2]
+    except OSError:
+        ok = False
+    ctx.expect("answers DNS over UDP", ok)
+
+
+def check_nats(ctx: Ctx) -> None:
+    try:
+        with socket.create_connection(("127.0.0.1", ctx.ports[4222]), timeout=10) as sock:
+            sock.settimeout(10)
+            info = sock.recv(4096).decode("utf-8", "replace")
+    except OSError as exc:
+        info = str(exc)
+    ctx.expect("server greets with INFO", info.startswith("INFO "), info[:80])
+    ctx.expect("JetStream is on", '"jetstream":true' in info.replace(" ", ""), info[:120])
+
+
+def check_source_server(ctx: Ctx) -> None:
+    """Source engine servers say little in their log; ask them with Valve's A2S_INFO query instead."""
+    ctx.expect("SteamCMD bootstrap matches its checksum", "does not match STEAMCMD_SHA256" not in ctx.logs())
+    ctx.expect("no password on the command line", "password" not in ctx.env["STEAM_SERVER_ARGS"].lower())
+    port = ctx.ports[27025] if 27025 in ctx.ports else next(iter(ctx.ports.values()))
+
+    def query() -> bytes:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.settimeout(5)
+                udp.sendto(b"\xff\xff\xff\xffTSource Engine Query\x00", ("127.0.0.1", port))
+                return udp.recv(1400)
+        except OSError:
+            return b""
+
+    answer = poll(query, lambda a: a.startswith(b"\xff\xff\xff\xff"), 2400, 10)
+    ctx.expect("server answers a Source query", answer.startswith(b"\xff\xff\xff\xff"), repr(answer[:8]))
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -1435,6 +1577,22 @@ SPECS: dict[str, AppSpec] = {
     "minecraft-bedrock": AppSpec(check=check_bedrock, settle=600),
     "steam-barotrauma": AppSpec(check=steam_check(("  Server started",)), settle=2400),
     "steam-palworld": AppSpec(check=steam_check(("Running Palworld dedicated server",)), settle=2400),
+    "wikijs": AppSpec(check=check_wikijs),
+    "whoami": AppSpec(check=check_whoami),
+    "go-httpbin": AppSpec(check=check_httpbin),
+    "mailpit": AppSpec(check=check_mailpit),
+    "libretranslate": AppSpec(check=check_libretranslate, settle=900),
+    "docker-registry": AppSpec(check=check_registry),
+    "sftpgo": AppSpec(check=check_sftpgo),
+    "chromadb": AppSpec(check=check_chromadb),
+    "litellm": AppSpec(check=check_litellm, settle=300),
+    "flowise": AppSpec(check=check_flowise, settle=300),
+    "technitium-dns": AppSpec(check=check_technitium),
+    "nats": AppSpec(check=check_nats),
+    # 8890 (Satisfactory) and 27025/tcp (Source RCON) close connections that send nothing, so the
+    # readiness probe skips them; the checks wait for the log line or a real UDP query instead
+    "steam-satisfactory": AppSpec(check=steam_check(("Server API listening on",)), ready=(7780,), settle=2400),
+    "steam-gmod": AppSpec(check=check_source_server, ready=(), settle=2400),
     "minecraft-fabric": AppSpec(check=minecraft_check("Fabric"), settle=900),
     "minecraft-modrinth-pack": AppSpec(check=minecraft_check("Downloading modpack for Adrenaserver"), settle=1200),
     "minecraft-neoforge": AppSpec(check=minecraft_check("NeoForge"), settle=1200),

@@ -1,0 +1,76 @@
+{
+  "name": "sftpgo",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "sftpgo",
+    "sftp",
+    "webdav",
+    "files",
+    "ftp"
+  ],
+  "hardware_notes": "SFTP file server (2022) with a web admin and file browser (8111). The admin login is generated (pc apps credentials sftpgo); create users in the admin page. ~64 MB RAM.",
+  "description": "SFTPGo SFTP Server with Web Admin (2022 SFTP, 8111 web, generated admin)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "sftpgo",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8111
+    },
+    {
+      "proto": "tcp",
+      "internal": 2022,
+      "expose": 2022
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN": "true",
+    "SFTPGO_DEFAULT_ADMIN_USERNAME": "admin",
+    "SFTPGO_DEFAULT_ADMIN_PASSWORD": "{{secret:sftpgo}}",
+    "SFTPGO_DATA_PROVIDER__NAME": "/var/lib/sftpgo/sftpgo.db",
+    "SFTPGO_SFTPD__BINDINGS__0__PORT": "2022",
+    "SFTPGO_HTTPD__BINDINGS__0__PORT": "8080",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "drakkan/sftpgo:v2.8.0-alpine",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/srv/sftpgo"
+        },
+        {
+          "subpath": "db",
+          "container": "/var/lib/sftpgo"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

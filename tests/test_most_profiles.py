@@ -1,4 +1,4 @@
-"""The third December batch: 19 apps (two more SteamCMD game servers) and 4 stacks."""
+"""The third December batch: 33 apps (four more SteamCMD game servers) and 7 stacks."""
 
 from __future__ import annotations
 
@@ -32,16 +32,35 @@ NEW_APPS: dict[str, tuple[str, ...]] = {
     "minecraft-bedrock": (),
     "steam-barotrauma": (),
     "steam-palworld": (),
+    "wikijs": (),
+    "whoami": (),
+    "go-httpbin": (),
+    "mailpit": (),
+    "libretranslate": (),
+    "docker-registry": (),
+    "sftpgo": ("SFTPGO_DEFAULT_ADMIN_PASSWORD",),
+    "chromadb": (),
+    "litellm": ("LITELLM_MASTER_KEY",),
+    "flowise": (),
+    "technitium-dns": ("DNS_SERVER_ADMIN_PASSWORD",),
+    "nats": (),
+    "steam-satisfactory": (),
+    "steam-gmod": (),
 }
 NEW_STACKS = {
     "backend-dev-stack": ["postgres-db", "redis-cache", "rabbitmq", "pgadmin"],
     "document-tools-stack": ["stirling-pdf", "gotenberg", "tika"],
     "private-web-stack": ["whoogle", "rss-bridge", "freshrss"],
     "media-requests-stack": ["jellyfin", "jellyseerr", "sonarr", "radarr"],
+    "llm-gateway-stack": ["ollama", "litellm", "chromadb", "flowise"],
+    "dev-sandbox-stack": ["mailpit", "docker-registry", "go-httpbin", "whoami"],
+    "language-tools-stack": ["libretranslate", "languagetool"],
 }
 # Root images that must manage their own processes: the capabilities each keeps (docs/SECURITY.md)
 KEEPS_CAPS = {
     "rss-bridge": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"},
+    # DNS on port 53 needs root plus NET_BIND_SERVICE (as AdGuard Home); DAC_OVERRIDE writes the worker's folder
+    "technitium-dns": {"DAC_OVERRIDE", "NET_BIND_SERVICE"},
 }
 ALL_CAPS = {"AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",
             "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"}
@@ -74,6 +93,8 @@ class TestNewApps(unittest.TestCase):
                 for key in secret_keys:
                     self.assertTrue(SECRET_REF_RE.fullmatch(env[key]), f"{name}.{key} must be generated")
                 for key, value in env.items():
+                    if key.endswith("_PATH"):
+                        continue  # a folder for secrets, not a secret
                     if any(w in key for w in ("PASS", "SECRET", "TOKEN", "API_KEY", "_KEY")):
                         self.assertTrue(SECRET_REF_RE.fullmatch(value), f"{name}.{key} looks like a secret")
 
@@ -93,7 +114,8 @@ class TestNewApps(unittest.TestCase):
                 with self.subTest(name):
                     notes = _raw(name)["hardware_notes"].lower()
                     self.assertTrue(any(w in notes for w in ("allow-from", "first visit", "first visitor", "public",
-                                                             "sign-in", "password", "setup wizard")), notes)
+                                                             "sign-in", "password", "setup wizard", "setup page",
+                                                             "no login and no data", "claims")), notes)
 
     def test_published_ports_are_unique(self) -> None:
         seen: dict[tuple[str, int], str] = {}
@@ -122,6 +144,17 @@ class TestNewApps(unittest.TestCase):
         for name in NEW_APPS:
             self.assertIn(name, ca.SPECS)
             self.assertIsNotNone(ca.SPECS[name].check, name)
+
+
+class TestSkKeyFormat(unittest.TestCase):
+    def test_litellm_master_key_gets_the_sk_prefix(self) -> None:
+        from phonecluster.appsecrets import derive_app_secret, derive_secret_value
+
+        ref = SECRET_REF_RE.fullmatch(_raw("litellm")["env_defaults"]["LITELLM_MASTER_KEY"]).group(1)
+        self.assertEqual(ref, "litellm:sk-key")
+        key = "k" * 32
+        self.assertEqual(derive_secret_value(key, ref), "sk-" + derive_app_secret(key, "litellm"))
+        self.assertIsNone(SECRET_REF_RE.fullmatch("{{secret:litellm:unknown-format}}"))
 
 
 if __name__ == "__main__":

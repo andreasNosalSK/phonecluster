@@ -1,0 +1,69 @@
+{
+  "name": "flowise",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "flowise",
+    "llm",
+    "agents",
+    "low-code",
+    "ai"
+  ],
+  "hardware_notes": "Drag-and-drop builder for LLM agents and chatbots (3017), pairs with Ollama. The first visitor creates the admin account, so open it right after deploying. 512 MB+ RAM.",
+  "description": "Flowise Low-Code LLM Agent Builder (3017/tcp, admin created on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "flowise",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3017
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PORT": "3000",
+    "DATABASE_PATH": "/data",
+    "SECRETKEY_PATH": "/data",
+    "LOG_PATH": "/data/logs",
+    "BLOB_STORAGE_PATH": "/data/storage",
+    "DISABLE_FLOWISE_TELEMETRY": "true",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "flowiseai/flowise:3.1.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

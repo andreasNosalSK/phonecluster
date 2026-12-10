@@ -1,0 +1,59 @@
+{
+  "name": "whoami",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "whoami",
+    "debug",
+    "networking",
+    "test"
+  ],
+  "hardware_notes": "Tiny echo server (8109) that prints the request it got: handy for testing ingress, TLS and allow-from rules. No login and no data. ~8 MB RAM.",
+  "description": "whoami Request Echo Server for Testing (8109/tcp, no login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 8,
+  "max_ram_mb": 64,
+  "max_cpus": 0.25,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "whoami",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8109
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "traefik/whoami:v1.12.0",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "command": [
+        "--port",
+        "8080"
+      ]
+    }
+  }
+}

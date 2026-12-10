@@ -1,0 +1,94 @@
+{
+  "name": "technitium-dns",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "technitium",
+    "dns",
+    "dhcp",
+    "adblock",
+    "resolver"
+  ],
+  "hardware_notes": "Full DNS server with ad blocking and DoH/DoT (DNS 5356 tcp+udp, web 5380). The admin password is generated (pc apps credentials technitium-dns). ~128 MB RAM.",
+  "description": "Technitium DNS Server (5356 DNS, 5380 web, generated admin)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "technitium-dns",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5380,
+      "expose": 5380
+    },
+    {
+      "proto": "tcp",
+      "internal": 53,
+      "expose": 5356
+    },
+    {
+      "proto": "udp",
+      "internal": 53,
+      "expose": 5356
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5380,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "DNS_SERVER_DOMAIN": "dns.cluster",
+    "DNS_SERVER_ADMIN_PASSWORD": "{{secret:technitium-dns}}",
+    "DNS_SERVER_RECURSION": "AllowOnlyForPrivateNetworks",
+    "DNS_SERVER_LOG_USING_LOCAL_TIME": "false",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "technitium/dns-server:15.6.2",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/etc/dns"
+        },
+        {
+          "subpath": "logs",
+          "container": "/var/log/technitium"
+        }
+      ],
+      "env": {
+        "HOME": "/etc/dns"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "CHOWN",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETGID",
+        "SETPCAP",
+        "SETUID",
+        "SYS_CHROOT"
+      ],
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

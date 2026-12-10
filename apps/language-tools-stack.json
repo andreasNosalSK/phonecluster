@@ -1,0 +1,28 @@
+{
+  "name": "language-tools-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "libretranslate",
+    "languagetool",
+    "translation",
+    "grammar",
+    "stack"
+  ],
+  "hardware_notes": "Offline translation with LibreTranslate (5012) and grammar checks with LanguageTool (8010). About 2.5 GB RAM together; best on separate phones.",
+  "description": "Language Tools: LibreTranslate + LanguageTool",
+  "services": [
+    {
+      "app": "libretranslate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}
