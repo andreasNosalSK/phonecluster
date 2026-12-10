@@ -1,0 +1,41 @@
+{
+  "name": "backend-dev-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": [
+    "postgres",
+    "redis",
+    "rabbitmq",
+    "pgadmin",
+    "backend",
+    "stack"
+  ],
+  "hardware_notes": "A backend's usual services: PostgreSQL (5432), Redis (6379), RabbitMQ (5672, UI 15672) and pgAdmin (5050). Every login is generated: pc apps credentials backend-dev-stack.",
+  "description": "Backend Dev Services: PostgreSQL + Redis + RabbitMQ + pgAdmin",
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "redis-cache",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "rabbitmq",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pgadmin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

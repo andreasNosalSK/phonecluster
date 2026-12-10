@@ -1,0 +1,63 @@
+{
+  "name": "docker-registry",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "registry",
+    "docker",
+    "oci",
+    "images",
+    "dev"
+  ],
+  "hardware_notes": "Private image registry (5013) for images you build. No login: anyone who can reach it can push and pull, so always deploy it with allow-from. Images live in the app's data folder.",
+  "description": "Docker / OCI Image Registry (5013/tcp, no login, deploy with allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "docker-registry",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5000,
+      "expose": 5013
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "REGISTRY_STORAGE_DELETE_ENABLED": "true",
+    "OTEL_TRACES_EXPORTER": "none",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "registry:3.1.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/registry"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

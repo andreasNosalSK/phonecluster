@@ -1,0 +1,67 @@
+{
+  "name": "gotenberg",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "gotenberg",
+    "pdf",
+    "convert",
+    "api",
+    "documents"
+  ],
+  "hardware_notes": "Document to PDF API (3015): Office files, HTML and Markdown via LibreOffice and Chromium. Every request needs the generated Basic login. 1 GB+ RAM while converting.",
+  "description": "Gotenberg PDF Conversion API (3015/tcp, generated Basic login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "gotenberg",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3015
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "GOTENBERG_API_BASIC_AUTH_USERNAME": "phonecluster",
+    "GOTENBERG_API_BASIC_AUTH_PASSWORD": "{{secret:gotenberg}}",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "gotenberg/gotenberg:8.40.0",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ],
+      "command": [
+        "gotenberg",
+        "--api-enable-basic-auth"
+      ]
+    }
+  }
+}

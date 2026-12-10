@@ -1,0 +1,70 @@
+{
+  "name": "mailpit",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "mailpit",
+    "smtp",
+    "email",
+    "testing",
+    "dev"
+  ],
+  "hardware_notes": "Email catcher for development (SMTP 1025, web 8025): apps send mail here instead of the internet. No login: limit it with allow-from. Keeps the newest 1000 messages.",
+  "description": "Mailpit Email Testing (1025 SMTP, 8025 web, no login, use allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 256,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mailpit",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8025,
+      "expose": 8025
+    },
+    {
+      "proto": "tcp",
+      "internal": 1025,
+      "expose": 1025
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8025,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "MP_DATABASE": "/data/mailpit.db",
+    "MP_MAX_MESSAGES": "1000",
+    "MP_SMTP_AUTH_ACCEPT_ANY": "1",
+    "MP_SMTP_AUTH_ALLOW_INSECURE": "1",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "axllent/mailpit:v1.34.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "name": "rabbitmq",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "rabbitmq",
+    "amqp",
+    "message-queue",
+    "broker"
+  ],
+  "hardware_notes": "AMQP message broker (5672) with the management UI (15672). The admin login is generated (pc apps credentials rabbitmq); the guest account is never created. ~256 MB RAM.",
+  "description": "RabbitMQ Message Broker with Management UI (5672 AMQP, 15672 web, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "rabbitmq",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5672,
+      "expose": 5672
+    },
+    {
+      "proto": "tcp",
+      "internal": 15672,
+      "expose": 15672
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5672,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "RABBITMQ_DEFAULT_USER": "phonecluster",
+    "RABBITMQ_DEFAULT_PASS": "{{secret:rabbitmq}}",
+    "RABBITMQ_NODENAME": "rabbit@localhost",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "rabbitmq:4.4.1-management-alpine",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/rabbitmq"
+        }
+      ],
+      "env": {
+        "HOME": "/var/lib/rabbitmq"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "name": "dev-sandbox-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": [
+    "mailpit",
+    "registry",
+    "httpbin",
+    "whoami",
+    "dev",
+    "stack"
+  ],
+  "hardware_notes": "Testing helpers for developers: Mailpit email catcher (8025), image registry (5013), httpbin (8110) and whoami (8109). None has a login, so deploy with allow-from.",
+  "description": "Developer Sandbox: Mailpit + Image Registry + httpbin + whoami",
+  "services": [
+    {
+      "app": "mailpit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docker-registry",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go-httpbin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "whoami",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

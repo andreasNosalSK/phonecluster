@@ -1,0 +1,83 @@
+{
+  "name": "steam-gmod",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "garrysmod",
+    "gmod",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "Garry's Mod server via SteamCMD (27025 tcp+udp), sandbox on gm_construct, LAN only (sv_lan 1). amd64 only, ~7 GB download; passwords go in garrysmod/cfg/server.cfg.",
+  "description": "Garry's Mod Dedicated Server via SteamCMD (amd64 nodes, 27025 tcp+udp, LAN only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 4096,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-gmod",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 27025,
+      "expose": 27025
+    },
+    {
+      "proto": "tcp",
+      "internal": 27025,
+      "expose": 27025
+    }
+  ],
+  "healthcheck": {
+    "udp": 27025,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "4020",
+    "STEAM_GAME_ID": "4000",
+    "STEAM_SERVER_BIN": "srcds_run",
+    "STEAM_SERVER_ARGS": "-game garrysmod -console -norestart -port 27025 +sv_lan 1 +maxplayers 12 +map gm_construct +gamemode sandbox",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cm2network/steamcmd@sha256:45f6515d6c4dcde659c9ad6872bdbeacd1bf5c4e7f241829c4d2f28fb5eda581",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_server.sh"
+      ]
+    }
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "name": "flatnotes",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "flatnotes",
+    "notes",
+    "markdown"
+  ],
+  "hardware_notes": "Simple Markdown notes kept as plain files in the app's data folder (8079). The login is generated (pc apps credentials flatnotes). ~96 MB RAM.",
+  "description": "flatnotes Markdown Notes (8079/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "flatnotes",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8079
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "FLATNOTES_AUTH_TYPE": "password",
+    "FLATNOTES_USERNAME": "phonecluster",
+    "FLATNOTES_PASSWORD": "{{secret:flatnotes}}",
+    "FLATNOTES_SECRET_KEY": "{{secret:flatnotes-session}}",
+    "FLATNOTES_PATH": "/data",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "dullage/flatnotes:v5.5.5",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

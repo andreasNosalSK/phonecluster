@@ -1,0 +1,64 @@
+{
+  "name": "jellyseerr",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "jellyseerr",
+    "requests",
+    "jellyfin",
+    "media"
+  ],
+  "hardware_notes": "Media requests for Jellyfin (5055): friends ask for shows and films, Sonarr and Radarr fetch them. The setup wizard signs in with a Jellyfin admin, so finish it right after deploying.",
+  "description": "Jellyseerr Media Requests for Jellyfin (5055/tcp, setup on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "jellyseerr",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5055,
+      "expose": 5055
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5055,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "LOG_LEVEL": "info",
+    "PORT": "5055",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "fallenbagel/jellyseerr:2.7.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/app/config"
+        }
+      ],
+      "env": {
+        "HOME": "/app/config"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

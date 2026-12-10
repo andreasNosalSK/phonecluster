@@ -1,0 +1,65 @@
+{
+  "name": "rss-bridge",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "rss-bridge",
+    "rss",
+    "feeds",
+    "social"
+  ],
+  "hardware_notes": "Makes RSS feeds for sites without one (8099); pairs with FreshRSS. No login: limit it with allow-from. It fetches the sites you ask for from this phone.",
+  "description": "RSS-Bridge Feed Generator (8099/tcp, no login, use allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "rss-bridge",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 8099
+    }
+  ],
+  "healthcheck": {
+    "tcp": 80,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "rssbridge/rss-bridge:2026-09-30",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

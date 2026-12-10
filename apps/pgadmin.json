@@ -1,0 +1,67 @@
+{
+  "name": "pgadmin",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "pgadmin",
+    "postgres",
+    "database",
+    "admin"
+  ],
+  "hardware_notes": "Web admin for PostgreSQL (5050); add postgres-db as a server inside it. The login is generated (pc apps credentials pgadmin). ~256 MB RAM.",
+  "description": "pgAdmin 4 PostgreSQL Web Admin (5050/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pgadmin",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5050,
+      "expose": 5050
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5050,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PGADMIN_DEFAULT_EMAIL": "admin@phonecluster.cluster",
+    "PGADMIN_DEFAULT_PASSWORD": "{{secret:pgadmin}}",
+    "PGADMIN_LISTEN_PORT": "5050",
+    "PGADMIN_CUSTOM_CONFIG_DISTRO_FILE": "/var/lib/pgadmin/config_distro.py",
+    "PGADMIN_CONFIG_UPGRADE_CHECK_ENABLED": "False",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "dpage/pgadmin4:9.20",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/pgadmin"
+        }
+      ],
+      "env": {
+        "HOME": "/var/lib/pgadmin"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

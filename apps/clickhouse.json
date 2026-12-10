@@ -1,0 +1,74 @@
+{
+  "name": "clickhouse",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "clickhouse",
+    "analytics",
+    "olap",
+    "database",
+    "sql"
+  ],
+  "hardware_notes": "Column-store analytics database (HTTP 8124, native 9004). The default user needs the generated password (pc apps credentials clickhouse). 1 GB+ RAM; fast on big tables.",
+  "description": "ClickHouse Analytics Database (8124 HTTP, 9004 native, generated password)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "clickhouse",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8123,
+      "expose": 8124
+    },
+    {
+      "proto": "tcp",
+      "internal": 9000,
+      "expose": 9004
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8123,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "CLICKHOUSE_USER": "default",
+    "CLICKHOUSE_PASSWORD": "{{secret:clickhouse}}",
+    "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT": "1",
+    "CLICKHOUSE_SKIP_USER_SETUP": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "clickhouse/clickhouse-server:26.11.16.15",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/clickhouse"
+        },
+        {
+          "subpath": "logs",
+          "container": "/var/log/clickhouse-server"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

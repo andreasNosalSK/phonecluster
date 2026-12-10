@@ -1,0 +1,34 @@
+{
+  "name": "private-web-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "whoogle",
+    "rss-bridge",
+    "freshrss",
+    "privacy",
+    "stack"
+  ],
+  "hardware_notes": "Whoogle search (5011), RSS-Bridge (8099) feeds for sites without one, and FreshRSS (8093) to read them. Logins: pc apps credentials private-web-stack.",
+  "description": "Private Web: Whoogle Search + RSS-Bridge + FreshRSS",
+  "services": [
+    {
+      "app": "whoogle",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "rss-bridge",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "freshrss",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

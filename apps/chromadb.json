@@ -1,0 +1,73 @@
+{
+  "name": "chromadb",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "chroma",
+    "vector-db",
+    "embeddings",
+    "rag",
+    "ai"
+  ],
+  "hardware_notes": "Chroma vector database (8112) for RAG apps and LangChain. Chroma 1.x has no login of its own, so deploy it with allow-from (the app phones only). ~256 MB RAM.",
+  "description": "Chroma Vector Database (8112/tcp, no login, deploy with allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "chromadb",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8112
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "IS_PERSISTENT": "TRUE",
+    "PERSIST_DIRECTORY": "/data",
+    "ANONYMIZED_TELEMETRY": "FALSE",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "chromadb/chroma:1.5.9",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "command": [
+        "run",
+        "--path",
+        "/data",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000"
+      ]
+    }
+  }
+}

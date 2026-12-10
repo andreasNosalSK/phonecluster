@@ -21,7 +21,7 @@ env files, and ``mosquitto_passwd`` input without any escaping.
 
 An app that needs a fixed token shape names a format after the label, for example
 ``{{secret:ntfy-alerts-token:ntfy-token}}`` -> ``tk_`` + the first 29 characters of that label's value
-(ntfy access tokens are exactly 32 characters).
+(ntfy access tokens are exactly 32 characters), and ``:sk-key`` gives ``sk-`` + the value.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 # `{{secret:<label>}}` or `{{secret:<label>:<format>}}`; see SECRET_FORMATS.
-SECRET_REF_RE = re.compile(r"^\{\{secret:([a-z0-9][a-z0-9._-]{0,63}(?::ntfy-token)?)\}\}$")
+SECRET_REF_RE = re.compile(r"^\{\{secret:([a-z0-9][a-z0-9._-]{0,63}(?::(?:ntfy-token|sk-key))?)\}\}$")
 # Publicly known defaults that older profiles (and copies of them in apps/custom/) shipped.
 LEGACY_DEFAULT_PASSWORDS = frozenset({"change-me-phonecluster"})
 APP_SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -76,6 +76,8 @@ def derive_app_secret(key: str, label: str) -> str:
 # Token shapes some apps require, applied to the label's 32-hex value.
 SECRET_FORMATS: dict[str, Callable[[str], str]] = {
     "ntfy-token": lambda raw: "tk_" + raw[:29],
+    # OpenAI-style keys (LiteLLM refuses a master key without the `sk-` prefix)
+    "sk-key": lambda raw: "sk-" + raw,
 }
 
 

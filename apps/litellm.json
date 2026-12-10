@@ -1,0 +1,71 @@
+{
+  "name": "litellm",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "litellm",
+    "llm",
+    "openai",
+    "gateway",
+    "ai",
+    "proxy"
+  ],
+  "hardware_notes": "OpenAI-compatible gateway (4000) in front of Ollama and cloud models. Every call needs the generated master key (pc apps credentials litellm). ~512 MB RAM.",
+  "description": "LiteLLM OpenAI-Compatible LLM Gateway (4000/tcp, generated master key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "litellm",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4000,
+      "expose": 4000
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "LITELLM_MASTER_KEY": "{{secret:litellm:sk-key}}",
+    "LITELLM_LOG": "INFO",
+    "LITELLM_TELEMETRY": "False",
+    "DISABLE_ADMIN_UI": "True",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/berriai/litellm:v1.83.14-stable",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

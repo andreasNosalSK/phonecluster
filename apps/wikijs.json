@@ -1,0 +1,64 @@
+{
+  "name": "wikijs",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "wikijs",
+    "wiki",
+    "docs",
+    "knowledge"
+  ],
+  "hardware_notes": "Wiki.js wiki (3016) on SQLite with Markdown, search and page history. The setup page creates the admin, so finish it right after deploying. ~256 MB RAM.",
+  "description": "Wiki.js Wiki on SQLite (3016/tcp, admin created on the setup page)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "wikijs",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3016
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "DB_TYPE": "sqlite",
+    "DB_FILEPATH": "/data/wiki.sqlite",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/requarks/wiki:2.5.317",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

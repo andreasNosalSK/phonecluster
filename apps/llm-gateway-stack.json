@@ -1,0 +1,41 @@
+{
+  "name": "llm-gateway-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "litellm",
+    "chroma",
+    "flowise",
+    "ai",
+    "stack"
+  ],
+  "hardware_notes": "Ollama models (11434) behind LiteLLM's OpenAI API (4000), Chroma vectors (8112) and Flowise agents (3017). Wants a 6 GB+ phone for Ollama; keys: pc apps credentials.",
+  "description": "LLM Gateway: Ollama + LiteLLM + Chroma + Flowise",
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "litellm",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "chromadb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flowise",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}
