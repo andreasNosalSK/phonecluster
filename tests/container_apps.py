@@ -1234,6 +1234,148 @@ def check_valheim(ctx: Ctx) -> None:
     ctx.expect("no password on the command line", "-password" not in ctx.env["STEAM_SERVER_ARGS"])
 
 
+def check_komga(ctx: Ctx) -> None:
+    base = ctx.base(25600)
+    code, body, _ = poll(lambda: http("GET", base + "/api/v1/claim"), lambda r: r[0] == 200, 240, 3)
+    ctx.expect("fresh install waits for its admin", code == 200 and '"isClaimed":false' in body.replace(" ", ""), f"HTTP {code}")
+    code = http("GET", base + "/api/v1/libraries")[0]
+    ctx.expect("libraries need a login", code == 401, f"HTTP {code}")
+
+
+def check_whoogle(ctx: Ctx) -> None:
+    base = ctx.base(5000)
+    ctx.expect("server answers", wait_http(base + "/healthz", 120) in (200, 401))
+    _login_checks(ctx, base + "/", (200,), ctx.env["WHOOGLE_USER"], ctx.env["WHOOGLE_PASS"])
+
+
+def check_rss_bridge(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    code = wait_http(base + "/", 90)
+    body = http("GET", base + "/")[1]
+    ctx.expect("bridge list is served", code == 200 and "rss-bridge" in body.lower(), f"HTTP {code}")
+
+
+def check_gotenberg(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    ctx.expect("server answers /health", wait_http(base + "/health", 120) in (200, 401))
+    _login_checks(ctx, base + "/version", (200,), ctx.env["GOTENBERG_API_BASIC_AUTH_USERNAME"], ctx.env["GOTENBERG_API_BASIC_AUTH_PASSWORD"])
+
+
+def check_tika(ctx: Ctx) -> None:
+    base = ctx.base(9998)
+    ctx.expect("server answers", wait_http(base + "/version", 120) == 200)
+    code, body, _ = http("PUT", base + "/tika", b"hello from phonecluster", headers={"Content-Type": "text/plain", "Accept": "text/plain"})
+    ctx.expect("extracts text", code == 200 and "hello from phonecluster" in body, f"HTTP {code}")
+
+
+def check_rabbitmq(ctx: Ctx) -> None:
+    base = ctx.base(15672)
+    ctx.expect("management UI answers", wait_http(base + "/", 180) == 200)
+    url = base + "/api/overview"
+    _login_checks(ctx, url, (200,), ctx.env["RABBITMQ_DEFAULT_USER"], ctx.env["RABBITMQ_DEFAULT_PASS"])
+    code = http("GET", url, headers=basic("guest", "guest"))[0]
+    ctx.expect("guest/guest does not exist", code == 401, f"HTTP {code}")
+
+
+def check_pgadmin(ctx: Ctx) -> None:
+    base = ctx.base(5050)
+    code = poll(lambda: http("GET", base + "/misc/ping")[0], lambda c: c == 200, 240, 3)
+    ctx.expect("server answers /misc/ping", code == 200, f"HTTP {code}")
+    code, _, hdrs = http("GET", base + "/browser/", follow=False)
+    where = dict((k.lower(), v) for k, v in hdrs).get("location", "")
+    ctx.expect("anonymous visitors are sent to the login page", code in (302, 401) and ("login" in where or code == 401), f"HTTP {code} -> {where}")
+    script = ("import sqlite3; c = sqlite3.connect('/var/lib/pgadmin/pgadmin4.db'); "
+              "print(c.execute('select email from user').fetchall())")
+    res = ctx.exec(["/venv/bin/python3", "-c", script], timeout=60)
+    ctx.expect("admin account comes from the generated login", ctx.env["PGADMIN_DEFAULT_EMAIL"] in res.stdout, res.stdout[:120] + res.stderr[-120:])
+
+
+def check_surrealdb(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    ctx.expect("server answers /health", wait_http(base + "/health", 120) == 200)
+    hdr = {"Accept": "application/json"}
+    code = http("POST", base + "/signin", {"user": "root", "pass": "wrong-password"}, headers=hdr)[0]
+    ctx.expect("wrong password is refused", code in (400, 401, 403), f"HTTP {code}")
+    code = http("POST", base + "/signin", {"user": ctx.env["SURREAL_USER"], "pass": ctx.env["SURREAL_PASS"]}, headers=hdr)[0]
+    ctx.expect("generated login is accepted", code == 200, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/sql", b"INFO FOR ROOT;", headers=hdr)
+    ctx.expect("anonymous queries are refused", code in (401, 403) or '"ERR"' in body, f"HTTP {code} {body[:80]}")
+
+
+def check_clickhouse(ctx: Ctx) -> None:
+    base = ctx.base(8123)
+    ctx.expect("server answers /ping", wait_http(base + "/ping", 180) == 200)
+    _login_checks(ctx, base + "/?query=SELECT%201", (200,), ctx.env["CLICKHOUSE_USER"], ctx.env["CLICKHOUSE_PASSWORD"],
+                  anon_codes=(401, 403, 500, 516))
+
+
+def check_flatnotes(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("server answers", wait_http(base + "/", 120) == 200)
+    code = http("GET", base + "/api/search?term=*")[0]
+    ctx.expect("notes need a login", code == 401, f"HTTP {code}")
+    code = http("POST", base + "/api/token", {"username": ctx.env["FLATNOTES_USERNAME"], "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (400, 401), f"HTTP {code}")
+    code = http("POST", base + "/api/token", {"username": ctx.env["FLATNOTES_USERNAME"], "password": ctx.env["FLATNOTES_PASSWORD"]})[0]
+    ctx.expect("generated login is accepted", code == 200, f"HTTP {code}")
+
+
+def check_metube(ctx: Ctx) -> None:
+    base = ctx.base(8081)
+    code = wait_http(base + "/", 120)
+    body = http("GET", base + "/")[1]
+    ctx.expect("web UI is served", code == 200 and "metube" in body.lower(), f"HTTP {code}")
+
+
+def check_readeck(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    ctx.expect("server answers", wait_http(base + "/", 120) in (200, 302, 303))
+    code = http("GET", base + "/api/bookmarks")[0]
+    ctx.expect("bookmarks need a login", code in (401, 403), f"HTTP {code}")
+
+
+def check_static_site(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("nginx answers", wait_http(base + "/", 60) in (200, 403, 404))
+    res = ctx.exec(["sh", "-c", "echo hello-from-phonecluster > /usr/share/nginx/html/index.html"], timeout=30)
+    ctx.expect("the html folder is the worker's", res.returncode == 0, res.stderr[-160:])
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves the html folder", code == 200 and "hello-from-phonecluster" in body, f"HTTP {code}")
+
+
+def check_jellyseerr(ctx: Ctx) -> None:
+    base = ctx.base(5055)
+    code = poll(lambda: http("GET", base + "/api/v1/status")[0], lambda c: c == 200, 240, 3)
+    ctx.expect("server answers /api/v1/status", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/api/v1/settings/main")[0]
+    ctx.expect("settings need a login", code in (401, 403), f"HTTP {code}")
+
+
+def check_apprise(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    code = poll(lambda: http("GET", base + "/status")[0], lambda c: c == 200, 120, 3)
+    ctx.expect("server answers /status", code == 200, f"HTTP {code}")
+
+
+def check_shlink(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/rest/health")[0], lambda c: c == 200, 180, 3)
+    ctx.expect("server answers /rest/health", code == 200, f"HTTP {code}")
+    _key_checks(ctx, base + "/rest/v3/short-urls", "X-Api-Key", ctx.env["INITIAL_API_KEY"])
+
+
+def check_bedrock(ctx: Ctx) -> None:
+    ctx.expect("server starts", bool(ctx.wait_for_log(("Server started.",), 600)), ctx.logs()[-300:])
+
+
+def steam_check(needles: tuple[str, ...]) -> Callable[[Ctx], None]:
+    def check(ctx: Ctx) -> None:
+        ctx.expect("SteamCMD bootstrap matches its checksum", "does not match STEAMCMD_SHA256" not in ctx.logs())
+        ctx.expect("server is up", bool(ctx.wait_for_log(needles, 2400)), ctx.logs()[-300:])
+        ctx.expect("no password on the command line", "password" not in ctx.env["STEAM_SERVER_ARGS"].lower())
+    return check
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -1274,6 +1416,25 @@ SPECS: dict[str, AppSpec] = {
     "prowlarr": AppSpec(check=arr_check(9696, "v1", "PROWLARR")),
     "factorio": AppSpec(check=check_factorio),
     "steam-valheim": AppSpec(check=check_valheim, settle=1800),
+    "komga": AppSpec(check=check_komga),
+    "whoogle": AppSpec(check=check_whoogle),
+    "rss-bridge": AppSpec(check=check_rss_bridge),
+    "gotenberg": AppSpec(check=check_gotenberg),
+    "tika": AppSpec(check=check_tika),
+    "rabbitmq": AppSpec(check=check_rabbitmq, settle=240),
+    "pgadmin": AppSpec(check=check_pgadmin, settle=240),
+    "surrealdb": AppSpec(check=check_surrealdb),
+    "clickhouse": AppSpec(check=check_clickhouse, settle=240),
+    "flatnotes": AppSpec(check=check_flatnotes),
+    "metube": AppSpec(check=check_metube),
+    "readeck": AppSpec(check=check_readeck),
+    "static-site": AppSpec(check=check_static_site),
+    "jellyseerr": AppSpec(check=check_jellyseerr),
+    "apprise-api": AppSpec(check=check_apprise),
+    "shlink": AppSpec(check=check_shlink),
+    "minecraft-bedrock": AppSpec(check=check_bedrock, settle=600),
+    "steam-barotrauma": AppSpec(check=steam_check(("  Server started",)), settle=2400),
+    "steam-palworld": AppSpec(check=steam_check(("Running Palworld dedicated server",)), settle=2400),
     "minecraft-fabric": AppSpec(check=minecraft_check("Fabric"), settle=900),
     "minecraft-modrinth-pack": AppSpec(check=minecraft_check("Downloading modpack for Adrenaserver"), settle=1200),
     "minecraft-neoforge": AppSpec(check=minecraft_check("NeoForge"), settle=1200),

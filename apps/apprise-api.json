@@ -1,0 +1,72 @@
+{
+  "name": "apprise-api",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "apprise",
+    "notifications",
+    "api",
+    "alerts"
+  ],
+  "hardware_notes": "One notification API for 100+ services (8107): Telegram, Discord, email, ntfy and more. No login: limit it with allow-from. Saved configs stay in the app's config folder.",
+  "description": "Apprise Notification API (8107/tcp, no login, use allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "apprise-api",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8107
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "APPRISE_STATEFUL_MODE": "simple",
+    "APPRISE_WORKER_COUNT": "1",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "caronc/apprise:2.4.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "attach",
+          "container": "/attach"
+        }
+      ],
+      "env": {
+        "HOME": "/config"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp",
+        "/run"
+      ]
+    }
+  }
+}

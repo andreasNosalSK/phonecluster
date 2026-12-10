@@ -81,7 +81,7 @@ fails with a permission error, the image probably runs as root and changes file 
 
 Steam game servers are x86-only, so they need an `amd64` Linux node in the cluster. A Steam *client* (playing or streaming games) cannot run as a PhoneCluster app: it needs a GPU and input devices, which the container adapter does not pass through.
 
-Any dedicated server that Valve lets you download anonymously can reuse the SteamCMD launcher that `steam-valheim` uses. Copy `apps/steam-valheim.json` to `apps/custom/<name>.json` and change:
+Any dedicated server that Valve lets you download anonymously can reuse the SteamCMD launcher that `steam-valheim` uses. `steam-barotrauma` and `steam-palworld` are two more examples. Copy `apps/steam-valheim.json` to `apps/custom/<name>.json` and change:
 
 - `STEAM_APP_ID`: the server's app id (the *dedicated server* id, not the game's; SteamDB lists both).
 - `STEAM_GAME_ID`: the game's own app id, if the server needs it in `SteamAppId`.

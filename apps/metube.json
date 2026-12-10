@@ -1,0 +1,66 @@
+{
+  "name": "metube",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "metube",
+    "youtube",
+    "yt-dlp",
+    "downloads",
+    "video"
+  ],
+  "hardware_notes": "Web front end for yt-dlp (8074): paste a video link, it downloads into the app's downloads folder. No login: limit it with allow-from. Heavy disk and network use.",
+  "description": "MeTube Video Downloader for yt-dlp (8074/tcp, no login, use allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "metube",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8081,
+      "expose": 8074
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8081,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "DOWNLOAD_DIR": "/downloads",
+    "STATE_DIR": "/downloads/.metube",
+    "TEMP_DIR": "/downloads/.tmp",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/alexta69/metube:2026.12.08",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "downloads",
+          "container": "/downloads"
+        }
+      ],
+      "env": {
+        "HOME": "/downloads/.metube"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

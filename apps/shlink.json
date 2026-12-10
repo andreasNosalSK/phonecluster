@@ -1,0 +1,64 @@
+{
+  "name": "shlink",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "shlink",
+    "url-shortener",
+    "links",
+    "api"
+  ],
+  "hardware_notes": "URL shortener (8106) with visit stats, on SQLite. Managing links needs the generated API key (pc apps credentials shlink), e.g. in the Shlink web client. ~96 MB RAM.",
+  "description": "Shlink URL Shortener (8106/tcp, generated API key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "shlink",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8106
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "DEFAULT_DOMAIN": "shlink.cluster",
+    "IS_HTTPS_ENABLED": "false",
+    "INITIAL_API_KEY": "{{secret:shlink-api}}",
+    "DB_DRIVER": "sqlite",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "shlinkio/shlink:5.1.9",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/etc/shlink/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

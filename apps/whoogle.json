@@ -1,0 +1,76 @@
+{
+  "name": "whoogle",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "whoogle",
+    "search",
+    "privacy",
+    "google"
+  ],
+  "hardware_notes": "Private Google search proxy (5011): no ads, no tracking, no JavaScript. The whole site needs the generated login (pc apps credentials whoogle). Tiny: 128 MB RAM.",
+  "description": "Whoogle Private Search (5011/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "whoogle",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5000,
+      "expose": 5011
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "WHOOGLE_USER": "phonecluster",
+    "WHOOGLE_PASS": "{{secret:whoogle}}",
+    "WHOOGLE_CONFIG_DISABLE": "1",
+    "WHOOGLE_CONFIG_URL": "",
+    "WHOOGLE_CONFIG_THEME": "system",
+    "WHOOGLE_TOR_SERVICE": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "benbusby/whoogle-search:1.2.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "static-build",
+          "container": "/whoogle/app/static/build"
+        }
+      ],
+      "env": {
+        "HOME": "/config",
+        "CONFIG_VOLUME": "/config"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

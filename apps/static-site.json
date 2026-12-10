@@ -1,0 +1,64 @@
+{
+  "name": "static-site",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "nginx",
+    "website",
+    "static",
+    "hosting"
+  ],
+  "hardware_notes": "Serves a static website from the app's html folder (8105) with nginx; put an index.html there. Public by design: anyone who can reach the port can read it. ~16 MB RAM.",
+  "description": "Static Website Host on nginx (8105/tcp, serves the html folder, no login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 16,
+  "max_ram_mb": 128,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "static-site",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8105
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "NGINX_ENTRYPOINT_QUIET_LOGS": "1",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "nginxinc/nginx-unprivileged:1.31.7-alpine",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "html",
+          "container": "/usr/share/nginx/html"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

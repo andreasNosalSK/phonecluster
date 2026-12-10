@@ -1,0 +1,65 @@
+{
+  "name": "readeck",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "readeck",
+    "read-later",
+    "bookmarks",
+    "articles"
+  ],
+  "hardware_notes": "Read-it-later app (8101): saves articles, pictures and videos as clean, offline copies. The first visitor creates the admin, so open it right after deploying. ~64 MB RAM.",
+  "description": "Readeck Read-It-Later (8101/tcp, admin created on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "readeck",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8101
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "READECK_SERVER_HOST": "0.0.0.0",
+    "READECK_SERVER_PORT": "8000",
+    "READECK_LOG_LEVEL": "info",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "codeberg.org/readeck/readeck:0.23.6",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/readeck"
+        }
+      ],
+      "env": {
+        "HOME": "/readeck"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

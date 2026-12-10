@@ -1,0 +1,41 @@
+{
+  "name": "media-requests-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "jellyfin",
+    "jellyseerr",
+    "sonarr",
+    "radarr",
+    "media",
+    "stack"
+  ],
+  "hardware_notes": "Jellyfin (8097) to watch, Jellyseerr (5055) to request, Sonarr (8989) and Radarr (7878) to fetch. Add transmission and prowlarr, or deploy media-automation-stack too.",
+  "description": "Media Requests: Jellyfin + Jellyseerr + Sonarr + Radarr",
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyseerr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sonarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "name": "tika",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "tika",
+    "text-extraction",
+    "ocr",
+    "documents",
+    "api"
+  ],
+  "hardware_notes": "Apache Tika text and metadata extraction API (9998) for PDFs, Office files and more; used by Paperless-style tools. No login: limit it with allow-from. ~512 MB RAM.",
+  "description": "Apache Tika Text Extraction API (9998/tcp, no login, use allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "tika",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9998,
+      "expose": 9998
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9998,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "JAVA_TOOL_OPTIONS": "-XX:MaxRAMPercentage=75",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "apache/tika:3.4.0.0",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

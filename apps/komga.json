@@ -1,0 +1,69 @@
+{
+  "name": "komga",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "komga",
+    "comics",
+    "manga",
+    "ebooks",
+    "reader"
+  ],
+  "hardware_notes": "Comics, manga and ebook server (25600) with OPDS and Tachiyomi/Mihon support. The first visitor creates the admin, so open it right after deploying. Books go in the app's library folder.",
+  "description": "Komga Comics & Manga Server (25600/tcp, admin created on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "komga",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 25600,
+      "expose": 25600
+    }
+  ],
+  "healthcheck": {
+    "tcp": 25600,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "JAVA_TOOL_OPTIONS": "-XX:MaxRAMPercentage=75",
+    "KOMGA_CONFIGDIR": "/config",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "gotson/komga:1.30.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "library",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/config"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

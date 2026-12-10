@@ -1,0 +1,35 @@
+{
+  "name": "document-tools-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": [
+    "pdf",
+    "gotenberg",
+    "tika",
+    "stirling-pdf",
+    "documents",
+    "stack"
+  ],
+  "hardware_notes": "Stirling-PDF for people (8096), Gotenberg (3015) and Tika (9998) for scripts: convert, merge and extract text from documents. Each wants 512 MB+ RAM.",
+  "description": "Document Tools: Stirling-PDF + Gotenberg + Apache Tika",
+  "services": [
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotenberg",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tika",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+{
+  "name": "steam-palworld",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "palworld",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "Palworld dedicated server via SteamCMD (8211/udp). amd64 nodes only, 8 GB+ RAM, ~4 GB download. Not listed publicly; set passwords in PalWorldSettings.ini under the data folder.",
+  "description": "Palworld Dedicated Server via SteamCMD (amd64 nodes, 8211/udp, LAN only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 4096,
+  "max_ram_mb": 16384,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-palworld",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 8211,
+      "expose": 8211
+    }
+  ],
+  "healthcheck": {
+    "udp": 8211,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "2394010",
+    "STEAM_GAME_ID": "1623730",
+    "STEAM_SERVER_BIN": "PalServer.sh",
+    "STEAM_SERVER_ARGS": "-port=8211 -useperfthreads -NoAsyncLoadingThread -UseMultithreadForDS",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cm2network/steamcmd@sha256:45f6515d6c4dcde659c9ad6872bdbeacd1bf5c4e7f241829c4d2f28fb5eda581",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_server.sh"
+      ]
+    }
+  }
+}
