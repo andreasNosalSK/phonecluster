@@ -1,0 +1,34 @@
+{
+  "name": "writing-desk-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "trilium",
+    "languagetool",
+    "drawio",
+    "writing",
+    "stack"
+  ],
+  "hardware_notes": "Trilium notes (8076), LanguageTool grammar checks (8010) and draw.io diagrams (8078). LanguageTool wants ~1 GB RAM, the others are light.",
+  "description": "Writing Desk: Trilium Notes + LanguageTool + draw.io",
+  "services": [
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

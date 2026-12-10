@@ -1142,6 +1142,98 @@ def check_openttd(ctx: Ctx) -> None:
     ctx.expect("game port accepts a connection", ok)
 
 
+def check_n8n(ctx: Ctx) -> None:
+    base = ctx.base(5678)
+    # /healthz answers while migrations still run; /healthz/readiness waits for the database
+    code = poll(lambda: http("GET", base + "/healthz/readiness")[0], lambda c: c == 200, 300, 3)
+    ctx.expect("server is ready", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/rest/workflows")[0]
+    ctx.expect("workflows need a login", code == 401, f"HTTP {code}")
+
+
+def check_trilium(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("web app answers", wait_http(base + "/", 120) in (200, 302))
+    # A fresh install sends everyone to the setup page (password set on first visit) and serves no notes yet
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("fresh install opens the setup page", code == 200 and "setup" in body.lower(), f"HTTP {code}")
+    code = http("GET", base + "/api/tree", follow=False)[0]
+    ctx.expect("notes API is not open", code != 200, f"HTTP {code}")
+
+
+def check_drawio(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/")[0], lambda c: c == 200, 180, 3)
+    body = http("GET", base + "/")[1]
+    ctx.expect("editor page is served", code == 200 and "draw.io" in body.lower(), f"HTTP {code}")
+
+
+def check_languagetool(ctx: Ctx) -> None:
+    base = ctx.base(8010)
+    url = base + "/v2/check"
+    form = urllib.parse.urlencode({"language": "en-US", "text": "This are a simple test."}).encode()
+    hdr = {"Content-Type": "application/x-www-form-urlencoded"}
+    code, body, _ = poll(lambda: http("POST", url, form, headers=hdr, timeout=60), lambda r: r[0] == 200, 240, 5)
+    try:
+        matches = json.loads(body).get("matches", []) if code == 200 else []
+    except ValueError:
+        matches = []
+    ctx.expect("grammar check finds the mistake", bool(matches), f"HTTP {code} {body[:120]}")
+
+
+def check_photoprism(ctx: Ctx) -> None:
+    base = ctx.base(2342)
+    code = poll(lambda: http("GET", base + "/api/v1/status")[0], lambda c: c == 200, 300, 5)
+    ctx.expect("server answers /api/v1/status", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/api/v1/photos?count=1")[0]
+    ctx.expect("anonymous access is refused", code in (401, 403), f"HTTP {code}")
+    url = base + "/api/v1/session"
+    code = http("POST", url, {"username": "admin", "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (400, 401, 403), f"HTTP {code}")
+    code = http("POST", url, {"username": ctx.env["PHOTOPRISM_ADMIN_USER"], "password": ctx.env["PHOTOPRISM_ADMIN_PASSWORD"]})[0]
+    ctx.expect("generated login is accepted", code == 200, f"HTTP {code}")
+
+
+def check_conduit(ctx: Ctx) -> None:
+    base = ctx.base(6167)
+    ctx.expect("server answers /versions", wait_http(base + "/_matrix/client/versions", 60) == 200)
+    url = base + "/_matrix/client/v3/register"
+    user = {"username": "pctest", "password": "pc-test-password-123", "inhibit_login": True}
+    code, body, _ = http("POST", url, {**user, "auth": {"type": "m.login.dummy"}})
+    ctx.expect("sign-up without the token is refused", code == 401 and "m.login.registration_token" in body, f"HTTP {code}")
+    try:
+        session = json.loads(body).get("session", "")
+    except ValueError:
+        session = ""
+    code = http("POST", url, {**user, "auth": {"type": "m.login.registration_token", "token": "wrong-token", "session": session}})[0]
+    ctx.expect("a wrong token is refused", code in (401, 403), f"HTTP {code}")
+    token = ctx.env["CONDUIT_REGISTRATION_TOKEN"]
+    code = http("POST", url, {**user, "auth": {"type": "m.login.registration_token", "token": token, "session": session}})[0]
+    ctx.expect("the generated token allows sign-up", code == 200, f"HTTP {code}")
+
+
+def arr_check(port: int, api: str, prefix: str) -> Callable[[Ctx], None]:
+    def check(ctx: Ctx) -> None:
+        base = ctx.base(port)
+        code = poll(lambda: http("GET", base + "/ping")[0], lambda c: c == 200, 240, 3)
+        ctx.expect("server answers /ping", code == 200, f"HTTP {code}")
+        _key_checks(ctx, f"{base}/api/{api}/system/status", "X-Api-Key", ctx.env[f"{prefix}__AUTH__APIKEY"])
+        code = http("GET", base + "/", follow=False)[0]
+        ctx.expect("web UI asks for a login", code in (200, 302, 401), f"HTTP {code}")
+    return check
+
+
+def check_factorio(ctx: Ctx) -> None:
+    # no log text in the detail: the image prints its own RCON password in the start command
+    ctx.expect("server hosts a new map", bool(ctx.wait_for_log(("changing state from(CreatingGame) to(InGame)", "Hosting game at"), 300)))
+
+
+def check_valheim(ctx: Ctx) -> None:
+    ctx.expect("SteamCMD bootstrap matches its checksum", "does not match STEAMCMD_SHA256" not in ctx.logs())
+    ctx.expect("server is up", bool(ctx.wait_for_log(("Game server connected",), 1800)), ctx.logs()[-300:])
+    ctx.expect("no password on the command line", "-password" not in ctx.env["STEAM_SERVER_ARGS"])
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -1170,6 +1262,18 @@ SPECS: dict[str, AppSpec] = {
     "qdrant": AppSpec(check=check_qdrant),
     "transmission": AppSpec(check=check_transmission),
     "mindustry": AppSpec(check=check_mindustry),
+    "n8n": AppSpec(check=check_n8n),
+    "trilium": AppSpec(check=check_trilium),
+    "drawio": AppSpec(check=check_drawio),
+    "languagetool": AppSpec(check=check_languagetool, settle=300),
+    "photoprism": AppSpec(check=check_photoprism, settle=300),
+    "matrix-conduit": AppSpec(check=check_conduit),
+    "sonarr": AppSpec(check=arr_check(8989, "v3", "SONARR")),
+    "radarr": AppSpec(check=arr_check(7878, "v3", "RADARR")),
+    "lidarr": AppSpec(check=arr_check(8686, "v1", "LIDARR")),
+    "prowlarr": AppSpec(check=arr_check(9696, "v1", "PROWLARR")),
+    "factorio": AppSpec(check=check_factorio),
+    "steam-valheim": AppSpec(check=check_valheim, settle=1800),
     "minecraft-fabric": AppSpec(check=minecraft_check("Fabric"), settle=900),
     "minecraft-modrinth-pack": AppSpec(check=minecraft_check("Downloading modpack for Adrenaserver"), settle=1200),
     "minecraft-neoforge": AppSpec(check=minecraft_check("NeoForge"), settle=1200),

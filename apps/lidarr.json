@@ -1,0 +1,82 @@
+{
+  "name": "lidarr",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "lidarr",
+    "arr",
+    "media",
+    "automation",
+    "downloads"
+  ],
+  "hardware_notes": "Music downloader and organiser (8686). Create the login on first visit; the API key is generated (pc apps credentials lidarr). Pairs with transmission in media-automation-stack.",
+  "description": "Lidarr Music Automation (8686/tcp, login created on first visit, generated API key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "lidarr",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8686,
+      "expose": 8686
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8686,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "LIDARR__AUTH__APIKEY": "{{secret:lidarr-api}}",
+    "LIDARR__AUTH__METHOD": "Forms",
+    "LIDARR__AUTH__REQUIRED": "Enabled",
+    "LIDARR__LOG__ANALYTICSENABLED": "False",
+    "LIDARR__UPDATE__MECHANISM": "Docker",
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/lidarr:3.1.6.5079-ls52",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "downloads",
+          "container": "/downloads"
+        },
+        {
+          "subpath": "library",
+          "container": "/music"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

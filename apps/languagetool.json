@@ -1,0 +1,63 @@
+{
+  "name": "languagetool",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "languagetool",
+    "grammar",
+    "spellcheck",
+    "writing",
+    "offline"
+  ],
+  "hardware_notes": "Offline grammar and spell checker for 30+ languages (8010); point the browser add-on at http://<phone>:8010/v2. No login: limit it with allow-from. ~1 GB RAM.",
+  "description": "LanguageTool Grammar Checker API (8010/tcp, no login, use allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 768,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "languagetool",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8010,
+      "expose": 8010
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8010,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "Java_Xms": "256m",
+    "Java_Xmx": "1g",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "erikvl87/languagetool:6.8",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "ngrams",
+          "container": "/ngrams"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

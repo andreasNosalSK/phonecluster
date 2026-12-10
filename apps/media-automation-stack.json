@@ -1,0 +1,41 @@
+{
+  "name": "media-automation-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "arr",
+    "sonarr",
+    "radarr",
+    "prowlarr",
+    "transmission",
+    "stack"
+  ],
+  "hardware_notes": "Prowlarr (9696) finds releases, Sonarr (8989) and Radarr (7878) pick them, Transmission (9091) downloads. Link them in each app's settings with the keys from pc apps credentials.",
+  "description": "Media Automation: Prowlarr + Sonarr + Radarr + Transmission",
+  "services": [
+    {
+      "app": "transmission",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prowlarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sonarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

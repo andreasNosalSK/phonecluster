@@ -1,0 +1,85 @@
+{
+  "name": "photoprism",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "photoprism",
+    "photos",
+    "gallery",
+    "ai",
+    "media"
+  ],
+  "hardware_notes": "AI photo library (2342): put photos in the app's originals folder. Admin login: pc apps credentials photoprism. Indexing is CPU-heavy; 2 GB+ RAM, best on a plugged-in phone.",
+  "description": "PhotoPrism AI Photo Library (2342/tcp, generated admin login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "photoprism",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 2342,
+      "expose": 2342
+    }
+  ],
+  "healthcheck": {
+    "tcp": 2342,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PHOTOPRISM_ADMIN_USER": "admin",
+    "PHOTOPRISM_ADMIN_PASSWORD": "{{secret:photoprism}}",
+    "PHOTOPRISM_AUTH_MODE": "password",
+    "PHOTOPRISM_DATABASE_DRIVER": "sqlite",
+    "PHOTOPRISM_ORIGINALS_PATH": "/photoprism/originals",
+    "PHOTOPRISM_STORAGE_PATH": "/photoprism/storage",
+    "PHOTOPRISM_DISABLE_TENSORFLOW": "false",
+    "PHOTOPRISM_DETECT_NSFW": "false",
+    "PHOTOPRISM_WORKERS": "2",
+    "PHOTOPRISM_HTTP_PORT": "2342",
+    "PHOTOPRISM_SITE_URL": "http://localhost:2342/",
+    "PHOTOPRISM_DISABLE_TLS": "true",
+    "PHOTOPRISM_INIT": "",
+    "HOME": "/photoprism/storage",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "photoprism/photoprism:261029",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "originals",
+          "container": "/photoprism/originals"
+        },
+        {
+          "subpath": "storage",
+          "container": "/photoprism/storage"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

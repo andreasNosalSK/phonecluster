@@ -1,0 +1,72 @@
+{
+  "name": "factorio",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "factorio",
+    "game",
+    "server",
+    "multiplayer"
+  ],
+  "hardware_notes": "Factorio headless server (34197/udp); players need their own copy of the game. New map on first start; no game password, so LAN or VPN players only. RCON stays inside. 1-2 GB RAM.",
+  "description": "Factorio Dedicated Server (34197/udp, new map on first start)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 768,
+  "max_ram_mb": 2560,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "factorio",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 34197,
+      "expose": 34197
+    }
+  ],
+  "healthcheck": {
+    "udp": 34197,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "GENERATE_NEW_SAVE": "true",
+    "SAVE_NAME": "phonecluster",
+    "LOAD_LATEST_SAVE": "true",
+    "UPDATE_MODS_ON_START": "false",
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "factoriotools/factorio:2.1.26",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/factorio"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}
