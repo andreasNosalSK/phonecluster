@@ -1,0 +1,71 @@
+{
+  "name": "minecraft-fabric",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "minecraft",
+    "fabric",
+    "modded",
+    "java",
+    "gaming"
+  ],
+  "hardware_notes": "Light Fabric mods fit a 6-8 GB phone; the JVM gets 75% of the 4 GB cap. Put mods in data/mods. RCON password: pc apps credentials minecraft-fabric. Players join on 25567.",
+  "description": "Fabric Minecraft Java Server for light mods (25567/tcp, RCON with a generated password)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 3072,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "minecraft-fabric",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 25565,
+      "expose": 25567
+    }
+  ],
+  "healthcheck": {
+    "tcp": 25565,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "EULA": "TRUE",
+    "MEMORY": "",
+    "JVM_XX_OPTS": "-XX:MaxRAMPercentage=75",
+    "ENABLE_RCON": "true",
+    "RCON_PASSWORD": "{{secret:minecraft-fabric-rcon}}",
+    "ONLINE_MODE": "TRUE",
+    "VIEW_DISTANCE": "8",
+    "SIMULATION_DISTANCE": "6",
+    "VERSION": "1.21.1"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "itzg/minecraft-server:2026.11.1-java21",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "TYPE": "FABRIC"
+      },
+      "run_as_worker_user": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 512
+    }
+  }
+}
