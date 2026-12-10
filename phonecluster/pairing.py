@@ -1195,9 +1195,15 @@ def run_cli_pairing_host(
     print(f"  6-Digit PIN : >>>  {info['pin']}  <<<")
     print(f"  Valid for   : {info['expires_in_sec']}s  |  Devices allowed: {info['remaining_slots']}  |  Max wrong PINs: 5")
     print("=" * 60)
-    print("\nOn your NEW phone, run:")
-    print("  pc join")
-    print(f"  (or if Wi-Fi blocks broadcast: pc join --master {lan_ip}:{actual_port})")
+    join_code = f"{format_host_port(lan_ip, actual_port)}/{info['fingerprint']}"
+    print("\nOn the NEW phone (Termux, Ubuntu Touch or Linux) run ONE of:")
+    print(f"  pc join {join_code}            # PhoneCluster already installed")
+    print(
+        "  curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh"
+        f" | bash -s -- --join {join_code}   # fresh phone"
+    )
+    print("  pc join                                   # search Wi-Fi instead of typing the code")
+    print("Then type the 6-digit PIN above. Phones on USB/ADB: use `pc adb setup` instead.")
     print("\nWaiting for new phone to pair... (Ctrl+C to cancel)\n")
 
     t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)

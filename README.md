@@ -40,6 +40,35 @@ git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster
 
 ---
 
+## Add a Phone in 2 Minutes
+
+**1. Master (once).** On a Linux PC, Raspberry Pi or the Master phone:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive
+```
+
+**2. Each worker phone.** Pick whichever fits; both pin TLS and give the phone its own token.
+
+| You have | On the phone | On the Master |
+| :--- | :--- | :--- |
+| A USB cable, or Android 11+ **Wireless debugging** | Turn on USB debugging; for Android also install **Termux, Termux:Boot and Termux:API** from F-Droid (or let the Master install them) | `pc adb setup` |
+| No cable (Termux, Ubuntu Touch, any Linux) | `curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh \| bash -s -- --join <code>` then type the PIN | `pc pair` (prints the `<code>` and a PIN) |
+
+`pc adb setup` handles every attached phone in turn. For each one it identifies the OS, installs the Master's own PhoneCluster version, pairs it over Wi-Fi with a fresh PIN that it types into the phone itself, starts the worker, and makes it start again on boot (Termux:Boot, `systemd --user`, or a Magisk hook for a rooted Debian chroot). It then checks the worker answers. Running it again is safe: phones that are already working are skipped. Keep each phone's screen unlocked while it runs.
+
+```bash
+pc adb list                        # what is plugged in, and which phones are already in the cluster
+pc adb pair 192.168.1.50:37123     # Wireless debugging: pair once (asks for the 6-digit code)
+pc adb connect 192.168.1.50:41234  # ...then connect
+pc adb setup                       # all attached phones   (--serial X for one, --dry-run to preview)
+pc doctor                          # every worker, with a fix for anything that is wrong
+```
+
+Full walkthrough per platform: [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md#0-add-a-phone-in-2-minutes).
+
+---
+
 ## 3-Path Android Setup
 
 Pick the exact onboarding path for each phone ([full decision matrix & air-gapped APT guide](docs/INSTALL_PATHS.md)):
@@ -63,10 +92,11 @@ pc gateway preset debian_apt          # Allowlist Debian APT for air-gapped USB 
 pc top                                # btop-style live view: per-core CPU, memory, disk, net, temps, processes
 pc apps search mqtt                   # Find an app or stack profile (see "Apps & Stacks")
 pc status --watch                     # Live cluster status table
-pc onboard usb --verify-reboot        # Add another phone over USB ADB (add --mode tier2-debian for direct Debian 13)
+pc adb setup                          # Add every phone on USB / Wireless debugging in one go (safe to re-run)
+pc onboard usb --verify-reboot        # USB-cable transport (ADB mesh / RNDIS), Tier 2 Debian install, reboot test
 pc onboard --repair usb1              # Re-run/fix setup for an existing node
 pc pair                               # (Master) Open 2-min encrypted Wi-Fi pairing window (6-digit PIN)
-pc join                               # (Worker) Auto-find Master on Wi-Fi & join securely
+pc join <code>                        # (Worker) Join with the code `pc pair` printed (or plain `pc join` to search Wi-Fi)
 pc run "uname -a && nproc"            # Auto-route a command to the best cool phone (add --target all to broadcast)
 pc logs --all --follow                # Unified live cluster log stream
 pc power                              # Live cluster wattage & estimated monthly cost

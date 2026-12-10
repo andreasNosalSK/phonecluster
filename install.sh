@@ -11,10 +11,14 @@
 # Local install / flags:
 #   bash install.sh --master --with-compute
 #   bash install.sh --worker --node-id node1 --with-compute
+#
+# Add a phone without a cable: run `pc pair` on the Master, then on the phone
+#   curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --join <code>
 set -euo pipefail
 
 ROLE=""
 NODE_ID=""
+JOIN_CODE=""
 WITH_COMPUTE=0
 NON_INTERACTIVE=0
 DIR_EXPLICIT=0
@@ -36,6 +40,8 @@ Options:
   --master            Configure this device as the Master phone (node0 + Web Dashboard)
   --worker            Configure this device as a Worker phone
   --node-id <id>      Node ID (e.g. node0, node1, node2)
+  --join <code>       Worker: install, then pair with the Master using the code `pc pair` prints
+                      (host:port/FINGERPRINT); you type the 6-digit PIN when asked
   --with-compute      Also install clang, cmake, distcc, openmpi, htop
   --dir <path>        Install directory (default: ~/phonecluster)
   --ref <ref>         Release tag, commit or origin branch to install (default: $PHONECLUSTER_REF,
@@ -339,6 +345,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --master) ROLE="master"; shift ;;
     --worker) ROLE="worker"; shift ;;
+    --join)
+      [[ $# -ge 2 ]] || { echo "Error: --join requires the code printed by 'pc pair'" >&2; usage; exit 2; }
+      JOIN_CODE="$2"; ROLE="worker"; shift 2 ;;
     --node-id)
       [[ $# -ge 2 ]] || { echo "Error: --node-id requires a value" >&2; usage; exit 2; }
       NODE_ID="$2"; shift 2 ;;
@@ -358,6 +367,11 @@ done
 
 if [[ -n "${NODE_ID}" && ! "${NODE_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; then
   echo "Error: Invalid --node-id '${NODE_ID}' (must start with alphanumeric and contain only A-Za-z0-9._-, max 40 chars)." >&2
+  exit 2
+fi
+
+if [[ -n "${JOIN_CODE}" && ! "${JOIN_CODE}" =~ ^[A-Za-z0-9.:\[\]-]{1,80}/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$ ]]; then
+  echo "Error: Invalid --join code '${JOIN_CODE}' (expected something like 192.168.1.20:8767/A4F2-91C8 from 'pc pair')." >&2
   exit 2
 fi
 
@@ -628,7 +642,7 @@ PYCONFIG
   fi
   NODE_ID="${NODE_ID:-node0}"
 elif [[ "${ROLE}" == "worker" && -z "${NODE_ID}" ]]; then
-  if [[ "${NON_INTERACTIVE}" -eq 0 ]]; then
+  if [[ "${NON_INTERACTIVE}" -eq 0 && -z "${JOIN_CODE}" ]]; then
     NODE_ID="$(ask "Enter Worker node ID [node1]: " "node1")"
   fi
   NODE_ID="${NODE_ID:-node1}"
@@ -651,8 +665,23 @@ if [[ "${ROLE}" == "master" && "${NON_INTERACTIVE}" -eq 0 && ! -f "${INSTALL_DIR
   fi
 fi
 
+# A Master installed without the wizard still gets a working config (LAN IP, fresh secret token).
+if [[ "${ROLE}" == "master" && ! -f "${INSTALL_DIR}/config/cluster.json" ]]; then
+  echo "Creating ${INSTALL_DIR}/config/cluster.json for Master '${NODE_ID}'..."
+  python3 - "${INSTALL_DIR}" <<'PYMASTER' || echo "Warning: could not create the cluster config; run 'pc wizard' later." >&2
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from phonecluster.onboard import ensure_master_cluster_config
+res = ensure_master_cluster_config(Path(sys.argv[1]) / "config" / "cluster.json")
+print(f"  Config ready at {res['path']}")
+PYMASTER
+fi
+
 # 4. OS boot & persistence setup (Termux:Boot on Android, systemd --user + Snap Docker on Ubuntu Touch)
-if [[ "${IS_TERMUX}" -eq 1 && "${ROLE}" != "cli-only" && -n "${ROLE}" ]]; then
+if [[ "${IS_TERMUX}" -eq 1 && -n "${JOIN_CODE}" ]]; then
+  echo "[4/4] Termux:Boot auto-start is configured by 'pc join' below (packages are already installed)."
+elif [[ "${IS_TERMUX}" -eq 1 && "${ROLE}" != "cli-only" && -n "${ROLE}" ]]; then
   echo "[4/4] Setting up Termux SSH + Termux:Boot auto-start for '${NODE_ID}' (${ROLE})..."
   EXTRA_ARGS=(--node-id "${NODE_ID}" --repo-dir "${INSTALL_DIR}")
   [[ "${ROLE}" == "master" ]] && EXTRA_ARGS+=(--master)
@@ -697,7 +726,23 @@ echo "  pc token            -> Print unlock token for the Web UI"
 echo "  pc sync             -> Push code & scoped configs to all worker phones"
 echo
 
-if [[ "${ROLE}" == "worker" && "${NON_INTERACTIVE}" -eq 0 && ! -f "${INSTALL_DIR}/config/cluster.json" ]]; then
+if [[ "${ROLE}" == "master" ]]; then
+  echo "Next: add worker phones."
+  echo "  Phones on USB or Wireless debugging : pc adb setup      (one command for all of them)"
+  echo "  Any phone over Wi-Fi                : pc pair            (prints a join code + PIN)"
+  echo "  Check everything                    : pc doctor"
+  echo
+fi
+
+if [[ -n "${JOIN_CODE}" ]]; then
+  echo "Joining the cluster with code ${JOIN_CODE} (type the 6-digit PIN shown on the Master)..."
+  if has_tty; then
+    "${BIN_DIR}/phonecluster" join "${JOIN_CODE}" --trust-ssh < /dev/tty
+  else
+    echo "Error: --join needs a terminal to type the PIN. Run: pc join ${JOIN_CODE}" >&2
+    exit 1
+  fi
+elif [[ "${ROLE}" == "worker" && "${NON_INTERACTIVE}" -eq 0 && ! -f "${INSTALL_DIR}/config/cluster.json" ]]; then
   echo "Ready to join your cluster securely!"
   echo "  -> On your Master phone, open Pairing first (Web UI Tab 6 or run: pc pair)"
   RUN_JOIN="$(ask "Auto-search Wi-Fi for your Master phone and pair now? [Y/n]: " "y")"
