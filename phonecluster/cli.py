@@ -2146,6 +2146,25 @@ def _cmd_join(args: argparse.Namespace) -> int:
     pair_port = DEFAULT_PAIR_PORT
     fingerprint = ""
     cluster_name = ""
+    code = str(getattr(args, "code", "") or "").strip()
+    if code:
+        addr, sep, code_fp = code.partition("/")
+        if not sep or not addr or not code_fp or args.master:
+            print(
+                "Error: a join code looks like 192.168.1.20:8767/A4F2-91C8 (copy it from `pc pair`), "
+                "and cannot be combined with --master.",
+                file=sys.stderr,
+            )
+            return 2
+        args.master = addr
+        if args.fingerprint and args.fingerprint.strip().upper() != code_fp.strip().upper():
+            print("Error: --fingerprint differs from the join code.", file=sys.stderr)
+            return 2
+        args.fingerprint = code_fp
+    want_fp = str(getattr(args, "fingerprint", "") or "").strip().upper()
+    if want_fp and not re.fullmatch(r"[0-9A-F]{4}-[0-9A-F]{4}", want_fp):
+        print(f"Error: invalid fingerprint {want_fp!r} (expected something like A4F2-91C8)", file=sys.stderr)
+        return 2
 
     if args.master:
         raw_m = args.master.strip()
@@ -2188,6 +2207,7 @@ def _cmd_join(args: argparse.Namespace) -> int:
         if not (1 <= pair_port <= 65535):
             print(f"Error: invalid --master address '{raw_m}' (expected host[:port] with port 1..65535)", file=sys.stderr)
             return 2
+        fingerprint = want_fp
     else:
         print("Searching local Wi-Fi for a Master phone with an open Pairing Window...")
         found = discover_pairing_masters(timeout_sec=args.timeout)
@@ -2219,6 +2239,12 @@ def _cmd_join(args: argparse.Namespace) -> int:
         pair_port = int(chosen["pair_port"])
         fingerprint = chosen["fingerprint"]
         cluster_name = chosen["cluster_name"]
+        if want_fp and str(fingerprint).strip().upper() != want_fp:
+            print(
+                f"Error: the Master found on Wi-Fi shows fingerprint {fingerprint}, not {want_fp}. Not joining.",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"\nFound Master on Wi-Fi:\n"
             f"  Cluster     : {cluster_name}\n"
@@ -2226,7 +2252,9 @@ def _cmd_join(args: argparse.Namespace) -> int:
             f"  Fingerprint : {fingerprint}  (verify this matches your Master screen!)\n"
         )
 
-    if args.pin:
+    if getattr(args, "pin_stdin", False):
+        pin = (sys.stdin.readline() or "").strip()
+    elif args.pin:
         pin = args.pin.strip()
     else:
         try:
@@ -5070,6 +5098,128 @@ def _stdin_is_tty() -> bool:
         return False
 
 
+def _cmd_adb(args: argparse.Namespace) -> int:
+    from .adb_setup import (
+        AdbClient,
+        AdbSetupError,
+        AdbSetupOptions,
+        list_phones,
+        setup_phones,
+    )
+
+    action = getattr(args, "adb_action", None)
+    if not action:
+        print(
+            "Usage: pc adb setup | list | pair <ip:port> | connect <ip:port>\n"
+            "  pc adb setup        set up every phone attached over USB or wireless ADB\n"
+            "  pc adb pair IP:PORT pair with Android 11+ Wireless debugging (asks for the code)\n"
+            "  pc adb connect IP:PORT\n"
+            "  pc adb list         attached phones and whether they are in the cluster",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        if action == "pair":
+            import getpass
+
+            adb = AdbClient(args.adb)
+            try:
+                code = getpass.getpass("6-digit Wireless debugging pairing code: ")
+            except (EOFError, KeyboardInterrupt):
+                print("\nCancelled.", file=sys.stderr)
+                return 1
+            res = adb.pair(args.address, code)
+            out = ((res.stdout or "") + (res.stderr or "")).strip()
+            print(out or f"adb pair exited with {res.returncode}")
+            if res.returncode == 0 and "Successfully paired" in out:
+                print("Next: pc adb connect <ip>:<port shown on the Wireless debugging screen>, then pc adb setup")
+                return 0
+            return 1
+        if action == "connect":
+            adb = AdbClient(args.adb)
+            res = adb.connect(args.address)
+            out = ((res.stdout or "") + (res.stderr or "")).strip()
+            print(out or f"adb connect exited with {res.returncode}")
+            return 0 if res.returncode == 0 and "connected" in out.lower() and "cannot" not in out.lower() else 1
+        if action == "list":
+            rows = list_phones(AdbSetupOptions(config_path=args.config, adb_binary=args.adb))
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            if not rows:
+                print("No phones attached over ADB. Plug one in with USB debugging on, or use `pc adb pair` / `pc adb connect`.")
+                return 0
+            table = [
+                [
+                    r["serial"],
+                    r["state"],
+                    r.get("model") or "-",
+                    r.get("os") or "-",
+                    r.get("wifi_ip") or "-",
+                    r.get("node_id") or ("not set up" if r["state"] == "device" else "-"),
+                ]
+                for r in rows
+            ]
+            print(_fmt_table(["SERIAL", "STATE", "MODEL", "OS", "WI-FI", "NODE"], table))
+            return 0
+        # setup
+        if args.pair_port and not (1 <= args.pair_port <= 65535):
+            print("Error: --pair-port must be 1..65535", file=sys.stderr)
+            return 2
+        if not (1 <= args.worker_port <= 65535):
+            print("Error: --worker-port must be 1..65535", file=sys.stderr)
+            return 2
+        opts = AdbSetupOptions(
+            config_path=args.config,
+            serials=list(args.serial),
+            connect=list(args.connect),
+            master_host=args.master_host,
+            pair_port=args.pair_port,
+            worker_port=args.worker_port,
+            tier=args.tier,
+            use_chroot="never" if args.no_chroot else (args.chroot or "auto"),
+            upgrade_packages=args.upgrade,
+            install_apps=not args.no_install_apps,
+            apk_dir=args.apk_dir,
+            force=args.force,
+            dry_run=args.dry_run,
+            verify_health=not args.no_verify,
+            adb_binary=args.adb,
+        )
+        say = (lambda _m: None) if args.json else print
+        result = setup_phones(opts, say=say)
+    except AdbSetupError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        if exc.fix:
+            print(f"Fix: {exc.fix}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("ok") else 1
+    if result.get("error"):
+        print(f"\n{result['error']}")
+        if result.get("fix"):
+            print(result["fix"])
+        return 1
+    print("\nSummary:")
+    rows = [
+        [r["serial"], r.get("label") or "-", r.get("os") or "-", r["status"], r.get("node_id") or "-", r.get("message") or ""]
+        for r in result["results"]
+    ]
+    print(_fmt_table(["SERIAL", "PHONE", "OS", "RESULT", "NODE", "NOTE"], rows))
+    fixes = [r for r in result["results"] if r.get("fix")]
+    for r in fixes:
+        print(f"  {r['serial']}: {r['fix']}")
+    if result.get("ok"):
+        print("\nAll phones are set up. Check them with `pc status` or `pc top`. Re-running `pc adb setup` is safe.")
+        return 0
+    print("\nSome phones need attention (see above). Fix them and run `pc adb setup` again; finished phones are skipped.")
+    return 1
+
+
 def _cmd_onboard(args: argparse.Namespace) -> int:
     from .onboard import OnboardOptions, run_onboard, run_onboard_all
 
@@ -5823,8 +5973,24 @@ def build_parser() -> argparse.ArgumentParser:
         "join",
         help="Auto-search Wi-Fi for your Master phone and securely join the cluster using its 6-digit PIN",
     )
+    p_join.add_argument(
+        "code",
+        nargs="?",
+        default="",
+        help="Join code printed by `pc pair` (host:port/FINGERPRINT); the PIN is still asked for",
+    )
     p_join.add_argument("--master", default="", help="Manual Master host:port (e.g. 192.168.1.201:8080) if Wi-Fi blocks broadcast")
-    p_join.add_argument("--pin", default="", help="6-digit Pairing PIN (prompted interactively if omitted)")
+    p_join.add_argument(
+        "--fingerprint",
+        default="",
+        help="Expected Master pairing fingerprint (e.g. A4F2-91C8); joining stops if it differs",
+    )
+    p_join.add_argument("--pin", default="", help="6-digit Pairing PIN (prompted interactively if omitted; prefer the prompt or --pin-stdin)")
+    p_join.add_argument(
+        "--pin-stdin",
+        action="store_true",
+        help="Read the PIN from the first line of stdin (used by `pc adb setup`; keeps it out of argv)",
+    )
     p_join.add_argument("--timeout", type=float, default=2.5, help="Wi-Fi search timeout in seconds (default: 2.5)")
     p_join.add_argument("--worker-port", type=int, default=8765, help="Local worker HTTP port (default: 8765)")
     p_join.add_argument("--max-concurrency", type=int, default=2, help="Max parallel jobs on this phone (default: 2)")
@@ -6773,6 +6939,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_onb.add_argument("--chroot-path", default="", help="Debian 13 chroot directory on rooted Android (default: /data/local/debian for Tier 2 engine)")
     p_onb.add_argument("--json", action="store_true", help="Output raw JSON")
     p_onb.set_defaults(func=_cmd_onboard)
+
+    # adb: one command per phone over USB or wireless ADB
+    p_adb = sub.add_parser(
+        "adb",
+        help="Set up every phone attached over USB or wireless ADB in one go (`pc adb setup`)",
+    )
+    adb_sub = p_adb.add_subparsers(dest="adb_action")
+    p_adb_set = adb_sub.add_parser(
+        "setup",
+        help="Install PhoneCluster on every attached phone, pair it (pinned TLS, own token) and start it on boot",
+    )
+    p_adb_set.add_argument("--serial", action="append", default=[], help="Only this ADB serial (repeatable; default: all phones)")
+    p_adb_set.add_argument("--connect", action="append", default=[], metavar="HOST:PORT", help="`adb connect` to a wireless-debugging phone first (repeatable)")
+    p_adb_set.add_argument("--master-host", default="", help="Master address the phones pair with (default: this machine's LAN IP)")
+    p_adb_set.add_argument("--pair-port", type=int, default=0, help=f"Pairing port on the Master (default: {DEFAULT_PAIR_PORT})")
+    p_adb_set.add_argument("--worker-port", type=int, default=8765, help="Worker port on each phone (default: 8765)")
+    p_adb_set.add_argument("--tier", type=int, choices=[0, 1, 2, 3], default=0, help="0=auto (default), 1=Termux, 2=Debian chroot (rooted), 3=Docker")
+    chroot_grp = p_adb_set.add_mutually_exclusive_group()
+    chroot_grp.add_argument("--chroot", default="", metavar="PATH", help="Use the Debian chroot at PATH on rooted phones")
+    chroot_grp.add_argument("--no-chroot", action="store_true", help="Always use Termux, even on rooted phones with a chroot")
+    p_adb_set.add_argument("--upgrade", action="store_true", help="Also run `pkg upgrade` in Termux")
+    p_adb_set.add_argument("--no-install-apps", action="store_true", help="Do not install missing Termux apps; just report them")
+    p_adb_set.add_argument("--apk-dir", default="", help="Folder with the Termux, Termux:Boot and Termux:API APKs to install")
+    p_adb_set.add_argument("--force", action="store_true", help="Redo phones that are already set up and healthy")
+    p_adb_set.add_argument("--no-verify", action="store_true", help="Skip the final worker health check")
+    p_adb_set.add_argument("--dry-run", action="store_true", help="Only identify the phones and show what would happen")
+    p_adb_set.add_argument("--adb", default="", help="adb binary to use (default: $PHONECLUSTER_ADB or adb on PATH)")
+    p_adb_set.add_argument("--json", action="store_true", help="Print the result as JSON")
+    p_adb_list = adb_sub.add_parser("list", help="Show attached phones, their OS and whether they are in the cluster")
+    p_adb_list.add_argument("--adb", default="", help="adb binary to use")
+    p_adb_list.add_argument("--json", action="store_true", help="Print JSON")
+    p_adb_pair = adb_sub.add_parser(
+        "pair",
+        help="Pair this Master with a phone's Wireless debugging (Android 11+); asks for the 6-digit code",
+    )
+    p_adb_pair.add_argument("address", help="IP:port shown under 'Pair device with pairing code'")
+    p_adb_pair.add_argument("--adb", default="", help="adb binary to use")
+    p_adb_conn = adb_sub.add_parser("connect", help="Connect to a phone's Wireless debugging (IP:port on its main screen)")
+    p_adb_conn.add_argument("address", help="IP:port shown under 'Wireless debugging' (default port 5555)")
+    p_adb_conn.add_argument("--adb", default="", help="adb binary to use")
+    p_adb.set_defaults(func=_cmd_adb)
 
     # stack (Declarative Cluster-as-Code export, plan & idempotent apply)
     p_stk = sub.add_parser("stack", help="Declarative Cluster-as-Code: export, plan, and apply secret-free cluster-stack.json")

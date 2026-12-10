@@ -252,6 +252,80 @@ def _live_tls_checks(snaps: list[Any]) -> list[CheckResult]:
     return out
 
 
+def _adb_enrollment_check(cfg: ClusterConfig) -> CheckResult | None:
+    """On the Master: phones plugged in over ADB that are not part of the cluster yet."""
+    if not any(n.role == "master" for n in cfg.nodes):
+        return None
+    from .adb_setup import unenrolled_adb_phones
+
+    try:
+        phones = unenrolled_adb_phones(cfg)
+    except Exception:  # noqa: BLE001 - an adb hiccup must not break the doctor
+        return None
+    if not phones:
+        return None
+    blocked = [p for p in phones if p.get("state") != "device"]
+    fresh = [p for p in phones if p.get("state") == "device"]
+    if blocked:
+        names = ", ".join(f"{p['serial']} ({p['state']})" for p in blocked)
+        return CheckResult(
+            "Phones on ADB",
+            "warn",
+            f"ADB sees phone(s) it cannot use yet: {names}",
+            "Unlock each phone and tap 'Allow USB debugging' (tick Always allow), then run `pc adb setup`.",
+        )
+    names = ", ".join(f"{p['serial']} ({p.get('model') or p.get('os') or 'phone'})" for p in fresh)
+    return CheckResult(
+        "Phones on ADB",
+        "info",
+        f"{len(fresh)} attached phone(s) are not in the cluster yet: {names}",
+        "Add them with one command: `pc adb setup` (safe to re-run).",
+    )
+
+
+def _worker_setup_fix(node: Any) -> str:
+    tags = set(node.tags or [])
+    notes = str(node.notes or "").lower()
+    log = f"~/phonecluster/logs/worker-{node.id}.log"
+    if "chroot" in notes or node.tier == 2:
+        return (
+            f"Rooted/Debian phone: check the Magisk hook /data/adb/service.d/99-phonecluster-worker.sh exists, reboot, "
+            f"or re-run `pc adb setup` with the phone on USB. Log: /root/phonecluster/logs/worker-{node.id}.log in the chroot."
+        )
+    if "ubuntu-touch" in notes or "ubuntu" in notes:
+        return (
+            "Ubuntu Touch: on the phone run `systemctl --user restart phonecluster-worker` "
+            f"(or re-run `pc adb setup` over USB). Log: {log}."
+        )
+    if "adb-setup" in tags or "termux" in notes or "paired" in tags:
+        return (
+            "Termux phone: open Termux once (or reboot so Termux:Boot starts it), keep it on Wi-Fi, and set Battery to "
+            f"Unrestricted for Termux. Still down? Plug it in and run `pc adb setup` again. Log: {log}."
+        )
+    return f"Start the worker on the phone (`pc worker --node-id {node.id}`) or re-run `pc join`. Log: {log}."
+
+
+def _worker_setup_checks(cfg: ClusterConfig, snaps: list[Any]) -> list[CheckResult]:
+    """One check per offline worker, with a fix that fits how that phone was set up."""
+    out: list[CheckResult] = []
+    for s in snaps:
+        node = s.node
+        if s.online or node.role == "master":
+            continue
+        err = str(s.error or "unreachable")
+        if "fingerprint mismatch" in err or "TLS handshake" in err:
+            continue  # _live_tls_checks explains these
+        out.append(
+            CheckResult(
+                f"Worker Setup: {node.id}",
+                "warn",
+                f"{node.id} at {node.host}:{node.worker_port} does not answer ({err[:120]})",
+                _worker_setup_fix(node),
+            )
+        )
+    return out
+
+
 def run_doctor(config_path: str | Path | None = None, check_remote: bool = True) -> dict[str, Any]:
     """Run local environment, safety, and optional live cluster connectivity checks."""
     checks: list[CheckResult] = []
@@ -1054,6 +1128,10 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                 )
             )
         checks.extend(_live_tls_checks(snaps))
+        checks.extend(_worker_setup_checks(cfg, snaps))
+        adb_check = _adb_enrollment_check(cfg)
+        if adb_check is not None:
+            checks.append(adb_check)
 
         if cfg.nodes and any(n.has_dual_plane() for n in cfg.nodes):
             t_stat = ctrl.transport.probe_all(dual_plane_only=True)

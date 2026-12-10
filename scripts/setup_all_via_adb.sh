@@ -215,3 +215,6 @@ echo "  1. Reserve those Wi-Fi IPs as static DHCP leases in your router."
 echo "  2. Reboot each phone (so the Phantom Process Killer fix activates) and open Termux:Boot once."
 echo "  3. Inside Termux on each phone, run: bash install.sh"
 echo "  4. On your Master phone (node0), run: pc dashboard  (open http://<master-ip>:8080)"
+echo
+echo "Shorter path: install PhoneCluster on the Master only, keep the phones attached and run"
+echo "  pc adb setup     (installs, pairs with pinned TLS and starts every phone; safe to re-run)"

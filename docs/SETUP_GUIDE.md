@@ -1,8 +1,72 @@
 # Complete Setup Guide (Android 7+, Ubuntu Touch & Linux)
 
-## 0. Recommended: Unified One-Command Onboarding (`pc onboard`)
+## 0. Add a Phone in 2 Minutes
 
-For new Android or Ubuntu Touch phones, **run everything straight from your Master** — no typing long URLs on tiny phone screens:
+### Master (once)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive
+pc doctor
+```
+
+The installer creates `config/cluster.json` with this machine's LAN address and a fresh secret token. Reserve a fixed DHCP address for the Master and every phone in your router.
+
+### Option A: one command over ADB (USB cable or Wireless debugging)
+
+```bash
+pc adb setup
+```
+
+This sets up every attached phone in turn and prints progress for each:
+
+1. **Finds the phones.** It uses USB, or Android 11+ Wireless debugging after `pc adb pair <ip>:<pair-port>` (it asks for the 6-digit code) and `pc adb connect <ip>:<port>`.
+2. **Identifies the OS** and picks the method:
+   | Phone | Method | Starts again on boot with |
+   | :--- | :--- | :--- |
+   | Android (rooted or not) | Termux. Missing Termux, Termux:Boot and Termux:API apps are installed from checksum-verified GitHub release builds, or from `--apk-dir`. The Phantom Process Killer and Doze are switched off over ADB | Termux:Boot (opened once for you) |
+   | Rooted Android with a Debian chroot (`/data/local/debian`) | Inside the chroot as root (`--tier 2`, or automatic when one is found; `--no-chroot` to skip it) | Magisk `service.d` hook |
+   | Ubuntu Touch | `adb shell` as the phone user | `systemd --user` |
+3. **Installs the Master's own PhoneCluster version** on the phone. Termux downloads it through `adb reverse`; other phones get it with `adb push`. The phone checks its SHA-256 first.
+4. **Pairs the phone** over Wi-Fi with a new 6-digit PIN for that phone. The phone pins the Master's key fingerprint; the Master pins the phone's TLS certificate and gives it its own token. The PIN never appears in a URL or on a command line. Termux gets it typed into a hidden prompt; other phones get it on the setup script's input.
+5. **Starts the worker** and checks it answers over pinned TLS.
+
+Keep each phone unlocked with the screen on while it runs (Termux needs the screen to receive the typed command). Running it again is always safe: working phones are skipped, and broken ones are repaired under the same node ID. Useful flags: `--serial X` (one phone), `--dry-run` (just identify and plan), `--force` (redo a working phone), `--upgrade` (also `pkg upgrade`), `--json`.
+
+Before running it, on Android: enable **Developer options → USB debugging** and tap **Allow** on the phone. On Android 14+, also enable **Disable child process restrictions**. On Xiaomi/MIUI, enable **USB debugging (Security settings)** and **Autostart** for Termux. On Ubuntu Touch, enable **Developer mode**.
+
+### Option B: no cable, one command on the phone
+
+On the Master run `pc pair`. It prints a **join code** such as `192.168.1.20:8767/A4F2-91C8` and a **6-digit PIN**. On the new phone (Termux, Ubuntu Touch, or any Linux):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --join 192.168.1.20:8767/A4F2-91C8
+# already installed?  pc join 192.168.1.20:8767/A4F2-91C8
+```
+
+Type the PIN when asked. The code carries the Master's fingerprint, so the phone refuses an impostor before it sends anything derived from the PIN. Auto-start on boot is set up the same way as in option A; on Android, open the **Termux:Boot** app once yourself.
+
+Plain Linux phones and boards (postmarketOS, Mobian, Raspberry Pi) usually have no ADB: use option B.
+
+### Check and fix
+
+```bash
+pc adb list   # attached phones, their OS, and the node each one became
+pc doctor     # per-worker checks: offline workers get a fix that matches how they were set up,
+              # and phones on ADB that are not in the cluster yet are listed with "pc adb setup"
+```
+
+| Symptom | Fix |
+| :--- | :--- |
+| `unauthorized` in `pc adb list` | Unlock the phone, tap **Allow USB debugging** (tick *Always allow*) |
+| "Termux did not run the setup command" | Open Termux once and wait for its first-start install, keep the screen on, re-run |
+| "The phone is not on Wi-Fi" | Join the Master's Wi-Fi, re-run |
+| Worker offline after a reboot | Termux: open **Termux:Boot** once and set Battery to *Unrestricted*; then `pc adb setup` again |
+
+---
+
+## Advanced: USB Transport and Tier 2 Install (`pc onboard`)
+
+`pc onboard` covers the cases `pc adb setup` leaves out: workers that talk to the Master over the USB cable itself (ADB peer mesh or Layer-3 RNDIS), installing a Debian 13 chroot, ACC battery limits and reboot verification. Run it straight from your Master:
 
 1. Walk through the 1-page **[Android Pre-Flight Checklist](ANDROID_PREFLIGHT.md)** (or the full **[Android Beginner Guide](ANDROID_BEGINNER_GUIDE.md)** if you are unlocking/rooting/flashing a phone for the first time, plus **[Tested Hardware Playbook](DEVICES.md)** for device-specific notes).
 2. Plug the phone into your Master over USB and run:
@@ -115,6 +179,8 @@ Open `http://<master-phone-ip>:8080` in any browser on your Wi-Fi! Paste your to
 ---
 
 ## 5. Adding Another Phone Anytime (15 Seconds — Secure Auto-Search!)
+
+Shortest path: `pc adb setup` with the phone attached, or `pc pair` and then `pc join <code>` on the phone (see [section 0](#0-add-a-phone-in-2-minutes)). The steps below are the same pairing done by hand.
 
 PhoneCluster stays **completely silent on Wi-Fi** by default so strangers cannot discover or join your cluster. To add another Android phone safely:
 
