@@ -1,0 +1,74 @@
+{
+  "name": "prowlarr",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "prowlarr",
+    "arr",
+    "media",
+    "automation",
+    "downloads"
+  ],
+  "hardware_notes": "Indexer manager for Sonarr, Radarr and Lidarr (9696). Create the login on first visit; the API key is generated (pc apps credentials prowlarr). Pairs with transmission in media-automation-stack.",
+  "description": "Prowlarr Indexer Automation (9696/tcp, login created on first visit, generated API key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "prowlarr",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9696,
+      "expose": 9696
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9696,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PROWLARR__AUTH__APIKEY": "{{secret:prowlarr-api}}",
+    "PROWLARR__AUTH__METHOD": "Forms",
+    "PROWLARR__AUTH__REQUIRED": "Enabled",
+    "PROWLARR__LOG__ANALYTICSENABLED": "False",
+    "PROWLARR__UPDATE__MECHANISM": "Docker",
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/prowlarr:3.1.0.5799-ls172",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

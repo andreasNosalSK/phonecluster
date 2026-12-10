@@ -1,0 +1,70 @@
+{
+  "name": "n8n",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "n8n",
+    "automation",
+    "workflows",
+    "webhooks"
+  ],
+  "hardware_notes": "Workflow automation with 400+ integrations (5678). The first visitor creates the owner account, so open it right after deploying. Workflows run on the phone; 512 MB+ RAM.",
+  "description": "n8n Workflow Automation (5678/tcp, owner account created on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "n8n",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5678,
+      "expose": 5678
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5678,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "N8N_USER_FOLDER": "/data",
+    "N8N_DIAGNOSTICS_ENABLED": "false",
+    "N8N_VERSION_NOTIFICATIONS_ENABLED": "false",
+    "N8N_TEMPLATES_ENABLED": "true",
+    "N8N_SECURE_COOKIE": "false",
+    "N8N_RUNNERS_ENABLED": "true",
+    "N8N_ENCRYPTION_KEY": "{{secret:n8n-encryption}}",
+    "GENERIC_TIMEZONE": "UTC",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "n8nio/n8n:3.6.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

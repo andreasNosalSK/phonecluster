@@ -1,0 +1,82 @@
+{
+  "name": "radarr",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "radarr",
+    "arr",
+    "media",
+    "automation",
+    "downloads"
+  ],
+  "hardware_notes": "Movie downloader and organiser (7878). Create the login on first visit; the API key is generated (pc apps credentials radarr). Pairs with transmission in media-automation-stack.",
+  "description": "Radarr Movie Automation (7878/tcp, login created on first visit, generated API key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "radarr",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 7878,
+      "expose": 7878
+    }
+  ],
+  "healthcheck": {
+    "tcp": 7878,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "RADARR__AUTH__APIKEY": "{{secret:radarr-api}}",
+    "RADARR__AUTH__METHOD": "Forms",
+    "RADARR__AUTH__REQUIRED": "Enabled",
+    "RADARR__LOG__ANALYTICSENABLED": "False",
+    "RADARR__UPDATE__MECHANISM": "Docker",
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/radarr:7.0.3.10918-ls330",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "downloads",
+          "container": "/downloads"
+        },
+        {
+          "subpath": "library",
+          "container": "/movies"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

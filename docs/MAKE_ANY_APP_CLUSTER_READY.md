@@ -76,3 +76,17 @@ It checks that the app starts, answers on its ports, stays up and logs no permis
 fails with a permission error, the image probably runs as root and changes file owners: try
 `"run_as_worker_user": true`, or add back the one capability it needs (often `DAC_OVERRIDE` or
 `CHOWN`) under `cap_drop` in the saved profile, and run the check again.
+
+## 5. Steam dedicated game servers (amd64 nodes)
+
+Steam game servers are x86-only, so they need an `amd64` Linux node in the cluster. A Steam *client* (playing or streaming games) cannot run as a PhoneCluster app: it needs a GPU and input devices, which the container adapter does not pass through.
+
+Any dedicated server that Valve lets you download anonymously can reuse the SteamCMD launcher that `steam-valheim` uses. Copy `apps/steam-valheim.json` to `apps/custom/<name>.json` and change:
+
+- `STEAM_APP_ID`: the server's app id (the *dedicated server* id, not the game's; SteamDB lists both).
+- `STEAM_GAME_ID`: the game's own app id, if the server needs it in `SteamAppId`.
+- `STEAM_SERVER_BIN`: the server binary, relative to the install folder.
+- `STEAM_SERVER_ARGS`: plain flags only. The launcher refuses shell characters and any password, because process arguments are visible to every user on the node. Set passwords in the game's config file under the app's `data/server` folder.
+- `ports`, `min_ram_mb` and `max_ram_mb` for that game.
+
+The launcher ([`scripts/apps/steamcmd_server.sh`](../scripts/apps/steamcmd_server.sh)) checks Valve's SteamCMD bootstrap against a pinned SHA-256, installs or updates the server on every start (`STEAM_UPDATE=0` skips the update), and keeps everything in the app's data folder. Then test it with `python3 tests/container_apps.py run <name>`.

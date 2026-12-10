@@ -1,0 +1,65 @@
+{
+  "name": "trilium",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "trilium",
+    "notes",
+    "wiki",
+    "knowledge"
+  ],
+  "hardware_notes": "Hierarchical notes and personal wiki (8076) with sync to the desktop app. Set the password on first visit, then it locks. ~150 MB RAM.",
+  "description": "TriliumNext Notes Knowledge Base (8076/tcp, password set on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 160,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "trilium",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8076
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TRILIUM_DATA_DIR": "/data",
+    "TRILIUM_NETWORK_HOST": "0.0.0.0",
+    "TRILIUM_NETWORK_PORT": "8080",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "triliumnext/trilium:v0.108.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}
