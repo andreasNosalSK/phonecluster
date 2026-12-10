@@ -185,7 +185,9 @@ def _app_facts(p: dict[str, Any]) -> dict[str, Any]:
                 "tier": t,
                 "adapter": adapter,
                 "label": TIER_LABELS[t],
-                "detail": _tier_detail(adapter, adapters.get(adapter) or {}),
+                "detail": _tier_detail(adapter, adapters.get(adapter) or {})
+                + ("; also Podman on a rooted Tier 2 phone when no Tier 3 phone fits"
+                   if adapter == "tier3_docker" and "tier2_debian" not in adapters else ""),
                 "preferred": t in pref,
             }
         )

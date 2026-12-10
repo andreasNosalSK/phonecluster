@@ -692,6 +692,12 @@ def unconfirmed_guards(profile: dict[str, Any], service: Any) -> list[str]:
 # RAM / Thermal / Tier-Aware Smart Placement Engine
 # ---------------------------------------------------------------------------
 
+def tier2_podman_ready(health: dict[str, Any]) -> bool:
+    """True when a Tier 2 phone reports Podman in its Debian chroot with a passed test container."""
+    status = health.get("tier2_podman") if isinstance(health, dict) else None
+    return isinstance(status, dict) and status.get("ready") is True
+
+
 def select_node_for_app(
     profile: dict[str, Any],
     snapshots: list[Any],
@@ -717,7 +723,7 @@ def select_node_for_app(
     quarantined = set(config.gateway.quarantined_nodes)
     excluded = set(exclude_nodes or set())
 
-    scored: list[tuple[tuple[int, float, float, float], Any, str, str]] = []
+    scored: list[tuple[tuple[int, int, float, float, float], Any, str, str]] = []
     rejections: list[str] = []
 
     for snap in snapshots:
@@ -757,15 +763,23 @@ def select_node_for_app(
         # Determine compatible adapter for this node
         adapter = _TIER_TO_ADAPTER.get(eff_tier, "")
         tools = h.get("tools") if isinstance(h.get("tools"), dict) else {}
+        podman_fallback = False
         if adapter not in adapters:
             # Allow Tier 3 nodes with Debian/Linux host to fall back to tier2_debian if declared
             if eff_tier == 3 and "tier2_debian" in adapters and not tools.get("docker"):
                 adapter = "tier2_debian"
+            elif eff_tier == 2 and "tier3_docker" in adapters and tier2_podman_ready(h):
+                # A container-only app on a rooted Tier 2 phone with Podman: ranked after every Tier 3 phone
+                adapter = "tier3_docker"
+                podman_fallback = True
             else:
-                rejections.append(f"{node.id}: tier {eff_tier} has no matching adapter (available: {', '.join(adapters)})")
+                hint = ""
+                if eff_tier == 2 and "tier3_docker" in adapters and isinstance(h.get("tier2_podman"), dict):
+                    hint = f"; Podman: {h['tier2_podman'].get('reason') or 'not ready'}"
+                rejections.append(f"{node.id}: tier {eff_tier} has no matching adapter (available: {', '.join(adapters)}){hint}")
                 continue
 
-        if adapter == "tier3_docker" and tools and tools.get("docker") is False:
+        if adapter == "tier3_docker" and not podman_fallback and tools and tools.get("docker") is False:
             if "tier2_debian" in adapters:
                 adapter = "tier2_debian"
             else:
@@ -798,10 +812,13 @@ def select_node_for_app(
         cpu_load = float(h.get("cpu_pct") or 0.0)
         svc_cnt = int(h.get("managed_services_count") or 0)
 
-        # Lower tuple is better: preferred tier first, then thermal+RAM headroom, then lowest load
-        score_key = (tier_rank, -round(thermal_headroom, 1), -ram_headroom, cpu_load + svc_cnt * 10.0)
+        # Lower tuple is better: real runtimes before the Tier 2 Podman fallback, then the preferred tier,
+        # then thermal+RAM headroom, then lowest load
+        score_key = (1 if podman_fallback else 0, tier_rank, -round(thermal_headroom, 1), -ram_headroom,
+                     cpu_load + svc_cnt * 10.0)
+        engine_txt = f"{adapter} via Podman, no Tier 3 phone fits" if podman_fallback else adapter
         reason = (
-            f"Tier {eff_tier} ({adapter}), {eff_free_ram} MB free RAM, "
+            f"Tier {eff_tier} ({engine_txt}), {eff_free_ram} MB free RAM, "
             f"{temp_c:.1f}C (headroom {thermal_headroom:+.1f}C)"
         )
         scored.append((score_key, snap, adapter, reason))

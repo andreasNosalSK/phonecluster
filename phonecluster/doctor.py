@@ -129,6 +129,47 @@ def _master_tls_check(cfg: ClusterConfig) -> CheckResult | None:
     return CheckResult(name, "ok", "; ".join(parts))
 
 
+def _tier2_podman_check(os_env: str, has_docker: bool) -> CheckResult | None:
+    """Tier 2 Podman fallback for Docker-only apps (only shown on rooted Debian-chroot phones)."""
+    from .container_engine import describe_missing, tier2_podman_status
+    from .telemetry import is_debian_chroot_installed
+
+    if has_docker or is_ubuntu_touch_os(os_env):
+        return None
+    try:
+        status = tier2_podman_status(use_cache=False)
+    except (OSError, ValueError):
+        return None
+    from .container_engine import READY_MARKER_REL
+
+    on_phone = (
+        is_debian_chroot_installed()
+        or Path("/system/build.prop").exists()
+        or status["where"] == "chroot"
+        or (Path("/") / READY_MARKER_REL).exists()
+        or os_env == "termux"
+    )
+    if not on_phone:
+        return None  # an ordinary Linux machine: Docker/Podman there is plain Tier 3
+    name = "Tier 2 Containers (Podman)"
+    kernel = status["kernel"]
+    missing = describe_missing({**kernel, "missing": kernel.get("missing", []), "missing_optional": []})
+    if status["ready"]:
+        note = "" if kernel.get("overlay") else " (vfs storage: images use several times more space)"
+        return CheckResult(name, "ok", "Ready: Docker-only apps can run here when no Tier 3 phone fits" + note)
+    if not status["installed"]:
+        if kernel.get("checked") and kernel.get("missing"):
+            return CheckResult(name, "info", "Not available: this kernel lacks " + ", ".join(kernel["missing"][:6]),
+                               "Docker-only apps run on Tier 3 phones; this phone keeps running native Debian apps.")
+        return CheckResult(name, "info", "Podman is not installed in the Debian chroot (optional)",
+                           "To let this phone run Docker-only apps when no Tier 3 phone fits: "
+                           "`su -mm -c 'bash scripts/10_tier2_podman_setup.sh --check-only'`, then without --check-only.")
+    fix = "Run `su -mm -c 'bash scripts/10_tier2_podman_setup.sh'` again"
+    if missing and kernel.get("checked") and kernel.get("missing"):
+        fix += "; the kernel lacks: " + "; ".join(missing[:4])
+    return CheckResult(name, "warn", status["reason"], fix)
+
+
 def _master_storage_check(config_path: Path | None = None) -> CheckResult:
     """Audit Master tmpfs runtime posture, flash mount options, free disk space, and log footprint."""
     audit = run_storage_audit(config_path=config_path if (config_path is not None and config_path.exists()) else None)
@@ -463,6 +504,11 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                     f"Ready via {dk_bin} -> {docker_rt.get('socket_path')}{label}",
                 )
             )
+
+    # 4a. Rooted Tier 2 phone: can it run container apps with Podman?
+    tier2_check = _tier2_podman_check(os_env, bool(docker_rt.get("docker_bin")))
+    if tier2_check is not None:
+        checks.append(tier2_check)
 
     # 4b. Can a worker on this device serve pinned TLS?
     checks.append(_local_tls_check())
