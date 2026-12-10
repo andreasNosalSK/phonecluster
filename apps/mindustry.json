@@ -1,0 +1,80 @@
+{
+  "name": "mindustry",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "mindustry",
+    "strategy",
+    "multiplayer",
+    "java",
+    "gaming"
+  ],
+  "hardware_notes": "Official Mindustry server jar (6567 tcp+udp) on a stock Java image; the jar is downloaded once and its SHA-256 checked. Fits 2-4 GB phones. Hosts a random map; config persists in data/config.",
+  "description": "Mindustry Dedicated Multiplayer Server, official v160.8 jar (6567 tcp+udp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mindustry",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 6567,
+      "expose": 6567
+    },
+    {
+      "proto": "udp",
+      "internal": 6567,
+      "expose": 6567
+    }
+  ],
+  "healthcheck": {
+    "tcp": 6567,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "MINDUSTRY_VERSION": "v160.8",
+    "MINDUSTRY_SHA256": "faeaf247a8b622de940181a96cb21cb20692d3c3da4e8ac3f79cb4af5059aa6c",
+    "JAVA_OPTS": "-XX:MaxRAMPercentage=75"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "eclipse-temurin:21.0.9_10-jre-noble",
+      "network_mode": "bridge",
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/mindustry_start.sh",
+      "command": [
+        "/opt/phonecluster/mindustry_start.sh",
+        "host"
+      ],
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "run_as_worker_user": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 256
+    }
+  }
+}

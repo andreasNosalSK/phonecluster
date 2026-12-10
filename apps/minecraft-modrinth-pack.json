@@ -1,0 +1,73 @@
+{
+  "name": "minecraft-modrinth-pack",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "minecraft",
+    "modrinth",
+    "modpack",
+    "modded",
+    "java",
+    "gaming"
+  ],
+  "hardware_notes": "Default pack: adrenaserver (light Fabric). Set MODRINTH_MODPACK to a Modrinth slug or link; light Fabric packs fit 6-8 GB phones, heavy Forge packs do not. Players join on 25569.",
+  "description": "Modrinth Modpack Minecraft Server: set MODRINTH_MODPACK to a pack slug or link (25569/tcp, RCON)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 3072,
+  "max_ram_mb": 5120,
+  "max_cpus": 4.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "minecraft-modrinth-pack",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 25565,
+      "expose": 25569
+    }
+  ],
+  "healthcheck": {
+    "tcp": 25565,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "EULA": "TRUE",
+    "MEMORY": "",
+    "JVM_XX_OPTS": "-XX:MaxRAMPercentage=75",
+    "ENABLE_RCON": "true",
+    "RCON_PASSWORD": "{{secret:minecraft-modrinth-pack-rcon}}",
+    "ONLINE_MODE": "TRUE",
+    "VIEW_DISTANCE": "8",
+    "SIMULATION_DISTANCE": "6",
+    "MODRINTH_MODPACK": "adrenaserver",
+    "VERSION": "1.21.1"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "itzg/minecraft-server:2026.11.1-java21",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "TYPE": "MODRINTH"
+      },
+      "run_as_worker_user": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 512
+    }
+  }
+}

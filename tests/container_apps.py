@@ -25,7 +25,8 @@ Opt-in, because it pulls images and takes a while:
 
     python3 tests/container_apps.py list                list the apps with checks
     python3 tests/container_apps.py changed <git ref>   apps a change since <git ref> affects (CI)
-    python3 tests/container_apps.py run <app> [--tier 2] deploy one app and print its checks
+    python3 tests/container_apps.py run <app> [--tier 2] deploy one app and print its checks (any profile in
+                                                    apps/ or apps/custom/; apps without SPECS get the common checks)
 """
 
 from __future__ import annotations
@@ -286,13 +287,78 @@ def redis_replies(port: int, *commands: list[str]) -> list[str]:
     return out
 
 
+def _mc_varint(value: int) -> bytes:
+    out = b""
+    value &= 0xFFFFFFFF
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out += bytes([byte | (0x80 if value else 0)])
+        if not value:
+            return out
+
+
+def minecraft_status(port: int) -> dict[str, Any]:
+    """Minecraft Java "server list ping": the status JSON a client sees before joining ({} on failure)."""
+    def read_varint(sock: socket.socket) -> int:
+        num, shift = 0, 0
+        while True:
+            byte = sock.recv(1)
+            if not byte:
+                raise OSError("connection closed")
+            num |= (byte[0] & 0x7F) << shift
+            if not byte[0] & 0x80:
+                return num
+            shift += 7
+
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            host = b"127.0.0.1"
+            handshake = b"\x00" + _mc_varint(767) + _mc_varint(len(host)) + host + port.to_bytes(2, "big") + _mc_varint(1)
+            sock.sendall(_mc_varint(len(handshake)) + handshake + b"\x01\x00")
+            length = read_varint(sock)
+            data = b""
+            while len(data) < length:
+                chunk = sock.recv(length - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            text = data[1:]
+            str_len, i = 0, 0
+            for shift in range(0, 35, 7):  # the JSON is a varint-prefixed string after the packet id
+                str_len |= (text[i] & 0x7F) << shift
+                i += 1
+                if not text[i - 1] & 0x80:
+                    break
+            return json.loads(text[i:i + str_len].decode("utf-8"))
+    except (OSError, ValueError, IndexError):
+        return {}
+
+
 def permission_errors(log_text: str) -> list[str]:
+    # whole words only: "eacces" must not match inside a file name such as failureaccess-1.0.1.jar
     lowered = log_text.lower()
-    return sorted({marker for marker in PERMISSION_MARKERS if marker in lowered})
+    return sorted({m for m in PERMISSION_MARKERS if re.search(r"(?<![a-z0-9_])" + re.escape(m) + r"(?![a-z0-9_])", lowered)})
+
+
+def profile_path(app: str) -> Path | None:
+    """apps/<app>.json, or apps/custom/<app>.json for profiles you made with `pc apps import` / `scaffold`."""
+    for cand in (REPO / "apps" / f"{app}.json", REPO / "apps" / "custom" / f"{app}.json"):
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", app) and cand.is_file():
+            return cand
+    return None
 
 
 def load_profile(app: str) -> dict[str, Any]:
-    return validate_profile(json.loads((REPO / "apps" / f"{app}.json").read_text(encoding="utf-8")))
+    path = profile_path(app)
+    if path is None:
+        raise FileNotFoundError(f"no profile apps/{app}.json or apps/custom/{app}.json")
+    return validate_profile(json.loads(path.read_text(encoding="utf-8")))
+
+
+def spec_for(app: str) -> AppSpec:
+    """The app's checks, or just the common ones (starts, answers on its ports, stays up) for other profiles."""
+    return SPECS.get(app) or AppSpec()
 
 
 def master_payload(profile: dict[str, Any], adapter: str, extra_env: dict[str, str] | None = None,
@@ -911,6 +977,43 @@ def check_samba(ctx: Ctx) -> None:
     ctx.expect("wrong password is refused", res.returncode != 0, (res.stdout + res.stderr)[-200:])
 
 
+def minecraft_check(loader: str) -> Callable[[Ctx], None]:
+    """The server answers a status ping, its log names the loader, and RCON takes only the generated password."""
+    def check(ctx: Ctx) -> None:
+        status = poll(lambda: minecraft_status(ctx.ports[25565]), bool, 600, 5)
+        version = str((status or {}).get("version", {}).get("name", ""))
+        ctx.expect("answers a Minecraft status ping", bool(status), version or "no answer")
+        ctx.expect(f"log shows {loader}", bool(ctx.wait_for_log((loader,), 30)), loader)
+
+        def rcon(password: str) -> subprocess.CompletedProcess[str]:
+            # test-only: the throwaway password goes in argv inside the container
+            return ctx.exec(["sh", "-c", 'rcon-cli --password "$1" list', "sh", password], timeout=60)
+
+        res = poll(lambda: rcon(ctx.env["RCON_PASSWORD"]), lambda r: r.returncode == 0, 120, 5)
+        ctx.expect("RCON accepts the generated password", res.returncode == 0 and "players online" in res.stdout,
+                   (res.stdout + res.stderr)[-200:])
+        res = rcon("wrong-password")
+        ctx.expect("RCON refuses a wrong password", res.returncode != 0 or "players online" not in res.stdout,
+                   (res.stdout + res.stderr)[-200:])
+    return check
+
+
+def check_mindustry(ctx: Ctx) -> None:
+    ctx.expect("server hosts a map", bool(ctx.wait_for_log(("Opened a server on port", "Server opened"), 120)),
+               ctx.logs()[-300:])
+
+
+def check_openttd(ctx: Ctx) -> None:
+    ctx.expect("server starts a game", bool(ctx.wait_for_log(("Starting new game", "Creating a new game", "Loading from"), 60)),
+               ctx.logs()[-300:])
+    try:
+        with socket.create_connection(("127.0.0.1", ctx.ports[3979]), timeout=10):
+            ok = True
+    except OSError:
+        ok = False
+    ctx.expect("game port accepts a connection", ok)
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -925,9 +1028,14 @@ SPECS: dict[str, AppSpec] = {
     "kiwix-offline-wiki": AppSpec(tiers=(3, 2), known_issue="kiwix-serve exits until a .zim file is added"),
     "librespeed": AppSpec(check=check_librespeed),
     "memos-notes": AppSpec(check=check_memos),
+    "mindustry": AppSpec(check=check_mindustry),
+    "minecraft-fabric": AppSpec(check=minecraft_check("Fabric"), settle=900),
+    "minecraft-modrinth-pack": AppSpec(check=minecraft_check("Downloading modpack for Adrenaserver"), settle=1200),
+    "minecraft-neoforge": AppSpec(check=minecraft_check("NeoForge"), settle=1200),
     "mosquitto": AppSpec(tiers=(3, 2), check=check_mosquitto),
     "navidrome": AppSpec(tiers=(3, 2), check=check_navidrome),
     "ntfy-alerts": AppSpec(tiers=(3, 2), check=check_ntfy),
+    "openttd": AppSpec(check=check_openttd),
     "redis-cache": AppSpec(tiers=(3, 2), check=check_redis),
     "restic-rest-server": AppSpec(check=check_restic),
     "samba-share": AppSpec(check=check_samba),
@@ -1043,7 +1151,7 @@ def _deploy_tier3(app: str, engine: Engine, workdir: Path, extra_env: dict[str, 
 
 
 def run_tier3(app: str, engine: Engine) -> Outcome:
-    spec = SPECS[app]
+    spec = spec_for(app)
     workdir = Path(tempfile.mkdtemp(prefix=f"pc-ct-{app}-"))
     started: list[tuple[str, str]] = []
     try:
@@ -1166,7 +1274,10 @@ def main(argv: list[str]) -> int:
         elif len(rest) != 1:
             print(__doc__)
             return 2
-        if rest[0] not in SPECS or tier not in SPECS[rest[0]].tiers:
+        if rest[0] not in SPECS and profile_path(rest[0]) is None:
+            print(f"no profile apps/{rest[0]}.json or apps/custom/{rest[0]}.json", file=sys.stderr)
+            return 2
+        if tier not in spec_for(rest[0]).tiers:
             print(f"no Tier {tier} container checks for {rest[0]!r}", file=sys.stderr)
             return 2
         outcome = run_case(rest[0], tier, Engine.detect())

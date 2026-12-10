@@ -1,0 +1,35 @@
+{
+  "name": "game-night-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "minecraft",
+    "fabric",
+    "mindustry",
+    "openttd",
+    "gaming",
+    "stack"
+  ],
+  "hardware_notes": "Fabric Minecraft (25567), Mindustry (6567) and OpenTTD (3979), each on the phone with the most free RAM. Needs a 6 GB+ phone for Minecraft. RCON password: pc apps credentials game-night-stack.",
+  "description": "LAN Game Night Stack: Fabric Minecraft + Mindustry + OpenTTD servers across your phones",
+  "services": [
+    {
+      "app": "minecraft-fabric",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mindustry",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "openttd",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

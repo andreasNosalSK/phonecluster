@@ -119,6 +119,9 @@ class TestHelpers(unittest.TestCase):
     def test_permission_errors_are_found_case_insensitively(self) -> None:
         self.assertEqual(ca.permission_errors("open /data/x: Permission denied\nok"), ["permission denied"])
         self.assertEqual(ca.permission_errors("all good"), [])
+        # whole words only (itzg/minecraft-server unpacks failureaccess-1.0.1.jar)
+        self.assertEqual(ca.permission_errors("Unpacking com/google/guava/failureaccess/1.0.1/failureaccess-1.0.1.jar"), [])
+        self.assertEqual(ca.permission_errors("open(): EACCES (13)"), ["eacces"])
 
 
 if __name__ == "__main__":

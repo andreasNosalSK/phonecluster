@@ -1,0 +1,67 @@
+{
+  "name": "openttd",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "openttd",
+    "transport",
+    "simulation",
+    "multiplayer",
+    "gaming"
+  ],
+  "hardware_notes": "OpenTTD dedicated server (3979 tcp+udp). Light: fits 2 GB phones. Resumes the exit save, else starts a new game. Config and saves persist in config/. Not listed publicly by default.",
+  "description": "OpenTTD Dedicated Multiplayer Server (3979 tcp+udp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "openttd",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3979,
+      "expose": 3979
+    },
+    {
+      "proto": "udp",
+      "internal": 3979,
+      "expose": 3979
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3979,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "loadgame": "exit",
+    "DEBUG": "0"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "redditopenttd/openttd:15.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "run_as_worker_user": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128
+    }
+  }
+}
