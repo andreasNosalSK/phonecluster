@@ -1,0 +1,58 @@
+{
+  "name": "loki",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "loki",
+    "logs",
+    "observability",
+    "grafana"
+  ],
+  "hardware_notes": "Collects logs for Grafana (3100), stored in the app's data folder. Loki has no login of its own: deploy with --allow-from <Grafana phone> to keep it private.",
+  "description": "Grafana Loki Log Store (3100/tcp) for collecting logs into Grafana",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 768,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "loki",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3100,
+      "expose": 3100
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3100,
+    "interval_sec": 30
+  },
+  "env_defaults": {},
+  "adapters": {
+    "tier3_docker": {
+      "image": "grafana/loki:3.7.11",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/loki"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

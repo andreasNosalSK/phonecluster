@@ -1,0 +1,66 @@
+{
+  "name": "privatebin",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "privatebin",
+    "pastebin",
+    "encryption",
+    "privacy",
+    "homelab"
+  ],
+  "hardware_notes": "Encrypted pastebin (8072): pastes are encrypted in the browser, so the server never sees them. No login by design; deploy with --allow-from to limit who can paste.",
+  "description": "PrivateBin Zero-Knowledge Encrypted Pastebin (8072/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "privatebin",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8072
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "privatebin/nginx-fpm-alpine:2.1.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/srv/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/run:rw,nosuid,nodev",
+        "/tmp:rw,nosuid,nodev",
+        "/var/lib/nginx/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

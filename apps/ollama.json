@@ -1,0 +1,64 @@
+{
+  "name": "ollama",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "llm",
+    "local-ai",
+    "api",
+    "ai"
+  ],
+  "hardware_notes": "Runs small language models on the phone's CPU (11434); models go in the app's models folder. 1-3B models need 4-8 GB phones. No login: use --allow-from, or reach it via Open WebUI.",
+  "description": "Ollama Local LLM Runtime with an OpenAI-style API (11434/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 6144,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "ollama",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 11434,
+      "expose": 11434
+    }
+  ],
+  "healthcheck": {
+    "tcp": 11434,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "OLLAMA_HOST": "0.0.0.0:11434",
+    "OLLAMA_MODELS": "/models",
+    "HOME": "/models",
+    "OLLAMA_NOPRUNE": "false"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ollama/ollama:0.40.21",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "models",
+          "container": "/models"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

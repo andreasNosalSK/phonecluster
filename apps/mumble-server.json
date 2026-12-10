@@ -1,0 +1,67 @@
+{
+  "name": "mumble-server",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "mumble",
+    "voice",
+    "chat",
+    "gaming"
+  ],
+  "hardware_notes": "Voice chat for gaming nights (64738 tcp+udp). Joining needs the generated server password, and the SuperUser admin has its own (pc apps credentials mumble-server). 64 MB RAM.",
+  "description": "Mumble Low-Latency Voice Chat Server (64738 tcp+udp, server password)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mumble-server",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 64738,
+      "expose": 64738
+    },
+    {
+      "proto": "udp",
+      "internal": 64738,
+      "expose": 64738
+    }
+  ],
+  "healthcheck": {
+    "tcp": 64738,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "MUMBLE_SUPERUSER_PASSWORD": "{{secret:mumble-server-superuser}}",
+    "MUMBLE_CONFIG_SERVERPASSWORD": "{{secret:mumble-server}}",
+    "MUMBLE_CONFIG_USERS": "50"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "mumblevoip/mumble-server:v1.6.1001-0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

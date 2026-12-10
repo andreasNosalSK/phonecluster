@@ -1,0 +1,67 @@
+{
+  "name": "mariadb-db",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "mariadb",
+    "mysql",
+    "sql",
+    "database"
+  ],
+  "hardware_notes": "MySQL-compatible database (3306) for apps like WordPress or Nextcloud. Root and the 'phonecluster' user get generated passwords (pc apps credentials mariadb-db); database 'labdb'.",
+  "description": "MariaDB 11.8 Relational Database Server (3306/tcp, generated logins)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mariadb-db",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3306,
+      "expose": 3306
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3306,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "MARIADB_ROOT_PASSWORD": "{{secret:mariadb-db-root}}",
+    "MARIADB_USER": "phonecluster",
+    "MARIADB_PASSWORD": "{{secret:mariadb-db}}",
+    "MARIADB_DATABASE": "labdb",
+    "MARIADB_AUTO_UPGRADE": "1"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "mariadb:11.8.10",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/mysql"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/run/mysqld:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

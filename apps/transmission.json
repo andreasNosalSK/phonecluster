@@ -1,0 +1,88 @@
+{
+  "name": "transmission",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "transmission",
+    "torrent",
+    "downloads",
+    "homelab"
+  ],
+  "hardware_notes": "Torrent downloads into the app's downloads folder (web 9091, peers 51413 tcp+udp). The web UI and RPC need the generated login (pc apps credentials transmission). Heavy disk writes.",
+  "description": "Transmission BitTorrent Client with web UI behind a login (9091 web, 51413 peers)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "transmission",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9091,
+      "expose": 9091
+    },
+    {
+      "proto": "tcp",
+      "internal": 51413,
+      "expose": 51413
+    },
+    {
+      "proto": "udp",
+      "internal": 51413,
+      "expose": 51413
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9091,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "USER": "phonecluster",
+    "PASS": "{{secret:transmission}}",
+    "TZ": "UTC",
+    "PUID": "0",
+    "PGID": "0"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/transmission:4.1.4-r0-ls373",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "downloads",
+          "container": "/downloads"
+        },
+        {
+          "subpath": "watch",
+          "container": "/watch"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

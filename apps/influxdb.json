@@ -1,0 +1,71 @@
+{
+  "name": "influxdb",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "influxdb",
+    "timeseries",
+    "metrics",
+    "iot",
+    "database"
+  ],
+  "hardware_notes": "Time-series storage for sensors and metrics (8075), pairs with Grafana. Admin login and API token are generated on first start (pc apps credentials influxdb); org 'phonecluster'.",
+  "description": "InfluxDB 2 Time-Series Database for sensors and metrics (8075/tcp, generated admin and token)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "influxdb",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8086,
+      "expose": 8075
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8086,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "DOCKER_INFLUXDB_INIT_MODE": "setup",
+    "DOCKER_INFLUXDB_INIT_USERNAME": "phonecluster",
+    "DOCKER_INFLUXDB_INIT_PASSWORD": "{{secret:influxdb}}",
+    "DOCKER_INFLUXDB_INIT_ORG": "phonecluster",
+    "DOCKER_INFLUXDB_INIT_BUCKET": "cluster",
+    "DOCKER_INFLUXDB_INIT_ADMIN_TOKEN": "{{secret:influxdb-token}}",
+    "INFLUXD_REPORTING_DISABLED": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "influxdb:2.10.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/influxdb2"
+        },
+        {
+          "subpath": "config",
+          "container": "/etc/influxdb2"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

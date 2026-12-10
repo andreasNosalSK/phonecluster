@@ -1,0 +1,71 @@
+{
+  "name": "lldap",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "lldap",
+    "ldap",
+    "sso",
+    "identity",
+    "auth"
+  ],
+  "hardware_notes": "One user directory for your apps (LDAP 3890, web UI 17170). Admin user 'admin' gets a generated password; JWT secret and key seed are generated too (pc apps credentials lldap).",
+  "description": "LLDAP Lightweight LDAP Directory for single sign-on (3890 LDAP, 17170 web)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "lldap",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3890,
+      "expose": 3890
+    },
+    {
+      "proto": "tcp",
+      "internal": 17170,
+      "expose": 17170
+    }
+  ],
+  "healthcheck": {
+    "tcp": 17170,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "LLDAP_LDAP_BASE_DN": "dc=phonecluster,dc=lan",
+    "LLDAP_LDAP_USER_DN": "admin",
+    "LLDAP_LDAP_USER_PASS": "{{secret:lldap}}",
+    "LLDAP_JWT_SECRET": "{{secret:lldap-jwt}}",
+    "LLDAP_KEY_SEED": "{{secret:lldap-key-seed}}",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lldap/lldap:v0.6.4-alpine-rootless",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

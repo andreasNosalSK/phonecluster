@@ -1,0 +1,67 @@
+{
+  "name": "microbin",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "microbin",
+    "pastebin",
+    "file-sharing",
+    "homelab"
+  ],
+  "hardware_notes": "Pastebin and file drop for the LAN (8071). The whole site needs the generated login, plus a separate admin login (pc apps credentials microbin). Telemetry and update checks off.",
+  "description": "MicroBin Pastebin and File Sharing behind a login (8071/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "microbin",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8071
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "MICROBIN_PORT": "8080",
+    "MICROBIN_BASIC_AUTH_USERNAME": "phonecluster",
+    "MICROBIN_BASIC_AUTH_PASSWORD": "{{secret:microbin}}",
+    "MICROBIN_ADMIN_USERNAME": "admin",
+    "MICROBIN_ADMIN_PASSWORD": "{{secret:microbin-admin}}",
+    "MICROBIN_DISABLE_TELEMETRY": "true",
+    "MICROBIN_DISABLE_UPDATE_CHECKING": "true",
+    "MICROBIN_HIDE_LOGO": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "danielszabo99/microbin:2.1.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/app/microbin_data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

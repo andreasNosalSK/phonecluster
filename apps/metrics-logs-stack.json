@@ -1,0 +1,34 @@
+{
+  "name": "metrics-logs-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": [
+    "influxdb",
+    "loki",
+    "grafana",
+    "observability",
+    "stack"
+  ],
+  "hardware_notes": "InfluxDB (8075), Loki (3100) and Grafana on your phones. Add both as Grafana data sources; InfluxDB's API token and logins: pc apps credentials metrics-logs-stack.",
+  "description": "Metrics and Logs Stack: InfluxDB time series + Loki logs + Grafana dashboards",
+  "services": [
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "loki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

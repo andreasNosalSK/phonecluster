@@ -1,0 +1,67 @@
+{
+  "name": "qdrant",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "qdrant",
+    "vector-database",
+    "rag",
+    "embeddings",
+    "ai"
+  ],
+  "hardware_notes": "Vector database (6333) for local AI: store embeddings for RAG with Open WebUI or your scripts. Every request needs the generated API key (pc apps credentials qdrant); telemetry off.",
+  "description": "Qdrant Vector Database for local AI search / RAG (6333/tcp, generated API key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "qdrant",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 6333,
+      "expose": 6333
+    }
+  ],
+  "healthcheck": {
+    "tcp": 6333,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "QDRANT__SERVICE__API_KEY": "{{secret:qdrant}}",
+    "QDRANT__TELEMETRY_DISABLED": "true",
+    "QDRANT_INIT_FILE_PATH": "/qdrant/storage/.qdrant-initialized"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "qdrant/qdrant:v1.20.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "storage",
+          "container": "/qdrant/storage"
+        },
+        {
+          "subpath": "snapshots",
+          "container": "/qdrant/snapshots"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}
