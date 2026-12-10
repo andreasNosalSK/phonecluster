@@ -73,6 +73,39 @@ iptables -A INPUT -i wlan0 -p tcp --dport 53 -j ACCEPT
 
 ---
 
+### Step 5 (optional): Container Apps with Podman on Tier 2
+
+Some catalog apps only come as containers (Jellyfin, the Minecraft servers, Memos, Uptime Kuma,
+Open WebUI, Samba, anything from `pc apps import docker-compose.yml`). **Tier 3 phones stay the first
+choice for them.** A rooted Tier 2 phone can run them too with Podman inside its Debian chroot, and
+the Master uses it only when no Tier 3 phone fits (offline, cordoned, too hot or out of RAM), and only
+for apps without a native Debian version.
+
+Whether it works depends on the phone's kernel. Check first, it changes nothing:
+
+```bash
+su -mm -c "bash scripts/10_tier2_podman_setup.sh --check-only"
+```
+
+It lists missing kernel options (namespaces, memory cgroup, veth/bridge, NAT, seccomp). If any are
+missing, stop here: keep the phone on native Debian apps. If none are, install and test:
+
+```bash
+su -mm -c "bash scripts/10_tier2_podman_setup.sh"
+pc doctor        # "Tier 2 Containers (Podman): Ready"
+```
+
+The script installs Podman in the chroot (no systemd: cgroupfs, file logs), then runs a real test
+container with a 64 MB memory cap, a process limit and a published port. Only when all three work does
+it write `etc/phonecluster/podman-ready.json`; the worker reports that to the Master. After a kernel
+update, run the script again. Without OverlayFS, Podman uses `vfs` storage, which keeps a full copy of
+every image layer (a 2 GB image can take 6-10 GB), so watch free space.
+
+Limits: a container still uses only this phone's RAM and CPU; `secret://` values are not passed into
+Podman on Tier 2 yet (generated `{{secret:...}}` values are); and it has been tested in a Debian 13
+container standing in for the chroot, not yet on every phone kernel, so `pc doctor` and the test
+container are the source of truth for your phone.
+
 ## Tier 3: Custom Kernel + Droidspaces (Native Docker & Home Assistant Container)
 
 Stock Android 4.14 kernels omit Linux container namespaces and cgroups. Attempt Tier 3 **only** if you specifically need **native Docker Engine**, **Home Assistant Container**, or a **K3s** lab:

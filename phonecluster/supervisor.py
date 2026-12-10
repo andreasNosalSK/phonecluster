@@ -500,8 +500,15 @@ def build_chroot_shell_command(
     *,
     env: dict[str, str] | None = None,
     workdir: str | None = None,
+    bind_paths: list[str] | None = None,
+    mount_cgroup: bool = False,
 ) -> str:
-    """Build a strictly `shlex.quote`-escaped shell wrapper that idempotently mounts `/proc,/sys,/dev,/dev/pts` and runs inside `chroot`."""
+    """Build a strictly `shlex.quote`-escaped shell wrapper that idempotently mounts `/proc,/sys,/dev,/dev/pts` and runs inside `chroot`.
+
+    `bind_paths` (absolute host folders, e.g. the app data root) are bind-mounted into the chroot at the
+    same path, so a container engine inside sees the files the worker prepared. `mount_cgroup` mounts the
+    cgroup2 hierarchy at /sys/fs/cgroup inside the chroot for Podman's memory and process limits.
+    """
     cpath = validate_chroot_path(chroot_path)
     if not cpath:
         raise ValueError("chroot_path cannot be empty")
@@ -523,6 +530,17 @@ def build_chroot_shell_command(
         env_assigns.append(f"{k}={v}")
     env_part = " ".join(shlex.quote(pair) for pair in env_assigns)
 
+    extra = ""
+    for raw_bind in bind_paths or []:
+        bpath = str(raw_bind)
+        if not bpath.startswith("/") or ".." in bpath.split("/") or any(c in bpath for c in "\x00\n\r"):
+            raise ValueError(f"Invalid chroot bind path: {raw_bind!r}")
+        q_b = shlex.quote(bpath.rstrip("/") or "/")
+        extra += f'mkdir -p "$R"{q_b}; mountpoint -q "$R"{q_b} 2>/dev/null || mount --bind {q_b} "$R"{q_b}; '
+    if mount_cgroup:
+        extra += ('mkdir -p "$R/sys/fs/cgroup"; mountpoint -q "$R/sys/fs/cgroup" 2>/dev/null || '
+                  'mount -t cgroup2 none "$R/sys/fs/cgroup" 2>/dev/null || true; ')
+
     return (
         f"set -e; "
         f"R={q_root}; "
@@ -533,6 +551,7 @@ def build_chroot_shell_command(
         f'mkdir -p "$R/dev/pts" "$R/dev/shm"; '
         f'mountpoint -q "$R/dev/pts" 2>/dev/null || mount -t devpts devpts "$R/dev/pts"; '
         f'mountpoint -q "$R/dev/shm" 2>/dev/null || mount -t tmpfs -o size=256M tmpfs "$R/dev/shm" 2>/dev/null || true; '
+        f"{extra}"
         f'exec chroot "$R" /usr/bin/env -i {env_part} /bin/bash -lc {shlex.quote(inner)}'
     )
 
@@ -544,9 +563,13 @@ def build_chroot_argv(
     env: dict[str, str] | None = None,
     workdir: str | None = None,
     use_su: bool | None = None,
+    bind_paths: list[str] | None = None,
+    mount_cgroup: bool = False,
 ) -> list[str]:
     """Build argument list (`su -c ...` or `sh -c ...`) for safe `shell=False` Tier 2 chroot execution."""
-    shell_script = build_chroot_shell_command(chroot_path, inner_cmd, env=env, workdir=workdir)
+    shell_script = build_chroot_shell_command(
+        chroot_path, inner_cmd, env=env, workdir=workdir, bind_paths=bind_paths, mount_cgroup=mount_cgroup
+    )
     need_su = (hasattr(os, "geteuid") and os.geteuid() != 0) if use_su is None else bool(use_su)
     if need_su:
         return ["su", "-c", shell_script]
@@ -1710,13 +1733,13 @@ class ServiceSupervisor:
             return 404, {"error": f"Managed service '{clean_name}' not found"}
 
         if svc.adapter == "tier3_docker":
-            dk = find_executable("docker")
-            if not dk:
-                return 200, {"name": clean_name, "logs": "", "warning": "docker binary not found"}
+            eng = self._container_engine()
+            if eng is None:
+                return 200, {"name": clean_name, "logs": "", "warning": "no container engine found (Docker or Podman)"}
             cname = f"pc-app-{clean_name}"
             try:
                 res = self._cmd_runner(
-                    [dk, "logs", "--tail", str(n_lines), cname],
+                    eng.argv(["logs", "--tail", str(n_lines), cname]),
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -1737,7 +1760,7 @@ class ServiceSupervisor:
     def audit_containers(self) -> dict[str, Any]:
         """Audit running Tier 3 Docker containers for `no-new-privileges`, memory cap, and PIDs limit."""
         findings: list[dict[str, Any]] = []
-        dk = find_executable("docker")
+        eng = self._container_engine()
         live_inspected: set[str] = set()
         with self._lock:
             svcs_copy = list(self._services.values())
@@ -1745,10 +1768,10 @@ class ServiceSupervisor:
             f"pc-app-{svc.name}" for svc in svcs_copy if svc.adapter == "tier3_docker"
         }
 
-        if dk:
+        if eng is not None:
             try:
                 ps_res = self._cmd_runner(
-                    [dk, "ps", "--format", "{{.Names}}"],
+                    eng.argv(["ps", "--format", "{{.Names}}"]),
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -1760,7 +1783,7 @@ class ServiceSupervisor:
             for cname in cnames[:64]:
                 try:
                     ins = self._cmd_runner(
-                        [dk, "inspect", cname],
+                        eng.argv(["inspect", cname]),
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
@@ -1875,6 +1898,13 @@ class ServiceSupervisor:
     # ------------------------------------------------------------------
     # Internal Adapter Implementations
     # ------------------------------------------------------------------
+    def _container_engine(self) -> Any:
+        """Docker, Podman on PATH, or Podman inside the Tier 2 chroot once its test container passed; else None."""
+        from .container_engine import resolve_container_engine
+
+        return resolve_container_engine(chroot_path=self._default_chroot_path, data_root=self.docker_data_root,
+                                        find=find_executable)
+
     def _choose_default_adapter(self, adapters: dict[str, Any]) -> str:
         os_env = detect_os_environment()
         if (is_ubuntu_touch_os(os_env) or find_executable("docker")) and "tier3_docker" in adapters:
@@ -1941,7 +1971,7 @@ class ServiceSupervisor:
         except ValueError:
             return "local"
 
-    def _docker_guard_caveats(self, dk: str) -> list[str]:
+    def _docker_guard_caveats(self, eng: Any) -> list[str]:
         """Docker setups in which neighbours can reach a guarded container without the guard.
 
         The guard owns the published port, but the container also has a bridge address. Docker
@@ -1951,8 +1981,11 @@ class ServiceSupervisor:
         """
         caveats: list[str] = []
         try:
+            if eng.kind != "docker":
+                return [f"{eng.label}: the allow_from guard owns the published port; check that the phone does not "
+                        "forward packets to the container network (sysctl net.ipv4.ip_forward=0)."]
             res = self._cmd_runner(
-                [dk, "version", "--format", "{{.Server.Version}}"],
+                eng.argv(["version", "--format", "{{.Server.Version}}"]),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -2093,9 +2126,10 @@ class ServiceSupervisor:
         if ports_need_guard(ports) and adapter_cfg["network_mode"] == "host":
             return _fail(allow_from_unsupported_reason("tier3_docker", adapter_cfg))
 
-        dk = find_executable("docker")
-        if not dk:
-            err = "docker binary not found (install Snap Docker on Ubuntu Touch or Docker Engine)"
+        eng = self._container_engine()
+        if eng is None:
+            err = ("no container engine found (install Snap Docker on Ubuntu Touch or Docker Engine; on a rooted "
+                   "Tier 2 phone run scripts/10_tier2_podman_setup.sh)")
             with self._lock:
                 svc.status = "failed"
                 svc.last_error = err
@@ -2160,7 +2194,6 @@ class ServiceSupervisor:
             return _fail(err)
 
         cmd: list[str] = [
-            dk,
             "run",
             "-d",
             "--name",
@@ -2216,6 +2249,8 @@ class ServiceSupervisor:
             if k not in file_env:
                 cmd.extend(["-e", f"{k}={v}"])
         docker_subproc_env: dict[str, str] | None = None
+        if runtime_secret_env and not eng.passes_process_env:
+            return _fail_closing_guards(f"{eng.label} cannot take secret:// values yet; use generated secrets or a Tier 3 phone")
         if runtime_secret_env:
             from .secrets_store import build_tier3_docker_secret_flags
 
@@ -2239,9 +2274,9 @@ class ServiceSupervisor:
             }
             if docker_subproc_env is not None:
                 run_kwargs["env"] = docker_subproc_env
-            res = self._cmd_runner(cmd, **run_kwargs)
+            res = self._cmd_runner(eng.argv(cmd), **run_kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
-            return _fail_closing_guards(f"docker run failed: {exc}")
+            return _fail_closing_guards(f"{eng.label} run failed: {exc}")
         finally:
             if env_file is not None:
                 with contextlib.suppress(OSError):
@@ -2251,7 +2286,7 @@ class ServiceSupervisor:
             return _fail_closing_guards((res.stderr or res.stdout or f"docker run exited {res.returncode}").strip()[:300])
 
         cid = (res.stdout or "").strip().splitlines()[0][:24] if (res.stdout or "").strip() else cname
-        caveats = self._docker_guard_caveats(dk) if guards else []
+        caveats = self._docker_guard_caveats(eng) if guards else []
         with self._lock:
             stale_guards = self._guards.pop(name, None) or []
             if guards:
@@ -2297,16 +2332,16 @@ class ServiceSupervisor:
         return Path(tmp)
 
     def _docker_action(self, name: str, subcmd: str, *, deployment_id: str | None = None) -> bool:
-        dk = find_executable("docker")
-        if not dk:
+        eng = self._container_engine()
+        if eng is None:
             return False
         cname = f"pc-app-{name}"
         target = cname
         try:
             if deployment_id is not None:
                 listing = self._cmd_runner(
-                    [dk, "ps", "-aq", "--no-trunc", "--filter", f"name=^/{cname}$",
-                     "--filter", f"label=org.phonecluster.deployment={deployment_id}"],
+                    eng.argv(["ps", "-aq", "--no-trunc", "--filter", f"name=^/?{cname}$",
+                              "--filter", f"label=org.phonecluster.deployment={deployment_id}"]),
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0,
                 )
                 if listing.returncode:
@@ -2316,22 +2351,26 @@ class ServiceSupervisor:
                     return True
                 if not re.fullmatch(r"[a-f0-9]{64}", target):
                     return False
-            args = [dk, "rm", "-f", target] if subcmd == "rm" else [dk, subcmd, target]
+            args = eng.argv(["rm", "-f", target] if subcmd == "rm" else [subcmd, target])
             res = self._cmd_runner(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
             # A retry after Docker already removed the named container can finish local cleanup.
-            absent = subcmd == "rm" and (res.stderr or "").strip().lower().endswith(f"no such container: {target}")
+            err_low = (res.stderr or "").strip().lower()
+            absent = subcmd == "rm" and (
+                err_low.endswith(f"no such container: {target}")  # Docker
+                or (f'"{target}"' in err_low and err_low.endswith("no such container"))  # Podman
+            )
             return res.returncode == 0 or absent
         except (OSError, subprocess.SubprocessError):
             return False
 
     def _refresh_docker_status(self, name: str) -> None:
-        dk = find_executable("docker")
-        if not dk:
+        eng = self._container_engine()
+        if eng is None:
             return
         cname = f"pc-app-{name}"
         try:
             res = self._cmd_runner(
-                [dk, "inspect", "--format", "{{.State.Status}}|{{.RestartCount}}|{{.Id}}", cname],
+                eng.argv(["inspect", "--format", "{{.State.Status}}|{{.RestartCount}}|{{.Id}}", cname]),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,

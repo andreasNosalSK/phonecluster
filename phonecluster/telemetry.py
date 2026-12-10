@@ -1322,8 +1322,16 @@ def collect_node_health(
     runtime_env = detect_runtime_env(os_env=os_env, docker_runtime=docker_rt, chroot_path=chroot_path)
     chroot_flag = bool(chroot_installed or runtime_env == "debian-chroot")
     detected_tier, detected_pool = detect_node_tier(os_env, caps["tools"], docker_runtime=docker_rt)
+    tier2_podman: dict[str, Any] | None = None
+    if detected_tier == 2 and (chroot_flag or caps["tools"].get("podman")):
+        try:
+            from .container_engine import tier2_podman_status
 
-    return {
+            tier2_podman = tier2_podman_status(chroot_path)
+        except (OSError, ValueError):
+            tier2_podman = None
+
+    health_out: dict[str, Any] = {
         "node_id": node_id,
         "role": role,
         "hostname": socket.gethostname(),
@@ -1376,3 +1384,7 @@ def collect_node_health(
         "docker_volume_root": str(docker_rt.get("snap_volume_root") or ""),
         "timestamp": int(time.time()),
     }
+    if tier2_podman is not None:
+        # Tier 2 phones that can also run container apps with Podman (the Master prefers Tier 3 phones)
+        health_out["tier2_podman"] = tier2_podman
+    return health_out
