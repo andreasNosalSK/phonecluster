@@ -27,7 +27,14 @@ APPS = REPO / "apps"
 EDGE_DIR = REPO / "scripts" / "apps"
 
 PRINTFARM_NEW_APPS: dict[str, tuple[str, ...]] = {
-    "printfarm-hub": ("APP_API_TOKEN", "AI_VISION_TOKEN", "AIR_QUALITY_HUB_TOKEN", "MQTT_PASSWORD"),
+    "printfarm-hub": (
+        "APP_API_TOKEN",
+        "AI_VISION_TOKEN",
+        "AI_WATCHER_TOKEN",
+        "AIR_QUALITY_HUB_TOKEN",
+        "GO2RTC_PASSWORD",
+        "MQTT_PASSWORD",
+    ),
     "printfarm-ai-node": ("APP_API_TOKEN",),
     "orcaslicer": ("PASSWORD",),
     "freecad-web": ("PASSWORD",),
@@ -421,6 +428,10 @@ class TestMultiVendorPrintFarmHub(unittest.TestCase):
                 return 200, json.dumps({"status": "RUNNING", "nozzleTemperature": 210, "heatedBedTemperature": 60, "progress": 0.6})
             if "/rr_model" in url:
                 return 200, json.dumps({"state": {"status": "processing"}, "heat": {"heaters": [{"current": 60, "active": 60}, {"current": 215, "active": 215}]}, "job": {"file": {"fileName": "duet.gcode"}}})
+            if "/uploadFile/upload" in url:
+                return 200, json.dumps({"code": "000000", "success": True})
+            if "/uploadGcode" in url:
+                return 200, json.dumps({"code": 0, "message": "ok"})
             return 200, '{"ok":true}'
 
         def mock_bambu_mqtt(printer: dict, op: str, params: dict) -> dict:
@@ -435,12 +446,22 @@ class TestMultiVendorPrintFarmHub(unittest.TestCase):
             return {"ok": True, "remote_path": f"/{filename}"}
 
         def mock_sdcp_ws(printer: dict, payload: dict) -> dict:
-            sdcp_ws_log.append(int(payload["Data"]["Cmd"]))
-            return {"Status": {"CurrentStatus": [1], "TempOfNozzle": 215.0, "TempOfHotbed": 60.0, "PrintInfo": {"Progress": 40, "Filename": "cc.gcode"}}}
+            cmd = int(payload["Data"]["Cmd"])
+            sdcp_ws_log.append(cmd)
+            if cmd == 0:
+                return {"Topic": "sdcp/status/MB01", "Status": {"CurrentStatus": [1], "TempOfNozzle": 215.0, "TempOfHotbed": 60.0, "PrintInfo": {"Progress": 40, "Filename": "cc.gcode"}}}
+            return {"Topic": "sdcp/response/MB01", "Data": {"Cmd": cmd, "Data": {"Ack": 0}}}
 
         def mock_tcp(host: str, port: int, commands: list[str], timeout: float) -> list[str]:
             tcp_log.append(list(commands))
-            return ["T0:210 /210 B:60 /60\n", "SD printing byte 50/100\n", "MachineStatus: BUILDING_FROM_SD\nCurrentFile: ad5m.gcode\n"]
+            if "~M105" in commands:
+                return [
+                    "CMD M601 Received.\nok\n",
+                    "T0:210 /210 B:60 /60\nok\n",
+                    "SD printing byte 50/100\nok\n",
+                    "MachineStatus: BUILDING_FROM_SD\nCurrentFile: ad5m.gcode\nok\n",
+                ]
+            return ["CMD Received.\nok\n" for _ in commands]
 
         with tempfile.TemporaryDirectory() as td:
             hub = m.PrintFarmHub(
@@ -598,6 +619,216 @@ class TestMultiVendorPrintFarmHub(unittest.TestCase):
                 hub_srv.server_close()
                 ai_srv.shutdown()
                 ai_srv.server_close()
+
+
+class TestAuditHardeningRegressions(unittest.TestCase):
+    """Regression suite covering all 18 adversarial audit fixes across supervisor, hub, and AI node."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.hub_mod = _load_script("printfarm_hub_audit_test", EDGE_DIR / "printfarm_hub.py")
+        cls.ai_mod = _load_script("printfarm_ai_node_audit_test", EDGE_DIR / "printfarm_ai_node.py")
+
+    def test_tier2_supervisor_streams_large_script_via_stdin_without_e2big(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        from phonecluster.supervisor import ManagedService, RollingLogFile, ServiceSupervisor
+
+        captured: list[dict[str, Any]] = []
+
+        def fake_runner(argv, **kwargs):
+            captured.append({"argv": list(argv), "input": kwargs.get("input")})
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            chroot = td_p / "debian"
+            chroot.mkdir()
+            worker = type("_W", (), {"node_id": "usb1"})()
+            sup = ServiceSupervisor(worker, state_dir=td_p / "state", docker_data_root=td_p / "docker", load_persisted=False, cmd_runner=fake_runner)
+            big_script = "#!/usr/bin/env python3\n" + ("# pad\n" * 45000)  # ~270 KB (> 128 KiB MAX_ARG_STRLEN)
+            prof = _raw("printfarm-hub")
+            svc = ManagedService(
+                name="printfarm-hub",
+                adapter="tier2_debian",
+                chroot_path=str(chroot),
+                manifest={
+                    **prof,
+                    "_install_script_name": "printfarm_hub.py",
+                    "_install_script_content": big_script,
+                },
+                env={"PORT": "8185"},
+            )
+            logger = RollingLogFile(td_p / "state" / "logs" / "printfarm-hub.log")
+            # Simulate non-root worker getting PermissionError on direct host write into chroot
+            with mock.patch("phonecluster.supervisor._stage_script_atomically", side_effect=PermissionError("root-owned chroot")):
+                ok, err = sup._bootstrap_local_service(svc, logger)
+            self.assertTrue(ok, err)
+            stage_calls = [c for c in captured if c["input"] == big_script]
+            self.assertEqual(len(stage_calls), 1, "large script must be streamed on stdin, not passed in argv")
+            self.assertLess(sum(len(a) for a in stage_calls[0]["argv"]), 4096)
+            self.assertNotIn("python3", " ".join(stage_calls[0]["argv"]))
+
+    def test_protocol_aware_ai_workers_go2rtc_basic_auth_and_spoolman(self) -> None:
+        m = self.hub_mod
+        calls: list[tuple[str, str, dict[str, str], bytes]] = []
+
+        def fake_http(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, str]:
+            calls.append((method, url, dict(headers), body))
+            if url.endswith("/api/analyze"):
+                return 200, json.dumps({"score": 0.12, "is_failure": False, "backend": "watcher"})
+            if "/api/v1/spool/5/use" in url:
+                return 200, json.dumps({"id": 5, "remaining_weight": 850.0})
+            if url.endswith("/api/v1/spool"):
+                return 200, json.dumps([{"id": 5, "filament": {"material": "PLA"}}])
+            if "/server/files/upload" in url:
+                return 201, '{"item":{"path":"box.gcode"}}'
+            return 200, '{"ok":true}'
+
+        fetch_calls: list[tuple[str, dict[str, str]]] = []
+
+        def fake_bytes(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, bytes, str]:
+            fetch_calls.append((url, dict(headers)))
+            # Simulate infinite multipart/x-mixed-replace MJPEG stream with complete JPEG frame!
+            mjpeg = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\xff\xe0MOCKJPEG\xff\xd9\r\n--frame\r\n"
+            return 200, mjpeg, "multipart/x-mixed-replace; boundary=frame"
+
+        with tempfile.TemporaryDirectory() as td:
+            hub = m.PrintFarmHub(
+                data_dir=Path(td),
+                ai_vision_token="ai-node-tok",
+                ai_watcher_token="ai-watcher-tok",
+                go2rtc_username="phonecluster",
+                go2rtc_password="go2rtc-secret-pw",
+                services_env=json.dumps({
+                    "printguard": "http://192.168.1.90:8187",
+                    "printfarm-ai-watcher": "http://192.168.1.91:8180",
+                    "go2rtc-camera-hub": "http://192.168.1.92:1984",
+                    "spoolman": "http://192.168.1.93:7912",
+                }),
+                http_client_fn=fake_http,
+                http_bytes_fn=fake_bytes,
+            )
+            # printguard MUST NOT be auto-registered as an incompatible /api/infer worker
+            workers = hub.list_ai_workers()
+            self.assertEqual(len(workers), 1)
+            self.assertEqual(workers[0]["kind"], "printfarm-ai-watcher")
+
+            # Register Bambu X1C (RTSPS camera) + Snapmaker U1 (spool_id=5)
+            hub.upsert_printer({"id": "x1c", "preset": "bambu-x1c", "host": "192.168.1.104", "serial": "01P", "access_code": "12345678"})
+            hub.upsert_printer({"id": "u1", "preset": "snapmaker-u1", "host": "192.168.1.101", "spool_id": 5})
+
+            # go2rtc snapshot auto-injects Basic auth AND extracts first JPEG from MJPEG stream
+            raw_jpg, ctype = hub.fetch_printer_snapshot("x1c", bypass_cache=True)
+            self.assertEqual(ctype, "image/jpeg")
+            self.assertTrue(raw_jpg.startswith(b"\xff\xd8") and raw_jpg.endswith(b"\xff\xd9"))
+            self.assertTrue(fetch_calls[0][1].get("Authorization", "").startswith("Basic "))
+
+            # AI check dispatches to printfarm-ai-watcher /api/analyze with AI_WATCHER_TOKEN
+            res_ai = hub.run_ai_check("u1", image_bytes=b"\xff\xd8\x00\x01\xff\xd9")
+            self.assertFalse(res_ai["is_failure"])
+            analyze_calls = [c for c in calls if c[1].endswith("/api/analyze")]
+            self.assertEqual(len(analyze_calls), 1)
+            self.assertEqual(analyze_calls[0][2].get("Authorization"), "Bearer ai-watcher-tok")
+
+            # Upload with filament metadata notifies Spoolman PUT /api/v1/spool/5/use & lists spools
+            up = hub.handle_upload("u1", "box.gcode", b"; filament used [g] = 25.0\nG28\n", start_print=True)
+            self.assertTrue(up["ok"])
+            self.assertTrue(any("/api/v1/spool/5/use" in c[1] and c[0] == "PUT" for c in calls))
+            ok_sp, spools = hub.list_spoolman_spools()
+            self.assertTrue(ok_sp)
+            self.assertEqual(spools["spools"][0]["id"], 5)
+
+    def test_orcaslicer_honest_502_path_normalization_and_negative_chunked_blocked(self) -> None:
+        import socket
+
+        m = self.hub_mod
+
+        def failing_upload_http(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, str]:
+            return 500, "printer disk full"
+
+        with tempfile.TemporaryDirectory() as td:
+            hub = m.PrintFarmHub(data_dir=Path(td), http_client_fn=failing_upload_http)
+            hub.upsert_printer({"id": "u1", "preset": "snapmaker-u1", "host": "192.168.1.101"})
+            srv = m._HardenedHTTPServer(("127.0.0.1", 0), m.make_handler(hub, api_token="tok"))
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                # Double & trailing slashes normalized on OrcaSlicer Test
+                c_norm, b_norm, _ = _http_req(f"http://127.0.0.1:{port}/slicer/u1//api/version/")
+                self.assertEqual(c_norm, 200, b_norm)
+
+                # Failed driver upload returns 502 Bad Gateway (NOT 201 Created!)
+                mp_ct, mp_body = m.build_multipart_form_data(
+                    {"print": "true"},
+                    [("file", "fail.gcode", b"G28\n", "application/octet-stream")],
+                )
+                c_fail, b_fail, _ = _http_req(
+                    f"http://127.0.0.1:{port}/slicer/u1/api/files/local",
+                    method="POST",
+                    headers={"Content-Type": mp_ct, "X-Api-Key": "tok"},
+                    body=mp_body,
+                )
+                self.assertEqual(c_fail, 502, b_fail)
+
+                # Negative chunked Transfer-Encoding rejected with 400 (no OOM read(-1)!)
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.sendall(
+                        b"POST /api/printers HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Authorization: Bearer tok\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n"
+                        b"-1\r\nabcd\r\n0\r\n\r\n"
+                    )
+                    resp_raw = sock.recv(4096).decode("utf-8", "replace")
+                self.assertIn("400", resp_raw.splitlines()[0], resp_raw)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_bambu_a1_sdcard_url_prusalink_digest_duet_cancel_and_ai_node_ssrf(self) -> None:
+        m = self.hub_mod
+        # Bambu A1 uses file:///sdcard/<file>, X1C uses ftp:///<file>, P1/A1 don't default to RTSPS :322
+        _, a1_payload = m.bambu_build_mqtt_command("project_file", {"filename": "part.3mf", "preset_id": "bambu-a1"}, "03919A")
+        self.assertEqual(a1_payload["print"]["url"], "file:///sdcard/part.3mf")
+        _, x1_payload = m.bambu_build_mqtt_command("project_file", {"filename": "part.3mf", "preset_id": "bambu-x1c"}, "01P00A")
+        self.assertEqual(x1_payload["print"]["url"], "ftp:///part.3mf")
+        self.assertEqual(m.PRINTER_PRESETS["bambu-p1s"]["camera_template"], "")
+        self.assertEqual(m.PRINTER_PRESETS["bambu-a1"]["camera_template"], "")
+
+        # PrusaLink RFC 7616 Digest header builder (SHA-256 & MD5)
+        chal = 'Digest realm="Printer", nonce="abc123", qop="auth", algorithm=SHA-256'
+        hdr = m.build_digest_auth_header("GET", "/api/v1/status", "maker", "secretpass", chal)
+        self.assertTrue(hdr.startswith("Digest "))
+        self.assertIn('username="maker"', hdr)
+        self.assertIn("algorithm=SHA-256", hdr)
+
+        # Duet RRF cancel sends M25 before M0 and connects session when api_key is set
+        duet_urls: list[str] = []
+
+        def fake_duet_http(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, str]:
+            duet_urls.append(url)
+            if "/rr_connect" in url:
+                return 200, json.dumps({"err": 0, "sessionKey": "duet-sess-1"})
+            return 200, '{"err":0}'
+
+        with tempfile.TemporaryDirectory() as td:
+            hub = m.PrintFarmHub(data_dir=Path(td), http_client_fn=fake_duet_http)
+            hub.upsert_printer({"id": "d1", "preset": "duet-rrf", "host": "192.168.1.150", "api_key": "duetpw"})
+            res = hub.command_printer("d1", "cancel")
+            self.assertTrue(res["ok"])
+            self.assertTrue(any("/rr_connect" in u for u in duet_urls))
+            gcode_urls = [u for u in duet_urls if "/rr_gcode" in u]
+            self.assertGreaterEqual(len(gcode_urls), 2)
+            self.assertIn("M25", gcode_urls[0])
+            self.assertIn("M0", gcode_urls[1])
+
+        # AI Node SSRF blocks loopback by default & allows 4 MiB base64 body (6 MiB cap)
+        self.assertFalse(self.ai_mod.is_url_safe("http://127.0.0.1:8765/health")[0])
+        self.assertFalse(self.ai_mod.is_url_safe("http://[::1]:8765/health")[0])
+        self.assertTrue(self.ai_mod.is_url_safe("http://127.0.0.1:8765/health", allow_loopback=True)[0])
+        self.assertGreaterEqual(self.ai_mod.MAX_BODY_BYTES, 6 * 1024 * 1024)
 
 
 if __name__ == "__main__":

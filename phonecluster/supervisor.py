@@ -585,11 +585,21 @@ def chroot_exec(
     workdir: str | None = None,
     use_su: bool | None = None,
     runner: CommandRunner | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a command inside the Tier 2 Debian 13 ARM64 chroot with safe escaping and idempotent mounts."""
     cpath = resolve_chroot_path(chroot_path)
     argv = build_chroot_argv(cpath, inner_cmd, env=env, workdir=workdir, use_su=use_su)
     run_fn = runner or subprocess.run
+    if input_text is not None:
+        return run_fn(
+            argv,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+        )
     return run_fn(
         argv,
         stdin=subprocess.DEVNULL,
@@ -2443,17 +2453,27 @@ class ServiceSupervisor:
                 try:
                     _stage_script_atomically(c_target, script_name, script_content, allowed_root=c_root)
                 except OSError:
-                    # Non-root worker: stage inside chroot using root via chroot_exec instead of silently leaking outside chroot
-                    b64_payload = base64.b64encode(script_content.encode("utf-8")).decode("ascii")
+                    # Non-root worker: stream script over stdin via POSIX sh inside chroot (no E2BIG argv limit, no python3 prereq)
                     dest_in_chroot = f"{in_chroot_dir.rstrip('/')}/{script_name}"
+                    tmp_in_chroot = f"{dest_in_chroot}.tmp.$$"
                     stage_cmd = (
                         f"mkdir -p {shlex.quote(in_chroot_dir)} && "
-                        f"python3 -c 'import base64,os,sys; p=sys.argv[1]; t=p+\".tmp\"; "
-                        f"open(t,\"wb\").write(base64.b64decode(sys.argv[2])); os.chmod(t,0o755); os.replace(t,p)' "
-                        f"{shlex.quote(dest_in_chroot)} {shlex.quote(b64_payload)}"
+                        f"TMP={shlex.quote(tmp_in_chroot)} && "
+                        f"trap 'rm -f \"$TMP\"' EXIT && "
+                        f"cat > \"$TMP\" && "
+                        f"chmod 755 \"$TMP\" && "
+                        f"mv -f \"$TMP\" {shlex.quote(dest_in_chroot)} && "
+                        f"trap - EXIT"
                     )
                     try:
-                        sres = chroot_exec(stage_cmd, chroot_path=cpath, env=svc.env, timeout_sec=30.0, runner=self._cmd_runner)
+                        sres = chroot_exec(
+                            stage_cmd,
+                            chroot_path=cpath,
+                            env=svc.env,
+                            timeout_sec=30.0,
+                            runner=self._cmd_runner,
+                            input_text=script_content,
+                        )
                         if sres.returncode != 0:
                             _stage_script_atomically(service_home, script_name, script_content, allowed_root=self.state_dir)
                     except (OSError, subprocess.SubprocessError):

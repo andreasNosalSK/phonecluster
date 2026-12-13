@@ -49,15 +49,18 @@
     "APP_API_TOKEN": "{{secret:printfarm-hub}}",
     "AI_VISION_WORKERS": "",
     "AI_VISION_TOKEN": "{{secret:printfarm-ai-node}}",
+    "AI_WATCHER_TOKEN": "{{secret:printfarm-ai-watcher}}",
     "AIR_QUALITY_HUB_URL": "",
     "AIR_QUALITY_HUB_TOKEN": "{{secret:air-quality-hub}}",
     "SPOOLMAN_URL": "",
     "GO2RTC_URL": "",
+    "GO2RTC_USERNAME": "phonecluster",
+    "GO2RTC_PASSWORD": "{{secret:go2rtc-camera-hub}}",
     "AI_SUPERVISOR_URL": "",
     "AI_SUPERVISOR_MODEL": "local-model",
     "ALERT_WEBHOOK_URL": "",
     "MQTT_HOST": "",
-    "MQTT_PORT": "1883",
+    "MQTT_PORT": "",
     "MQTT_USERNAME": "phonecluster",
     "MQTT_PASSWORD": "{{secret:mqtt}}",
     "POLL_INTERVAL_SEC": "8",
@@ -65,7 +68,8 @@
     "FAILURE_STREAK_THRESHOLD": "3",
     "SCORE_THRESHOLD": "0.65",
     "AUTO_PAUSE": "FALSE",
-    "ALLOW_PUBLIC_URLS": "FALSE"
+    "ALLOW_PUBLIC_URLS": "FALSE",
+    "ALLOW_LOOPBACK_URLS": "FALSE"
   },
   "adapters": {
     "tier3_docker": {

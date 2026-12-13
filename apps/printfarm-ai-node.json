@@ -48,6 +48,7 @@
     "VLM_MODEL": "moondream",
     "ENABLE_VLM": "FALSE",
     "SCORE_THRESHOLD": "0.65",
+    "ALLOW_LOOPBACK_URLS": "FALSE",
     "APP_API_TOKEN": "{{secret:printfarm-ai-node}}"
   },
   "adapters": {

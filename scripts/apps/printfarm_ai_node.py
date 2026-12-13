@@ -31,6 +31,7 @@ import hmac
 import html
 import http.client
 import importlib.util
+import io
 import ipaddress
 import json
 import math
@@ -48,7 +49,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-MAX_BODY_BYTES = 4 * 1024 * 1024
+MAX_BODY_BYTES = 6 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
 MAX_VLM_RESP_BYTES = 64 * 1024
 MAX_PRINTERS = 64
@@ -115,7 +116,6 @@ _RFC1918_V4_NETS = (
     ipaddress.IPv4Network("10.0.0.0/8"),
     ipaddress.IPv4Network("172.16.0.0/12"),
     ipaddress.IPv4Network("192.168.0.0/16"),
-    ipaddress.IPv4Network("127.0.0.0/8"),
 )
 _DISALLOWED_V6_NETS = (
     ipaddress.IPv6Network("fd00:ec2::254/128"),
@@ -160,8 +160,13 @@ def split_basic_auth(url: str) -> tuple[str, str]:
     return clean, f"Basic {token}"
 
 
-def is_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, str]:
-    """Validate http/https URL and block link-local, metadata, reserved, and non-LAN SSRF."""
+def is_url_safe(
+    raw_url: str,
+    *,
+    allow_public: bool = False,
+    allow_loopback: bool = False,
+) -> tuple[bool, str]:
+    """Validate http/https URL and block loopback, link-local, metadata, reserved, and non-LAN SSRF."""
     url = str(raw_url or "").strip()
     if not url or any(c.isspace() or ord(c) < 32 for c in url):
         return False, "empty or malformed URL"
@@ -185,6 +190,8 @@ def is_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, str]
             infos = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (str(ip), 0))]
         except ValueError:
             return False, f"unresolvable host '{host}'"
+    if not infos:
+        return False, f"unresolvable host '{host}'"
     for _fam, _ty, _pr, _cn, sockaddr in infos:
         ip_s = str(sockaddr[0]).split("%", 1)[0]
         try:
@@ -202,6 +209,10 @@ def is_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, str]
             if addr in _NAT64_PREFIX:
                 candidates.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
         for cand in candidates:
+            if cand.is_loopback:
+                if not allow_loopback:
+                    return False, f"SSRF blocked loopback target IP {cand}"
+                continue
             if cand.is_link_local or cand.is_multicast or cand.is_unspecified or cand.is_reserved:
                 return False, f"SSRF blocked disallowed target IP {cand}"
             if isinstance(cand, ipaddress.IPv4Address):
@@ -212,7 +223,7 @@ def is_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, str]
             else:
                 if any(cand in net for net in _DISALLOWED_V6_NETS):
                     return False, f"SSRF blocked disallowed IPv6 range {cand}"
-                if not allow_public and not (cand.is_loopback or cand in ipaddress.IPv6Network("fc00::/7")):
+                if not allow_public and cand not in ipaddress.IPv6Network("fc00::/7"):
                     return False, f"SSRF blocked non-LAN IPv6 target {cand}"
     return True, ""
 
@@ -328,7 +339,67 @@ def _detect_image_mime(raw_bytes: bytes) -> str:
         return "image/png"
     if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
         return "image/webp"
+    if raw_bytes.startswith(b"GIF8"):
+        return "image/gif"
     return "image/jpeg"
+
+
+def _is_compressed_image(raw_bytes: bytes) -> bool:
+    """Return True if raw_bytes starts with JPEG, PNG, WebP, or GIF magic bytes."""
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return True
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return True
+    if raw_bytes.startswith(b"GIF8"):
+        return True
+    return False
+
+
+def _resolve_onnx_image_layout(raw_shape: list[Any]) -> tuple[str, int, int, int, bool] | None:
+    """Infer `(layout, channels, height, width, has_batch)` for 3D/4D ONNX vision inputs.
+
+    Handles both NCHW (`[1, 3, H, W]` / `[1, 1, H, W]`) and NHWC (`[1, H, W, 3]` / `[1, H, W, 1]`),
+    as well as unbatched CHW/HWC tensors. Returns `None` for unsupported shapes.
+    """
+    def _pos_int(val: Any) -> int | None:
+        return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
+
+    if len(raw_shape) == 4:
+        batch = _pos_int(raw_shape[0])
+        if batch is not None and batch != 1:
+            return None
+        d1, d2, d3 = _pos_int(raw_shape[1]), _pos_int(raw_shape[2]), _pos_int(raw_shape[3])
+        if d1 == 3 and d3 != 3:
+            return ("NCHW", 3, d2 or 224, d3 or 224, True)
+        if d3 == 3 and d1 != 3:
+            return ("NHWC", 3, d1 or 224, d2 or 224, True)
+        if d1 == 3 and d3 == 3:
+            return ("NCHW", 3, d2 or 224, d3, True)
+        if d1 == 1 and d3 != 1:
+            return ("NCHW", 1, d2 or 224, d3 or 224, True)
+        if d3 == 1 and d1 != 1:
+            return ("NHWC", 1, d1 or 224, d2 or 224, True)
+        if d1 == 1 and d3 == 1:
+            return ("NCHW", 1, d2 or 224, d3, True)
+        return None
+    if len(raw_shape) == 3:
+        d0, d1, d2 = _pos_int(raw_shape[0]), _pos_int(raw_shape[1]), _pos_int(raw_shape[2])
+        if d0 == 3 and d2 != 3:
+            return ("NCHW", 3, d1 or 224, d2 or 224, False)
+        if d2 == 3 and d0 != 3:
+            return ("NHWC", 3, d0 or 224, d1 or 224, False)
+        if d0 == 3 and d2 == 3:
+            return ("NCHW", 3, d1 or 224, d2, False)
+        if d0 == 1 and d2 != 1:
+            return ("NCHW", 1, d1 or 224, d2 or 224, False)
+        if d2 == 1 and d0 != 1:
+            return ("NHWC", 1, d0 or 224, d1 or 224, False)
+        if d0 == 1 and d2 == 1:
+            return ("NCHW", 1, d1 or 224, d2, False)
+        return None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +606,7 @@ class PrintVisionEngine:
         vlm_timeout_sec: float = 12.0,
         score_threshold: float = 0.65,
         allow_public_urls: bool = False,
+        allow_loopback_urls: bool = False,
         data_dir: Path | None = None,
         worker_host: str = "",
         services_env: str | None = None,
@@ -547,6 +619,7 @@ class PrintVisionEngine:
         self.vlm_timeout_sec = max(1.0, min(60.0, float(vlm_timeout_sec)))
         self.score_threshold = max(0.05, min(0.99, float(score_threshold)))
         self.allow_public_urls = bool(allow_public_urls)
+        self.allow_loopback_urls = bool(allow_loopback_urls)
         self.data_dir = Path(data_dir) if data_dir is not None else None
         self._http_client_override = http_client_fn
         self._clock = clock or time.time
@@ -576,6 +649,7 @@ class PrintVisionEngine:
         self.failures_flagged = 0
         self.total_latency_ms = 0.0
         self.vlm_fallbacks = 0
+        self.onnx_fallback_reason = ""
         self.backend_counts: dict[str, int] = {}
         self.last_error = ""
 
@@ -705,7 +779,11 @@ class PrintVisionEngine:
         timeout: float = 8.0,
         max_bytes: int = MAX_VLM_RESP_BYTES,
     ) -> tuple[bool, int, bytes, str]:
-        ok_u, err_u = is_url_safe(url, allow_public=self.allow_public_urls)
+        ok_u, err_u = is_url_safe(
+            url,
+            allow_public=self.allow_public_urls,
+            allow_loopback=self.allow_loopback_urls,
+        )
         if not ok_u:
             return False, 0, b"", f"SSRF blocked: {err_u}"
         fetch_url, basic_auth = split_basic_auth(url)
@@ -755,7 +833,19 @@ class PrintVisionEngine:
     # Backend 1: ONNX Runtime
     # ------------------------------------------------------------------
 
-    def _try_onnx_infer(self, raw_bytes: bytes, threshold: float) -> dict[str, Any] | None:
+    def _set_onnx_fallback(self, reason: str, fallback_out: list[str] | None = None) -> None:
+        with self._lock:
+            self.onnx_fallback_reason = reason
+        if fallback_out is not None and reason:
+            fallback_out.append(reason)
+
+    def _try_onnx_infer(
+        self,
+        raw_bytes: bytes,
+        threshold: float,
+        *,
+        fallback_out: list[str] | None = None,
+    ) -> dict[str, Any] | None:
         if not self.model_path or not Path(self.model_path).is_file():
             return None
         try:
@@ -763,6 +853,18 @@ class PrintVisionEngine:
             import onnxruntime as ort  # type: ignore[import-not-found]
         except ImportError:
             return None
+
+        is_compressed = _is_compressed_image(raw_bytes)
+        pil_image_mod: Any = None
+        if is_compressed:
+            try:
+                from PIL import Image as pil_image_mod  # type: ignore[import-not-found]
+            except ImportError:
+                self._set_onnx_fallback(
+                    "Pillow not installed to decode compressed image for ONNX",
+                    fallback_out,
+                )
+                return None
 
         try:
             with _ONNX_CACHE_LOCK:
@@ -772,12 +874,77 @@ class PrintVisionEngine:
                     _ONNX_SESSION_CACHE[self.model_path] = sess
 
             inp = sess.get_inputs()[0]
-            shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
-            total_elems = int(np.prod(shape))
-            arr = np.frombuffer(raw_bytes[:total_elems], dtype=np.uint8).astype(np.float32) / 255.0
-            if arr.size < total_elems:
-                arr = np.pad(arr, (0, total_elems - arr.size))
-            out = sess.run(None, {inp.name: arr.reshape(shape)})
+            raw_shape = list(getattr(inp, "shape", ()) or ())
+            if is_compressed:
+                layout_info = _resolve_onnx_image_layout(raw_shape)
+                if layout_info is None:
+                    self._set_onnx_fallback(
+                        f"unsupported ONNX image input shape {raw_shape}",
+                        fallback_out,
+                    )
+                    return None
+                layout, channels, target_h, target_w, has_batch = layout_info
+                img_obj = pil_image_mod.open(io.BytesIO(raw_bytes))
+                try:
+                    img_size = getattr(img_obj, "size", None)
+                    if (
+                        isinstance(img_size, tuple)
+                        and len(img_size) == 2
+                        and isinstance(img_size[0], int)
+                        and isinstance(img_size[1], int)
+                        and img_size[0] * img_size[1] > 25_000_000
+                    ):
+                        raise ValueError("decoded image exceeds 25 MP safety limit")
+                    converted = img_obj.convert("RGB" if channels == 3 else "L")
+                    resample = getattr(
+                        getattr(pil_image_mod, "Resampling", pil_image_mod),
+                        "BILINEAR",
+                        getattr(pil_image_mod, "BILINEAR", 2),
+                    )
+                    resized = converted.resize((target_w, target_h), resample)
+                    arr = np.asarray(resized, dtype=np.float32) / 255.0
+                finally:
+                    close_fn = getattr(img_obj, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                if channels == 3:
+                    if arr.ndim != 3 or arr.shape[2] != 3:
+                        raise ValueError(f"unexpected RGB decoded array shape {arr.shape}")
+                    if layout == "NCHW":
+                        arr = np.transpose(arr, (2, 0, 1))
+                else:
+                    if arr.ndim != 2:
+                        raise ValueError(f"unexpected grayscale decoded array shape {arr.shape}")
+                    arr = arr[None, :, :] if layout == "NCHW" else arr[:, :, None]
+                if has_batch:
+                    arr = np.expand_dims(arr, axis=0)
+                tensor = np.ascontiguousarray(arr, dtype=np.float32)
+            else:
+                if not raw_shape:
+                    self._set_onnx_fallback("ONNX input shape is empty", fallback_out)
+                    return None
+                shape: list[int] = []
+                for idx, dim in enumerate(raw_shape):
+                    if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0:
+                        shape.append(dim)
+                    elif idx == 0:
+                        shape.append(1)
+                    else:
+                        self._set_onnx_fallback(
+                            f"ONNX input shape {raw_shape} has dynamic non-batch dimensions",
+                            fallback_out,
+                        )
+                        return None
+                total_elems = int(np.prod(shape))
+                if total_elems <= 0 or len(raw_bytes) != total_elems:
+                    self._set_onnx_fallback(
+                        f"raw input bytes ({len(raw_bytes)}) do not match ONNX input shape {shape}",
+                        fallback_out,
+                    )
+                    return None
+                tensor = (np.frombuffer(raw_bytes, dtype=np.uint8).astype(np.float32) / 255.0).reshape(shape)
+
+            out = sess.run(None, {inp.name: tensor})
             flat = np.ravel(out[0])
             if flat.size == 0:
                 raise ValueError("ONNX returned empty output tensor")
@@ -799,6 +966,7 @@ class PrintVisionEngine:
             is_fail = score >= threshold
             margin = abs(score - threshold) / max(threshold, 1.0 - threshold)
             conf = round(_clamp01(0.55 + 0.44 * margin), 4)
+            self._set_onnx_fallback("", None)
             return {
                 "score": score,
                 "is_failure": is_fail,
@@ -806,7 +974,8 @@ class PrintVisionEngine:
                 "confidence": conf,
                 "backend": "onnxruntime",
             }
-        except Exception:
+        except Exception as exc:
+            self._set_onnx_fallback(f"onnx_error: {redact_url(str(exc))[:160]}", fallback_out)
             return None
 
     # ------------------------------------------------------------------
@@ -1141,7 +1310,9 @@ class PrintVisionEngine:
         cv_res = self._compute_stdlib_cv(features, prev_bl, threshold=thr)
 
         # Tier 1: ONNX Runtime
-        chosen: dict[str, Any] | None = self._try_onnx_infer(raw_bytes, thr)
+        onnx_fb: list[str] = []
+        chosen: dict[str, Any] | None = self._try_onnx_infer(raw_bytes, thr, fallback_out=onnx_fb)
+        onnx_fallback_reason = onnx_fb[0] if onnx_fb else ""
         vlm_fallback_reason = ""
 
         # Tier 2: Local Multimodal VLM
@@ -1183,6 +1354,8 @@ class PrintVisionEngine:
         }
         if chosen.get("reason"):
             record["reason"] = str(chosen["reason"])
+        if onnx_fallback_reason:
+            record["onnx_fallback_reason"] = onnx_fallback_reason
         if vlm_fallback_reason:
             record["vlm_fallback_reason"] = vlm_fallback_reason
 
@@ -1221,7 +1394,11 @@ class PrintVisionEngine:
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """SSRF-validate and fetch a snapshot URL (max 4 MB), then run inference."""
-        ok_u, err_u = is_url_safe(url, allow_public=self.allow_public_urls)
+        ok_u, err_u = is_url_safe(
+            url,
+            allow_public=self.allow_public_urls,
+            allow_loopback=self.allow_loopback_urls,
+        )
         if not ok_u:
             raise ValueError(f"Snapshot URL rejected by SSRF guard: {err_u}")
         ok, code, raw, err = self._http_call(
@@ -1329,6 +1506,7 @@ class PrintVisionEngine:
                 "vlm_timeout_sec": self.vlm_timeout_sec,
                 "score_threshold": self.score_threshold,
                 "allow_public_urls": self.allow_public_urls,
+                "allow_loopback_urls": self.allow_loopback_urls,
                 "max_printers": MAX_PRINTERS,
             }
         )
@@ -1521,7 +1699,7 @@ def make_handler(engine: PrintVisionEngine, api_token: str | None = None) -> typ
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
                 return
             if clen > MAX_BODY_BYTES:
-                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "payload exceeds 4 MB limit"})
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "payload exceeds 6 MB limit"})
                 return
 
             raw = self.rfile.read(clen) if clen > 0 else b""
@@ -1642,6 +1820,7 @@ def main() -> None:
         vlm_timeout_sec=_env_float("VLM_TIMEOUT_SEC", 12.0),
         score_threshold=_env_float("SCORE_THRESHOLD", 0.65),
         allow_public_urls=_env_bool("ALLOW_PUBLIC_URLS", False),
+        allow_loopback_urls=_env_bool("ALLOW_LOOPBACK_URLS", False),
         data_dir=data_dir,
     )
     if not resolve_api_token():

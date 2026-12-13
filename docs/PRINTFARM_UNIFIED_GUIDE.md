@@ -66,10 +66,10 @@ Open **PrintFarm Hub** (`http://<hub-ip>:8185`), open **Add Printer**, pick a pr
 | :--- | :--- | :--- | :---: | :--- |
 | **Snapmaker** | **Snapmaker U1** (4-toolhead CoreXY) | `moonraker` (native Klipper) | `7125` | Enable **LAN Mode** on U1; native 4-extruder telemetry + Fluidd/OrcaSlicer upload |
 | **Snapmaker** | Snapmaker J1 / J1s, Artisan, 2.0 A350/A250 | `snapmaker_v1` (or `octoprint`) | `8080` | Local HTTP v1 API (accept prompt on touchscreen once) or OctoPrint over USB |
-| **Prusa** | CORE One, MK4 / MK4S, XL (1–5 tools), MINI+, MK3.5 / MK3.9 | `prusalink` | `80` | Use `X-Api-Key` from PrusaLink settings; supports `.bgcode` & `.gcode` + camera snap |
+| **Prusa** | CORE One, MK4 / MK4S, XL (1–5 tools), MINI+, MK3.5 / MK3.9 | `prusalink` | `80` | Supports both **HTTP Digest** (`maker` + PrusaLink password) and **`X-Api-Key`**; `.bgcode` & `.gcode` + camera snap |
 | **Prusa** | MK3S+ / legacy USB | `octoprint` | `5000` | Deploy `octoprint` (`:5001`) and paste its API key into PrintFarm Hub |
-| **Bambu Lab** | X1 Carbon / X1E, P1S / P1P, A1 / A1 mini, H2D | `bambu_lan` | `8883` / `990` | Enable **LAN Only Mode** (+ Developer Mode on newer firmware); enter Serial + 8-char Access Code; uses local MQTTS `:8883` + FTPS `:990` |
-| **Elegoo** | **Centauri Carbon** | `elegoo_sdcp` | `3030` | Native SDCP v3 WebSocket `:3030` + chunked HTTP upload; no cloud required |
+| **Bambu Lab** | X1 Carbon / X1E, P1S / P1P, A1 / A1 mini, H2D | `bambu_lan` | `8883` / `990` | Enable **LAN Only Mode** (+ Developer Mode on newer firmware); enter Serial + 8-char Access Code; local MQTTS `:8883` + FTPS `:990` (auto-uses `file:///sdcard/` on A1/A1 mini and `ftp:///` on X1/P1/H2D) |
+| **Elegoo** | **Centauri Carbon** | `elegoo_sdcp` | `3030` | Native SDCP v3 WebSocket `:3030` + chunked HTTP upload + MJPEG `:3031/video` frame extraction; no cloud required |
 | **Elegoo** | Neptune 4 / 4 Pro / 4 Plus / 4 Max, OrangeStorm Giga | `moonraker` | `7125` | Native Klipper/Moonraker + `:8080/?action=snapshot` camera |
 | **Elegoo** | Neptune 3 / 3 Pro / 3 Plus / 3 Max | `octoprint` | `5000` | USB host via `octoprint` (`:5001`) |
 | **Sovol** | **SV08 / SV08 Max**, **SV06 ACE / Plus ACE**, **Sovol Zero**, SV07 / Plus | `moonraker` | `7125` | Native Klipper/Moonraker + built-in webcam |
@@ -105,11 +105,9 @@ You can use **desktop OrcaSlicer** (Windows/Linux/macOS) **OR** PhoneCluster's b
 
 ## Cameras (`go2rtc-camera-hub` + Phone Cameras)
 
-- **Built-in printer webcams** (Snapmaker U1, Sovol SV08/SV06 ACE/Zero, Elegoo Neptune 4, PrusaLink, Creality K1/K2, Voron): paste the snapshot URL directly into the printer's **Camera URL** field.
-- **Bambu Lab RTSPS (`:322`), LAN RTSP cameras, or spare Android phones as cameras**: add them to `go2rtc-camera-hub` (see [examples/go2rtc/go2rtc.example.yaml](../examples/go2rtc/go2rtc.example.yaml)) and set the printer's Camera URL to:
-  ```
-  http://phonecluster:<GO2RTC_PASSWORD>@<go2rtc-ip>:1984/api/frame.jpeg?src=<stream_name>
-  ```
+- **Built-in printer webcams** (Snapmaker U1, Sovol SV08/SV06 ACE/Zero, Elegoo Neptune 4 & Centauri Carbon MJPEG, PrusaLink, Creality K1/K2, Voron): paste the snapshot or MJPEG stream URL directly into the printer's **Camera URL** field (`printfarm-hub` extracts single frames automatically from `multipart/x-mixed-replace` MJPEG streams).
+- **Bambu Lab X1C/H2D RTSPS (`:322`), LAN RTSP cameras, or spare Android phones as cameras**: add them to `go2rtc-camera-hub` (see [examples/go2rtc/go2rtc.example.yaml](../examples/go2rtc/go2rtc.example.yaml)); when deployed in the same stack, `printfarm-hub` automatically authenticates to `go2rtc-camera-hub` using the cluster-derived `GO2RTC_PASSWORD`! (For Bambu P1S/P1P/A1/A1 mini TCP `:6000` cameras, pair with `bambuddy` or a `go2rtc` stream.)
+- **Spoolman filament tracking:** Set optional `spool_id` on a printer (or query `GET /api/spoolman/spools`) and `printfarm-hub` automatically deducts parsed OrcaSlicer filament grams via `PUT /api/v1/spool/<id>/use` whenever a print starts.
 - `printfarm-hub` proxies snapshots safely through `/api/printers/<id>/snapshot` without exposing camera credentials to your browser.
 
 ---
