@@ -1,0 +1,83 @@
+{
+  "name": "steam-tf2",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "tf2",
+    "teamfortress",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "Team Fortress 2 64-bit server via SteamCMD (27035 tcp+udp), LAN only (+sv_lan 1) on ctf_2fort. amd64 only, ~11 GB download; set passwords in tf/cfg/server.cfg.",
+  "description": "Team Fortress 2 Dedicated Server via SteamCMD (amd64, 27035 tcp+udp, LAN)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 4096,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-tf2",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 27035,
+      "expose": 27035
+    },
+    {
+      "proto": "tcp",
+      "internal": 27035,
+      "expose": 27035
+    }
+  ],
+  "healthcheck": {
+    "udp": 27035,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "232250",
+    "STEAM_GAME_ID": "440",
+    "STEAM_SERVER_BIN": "srcds_run_64",
+    "STEAM_SERVER_ARGS": "-game tf -console -norestart -port 27035 +sv_lan 1 +maxplayers 24 +map ctf_2fort",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cm2network/steamcmd@sha256:45f6515d6c4dcde659c9ad6872bdbeacd1bf5c4e7f241829c4d2f28fb5eda581",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_server.sh"
+      ]
+    }
+  }
+}

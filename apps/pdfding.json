@@ -1,0 +1,76 @@
+{
+  "name": "pdfding",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "pdfding",
+    "pdf",
+    "documents",
+    "reader",
+    "library"
+  ],
+  "hardware_notes": "Self-hosted PDF library and dark-mode viewer on SQLite (8121/tcp). Create your account on first visit (set SIGNUP_CLOSED=TRUE after); Django secret is generated. ~128 MB RAM.",
+  "description": "PdfDing Self-Hosted PDF Library & Reader (8121/tcp, SQLite)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pdfding",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8121
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "SECRET_KEY": "{{secret:pdfding-secret}}",
+    "HOST_NAME": "*",
+    "CSRF_COOKIE_SECURE": "FALSE",
+    "SESSION_COOKIE_SECURE": "FALSE",
+    "DEFAULT_THEME": "dark",
+    "SIGNUP_CLOSED": "FALSE",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "mrmn/pdfding:v1.15.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "db",
+          "container": "/home/nonroot/pdfding/db"
+        },
+        {
+          "subpath": "media",
+          "container": "/home/nonroot/pdfding/media"
+        }
+      ],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

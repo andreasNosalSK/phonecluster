@@ -1,0 +1,61 @@
+{
+  "name": "kroki",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "kroki",
+    "diagrams",
+    "plantuml",
+    "graphviz",
+    "d2",
+    "docs"
+  ],
+  "hardware_notes": "Unified diagram rendering API for PlantUML, GraphViz, D2, Pikchr and Vega (8116/tcp). No login and no data; deploy with --allow-from for LAN-only use. ~192 MB RAM.",
+  "description": "Kroki Unified Diagram Rendering API (PlantUML/GraphViz/D2, 8116/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "kroki",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8116
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "JAVA_OPTS": "-Xms64m -Xmx384m",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "yuzutech/kroki:0.38.0",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

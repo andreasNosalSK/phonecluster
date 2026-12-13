@@ -1,0 +1,47 @@
+{
+  "name": "prometheus-alerting-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": [
+    "prometheus",
+    "alertmanager",
+    "blackbox",
+    "pushgateway",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Full Prometheus monitoring: Prometheus (9090), Alertmanager (9093), Blackbox prober (9115), Pushgateway (9095) and Grafana (3002). Keep metrics ports LAN-only.",
+  "description": "Prometheus Probing & Alerting: Prometheus + Alertmanager + Blackbox + Pushgateway + Grafana",
+  "services": [
+    {
+      "app": "prometheus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "alertmanager",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "blackbox-exporter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pushgateway",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

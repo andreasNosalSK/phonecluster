@@ -1,0 +1,60 @@
+{
+  "name": "alertmanager",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "alertmanager",
+    "prometheus",
+    "alerts",
+    "observability"
+  ],
+  "hardware_notes": "Routes and deduplicates alerts from Prometheus (9093/tcp). Alertmanager has no login of its own: deploy with --allow-from <Prometheus phone> to keep it private. ~32 MB RAM.",
+  "description": "Prometheus Alertmanager Alert Router & Silences UI (9093/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 256,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "alertmanager",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9093,
+      "expose": 9093
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9093,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "prom/alertmanager:v0.35.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/alertmanager"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

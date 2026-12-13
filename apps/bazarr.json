@@ -1,0 +1,77 @@
+{
+  "name": "bazarr",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "bazarr",
+    "arr",
+    "subtitles",
+    "media",
+    "automation"
+  ],
+  "hardware_notes": "Automatic subtitle companion for Sonarr and Radarr (6767/tcp). Enable Forms authentication in Settings on first visit, or deploy with --allow-from <LAN>. ~192 MB RAM.",
+  "description": "Bazarr Automatic Subtitle Manager for Sonarr & Radarr (6767/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "bazarr",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 6767,
+      "expose": 6767
+    }
+  ],
+  "healthcheck": {
+    "tcp": 6767,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/bazarr:v1.6.2-ls376",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "movies",
+          "container": "/movies"
+        },
+        {
+          "subpath": "tv",
+          "container": "/tv"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

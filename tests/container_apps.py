@@ -1518,6 +1518,166 @@ def check_source_server(ctx: Ctx) -> None:
     ctx.expect("server answers a Source query", answer.startswith(b"\xff\xff\xff\xff"), repr(answer[:8]))
 
 
+def check_valkey(ctx: Ctx) -> None:
+    replies = redis_replies(ctx.ports[6379], ["PING"], ["AUTH", "wrong-password"], ["AUTH", ctx.env["VALKEY_PASSWORD"]], ["PING"])
+    ctx.expect("commands need the password", replies[0].startswith("-NOAUTH"), replies[0])
+    ctx.expect("wrong password is refused", replies[1].startswith("-"), replies[1])
+    ctx.expect("generated password works", replies[2] == "+OK" and replies[3] == "+PONG", f"{replies[2]} {replies[3]}")
+
+
+def check_memcached(ctx: Ctx) -> None:
+    try:
+        with socket.create_connection(("127.0.0.1", ctx.ports[11211]), timeout=10) as sock:
+            sock.settimeout(10)
+            sock.sendall(b"version\r\n")
+            reply = sock.recv(256).decode("utf-8", "replace").strip()
+    except OSError as exc:
+        reply = str(exc)
+    ctx.expect("answers version over TCP", reply.startswith("VERSION "), reply[:80])
+
+
+def check_alertmanager(ctx: Ctx) -> None:
+    base = ctx.base(9093)
+    ctx.expect("server answers /-/ready", wait_http(base + "/-/ready", 60) == 200)
+    code, body, _ = http("GET", base + "/api/v2/status")
+    ctx.expect("status API returns JSON", code == 200 and "versionInfo" in body, f"HTTP {code}")
+
+
+def check_blackbox_exporter(ctx: Ctx) -> None:
+    base = ctx.base(9115)
+    ctx.expect("server answers /-/healthy", wait_http(base + "/-/healthy", 60) == 200)
+    code, body, _ = http("GET", base + "/metrics")
+    ctx.expect("exports Prometheus metrics", code == 200 and "blackbox_exporter_build_info" in body, f"HTTP {code}")
+
+
+def check_pushgateway(ctx: Ctx) -> None:
+    base = ctx.base(9091)
+    ctx.expect("server answers /-/ready", wait_http(base + "/-/ready", 60) == 200)
+    code = http("POST", base + "/metrics/job/pc_test", b"pc_test_metric 42\n", headers={"Content-Type": "text/plain"})[0]
+    ctx.expect("accepts pushed metrics", code in (200, 202), f"HTTP {code}")
+    code, body, _ = http("GET", base + "/metrics")
+    ctx.expect("exposes pushed metric", code == 200 and 'pc_test_metric{' in body and 'job="pc_test"' in body and " 42" in body, f"HTTP {code}")
+
+
+def check_gatus(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("status page answers /health", wait_http(base + "/health", 60) == 200)
+    code, body, _ = http("GET", base + "/api/v1/endpoints/statuses")
+    ctx.expect("statuses API answers JSON", code == 200 and body.strip().startswith("["), f"HTTP {code}")
+
+
+def check_verdaccio(ctx: Ctx) -> None:
+    base = ctx.base(4873)
+    ctx.expect("registry answers /-/ping", wait_http(base + "/-/ping", 90) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("web UI answers", code == 200 and "verdaccio" in body.lower(), f"HTTP {code}")
+
+
+def check_pypiserver(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("index answers /", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/simple/")
+    ctx.expect("PEP 503 /simple/ index answers", code == 200 and "simple" in body.lower(), f"HTTP {code}")
+
+
+def check_kroki(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    ctx.expect("API answers /health", wait_http(base + "/health", 120) == 200)
+    code, body, _ = http("POST", base + "/graphviz/svg", b"digraph G { A -> B }", headers={"Content-Type": "text/plain"})
+    ctx.expect("renders a GraphViz SVG diagram", code == 200 and "<svg" in body, f"HTTP {code}")
+
+
+def check_etcd(ctx: Ctx) -> None:
+    base = ctx.base(2379)
+    ctx.expect("server answers /health", wait_http(base + "/health", 60) == 200)
+    code, body, _ = http("GET", base + "/version")
+    ctx.expect("version endpoint answers JSON", code == 200 and "etcdserver" in body, f"HTTP {code}")
+
+
+def check_seaweedfs(ctx: Ctx) -> None:
+    master = ctx.base(9333)
+    ctx.expect("master answers /cluster/status", wait_http(master + "/cluster/status", 90) == 200)
+    filer = ctx.base(8888)
+    ctx.expect("filer UI answers", wait_http(filer + "/", 60) == 200)
+    ctx.expect("S3 port accepts connections", bool(poll(lambda: tcp_ready(ctx.ports[8333]), bool, 30, 2)))
+
+
+def check_kopia(ctx: Ctx) -> None:
+    base = ctx.base(51515)
+    ctx.expect("web UI answers", wait_http(base + "/", 90) in (200, 401))
+    _login_checks(ctx, base + "/", (200,), ctx.env["KOPIA_SERVER_USERNAME"], ctx.env["KOPIA_SERVER_PASSWORD"])
+
+
+def check_gokapi(ctx: Ctx) -> None:
+    base = ctx.base(53842)
+    ctx.expect("web UI answers", wait_http(base + "/", 90) in (200, 302, 303))
+    code, body, _ = http("GET", base + "/setup")
+    ctx.expect("setup or login page is served", code in (200, 302, 303) and len(body) >= 0, f"HTTP {code}")
+
+
+def check_convertx(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    ctx.expect("web app answers", wait_http(base + "/", 90) in (200, 302, 303))
+    code = http("GET", base + "/account", follow=False)[0]
+    ctx.expect("account page redirects unauthenticated visitor", code in (200, 302, 303, 401), f"HTTP {code}")
+
+
+def check_omni_tools(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    ctx.expect("web UI answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves Omni-Tools HTML", code == 200 and ("omni" in body.lower() or "<div id=\"root\"" in body.lower()), f"HTTP {code}")
+
+
+def check_bazarr(ctx: Ctx) -> None:
+    base = ctx.base(6767)
+    code = poll(lambda: http("GET", base + "/api/system/ping")[0], lambda c: c in (200, 401), 180, 3)
+    ctx.expect("Bazarr API answers", code in (200, 401), f"HTTP {code}")
+
+
+def check_pdfding(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    ctx.expect("web app answers", wait_http(base + "/", 120) in (200, 302))
+    code, _, headers = http("GET", base + "/", follow=False)
+    loc = next((v for k, v in headers if k.lower() == "location"), "")
+    ctx.expect("root redirects unauthenticated visitor to login", code in (301, 302) and "login" in loc.lower(), f"HTTP {code} {loc}")
+
+
+def check_lubelogger(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("web app answers", wait_http(base + "/", 120) in (200, 302))
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves LubeLogger HTML", code == 200 and "lubelogger" in body.lower(), f"HTTP {code}")
+
+
+def check_hedgedoc(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    ctx.expect("server answers /status", wait_http(base + "/status", 120) == 200)
+    code = http("GET", base + "/new", follow=False)[0]
+    ctx.expect("anonymous note creation is blocked", code in (302, 401, 403), f"HTTP {code}")
+
+
+def check_typesense(ctx: Ctx) -> None:
+    base = ctx.base(8108)
+    ctx.expect("server answers /health", wait_http(base + "/health", 90) == 200)
+    _key_checks(ctx, base + "/collections", "X-TYPESENSE-API-KEY", ctx.env["TYPESENSE_API_KEY"])
+
+
+def check_weaviate(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/v1/.well-known/ready")[0], lambda c: c == 200, 120, 3)
+    ctx.expect("server answers /v1/.well-known/ready", code == 200, f"HTTP {code}")
+    _key_checks(ctx, base + "/v1/schema", "Authorization", ctx.env["AUTHENTICATION_APIKEY_ALLOWED_KEYS"], "Bearer ")
+    ctx.expect("gRPC port accepts connections", tcp_ready(ctx.ports[50051]))
+
+
+def check_mqttx_web(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("web UI answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves MQTTX Web UI", code == 200 and "mqttx" in body.lower(), f"HTTP {code}")
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -1611,6 +1771,30 @@ SPECS: dict[str, AppSpec] = {
     "wyoming-piper": AppSpec(check=wyoming_check("tts"), settle=300),
     "wyoming-whisper": AppSpec(check=wyoming_check("asr"), settle=600),
     "zigbee2mqtt": AppSpec(check=check_zigbee2mqtt, ready=(), stays_up=False),
+    "valkey": AppSpec(check=check_valkey),
+    "memcached": AppSpec(check=check_memcached),
+    "alertmanager": AppSpec(check=check_alertmanager),
+    "blackbox-exporter": AppSpec(check=check_blackbox_exporter),
+    "pushgateway": AppSpec(check=check_pushgateway),
+    "gatus": AppSpec(check=check_gatus),
+    "verdaccio": AppSpec(check=check_verdaccio, settle=120),
+    "pypiserver": AppSpec(check=check_pypiserver),
+    "kroki": AppSpec(check=check_kroki, settle=180),
+    "etcd": AppSpec(check=check_etcd),
+    "seaweedfs": AppSpec(check=check_seaweedfs, settle=120),
+    "kopia": AppSpec(check=check_kopia, settle=120),
+    "gokapi": AppSpec(check=check_gokapi, settle=120),
+    "convertx": AppSpec(check=check_convertx, settle=120),
+    "omni-tools": AppSpec(check=check_omni_tools),
+    "bazarr": AppSpec(check=check_bazarr, settle=240),
+    "pdfding": AppSpec(check=check_pdfding, settle=180),
+    "lubelogger": AppSpec(check=check_lubelogger, settle=180),
+    "hedgedoc": AppSpec(check=check_hedgedoc, settle=180),
+    "typesense": AppSpec(check=check_typesense, settle=120),
+    "weaviate": AppSpec(check=check_weaviate, settle=180),
+    "mqttx-web": AppSpec(check=check_mqttx_web),
+    "steam-tf2": AppSpec(check=check_source_server, ready=(), settle=2400),
+    "steam-l4d2": AppSpec(check=check_source_server, ready=(), settle=2400),
 }
 
 

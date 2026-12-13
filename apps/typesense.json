@@ -1,0 +1,64 @@
+{
+  "name": "typesense",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "typesense",
+    "search",
+    "vector-database",
+    "fulltext",
+    "ai"
+  ],
+  "hardware_notes": "Fast C++ typo-tolerant full-text and vector search engine (8108/tcp). Every request needs the generated API key (pc apps credentials typesense). ~128 MB RAM.",
+  "description": "Typesense Fast Full-Text & Vector Search Engine (8108/tcp, generated API key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "typesense",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8108,
+      "expose": 8108
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8108,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TYPESENSE_API_KEY": "{{secret:typesense}}",
+    "TYPESENSE_DATA_DIR": "/data",
+    "TYPESENSE_THREAD_POOL_SIZE": "8",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "typesense/typesense:30.2",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

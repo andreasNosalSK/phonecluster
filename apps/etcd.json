@@ -1,0 +1,67 @@
+{
+  "name": "etcd",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "etcd",
+    "kv",
+    "coordination",
+    "consensus",
+    "database"
+  ],
+  "hardware_notes": "Reliable distributed key-value store for config and service discovery (2379/tcp). No auth enabled by default: deploy with --allow-from <cluster subnet>. ~96 MB RAM.",
+  "description": "etcd Distributed Key-Value Store (2379/tcp, LAN allow-from)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "etcd",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 2379,
+      "expose": 2379
+    }
+  ],
+  "healthcheck": {
+    "tcp": 2379,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "gcr.io/etcd-development/etcd:v3.7.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "command": [
+        "/usr/local/bin/etcd",
+        "--data-dir=/data",
+        "--listen-client-urls=http://0.0.0.0:2379",
+        "--advertise-client-urls=http://127.0.0.1:2379"
+      ]
+    }
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "name": "kopia",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "kopia",
+    "backup",
+    "snapshots",
+    "encryption",
+    "dedup"
+  ],
+  "hardware_notes": "Fast deduplicated encrypted backup server with web UI (51515/tcp). Web UI and repo passwords are generated (pc apps credentials kopia). ~96 MB RAM.",
+  "description": "Kopia Deduplicated Encrypted Backup Server & Web UI (51515/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 512,
+  "max_cpus": 1.5,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "kopia",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 51515,
+      "expose": 51515
+    }
+  ],
+  "healthcheck": {
+    "tcp": 51515,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "KOPIA_CONFIG_PATH": "/app/config/repository.config",
+    "KOPIA_CACHE_DIRECTORY": "/app/cache",
+    "KOPIA_LOG_DIR": "/app/logs",
+    "KOPIA_PASSWORD": "{{secret:kopia-repo}}",
+    "KOPIA_SERVER_USERNAME": "phonecluster",
+    "KOPIA_SERVER_PASSWORD": "{{secret:kopia}}",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "kopia/kopia:0.23.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/app/config"
+        },
+        {
+          "subpath": "cache",
+          "container": "/app/cache"
+        },
+        {
+          "subpath": "logs",
+          "container": "/app/logs"
+        },
+        {
+          "subpath": "repo",
+          "container": "/app/repo"
+        }
+      ],
+      "env": {
+        "HOME": "/app/config"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "case \"$KOPIA_SERVER_PASSWORD\" in ''|'{{'*) echo 'KOPIA_SERVER_PASSWORD is missing; refusing to start Kopia without a password' >&2; exit 1;; esac; exec /bin/kopia server start --address=0.0.0.0:51515 --insecure --server-username=\"${KOPIA_SERVER_USERNAME:-phonecluster}\" --server-password=\"$KOPIA_SERVER_PASSWORD\""
+      ]
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "homelab-backup-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "kopia",
+    "seaweedfs",
+    "syncthing",
+    "backup",
+    "s3",
+    "sync",
+    "stack"
+  ],
+  "hardware_notes": "Encrypted 3-2-1 homelab backup stack: Kopia deduplicated server (51515), SeaweedFS S3 target (8333) and Syncthing P2P sync (8384). Passwords are generated.",
+  "description": "Homelab Backup Suite: Kopia + SeaweedFS S3 + Syncthing",
+  "services": [
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "seaweedfs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

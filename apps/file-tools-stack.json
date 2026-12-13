@@ -1,0 +1,42 @@
+{
+  "name": "file-tools-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "convertx",
+    "omni-tools",
+    "gokapi",
+    "pdfding",
+    "files",
+    "pdf",
+    "stack"
+  ],
+  "hardware_notes": "Self-hosted file & document workbench: ConvertX (3018), Omni-Tools (8118), Gokapi expiring shares (53842) and PdfDing PDF reader (8121). Claim first-visit admins.",
+  "description": "File & PDF Workbench: ConvertX + Omni-Tools + Gokapi + PdfDing",
+  "services": [
+    {
+      "app": "convertx",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "omni-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gokapi",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pdfding",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

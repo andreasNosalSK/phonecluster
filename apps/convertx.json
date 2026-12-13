@@ -1,0 +1,68 @@
+{
+  "name": "convertx",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "convertx",
+    "converter",
+    "ffmpeg",
+    "files",
+    "documents",
+    "images"
+  ],
+  "hardware_notes": "Self-hosted universal file converter for images, audio, video and docs (3018/tcp). First visitor claims the admin account; JWT secret is generated. ~256 MB RAM.",
+  "description": "ConvertX Self-Hosted Universal File Converter (3018/tcp, first-visit admin)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "convertx",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3018
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "JWT_SECRET": "{{secret:convertx-jwt}}",
+    "HTTP_ALLOWED": "true",
+    "ACCOUNT_REGISTRATION": "false",
+    "AUTO_DELETE_EVERY_N_HOURS": "24",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/c4illin/convertx:v0.20.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/app/data"
+        }
+      ],
+      "env": {
+        "HOME": "/app/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

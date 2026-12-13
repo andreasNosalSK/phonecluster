@@ -1,0 +1,42 @@
+{
+  "name": "maker-iot-stack",
+  "type": "stack",
+  "category": "embedded",
+  "tags": [
+    "mosquitto",
+    "mqttx-web",
+    "nodered",
+    "esphome",
+    "iot",
+    "embedded",
+    "stack"
+  ],
+  "hardware_notes": "IoT and embedded maker bench: Mosquitto MQTT (1883), MQTTX Web (8120), Node-RED (1880) and ESPHome (6052). Broker and editor logins are generated automatically.",
+  "description": "Maker IoT Bench: Mosquitto + MQTTX Web + Node-RED + ESPHome",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mqttx-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

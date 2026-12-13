@@ -1,0 +1,61 @@
+{
+  "name": "gatus",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "gatus",
+    "status",
+    "uptime",
+    "monitoring",
+    "health"
+  ],
+  "hardware_notes": "Developer health dashboard and automated status page (8115/tcp). Public status view by design (use --allow-from for LAN-only); edit config in the app's config folder. ~32 MB RAM.",
+  "description": "Gatus Automated Developer Health Dashboard & Status Page (8115/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 256,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "gatus",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8115
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "twinproduction/gatus:v5.38.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

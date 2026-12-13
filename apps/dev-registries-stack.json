@@ -1,0 +1,41 @@
+{
+  "name": "dev-registries-stack",
+  "type": "stack",
+  "category": "it",
+  "tags": [
+    "docker-registry",
+    "verdaccio",
+    "pypiserver",
+    "seaweedfs",
+    "registries",
+    "stack"
+  ],
+  "hardware_notes": "Private offline developer registries: Docker Registry (5013), Verdaccio npm (4873), pypiserver PyPI (8113) and SeaweedFS S3 (8333). Deploy on your LAN/VLAN.",
+  "description": "Private Dev Registries: Docker Registry + Verdaccio npm + pypiserver PyPI + SeaweedFS S3",
+  "services": [
+    {
+      "app": "docker-registry",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "verdaccio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pypiserver",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "seaweedfs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

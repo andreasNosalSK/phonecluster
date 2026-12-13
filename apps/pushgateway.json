@@ -1,0 +1,64 @@
+{
+  "name": "pushgateway",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "pushgateway",
+    "prometheus",
+    "metrics",
+    "batch",
+    "observability"
+  ],
+  "hardware_notes": "Collects Prometheus metrics from short-lived batch jobs and embedded scripts (9095/tcp). No login of its own: deploy with --allow-from <cluster subnet>. ~24 MB RAM.",
+  "description": "Prometheus Pushgateway for Batch & Script Metrics (9095/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 24,
+  "max_ram_mb": 128,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pushgateway",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9091,
+      "expose": 9095
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9091,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "prom/pushgateway:v1.11.5",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "command": [
+        "--persistence.file=/data/metrics.store"
+      ]
+    }
+  }
+}

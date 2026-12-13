@@ -1,0 +1,75 @@
+{
+  "name": "weaviate",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "weaviate",
+    "vector-database",
+    "rag",
+    "embeddings",
+    "ai"
+  ],
+  "hardware_notes": "AI-native vector database for RAG and hybrid search (8119 HTTP, 50051 gRPC). Anonymous access is off; use the generated API key (pc apps credentials weaviate). ~256 MB RAM.",
+  "description": "Weaviate AI Vector Database (8119 HTTP, 50051 gRPC, generated API key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "weaviate",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8119
+    },
+    {
+      "proto": "tcp",
+      "internal": 50051,
+      "expose": 50051
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED": "false",
+    "AUTHENTICATION_APIKEY_ENABLED": "true",
+    "AUTHENTICATION_APIKEY_ALLOWED_KEYS": "{{secret:weaviate}}",
+    "AUTHENTICATION_APIKEY_USERS": "phonecluster",
+    "PERSISTENCE_DATA_PATH": "/var/lib/weaviate",
+    "QUERY_DEFAULTS_LIMIT": "25",
+    "DEFAULT_VECTORIZER_MODULE": "none",
+    "CLUSTER_HOSTNAME": "node1",
+    "DISABLE_TELEMETRY": "true",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "semitechnologies/weaviate:1.41.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/weaviate"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

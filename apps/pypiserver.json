@@ -1,0 +1,72 @@
+{
+  "name": "pypiserver",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "pypi",
+    "python",
+    "packages",
+    "registry",
+    "wheels",
+    "dev"
+  ],
+  "hardware_notes": "Private local Python PyPI package server for wheels and sdists (8113/tcp). Read-only by default (uploads disabled); deploy with --allow-from for LAN-only access. ~48 MB RAM.",
+  "description": "pypiserver Private Local Python PyPI Wheel Index (8113/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 48,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pypiserver",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8113
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "pypiserver/pypiserver:v2.4.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "packages",
+          "container": "/data/packages"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "command": [
+        "run",
+        "-p",
+        "8080",
+        "-P",
+        ".",
+        "-a",
+        ".",
+        "/data/packages"
+      ]
+    }
+  }
+}

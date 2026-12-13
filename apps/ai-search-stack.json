@@ -1,0 +1,42 @@
+{
+  "name": "ai-search-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "typesense",
+    "weaviate",
+    "open-webui",
+    "rag",
+    "search",
+    "stack"
+  ],
+  "hardware_notes": "Hybrid full-text and vector AI search: Ollama (11434), Typesense (8108), Weaviate (8119) and Open WebUI (3008). API keys are generated: pc apps credentials ai-search-stack.",
+  "description": "Hybrid AI Search & RAG: Ollama + Typesense + Weaviate + Open WebUI",
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "typesense",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "weaviate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "open-webui",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

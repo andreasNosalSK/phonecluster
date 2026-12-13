@@ -1,0 +1,64 @@
+{
+  "name": "omni-tools",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "omni-tools",
+    "utilities",
+    "images",
+    "pdf",
+    "video",
+    "offline"
+  ],
+  "hardware_notes": "Browser-side Swiss army knife for images, PDFs, audio, video, CSV and text (8118/tcp). Everything runs in your browser: no login and no data stored on the node. ~32 MB RAM.",
+  "description": "Omni-Tools Browser-Side Image/PDF/Text Toolkit (8118/tcp, no login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 128,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "omni-tools",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 8118
+    }
+  ],
+  "healthcheck": {
+    "tcp": 80,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "iib0011/omni-tools:0.7.0",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

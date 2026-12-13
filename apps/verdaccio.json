@@ -1,0 +1,64 @@
+{
+  "name": "verdaccio",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "verdaccio",
+    "npm",
+    "registry",
+    "javascript",
+    "nodejs",
+    "dev"
+  ],
+  "hardware_notes": "Private local npm package registry and offline proxy cache (4873/tcp). Deploy with --allow-from for LAN-only use and register your publish user via npm adduser. ~128 MB RAM.",
+  "description": "Verdaccio Private Local npm Package Registry & Cache (4873/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "verdaccio",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4873,
+      "expose": 4873
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4873,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "verdaccio/verdaccio:6.11.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "storage",
+          "container": "/verdaccio/storage"
+        }
+      ],
+      "env": {
+        "HOME": "/verdaccio/storage"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}
