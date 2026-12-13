@@ -1,0 +1,36 @@
+{
+  "name": "forest-survival-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "the-forest",
+    "sons-of-the-forest",
+    "wine",
+    "survival",
+    "coop",
+    "gaming",
+    "stack"
+  ],
+  "hardware_notes": "Endnight Wine survival pack: The Forest (27017/27018/8769) and Sons of the Forest (8770/27019/9700) on amd64 nodes plus Mumble voice (64738) on any phone. Passwords are generated.",
+  "description": "The Forest + Sons of the Forest (Wine) + Mumble Survival Pack",
+  "services": [
+    {
+      "app": "steam-the-forest",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-sons-of-the-forest",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

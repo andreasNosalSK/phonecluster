@@ -90,3 +90,5 @@ Any dedicated server that Valve lets you download anonymously can reuse the Stea
 - `ports`, `min_ram_mb` and `max_ram_mb` for that game.
 
 The launcher ([`scripts/apps/steamcmd_server.sh`](../scripts/apps/steamcmd_server.sh)) checks Valve's SteamCMD bootstrap against a pinned SHA-256, installs or updates the server on every start (`STEAM_UPDATE=0` skips the update), and keeps everything in the app's data folder. Then test it with `python3 tests/container_apps.py run <name>`.
+
+For **Windows-only** Steam dedicated servers (games that only publish a `.exe` server binary, such as `steam-the-forest`, `steam-sons-of-the-forest`, `steam-v-rising`, and `steam-enshrouded`), copy `apps/steam-the-forest.json` instead: its launcher ([`scripts/apps/steamcmd_wine_server.sh`](../scripts/apps/steamcmd_wine_server.sh)) applies the same SHA-256 and argument safety checks, downloads the Windows build anonymously (`+@sSteamCmdForcePlatformType windows`), and runs the `.exe` non-root under headless **Xvfb + Wine** with `cap_drop: ["ALL"]`.

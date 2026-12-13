@@ -1,0 +1,92 @@
+{
+  "name": "steam-enshrouded",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "enshrouded",
+    "survival",
+    "rpg",
+    "coop",
+    "wine",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "Enshrouded dedicated server via SteamCMD + Wine/Xvfb (15636-15637/udp; amd64, 6 GB+ RAM). Private/LAN until configured in data/server/enshrouded_server.json (set password & roles there).",
+  "description": "Enshrouded Dedicated Server via Wine + SteamCMD (amd64, 15636-15637/udp)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 4096,
+  "max_ram_mb": 8192,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-enshrouded",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 15636,
+      "expose": 15636
+    },
+    {
+      "proto": "udp",
+      "internal": 15637,
+      "expose": 15637
+    }
+  ],
+  "healthcheck": {
+    "udp": 15636,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "2278520",
+    "STEAM_GAME_ID": "1203620",
+    "STEAM_SERVER_BIN": "enshrouded_server.exe",
+    "STEAM_SERVER_ARGS": "",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "WINEARCH": "win64",
+    "WINEDEBUG": "-all",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/parkervcp/yolks@sha256:1d4cc591785abceb9faae159dcf6ce686d5327d4abfa4ba40db74937aa9a3b7b",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home",
+        "WINEPREFIX": "/data/wineprefix"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_wine_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_wine_server.sh"
+      ],
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

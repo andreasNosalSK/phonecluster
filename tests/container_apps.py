@@ -1714,6 +1714,27 @@ def check_teamspeak(ctx: Ctx) -> None:
     ctx.expect("ServerQuery greets with TS3", banner.startswith("TS3"), banner[:80])
 
 
+def check_crafty_controller(ctx: Ctx) -> None:
+    import ssl
+
+    url = f"https://127.0.0.1:{ctx.ports[8443]}/login"
+    insecure = ssl._create_unverified_context()
+
+    def probe() -> tuple[int, str]:
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=10, context=insecure) as resp:
+                return resp.status, resp.read(8192).decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(4096).decode("utf-8", "replace")
+        except OSError:
+            return 0, ""
+
+    code, body = poll(probe, lambda r: r[0] in (200, 302), 180, 3)
+    ctx.expect("HTTPS login page answers", code in (200, 302), f"HTTP {code}")
+    ctx.expect("serves Crafty login UI", "crafty" in body.lower() or code == 302, f"HTTP {code}")
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -1847,6 +1868,13 @@ SPECS: dict[str, AppSpec] = {
     "rcon-web": AppSpec(check=check_rcon_web, settle=120),
     "teeworlds": AppSpec(check=check_teeworlds, ready=()),
     "teamspeak": AppSpec(check=check_teamspeak, settle=120),
+    "steam-the-forest": AppSpec(check=steam_check(("Started.", "Game server connected", "Dedicated Server")), ready=(), settle=2400),
+    "steam-sons-of-the-forest": AppSpec(check=steam_check(("Dedicated server started", "Game server connected")), ready=(), settle=2400),
+    "steam-v-rising": AppSpec(check=steam_check(("SteamNetworkingSockets", "Loaded save", "VRisingServer")), ready=(), settle=2400),
+    "steam-enshrouded": AppSpec(check=steam_check(("Session 'HostOnline'", "Server started")), ready=(), settle=2400),
+    "steam-sven-coop": AppSpec(check=check_source_server, ready=(), settle=2400),
+    "steam-kf2": AppSpec(check=steam_check(("GameEngine Initialized", "WebServer")), ready=(), settle=2400),
+    "crafty-controller": AppSpec(check=check_crafty_controller, settle=240),
 }
 
 

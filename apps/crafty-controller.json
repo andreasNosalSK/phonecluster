@@ -1,0 +1,90 @@
+{
+  "name": "crafty-controller",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "crafty",
+    "minecraft",
+    "panel",
+    "management",
+    "backups",
+    "gaming"
+  ],
+  "hardware_notes": "Multi-server Minecraft web panel with backups, schedules and console (8445/tcp HTTPS, arm64+amd64). Initial admin login is written to config/default-creds.txt on first start. ~256 MB RAM.",
+  "description": "Crafty Controller 4 Minecraft Management Panel (8445/tcp HTTPS, arm64+amd64)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "crafty-controller",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8443,
+      "expose": 8445
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8443,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "registry.gitlab.com/crafty-controller/crafty-4:4.11.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "backups",
+          "container": "/crafty/backups"
+        },
+        {
+          "subpath": "logs",
+          "container": "/crafty/logs"
+        },
+        {
+          "subpath": "servers",
+          "container": "/crafty/servers"
+        },
+        {
+          "subpath": "config",
+          "container": "/crafty/app/config"
+        },
+        {
+          "subpath": "import",
+          "container": "/crafty/import"
+        }
+      ],
+      "env": {
+        "HOME": "/crafty/app/config"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

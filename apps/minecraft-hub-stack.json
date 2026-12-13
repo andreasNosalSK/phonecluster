@@ -1,0 +1,42 @@
+{
+  "name": "minecraft-hub-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "crafty",
+    "minecraft",
+    "purpur",
+    "mc-router",
+    "rcon",
+    "gaming",
+    "stack"
+  ],
+  "hardware_notes": "Full Minecraft server hub: Crafty Controller panel (8445), Purpur server (25570), mc-router proxy (25575) on ARM64/amd64 plus RCON Web Admin (4326, amd64).",
+  "description": "Minecraft Management Hub: Crafty Controller + Purpur + mc-router + RCON Web",
+  "services": [
+    {
+      "app": "crafty-controller",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "minecraft-purpur",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mc-router",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "rcon-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+{
+  "name": "steam-v-rising",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "v-rising",
+    "vrising",
+    "survival",
+    "coop",
+    "wine",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "V Rising dedicated server via SteamCMD + Wine/Xvfb (9876 game, 9877 query udp; amd64, 4 GB+ RAM). Private/LAN until listed; configure server password in data/save-data/Settings/ServerHostSettings.json.",
+  "description": "V Rising Dedicated Server via Wine + SteamCMD (amd64, 9876-9877/udp)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 3072,
+  "max_ram_mb": 8192,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-v-rising",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 9876,
+      "expose": 9876
+    },
+    {
+      "proto": "udp",
+      "internal": 9877,
+      "expose": 9877
+    }
+  ],
+  "healthcheck": {
+    "udp": 9876,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "1829350",
+    "STEAM_GAME_ID": "1604030",
+    "STEAM_SERVER_BIN": "VRisingServer.exe",
+    "STEAM_SERVER_ARGS": "-persistentDataPath Z:/data/save-data -logFile Z:/data/logs/server.log",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "WINEARCH": "win64",
+    "WINEDEBUG": "-all",
+    "TZ": "UTC",
+    "STEAM_WINE_BOOTSTRAP": "v-rising"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/parkervcp/yolks@sha256:1d4cc591785abceb9faae159dcf6ce686d5327d4abfa4ba40db74937aa9a3b7b",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home",
+        "WINEPREFIX": "/data/wineprefix"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_wine_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_wine_server.sh"
+      ],
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

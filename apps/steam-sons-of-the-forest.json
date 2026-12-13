@@ -1,0 +1,100 @@
+{
+  "name": "steam-sons-of-the-forest",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "sons-of-the-forest",
+    "sotf",
+    "forest",
+    "survival",
+    "coop",
+    "wine",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "Sons of the Forest server via SteamCMD + Wine/Xvfb (8770 game, 27019 query, 9700 blob udp; amd64, 8 GB+ RAM). LAN-only by default with generated password in data/userdata/dedicatedserver.cfg.",
+  "description": "Sons of the Forest Dedicated Server via Wine + SteamCMD (amd64, 8770/27019/9700)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 4096,
+  "max_ram_mb": 12288,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-sons-of-the-forest",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 8770,
+      "expose": 8770
+    },
+    {
+      "proto": "udp",
+      "internal": 27019,
+      "expose": 27019
+    },
+    {
+      "proto": "udp",
+      "internal": 9700,
+      "expose": 9700
+    }
+  ],
+  "healthcheck": {
+    "udp": 8770,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "2465200",
+    "STEAM_GAME_ID": "1326470",
+    "STEAM_SERVER_BIN": "SonsOfTheForestDS.exe",
+    "STEAM_SERVER_ARGS": "-userdatapath Z:/data/userdata",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "WINEARCH": "win64",
+    "WINEDEBUG": "-all",
+    "TZ": "UTC",
+    "STEAM_WINE_BOOTSTRAP": "sons-of-the-forest",
+    "SOTF_SERVER_PASSWORD": "{{secret:steam-sons-of-the-forest}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/parkervcp/yolks@sha256:1d4cc591785abceb9faae159dcf6ce686d5327d4abfa4ba40db74937aa9a3b7b",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home",
+        "WINEPREFIX": "/data/wineprefix"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_wine_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_wine_server.sh"
+      ],
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}
