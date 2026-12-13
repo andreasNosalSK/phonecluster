@@ -1678,6 +1678,42 @@ def check_mqttx_web(ctx: Ctx) -> None:
     ctx.expect("serves MQTTX Web UI", code == 200 and "mqttx" in body.lower(), f"HTTP {code}")
 
 
+def check_mc_router(ctx: Ctx) -> None:
+    base = ctx.base(25564)
+    ctx.expect("REST API answers /routes", wait_http(base + "/routes", 60) == 200)
+    code, body, _ = http("GET", base + "/routes")
+    ctx.expect("routes include default mapping", code == 200 and "paper.cluster" in body, f"HTTP {code} {body[:120]}")
+
+
+def check_emulatorjs(ctx: Ctx) -> None:
+    mgmt = ctx.base(3000)
+    ctx.expect("ROM manager backend answers", wait_http(mgmt + "/", 180) in (200, 302))
+    web = ctx.base(80)
+    ctx.expect("arcade frontend answers", wait_http(web + "/", 120) in (200, 302))
+
+
+def check_rcon_web(ctx: Ctx) -> None:
+    base = ctx.base(4326)
+    ctx.expect("web UI answers", wait_http(base + "/", 90) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves RCON Web Admin", code == 200 and "rcon" in body.lower(), f"HTTP {code}")
+
+
+def check_teeworlds(ctx: Ctx) -> None:
+    seen = ctx.wait_for_log(("server name is", "listening on", "starting server", "version"), 60)
+    ctx.expect("Teeworlds server starts cleanly", bool(seen), seen or ctx.logs()[-240:])
+
+
+def check_teamspeak(ctx: Ctx) -> None:
+    try:
+        with socket.create_connection(("127.0.0.1", ctx.ports[10011]), timeout=15) as sock:
+            sock.settimeout(15)
+            banner = sock.recv(256).decode("utf-8", "replace").strip()
+    except OSError as exc:
+        banner = str(exc)
+    ctx.expect("ServerQuery greets with TS3", banner.startswith("TS3"), banner[:80])
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -1795,6 +1831,22 @@ SPECS: dict[str, AppSpec] = {
     "mqttx-web": AppSpec(check=check_mqttx_web),
     "steam-tf2": AppSpec(check=check_source_server, ready=(), settle=2400),
     "steam-l4d2": AppSpec(check=check_source_server, ready=(), settle=2400),
+    "steam-cs2": AppSpec(check=check_source_server, ready=(), settle=2400),
+    "steam-black-mesa": AppSpec(check=check_source_server, ready=(), settle=2400),
+    "steam-dst": AppSpec(check=steam_check(("Sim paused", "Master", "Registering master server")), ready=(), settle=2400),
+    "steam-scp-sl": AppSpec(check=steam_check(("Waiting for players", "Server started")), ready=(), settle=2400),
+    "steam-project-zomboid": AppSpec(check=steam_check(("SERVER STARTED", "RCON: listening")), ready=(), settle=2400),
+    "steam-7dtd": AppSpec(check=steam_check(("StartGame done", "GameServer.Init successful")), ready=(), settle=2400),
+    "steam-necesse": AppSpec(check=steam_check(("Started server on port", "Type help")), ready=(), settle=2400),
+    "steam-css": AppSpec(check=check_source_server, ready=(), settle=2400),
+    "steam-hl2dm": AppSpec(check=check_source_server, ready=(), settle=2400),
+    "steam-nmrih": AppSpec(check=check_source_server, ready=(), settle=2400),
+    "minecraft-purpur": AppSpec(check=minecraft_check("Purpur"), settle=900),
+    "mc-router": AppSpec(check=check_mc_router),
+    "emulatorjs": AppSpec(check=check_emulatorjs, settle=180),
+    "rcon-web": AppSpec(check=check_rcon_web, settle=120),
+    "teeworlds": AppSpec(check=check_teeworlds, ready=()),
+    "teamspeak": AppSpec(check=check_teamspeak, settle=120),
 }
 
 

@@ -1,0 +1,85 @@
+{
+  "name": "steam-nmrih",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "nmrih",
+    "zombie",
+    "coop",
+    "source",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "No More Room in Hell free co-op zombie Source server via SteamCMD (27095 tcp+udp), LAN only (+sv_lan 1) on nmo_broadway. amd64 only, ~10 GB download; set passwords in nmrih/cfg/server.cfg.",
+  "description": "No More Room in Hell Co-op Zombie Server via SteamCMD (amd64, 27095, LAN)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-nmrih",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 27095,
+      "expose": 27095
+    },
+    {
+      "proto": "tcp",
+      "internal": 27095,
+      "expose": 27095
+    }
+  ],
+  "healthcheck": {
+    "udp": 27095,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "317670",
+    "STEAM_GAME_ID": "224260",
+    "STEAM_SERVER_BIN": "srcds_run",
+    "STEAM_SERVER_ARGS": "-game nmrih -console -norestart -port 27095 +sv_lan 1 +maxplayers 8 +map nmo_broadway",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cm2network/steamcmd@sha256:45f6515d6c4dcde659c9ad6872bdbeacd1bf5c4e7f241829c4d2f28fb5eda581",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_server.sh"
+      ]
+    }
+  }
+}

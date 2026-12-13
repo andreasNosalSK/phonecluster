@@ -1,0 +1,72 @@
+{
+  "name": "teeworlds",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "teeworlds",
+    "arena",
+    "2d",
+    "fps",
+    "multiplayer",
+    "gaming"
+  ],
+  "hardware_notes": "Classic lightweight 2D multiplayer arena shooter server (8303/udp, amd64), LAN only (sv_register 0). RCON password is generated (pc apps credentials teeworlds); edit data/autoexec.cfg. ~16 MB RAM.",
+  "description": "Teeworlds 2D Multiplayer Arena Server (amd64, 8303/udp, LAN, generated RCON)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 16,
+  "max_ram_mb": 128,
+  "max_cpus": 0.5,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "teeworlds",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 8303,
+      "expose": 8303
+    }
+  ],
+  "healthcheck": {
+    "udp": 8303,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TW_RCON_PASSWORD": "{{secret:teeworlds-rcon}}",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "riftbit/teeworlds:0.7.5",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "case \"$TW_RCON_PASSWORD\" in ''|'{{'*) echo 'TW_RCON_PASSWORD missing' >&2; exit 1;; esac; umask 077; [ -f /data/autoexec.cfg ] || printf 'sv_name PhoneCluster\\nsv_register 0\\nsv_rcon_password %s\\n' \"$TW_RCON_PASSWORD\" > /data/autoexec.cfg; exec /teeworlds/teeworlds_srv -f /data/autoexec.cfg"
+      ],
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

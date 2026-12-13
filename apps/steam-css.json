@@ -1,0 +1,85 @@
+{
+  "name": "steam-css",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "css",
+    "counter-strike",
+    "source",
+    "fps",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "Counter-Strike: Source LAN server via SteamCMD (27075 tcp+udp), LAN only (+sv_lan 1) on de_dust2. amd64 only, ~2.5 GB download; set passwords in cstrike/cfg/server.cfg.",
+  "description": "Counter-Strike: Source Dedicated Server via SteamCMD (amd64, 27075, LAN)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-css",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 27075,
+      "expose": 27075
+    },
+    {
+      "proto": "tcp",
+      "internal": 27075,
+      "expose": 27075
+    }
+  ],
+  "healthcheck": {
+    "udp": 27075,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "232330",
+    "STEAM_GAME_ID": "240",
+    "STEAM_SERVER_BIN": "srcds_run",
+    "STEAM_SERVER_ARGS": "-game cstrike -console -norestart -port 27075 +sv_lan 1 +maxplayers 16 +map de_dust2",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cm2network/steamcmd@sha256:45f6515d6c4dcde659c9ad6872bdbeacd1bf5c4e7f241829c4d2f28fb5eda581",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_server.sh"
+      ]
+    }
+  }
+}

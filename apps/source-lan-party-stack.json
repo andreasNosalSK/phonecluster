@@ -1,0 +1,49 @@
+{
+  "name": "source-lan-party-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "cs2",
+    "tf2",
+    "gmod",
+    "black-mesa",
+    "source",
+    "lan",
+    "gaming",
+    "stack"
+  ],
+  "hardware_notes": "Valve & Source LAN party: CS2 (27055), TF2 (27035), Garry's Mod (27025), Black Mesa (27065) on amd64 nodes plus Mumble voice (64738) on any phone or PC.",
+  "description": "Source LAN Party: CS2 + TF2 + Garry's Mod + Black Mesa + Mumble",
+  "services": [
+    {
+      "app": "steam-cs2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-tf2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-gmod",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-black-mesa",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

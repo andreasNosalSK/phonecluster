@@ -1,0 +1,84 @@
+{
+  "name": "steam-cs2",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "cs2",
+    "counter-strike",
+    "fps",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "Counter-Strike 2 dedicated server via SteamCMD (27055 tcp+udp), LAN only (+sv_lan 1) on de_dust2. amd64 only, ~38 GB download & 4 GB RAM; put passwords in game/csgo/cfg/server.cfg.",
+  "description": "Counter-Strike 2 Dedicated Server via SteamCMD (amd64, 27055 tcp+udp, LAN)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 3072,
+  "max_ram_mb": 6144,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-cs2",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 27055,
+      "expose": 27055
+    },
+    {
+      "proto": "tcp",
+      "internal": 27055,
+      "expose": 27055
+    }
+  ],
+  "healthcheck": {
+    "udp": 27055,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "730",
+    "STEAM_GAME_ID": "730",
+    "STEAM_SERVER_BIN": "game/bin/linuxsteamrt64/cs2",
+    "STEAM_SERVER_ARGS": "-dedicated -console -port 27055 +sv_lan 1 +game_type 0 +game_mode 1 +map de_dust2",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cm2network/steamcmd@sha256:45f6515d6c4dcde659c9ad6872bdbeacd1bf5c4e7f241829c4d2f28fb5eda581",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_server.sh"
+      ]
+    }
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "name": "steam-7dtd",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "7dtd",
+    "7daystodie",
+    "survival",
+    "zombie",
+    "coop",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "7 Days to Die headless server via SteamCMD (26900 tcp, 26900-26902 udp). amd64 only, ~14 GB download & 4 GB+ RAM; LAN/private until configured in data/server/serverconfig.xml.",
+  "description": "7 Days to Die Dedicated Server via SteamCMD (amd64, 26900-26902)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 3072,
+  "max_ram_mb": 8192,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-7dtd",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 26900,
+      "expose": 26900
+    },
+    {
+      "proto": "udp",
+      "internal": 26900,
+      "expose": 26900
+    },
+    {
+      "proto": "udp",
+      "internal": 26901,
+      "expose": 26901
+    },
+    {
+      "proto": "udp",
+      "internal": 26902,
+      "expose": 26902
+    }
+  ],
+  "healthcheck": {
+    "udp": 26900,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "294420",
+    "STEAM_GAME_ID": "251570",
+    "STEAM_SERVER_BIN": "7DaysToDieServer.x86_64",
+    "STEAM_SERVER_ARGS": "-logfile /dev/stdout -quit -batchmode -nographics -dedicated -configfile=serverconfig.xml",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cm2network/steamcmd@sha256:45f6515d6c4dcde659c9ad6872bdbeacd1bf5c4e7f241829c4d2f28fb5eda581",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_server.sh"
+      ]
+    }
+  }
+}

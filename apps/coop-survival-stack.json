@@ -1,0 +1,49 @@
+{
+  "name": "coop-survival-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "dst",
+    "valheim",
+    "zomboid",
+    "necesse",
+    "survival",
+    "coop",
+    "gaming",
+    "stack"
+  ],
+  "hardware_notes": "Co-op survival nights: Don't Starve Together (10999), Valheim (2456), Project Zomboid (16261) and Necesse (14159) on amd64 nodes plus Mumble voice (64738).",
+  "description": "Co-op Survival Pack: Don't Starve Together + Valheim + Project Zomboid + Necesse + Mumble",
+  "services": [
+    {
+      "app": "steam-dst",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-valheim",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-project-zomboid",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-necesse",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

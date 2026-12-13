@@ -1,0 +1,43 @@
+{
+  "name": "retro-party-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "emulatorjs",
+    "terraria",
+    "openttd",
+    "mumble",
+    "retro",
+    "arm64",
+    "gaming",
+    "stack"
+  ],
+  "hardware_notes": "100% ARM64 phone-friendly game night: EmulatorJS retro arcade (8125), Terraria TShock (7777), OpenTTD (3979) and Mumble voice (64738). Zero x86 node required.",
+  "description": "ARM64 Phone Game Night: EmulatorJS + Terraria + OpenTTD + Mumble",
+  "services": [
+    {
+      "app": "emulatorjs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "terraria-tshock",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "openttd",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

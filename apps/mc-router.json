@@ -1,0 +1,64 @@
+{
+  "name": "mc-router",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "minecraft",
+    "router",
+    "proxy",
+    "networking",
+    "gaming"
+  ],
+  "hardware_notes": "Hostname-based TCP router for multiple Minecraft servers (25575 MC, 25576 REST API). No login on the API: deploy with --allow-from <LAN/cluster> and set MAPPING env. ~16 MB RAM.",
+  "description": "mc-router Hostname Proxy for Multiple Minecraft Servers (25575/tcp, 25576 API)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 16,
+  "max_ram_mb": 128,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mc-router",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 25565,
+      "expose": 25575
+    },
+    {
+      "proto": "tcp",
+      "internal": 25564,
+      "expose": 25576
+    }
+  ],
+  "healthcheck": {
+    "tcp": 25565,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PORT": "25565",
+    "API_BINDING": ":25564",
+    "MAPPING": "paper.cluster=127.0.0.1:25565",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "itzg/mc-router:1.57.4",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

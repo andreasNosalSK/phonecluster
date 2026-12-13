@@ -1,0 +1,42 @@
+{
+  "name": "zombie-coop-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "l4d2",
+    "7dtd",
+    "nmrih",
+    "zombie",
+    "coop",
+    "gaming",
+    "stack"
+  ],
+  "hardware_notes": "Zombie co-op marathon: Left 4 Dead 2 (27045), 7 Days to Die (26900) and No More Room in Hell (27095) on amd64 nodes plus Mumble voice (64738).",
+  "description": "Zombie Co-op Pack: Left 4 Dead 2 + 7 Days to Die + No More Room in Hell + Mumble",
+  "services": [
+    {
+      "app": "steam-l4d2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-7dtd",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "steam-nmrih",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

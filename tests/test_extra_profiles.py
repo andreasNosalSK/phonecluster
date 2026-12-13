@@ -176,5 +176,103 @@ class TestExtraProfiles(unittest.TestCase):
             self.assertIsNotNone(ca.SPECS[name].check, name)
 
 
+GAMING_APPS: dict[str, tuple[str, ...]] = {
+    "steam-cs2": (),
+    "steam-black-mesa": (),
+    "steam-dst": (),
+    "steam-scp-sl": (),
+    "steam-project-zomboid": (),
+    "steam-7dtd": (),
+    "steam-necesse": (),
+    "steam-css": (),
+    "steam-hl2dm": (),
+    "steam-nmrih": (),
+    "minecraft-purpur": ("RCON_PASSWORD",),
+    "mc-router": (),
+    "emulatorjs": (),
+    "rcon-web": ("RWA_PASSWORD",),
+    "teeworlds": ("TW_RCON_PASSWORD",),
+    "teamspeak": (),
+}
+
+GAMING_STACKS = {
+    "source-lan-party-stack": ["steam-cs2", "steam-tf2", "steam-gmod", "steam-black-mesa", "mumble-server"],
+    "coop-survival-stack": ["steam-dst", "steam-valheim", "steam-project-zomboid", "steam-necesse", "mumble-server"],
+    "zombie-coop-stack": ["steam-l4d2", "steam-7dtd", "steam-nmrih", "mumble-server"],
+    "retro-party-stack": ["emulatorjs", "terraria-tshock", "openttd", "mumble-server"],
+}
+
+GAMING_AMD64_ONLY = {
+    "rcon-web",
+    "teeworlds",
+    "teamspeak",
+} | {k for k in GAMING_APPS if k.startswith("steam-")}
+
+GAMING_KEEPS_CAPS: dict[str, set[str]] = {
+    "emulatorjs": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"},
+}
+
+
+class TestGamingFavoritesPack(unittest.TestCase):
+    def test_valid_hardened_pinned_and_arches(self) -> None:
+        for name, secret_keys in GAMING_APPS.items():
+            with self.subTest(name):
+                raw = _raw(name)
+                self.assertEqual(raw["category"], "gaming")
+                self.assertLessEqual(len(raw["hardware_notes"]), 240)
+                prof = validate_profile(raw)
+                self.assertTrue(analyze_profile_security(raw)["valid"])
+                dk = prof["adapters"]["tier3_docker"]
+                ref = dk["image"].split("@sha256:", 1)[1] if "@sha256:" in dk["image"] else dk["image"].rsplit(":", 1)[1]
+                self.assertRegex(ref, r"\d")
+                self.assertNotIn(ref, {"latest", "stable"})
+                self.assertTrue(dk["no_new_privileges"])
+                self.assertFalse(dk.get("cap_add"))
+                kept = set() if dk["cap_drop"] == ["ALL"] else ALL_CAPS - set(dk["cap_drop"])
+                self.assertEqual(kept, GAMING_KEEPS_CAPS.get(name, set()))
+                if name not in GAMING_KEEPS_CAPS:
+                    self.assertTrue(dk.get("run_as_worker_user"), name)
+                for m in dk["mounts"]:
+                    self.assertNotIn("host", m)
+                env = prof["env_defaults"]
+                for key in secret_keys:
+                    self.assertTrue(SECRET_REF_RE.fullmatch(env[key]), f"{name}.{key} must be generated")
+                for key, value in env.items():
+                    if key.endswith(("_PATH", "_ENABLED", "_USERS", "_USERNAME")):
+                        continue
+                    if any(w in key for w in ("PASS", "SECRET", "TOKEN", "API_KEY", "APIKEY", "_KEY")):
+                        self.assertTrue(SECRET_REF_RE.fullmatch(value), f"{name}.{key} looks like a secret")
+                arches = prof["arches"]
+                if name in GAMING_AMD64_ONLY:
+                    self.assertEqual(arches, ["amd64"], name)
+                else:
+                    self.assertIn("arm64", arches, name)
+                    self.assertIn("amd64", arches, name)
+                if name.startswith("steam-"):
+                    self.assertEqual(dk["install_script"], "scripts/apps/steamcmd_server.sh")
+                    self.assertRegex(env["STEAM_APP_ID"], r"^\d{1,10}$")
+                    self.assertRegex(env["STEAM_SERVER_BIN"], r"^[A-Za-z0-9._/-]+$")
+                    self.assertFalse(env["STEAM_SERVER_BIN"].startswith("/"))
+                    self.assertNotIn("..", env["STEAM_SERVER_BIN"])
+                    self.assertNotIn("password", env["STEAM_SERVER_ARGS"].lower())
+                    for bad_ch in (";", "&", "|", "`", "$", "<", ">", "\\"):
+                        self.assertNotIn(bad_ch, env["STEAM_SERVER_ARGS"])
+
+    def test_gaming_stacks_and_container_specs(self) -> None:
+        import tests.container_apps as ca
+
+        cat = AppCatalog()
+        for name, members in GAMING_STACKS.items():
+            with self.subTest(name):
+                stack = cat.get_profile(name)
+                self.assertEqual([s["app"] for s in stack["services"]], members)
+                for m in members:
+                    cat.get_profile(m)
+                self.assertLessEqual(len(_raw(name)["hardware_notes"]), 240)
+        for name in GAMING_APPS:
+            self.assertIn(name, ca.SPECS)
+            self.assertIsNotNone(ca.SPECS[name].check, name)
+
+
 if __name__ == "__main__":
     unittest.main()

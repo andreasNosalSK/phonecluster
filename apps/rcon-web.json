@@ -1,0 +1,74 @@
+{
+  "name": "rcon-web",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "rcon",
+    "admin",
+    "console",
+    "minecraft",
+    "source",
+    "gaming"
+  ],
+  "hardware_notes": "Browser RCON console for managing Minecraft, CS2, TF2, GMod and Source servers (4326 web, 4327 WS, amd64). Admin login is generated (pc apps credentials rcon-web). ~96 MB RAM.",
+  "description": "RCON Web Admin Console for Game Servers (amd64, 4326 web, generated login)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "rcon-web",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4326,
+      "expose": 4326
+    },
+    {
+      "proto": "tcp",
+      "internal": 4327,
+      "expose": 4327
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4326,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "RWA_USERNAME": "phonecluster",
+    "RWA_PASSWORD": "{{secret:rcon-web}}",
+    "RWA_ADMIN": "TRUE",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "itzg/rcon:0.13.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "db",
+          "container": "/opt/rcon-web-admin/db"
+        }
+      ],
+      "env": {
+        "HOME": "/opt/rcon-web-admin/db"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

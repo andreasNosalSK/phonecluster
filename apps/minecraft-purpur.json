@@ -1,0 +1,71 @@
+{
+  "name": "minecraft-purpur",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "minecraft",
+    "purpur",
+    "plugins",
+    "java",
+    "gaming"
+  ],
+  "hardware_notes": "High-performance Purpur Minecraft server (Paper fork with gameplay tweaks, 25570/tcp). Drop plugins in data/plugins. RCON password: pc apps credentials minecraft-purpur. 3-4 GB RAM.",
+  "description": "Purpur Minecraft Java Server for Plugins (25570/tcp, generated RCON password)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 2048,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "minecraft-purpur",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 25565,
+      "expose": 25570
+    }
+  ],
+  "healthcheck": {
+    "tcp": 25565,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "EULA": "TRUE",
+    "MEMORY": "",
+    "JVM_XX_OPTS": "-XX:MaxRAMPercentage=75",
+    "ENABLE_RCON": "true",
+    "RCON_PASSWORD": "{{secret:minecraft-purpur-rcon}}",
+    "ONLINE_MODE": "TRUE",
+    "VIEW_DISTANCE": "8",
+    "SIMULATION_DISTANCE": "6",
+    "VERSION": "1.21.1"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "itzg/minecraft-server:2026.11.1-java21",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "TYPE": "PURPUR"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

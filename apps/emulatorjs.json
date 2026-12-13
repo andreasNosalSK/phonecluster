@@ -1,0 +1,78 @@
+{
+  "name": "emulatorjs",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "emulatorjs",
+    "retro",
+    "arcade",
+    "roms",
+    "emulation",
+    "gaming"
+  ],
+  "hardware_notes": "Self-hosted retro console arcade in the browser (8125 web UI, 3020 ROM manager). No built-in login: deploy with --allow-from <LAN> and drop your legal ROMs in data/. ~192 MB RAM.",
+  "description": "EmulatorJS Self-Hosted Browser Retro Arcade (8125 arcade, 3020 manager)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "emulatorjs",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 8125
+    },
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3020
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/emulatorjs:1.9.2-ls173",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

@@ -1,0 +1,85 @@
+{
+  "name": "steam-hl2dm",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "hl2dm",
+    "halflife",
+    "source",
+    "fps",
+    "steam",
+    "steamcmd",
+    "game",
+    "server"
+  ],
+  "hardware_notes": "Half-Life 2: Deathmatch server via SteamCMD (27085 tcp+udp), LAN only (+sv_lan 1) on dm_lockdown. amd64 only, ~1.5 GB download; set passwords in hl2mp/cfg/server.cfg.",
+  "description": "Half-Life 2: Deathmatch Server via SteamCMD (amd64, 27085, LAN)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "steam-hl2dm",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 27085,
+      "expose": 27085
+    },
+    {
+      "proto": "tcp",
+      "internal": 27085,
+      "expose": 27085
+    }
+  ],
+  "healthcheck": {
+    "udp": 27085,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "STEAM_APP_ID": "232370",
+    "STEAM_GAME_ID": "320",
+    "STEAM_SERVER_BIN": "srcds_run",
+    "STEAM_SERVER_ARGS": "-game hl2mp -console -norestart -port 27085 +sv_lan 1 +maxplayers 16 +map dm_lockdown",
+    "STEAM_UPDATE": "1",
+    "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cm2network/steamcmd@sha256:45f6515d6c4dcde659c9ad6872bdbeacd1bf5c4e7f241829c4d2f28fb5eda581",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "install_script": "scripts/apps/steamcmd_server.sh",
+      "command": [
+        "/opt/phonecluster/steamcmd_server.sh"
+      ]
+    }
+  }
+}

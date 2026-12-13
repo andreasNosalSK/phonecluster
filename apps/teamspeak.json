@@ -1,0 +1,80 @@
+{
+  "name": "teamspeak",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "teamspeak",
+    "voice",
+    "comms",
+    "chat",
+    "gaming"
+  ],
+  "hardware_notes": "Low-latency TeamSpeak 3 voice server (9987/udp voice, 30033 files, 10011 query, amd64). Read the initial ServerAdmin privilege key from logs after first start; keep 10011 LAN-only. ~64 MB RAM.",
+  "description": "TeamSpeak 3 Gaming Voice Server (amd64, 9987/udp voice)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "teamspeak",
+  "ports": [
+    {
+      "proto": "udp",
+      "internal": 9987,
+      "expose": 9987
+    },
+    {
+      "proto": "tcp",
+      "internal": 10011,
+      "expose": 10011
+    },
+    {
+      "proto": "tcp",
+      "internal": 30033,
+      "expose": 30033
+    }
+  ],
+  "healthcheck": {
+    "tcp": 10011,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TS3SERVER_LICENSE": "accept",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "teamspeak:3.13.9",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/ts3server"
+        },
+        {
+          "subpath": "run",
+          "container": "/var/run/ts3server"
+        }
+      ],
+      "env": {
+        "HOME": "/var/ts3server"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}
