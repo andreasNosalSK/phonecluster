@@ -1,0 +1,50 @@
+{
+  "name": "klipper-fleet-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "printfarm",
+    "3dprinting",
+    "klipper",
+    "moonraker",
+    "fluidd",
+    "mainsail",
+    "spoolman",
+    "printguard",
+    "stack"
+  ],
+  "hardware_notes": "Klipper/Moonraker fleet suite: Fluidd (7126), Mainsail (7127), go2rtc cameras (1984), Spoolman (7912) and PrintGuard AI (8187). Deploy Fluidd, Mainsail and PrintGuard with --allow-from <LAN>.",
+  "description": "1-Click Klipper/Moonraker Fleet Stack (Snapmaker U1, Sovol, Elegoo N4, Creality K1/K2, Voron, QIDI): Fluidd + Mainsail + Cameras + Spoolman + PrintGuard AI",
+  "services": [
+    {
+      "app": "fluidd",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mainsail",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printguard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

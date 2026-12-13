@@ -1,0 +1,49 @@
+{
+  "name": "bambu-local-farm-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "printfarm",
+    "3dprinting",
+    "bambu",
+    "bambuddy",
+    "spoolman",
+    "printguard",
+    "lan",
+    "stack"
+  ],
+  "hardware_notes": "Cloud-free Bambu Lab LAN farm: go2rtc cameras (1984), Spoolman (7912), Bambuddy LAN hub (8189), PrintGuard AI (8187) and unified printfarm-hub. Lock Bambuddy/PrintGuard or use --allow-from <LAN>.",
+  "description": "1-Click Cloud-Free Bambu Lab LAN Farm Stack: Bambuddy + go2rtc + Spoolman + PrintGuard AI + Unified Multi-Brand Hub",
+  "services": [
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bambuddy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printguard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

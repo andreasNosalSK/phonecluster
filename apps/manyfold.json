@@ -1,0 +1,77 @@
+{
+  "name": "manyfold",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "manyfold",
+    "3dprinting",
+    "models",
+    "stl",
+    "3mf",
+    "library",
+    "printfarm"
+  ],
+  "hardware_notes": "Self-hosted 3D model library (STL/3MF/OBJ/STEP) with 3D browser previews & SQLite backend (3214/tcp). Create your admin login on first visit; uses generated SECRET_KEY_BASE.",
+  "description": "Manyfold Self-Hosted 3D Model Library & Asset Manager for STL/3MF/OBJ/STEP (3214/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "manyfold",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3214,
+      "expose": 3214
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3214,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SECRET_KEY_BASE": "{{secret:manyfold}}",
+    "MULTIUSER": "enabled",
+    "PUID": "0",
+    "PGID": "0"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/manyfold3d/manyfold-solo:0.154.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "models",
+          "container": "/models"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

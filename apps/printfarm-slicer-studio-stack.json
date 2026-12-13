@@ -1,0 +1,49 @@
+{
+  "name": "printfarm-slicer-studio-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "printfarm",
+    "3dprinting",
+    "orcaslicer",
+    "manyfold",
+    "slicer",
+    "spoolman",
+    "ai",
+    "stack"
+  ],
+  "hardware_notes": "End-to-end 3D print studio: Manyfold model library (3214), browser OrcaSlicer (3021/3022), Spoolman (7912), offloaded AI worker phone (printfarm-ai-node) and unified fleet hub (printfarm-hub).",
+  "description": "1-Click 3D Print Studio & Fleet: Manyfold Model Library + Browser OrcaSlicer + Spoolman + Offloaded AI Phone + Unified Fleet Hub",
+  "services": [
+    {
+      "app": "manyfold",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "orcaslicer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-ai-node",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

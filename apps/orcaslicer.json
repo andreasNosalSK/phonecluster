@@ -1,0 +1,82 @@
+{
+  "name": "orcaslicer",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "orcaslicer",
+    "slicer",
+    "3dprinting",
+    "printfarm",
+    "klipper",
+    "bambu",
+    "prusa",
+    "snapmaker"
+  ],
+  "hardware_notes": "Browser OrcaSlicer 3D slicer (3021 HTTP / 3022 HTTPS) with direct upload to printfarm-hub, Moonraker, OctoPrint, PrusaLink and Bambu LAN. Protected by generated login (pc apps credentials orcaslicer). ~1 GB RAM.",
+  "description": "OrcaSlicer Browser 3D Slicer for Snapmaker U1, Bambu, Prusa, Elegoo, Sovol & Klipper (3021/3022 tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "orcaslicer",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3021
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3022
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "OrcaSlicer",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:orcaslicer}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/orcaslicer:v2.5.3-ls56",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

@@ -19,18 +19,28 @@ rtsp:
   listen: ":8554"
 
 streams:
-  # 1) Klipper / Mainsail / Fluidd / Crowsnest MJPEG webcam (zero transcoding overhead)
-  printer1:
+  # 1) Klipper / Moonraker / Snapmaker U1 / Sovol SV08 & SV06 ACE / Elegoo Neptune 4 / Voron / QIDI
+  snapmaker_u1:
     - "http://192.168.1.101/webcam/?action=stream"
 
-  # 2) Generic LAN RTSP IP camera (replace user, pass, and camera LAN IP)
-  printer2:
-    - "rtsp://camera_user:REPLACE_PASSWORD@192.168.1.102:554/stream1"
+  sovol_sv08:
+    - "http://192.168.1.102/webcam/?action=stream"
 
-  # 3) Bambu Lab LAN-only camera stream (replace LAN access code and printer IP)
-  # printer_bambu:
-  #   - "rtsps://bblp:REPLACE_ACCESS_CODE@192.168.1.103:322/streaming/live/1"
+  elegoo_neptune4:
+    - "http://192.168.1.103:8080/?action=stream"
 
-  # 4) Direct USB UVC webcam attached to a Tier 2 Debian phone (requires /dev/video0)
+  # 2) Elegoo Centauri Carbon (SDCP v3 MJPEG camera stream on port 3031)
+  # elegoo_centauri:
+  #   - "http://192.168.1.104:3031/video"
+
+  # 3) Bambu Lab LAN-only camera stream (X1C / X1E / H2D RTSPS; replace 8-char LAN access code and IP)
+  # bambu_x1c:
+  #   - "rtsps://bblp:REPLACE_ACCESS_CODE@192.168.1.105:322/streaming/live/1"
+
+  # 4) Generic LAN RTSP IP camera (or spare Android phone running IP Webcam / RTSP camera app)
+  # phone_cam_prusa:
+  #   - "rtsp://camera_user:REPLACE_PASSWORD@192.168.1.106:554/stream1"
+
+  # 5) Direct USB UVC webcam attached to a Tier 2 Debian phone (requires /dev/video0)
   # usb_bench_cam:
   #   - "ffmpeg:device?video=/dev/video0&input_format=mjpeg&video_size=1280x720#video=copy"

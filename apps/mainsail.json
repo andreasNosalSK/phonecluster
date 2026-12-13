@@ -1,0 +1,67 @@
+{
+  "name": "mainsail",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "mainsail",
+    "klipper",
+    "moonraker",
+    "3dprinting",
+    "printfarm",
+    "snapmaker",
+    "sovol",
+    "voron"
+  ],
+  "hardware_notes": "Multi-printer Klipper/Moonraker UI (Snapmaker U1, Sovol, Elegoo Neptune 4, Creality K1/K2, Voron, QIDI) on 7127/tcp. No login by design; deploy with --allow-from <LAN>.",
+  "description": "Mainsail Multi-Printer Klipper & Moonraker Web Interface (7127/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mainsail",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 7127
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/mainsail-crew/mainsail:v2.19.0-unprivileged",
+      "entrypoint": "nginx",
+      "command": [
+        "-g",
+        "daemon off;"
+      ],
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "cap_drop": [
+        "ALL"
+      ],
+      "tmpfs": [
+        "/tmp",
+        "/var/cache/nginx"
+      ]
+    }
+  }
+}

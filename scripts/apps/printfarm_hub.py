@@ -1,0 +1,5906 @@
+#!/usr/bin/env python3
+"""PhoneCluster Multi-Vendor Unified 3D Print Farm Hub (`:8185`).
+
+"One App, One Place for Every Printer" — zero external pip dependencies (Python 3.9+ stdlib only):
+- 40 built-in FDM printer presets across Snapmaker, Prusa, Bambu Lab, Elegoo, Sovol,
+  Creality, Voron/Klipper, QIDI, FlashForge, Anycubic, Duet3D, FLSUN, RatRig, Artillery & generics.
+- 8 native stdlib-only printer drivers with injectable transport hooks for offline unit testing:
+  `moonraker`, `octoprint`, `prusalink`, `bambu_lan` (MQTTS + Implicit FTPS), `elegoo_sdcp`
+  (RFC 6455 WebSocket + chunked HTTP upload), `snapmaker_v1`, `flashforge` (TCP :8899 + HTTP :8898),
+  and `duet_rrf`.
+- Direct OrcaSlicer Upload Gateway (OctoPrint + Moonraker compatible per printer, `X-Api-Key`
+  and `Authorization: Bearer` auth, pure-Python multipart parser, `.gcode`/`.bgcode`/`.3mf`/`.gcode.3mf`
+  metadata extractor, upload archiving, and print queue).
+- Distributed Local AI Vision Orchestrator: offloads camera failure inference to remote PhoneCluster
+  AI worker phones (`AI_VISION_WORKERS` + `$PHONECLUSTER_SERVICES` discovery) with round-robin +
+  automatic failover + local stdlib fallback. Safe-by-default `AUTO_PAUSE=FALSE` (global + per-printer
+  opt-in); deterministic native brand pause ALWAYS executes before any optional advisory LLM briefing.
+- Unified SSRF-guarded camera snapshot proxy (`GET /api/printers/<id>/snapshot`, 2s cache).
+- Companion integrations: `air_quality_hub`, `spoolman`, `go2rtc`, `AI_SUPERVISOR_URL`, webhooks, MQTT.
+- Zero-CDN, 100% XSS-safe dark industrial Web Control Center (`document.createElement` + `textContent` only).
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+import ftplib
+import hashlib
+import hmac
+import http.client
+import io
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+
+# ---------------------------------------------------------------------------
+# Global Limits & Constants
+# ---------------------------------------------------------------------------
+
+DEFAULT_PORT = 8185
+MAX_BODY_BYTES = 4 * 1024 * 1024
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+MAX_RESP_BYTES = 512 * 1024
+MAX_AI_RESP_BYTES = 64 * 1024
+MAX_AI_CTX_BYTES = 16 * 1024
+MAX_PRINTERS = 64
+MAX_QUEUE_ITEMS = 256
+MAX_AI_WORKERS = 32
+SNAPSHOT_CACHE_TTL_SEC = 2.0
+SDCP_UPLOAD_CHUNK_BYTES = 1024 * 1024
+REDACTED_VALUE = "***REDACTED***"
+
+ALLOWED_UPLOAD_EXTENSIONS = (".gcode.3mf", ".bgcode", ".gcode", ".3mf", ".gco")
+_PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_WORKER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ ()+-]{0,179}$")
+_MQTT_HOST_RE = re.compile(r"^[A-Za-z0-9\[][A-Za-z0-9._:\[\]-]{0,127}$")
+_SAFE_GCODE_CHARS_RE = re.compile(r"^[A-Za-z0-9 _.:+-]{1,120}$")
+_ALLOWED_GCODE_COMMANDS = frozenset(
+    {
+        "G0",
+        "G1",
+        "G4",
+        "G28",
+        "G29",
+        "G90",
+        "G91",
+        "G92",
+        "M0",
+        "M17",
+        "M18",
+        "M24",
+        "M25",
+        "M26",
+        "M27",
+        "M82",
+        "M83",
+        "M84",
+        "M104",
+        "M105",
+        "M106",
+        "M107",
+        "M109",
+        "M112",
+        "M114",
+        "M115",
+        "M117",
+        "M119",
+        "M140",
+        "M141",
+        "M190",
+        "M191",
+        "M220",
+        "M221",
+        "M400",
+        "M600",
+        "PAUSE",
+        "RESUME",
+        "CANCEL_PRINT",
+        "BED_MESH_CALIBRATE",
+        "SET_HEATER_TEMPERATURE",
+        "TURN_OFF_HEATERS",
+        "STATUS",
+        "QUAD_GANTRY_LEVEL",
+        "Z_TILT_ADJUST",
+    }
+)
+_CANONICAL_MATERIALS = ("PLA", "PETG", "TPU", "ABS", "ASA", "NYLON", "PC", "OTHER")
+_SENSITIVE_KEY_TOKENS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "local_key",
+    "localkey",
+    "access_code",
+    "accesscode",
+    "auth",
+    "bearer",
+    "cookie",
+    "credential",
+)
+_AIR_HUB_SERVICE_KEYS = (
+    "air-quality-ai-guardian",
+    "air-quality-telemetry-hub",
+    "air-quality-hub",
+    "air_quality_hub",
+)
+_AI_WORKER_SERVICE_KEYS = (
+    "printfarm-ai-node",
+    "printguard",
+    "printfarm-ai-watcher",
+)
+_SPOOLMAN_SERVICE_KEYS = ("spoolman",)
+_GO2RTC_SERVICE_KEYS = ("go2rtc-camera-hub", "go2rtc")
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+# ---------------------------------------------------------------------------
+# Security: SSRF Guard, Redirect Blocker, Auth, Redaction & Atomic Persistence
+# ---------------------------------------------------------------------------
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Hard-block HTTP redirects so SSRF validation and auth headers cannot be bypassed."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise urllib.error.URLError(f"HTTP redirect blocked by SSRF guard ({code})")
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+_DISALLOWED_V4_NETS = (
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    ipaddress.IPv4Network("198.18.0.0/15"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+_RFC1918_V4_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_DISALLOWED_V6_NETS = (ipaddress.IPv6Network("fd00:ec2::254/128"),)
+_ULA_V6_NET = ipaddress.IPv6Network("fc00::/7")
+_NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def resolve_api_token(explicit: str | None = None, env_key: str = "APP_API_TOKEN") -> str:
+    """Resolve an API token from explicit arg or environment; unresolved `{{...}}` returns empty."""
+    raw = os.environ.get(env_key, "") if explicit is None else explicit
+    token = str(raw or "").strip()
+    return "" if token.startswith("{{") else token
+
+
+def bearer_matches(header_value: str | None, expected: str) -> bool:
+    """Constant-time `Authorization: Bearer <token>` check; empty expected token fails closed."""
+    scheme, _, supplied = str(header_value or "").strip().partition(" ")
+    if not expected or scheme.lower() != "bearer":
+        return False
+    return hmac.compare_digest(supplied.strip().encode("utf-8"), expected.encode("utf-8"))
+
+
+def api_key_matches(header_value: str | None, expected: str) -> bool:
+    """Constant-time `X-Api-Key: <token>` check for OrcaSlicer compatibility."""
+    supplied = str(header_value or "").strip()
+    if not expected or not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+def split_basic_auth(url: str) -> tuple[str, str]:
+    """Move `user:pass@` out of a URL into an Authorization Basic header."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.username is None and parts.password is None:
+        return url, ""
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    clean = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    user = urllib.parse.unquote(parts.username or "")
+    password = urllib.parse.unquote(parts.password or "")
+    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    return clean, f"Basic {token}"
+
+
+def is_host_safe(
+    raw_host: str,
+    port: int = 80,
+    *,
+    allow_public: bool = False,
+    allow_loopback: bool = False,
+) -> tuple[bool, str]:
+    """Validate a hostname/IP against SSRF: blocks metadata, loopback, link-local, multicast, reserved & public IPs."""
+    host = str(raw_host or "").strip().strip("[]").rstrip(".")
+    if not host or host.startswith("-") or any(c.isspace() or ord(c) < 32 for c in host):
+        return False, "empty or malformed host"
+    if not (1 <= int(port) <= 65535):
+        return False, f"invalid port {port}"
+
+    infos: list[Any]
+    try:
+        ip_literal = ipaddress.ip_address(host)
+        infos = [(socket.AF_INET6 if ip_literal.version == 6 else socket.AF_INET, socket.SOCK_STREAM, 0, "", (str(ip_literal), int(port)))]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+        except OSError:
+            return False, f"unresolvable host '{host}'"
+
+    if not infos:
+        return False, f"unresolvable host '{host}'"
+
+    for _fam, _ty, _pr, _cn, sockaddr in infos:
+        ip_s = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(ip_s)
+        except ValueError:
+            return False, "invalid resolved IP"
+
+        candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+        if isinstance(addr, ipaddress.IPv6Address):
+            if addr.ipv4_mapped is not None:
+                candidates.append(addr.ipv4_mapped)
+            if addr.sixtofour is not None:
+                candidates.append(addr.sixtofour)
+            if addr.teredo is not None:
+                candidates.extend(addr.teredo)
+            if addr in _NAT64_PREFIX:
+                candidates.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+
+        for cand in candidates:
+            if cand.is_loopback:
+                if not allow_loopback:
+                    return False, f"SSRF blocked loopback target IP {cand}"
+                continue
+            if cand.is_link_local or cand.is_multicast or cand.is_unspecified or cand.is_reserved:
+                return False, f"SSRF blocked disallowed target IP {cand}"
+            if isinstance(cand, ipaddress.IPv4Address):
+                if any(cand in net for net in _DISALLOWED_V4_NETS):
+                    return False, f"SSRF blocked disallowed IPv4 range {cand}"
+                if not allow_public and not any(cand in net for net in _RFC1918_V4_NETS):
+                    return False, f"SSRF blocked non-LAN target IP {cand}"
+            else:
+                if any(cand in net for net in _DISALLOWED_V6_NETS):
+                    return False, f"SSRF blocked metadata IPv6 {cand}"
+                if not allow_public and cand not in _ULA_V6_NET:
+                    return False, f"SSRF blocked non-LAN IPv6 target {cand}"
+
+    return True, ""
+
+
+def is_url_safe(
+    raw_url: str,
+    *,
+    allow_public: bool = False,
+    allow_loopback: bool = False,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+) -> tuple[bool, str]:
+    """Validate URL syntax, scheme, and SSRF target IP safety."""
+    url = str(raw_url or "").strip()
+    if not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return False, "empty or malformed URL"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False, "invalid URL syntax"
+    scheme = parsed.scheme.lower()
+    if scheme not in allowed_schemes or not parsed.hostname:
+        return False, f"URL must use {'/'.join(allowed_schemes)} with a hostname"
+    default_ports = {"http": 80, "https": 443, "rtsp": 554, "rtsps": 322}
+    eff_port = port if port is not None else default_ports.get(scheme, 80)
+    return is_host_safe(parsed.hostname, eff_port, allow_public=allow_public, allow_loopback=allow_loopback)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lk = key.strip().lower().replace("-", "_")
+    return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
+
+
+def redact_url(raw_url: str) -> str:
+    """Redact credentials in userinfo or sensitive query parameters of any URL string."""
+    s = str(raw_url or "")
+    if "://" not in s:
+        return s
+
+    def _repl(match: re.Match[str]) -> str:
+        frag = match.group(0)
+        try:
+            p = urllib.parse.urlsplit(frag)
+            netloc = p.netloc
+            if "@" in netloc:
+                _, hostpart = netloc.rsplit("@", 1)
+                netloc = f"{REDACTED_VALUE}@{hostpart}"
+            query = p.query
+            if query:
+                q_pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+                query = urllib.parse.urlencode(
+                    [(k, REDACTED_VALUE if _is_sensitive_key(k) else v) for k, v in q_pairs]
+                )
+            return urllib.parse.urlunsplit((p.scheme, netloc, p.path, query, p.fragment))
+        except ValueError:
+            return frag
+
+    return re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+", _repl, s)
+
+
+def redact_secrets(obj: Any) -> Any:
+    """Recursively redact API keys, Bambu access codes, passwords, tokens, and URL credentials."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and _is_sensitive_key(k):
+                out[k] = REDACTED_VALUE if (v is not None and str(v) != "") else ""
+            elif isinstance(v, str) and "://" in v:
+                out[k] = redact_url(v)
+            else:
+                out[k] = redact_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [redact_secrets(x) for x in obj]
+    return obj
+
+
+def scrub_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Redact URL credentials and any literal secret values from log or error strings."""
+    out = redact_url(str(text or ""))
+    for sec in extra_secrets:
+        s = str(sec or "").strip()
+        if len(s) >= 4 and s in out:
+            out = out.replace(s, REDACTED_VALUE)
+    return out
+
+
+def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
+    if isinstance(new_obj, dict) and isinstance(old_obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in new_obj.items():
+            if isinstance(k, str) and _is_sensitive_key(k) and v == REDACTED_VALUE and k in old_obj:
+                out[k] = old_obj[k]
+            else:
+                out[k] = _merge_preserved_secrets(v, old_obj.get(k))
+        return out
+    return new_obj
+
+
+def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(str(tmp_path), str(path))
+        os.chmod(str(path), mode)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o640) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(str(tmp_path), str(path))
+        os.chmod(str(path), mode)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def discover_service_url(
+    explicit_url: str,
+    service_keys: tuple[str, ...],
+    *,
+    services_env: str | None = None,
+) -> str:
+    """Resolve a companion PhoneCluster service URL from explicit env or `$PHONECLUSTER_SERVICES`."""
+    if explicit_url and explicit_url.strip():
+        return explicit_url.strip().rstrip("/")
+    raw = services_env if services_env is not None else os.environ.get("PHONECLUSTER_SERVICES", "")
+    if not raw.strip():
+        return ""
+    try:
+        mapping = json.loads(raw)
+        if not isinstance(mapping, dict):
+            return ""
+        for k in service_keys:
+            val = mapping.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip().rstrip("/")
+            if isinstance(val, dict) and val.get("url"):
+                return str(val["url"]).strip().rstrip("/")
+    except ValueError:
+        pass
+    return ""
+
+
+def discover_service_urls(
+    explicit_csv: str,
+    service_keys: tuple[str, ...],
+    *,
+    services_env: str | None = None,
+) -> list[str]:
+    """Discover a deduplicated list of service URLs from CSV env + `$PHONECLUSTER_SERVICES`."""
+    found: list[str] = []
+
+    def _add(u: str) -> None:
+        clean = str(u or "").strip().rstrip("/")
+        if clean and clean not in found:
+            found.append(clean)
+
+    for item in str(explicit_csv or "").split(","):
+        _add(item)
+
+    raw = services_env if services_env is not None else os.environ.get("PHONECLUSTER_SERVICES", "")
+    if raw.strip():
+        try:
+            mapping = json.loads(raw)
+            if isinstance(mapping, dict):
+                for k in service_keys:
+                    val = mapping.get(k)
+                    if isinstance(val, str):
+                        _add(val)
+                    elif isinstance(val, dict) and val.get("url"):
+                        _add(str(val["url"]))
+                    elif isinstance(val, list):
+                        for entry in val:
+                            if isinstance(entry, str):
+                                _add(entry)
+                            elif isinstance(entry, dict) and entry.get("url"):
+                                _add(str(entry["url"]))
+        except ValueError:
+            pass
+    return found
+
+
+def normalize_material(raw: str) -> str:
+    up = str(raw or "").strip().upper()
+    for base in ("PLA", "PETG", "TPU", "ABS", "ASA", "NYLON", "PC"):
+        if up == base or up.startswith(base + "-") or up.startswith(base + " ") or up.startswith(base + "+"):
+            return base
+    if up.startswith("PA"):
+        return "NYLON"
+    return "OTHER"
+
+
+def validate_upload_filename(raw_name: str) -> str:
+    """Strictly validate an uploaded G-code / 3MF filename (no traversal, NUL, slashes, or unsafe extension)."""
+    name = str(raw_name or "").strip()
+    if not name:
+        raise ValueError("Missing upload filename")
+    if "\x00" in name or "/" in name or "\\" in name or ".." in name:
+        raise ValueError("Invalid filename: path traversal, slashes, and NUL bytes are forbidden")
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError("Invalid filename: control characters are forbidden")
+    if not _SAFE_FILENAME_RE.fullmatch(name):
+        raise ValueError("Invalid filename: use alphanumeric, dot, space, underscore, hyphen, or parentheses (max 180 chars)")
+    low = name.lower()
+    if not any(low.endswith(ext) for ext in ALLOWED_UPLOAD_EXTENSIONS):
+        raise ValueError(
+            f"Unsupported file extension; allowed: {', '.join(ALLOWED_UPLOAD_EXTENSIONS)}"
+        )
+    return name
+
+
+def validate_gcode_line(raw_line: str) -> str:
+    """Validate a single safe G-code line against allowlist and reject newlines/control/injection chars."""
+    line = str(raw_line or "").strip()
+    if not line:
+        raise ValueError("Empty G-code command")
+    if "\n" in line or "\r" in line or "\x00" in line or ";" in line:
+        raise ValueError("G-code must be a single line without newlines, NUL, or inline comments")
+    if not _SAFE_GCODE_CHARS_RE.fullmatch(line):
+        raise ValueError("G-code contains disallowed characters or exceeds 120 chars")
+    cmd_head = line.split()[0].upper()
+    if cmd_head not in _ALLOWED_GCODE_COMMANDS:
+        raise ValueError(f"G-code command '{cmd_head}' is not in the safe command allowlist")
+    return line
+
+
+def _validate_temp(val: Any, *, name: str, max_c: float) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} temperature must be numeric")
+    fv = float(val)
+    if not math.isfinite(fv) or fv < 0.0 or fv > max_c:
+        raise ValueError(f"{name} temperature must be between 0 and {int(max_c)} C")
+    return int(round(fv))
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Multipart Form-Data Parser/Builder & G-code / .3mf Metadata
+# ---------------------------------------------------------------------------
+
+
+def _parse_header_params(header_val: str) -> tuple[str, dict[str, str]]:
+    parts = [p.strip() for p in str(header_val or "").split(";")]
+    main = parts[0].lower() if parts else ""
+    params: dict[str, str] = {}
+    for seg in parts[1:]:
+        if "=" not in seg:
+            continue
+        k, v = seg.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = v[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        params[k] = v
+    return main, params
+
+
+def parse_multipart_form_data(
+    content_type: str,
+    body: bytes,
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """Pure-Python RFC 7578 multipart/form-data parser (no deprecated `cgi` module)."""
+    ctype, params = _parse_header_params(content_type)
+    if ctype != "multipart/form-data":
+        raise ValueError(f"Expected multipart/form-data Content-Type (got {ctype or 'empty'})")
+    boundary = params.get("boundary", "").strip()
+    if not boundary:
+        raise ValueError("Missing multipart boundary")
+
+    delim = b"--" + boundary.encode("latin-1")
+    chunks = body.split(delim)
+    fields: dict[str, str] = {}
+    files: dict[str, dict[str, Any]] = {}
+
+    for chunk in chunks[1:]:
+        if chunk.startswith(b"--"):
+            break
+        if chunk.startswith(b"\r\n"):
+            chunk = chunk[2:]
+        elif chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        if chunk.endswith(b"\r\n"):
+            chunk = chunk[:-2]
+        elif chunk.endswith(b"\n"):
+            chunk = chunk[:-1]
+
+        sep_idx = chunk.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep_idx == -1:
+            sep_idx = chunk.find(b"\n\n")
+            sep_len = 2
+        if sep_idx == -1:
+            continue
+
+        raw_hdrs = chunk[:sep_idx].decode("latin-1", errors="replace")
+        part_data = chunk[sep_idx + sep_len :]
+        part_headers: dict[str, str] = {}
+        for line in raw_hdrs.splitlines():
+            if ":" in line:
+                hk, hv = line.split(":", 1)
+                part_headers[hk.strip().lower()] = hv.strip()
+
+        disp = part_headers.get("content-disposition", "")
+        _disp_type, disp_params = _parse_header_params(disp)
+        field_name = disp_params.get("name", "")
+        if not field_name:
+            continue
+
+        filename = disp_params.get("filename", "")
+        if not filename and "filename*" in disp_params:
+            fn_star = disp_params["filename*"]
+            if "''" in fn_star:
+                filename = urllib.parse.unquote(fn_star.split("''", 1)[1])
+            else:
+                filename = urllib.parse.unquote(fn_star)
+
+        if filename or "filename" in disp_params:
+            files[field_name] = {
+                "filename": filename,
+                "content_type": part_headers.get("content-type", "application/octet-stream"),
+                "data": part_data,
+            }
+        else:
+            fields[field_name] = part_data.decode("utf-8", errors="replace")
+
+    return fields, files
+
+
+def build_multipart_form_data(
+    fields: dict[str, str],
+    files: list[tuple[str, str, bytes, str]],
+) -> tuple[str, bytes]:
+    """Build a valid RFC 7578 multipart/form-data payload using stdlib only."""
+    boundary = f"----PhoneClusterForm{secrets.token_hex(12)}"
+    out = bytearray()
+    b_bytes = boundary.encode("ascii")
+
+    for k, v in fields.items():
+        safe_k = str(k).replace('"', "_")
+        out.extend(b"--" + b_bytes + b"\r\n")
+        out.extend(f'Content-Disposition: form-data; name="{safe_k}"\r\n\r\n'.encode("utf-8"))
+        out.extend(str(v).encode("utf-8"))
+        out.extend(b"\r\n")
+
+    for field_name, filename, data, mime in files:
+        safe_f = str(field_name).replace('"', "_")
+        safe_fn = str(filename).replace('"', "_").replace("\r", "").replace("\n", "")
+        safe_mime = str(mime or "application/octet-stream").replace("\r", "").replace("\n", "")
+        out.extend(b"--" + b_bytes + b"\r\n")
+        out.extend(
+            f'Content-Disposition: form-data; name="{safe_f}"; filename="{safe_fn}"\r\n'.encode("utf-8")
+        )
+        out.extend(f"Content-Type: {safe_mime}\r\n\r\n".encode("utf-8"))
+        out.extend(data)
+        out.extend(b"\r\n")
+
+    out.extend(b"--" + b_bytes + b"--\r\n")
+    return f"multipart/form-data; boundary={boundary}", bytes(out)
+
+
+def _parse_duration_to_seconds(text: str) -> int | None:
+    s = str(text or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    total = 0
+    matched = False
+    for num, unit in re.findall(r"(\d+)\s*([dhms])", s.lower()):
+        matched = True
+        n = int(num)
+        if unit == "d":
+            total += n * 86400
+        elif unit == "h":
+            total += n * 3600
+        elif unit == "m":
+            total += n * 60
+        elif unit == "s":
+            total += n
+    if matched:
+        return total
+    m_hms = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})", s)
+    if m_hms:
+        return int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3))
+    return None
+
+
+def _parse_float_sum(raw: str) -> float | None:
+    nums = re.findall(r"-?\d+(?:\.\d+)?", str(raw or ""))
+    if not nums:
+        return None
+    total = sum(float(x) for x in nums if float(x) >= 0.0)
+    return round(total, 2) if math.isfinite(total) else None
+
+
+def _parse_first_float(raw: str) -> float | None:
+    m = re.search(r"\d+(?:\.\d+)?", str(raw or ""))
+    if not m:
+        return None
+    v = float(m.group(0))
+    return v if math.isfinite(v) else None
+
+
+def parse_gcode_metadata(filename: str, raw_bytes: bytes) -> dict[str, Any]:
+    """Extract slicer metadata from `.gcode`, `.gco`, `.bgcode`, or `.3mf`/`.gcode.3mf` archives."""
+    meta: dict[str, Any] = {
+        "slicer": "",
+        "filament_type": "",
+        "filament_grams": None,
+        "estimated_time_sec": None,
+        "nozzle_temp": None,
+        "bed_temp": None,
+        "layer_height": None,
+        "printer_model": "",
+    }
+    if not raw_bytes:
+        return meta
+
+    text_chunks: list[str] = []
+    low_name = str(filename or "").lower()
+
+    if low_name.endswith(".3mf") or raw_bytes[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                names = zf.namelist()
+                # Inspect slice_info.config (OrcaSlicer / Bambu Studio)
+                for cfg_name in ("Metadata/slice_info.config", "Metadata/project_settings.config"):
+                    if cfg_name in names:
+                        info = zf.getinfo(cfg_name)
+                        if info.file_size <= 2 * 1024 * 1024:
+                            cfg_txt = zf.read(cfg_name).decode("utf-8", errors="ignore")
+                            text_chunks.append(cfg_txt)
+                            # XML attributes in slice_info.config
+                            m_w = re.search(r'key="weight"\s+value="([^"]+)"', cfg_txt)
+                            if m_w and meta["filament_grams"] is None:
+                                meta["filament_grams"] = _parse_float_sum(m_w.group(1))
+                            m_p = re.search(r'key="prediction"\s+value="([^"]+)"', cfg_txt)
+                            if m_p and meta["estimated_time_sec"] is None:
+                                meta["estimated_time_sec"] = _parse_duration_to_seconds(m_p.group(1))
+                            m_pm = re.search(r'key="printer_model_id"\s+value="([^"]+)"', cfg_txt)
+                            if m_pm and not meta["printer_model"]:
+                                meta["printer_model"] = m_pm.group(1).strip()[:80]
+                            m_ft = re.search(r'<filament\b[^>]*\btype="([^"]+)"', cfg_txt)
+                            if m_ft and not meta["filament_type"]:
+                                meta["filament_type"] = m_ft.group(1).strip().upper()[:32]
+                            m_fg = re.search(r'<filament\b[^>]*\bused_g="([^"]+)"', cfg_txt)
+                            if m_fg and meta["filament_grams"] is None:
+                                meta["filament_grams"] = _parse_float_sum(m_fg.group(1))
+                # Inspect embedded plate gcode head & tail (ZIP-bomb safe)
+                gcode_members = [n for n in names if n.lower().endswith(".gcode")]
+                gcode_members.sort()
+                if gcode_members:
+                    info = zf.getinfo(gcode_members[0])
+                    if info.file_size <= 128 * 1024 * 1024:
+                        with zf.open(gcode_members[0], "r") as fh:
+                            head = fh.read(65536)
+                            text_chunks.append(head.decode("utf-8", errors="ignore"))
+                            # Read tail safely by streaming in bounded buffer
+                            tail_buf = bytearray()
+                            read_total = len(head)
+                            while read_total < 16 * 1024 * 1024:
+                                block = fh.read(65536)
+                                if not block:
+                                    break
+                                read_total += len(block)
+                                tail_buf.extend(block)
+                                if len(tail_buf) > 131072:
+                                    del tail_buf[:-65536]
+                            if tail_buf:
+                                text_chunks.append(bytes(tail_buf[-65536:]).decode("utf-8", errors="ignore"))
+        except (zipfile.BadZipFile, OSError, ValueError):
+            pass
+
+    if not text_chunks:
+        head = raw_bytes[:65536].decode("utf-8", errors="ignore")
+        tail = raw_bytes[-65536:].decode("utf-8", errors="ignore") if len(raw_bytes) > 65536 else ""
+        text_chunks.append(head)
+        if tail:
+            text_chunks.append(tail)
+
+    combined = "\n".join(text_chunks)
+    for raw_line in combined.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+
+        if not meta["slicer"] and ("generated by" in low or "bambustudio" in low or "orcaslicer" in low or "prusaslicer" in low):
+            m_gen = re.search(r"generated by\s+(.+)", line, flags=re.IGNORECASE)
+            if m_gen:
+                meta["slicer"] = m_gen.group(1).strip()[:80]
+            elif "orcaslicer" in low:
+                meta["slicer"] = "OrcaSlicer"
+            elif "bambustudio" in low:
+                meta["slicer"] = "BambuStudio"
+            elif "prusaslicer" in low:
+                meta["slicer"] = "PrusaSlicer"
+
+        # Key=Value comments (OrcaSlicer / PrusaSlicer / Bambu Studio / Snapmaker Orca / bgcode headers)
+        clean_line = line.lstrip(";").strip()
+        if "=" in clean_line:
+            k_raw, v_raw = clean_line.split("=", 1)
+            k = k_raw.strip().lower()
+            v = v_raw.strip().strip('"')
+            if k in {"filament_type", "filament type"} and not meta["filament_type"] and v:
+                meta["filament_type"] = v.split(";")[0].split(",")[0].strip().upper()[:32]
+            elif k in {
+                "total filament used [g]",
+                "filament used [g]",
+                "total filament weight [g]",
+            } and meta["filament_grams"] is None:
+                meta["filament_grams"] = _parse_float_sum(v)
+            elif (
+                "estimated printing time" in k
+                or k in {"estimated_printing_time", "total estimated time", "print_time"}
+            ) and meta["estimated_time_sec"] is None:
+                meta["estimated_time_sec"] = _parse_duration_to_seconds(v)
+            elif k in {
+                "nozzle_temperature",
+                "first_layer_temperature",
+                "temperature",
+                "nozzle_temperature_initial_layer",
+            } and meta["nozzle_temp"] is None:
+                fv = _parse_first_float(v)
+                if fv is not None and 20.0 <= fv <= 400.0:
+                    meta["nozzle_temp"] = round(fv, 1)
+            elif k in {
+                "bed_temperature",
+                "first_layer_bed_temperature",
+                "hot_plate_temp",
+                "textured_plate_temp",
+                "cool_plate_temp",
+            } and meta["bed_temp"] is None:
+                fv = _parse_first_float(v)
+                if fv is not None and 0.0 <= fv <= 160.0:
+                    meta["bed_temp"] = round(fv, 1)
+            elif k in {"layer_height", "layer height"} and meta["layer_height"] is None:
+                fv = _parse_first_float(v)
+                if fv is not None and 0.01 <= fv <= 2.0:
+                    meta["layer_height"] = round(fv, 3)
+            elif k in {"printer_model", "printer_settings_id"} and not meta["printer_model"] and v:
+                meta["printer_model"] = v[:80]
+        elif ":" in clean_line:
+            k_raw, v_raw = clean_line.split(":", 1)
+            k = k_raw.strip().lower()
+            v = v_raw.strip()
+            if k in {"time", "total estimated time"} and meta["estimated_time_sec"] is None:
+                meta["estimated_time_sec"] = _parse_duration_to_seconds(v)
+            elif k in {"filament used [g]", "total filament weight [g]"} and meta["filament_grams"] is None:
+                meta["filament_grams"] = _parse_float_sum(v)
+
+        # Fallback to live G-code temperature commands if comment metadata was absent
+        if meta["nozzle_temp"] is None and (line.startswith("M104 ") or line.startswith("M109 ")):
+            m_t = re.search(r"\bS(\d+(?:\.\d+)?)", line)
+            if m_t:
+                fv = float(m_t.group(1))
+                if 50.0 <= fv <= 400.0:
+                    meta["nozzle_temp"] = round(fv, 1)
+        if meta["bed_temp"] is None and (line.startswith("M140 ") or line.startswith("M190 ")):
+            m_b = re.search(r"\bS(\d+(?:\.\d+)?)", line)
+            if m_b:
+                fv = float(m_b.group(1))
+                if 25.0 <= fv <= 160.0:
+                    meta["bed_temp"] = round(fv, 1)
+
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# Built-In Multi-Vendor Printer Presets (40 FDM Models)
+# ---------------------------------------------------------------------------
+
+
+def _preset(
+    pid: str,
+    brand: str,
+    model: str,
+    driver: str,
+    default_port: int,
+    camera_template: str,
+    build_volume_mm: list[int],
+    *,
+    toolheads: int = 1,
+    ams_supported: bool = False,
+    slicer_formats: list[str] | None = None,
+    notes: str = "",
+    ftps_port: int | None = None,
+    upload_port: int | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": pid,
+        "brand": brand,
+        "model": model,
+        "driver": driver,
+        "default_port": int(default_port),
+        "camera_template": camera_template,
+        "build_volume_mm": list(build_volume_mm),
+        "toolheads": int(toolheads),
+        "ams_supported": bool(ams_supported),
+        "slicer_formats": list(slicer_formats or [".gcode"]),
+        "notes": notes,
+    }
+    if ftps_port is not None:
+        entry["ftps_port"] = int(ftps_port)
+    if upload_port is not None:
+        entry["upload_port"] = int(upload_port)
+    return entry
+
+
+_PRESET_LIST: list[dict[str, Any]] = [
+    # --- Snapmaker ---
+    _preset(
+        "snapmaker-u1",
+        "Snapmaker",
+        "Snapmaker U1 (4-Toolhead)",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [270, 270, 270],
+        toolheads=4,
+        ams_supported=False,
+        slicer_formats=[".gcode", ".gcode.3mf", ".3mf"],
+        notes="4-toolhead SnapSwap CoreXY in LAN Klipper/Moonraker mode; native OrcaSlicer & Snapmaker Orca support.",
+    ),
+    _preset(
+        "snapmaker-j1",
+        "Snapmaker",
+        "Snapmaker J1 / J1s IDEX",
+        "snapmaker_v1",
+        8080,
+        "",
+        [300, 200, 200],
+        toolheads=2,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="IDEX dual-extruder; uses Snapmaker v1 LAN token handshake on port 8080.",
+    ),
+    _preset(
+        "snapmaker-artisan",
+        "Snapmaker",
+        "Snapmaker Artisan / 2.0 (A350/A250/A150)",
+        "snapmaker_v1",
+        8080,
+        "",
+        [400, 400, 400],
+        toolheads=2,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Snapmaker Artisan & 2.0 series; approve pairing token on touchscreen on first connect.",
+    ),
+    # --- Prusa ---
+    _preset(
+        "prusa-core-one",
+        "Prusa",
+        "Prusa CORE One",
+        "prusalink",
+        80,
+        "http://{host}/api/v1/cameras/snap",
+        [250, 220, 270],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".bgcode", ".gcode"],
+        notes="Enclosed CoreXY with PrusaLink v1 REST API; configure X-Api-Key from printer Network settings.",
+    ),
+    _preset(
+        "prusa-mk4s",
+        "Prusa",
+        "Prusa MK4 / MK4S",
+        "prusalink",
+        80,
+        "http://{host}/api/v1/cameras/snap",
+        [250, 210, 220],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".bgcode", ".gcode"],
+        notes="xBuddy PrusaLink v1; supports MMU3 and compressed binary .bgcode.",
+    ),
+    _preset(
+        "prusa-xl",
+        "Prusa",
+        "Prusa XL (1-5 Toolhead)",
+        "prusalink",
+        80,
+        "http://{host}/api/v1/cameras/snap",
+        [360, 360, 360],
+        toolheads=5,
+        ams_supported=False,
+        slicer_formats=[".bgcode", ".gcode"],
+        notes="Multi-toolhead toolchanger; PrusaLink v1 REST API with X-Api-Key.",
+    ),
+    _preset(
+        "prusa-mini",
+        "Prusa",
+        "Prusa MINI+",
+        "prusalink",
+        80,
+        "http://{host}/api/v1/cameras/snap",
+        [180, 180, 180],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".bgcode", ".gcode"],
+        notes="Compact Buddy board printer with native PrusaLink v1.",
+    ),
+    _preset(
+        "prusa-mk35",
+        "Prusa",
+        "Prusa MK3.5 / MK3.9",
+        "prusalink",
+        80,
+        "http://{host}/api/v1/cameras/snap",
+        [250, 210, 210],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".bgcode", ".gcode"],
+        notes="32-bit xBuddy upgrade running PrusaLink v1; MMU3 compatible.",
+    ),
+    _preset(
+        "prusa-mk3s",
+        "Prusa",
+        "Prusa MK3S+",
+        "octoprint",
+        5000,
+        "http://{host}/webcam/?action=snapshot",
+        [250, 210, 210],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode"],
+        notes="8-bit Einsy RAMBo via OctoPrint USB host (or PrusaLink Pi Zero).",
+    ),
+    # --- Bambu Lab (LAN-Only / Developer Mode) ---
+    _preset(
+        "bambu-x1c",
+        "Bambu Lab",
+        "Bambu Lab X1 Carbon / X1E",
+        "bambu_lan",
+        8883,
+        "rtsps://bblp:{access_code}@{host}:322/streaming/live/1",
+        [256, 256, 256],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode.3mf", ".3mf", ".gcode"],
+        notes="Enable LAN Only + Developer Mode; enter Serial & Access Code. MQTTS :8883 + FTPS :990; RTSPS via go2rtc.",
+        ftps_port=990,
+    ),
+    _preset(
+        "bambu-p1s",
+        "Bambu Lab",
+        "Bambu Lab P1S / P1P",
+        "bambu_lan",
+        8883,
+        "rtsps://bblp:{access_code}@{host}:322/streaming/live/1",
+        [256, 256, 256],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode.3mf", ".3mf", ".gcode"],
+        notes="LAN Only + Developer Mode (MQTTS :8883 + Implicit FTPS :990); supports AMS & AMS 2 Pro.",
+        ftps_port=990,
+    ),
+    _preset(
+        "bambu-a1",
+        "Bambu Lab",
+        "Bambu Lab A1",
+        "bambu_lan",
+        8883,
+        "rtsps://bblp:{access_code}@{host}:322/streaming/live/1",
+        [256, 256, 256],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode.3mf", ".3mf", ".gcode"],
+        notes="LAN Only + Developer Mode (MQTTS :8883 + Implicit FTPS :990); supports AMS lite.",
+        ftps_port=990,
+    ),
+    _preset(
+        "bambu-a1-mini",
+        "Bambu Lab",
+        "Bambu Lab A1 mini",
+        "bambu_lan",
+        8883,
+        "rtsps://bblp:{access_code}@{host}:322/streaming/live/1",
+        [180, 180, 180],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode.3mf", ".3mf", ".gcode"],
+        notes="Compact bed-slinger in LAN Only + Developer Mode (MQTTS :8883 + Implicit FTPS :990).",
+        ftps_port=990,
+    ),
+    _preset(
+        "bambu-h2d",
+        "Bambu Lab",
+        "Bambu Lab H2D Dual-Nozzle",
+        "bambu_lan",
+        8883,
+        "rtsps://bblp:{access_code}@{host}:322/streaming/live/1",
+        [350, 320, 325],
+        toolheads=2,
+        ams_supported=True,
+        slicer_formats=[".gcode.3mf", ".3mf", ".gcode"],
+        notes="Dual-nozzle flagship in LAN Only + Developer Mode (MQTTS :8883 + Implicit FTPS :990, AMS 2 Pro/HT).",
+        ftps_port=990,
+    ),
+    # --- Elegoo ---
+    _preset(
+        "elegoo-centauri-carbon",
+        "Elegoo",
+        "Elegoo Centauri Carbon",
+        "elegoo_sdcp",
+        3030,
+        "http://{host}:3031/video",
+        [256, 256, 256],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Chitu SDCP v3 WebSocket (:3030/websocket) + 1 MiB chunked HTTP upload (:3030/uploadFile/upload).",
+    ),
+    _preset(
+        "elegoo-neptune-4",
+        "Elegoo",
+        "Elegoo Neptune 4 / 4 Pro / 4 Plus / 4 Max",
+        "moonraker",
+        7125,
+        "http://{host}:8080/?action=snapshot",
+        [225, 225, 265],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Factory Klipper/Moonraker on port 7125; stock webcam snapshot on port 8080.",
+    ),
+    _preset(
+        "elegoo-orangestorm-giga",
+        "Elegoo",
+        "Elegoo OrangeStorm Giga",
+        "moonraker",
+        7125,
+        "http://{host}:8080/?action=snapshot",
+        [800, 800, 1000],
+        toolheads=4,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Large-format industrial Klipper/Moonraker; up to 4 parallel printheads.",
+    ),
+    _preset(
+        "elegoo-neptune-3",
+        "Elegoo",
+        "Elegoo Neptune 3 / 3 Pro / 3 Plus / 3 Max",
+        "octoprint",
+        5000,
+        "http://{host}/webcam/?action=snapshot",
+        [225, 225, 280],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Marlin firmware managed via OctoPrint USB host.",
+    ),
+    # --- Sovol ---
+    _preset(
+        "sovol-sv08",
+        "Sovol",
+        "Sovol SV08 / SV08 Max",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [350, 350, 345],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Open-source Voron 2.4-inspired CoreXY running native Klipper/Moonraker.",
+    ),
+    _preset(
+        "sovol-sv06-ace",
+        "Sovol",
+        "Sovol SV06 ACE / Plus ACE",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [220, 220, 250],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="High-speed Klipper/Moonraker bed-slinger with integrated camera.",
+    ),
+    _preset(
+        "sovol-zero",
+        "Sovol",
+        "Sovol Zero",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [152, 152, 152],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Compact high-acceleration CoreXY with native Klipper/Moonraker.",
+    ),
+    _preset(
+        "sovol-sv07",
+        "Sovol",
+        "Sovol SV07 / SV07 Plus",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [220, 220, 250],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Klipper/Moonraker touchscreen bed-slinger.",
+    ),
+    _preset(
+        "sovol-sv06",
+        "Sovol",
+        "Sovol SV06 / SV06 Plus",
+        "octoprint",
+        5000,
+        "http://{host}/webcam/?action=snapshot",
+        [220, 220, 250],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Marlin firmware via OctoPrint (switch driver to moonraker if running Klipper).",
+    ),
+    # --- Creality ---
+    _preset(
+        "creality-k2-plus",
+        "Creality",
+        "Creality K2 Plus / Hi CFS",
+        "moonraker",
+        7125,
+        "http://{host}:8080/?action=snapshot",
+        [350, 350, 350],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode", ".gcode.3mf"],
+        notes="Fluidd/Moonraker on :7125 (or :4408); supports Creality Filament System (CFS).",
+    ),
+    _preset(
+        "creality-k1",
+        "Creality",
+        "Creality K1 / K1C / K1 Max",
+        "moonraker",
+        7125,
+        "http://{host}:8080/?action=snapshot",
+        [220, 220, 250],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Klipper/Moonraker (enable via Creality Helper Script); built-in camera snapshot on :8080.",
+    ),
+    _preset(
+        "creality-ender3-v3",
+        "Creality",
+        "Creality Ender-3 V3 / V3 KE / V3 Plus",
+        "moonraker",
+        7125,
+        "http://{host}:8080/?action=snapshot",
+        [220, 220, 250],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Creality OS Klipper/Moonraker on port 7125 (root/Helper Script or Nebula Pad).",
+    ),
+    _preset(
+        "creality-ender3-marlin",
+        "Creality",
+        "Creality Ender-3 / V2 / S1 / V3 SE",
+        "octoprint",
+        5000,
+        "http://{host}/webcam/?action=snapshot",
+        [220, 220, 250],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Classic Marlin printer bridged over USB via OctoPrint.",
+    ),
+    # --- Voron / RatRig / Custom Klipper ---
+    _preset(
+        "voron-klipper",
+        "Voron",
+        "Voron 2.4 / Trident / V0.2 / VzBot",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [350, 350, 350],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode"],
+        notes="Mainsail/Fluidd Moonraker native; supports ERCF, BoxTurtle, and StealthChanger.",
+    ),
+    _preset(
+        "ratrig-vcore4",
+        "RatRig",
+        "RatRig V-Core 4 / IDEX",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [400, 400, 400],
+        toolheads=2,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="RatOS Klipper/Moonraker CoreXY / Hybrid IDEX.",
+    ),
+    # --- QIDI Tech ---
+    _preset(
+        "qidi-plus4",
+        "QIDI Tech",
+        "QIDI Plus4 / Q1 Pro / X-Max 3 / X-Plus 3",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [305, 305, 280],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode"],
+        notes="Heated-chamber Klipper/Moonraker (port 7125 or 10088); QIDI Box multi-material ready.",
+    ),
+    # --- FlashForge ---
+    _preset(
+        "flashforge-ad5m",
+        "FlashForge",
+        "FlashForge Adventurer 5M / 5M Pro / AD5X",
+        "flashforge",
+        8899,
+        "http://{host}:8080/?action=snapshot",
+        [220, 220, 220],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode"],
+        notes="Stock TCP :8899 + HTTP :8898 upload; Klipper-Mod users can switch driver to moonraker.",
+        upload_port=8898,
+    ),
+    # --- Anycubic ---
+    _preset(
+        "anycubic-kobra-3",
+        "Anycubic",
+        "Anycubic Kobra 3 / Kobra S1 ACE Pro",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [250, 250, 260],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode", ".gcode.3mf"],
+        notes="Uses Rinkhals Moonraker (:7125) for full LAN control or OctoPrint; supports ACE Pro.",
+    ),
+    # --- FLSUN & Artillery ---
+    _preset(
+        "flsun-t1",
+        "FLSUN",
+        "FLSUN T1 Pro / S1 / V400 Delta",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [260, 260, 330],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="High-speed Klipper/Moonraker delta printer.",
+    ),
+    _preset(
+        "artillery-sidewinder-x4",
+        "Artillery",
+        "Artillery Sidewinder X4 Pro / Plus",
+        "moonraker",
+        7125,
+        "http://{host}:8080/?action=snapshot",
+        [300, 300, 400],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Stock Klipper/Moonraker on port 7125.",
+    ),
+    # --- Duet3D / RepRapFirmware ---
+    _preset(
+        "duet-rrf",
+        "Duet3D",
+        "Duet 2/3 / RepRapFirmware",
+        "duet_rrf",
+        80,
+        "http://{host}/webcam/?action=snapshot",
+        [300, 300, 300],
+        toolheads=2,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="RepRapFirmware HTTP API (rr_model / rr_gcode / rr_upload) on port 80.",
+    ),
+    # --- Generic Drivers ---
+    _preset(
+        "generic-moonraker",
+        "Generic",
+        "Generic Klipper / Moonraker",
+        "moonraker",
+        7125,
+        "http://{host}/webcam/?action=snapshot",
+        [250, 250, 250],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Any Klipper printer exposing Moonraker HTTP API (MainsailOS / FluiddPi).",
+    ),
+    _preset(
+        "generic-octoprint",
+        "Generic",
+        "Generic OctoPrint (Marlin / Repetier)",
+        "octoprint",
+        5000,
+        "http://{host}/webcam/?action=snapshot",
+        [220, 220, 250],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Any printer managed by OctoPrint with X-Api-Key.",
+    ),
+    _preset(
+        "generic-prusalink",
+        "Generic",
+        "Generic PrusaLink v1",
+        "prusalink",
+        80,
+        "http://{host}/api/v1/cameras/snap",
+        [250, 210, 220],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".bgcode", ".gcode"],
+        notes="Any Prusa Buddy/xBuddy or PrusaLink host speaking API v1.",
+    ),
+    _preset(
+        "generic-sdcp",
+        "Generic",
+        "Generic Chitu SDCP v3 Printer",
+        "elegoo_sdcp",
+        3030,
+        "http://{host}:3031/video",
+        [256, 256, 256],
+        toolheads=1,
+        ams_supported=False,
+        slicer_formats=[".gcode"],
+        notes="Any printer running Chitu SDCP v3 WebSocket (:3030/websocket) + chunked upload.",
+    ),
+    _preset(
+        "generic-bambu-lan",
+        "Generic",
+        "Generic Bambu Lab LAN-Only",
+        "bambu_lan",
+        8883,
+        "rtsps://bblp:{access_code}@{host}:322/streaming/live/1",
+        [256, 256, 256],
+        toolheads=1,
+        ams_supported=True,
+        slicer_formats=[".gcode.3mf", ".3mf", ".gcode"],
+        notes="Any Bambu Lab printer in LAN-Only Developer Mode (MQTTS :8883 + Implicit FTPS :990).",
+        ftps_port=990,
+    ),
+]
+
+PRINTER_PRESETS: dict[str, dict[str, Any]] = {p["id"]: p for p in _PRESET_LIST}
+
+
+# ---------------------------------------------------------------------------
+# Stdlib Protocol Engine 1: MQTT 3.1.1 + Bambu Lab Payloads + Implicit FTPS
+# ---------------------------------------------------------------------------
+
+
+def mqtt_encode_remaining_length(length: int) -> bytes:
+    if length < 0 or length > 268435455:
+        raise ValueError(f"Invalid MQTT remaining length: {length}")
+    out = bytearray()
+    val = int(length)
+    while True:
+        encoded = val % 128
+        val //= 128
+        if val > 0:
+            encoded |= 0x80
+        out.append(encoded)
+        if val == 0:
+            break
+    return bytes(out)
+
+
+def mqtt_decode_remaining_length(buf: bytes, offset: int = 0) -> tuple[int, int]:
+    """Decode MQTT variable-byte remaining length. Returns `(value, bytes_consumed)` or `(-1, 0)` if incomplete."""
+    multiplier = 1
+    value = 0
+    consumed = 0
+    while True:
+        if offset + consumed >= len(buf):
+            return -1, 0
+        encoded = buf[offset + consumed]
+        consumed += 1
+        value += (encoded & 0x7F) * multiplier
+        if (encoded & 0x80) == 0:
+            return value, consumed
+        multiplier *= 128
+        if consumed >= 4:
+            raise ValueError("Malformed MQTT remaining length")
+
+
+def _mqtt_str(text: str) -> bytes:
+    b = str(text).encode("utf-8")
+    return struct.pack("!H", len(b)) + b
+
+
+def mqtt_encode_connect(
+    client_id: str,
+    username: str = "bblp",
+    password: str = "",
+    keepalive: int = 30,
+) -> bytes:
+    """Encode an MQTT 3.1.1 CONNECT packet."""
+    flags = 0x02  # Clean Session
+    payload = bytearray(_mqtt_str(client_id))
+    if username:
+        flags |= 0x80
+        payload.extend(_mqtt_str(username))
+    if password:
+        flags |= 0x40
+        payload.extend(_mqtt_str(password))
+    var_hdr = b"\x00\x04MQTT\x04" + bytes([flags]) + struct.pack("!H", max(5, min(65535, int(keepalive))))
+    body = var_hdr + bytes(payload)
+    return b"\x10" + mqtt_encode_remaining_length(len(body)) + body
+
+
+def mqtt_encode_subscribe(packet_id: int, topic: str, qos: int = 0) -> bytes:
+    """Encode an MQTT 3.1.1 SUBSCRIBE packet."""
+    body = struct.pack("!H", int(packet_id) & 0xFFFF) + _mqtt_str(topic) + bytes([int(qos) & 0x03])
+    return b"\x82" + mqtt_encode_remaining_length(len(body)) + body
+
+
+def mqtt_encode_publish(
+    topic: str,
+    payload: bytes | str,
+    *,
+    qos: int = 0,
+    retain: bool = False,
+    packet_id: int = 1,
+) -> bytes:
+    """Encode an MQTT 3.1.1 PUBLISH packet."""
+    data = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+    hdr_byte = 0x30 | ((int(qos) & 0x03) << 1) | (0x01 if retain else 0x00)
+    var_hdr = _mqtt_str(topic)
+    if qos > 0:
+        var_hdr += struct.pack("!H", int(packet_id) & 0xFFFF)
+    body = var_hdr + data
+    return bytes([hdr_byte]) + mqtt_encode_remaining_length(len(body)) + body
+
+
+def mqtt_encode_disconnect() -> bytes:
+    return b"\xe0\x00"
+
+
+def mqtt_decode_packets(buf: bytes) -> tuple[list[dict[str, Any]], bytes]:
+    """Decode zero or more MQTT 3.1.1 packets from `buf`. Returns `(packets, leftover_bytes)`."""
+    packets: list[dict[str, Any]] = []
+    pos = 0
+    total = len(buf)
+    while pos + 2 <= total:
+        first = buf[pos]
+        ptype = (first >> 4) & 0x0F
+        flags = first & 0x0F
+        rem_len, rem_bytes = mqtt_decode_remaining_length(buf, pos + 1)
+        if rem_len < 0:
+            break
+        pkt_end = pos + 1 + rem_bytes + rem_len
+        if pkt_end > total:
+            break
+        body = buf[pos + 1 + rem_bytes : pkt_end]
+        pos = pkt_end
+
+        if ptype == 2 and len(body) >= 2:  # CONNACK
+            packets.append({"type": "CONNACK", "session_present": bool(body[0] & 0x01), "return_code": body[1]})
+        elif ptype == 3 and len(body) >= 2:  # PUBLISH
+            tlen = struct.unpack("!H", body[:2])[0]
+            if 2 + tlen <= len(body):
+                topic = body[2 : 2 + tlen].decode("utf-8", errors="replace")
+                idx = 2 + tlen
+                qos = (flags >> 1) & 0x03
+                pkt_id = None
+                if qos > 0 and idx + 2 <= len(body):
+                    pkt_id = struct.unpack("!H", body[idx : idx + 2])[0]
+                    idx += 2
+                packets.append(
+                    {
+                        "type": "PUBLISH",
+                        "topic": topic,
+                        "qos": qos,
+                        "packet_id": pkt_id,
+                        "payload": body[idx:],
+                    }
+                )
+        elif ptype == 4 and len(body) >= 2:  # PUBACK
+            packets.append({"type": "PUBACK", "packet_id": struct.unpack("!H", body[:2])[0]})
+        elif ptype == 9 and len(body) >= 3:  # SUBACK
+            packets.append({"type": "SUBACK", "packet_id": struct.unpack("!H", body[:2])[0], "rc": body[2]})
+        elif ptype == 13:  # PINGRESP
+            packets.append({"type": "PINGRESP"})
+        else:
+            packets.append({"type": f"PKT_{ptype}", "flags": flags, "payload": body})
+
+    return packets, buf[pos:]
+
+
+def bambu_build_mqtt_command(
+    action: str,
+    params: dict[str, Any] | None = None,
+    serial: str = "",
+    *,
+    sequence_id: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build exact Bambu Lab LAN-Only MQTT topic & JSON payload."""
+    act = str(action or "").strip().lower()
+    p = params or {}
+    seq = str(sequence_id if sequence_id is not None else int(time.time() * 1000) % 100000)
+    topic = f"device/{serial}/request" if serial else "device/unknown/request"
+
+    if act == "pushall":
+        return topic, {"pushing": {"sequence_id": seq, "command": "pushall", "version": 1, "push_target": 1}}
+    if act == "pause":
+        return topic, {"print": {"sequence_id": seq, "command": "pause", "param": ""}}
+    if act == "resume":
+        return topic, {"print": {"sequence_id": seq, "command": "resume", "param": ""}}
+    if act in {"cancel", "stop"}:
+        return topic, {"print": {"sequence_id": seq, "command": "stop", "param": ""}}
+    if act == "estop":
+        return topic, {"print": {"sequence_id": seq, "command": "gcode_line", "param": "M112\n"}}
+    if act == "home":
+        return topic, {"print": {"sequence_id": seq, "command": "gcode_line", "param": "G28\n"}}
+    if act == "preheat":
+        lines: list[str] = []
+        if p.get("nozzle") is not None:
+            nozzle = _validate_temp(p["nozzle"], name="nozzle", max_c=350.0)
+            lines.append(f"M104 S{nozzle}")
+        if p.get("bed") is not None:
+            bed = _validate_temp(p["bed"], name="bed", max_c=140.0)
+            lines.append(f"M140 S{bed}")
+        if not lines:
+            lines = ["M104 S200", "M140 S60"]
+        return topic, {"print": {"sequence_id": seq, "command": "gcode_line", "param": "\n".join(lines) + "\n"}}
+    if act == "gcode":
+        line = validate_gcode_line(str(p.get("gcode") or p.get("line") or ""))
+        return topic, {"print": {"sequence_id": seq, "command": "gcode_line", "param": line + "\n"}}
+    if act in {"project_file", "start_print"}:
+        filename = validate_upload_filename(str(p.get("filename") or ""))
+        plate = int(p.get("plate") or 1)
+        if filename.lower().endswith(".3mf"):
+            return topic, {
+                "print": {
+                    "sequence_id": seq,
+                    "command": "project_file",
+                    "param": f"Metadata/plate_{plate}.gcode",
+                    "subtask_name": filename,
+                    "url": f"ftp:///{filename}",
+                    "file": filename,
+                    "bed_type": str(p.get("bed_type") or "auto"),
+                    "timelapse": bool(p.get("timelapse", False)),
+                    "bed_leveling": bool(p.get("bed_leveling", True)),
+                    "flow_cali": bool(p.get("flow_cali", False)),
+                    "vibration_cali": bool(p.get("vibration_cali", False)),
+                    "layer_inspect": False,
+                    "use_ams": bool(p.get("use_ams", False)),
+                }
+            }
+        return topic, {
+            "print": {
+                "sequence_id": seq,
+                "command": "gcode_file",
+                "param": f"/cache/{filename}",
+                "subtask_name": filename,
+            }
+        }
+    raise ValueError(f"Unsupported Bambu Lab action '{act}'")
+
+
+def bambu_parse_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a Bambu Lab MQTTS `device/<serial>/report` JSON packet into hub telemetry."""
+    pr = report.get("print") if isinstance(report.get("print"), dict) else report
+    raw_state = str(pr.get("gcode_state") or "IDLE").strip().upper()
+    state_map = {
+        "RUNNING": "printing",
+        "PREPARE": "printing",
+        "PAUSE": "paused",
+        "FINISH": "complete",
+        "FAILED": "failed",
+        "IDLE": "idle",
+        "OFFLINE": "offline",
+    }
+    state = state_map.get(raw_state, "idle")
+    nozzle = _safe_float(pr.get("nozzle_temper"))
+    nozzle_t = _safe_float(pr.get("nozzle_target_temper"))
+    bed = _safe_float(pr.get("bed_temper"))
+    bed_t = _safe_float(pr.get("bed_target_temper"))
+    chamber = _safe_float(pr.get("chamber_temper"))
+
+    toolheads: list[dict[str, Any]] = []
+    if nozzle is not None or nozzle_t is not None:
+        toolheads.append({"id": "T0", "temp": nozzle, "target": nozzle_t})
+    # H2D dual-extruder fields if present
+    ext_info = pr.get("device", {}).get("extruder", {}).get("info") if isinstance(pr.get("device"), dict) else None
+    if isinstance(ext_info, list):
+        toolheads = []
+        for idx, item in enumerate(ext_info[:4]):
+            if isinstance(item, dict):
+                toolheads.append(
+                    {
+                        "id": f"T{idx}",
+                        "temp": _safe_float(item.get("temp")),
+                        "target": _safe_float(item.get("target")),
+                    }
+                )
+
+    ams_slots: list[dict[str, Any]] = []
+    ams_root = pr.get("ams")
+    if isinstance(ams_root, dict) and isinstance(ams_root.get("ams"), list):
+        for unit in ams_root["ams"]:
+            if not isinstance(unit, dict):
+                continue
+            uid = str(unit.get("id", "0"))
+            for tray in unit.get("tray") or []:
+                if isinstance(tray, dict) and tray.get("tray_type"):
+                    ams_slots.append(
+                        {
+                            "slot": f"AMS{uid}-{tray.get('id', '?')}",
+                            "material": str(tray.get("tray_type", "")).upper()[:24],
+                            "color": str(tray.get("tray_color", ""))[:12],
+                            "remain_pct": _safe_int(tray.get("remain")),
+                        }
+                    )
+
+    rem_min = _safe_float(pr.get("mc_remaining_time"))
+    return {
+        "online": True,
+        "state": state,
+        "nozzle_temp": nozzle,
+        "nozzle_target": nozzle_t,
+        "bed_temp": bed,
+        "bed_target": bed_t,
+        "chamber_temp": chamber,
+        "toolheads": toolheads,
+        "progress_pct": _safe_float(pr.get("mc_percent"), 0.0),
+        "filename": str(pr.get("subtask_name") or pr.get("gcode_file") or "")[:180],
+        "layer": _safe_int(pr.get("layer_num")),
+        "total_layers": _safe_int(pr.get("total_layer_num")),
+        "time_remaining_sec": int(rem_min * 60) if rem_min is not None and rem_min >= 0 else None,
+        "ams_slots": ams_slots,
+        "updated_at": int(time.time()),
+        "error": "",
+    }
+
+
+class _ImplicitFTPTLS(ftplib.FTP_TLS):
+    """Implicit FTPS (port 990) client with TLS session reuse for Bambu Lab LAN uploads."""
+
+    def __init__(self, *, tls_insecure: bool = True, timeout: float = 15.0) -> None:
+        ctx = ssl.create_default_context()
+        if tls_insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        super().__init__(context=ctx, timeout=timeout)
+
+    def connect(self, host: str = "", port: int = 990, timeout: float = -999, source_address: Any = None) -> str:  # type: ignore[override]
+        if host:
+            self.host = host
+        if port > 0:
+            self.port = port
+        if timeout != -999:
+            self.timeout = timeout
+        if source_address is not None:
+            self.source_address = source_address
+        raw_sock = socket.create_connection((self.host, self.port), self.timeout, source_address=self.source_address)
+        self.af = raw_sock.family
+        self.sock = self.context.wrap_socket(raw_sock, server_hostname=self.host)
+        self.file = self.sock.makefile("r", encoding=self.encoding)
+        self.welcome = self.getresp()
+        return self.welcome
+
+    def ntransfercmd(self, cmd: str, rest: Any = None) -> tuple[Any, Any]:
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            sess = getattr(self.sock, "session", None)
+            conn = self.context.wrap_socket(conn, server_hostname=self.host, session=sess)
+        return conn, size
+
+
+def _bambu_mqtt_exchange_live(
+    host: str,
+    port: int,
+    serial: str,
+    access_code: str,
+    *,
+    publish_topic: str,
+    publish_payload: dict[str, Any],
+    expect_report: bool = False,
+    tls_insecure: bool = True,
+    timeout: float = 6.0,
+) -> dict[str, Any]:
+    """Minimal stdlib MQTTS 3.1.1 exchange against Bambu Lab LAN broker (:8883)."""
+    ctx = ssl.create_default_context()
+    if tls_insecure:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+    raw_sock = socket.create_connection((host, port), timeout=timeout)
+    sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+    sock.settimeout(timeout)
+    try:
+        cid = f"phonecluster-{secrets.token_hex(4)}"
+        sock.sendall(mqtt_encode_connect(cid, username="bblp", password=access_code, keepalive=30))
+        buf = b""
+        deadline = time.monotonic() + timeout
+
+        def _read_more() -> list[dict[str, Any]]:
+            nonlocal buf
+            chunk = sock.recv(16384)
+            if not chunk:
+                raise OSError("MQTT broker closed connection")
+            buf += chunk
+            pkts, buf = mqtt_decode_packets(buf)
+            return pkts
+
+        # Wait for CONNACK
+        connack_ok = False
+        while time.monotonic() < deadline and not connack_ok:
+            for pkt in _read_more():
+                if pkt.get("type") == "CONNACK":
+                    rc = int(pkt.get("return_code", 255))
+                    if rc != 0:
+                        raise OSError(f"Bambu MQTT CONNACK rejected (code={rc})")
+                    connack_ok = True
+                    break
+        if not connack_ok:
+            raise OSError("Timed out waiting for Bambu MQTT CONNACK")
+
+        report_topic = f"device/{serial}/report"
+        if expect_report:
+            sock.sendall(mqtt_encode_subscribe(1, report_topic, qos=0))
+            sub_ok = False
+            while time.monotonic() < deadline and not sub_ok:
+                for pkt in _read_more():
+                    if pkt.get("type") == "SUBACK":
+                        sub_ok = True
+                        break
+
+        sock.sendall(mqtt_encode_publish(publish_topic, json.dumps(publish_payload), qos=0))
+
+        if not expect_report:
+            try:
+                sock.sendall(mqtt_encode_disconnect())
+            except OSError:
+                pass
+            return {"ok": True}
+
+        while time.monotonic() < deadline:
+            for pkt in _read_more():
+                if pkt.get("type") == "PUBLISH" and pkt.get("topic") == report_topic:
+                    raw_p = pkt.get("payload", b"")
+                    try:
+                        parsed = json.loads(raw_p.decode("utf-8", errors="replace"))
+                        if isinstance(parsed, dict) and ("print" in parsed or "gcode_state" in parsed):
+                            try:
+                                sock.sendall(mqtt_encode_disconnect())
+                            except OSError:
+                                pass
+                            return parsed
+                    except ValueError:
+                        continue
+        raise OSError("Timed out waiting for Bambu status report")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Stdlib Protocol Engine 2: RFC 6455 WebSocket + Elegoo SDCP v3
+# ---------------------------------------------------------------------------
+
+
+def sdcp_build_command(
+    cmd: int,
+    data: dict[str, Any] | None = None,
+    mainboard_id: str = "",
+    *,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Build an Elegoo / Chitu SDCP v3 WebSocket JSON command envelope."""
+    req_id = request_id or uuid.uuid4().hex
+    return {
+        "Id": req_id,
+        "Data": {
+            "Cmd": int(cmd),
+            "Data": data if data is not None else {},
+            "RequestID": req_id,
+            "MainboardID": str(mainboard_id or ""),
+            "TimeStamp": int(time.time()),
+            "From": 1,
+        },
+    }
+
+
+def ws_encode_client_frame(
+    payload: bytes | str,
+    *,
+    opcode: int = 0x1,
+    mask_key: bytes | None = None,
+) -> bytes:
+    """Encode an RFC 6455 masked client WebSocket frame."""
+    data = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+    key = mask_key if (mask_key is not None and len(mask_key) == 4) else os.urandom(4)
+    length = len(data)
+    hdr = bytearray([0x80 | (opcode & 0x0F)])
+    if length < 126:
+        hdr.append(0x80 | length)
+    elif length < 65536:
+        hdr.append(0x80 | 126)
+        hdr.extend(struct.pack("!H", length))
+    else:
+        hdr.append(0x80 | 127)
+        hdr.extend(struct.pack("!Q", length))
+    hdr.extend(key)
+    masked = bytes(b ^ key[i & 3] for i, b in enumerate(data))
+    return bytes(hdr) + masked
+
+
+def ws_decode_frame(buf: bytes) -> tuple[dict[str, Any] | None, bytes]:
+    """Decode one RFC 6455 WebSocket frame from `buf`. Returns `(frame_or_None, remaining_bytes)`."""
+    if len(buf) < 2:
+        return None, buf
+    b0, b1 = buf[0], buf[1]
+    fin = bool(b0 & 0x80)
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    length = b1 & 0x7F
+    idx = 2
+    if length == 126:
+        if len(buf) < 4:
+            return None, buf
+        length = struct.unpack("!H", buf[2:4])[0]
+        idx = 4
+    elif length == 127:
+        if len(buf) < 10:
+            return None, buf
+        length = struct.unpack("!Q", buf[2:10])[0]
+        idx = 10
+    if length > MAX_RESP_BYTES:
+        raise ValueError("WebSocket frame exceeds maximum allowed size")
+    mask_key = b""
+    if masked:
+        if len(buf) < idx + 4:
+            return None, buf
+        mask_key = buf[idx : idx + 4]
+        idx += 4
+    if len(buf) < idx + length:
+        return None, buf
+    payload = buf[idx : idx + length]
+    if masked:
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return {"fin": fin, "opcode": opcode, "payload": payload}, buf[idx + length :]
+
+
+def ws_send_recv(
+    host: str,
+    port: int,
+    path: str,
+    message: str,
+    *,
+    timeout: float = 5.0,
+) -> str:
+    """Pure-stdlib RFC 6455 WebSocket client: handshake, send 1 masked text frame, read 1 text response."""
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    expected_accept = base64.b64encode(hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+    clean_path = path if path.startswith("/") else "/" + path
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    sock.settimeout(timeout)
+    try:
+        req = (
+            f"GET {clean_path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+
+        buf = b""
+        deadline = time.monotonic() + timeout
+        while b"\r\n\r\n" not in buf:
+            if time.monotonic() >= deadline:
+                raise OSError("WebSocket handshake timed out")
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("WebSocket peer closed during handshake")
+            buf += chunk
+            if len(buf) > 32768:
+                raise OSError("WebSocket handshake response too large")
+
+        hdr_raw, buf = buf.split(b"\r\n\r\n", 1)
+        hdr_lines = hdr_raw.decode("latin-1", errors="replace").splitlines()
+        if not hdr_lines or "101" not in hdr_lines[0]:
+            raise OSError(f"WebSocket upgrade rejected: {hdr_lines[0] if hdr_lines else 'empty'}")
+        hdr_map: dict[str, str] = {}
+        for hl in hdr_lines[1:]:
+            if ":" in hl:
+                hk, hv = hl.split(":", 1)
+                hdr_map[hk.strip().lower()] = hv.strip()
+        if hdr_map.get("sec-websocket-accept") != expected_accept:
+            raise OSError("Invalid Sec-WebSocket-Accept from WebSocket server")
+
+        sock.sendall(ws_encode_client_frame(message, opcode=0x1))
+
+        while time.monotonic() < deadline:
+            frame, buf = ws_decode_frame(buf)
+            if frame is None:
+                chunk = sock.recv(16384)
+                if not chunk:
+                    raise OSError("WebSocket closed before response")
+                buf += chunk
+                continue
+            op = int(frame["opcode"])
+            if op == 0x9:  # PING -> reply PONG
+                sock.sendall(ws_encode_client_frame(frame["payload"], opcode=0xA))
+                continue
+            if op == 0x8:  # CLOSE
+                raise OSError("WebSocket peer sent CLOSE frame")
+            if op in (0x1, 0x2):
+                try:
+                    sock.sendall(ws_encode_client_frame(b"", opcode=0x8))
+                except OSError:
+                    pass
+                return frame["payload"].decode("utf-8", errors="replace")
+        raise OSError("Timed out waiting for WebSocket text frame")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def sdcp_parse_status(msg: dict[str, Any]) -> dict[str, Any]:
+    """Parse an Elegoo SDCP v3 status response into normalized hub telemetry."""
+    status = msg.get("Status") if isinstance(msg.get("Status"), dict) else {}
+    if not status and isinstance(msg.get("Data"), dict):
+        data_obj = msg["Data"]
+        if isinstance(data_obj.get("Status"), dict):
+            status = data_obj["Status"]
+        elif isinstance(data_obj.get("Data"), dict) and isinstance(data_obj["Data"].get("Status"), dict):
+            status = data_obj["Data"]["Status"]
+
+    pinfo = status.get("PrintInfo") if isinstance(status.get("PrintInfo"), dict) else {}
+    cur_list = status.get("CurrentStatus")
+    cur_code = cur_list[0] if isinstance(cur_list, list) and cur_list else _safe_int(cur_list, 0)
+    p_status = _safe_int(pinfo.get("Status"), 0)
+
+    # SDCP v3 PrintInfo.Status: 13=printing, 6=paused, 9=complete, 0=idle; CurrentStatus: 1=printing
+    if p_status in {6, 5}:
+        state = "paused"
+    elif p_status in {13, 1, 2, 3, 4} or cur_code == 1:
+        state = "printing"
+    elif p_status == 9:
+        state = "complete"
+    elif p_status in {7, 8, 10}:
+        state = "failed"
+    else:
+        state = "idle"
+
+    nozzle = _safe_float(status.get("TempOfNozzle"))
+    nozzle_t = _safe_float(status.get("TempTargetNozzle"))
+    bed = _safe_float(status.get("TempOfHotbed"))
+    bed_t = _safe_float(status.get("TempTargetHotbed"))
+    chamber = _safe_float(status.get("TempOfBox"))
+    progress = _safe_float(pinfo.get("Progress"))
+    cur_layer = _safe_int(pinfo.get("CurrentLayer"))
+    tot_layer = _safe_int(pinfo.get("TotalLayer"))
+    if progress is None and cur_layer is not None and tot_layer and tot_layer > 0:
+        progress = round(min(100.0, (cur_layer / float(tot_layer)) * 100.0), 1)
+
+    cur_ticks = _safe_float(pinfo.get("CurrentTicks"))
+    tot_ticks = _safe_float(pinfo.get("TotalTicks"))
+    rem_sec = int(max(0.0, (tot_ticks - cur_ticks) / 1000.0)) if (cur_ticks is not None and tot_ticks is not None and tot_ticks >= cur_ticks) else None
+
+    return {
+        "online": True,
+        "state": state,
+        "nozzle_temp": nozzle,
+        "nozzle_target": nozzle_t,
+        "bed_temp": bed,
+        "bed_target": bed_t,
+        "chamber_temp": chamber,
+        "toolheads": [{"id": "T0", "temp": nozzle, "target": nozzle_t}] if nozzle is not None else [],
+        "progress_pct": progress if progress is not None else 0.0,
+        "filename": str(pinfo.get("Filename") or "")[:180],
+        "layer": cur_layer,
+        "total_layers": tot_layer,
+        "time_remaining_sec": rem_sec,
+        "updated_at": int(time.time()),
+        "error": "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stdlib Protocol Engine 3: FlashForge TCP :8899 Parsers
+# ---------------------------------------------------------------------------
+
+
+def flashforge_parse_temps(text: str) -> dict[str, float | None]:
+    m_t = re.search(r"T0?:(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", str(text or ""))
+    m_b = re.search(r"B:(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", str(text or ""))
+    return {
+        "nozzle_temp": float(m_t.group(1)) if m_t else None,
+        "nozzle_target": float(m_t.group(2)) if m_t else None,
+        "bed_temp": float(m_b.group(1)) if m_b else None,
+        "bed_target": float(m_b.group(2)) if m_b else None,
+    }
+
+
+def flashforge_parse_progress(text: str) -> float:
+    m = re.search(r"SD printing byte\s+(\d+)\s*/\s*(\d+)", str(text or ""), flags=re.IGNORECASE)
+    if m:
+        cur, tot = int(m.group(1)), int(m.group(2))
+        if tot > 0:
+            return round(min(100.0, (cur / float(tot)) * 100.0), 1)
+    return 0.0
+
+
+def flashforge_parse_status(text: str) -> tuple[str, str]:
+    s = str(text or "")
+    m_st = re.search(r"MachineStatus:\s*([A-Z0-9_]+)", s, flags=re.IGNORECASE)
+    raw_st = m_st.group(1).upper() if m_st else "READY"
+    if "BUILDING" in raw_st or "PRINTING" in raw_st:
+        state = "printing"
+    elif "PAUSED" in raw_st:
+        state = "paused"
+    elif "READY" in raw_st or "IDLE" in raw_st:
+        state = "idle"
+    else:
+        state = "idle"
+    m_fn = re.search(r"CurrentFile:\s*([^\r\n]+)", s, flags=re.IGNORECASE)
+    fname = m_fn.group(1).strip()[:180] if m_fn else ""
+    return state, fname
+
+
+def _tcp_command_session_live(host: str, port: int, commands: list[str], timeout: float = 5.0) -> list[str]:
+    sock = socket.create_connection((host, port), timeout=timeout)
+    sock.settimeout(timeout)
+    responses: list[str] = []
+    try:
+        for cmd in commands:
+            line = cmd if cmd.endswith("\n") else (cmd + "\r\n")
+            sock.sendall(line.encode("ascii", errors="ignore"))
+            buf = b""
+            deadline = time.monotonic() + min(timeout, 2.5)
+            while time.monotonic() < deadline:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if b"ok\r\n" in buf or b"ok\n" in buf:
+                    break
+            responses.append(buf.decode("utf-8", errors="replace"))
+        return responses
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Numeric Helpers
+# ---------------------------------------------------------------------------
+
+
+def _safe_float(val: Any, default: float | None = None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        return round(f, 2) if math.isfinite(f) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_int(val: Any, default: int | None = None) -> int | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
+
+
+def _printer_base_url(printer: dict[str, Any], default_port: int) -> str:
+    explicit = str(printer.get("url") or "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    host = str(printer.get("host") or "").strip()
+    port = int(printer.get("port") or default_port)
+    scheme = "https" if bool(printer.get("use_tls", False)) else "http"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _printer_host_port(printer: dict[str, Any], default_port: int) -> tuple[str, int]:
+    host = str(printer.get("host") or "").strip()
+    port = int(printer.get("port") or default_port)
+    if not host and printer.get("url"):
+        parsed = urllib.parse.urlsplit(str(printer["url"]))
+        host = str(parsed.hostname or "").strip()
+        if parsed.port:
+            port = int(parsed.port)
+    return host, port
+
+
+def _printer_secrets(printer: dict[str, Any]) -> tuple[str, ...]:
+    out: list[str] = []
+    for k in ("api_key", "access_code", "password", "token"):
+        v = str(printer.get(k) or "").strip()
+        if v and v != REDACTED_VALUE:
+            out.append(v)
+    return tuple(out)
+
+
+# ---------------------------------------------------------------------------
+# 8 Multi-Vendor Printer Drivers
+# ---------------------------------------------------------------------------
+
+
+class BaseDriver:
+    name: str = "base"
+    default_port: int = 80
+
+    def __init__(self, hub: PrintFarmHub) -> None:
+        self.hub = hub
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class MoonrakerDriver(BaseDriver):
+    """Klipper / Moonraker driver (Snapmaker U1, Voron, Sovol, Elegoo Neptune 4, Creality K1/K2, QIDI, Anycubic Rinkhals)."""
+
+    name = "moonraker"
+    default_port = 7125
+
+    def _headers(self, printer: dict[str, Any], content_type: str = "") -> dict[str, str]:
+        hdrs: dict[str, str] = {}
+        if content_type:
+            hdrs["Content-Type"] = content_type
+        key = str(printer.get("api_key") or "").strip()
+        if key:
+            hdrs["X-Api-Key"] = key
+        return hdrs
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        query = "print_stats&heater_bed&extruder&extruder1&extruder2&extruder3&display_status&virtual_sdcard&webhooks"
+        ok, code, txt = self.hub._http_call(
+            f"{base}/printer/objects/query?{query}",
+            method="GET",
+            headers=self._headers(printer),
+            timeout=5.0,
+        )
+        if not ok:
+            raise OSError(f"Moonraker poll failed (HTTP {code}): {txt[:140]}")
+        payload = json.loads(txt)
+        st = payload.get("result", {}).get("status", {}) if isinstance(payload, dict) else {}
+        ps = st.get("print_stats") if isinstance(st.get("print_stats"), dict) else {}
+        hb = st.get("heater_bed") if isinstance(st.get("heater_bed"), dict) else {}
+        ds = st.get("display_status") if isinstance(st.get("display_status"), dict) else {}
+        vsd = st.get("virtual_sdcard") if isinstance(st.get("virtual_sdcard"), dict) else {}
+        wh = st.get("webhooks") if isinstance(st.get("webhooks"), dict) else {}
+
+        toolheads: list[dict[str, Any]] = []
+        for idx, ek in enumerate(("extruder", "extruder1", "extruder2", "extruder3")):
+            ex = st.get(ek)
+            if isinstance(ex, dict) and ("temperature" in ex or "target" in ex):
+                toolheads.append(
+                    {
+                        "id": f"T{idx}",
+                        "temp": _safe_float(ex.get("temperature")),
+                        "target": _safe_float(ex.get("target")),
+                    }
+                )
+        primary = toolheads[0] if toolheads else {"temp": None, "target": None}
+
+        raw_state = str(ps.get("state") or "standby").strip().lower()
+        wh_state = str(wh.get("state") or "ready").strip().lower()
+        if wh_state in {"shutdown", "error"}:
+            state = "failed"
+        elif raw_state == "printing":
+            state = "printing"
+        elif raw_state == "paused":
+            state = "paused"
+        elif raw_state == "complete":
+            state = "complete"
+        elif raw_state == "error":
+            state = "failed"
+        else:
+            state = "idle"
+
+        prog = _safe_float(ds.get("progress"))
+        if prog is None:
+            prog = _safe_float(vsd.get("progress"), 0.0)
+        progress_pct = round(min(100.0, max(0.0, (prog or 0.0) * 100.0)), 1)
+        info = ps.get("info") if isinstance(ps.get("info"), dict) else {}
+
+        return {
+            "online": True,
+            "state": state,
+            "nozzle_temp": primary["temp"],
+            "nozzle_target": primary["target"],
+            "bed_temp": _safe_float(hb.get("temperature")),
+            "bed_target": _safe_float(hb.get("target")),
+            "chamber_temp": None,
+            "toolheads": toolheads,
+            "progress_pct": progress_pct,
+            "filename": str(ps.get("filename") or "")[:180],
+            "layer": _safe_int(info.get("current_layer")),
+            "total_layers": _safe_int(info.get("total_layer")),
+            "print_duration_sec": _safe_int(ps.get("print_duration")),
+            "filament_used_mm": _safe_float(ps.get("filament_used")),
+            "updated_at": int(time.time()),
+            "error": "",
+        }
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        act = str(action or "").strip().lower()
+        p = params or {}
+        if act == "pause":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/printer/print/pause", method="POST", headers=self._headers(printer, "application/json"), body=b"{}"
+            )
+        elif act == "resume":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/printer/print/resume", method="POST", headers=self._headers(printer, "application/json"), body=b"{}"
+            )
+        elif act == "cancel":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/printer/print/cancel", method="POST", headers=self._headers(printer, "application/json"), body=b"{}"
+            )
+        elif act == "estop":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/printer/emergency_stop", method="POST", headers=self._headers(printer, "application/json"), body=b"{}"
+            )
+        elif act == "home":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/printer/gcode/script",
+                method="POST",
+                headers=self._headers(printer, "application/json"),
+                body=json.dumps({"script": "G28"}).encode("utf-8"),
+            )
+        elif act == "preheat":
+            lines: list[str] = []
+            if p.get("nozzle") is not None:
+                lines.append(f"M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=350.0)}")
+            if p.get("bed") is not None:
+                lines.append(f"M140 S{_validate_temp(p['bed'], name='bed', max_c=140.0)}")
+            if not lines:
+                lines = ["M104 S200", "M140 S60"]
+            ok, code, txt = self.hub._http_call(
+                f"{base}/printer/gcode/script",
+                method="POST",
+                headers=self._headers(printer, "application/json"),
+                body=json.dumps({"script": "\n".join(lines)}).encode("utf-8"),
+            )
+        elif act == "gcode":
+            line = validate_gcode_line(str(p.get("gcode") or p.get("line") or ""))
+            ok, code, txt = self.hub._http_call(
+                f"{base}/printer/gcode/script",
+                method="POST",
+                headers=self._headers(printer, "application/json"),
+                body=json.dumps({"script": line}).encode("utf-8"),
+            )
+        else:
+            raise ValueError(f"Unsupported Moonraker action '{act}'")
+        return {"ok": ok, "driver": self.name, "action": act, "status_code": code, "detail": txt[:200]}
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        safe_fn = validate_upload_filename(filename)
+        base = _printer_base_url(printer, self.default_port)
+        ctype, body = build_multipart_form_data(
+            {"print": "true" if start_print else "false"},
+            [("file", safe_fn, data, "application/octet-stream")],
+        )
+        ok, code, txt = self.hub._http_call(
+            f"{base}/server/files/upload",
+            method="POST",
+            headers=self._headers(printer, ctype),
+            body=body,
+            timeout=30.0,
+        )
+        return {
+            "ok": ok,
+            "driver": self.name,
+            "filename": safe_fn,
+            "print_started": bool(start_print and ok),
+            "status_code": code,
+            "detail": txt[:200],
+        }
+
+
+class OctoPrintDriver(BaseDriver):
+    """OctoPrint REST driver (Prusa MK3S+, Marlin Ender-3, Neptune 3, Sovol SV06, generic USB hosts)."""
+
+    name = "octoprint"
+    default_port = 5000
+
+    def _headers(self, printer: dict[str, Any], content_type: str = "") -> dict[str, str]:
+        hdrs: dict[str, str] = {}
+        if content_type:
+            hdrs["Content-Type"] = content_type
+        key = str(printer.get("api_key") or "").strip()
+        if key:
+            hdrs["X-Api-Key"] = key
+        return hdrs
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        ok_p, code_p, txt_p = self.hub._http_call(f"{base}/api/printer", method="GET", headers=self._headers(printer), timeout=5.0)
+        ok_j, code_j, txt_j = self.hub._http_call(f"{base}/api/job", method="GET", headers=self._headers(printer), timeout=5.0)
+        if not ok_p and not ok_j:
+            raise OSError(f"OctoPrint poll failed (HTTP {code_p}/{code_j})")
+
+        p_obj = json.loads(txt_p) if ok_p and txt_p.strip() else {}
+        j_obj = json.loads(txt_j) if ok_j and txt_j.strip() else {}
+        temps = p_obj.get("temperature") if isinstance(p_obj.get("temperature"), dict) else {}
+        toolheads: list[dict[str, Any]] = []
+        for idx in range(5):
+            tk = f"tool{idx}"
+            if isinstance(temps.get(tk), dict):
+                toolheads.append(
+                    {
+                        "id": f"T{idx}",
+                        "temp": _safe_float(temps[tk].get("actual")),
+                        "target": _safe_float(temps[tk].get("target")),
+                    }
+                )
+        primary = toolheads[0] if toolheads else {"temp": None, "target": None}
+        bed = temps.get("bed") if isinstance(temps.get("bed"), dict) else {}
+        chamber = temps.get("chamber") if isinstance(temps.get("chamber"), dict) else {}
+
+        raw_st = str((j_obj.get("state") or (p_obj.get("state") or {}).get("text") or "Operational")).strip().lower()
+        if "printing" in raw_st:
+            state = "printing"
+        elif "paus" in raw_st:
+            state = "paused"
+        elif "error" in raw_st or "offline" in raw_st:
+            state = "failed" if "error" in raw_st else "offline"
+        else:
+            state = "idle"
+
+        prog = j_obj.get("progress") if isinstance(j_obj.get("progress"), dict) else {}
+        jfile = (j_obj.get("job") or {}).get("file") if isinstance(j_obj.get("job"), dict) else {}
+        return {
+            "online": state != "offline",
+            "state": state,
+            "nozzle_temp": primary["temp"],
+            "nozzle_target": primary["target"],
+            "bed_temp": _safe_float(bed.get("actual")),
+            "bed_target": _safe_float(bed.get("target")),
+            "chamber_temp": _safe_float(chamber.get("actual")),
+            "toolheads": toolheads,
+            "progress_pct": _safe_float(prog.get("completion"), 0.0),
+            "filename": str((jfile or {}).get("name") or "")[:180],
+            "print_duration_sec": _safe_int(prog.get("printTime")),
+            "time_remaining_sec": _safe_int(prog.get("printTimeLeft")),
+            "updated_at": int(time.time()),
+            "error": "",
+        }
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        act = str(action or "").strip().lower()
+        p = params or {}
+        hdrs = self._headers(printer, "application/json")
+        if act == "pause":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/api/job", method="POST", headers=hdrs, body=json.dumps({"command": "pause", "action": "pause"}).encode("utf-8")
+            )
+        elif act == "resume":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/api/job", method="POST", headers=hdrs, body=json.dumps({"command": "pause", "action": "resume"}).encode("utf-8")
+            )
+        elif act == "cancel":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/api/job", method="POST", headers=hdrs, body=json.dumps({"command": "cancel"}).encode("utf-8")
+            )
+        elif act == "estop":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/api/printer/command", method="POST", headers=hdrs, body=json.dumps({"command": "M112"}).encode("utf-8")
+            )
+        elif act == "home":
+            ok, code, txt = self.hub._http_call(
+                f"{base}/api/printer/command", method="POST", headers=hdrs, body=json.dumps({"command": "G28"}).encode("utf-8")
+            )
+        elif act == "preheat":
+            details: list[str] = []
+            overall_ok = True
+            last_code = 200
+            if p.get("nozzle") is not None:
+                nt = _validate_temp(p["nozzle"], name="nozzle", max_c=350.0)
+                ok1, c1, t1 = self.hub._http_call(
+                    f"{base}/api/printer/tool",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps({"command": "target", "targets": {"tool0": nt}}).encode("utf-8"),
+                )
+                overall_ok = overall_ok and ok1
+                last_code = c1
+                details.append(f"tool:{c1}")
+            if p.get("bed") is not None:
+                bt = _validate_temp(p["bed"], name="bed", max_c=140.0)
+                ok2, c2, t2 = self.hub._http_call(
+                    f"{base}/api/printer/bed",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps({"command": "target", "target": bt}).encode("utf-8"),
+                )
+                overall_ok = overall_ok and ok2
+                last_code = c2
+                details.append(f"bed:{c2}")
+            if not details:
+                ok1, c1, _ = self.hub._http_call(
+                    f"{base}/api/printer/tool",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps({"command": "target", "targets": {"tool0": 200}}).encode("utf-8"),
+                )
+                ok2, c2, _ = self.hub._http_call(
+                    f"{base}/api/printer/bed",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps({"command": "target", "target": 60}).encode("utf-8"),
+                )
+                overall_ok = ok1 and ok2
+                last_code = c2
+                details = [f"tool:{c1}", f"bed:{c2}"]
+            return {"ok": overall_ok, "driver": self.name, "action": act, "status_code": last_code, "detail": ", ".join(details)}
+        elif act == "gcode":
+            line = validate_gcode_line(str(p.get("gcode") or p.get("line") or ""))
+            ok, code, txt = self.hub._http_call(
+                f"{base}/api/printer/command", method="POST", headers=hdrs, body=json.dumps({"command": line}).encode("utf-8")
+            )
+        else:
+            raise ValueError(f"Unsupported OctoPrint action '{act}'")
+        return {"ok": ok, "driver": self.name, "action": act, "status_code": code, "detail": txt[:200]}
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        safe_fn = validate_upload_filename(filename)
+        base = _printer_base_url(printer, self.default_port)
+        ctype, body = build_multipart_form_data(
+            {"select": "true", "print": "true" if start_print else "false"},
+            [("file", safe_fn, data, "application/octet-stream")],
+        )
+        ok, code, txt = self.hub._http_call(
+            f"{base}/api/files/local",
+            method="POST",
+            headers=self._headers(printer, ctype),
+            body=body,
+            timeout=30.0,
+        )
+        return {
+            "ok": ok,
+            "driver": self.name,
+            "filename": safe_fn,
+            "print_started": bool(start_print and ok),
+            "status_code": code,
+            "detail": txt[:200],
+        }
+
+
+class PrusaLinkDriver(BaseDriver):
+    """PrusaLink API v1 driver (Prusa CORE One, MK4/MK4S, XL, MINI+, MK3.5/3.9)."""
+
+    name = "prusalink"
+    default_port = 80
+
+    def _headers(self, printer: dict[str, Any], extra: dict[str, str] | None = None) -> dict[str, str]:
+        hdrs: dict[str, str] = {}
+        key = str(printer.get("api_key") or "").strip()
+        if key:
+            hdrs["X-Api-Key"] = key
+        if extra:
+            hdrs.update(extra)
+        return hdrs
+
+    def _resolve_job_id(self, printer: dict[str, Any]) -> int | None:
+        telem = printer.get("telemetry") if isinstance(printer.get("telemetry"), dict) else {}
+        cached = _safe_int(telem.get("job_id"))
+        if cached is not None:
+            return cached
+        base = _printer_base_url(printer, self.default_port)
+        ok, _code, txt = self.hub._http_call(f"{base}/api/v1/job", method="GET", headers=self._headers(printer), timeout=5.0)
+        if ok and txt.strip():
+            try:
+                j = json.loads(txt)
+                if isinstance(j, dict):
+                    return _safe_int(j.get("id"))
+            except ValueError:
+                pass
+        return None
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        ok_s, code_s, txt_s = self.hub._http_call(f"{base}/api/v1/status", method="GET", headers=self._headers(printer), timeout=5.0)
+        if not ok_s:
+            raise OSError(f"PrusaLink status failed (HTTP {code_s}): {txt_s[:140]}")
+        st_obj = json.loads(txt_s) if txt_s.strip() else {}
+        pr = st_obj.get("printer") if isinstance(st_obj.get("printer"), dict) else {}
+        job_inline = st_obj.get("job") if isinstance(st_obj.get("job"), dict) else {}
+
+        ok_j, _code_j, txt_j = self.hub._http_call(f"{base}/api/v1/job", method="GET", headers=self._headers(printer), timeout=5.0)
+        job_obj = json.loads(txt_j) if ok_j and txt_j.strip() else job_inline
+
+        raw_st = str(pr.get("state") or "IDLE").strip().upper()
+        st_map = {
+            "PRINTING": "printing",
+            "PAUSED": "paused",
+            "FINISHED": "complete",
+            "ERROR": "failed",
+            "ATTENTION": "paused",
+            "IDLE": "idle",
+            "READY": "idle",
+            "BUSY": "printing",
+        }
+        state = st_map.get(raw_st, "idle")
+        jfile = job_obj.get("file") if isinstance(job_obj.get("file"), dict) else {}
+        nozzle = _safe_float(pr.get("temp_nozzle"))
+        nozzle_t = _safe_float(pr.get("target_nozzle"))
+        return {
+            "online": True,
+            "state": state,
+            "nozzle_temp": nozzle,
+            "nozzle_target": nozzle_t,
+            "bed_temp": _safe_float(pr.get("temp_bed")),
+            "bed_target": _safe_float(pr.get("target_bed")),
+            "chamber_temp": _safe_float(pr.get("temp_chamber")),
+            "toolheads": [{"id": "T0", "temp": nozzle, "target": nozzle_t}] if nozzle is not None else [],
+            "progress_pct": _safe_float(job_obj.get("progress"), 0.0),
+            "filename": str(jfile.get("display_name") or jfile.get("name") or "")[:180],
+            "print_duration_sec": _safe_int(job_obj.get("time_printing")),
+            "time_remaining_sec": _safe_int(job_obj.get("time_remaining")),
+            "job_id": _safe_int(job_obj.get("id")),
+            "updated_at": int(time.time()),
+            "error": "",
+        }
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        act = str(action or "").strip().lower()
+        if act in {"pause", "resume", "cancel", "estop"}:
+            jid = self._resolve_job_id(printer)
+            if jid is None:
+                return {"ok": False, "driver": self.name, "action": act, "status_code": 0, "detail": "No active PrusaLink job ID"}
+            if act == "pause":
+                ok, code, txt = self.hub._http_call(f"{base}/api/v1/job/{jid}/pause", method="PUT", headers=self._headers(printer))
+            elif act == "resume":
+                ok, code, txt = self.hub._http_call(f"{base}/api/v1/job/{jid}/resume", method="PUT", headers=self._headers(printer))
+            else:
+                ok, code, txt = self.hub._http_call(f"{base}/api/v1/job/{jid}", method="DELETE", headers=self._headers(printer))
+            return {"ok": ok, "driver": self.name, "action": act, "job_id": jid, "status_code": code, "detail": txt[:200]}
+        raise ValueError(f"PrusaLink v1 REST API does not support action '{act}'")
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        safe_fn = validate_upload_filename(filename)
+        base = _printer_base_url(printer, self.default_port)
+        storage = str(printer.get("storage") or "usb").strip().strip("/") or "usb"
+        quoted = urllib.parse.quote(safe_fn)
+        hdrs = self._headers(
+            printer,
+            {
+                "Content-Type": "application/octet-stream",
+                "Overwrite": "?1",
+                "Print-After-Upload": "?1" if start_print else "?0",
+            },
+        )
+        ok, code, txt = self.hub._http_call(
+            f"{base}/api/v1/files/{storage}/{quoted}",
+            method="PUT",
+            headers=hdrs,
+            body=data,
+            timeout=30.0,
+        )
+        return {
+            "ok": ok,
+            "driver": self.name,
+            "filename": safe_fn,
+            "storage": storage,
+            "print_started": bool(start_print and ok),
+            "status_code": code,
+            "detail": txt[:200],
+        }
+
+
+class BambuLanDriver(BaseDriver):
+    """Bambu Lab LAN-Only / Developer Mode driver (100% stdlib MQTTS :8883 + Implicit FTPS :990)."""
+
+    name = "bambu_lan"
+    default_port = 8883
+
+    def _validate_target(self, printer: dict[str, Any]) -> tuple[str, int, str, str]:
+        host, port = _printer_host_port(printer, self.default_port)
+        ok_h, err_h = is_host_safe(host, port, allow_public=self.hub.allow_public_urls, allow_loopback=self.hub.allow_loopback_urls)
+        if not ok_h:
+            raise ValueError(f"Bambu target rejected by SSRF guard: {err_h}")
+        serial = str(printer.get("serial") or "").strip()
+        access_code = str(printer.get("access_code") or printer.get("api_key") or "").strip()
+        if not serial:
+            raise ValueError("Bambu Lab printer requires 'serial'")
+        if not access_code:
+            raise ValueError("Bambu Lab printer requires 'access_code'")
+        return host, port, serial, access_code
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        host, port, serial, access_code = self._validate_target(printer)
+        topic, payload = bambu_build_mqtt_command("pushall", {}, serial)
+        if self.hub._bambu_mqtt_override is not None:
+            raw_report = self.hub._bambu_mqtt_override(printer, "poll", {"topic": topic, "payload": payload})
+        else:
+            raw_report = _bambu_mqtt_exchange_live(
+                host,
+                port,
+                serial,
+                access_code,
+                publish_topic=topic,
+                publish_payload=payload,
+                expect_report=True,
+                tls_insecure=bool(printer.get("tls_insecure", True)),
+                timeout=6.0,
+            )
+        return bambu_parse_report(raw_report)
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        host, port, serial, access_code = self._validate_target(printer)
+        topic, payload = bambu_build_mqtt_command(action, params, serial)
+        if self.hub._bambu_mqtt_override is not None:
+            res = self.hub._bambu_mqtt_override(printer, "command", {"topic": topic, "payload": payload})
+            return {"ok": bool(res.get("ok", True)), "driver": self.name, "action": action, "topic": topic, "detail": str(res.get("detail", "ok"))[:200]}
+        _bambu_mqtt_exchange_live(
+            host,
+            port,
+            serial,
+            access_code,
+            publish_topic=topic,
+            publish_payload=payload,
+            expect_report=False,
+            tls_insecure=bool(printer.get("tls_insecure", True)),
+            timeout=6.0,
+        )
+        return {"ok": True, "driver": self.name, "action": action, "topic": topic, "detail": "MQTTS command published"}
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        safe_fn = validate_upload_filename(filename)
+        host, _mqtt_port, serial, access_code = self._validate_target(printer)
+        ftps_port = int(printer.get("ftps_port") or 990)
+        ok_f, err_f = is_host_safe(host, ftps_port, allow_public=self.hub.allow_public_urls, allow_loopback=self.hub.allow_loopback_urls)
+        if not ok_f:
+            raise ValueError(f"Bambu FTPS target rejected by SSRF guard: {err_f}")
+
+        if self.hub._bambu_ftps_override is not None:
+            up_res = self.hub._bambu_ftps_override(printer, safe_fn, data)
+            if not up_res.get("ok", True):
+                return {"ok": False, "driver": self.name, "filename": safe_fn, "print_started": False, "detail": str(up_res.get("detail", "FTPS failed"))}
+        else:
+            ftp = _ImplicitFTPTLS(tls_insecure=bool(printer.get("tls_insecure", True)), timeout=20.0)
+            try:
+                ftp.connect(host, ftps_port)
+                ftp.login("bblp", access_code)
+                ftp.prot_p()
+                remote_path = f"/{safe_fn}" if safe_fn.lower().endswith(".3mf") else f"/cache/{safe_fn}"
+                ftp.storbinary(f"STOR {remote_path}", io.BytesIO(data))
+                ftp.quit()
+            finally:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+
+        started = False
+        detail = "FTPS upload complete"
+        if start_print:
+            cmd_res = self.command(printer, "project_file", {"filename": safe_fn})
+            started = bool(cmd_res.get("ok"))
+            detail = f"FTPS uploaded + MQTTS start ({cmd_res.get('detail', '')})"
+        return {"ok": True, "driver": self.name, "filename": safe_fn, "print_started": started, "detail": detail[:200]}
+
+
+class ElegooSdcpDriver(BaseDriver):
+    """Elegoo Centauri Carbon & Chitu SDCP v3 driver (stdlib RFC 6455 WS + chunked HTTP upload)."""
+
+    name = "elegoo_sdcp"
+    default_port = 3030
+
+    def _ws_exchange(self, printer: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        host, port = _printer_host_port(printer, self.default_port)
+        ok_h, err_h = is_host_safe(host, port, allow_public=self.hub.allow_public_urls, allow_loopback=self.hub.allow_loopback_urls)
+        if not ok_h:
+            raise ValueError(f"SDCP target rejected by SSRF guard: {err_h}")
+        if self.hub._sdcp_ws_override is not None:
+            return self.hub._sdcp_ws_override(printer, payload)
+        raw_reply = ws_send_recv(host, port, "/websocket", json.dumps(payload), timeout=5.0)
+        try:
+            parsed = json.loads(raw_reply)
+            return parsed if isinstance(parsed, dict) else {"raw": raw_reply}
+        except ValueError:
+            return {"raw": raw_reply}
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        mb_id = str(printer.get("mainboard_id") or printer.get("serial") or "")
+        env = sdcp_build_command(0, {}, mb_id)
+        reply = self._ws_exchange(printer, env)
+        return sdcp_parse_status(reply)
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        p = params or {}
+        mb_id = str(printer.get("mainboard_id") or printer.get("serial") or "")
+        if act == "pause":
+            env = sdcp_build_command(129, {}, mb_id)
+        elif act == "resume":
+            env = sdcp_build_command(131, {}, mb_id)
+        elif act in {"cancel", "stop", "estop"}:
+            env = sdcp_build_command(130, {}, mb_id)
+        elif act == "start_print":
+            fn = validate_upload_filename(str(p.get("filename") or ""))
+            env = sdcp_build_command(128, {"Filename": f"/local/{fn}", "StartLayer": int(p.get("start_layer") or 0)}, mb_id)
+        elif act == "video_stream":
+            env = sdcp_build_command(386, {"Enable": 1 if p.get("enable", True) else 0}, mb_id)
+        else:
+            raise ValueError(f"Unsupported Elegoo SDCP action '{act}'")
+        reply = self._ws_exchange(printer, env)
+        ack = (reply.get("Data") or {}).get("Data", {}).get("Ack") if isinstance(reply.get("Data"), dict) else 0
+        ok = ack in (None, 0)
+        return {"ok": ok, "driver": self.name, "action": act, "cmd": env["Data"]["Cmd"], "detail": json.dumps(reply)[:200]}
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        safe_fn = validate_upload_filename(filename)
+        base = _printer_base_url(printer, self.default_port)
+        file_md5 = hashlib.md5(data).hexdigest()
+        file_uuid = uuid.uuid4().hex
+        total_size = len(data)
+        chunks_sent = 0
+
+        offset = 0
+        while offset < total_size or (total_size == 0 and chunks_sent == 0):
+            chunk = data[offset : offset + SDCP_UPLOAD_CHUNK_BYTES]
+            ctype, body = build_multipart_form_data(
+                {
+                    "S-File-MD5": file_md5,
+                    "Check": "1",
+                    "Offset": str(offset),
+                    "Uuid": file_uuid,
+                    "TotalSize": str(total_size),
+                },
+                [("File", safe_fn, chunk, "application/octet-stream")],
+            )
+            ok, code, txt = self.hub._http_call(
+                f"{base}/uploadFile/upload",
+                method="POST",
+                headers={"Content-Type": ctype},
+                body=body,
+                timeout=30.0,
+            )
+            if not ok:
+                return {
+                    "ok": False,
+                    "driver": self.name,
+                    "filename": safe_fn,
+                    "print_started": False,
+                    "status_code": code,
+                    "detail": f"Chunk offset {offset} failed: {txt[:140]}",
+                }
+            chunks_sent += 1
+            offset += len(chunk)
+
+        started = False
+        detail = f"Uploaded in {chunks_sent} chunk(s)"
+        if start_print:
+            cmd_res = self.command(printer, "start_print", {"filename": safe_fn})
+            started = bool(cmd_res.get("ok"))
+            detail = f"{detail}; start_print={'ok' if started else 'failed'}"
+        return {"ok": True, "driver": self.name, "filename": safe_fn, "chunks": chunks_sent, "print_started": started, "detail": detail}
+
+
+class SnapmakerV1Driver(BaseDriver):
+    """Snapmaker 2.0 / Artisan / J1 / J1s HTTP v1 driver (port 8080)."""
+
+    name = "snapmaker_v1"
+    default_port = 8080
+
+    def _token(self, printer: dict[str, Any]) -> str:
+        return str(printer.get("api_key") or printer.get("token") or "").strip()
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        tok = self._token(printer)
+        q = f"?token={urllib.parse.quote(tok)}" if tok else ""
+        ok, code, txt = self.hub._http_call(f"{base}/api/v1/status{q}", method="GET", timeout=5.0)
+        if not ok:
+            raise OSError(f"Snapmaker v1 status failed (HTTP {code}): {txt[:140]}")
+        obj = json.loads(txt) if txt.strip() else {}
+        raw_st = str(obj.get("status") or "IDLE").strip().upper()
+        st_map = {"RUNNING": "printing", "PAUSED": "paused", "IDLE": "idle", "STOPPED": "idle"}
+        nozzle = _safe_float(obj.get("nozzleTemperature"))
+        nozzle_t = _safe_float(obj.get("nozzleTargetTemperature"))
+        toolheads: list[dict[str, Any]] = []
+        if nozzle is not None:
+            toolheads.append({"id": "T0", "temp": nozzle, "target": nozzle_t})
+        if obj.get("nozzle1Temperature") is not None:
+            toolheads.append(
+                {
+                    "id": "T1",
+                    "temp": _safe_float(obj.get("nozzle1Temperature")),
+                    "target": _safe_float(obj.get("nozzle1TargetTemperature")),
+                }
+            )
+        prog = _safe_float(obj.get("progress"), 0.0) or 0.0
+        if prog <= 1.0 and raw_st in {"RUNNING", "PAUSED"}:
+            prog = round(prog * 100.0, 1)
+        return {
+            "online": True,
+            "state": st_map.get(raw_st, "idle"),
+            "nozzle_temp": nozzle,
+            "nozzle_target": nozzle_t,
+            "bed_temp": _safe_float(obj.get("heatedBedTemperature")),
+            "bed_target": _safe_float(obj.get("heatedBedTargetTemperature")),
+            "chamber_temp": None,
+            "toolheads": toolheads,
+            "progress_pct": round(min(100.0, max(0.0, prog)), 1),
+            "filename": str(obj.get("fileName") or "")[:180],
+            "print_duration_sec": _safe_int(obj.get("elapsedTime")),
+            "time_remaining_sec": _safe_int(obj.get("remainingTime")),
+            "updated_at": int(time.time()),
+            "error": "",
+        }
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        act = str(action or "").strip().lower()
+        tok = self._token(printer)
+        body = urllib.parse.urlencode({"token": tok}).encode("utf-8") if tok else b""
+        hdrs = {"Content-Type": "application/x-www-form-urlencoded"}
+        ep_map = {
+            "connect": "/api/v1/connect",
+            "pause": "/api/v1/pause",
+            "resume": "/api/v1/resume",
+            "cancel": "/api/v1/stop",
+            "stop": "/api/v1/stop",
+            "estop": "/api/v1/stop",
+        }
+        if act not in ep_map:
+            raise ValueError(f"Unsupported Snapmaker v1 action '{act}'")
+        ok, code, txt = self.hub._http_call(f"{base}{ep_map[act]}", method="POST", headers=hdrs, body=body, timeout=6.0)
+        return {"ok": ok, "driver": self.name, "action": act, "status_code": code, "detail": scrub_text(txt, _printer_secrets(printer))[:200]}
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        safe_fn = validate_upload_filename(filename)
+        base = _printer_base_url(printer, self.default_port)
+        tok = self._token(printer)
+        fields = {"token": tok} if tok else {}
+        ctype, body = build_multipart_form_data(fields, [("file", safe_fn, data, "application/octet-stream")])
+        ok, code, txt = self.hub._http_call(
+            f"{base}/api/v1/upload",
+            method="POST",
+            headers={"Content-Type": ctype},
+            body=body,
+            timeout=30.0,
+        )
+        started = False
+        if ok and start_print:
+            s_body = urllib.parse.urlencode({"token": tok, "filename": safe_fn}).encode("utf-8")
+            ok_s, _cs, _ts = self.hub._http_call(
+                f"{base}/api/v1/start_print",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=s_body,
+                timeout=10.0,
+            )
+            started = ok_s
+        return {"ok": ok, "driver": self.name, "filename": safe_fn, "print_started": started, "status_code": code, "detail": txt[:200]}
+
+
+class FlashForgeDriver(BaseDriver):
+    """FlashForge Adventurer 5M / 5M Pro / AD5X driver (TCP :8899 + HTTP :8898 upload)."""
+
+    name = "flashforge"
+    default_port = 8899
+
+    def _tcp(self, printer: dict[str, Any], commands: list[str]) -> list[str]:
+        host, port = _printer_host_port(printer, self.default_port)
+        ok_h, err_h = is_host_safe(host, port, allow_public=self.hub.allow_public_urls, allow_loopback=self.hub.allow_loopback_urls)
+        if not ok_h:
+            raise ValueError(f"FlashForge target rejected by SSRF guard: {err_h}")
+        if self.hub._tcp_line_override is not None:
+            return self.hub._tcp_line_override(host, port, commands, 5.0)
+        return _tcp_command_session_live(host, port, commands, timeout=5.0)
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        resps = self._tcp(printer, ["~M601 S1", "~M105", "~M27", "~M119"])
+        combined_temps = resps[1] if len(resps) > 1 else ""
+        combined_prog = resps[2] if len(resps) > 2 else ""
+        combined_stat = resps[3] if len(resps) > 3 else ""
+        temps = flashforge_parse_temps(combined_temps)
+        prog = flashforge_parse_progress(combined_prog)
+        state, fname = flashforge_parse_status(combined_stat)
+        return {
+            "online": True,
+            "state": state,
+            "nozzle_temp": temps["nozzle_temp"],
+            "nozzle_target": temps["nozzle_target"],
+            "bed_temp": temps["bed_temp"],
+            "bed_target": temps["bed_target"],
+            "chamber_temp": None,
+            "toolheads": [{"id": "T0", "temp": temps["nozzle_temp"], "target": temps["nozzle_target"]}]
+            if temps["nozzle_temp"] is not None
+            else [],
+            "progress_pct": prog,
+            "filename": fname,
+            "updated_at": int(time.time()),
+            "error": "",
+        }
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        p = params or {}
+        cmds: list[str] = ["~M601 S1"]
+        if act == "pause":
+            cmds.append("~M25")
+        elif act == "resume":
+            cmds.append("~M24")
+        elif act == "cancel":
+            cmds.append("~M26")
+        elif act == "estop":
+            cmds.append("~M112")
+        elif act == "home":
+            cmds.append("~G28")
+        elif act == "preheat":
+            if p.get("nozzle") is not None:
+                cmds.append(f"~M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=350.0)}")
+            if p.get("bed") is not None:
+                cmds.append(f"~M140 S{_validate_temp(p['bed'], name='bed', max_c=140.0)}")
+            if len(cmds) == 1:
+                cmds.extend(["~M104 S200", "~M140 S60"])
+        elif act == "gcode":
+            line = validate_gcode_line(str(p.get("gcode") or p.get("line") or ""))
+            cmds.append(f"~{line}")
+        else:
+            raise ValueError(f"Unsupported FlashForge action '{act}'")
+        resps = self._tcp(printer, cmds)
+        return {"ok": True, "driver": self.name, "action": act, "detail": " | ".join(r.strip()[:80] for r in resps)[-200:]}
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        safe_fn = validate_upload_filename(filename)
+        host, _tcp_port = _printer_host_port(printer, self.default_port)
+        up_port = int(printer.get("upload_port") or 8898)
+        hdrs = {
+            "Content-Type": "application/octet-stream",
+            "fileSize": str(len(data)),
+            "fileName": safe_fn,
+            "printNow": "true" if start_print else "false",
+            "levelingBeforePrint": "false",
+        }
+        ok, code, txt = self.hub._http_call(
+            f"http://{host}:{up_port}/uploadGcode",
+            method="POST",
+            headers=hdrs,
+            body=data,
+            timeout=30.0,
+        )
+        return {
+            "ok": ok,
+            "driver": self.name,
+            "filename": safe_fn,
+            "print_started": bool(start_print and ok),
+            "status_code": code,
+            "detail": txt[:200],
+        }
+
+
+class DuetRrfDriver(BaseDriver):
+    """Duet 2/3 / RepRapFirmware HTTP driver (rr_model, rr_gcode, rr_upload)."""
+
+    name = "duet_rrf"
+    default_port = 80
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        ok, code, txt = self.hub._http_call(f"{base}/rr_model?flags=d99fn", method="GET", timeout=5.0)
+        if not ok:
+            raise OSError(f"Duet RRF poll failed (HTTP {code}): {txt[:140]}")
+        obj = json.loads(txt) if txt.strip() else {}
+        res = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+        heat = res.get("heat") if isinstance(res.get("heat"), dict) else {}
+        heaters = heat.get("heaters") if isinstance(heat.get("heaters"), list) else []
+        bed_h = heaters[0] if len(heaters) > 0 and isinstance(heaters[0], dict) else {}
+        toolheads: list[dict[str, Any]] = []
+        for idx, h in enumerate(heaters[1:5]):
+            if isinstance(h, dict):
+                toolheads.append({"id": f"T{idx}", "temp": _safe_float(h.get("current")), "target": _safe_float(h.get("active"))})
+        primary = toolheads[0] if toolheads else {"temp": None, "target": None}
+
+        st_obj = res.get("state") if isinstance(res.get("state"), dict) else {}
+        raw_st = str(st_obj.get("status") or "idle").strip().lower()
+        st_map = {"processing": "printing", "paused": "paused", "pausing": "paused", "idle": "idle", "halted": "failed"}
+        job = res.get("job") if isinstance(res.get("job"), dict) else {}
+        jfile = job.get("file") if isinstance(job.get("file"), dict) else {}
+        fsize = _safe_float(jfile.get("size"), 0.0) or 0.0
+        fpos = _safe_float(job.get("filePosition"), 0.0) or 0.0
+        prog = round(min(100.0, (fpos / fsize) * 100.0), 1) if fsize > 0 else 0.0
+        tleft = job.get("timesLeft") if isinstance(job.get("timesLeft"), dict) else {}
+        return {
+            "online": True,
+            "state": st_map.get(raw_st, "idle"),
+            "nozzle_temp": primary["temp"],
+            "nozzle_target": primary["target"],
+            "bed_temp": _safe_float(bed_h.get("current")),
+            "bed_target": _safe_float(bed_h.get("active")),
+            "chamber_temp": None,
+            "toolheads": toolheads,
+            "progress_pct": prog,
+            "filename": str(jfile.get("fileName") or "")[:180],
+            "layer": _safe_int(job.get("layer")),
+            "print_duration_sec": _safe_int(job.get("duration")),
+            "time_remaining_sec": _safe_int(tleft.get("file") or tleft.get("filament")),
+            "updated_at": int(time.time()),
+            "error": "",
+        }
+
+    def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        base = _printer_base_url(printer, self.default_port)
+        act = str(action or "").strip().lower()
+        p = params or {}
+        if act == "pause":
+            gcode = "M25"
+        elif act == "resume":
+            gcode = "M24"
+        elif act == "cancel":
+            gcode = "M0"
+        elif act == "estop":
+            gcode = "M112"
+        elif act == "home":
+            gcode = "G28"
+        elif act == "preheat":
+            nozzle = _validate_temp(p.get("nozzle", 200), name="nozzle", max_c=350.0)
+            bed = _validate_temp(p.get("bed", 60), name="bed", max_c=140.0)
+            gcode = f"M104 S{nozzle}\nM140 S{bed}"
+        elif act == "gcode":
+            gcode = validate_gcode_line(str(p.get("gcode") or p.get("line") or ""))
+        else:
+            raise ValueError(f"Unsupported Duet RRF action '{act}'")
+        ok, code, txt = self.hub._http_call(
+            f"{base}/rr_gcode?gcode={urllib.parse.quote(gcode)}",
+            method="GET",
+            timeout=6.0,
+        )
+        return {"ok": ok, "driver": self.name, "action": act, "status_code": code, "detail": txt[:200]}
+
+    def upload(
+        self,
+        printer: dict[str, Any],
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+    ) -> dict[str, Any]:
+        safe_fn = validate_upload_filename(filename)
+        base = _printer_base_url(printer, self.default_port)
+        dest = urllib.parse.quote(f"0:/gcodes/{safe_fn}", safe="/:")
+        ok, code, txt = self.hub._http_call(
+            f"{base}/rr_upload?name={dest}",
+            method="POST",
+            headers={"Content-Type": "application/octet-stream"},
+            body=data,
+            timeout=30.0,
+        )
+        started = False
+        if ok and start_print:
+            cmd = urllib.parse.quote(f'M32 "0:/gcodes/{safe_fn}"')
+            ok_s, _cs, _ts = self.hub._http_call(f"{base}/rr_gcode?gcode={cmd}", method="GET", timeout=6.0)
+            started = ok_s
+        return {"ok": ok, "driver": self.name, "filename": safe_fn, "print_started": started, "status_code": code, "detail": txt[:200]}
+
+
+DRIVER_CLASSES: dict[str, type[BaseDriver]] = {
+    "moonraker": MoonrakerDriver,
+    "octoprint": OctoPrintDriver,
+    "prusalink": PrusaLinkDriver,
+    "bambu_lan": BambuLanDriver,
+    "elegoo_sdcp": ElegooSdcpDriver,
+    "snapmaker_v1": SnapmakerV1Driver,
+    "flashforge": FlashForgeDriver,
+    "duet_rrf": DuetRrfDriver,
+}
+
+
+# ---------------------------------------------------------------------------
+# Local Stdlib Spaghetti / Failure Fallback Analyzer
+# ---------------------------------------------------------------------------
+
+
+def _shannon_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    counts = [0] * 256
+    for b in data:
+        counts[b] += 1
+    n = float(len(data))
+    ent = 0.0
+    for c in counts:
+        if c:
+            p = c / n
+            ent -= p * math.log2(p)
+    return ent
+
+
+def _edge_variation(data: bytes) -> float:
+    if len(data) < 2:
+        return 0.0
+    step = max(1, len(data) // 8192)
+    sample = data[::step]
+    if len(sample) < 2:
+        return 0.0
+    diffs = sum(abs(sample[i] - sample[i - 1]) for i in range(1, len(sample)))
+    return diffs / ((len(sample) - 1) * 255.0)
+
+
+def _frame_diff_ratio(cur: bytes, prev: bytes | None) -> float:
+    if not prev or not cur:
+        return 0.0
+    n = min(len(cur), len(prev), 8192)
+    if n <= 0:
+        return 0.0
+    s_cur = cur[:n]
+    s_prev = prev[:n]
+    diff = sum(abs(s_cur[i] - s_prev[i]) for i in range(n))
+    return diff / (n * 255.0)
+
+
+def analyze_frame_local(
+    raw_bytes: bytes,
+    prev_bytes: bytes | None = None,
+    *,
+    threshold: float = 0.65,
+) -> dict[str, Any]:
+    """Pure-stdlib local fallback failure heuristic (`0.0` calm -> `1.0` chaotic spaghetti)."""
+    t0 = time.monotonic()
+    if not raw_bytes:
+        return {
+            "score": 0.0,
+            "is_failure": False,
+            "label": "empty",
+            "confidence": 0.0,
+            "backend": "local-stdlib-empty",
+            "worker_url": "local",
+            "latency_ms": 0.0,
+        }
+    ent = _shannon_entropy(raw_bytes[:16384])
+    edge = _edge_variation(raw_bytes)
+    fdiff = _frame_diff_ratio(raw_bytes, prev_bytes)
+    ent_norm = min(1.0, max(0.0, (ent - 3.5) / 4.2))
+    edge_norm = min(1.0, max(0.0, edge * 3.0))
+    diff_norm = min(1.0, max(0.0, fdiff * 2.5))
+    score = round(min(1.0, max(0.0, 0.50 * ent_norm + 0.35 * edge_norm + 0.15 * diff_norm)), 4)
+    is_fail = score >= threshold
+    return {
+        "score": score,
+        "is_failure": is_fail,
+        "label": "spaghetti" if is_fail else "ok",
+        "confidence": score if is_fail else round(1.0 - score, 4),
+        "backend": "local-stdlib-fallback",
+        "worker_url": "local",
+        "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Core Hub Orchestrator: Fleet, OrcaSlicer Gateway, Distributed AI & Integrations
+# ---------------------------------------------------------------------------
+
+
+class PrintFarmHub:
+    """Thread-safe Multi-Vendor 3D Print Farm Hub, OrcaSlicer Gateway & Distributed AI Orchestrator."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path | None = None,
+        auto_pause: bool = False,
+        streak_threshold: int = 3,
+        score_threshold: float = 0.65,
+        poll_interval_sec: float = 8.0,
+        ai_check_interval_sec: float = 15.0,
+        allow_public_urls: bool = False,
+        allow_loopback_urls: bool = False,
+        ai_vision_workers: str = "",
+        ai_vision_token: str = "",
+        air_quality_hub_url: str = "",
+        air_quality_hub_token: str = "",
+        spoolman_url: str = "",
+        go2rtc_url: str = "",
+        ai_supervisor_url: str = "",
+        ai_supervisor_model: str = "local-model",
+        alert_webhook_url: str = "",
+        mqtt_host: str = "",
+        mqtt_port: int = 1883,
+        mqtt_username: str = "",
+        mqtt_password: str = "",
+        services_env: str | None = None,
+        http_client_fn: Callable[[str, str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
+        http_bytes_fn: Callable[[str, str, dict[str, str], bytes, float], tuple[int, bytes, str]] | None = None,
+        bambu_mqtt_fn: Callable[[dict[str, Any], str, dict[str, Any]], dict[str, Any]] | None = None,
+        bambu_ftps_fn: Callable[[dict[str, Any], str, bytes], dict[str, Any]] | None = None,
+        sdcp_ws_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+        tcp_line_fn: Callable[[str, int, list[str], float], list[str]] | None = None,
+    ) -> None:
+        self.data_dir = Path(data_dir) if data_dir is not None else None
+        self.auto_pause = bool(auto_pause)
+        self.streak_threshold = max(1, int(streak_threshold))
+        self.score_threshold = max(0.1, min(0.99, float(score_threshold)))
+        self.poll_interval_sec = max(1.0, float(poll_interval_sec))
+        self.ai_check_interval_sec = max(2.0, float(ai_check_interval_sec))
+        self.allow_public_urls = bool(allow_public_urls)
+        self.allow_loopback_urls = bool(allow_loopback_urls)
+
+        self.ai_vision_token = resolve_api_token(ai_vision_token, env_key="AI_VISION_TOKEN")
+        self.air_quality_hub_url = discover_service_url(air_quality_hub_url, _AIR_HUB_SERVICE_KEYS, services_env=services_env)
+        self.air_quality_hub_token = resolve_api_token(air_quality_hub_token, env_key="AIR_QUALITY_HUB_TOKEN")
+        self.spoolman_url = discover_service_url(spoolman_url, _SPOOLMAN_SERVICE_KEYS, services_env=services_env)
+        self.go2rtc_url = discover_service_url(go2rtc_url, _GO2RTC_SERVICE_KEYS, services_env=services_env)
+        self.ai_supervisor_url = str(ai_supervisor_url or "").strip().rstrip("/")
+        self.ai_supervisor_model = str(ai_supervisor_model or "local-model").strip()
+        self.alert_webhook_url = str(alert_webhook_url or "").strip()
+
+        raw_mh = str(mqtt_host or "").strip()
+        self.mqtt_host = raw_mh if (raw_mh and not raw_mh.startswith("-") and _MQTT_HOST_RE.fullmatch(raw_mh)) else ""
+        self.mqtt_port = max(1, min(65535, int(mqtt_port)))
+        self.mqtt_username = str(mqtt_username or "").strip()
+        self.mqtt_password = str(mqtt_password or "")
+
+        # Injectable transport hooks for deterministic offline unit tests
+        self._http_client_override = http_client_fn
+        self._http_bytes_override = http_bytes_fn
+        self._bambu_mqtt_override = bambu_mqtt_fn
+        self._bambu_ftps_override = bambu_ftps_fn
+        self._sdcp_ws_override = sdcp_ws_fn
+        self._tcp_line_override = tcp_line_fn
+
+        self.drivers: dict[str, BaseDriver] = {name: cls(self) for name, cls in DRIVER_CLASSES.items()}
+
+        self._lock = threading.RLock()
+        self._hub_push_lock = threading.Lock()
+        self.printers: dict[str, dict[str, Any]] = {}
+        self.queue: list[dict[str, Any]] = []
+        self.ai_workers: dict[str, dict[str, Any]] = {}
+        self._ai_rr_index = 0
+        self._prev_frames: dict[str, bytes] = {}
+        self._snapshot_cache: dict[str, tuple[float, bytes, str]] = {}
+        self.alerts: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
+        self.ai_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=200)
+        self.material_grams: dict[str, float] = {m: 0.0 for m in _CANONICAL_MATERIALS}
+        self._last_fleet_summary: dict[str, Any] = {
+            "online_count": 0,
+            "printing_count": 0,
+            "paused_or_failed": 0,
+            "active_materials": [],
+        }
+        self._last_hub_push_result = ""
+        self._last_batch_alert: dict[str, Any] | None = None
+        self._last_ai_briefing: dict[str, Any] | None = None
+        self.pause_triggered_count = 0
+
+        self._stop = threading.Event()
+        self._poll_thread: threading.Thread | None = None
+        self._ai_thread: threading.Thread | None = None
+
+        self._load_state()
+        for url in discover_service_urls(ai_vision_workers, _AI_WORKER_SERVICE_KEYS, services_env=services_env):
+            try:
+                self.register_ai_worker({"url": url, "source": "auto-discovered"}, persist=False)
+            except ValueError:
+                pass
+
+    # ------------------------------------------------------------------
+    # State Persistence
+    # ------------------------------------------------------------------
+
+    def _load_state(self) -> None:
+        if self.data_dir is None:
+            return
+        p_file = self.data_dir / "printers.json"
+        if p_file.is_file():
+            try:
+                raw = json.loads(p_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.printers = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+            except (OSError, ValueError):
+                pass
+        q_file = self.data_dir / "queue.json"
+        if q_file.is_file():
+            try:
+                raw_q = json.loads(q_file.read_text(encoding="utf-8"))
+                if isinstance(raw_q, list):
+                    self.queue = [x for x in raw_q if isinstance(x, dict)][:MAX_QUEUE_ITEMS]
+            except (OSError, ValueError):
+                pass
+        w_file = self.data_dir / "ai_workers.json"
+        if w_file.is_file():
+            try:
+                raw_w = json.loads(w_file.read_text(encoding="utf-8"))
+                if isinstance(raw_w, dict):
+                    self.ai_workers = {str(k): v for k, v in raw_w.items() if isinstance(v, dict)}
+            except (OSError, ValueError):
+                pass
+        s_file = self.data_dir / "hub_state.json"
+        if s_file.is_file():
+            try:
+                raw_s = json.loads(s_file.read_text(encoding="utf-8"))
+                if isinstance(raw_s, dict) and isinstance(raw_s.get("material_grams"), dict):
+                    for m in _CANONICAL_MATERIALS:
+                        v = raw_s["material_grams"].get(m)
+                        if v is not None and not isinstance(v, bool):
+                            fv = float(v)
+                            if math.isfinite(fv) and fv >= 0.0:
+                                self.material_grams[m] = fv
+            except (OSError, ValueError, TypeError):
+                pass
+
+    def _save_printers_locked(self) -> None:
+        if self.data_dir is None:
+            return
+        _atomic_write_json(self.data_dir / "printers.json", self.printers, mode=0o600)
+
+    def _save_queue_locked(self) -> None:
+        if self.data_dir is None:
+            return
+        _atomic_write_json(self.data_dir / "queue.json", self.queue, mode=0o644)
+
+    def _save_workers_locked(self) -> None:
+        if self.data_dir is None:
+            return
+        _atomic_write_json(self.data_dir / "ai_workers.json", self.ai_workers, mode=0o600)
+
+    def _save_hub_state_locked(self) -> None:
+        if self.data_dir is None:
+            return
+        _atomic_write_json(self.data_dir / "hub_state.json", {"material_grams": self.material_grams}, mode=0o644)
+
+    # ------------------------------------------------------------------
+    # Low-Level SSRF-Guarded HTTP & MQTT Transport
+    # ------------------------------------------------------------------
+
+    def _http_call(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        timeout: float = 6.0,
+        max_bytes: int = MAX_RESP_BYTES,
+    ) -> tuple[bool, int, str]:
+        ok_u, err_u = is_url_safe(
+            url,
+            allow_public=self.allow_public_urls,
+            allow_loopback=self.allow_loopback_urls,
+        )
+        if not ok_u:
+            return False, 0, f"SSRF blocked: {err_u}"
+        clean_url, basic_hdr = split_basic_auth(url)
+        hdrs = dict(headers or {})
+        if basic_hdr and "Authorization" not in hdrs:
+            hdrs["Authorization"] = basic_hdr
+        if self._http_client_override is not None:
+            try:
+                code, txt = self._http_client_override(method, clean_url, hdrs, body, timeout)
+                return (200 <= int(code) < 300), int(code), str(txt)
+            except Exception as exc:
+                return False, 0, redact_url(str(exc))[:200]
+        try:
+            req = urllib.request.Request(
+                clean_url,
+                data=body if method not in {"GET", "HEAD"} else None,
+                headers=hdrs,
+                method=method,
+            )
+            with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
+                raw = resp.read(max_bytes)
+                return (200 <= int(resp.status) < 300), int(resp.status), raw.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read(2048).decode("utf-8", errors="replace")
+            except Exception:
+                err_body = str(exc)
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            return False, int(exc.code), redact_url(err_body)[:200]
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+            return False, 0, redact_url(str(exc))[:200]
+
+    def _http_fetch_bytes(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 8.0,
+        max_bytes: int = MAX_SNAPSHOT_BYTES,
+    ) -> tuple[bytes, str]:
+        ok_u, err_u = is_url_safe(
+            url,
+            allow_public=self.allow_public_urls,
+            allow_loopback=self.allow_loopback_urls,
+        )
+        if not ok_u:
+            raise ValueError(f"Camera URL rejected by SSRF guard: {err_u}")
+        clean_url, basic_hdr = split_basic_auth(url)
+        hdrs = {"User-Agent": "PhoneCluster-PrintFarmHub/1.0", **(headers or {})}
+        if basic_hdr and "Authorization" not in hdrs:
+            hdrs["Authorization"] = basic_hdr
+
+        if self._http_bytes_override is not None:
+            code, raw, ctype = self._http_bytes_override("GET", clean_url, hdrs, b"", timeout)
+            if not (200 <= int(code) < 300):
+                raise OSError(f"Snapshot fetch failed (HTTP {code})")
+            if len(raw) > max_bytes:
+                raise ValueError("Snapshot exceeds 4 MB limit")
+            return raw, ctype or "image/jpeg"
+
+        req = urllib.request.Request(clean_url, headers=hdrs, method="GET")
+        with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError("Snapshot exceeds 4 MB limit")
+            ctype = str(resp.headers.get("Content-Type") or "image/jpeg").split(";", 1)[0].strip()
+            return raw, ctype
+
+    def _emit_alert(
+        self,
+        kind: str,
+        message: str,
+        extra: dict[str, Any] | None = None,
+        *,
+        webhook_url: str = "",
+    ) -> dict[str, Any]:
+        rec = {
+            "ts": int(time.time()),
+            "kind": kind,
+            "message": redact_url(message),
+            **redact_secrets(extra or {}),
+        }
+        with self._lock:
+            self.alerts.appendleft(rec)
+
+        target_hook = webhook_url or self.alert_webhook_url
+        if target_hook:
+            self._http_call(
+                target_hook,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(rec).encode("utf-8"),
+                timeout=4.0,
+            )
+
+        if self.mqtt_host:
+            ok_mh, _err_mh = is_host_safe(
+                self.mqtt_host,
+                self.mqtt_port,
+                allow_public=self.allow_public_urls,
+                allow_loopback=True,
+            )
+            if ok_mh:
+                if shutil.which("mosquitto_pub"):
+                    try:
+                        cmd = [
+                            "mosquitto_pub",
+                            "-h",
+                            self.mqtt_host,
+                            "-p",
+                            str(self.mqtt_port),
+                            *(
+                                ["-u", self.mqtt_username, "-P", self.mqtt_password]
+                                if self.mqtt_username and self.mqtt_password
+                                else []
+                            ),
+                            "-t",
+                            "printfarm/hub/alert",
+                            "-s",
+                        ]
+                        subprocess.run(cmd, input=json.dumps(rec).encode("utf-8"), capture_output=True, timeout=4.0, shell=False)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                else:
+                    try:
+                        sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
+                        try:
+                            sock.sendall(
+                                mqtt_encode_connect(
+                                    f"pc-hub-pub-{secrets.token_hex(3)}",
+                                    username=self.mqtt_username,
+                                    password=self.mqtt_password,
+                                    keepalive=15,
+                                )
+                            )
+                            sock.recv(16)
+                            sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
+                            sock.sendall(mqtt_encode_disconnect())
+                        finally:
+                            sock.close()
+                    except OSError:
+                        pass
+        return rec
+
+    # ------------------------------------------------------------------
+    # Fleet Summary, Air Quality Hub Sync & Batch Safe-To-Enter
+    # ------------------------------------------------------------------
+
+    def _compute_fleet_summary_locked(self) -> dict[str, Any]:
+        online = 0
+        printing = 0
+        paused_failed = 0
+        materials: set[str] = set()
+        for p in self.printers.values():
+            telem = p.get("telemetry") if isinstance(p.get("telemetry"), dict) else {}
+            st = str(telem.get("state") or p.get("state") or "offline").strip().lower()
+            is_online = bool(telem.get("online", st != "offline"))
+            if is_online and st != "offline":
+                online += 1
+            if st in {"printing", "running", "heating", "active"}:
+                printing += 1
+                mat = str(p.get("material") or "").strip().upper()
+                if mat:
+                    materials.add(mat)
+            elif st in {"paused", "failed", "error"}:
+                paused_failed += 1
+        return {
+            "online_count": online,
+            "printing_count": printing,
+            "paused_or_failed": paused_failed,
+            "active_materials": sorted(materials),
+        }
+
+    def _push_fleet_to_air_hub(self) -> str:
+        if not self.air_quality_hub_url:
+            return "not-configured"
+        with self._hub_push_lock:
+            with self._lock:
+                latest_summary = dict(self._last_fleet_summary)
+            hdrs = {"Content-Type": "application/json"}
+            if self.air_quality_hub_token:
+                hdrs["Authorization"] = f"Bearer {self.air_quality_hub_token}"
+            ok, code, txt = self._http_call(
+                f"{self.air_quality_hub_url}/api/fleet",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps(latest_summary).encode("utf-8"),
+                timeout=4.0,
+            )
+            res = f"HTTP {code}" if ok else f"err({txt[:120]})"
+            with self._lock:
+                self._last_hub_push_result = res
+            return res
+
+    def _check_batch_finished_air_safety(self) -> dict[str, Any]:
+        if not self.air_quality_hub_url:
+            alert = self._emit_alert(
+                "batch_complete",
+                "Batch complete — air quality hub not configured (check ventilation manually).",
+                {"safe_to_enter": None},
+            )
+            with self._lock:
+                self._last_batch_alert = alert
+            return alert
+
+        ok, _code, txt = self._http_call(f"{self.air_quality_hub_url}/api/status", method="GET", timeout=4.0)
+        if not ok:
+            alert = self._emit_alert(
+                "batch_complete",
+                f"Batch complete — air quality hub unreachable ({txt[:80]}); verify ventilation before entering.",
+                {"safe_to_enter": None},
+            )
+            with self._lock:
+                self._last_batch_alert = alert
+            return alert
+        try:
+            hub_st = json.loads(txt)
+            if not isinstance(hub_st, dict) or "safe_to_enter" not in hub_st:
+                raise ValueError("malformed air hub response")
+        except ValueError:
+            alert = self._emit_alert(
+                "batch_complete",
+                "Batch complete — air quality hub returned invalid telemetry; verify ventilation before entering.",
+                {"safe_to_enter": None},
+            )
+            with self._lock:
+                self._last_batch_alert = alert
+            return alert
+
+        safe = bool(hub_st.get("safe_to_enter", False))
+        target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
+        severity = float(hub_st.get("severity", 1.0))
+        dominant = str(hub_st.get("dominant_pollutant") or "None")
+        purge_active = bool(hub_st.get("purge_active", False))
+
+        if safe and not purge_active and target_pct <= 20 and severity < 0.42:
+            msg = "Batch complete — lab air is clean"
+            is_clean = True
+        else:
+            msg = f"Batch complete — exhaust still purging (fan {target_pct}%, severity {severity:.2f}, dominant: {dominant})"
+            is_clean = False
+
+        alert = self._emit_alert(
+            "batch_complete",
+            msg,
+            {"safe_to_enter": is_clean, "hub_target_pct": target_pct, "hub_severity": severity, "dominant_pollutant": dominant},
+        )
+        with self._lock:
+            self._last_batch_alert = alert
+        return alert
+
+    def _sync_fleet_transitions(self) -> tuple[bool, bool]:
+        with self._lock:
+            prev = dict(self._last_fleet_summary)
+            cur = self._compute_fleet_summary_locked()
+            changed = cur != prev
+            batch_finished = int(prev.get("printing_count", 0)) > 0 and int(cur.get("printing_count", 0)) == 0
+            self._last_fleet_summary = cur
+        if changed:
+            self._push_fleet_to_air_hub()
+        if batch_finished:
+            batch_alert = self._check_batch_finished_air_safety()
+            if self.ai_supervisor_url:
+                self.request_ai_briefing({"event": "batch_complete", "fleet": cur, "batch_alert": batch_alert}, trigger="batch_complete")
+        return changed, batch_finished
+
+    # ------------------------------------------------------------------
+    # Printer Registry CRUD & Telemetry Polling
+    # ------------------------------------------------------------------
+
+    def _resolve_camera_url(self, printer: dict[str, Any]) -> str:
+        explicit = str(printer.get("camera_url") or "").strip()
+        if explicit:
+            return explicit
+        preset = PRINTER_PRESETS.get(str(printer.get("preset_id") or ""))
+        tmpl = str(preset.get("camera_template") or "") if preset else ""
+        if not tmpl:
+            return ""
+        host, _ = _printer_host_port(printer, int(preset.get("default_port", 80)) if preset else 80)
+        if not host:
+            return ""
+        access_code = str(printer.get("access_code") or "")
+        return tmpl.replace("{host}", host).replace("{access_code}", access_code)
+
+    def _redact_printer_view(self, printer: dict[str, Any]) -> dict[str, Any]:
+        safe = redact_secrets(printer)
+        pid = str(printer.get("id") or "")
+        safe["orcaslicer_octoprint_path"] = f"/slicer/{pid}"
+        safe["orcaslicer_moonraker_path"] = f"/slicer/{pid}"
+        safe["snapshot_path"] = f"/api/printers/{pid}/snapshot"
+        return safe
+
+    def upsert_printer(self, raw: dict[str, Any], *, explicit_id: str | None = None) -> dict[str, Any]:
+        """Add or update a printer in the multi-vendor fleet registry."""
+        if not isinstance(raw, dict):
+            raise ValueError("Printer payload must be a JSON object")
+        if len(json.dumps(raw).encode("utf-8")) > 24 * 1024:
+            raise ValueError("Printer payload exceeds 24 KB limit")
+
+        pid = str(explicit_id or raw.get("id") or raw.get("printer_id") or "").strip().lower()
+        if not _PRINTER_ID_RE.fullmatch(pid):
+            raise ValueError("Printer 'id' must match ^[a-z0-9][a-z0-9_-]{0,47}$")
+
+        with self._lock:
+            existing = dict(self.printers.get(pid) or {})
+            if not existing and len(self.printers) >= MAX_PRINTERS:
+                raise ValueError(f"Printer registry limit reached (max {MAX_PRINTERS})")
+
+        merged_in = _merge_preserved_secrets(dict(raw), existing) if existing else dict(raw)
+
+        preset_id = str(merged_in.get("preset_id") or merged_in.get("preset") or existing.get("preset_id") or "").strip().lower()
+        preset = PRINTER_PRESETS.get(preset_id) if preset_id else None
+        if preset_id and preset is None:
+            raise ValueError(f"Unknown preset_id '{preset_id}'")
+
+        driver = str(
+            merged_in.get("driver")
+            or (preset["driver"] if preset else "")
+            or existing.get("driver")
+            or "moonraker"
+        ).strip().lower()
+        if driver not in DRIVER_CLASSES:
+            raise ValueError(f"Unsupported driver '{driver}' (allowed: {', '.join(sorted(DRIVER_CLASSES.keys()))})")
+
+        default_port = int(preset["default_port"]) if preset else DRIVER_CLASSES[driver].default_port
+        raw_port = merged_in.get("port", existing.get("port", default_port))
+        if isinstance(raw_port, bool):
+            raise ValueError("port must be an integer")
+        port = int(raw_port) if raw_port not in (None, "") else default_port
+        if not (1 <= port <= 65535):
+            raise ValueError("port must be between 1 and 65535")
+
+        url_val = str(merged_in.get("url") or existing.get("url") or "").strip().rstrip("/")
+        host_val = str(merged_in.get("host") or existing.get("host") or "").strip()
+
+        if url_val:
+            ok_u, err_u = is_url_safe(url_val, allow_public=self.allow_public_urls, allow_loopback=self.allow_loopback_urls)
+            if not ok_u:
+                raise ValueError(f"Printer '{pid}' url rejected: {err_u}")
+            if not host_val:
+                host_val = str(urllib.parse.urlsplit(url_val).hostname or "")
+        elif host_val:
+            ok_h, err_h = is_host_safe(host_val, port, allow_public=self.allow_public_urls, allow_loopback=self.allow_loopback_urls)
+            if not ok_h:
+                raise ValueError(f"Printer '{pid}' host rejected: {err_h}")
+        else:
+            raise ValueError("Printer requires either 'host' or 'url'")
+
+        cam_url = str(merged_in.get("camera_url") if "camera_url" in merged_in else existing.get("camera_url", "")).strip()
+        if cam_url:
+            ok_c, err_c = is_url_safe(
+                cam_url,
+                allow_public=self.allow_public_urls,
+                allow_loopback=self.allow_loopback_urls,
+                allowed_schemes=("http", "https", "rtsp", "rtsps"),
+            )
+            if not ok_c:
+                raise ValueError(f"Printer '{pid}' camera_url rejected: {err_c}")
+
+        now = int(time.time())
+        record: dict[str, Any] = {
+            "id": pid,
+            "name": str(merged_in.get("name") or existing.get("name") or (preset["model"] if preset else pid)).strip()[:64],
+            "preset_id": preset_id,
+            "brand": str(merged_in.get("brand") or (preset["brand"] if preset else existing.get("brand") or "Custom")).strip()[:40],
+            "model": str(merged_in.get("model") or (preset["model"] if preset else existing.get("model") or driver)).strip()[:80],
+            "driver": driver,
+            "host": host_val,
+            "port": port,
+            "url": url_val,
+            "camera_url": cam_url,
+            "api_key": str(merged_in.get("api_key") if "api_key" in merged_in else existing.get("api_key", "")).strip(),
+            "access_code": str(merged_in.get("access_code") if "access_code" in merged_in else existing.get("access_code", "")).strip(),
+            "serial": str(merged_in.get("serial") if "serial" in merged_in else existing.get("serial", "")).strip()[:64],
+            "mainboard_id": str(merged_in.get("mainboard_id") if "mainboard_id" in merged_in else existing.get("mainboard_id", "")).strip()[:64],
+            "storage": str(merged_in.get("storage") or existing.get("storage") or "usb").strip()[:32],
+            "ftps_port": int(merged_in.get("ftps_port") or (preset.get("ftps_port") if preset else None) or existing.get("ftps_port") or 990),
+            "upload_port": int(merged_in.get("upload_port") or (preset.get("upload_port") if preset else None) or existing.get("upload_port") or 8898),
+            "tls_insecure": bool(merged_in.get("tls_insecure", existing.get("tls_insecure", True))),
+            "material": str(merged_in.get("material") or existing.get("material") or "PLA").strip().upper()[:24],
+            "toolheads_count": int(merged_in.get("toolheads_count") or (preset["toolheads"] if preset else existing.get("toolheads_count") or 1)),
+            "ams_supported": bool(merged_in.get("ams_supported", preset["ams_supported"] if preset else existing.get("ams_supported", False))),
+            "auto_pause": bool(merged_in.get("auto_pause", existing.get("auto_pause", False))),
+            "state": str(merged_in.get("state") or existing.get("state") or "idle").strip().lower()[:24],
+            "telemetry": existing.get("telemetry") or {
+                "online": False,
+                "state": str(merged_in.get("state") or "idle").strip().lower()[:24],
+                "nozzle_temp": None,
+                "nozzle_target": None,
+                "bed_temp": None,
+                "bed_target": None,
+                "chamber_temp": None,
+                "toolheads": [],
+                "progress_pct": 0.0,
+                "filename": "",
+                "updated_at": 0,
+                "error": "",
+            },
+            "ai": existing.get("ai") or {
+                "score": 0.0,
+                "is_failure": False,
+                "label": "idle",
+                "confidence": 0.0,
+                "worker_url": "",
+                "backend": "",
+                "latency_ms": 0.0,
+                "failure_streak": 0,
+                "pause_latched": False,
+                "last_check_ts": 0,
+                "last_pause_detail": "",
+            },
+            "created_at": int(existing.get("created_at") or now),
+            "updated_at": now,
+        }
+
+        if "state" in merged_in and merged_in["state"]:
+            record["telemetry"]["state"] = record["state"]
+            record["telemetry"]["online"] = record["state"] != "offline"
+
+        with self._lock:
+            self.printers[pid] = record
+            self._save_printers_locked()
+            view = self._redact_printer_view(record)
+
+        self._sync_fleet_transitions()
+        return view
+
+    def delete_printer(self, printer_id: str) -> bool:
+        pid = str(printer_id or "").strip().lower()
+        with self._lock:
+            if pid not in self.printers:
+                return False
+            del self.printers[pid]
+            self._prev_frames.pop(pid, None)
+            self._snapshot_cache.pop(pid, None)
+            self._save_printers_locked()
+        self._sync_fleet_transitions()
+        return True
+
+    def list_printers(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._redact_printer_view(self.printers[k]) for k in sorted(self.printers.keys())]
+
+    def get_printer(self, printer_id: str) -> dict[str, Any] | None:
+        pid = str(printer_id or "").strip().lower()
+        with self._lock:
+            p = self.printers.get(pid)
+            return self._redact_printer_view(p) if p else None
+
+    def _get_printer_internal(self, printer_id: str) -> dict[str, Any]:
+        pid = str(printer_id or "").strip().lower()
+        with self._lock:
+            p = self.printers.get(pid)
+            if p is None:
+                raise KeyError(f"Unknown printer '{pid}'")
+            return dict(p)
+
+    def poll_printer(self, printer_id: str) -> dict[str, Any]:
+        """Poll live status & temperatures from a printer using its native driver."""
+        printer = self._get_printer_internal(printer_id)
+        driver = self.drivers[printer["driver"]]
+        secrets_tuple = _printer_secrets(printer)
+        try:
+            telem = driver.poll(printer)
+            with self._lock:
+                cur = self.printers.get(printer["id"])
+                if cur is not None:
+                    cur["telemetry"] = telem
+                    cur["state"] = telem.get("state", "idle")
+                    cur["updated_at"] = int(time.time())
+                    view = self._redact_printer_view(cur)
+                else:
+                    view = redact_secrets(telem)
+            self._sync_fleet_transitions()
+            return {"ok": True, "printer": view, "telemetry": telem}
+        except Exception as exc:
+            err_msg = scrub_text(str(exc), secrets_tuple)[:200]
+            with self._lock:
+                cur = self.printers.get(printer["id"])
+                if cur is not None:
+                    old_t = dict(cur.get("telemetry") or {})
+                    old_t["online"] = False
+                    old_t["state"] = "offline"
+                    old_t["error"] = err_msg
+                    old_t["updated_at"] = int(time.time())
+                    cur["telemetry"] = old_t
+                    cur["state"] = "offline"
+                    view = self._redact_printer_view(cur)
+                else:
+                    view = {}
+            self._sync_fleet_transitions()
+            return {"ok": False, "error": err_msg, "printer": view}
+
+    def command_printer(self, printer_id: str, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Execute a native brand command (`pause`, `resume`, `cancel`, `estop`, `home`, `preheat`, `gcode`)."""
+        printer = self._get_printer_internal(printer_id)
+        driver = self.drivers[printer["driver"]]
+        res = driver.command(printer, action, params or {})
+        res["printer_id"] = printer["id"]
+        if res.get("detail"):
+            res["detail"] = scrub_text(str(res["detail"]), _printer_secrets(printer))
+        return res
+
+    # ------------------------------------------------------------------
+    # Uploads, G-code Archiving, Print Queue & Direct OrcaSlicer Gateway
+    # ------------------------------------------------------------------
+
+    def handle_upload(
+        self,
+        printer_id: str,
+        filename: str,
+        data: bytes,
+        *,
+        start_print: bool = False,
+        enqueue: bool = False,
+        source: str = "api",
+    ) -> dict[str, Any]:
+        """Validate, parse metadata, archive file, and push via native driver or enqueue."""
+        printer = self._get_printer_internal(printer_id)
+        safe_fn = validate_upload_filename(filename)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise ValueError(f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+        if not data:
+            raise ValueError("Uploaded file is empty")
+
+        sha256 = hashlib.sha256(data).hexdigest()
+        meta = parse_gcode_metadata(safe_fn, data)
+
+        archived_path = ""
+        if self.data_dir is not None:
+            up_dir = (self.data_dir / "uploads" / printer["id"]).resolve()
+            up_dir.mkdir(parents=True, exist_ok=True)
+            dest = (up_dir / safe_fn).resolve()
+            if dest.parent != up_dir:
+                raise ValueError("Unsafe archive destination path")
+            _atomic_write_bytes(dest, data, mode=0o640)
+            archived_path = str(dest)
+
+        job_id = f"job-{secrets.token_hex(6)}"
+        job_rec: dict[str, Any] = {
+            "id": job_id,
+            "printer_id": printer["id"],
+            "filename": safe_fn,
+            "size_bytes": len(data),
+            "sha256": sha256,
+            "source": source,
+            "metadata": meta,
+            "archived_path": archived_path,
+            "start_print": bool(start_print),
+            "status": "queued" if enqueue else "uploaded",
+            "created_at": int(time.time()),
+        }
+
+        if enqueue:
+            with self._lock:
+                if len(self.queue) >= MAX_QUEUE_ITEMS:
+                    raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
+                self.queue.append(job_rec)
+                self._save_queue_locked()
+            return {
+                "ok": True,
+                "queued": True,
+                "job": {k: v for k, v in job_rec.items() if k != "archived_path"},
+                "printer_id": printer["id"],
+                "filename": safe_fn,
+                "metadata": meta,
+            }
+
+        driver = self.drivers[printer["driver"]]
+        driver_res = driver.upload(printer, safe_fn, data, start_print=start_print)
+        driver_res["detail"] = scrub_text(str(driver_res.get("detail") or ""), _printer_secrets(printer))
+        job_rec["status"] = "printing" if driver_res.get("print_started") else ("uploaded" if driver_res.get("ok") else "upload_failed")
+        job_rec["driver_result"] = driver_res
+
+        if meta.get("filament_type"):
+            with self._lock:
+                if printer["id"] in self.printers:
+                    self.printers[printer["id"]]["material"] = normalize_material(str(meta["filament_type"]))
+                    self._save_printers_locked()
+        if driver_res.get("print_started") and meta.get("filament_grams"):
+            try:
+                self.record_material_usage(str(meta.get("filament_type") or printer.get("material") or "OTHER"), float(meta["filament_grams"]))
+            except ValueError:
+                pass
+
+        return {
+            "ok": bool(driver_res.get("ok")),
+            "queued": False,
+            "printer_id": printer["id"],
+            "filename": safe_fn,
+            "size_bytes": len(data),
+            "sha256": sha256,
+            "print_started": bool(driver_res.get("print_started")),
+            "metadata": meta,
+            "driver_result": driver_res,
+            "job": {k: v for k, v in job_rec.items() if k != "archived_path"},
+        }
+
+    def list_queue(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [{k: v for k, v in item.items() if k != "archived_path"} for item in self.queue]
+
+    def enqueue_job(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise ValueError("Queue payload must be a JSON object")
+        pid = str(raw.get("printer_id") or "").strip().lower()
+        self._get_printer_internal(pid)
+        safe_fn = validate_upload_filename(str(raw.get("filename") or ""))
+        data_b64 = raw.get("data_b64")
+        if data_b64:
+            raw_bytes = base64.b64decode(str(data_b64), validate=True)
+            return self.handle_upload(pid, safe_fn, raw_bytes, start_print=False, enqueue=True, source="queue-api")
+
+        archived_path = ""
+        size_bytes = 0
+        sha256 = ""
+        meta: dict[str, Any] = {}
+        if self.data_dir is not None:
+            candidate = (self.data_dir / "uploads" / pid / safe_fn).resolve()
+            expected_dir = (self.data_dir / "uploads" / pid).resolve()
+            if candidate.parent == expected_dir and candidate.is_file():
+                b = candidate.read_bytes()
+                archived_path = str(candidate)
+                size_bytes = len(b)
+                sha256 = hashlib.sha256(b).hexdigest()
+                meta = parse_gcode_metadata(safe_fn, b)
+
+        job_rec = {
+            "id": f"job-{secrets.token_hex(6)}",
+            "printer_id": pid,
+            "filename": safe_fn,
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+            "source": "queue-api",
+            "metadata": meta,
+            "archived_path": archived_path,
+            "start_print": False,
+            "status": "queued",
+            "created_at": int(time.time()),
+        }
+        with self._lock:
+            if len(self.queue) >= MAX_QUEUE_ITEMS:
+                raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
+            self.queue.append(job_rec)
+            self._save_queue_locked()
+        return {"ok": True, "job": {k: v for k, v in job_rec.items() if k != "archived_path"}}
+
+    def start_queued_job(self, job_id: str) -> dict[str, Any]:
+        jid = str(job_id or "").strip()
+        with self._lock:
+            target = next((item for item in self.queue if item.get("id") == jid), None)
+            if target is None:
+                raise KeyError(f"Queue job '{jid}' not found")
+            job_copy = dict(target)
+
+        pid = str(job_copy["printer_id"])
+        fn = str(job_copy["filename"])
+        arch = str(job_copy.get("archived_path") or "")
+        if not arch or not Path(arch).is_file():
+            raise ValueError("Queued job file is not archived on disk")
+        data = Path(arch).read_bytes()
+        printer = self._get_printer_internal(pid)
+        driver = self.drivers[printer["driver"]]
+        dres = driver.upload(printer, fn, data, start_print=True)
+        with self._lock:
+            for item in self.queue:
+                if item.get("id") == jid:
+                    item["status"] = "started" if dres.get("ok") else "failed"
+                    item["started_at"] = int(time.time())
+                    break
+            self._save_queue_locked()
+        return {"ok": bool(dres.get("ok")), "job_id": jid, "printer_id": pid, "filename": fn, "driver_result": dres}
+
+    def delete_queued_job(self, job_id: str) -> bool:
+        jid = str(job_id or "").strip()
+        with self._lock:
+            before = len(self.queue)
+            self.queue = [item for item in self.queue if item.get("id") != jid]
+            if len(self.queue) == before:
+                return False
+            self._save_queue_locked()
+            return True
+
+    # ------------------------------------------------------------------
+    # Unified Camera Snapshot Proxy (2s Cache, SSRF-Guarded, Zero Secret Leak)
+    # ------------------------------------------------------------------
+
+    def fetch_printer_snapshot(self, printer_id: str, *, bypass_cache: bool = False) -> tuple[bytes, str]:
+        printer = self._get_printer_internal(printer_id)
+        pid = printer["id"]
+        now = time.monotonic()
+
+        if not bypass_cache:
+            with self._lock:
+                cached = self._snapshot_cache.get(pid)
+                if cached is not None and (now - cached[0]) <= SNAPSHOT_CACHE_TTL_SEC:
+                    return cached[1], cached[2]
+
+        cam_url = self._resolve_camera_url(printer)
+        if not cam_url:
+            raise ValueError(f"Printer '{pid}' has no camera_url configured")
+
+        scheme = urllib.parse.urlsplit(cam_url).scheme.lower()
+        fetch_url = cam_url
+        hdrs: dict[str, str] = {}
+        if scheme in {"rtsp", "rtsps"}:
+            if not self.go2rtc_url:
+                raise ValueError(
+                    f"Printer '{pid}' uses {scheme.upper()} camera; configure GO2RTC_URL or deploy go2rtc-camera-hub to proxy snapshots"
+                )
+            fetch_url = f"{self.go2rtc_url}/api/frame.jpeg?src={urllib.parse.quote(pid)}"
+        elif printer["driver"] == "prusalink" and printer.get("api_key"):
+            hdrs["X-Api-Key"] = str(printer["api_key"])
+
+        try:
+            raw, ctype = self._http_fetch_bytes(fetch_url, headers=hdrs, timeout=8.0, max_bytes=MAX_SNAPSHOT_BYTES)
+        except Exception as exc:
+            raise OSError(scrub_text(str(exc), _printer_secrets(printer))) from None
+
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            ctype = "image/png"
+        elif not ctype.startswith("image/"):
+            ctype = "image/jpeg"
+
+        with self._lock:
+            self._snapshot_cache[pid] = (now, raw, ctype)
+        return raw, ctype
+
+    # ------------------------------------------------------------------
+    # Distributed Local AI Vision Worker Pool & Safe-By-Default Auto-Pause
+    # ------------------------------------------------------------------
+
+    def register_ai_worker(self, raw: dict[str, Any], *, persist: bool = True) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise ValueError("AI worker payload must be a JSON object")
+        url = str(raw.get("url") or "").strip().rstrip("/")
+        ok_u, err_u = is_url_safe(url, allow_public=self.allow_public_urls, allow_loopback=self.allow_loopback_urls)
+        if not ok_u:
+            raise ValueError(f"AI worker URL rejected by SSRF guard: {err_u}")
+
+        wid = str(raw.get("id") or "").strip().lower()
+        if not wid:
+            digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
+            wid = f"ai-{digest}"
+        if not _WORKER_ID_RE.fullmatch(wid):
+            raise ValueError("AI worker 'id' must match ^[a-z0-9][a-z0-9_-]{0,47}$")
+
+        with self._lock:
+            if wid not in self.ai_workers and len(self.ai_workers) >= MAX_AI_WORKERS:
+                raise ValueError(f"AI worker limit reached (max {MAX_AI_WORKERS})")
+            prev = dict(self.ai_workers.get(wid) or {})
+            entry = {
+                "id": wid,
+                "name": str(raw.get("name") or prev.get("name") or wid)[:64],
+                "url": url,
+                "enabled": bool(raw.get("enabled", prev.get("enabled", True))),
+                "source": str(raw.get("source") or prev.get("source") or "api")[:32],
+                "healthy": bool(prev.get("healthy", True)),
+                "requests": int(prev.get("requests", 0)),
+                "failures": int(prev.get("failures", 0)),
+                "last_latency_ms": float(prev.get("last_latency_ms", 0.0)),
+                "last_backend": str(prev.get("last_backend", "")),
+                "last_error": str(prev.get("last_error", "")),
+                "last_seen": int(prev.get("last_seen", 0)),
+            }
+            self.ai_workers[wid] = entry
+            if persist:
+                self._save_workers_locked()
+            return redact_secrets(entry)
+
+    def delete_ai_worker(self, worker_id: str) -> bool:
+        wid = str(worker_id or "").strip().lower()
+        with self._lock:
+            if wid not in self.ai_workers:
+                return False
+            del self.ai_workers[wid]
+            self._save_workers_locked()
+            return True
+
+    def list_ai_workers(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [redact_secrets(self.ai_workers[k]) for k in sorted(self.ai_workers.keys())]
+
+    def _infer_with_distributed_workers(
+        self,
+        printer: dict[str, Any],
+        raw_bytes: bytes,
+    ) -> dict[str, Any]:
+        """Dispatch snapshot to remote AI phone workers (round-robin + failover), else local stdlib fallback."""
+        pid = printer["id"]
+        with self._lock:
+            enabled_ids = [wid for wid in sorted(self.ai_workers.keys()) if self.ai_workers[wid].get("enabled", True)]
+            ordered_ids: list[str] = []
+            if enabled_ids:
+                start = self._ai_rr_index % len(enabled_ids)
+                self._ai_rr_index = (self._ai_rr_index + 1) % len(enabled_ids)
+                rotated = enabled_ids[start:] + enabled_ids[:start]
+                # Prefer currently healthy workers first while still failing over to previously unhealthy ones
+                healthy = [wid for wid in rotated if self.ai_workers[wid].get("healthy", True)]
+                unhealthy = [wid for wid in rotated if not self.ai_workers[wid].get("healthy", True)]
+                ordered_ids = healthy + unhealthy
+            workers_snap = [(wid, dict(self.ai_workers[wid])) for wid in ordered_ids]
+
+        if workers_snap:
+            payload = {
+                "printer_id": pid,
+                "image_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                "printer_state": str((printer.get("telemetry") or {}).get("state") or printer.get("state") or "idle"),
+                "material": str(printer.get("material") or "PLA"),
+                "brand": str(printer.get("brand") or ""),
+                "model": str(printer.get("model") or ""),
+            }
+            body = json.dumps(payload).encode("utf-8")
+            hdrs = {"Content-Type": "application/json"}
+            if self.ai_vision_token:
+                hdrs["Authorization"] = f"Bearer {self.ai_vision_token}"
+
+            for wid, wobj in workers_snap:
+                w_url = str(wobj["url"]).rstrip("/")
+                t0 = time.monotonic()
+                ok, code, txt = self._http_call(
+                    f"{w_url}/api/infer",
+                    method="POST",
+                    headers=hdrs,
+                    body=body,
+                    timeout=8.0,
+                    max_bytes=MAX_AI_RESP_BYTES,
+                )
+                elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                if ok:
+                    try:
+                        resp_obj = json.loads(txt)
+                        if not isinstance(resp_obj, dict):
+                            raise ValueError("non-dict AI worker response")
+                        raw_score = resp_obj.get("score", resp_obj.get("failure_score", resp_obj.get("confidence", 0.0)))
+                        score = max(0.0, min(1.0, float(raw_score)))
+                        is_fail = bool(resp_obj.get("is_failure", score >= self.score_threshold))
+                        label = str(resp_obj.get("label") or resp_obj.get("class") or ("spaghetti" if is_fail else "ok"))[:48]
+                        conf = max(0.0, min(1.0, float(resp_obj.get("confidence", score if is_fail else (1.0 - score)))))
+                        backend = str(resp_obj.get("backend") or resp_obj.get("model") or "remote-ai-node")[:48]
+                        lat = float(resp_obj.get("latency_ms", elapsed_ms))
+                        with self._lock:
+                            if wid in self.ai_workers:
+                                self.ai_workers[wid]["healthy"] = True
+                                self.ai_workers[wid]["requests"] = int(self.ai_workers[wid].get("requests", 0)) + 1
+                                self.ai_workers[wid]["last_latency_ms"] = round(lat, 1)
+                                self.ai_workers[wid]["last_backend"] = backend
+                                self.ai_workers[wid]["last_error"] = ""
+                                self.ai_workers[wid]["last_seen"] = int(time.time())
+                        return {
+                            "score": round(score, 4),
+                            "is_failure": is_fail,
+                            "label": label,
+                            "confidence": round(conf, 4),
+                            "worker_url": redact_url(w_url),
+                            "backend": backend,
+                            "latency_ms": round(lat, 1),
+                        }
+                    except (ValueError, TypeError) as exc:
+                        err_txt = f"Invalid AI worker JSON: {exc}"
+                else:
+                    err_txt = f"HTTP {code}: {txt[:120]}"
+
+                with self._lock:
+                    if wid in self.ai_workers:
+                        self.ai_workers[wid]["healthy"] = False
+                        self.ai_workers[wid]["failures"] = int(self.ai_workers[wid].get("failures", 0)) + 1
+                        self.ai_workers[wid]["last_error"] = redact_url(err_txt)[:160]
+
+        # All remote AI phones unreachable or none configured -> deterministic local stdlib fallback
+        with self._lock:
+            prev = self._prev_frames.get(pid)
+            self._prev_frames[pid] = raw_bytes[:65536]
+        return analyze_frame_local(raw_bytes, prev, threshold=self.score_threshold)
+
+    def run_ai_check(self, printer_id: str, *, image_bytes: bytes | None = None) -> dict[str, Any]:
+        """Run distributed AI failure detection on a printer and apply safe-by-default auto-pause policy."""
+        printer = self._get_printer_internal(printer_id)
+        pid = printer["id"]
+
+        if image_bytes is None:
+            raw_bytes, _ctype = self.fetch_printer_snapshot(pid, bypass_cache=True)
+        else:
+            if len(image_bytes) > MAX_SNAPSHOT_BYTES:
+                raise ValueError("Image exceeds 4 MB limit")
+            raw_bytes = image_bytes
+
+        inf = self._infer_with_distributed_workers(printer, raw_bytes)
+
+        should_incident = False
+        per_printer_auto_pause = False
+        with self._lock:
+            cur = self.printers[pid]
+            ai_state = dict(cur.get("ai") or {})
+            streak = int(ai_state.get("failure_streak", 0))
+            latched = bool(ai_state.get("pause_latched", False))
+            if inf["is_failure"]:
+                streak += 1
+            else:
+                streak = 0
+                latched = False
+
+            should_incident = streak >= self.streak_threshold and not latched
+            if should_incident:
+                latched = True
+
+            per_printer_auto_pause = bool(cur.get("auto_pause", False))
+            ai_state.update(
+                {
+                    "score": inf["score"],
+                    "is_failure": inf["is_failure"],
+                    "label": inf["label"],
+                    "confidence": inf["confidence"],
+                    "worker_url": inf["worker_url"],
+                    "backend": inf["backend"],
+                    "latency_ms": inf["latency_ms"],
+                    "failure_streak": streak,
+                    "pause_latched": latched,
+                    "last_check_ts": int(time.time()),
+                }
+            )
+            cur["ai"] = ai_state
+
+        pause_triggered = False
+        pause_detail = ""
+        effective_auto_pause = self.auto_pause and per_printer_auto_pause
+
+        # Deterministic hardware safety ALWAYS executes unconditionally BEFORE any optional advisory LLM hook!
+        if should_incident:
+            if effective_auto_pause:
+                try:
+                    cmd_res = self.command_printer(pid, "pause")
+                    pause_triggered = bool(cmd_res.get("ok"))
+                    pause_detail = f"native {printer['driver']} pause: {'ok' if pause_triggered else cmd_res.get('detail', 'failed')}"
+                except Exception as exc:
+                    pause_detail = f"native pause error: {scrub_text(str(exc), _printer_secrets(printer))[:140]}"
+                if pause_triggered:
+                    with self._lock:
+                        self.pause_triggered_count += 1
+                self._emit_alert(
+                    "print_failure_pause",
+                    f"[{pid}] Auto-pause triggered ({pause_detail}) after {streak}/{self.streak_threshold} detections (score={inf['score']}, label={inf['label']}).",
+                    {"printer_id": pid, "score": inf["score"], "label": inf["label"], "worker_url": inf["worker_url"]},
+                )
+            else:
+                why = "global AUTO_PAUSE=FALSE" if not self.auto_pause else "printer auto_pause=false"
+                pause_detail = f"alert-only ({why})"
+                self._emit_alert(
+                    "print_failure_alert",
+                    f"[{pid}] Print failure detected ({streak}/{self.streak_threshold}, score={inf['score']}, label={inf['label']}) — {pause_detail}.",
+                    {"printer_id": pid, "score": inf["score"], "label": inf["label"], "worker_url": inf["worker_url"]},
+                )
+            with self._lock:
+                if pid in self.printers:
+                    self.printers[pid]["ai"]["last_pause_detail"] = pause_detail
+
+        # Strictly advisory LLM hook AFTER deterministic pause/alert has completed!
+        ai_briefing = None
+        if should_incident and self.ai_supervisor_url:
+            ai_briefing = self.request_ai_briefing(
+                {
+                    "event": "print_failure",
+                    "printer_id": pid,
+                    "brand": printer.get("brand"),
+                    "model": printer.get("model"),
+                    "score": inf["score"],
+                    "label": inf["label"],
+                    "streak": streak,
+                    "pause_triggered": pause_triggered,
+                },
+                trigger="print_failure",
+            )
+
+        rec = {
+            "ts": int(time.time()),
+            "printer_id": pid,
+            **inf,
+            "failure_streak": streak,
+            "streak_threshold": self.streak_threshold,
+            "auto_pause_effective": effective_auto_pause,
+            "pause_triggered": pause_triggered,
+            "pause_detail": pause_detail,
+            "ai_briefing": ai_briefing,
+        }
+        with self._lock:
+            self.ai_history.appendleft(rec)
+        return rec
+
+    # ------------------------------------------------------------------
+    # Material Accounting & Optional Local AI Supervisor Briefing
+    # ------------------------------------------------------------------
+
+    def record_material_usage(self, material: str, grams: float) -> dict[str, Any]:
+        if isinstance(grams, bool):
+            raise ValueError("grams must be numeric")
+        gv = float(grams)
+        if not math.isfinite(gv) or gv <= 0.0:
+            raise ValueError("grams must be a positive finite number")
+        mat = normalize_material(material)
+        with self._lock:
+            self.material_grams[mat] = round(self.material_grams.get(mat, 0.0) + gv, 2)
+            self._save_hub_state_locked()
+            snap = dict(self.material_grams)
+        return {"material": mat, "added_grams": round(gv, 2), "material_grams": snap}
+
+    def request_ai_briefing(self, context: dict[str, Any] | None = None, *, trigger: str = "manual") -> dict[str, Any]:
+        with self._lock:
+            fleet_snap = dict(self._last_fleet_summary)
+            mat_snap = dict(self.material_grams)
+            workers_n = len(self.ai_workers)
+        ctx = context if context is not None else {
+            "fleet": fleet_snap,
+            "material_grams": mat_snap,
+            "ai_workers": workers_n,
+        }
+        ctx_json = json.dumps(redact_secrets(ctx))
+        if len(ctx_json.encode("utf-8")) > MAX_AI_CTX_BYTES:
+            raise ValueError("AI briefing context exceeds 16 KB limit")
+        deterministic = (
+            f"Fleet: {fleet_snap['printing_count']} printing / {fleet_snap['online_count']} online, "
+            f"paused/failed={fleet_snap['paused_or_failed']}, remote_ai_phones={workers_n}."
+        )
+        if not self.ai_supervisor_url:
+            res = {
+                "ok": False,
+                "trigger": trigger,
+                "error": "AI_SUPERVISOR_URL not configured",
+                "deterministic_summary": deterministic,
+                "ts": int(time.time()),
+            }
+            with self._lock:
+                self._last_ai_briefing = res
+            return res
+
+        url = self.ai_supervisor_url.rstrip("/")
+        if not url.endswith("/chat/completions"):
+            url = url + "/v1/chat/completions"
+
+        req_payload = {
+            "model": self.ai_supervisor_model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a concise 3D print farm supervisor. Summarize status and safety recommendations in <= 3 sentences.",
+                },
+                {"role": "user", "content": ctx_json},
+            ],
+            "max_tokens": 160,
+            "temperature": 0.2,
+        }
+        ok, code, txt = self._http_call(
+            url,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(req_payload).encode("utf-8"),
+            timeout=6.0,
+            max_bytes=MAX_AI_RESP_BYTES,
+        )
+        if not ok:
+            res = {
+                "ok": False,
+                "trigger": trigger,
+                "error": f"AI supervisor unavailable (HTTP {code}): {txt[:160]}",
+                "deterministic_summary": deterministic,
+                "ts": int(time.time()),
+            }
+            with self._lock:
+                self._last_ai_briefing = res
+            return res
+
+        briefing_txt = ""
+        try:
+            parsed = json.loads(txt)
+            choices = parsed.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg_obj = choices[0].get("message") or {}
+                briefing_txt = str(msg_obj.get("content") or choices[0].get("text") or "").strip()[:1000]
+        except ValueError:
+            briefing_txt = txt[:400]
+
+        res = {
+            "ok": bool(briefing_txt),
+            "trigger": trigger,
+            "briefing": briefing_txt or deterministic,
+            "deterministic_summary": deterministic,
+            "ts": int(time.time()),
+        }
+        with self._lock:
+            self._last_ai_briefing = res
+        return res
+
+    # ------------------------------------------------------------------
+    # Background Poll & Distributed AI Inspection Threads
+    # ------------------------------------------------------------------
+
+    def start_background_threads(self) -> None:
+        self._stop.clear()
+        if self._poll_thread is None or not self._poll_thread.is_alive():
+            self._poll_thread = threading.Thread(target=self._poll_loop, name="printfarm-hub-poll", daemon=True)
+            self._poll_thread.start()
+        if self._ai_thread is None or not self._ai_thread.is_alive():
+            self._ai_thread = threading.Thread(target=self._ai_loop, name="printfarm-hub-ai", daemon=True)
+            self._ai_thread.start()
+
+    def stop_background_threads(self) -> None:
+        self._stop.set()
+
+    def _poll_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                pids = list(self.printers.keys())
+            for pid in pids:
+                if self._stop.is_set():
+                    break
+                try:
+                    self.poll_printer(pid)
+                except Exception:
+                    pass
+            self._stop.wait(self.poll_interval_sec)
+
+    def _ai_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                active_pids = [
+                    pid
+                    for pid, p in self.printers.items()
+                    if str((p.get("telemetry") or {}).get("state") or p.get("state") or "").lower() == "printing"
+                ]
+            for pid in active_pids:
+                if self._stop.is_set():
+                    break
+                try:
+                    self.run_ai_check(pid)
+                except Exception:
+                    pass
+            self._stop.wait(self.ai_check_interval_sec)
+
+    # ------------------------------------------------------------------
+    # Hub Status View (All Secrets Strictly Redacted)
+    # ------------------------------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "service": "printfarm-hub",
+                "preset_count": len(PRINTER_PRESETS),
+                "drivers": sorted(DRIVER_CLASSES.keys()),
+                "auto_pause": self.auto_pause,
+                "streak_threshold": self.streak_threshold,
+                "score_threshold": self.score_threshold,
+                "pause_triggered_count": self.pause_triggered_count,
+                "fleet": dict(self._last_fleet_summary),
+                "printers": [self._redact_printer_view(self.printers[k]) for k in sorted(self.printers.keys())],
+                "queue": [{k: v for k, v in item.items() if k != "archived_path"} for item in self.queue],
+                "ai_workers": [redact_secrets(self.ai_workers[k]) for k in sorted(self.ai_workers.keys())],
+                "integrations": {
+                    "air_quality_hub": redact_url(self.air_quality_hub_url) if self.air_quality_hub_url else "",
+                    "spoolman": redact_url(self.spoolman_url) if self.spoolman_url else "",
+                    "go2rtc": redact_url(self.go2rtc_url) if self.go2rtc_url else "",
+                    "ai_supervisor": redact_url(self.ai_supervisor_url) if self.ai_supervisor_url else "",
+                    "mqtt_configured": bool(self.mqtt_host),
+                    "alert_webhook_configured": bool(self.alert_webhook_url),
+                },
+                "material_grams": dict(self.material_grams),
+                "last_hub_push_result": self._last_hub_push_result,
+                "last_batch_alert": self._last_batch_alert,
+                "last_ai_briefing": self._last_ai_briefing,
+                "alerts": list(self.alerts)[:30],
+                "ai_history": list(self.ai_history)[:30],
+            }
+
+
+# ---------------------------------------------------------------------------
+# Built-In Zero-CDN, 100% XSS-Safe Dark Industrial Web Control Center
+# (Strictly document.createElement + textContent only; zero raw HTML injection!)
+# ---------------------------------------------------------------------------
+
+_WEB_UI_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PhoneCluster PrintFarm Hub</title>
+<style>
+:root{--bg:#0b0f14;--panel:#131922;--panel2:#1a2230;--border:#293548;--text:#e6edf3;--muted:#8b949e;--accent:#2f81f7;--ok:#2ea043;--warn:#d29922;--err:#f85149;--pill:#21262d;}
+*{box-sizing:border-box;}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);font-size:14px;}
+header{background:var(--panel);border-bottom:1px solid var(--border);padding:14px 20px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;}
+.brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+.brand h1{margin:0;font-size:18px;letter-spacing:.3px;}
+.pills{display:flex;flex-wrap:wrap;gap:6px;}
+.pill{background:var(--pill);border:1px solid var(--border);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;}
+.pill.ok{border-color:var(--ok);color:#7ee787;}
+.pill.warn{border-color:var(--warn);color:#f2cc60;}
+.pill.err{border-color:var(--err);color:#ff7b72;}
+.pill.accent{border-color:var(--accent);color:#79c0ff;}
+.authbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+input,select,button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px;}
+button{cursor:pointer;font-weight:600;}
+button:hover{border-color:var(--accent);}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;}
+button.danger{background:#6e1a1a;border-color:var(--err);color:#ffdcd7;}
+button.warn{background:#5a4109;border-color:var(--warn);color:#fff2cc;}
+button.small{padding:4px 8px;font-size:12px;}
+nav{background:var(--panel);border-bottom:1px solid var(--border);padding:0 20px;display:flex;gap:4px;overflow-x:auto;}
+.tab-btn{background:transparent;border:none;border-bottom:2px solid transparent;border-radius:0;padding:10px 14px;color:var(--muted);font-weight:600;}
+.tab-btn.active{color:var(--text);border-bottom-color:var(--accent);}
+main{padding:18px 20px;max-width:1440px;margin:0 auto;}
+.view{display:none;}
+.view.active{display:block;}
+.toast{position:fixed;bottom:16px;right:16px;background:var(--panel2);border:1px solid var(--accent);padding:10px 14px;border-radius:8px;max-width:420px;display:none;z-index:99;}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px;}
+.cam-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:14px;}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;}
+.card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;}
+.card-title{font-weight:700;font-size:15px;}
+.muted{color:var(--muted);font-size:12px;}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}
+.metric{background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:7px 9px;}
+.metric-lbl{font-size:11px;color:var(--muted);}
+.metric-val{font-size:15px;font-weight:700;margin-top:2px;}
+.prog-wrap{background:var(--panel2);border:1px solid var(--border);border-radius:999px;height:10px;overflow:hidden;}
+.prog-bar{background:var(--accent);height:100%;width:0%;transition:width .3s;}
+.snap{width:100%;height:190px;object-fit:cover;border-radius:6px;background:#05070a;border:1px solid var(--border);}
+.cam-snap{width:100%;height:260px;object-fit:cover;border-radius:6px;background:#05070a;border:1px solid var(--border);}
+.btn-row{display:flex;flex-wrap:wrap;gap:6px;}
+.codebox{background:#080c11;border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;word-break:break-all;}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;margin-bottom:12px;}
+.field{display:flex;flex-direction:column;gap:4px;}
+.field label{font-size:12px;color:var(--muted);}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden;}
+th,td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;font-size:12px;}
+th{background:var(--panel2);color:var(--muted);font-weight:600;}
+.preset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin-top:12px;}
+.preset-card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px;cursor:pointer;display:flex;flex-direction:column;gap:4px;}
+.preset-card:hover,.preset-card.selected{border-color:var(--accent);background:var(--panel2);}
+.brand-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;}
+.section-box{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:16px;}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>PhoneCluster PrintFarm Hub</h1>
+    <div class="pills" id="header-pills"></div>
+  </div>
+  <div class="authbar">
+    <input id="token-input" type="password" placeholder="Paste APP_API_TOKEN for controls" size="26">
+    <button id="token-save" class="small primary">Use Token</button>
+    <button id="token-clear" class="small">Clear</button>
+    <button id="refresh-btn" class="small">Refresh</button>
+  </div>
+</header>
+<nav id="nav-tabs">
+  <button class="tab-btn active" data-tab="fleet">Fleet Overview</button>
+  <button class="tab-btn" data-tab="cameras">Camera Wall</button>
+  <button class="tab-btn" data-tab="slicer">OrcaSlicer &amp; Queue</button>
+  <button class="tab-btn" data-tab="ai">AI Vision Phones</button>
+  <button class="tab-btn" data-tab="add">Add Printer (Presets)</button>
+</nav>
+<main>
+  <section id="view-fleet" class="view active">
+    <div class="grid" id="fleet-grid"></div>
+  </section>
+  <section id="view-cameras" class="view">
+    <div class="cam-grid" id="camera-grid"></div>
+  </section>
+  <section id="view-slicer" class="view">
+    <div class="section-box">
+      <h3>Direct File Upload (G-code / .bgcode / .3mf / .gcode.3mf)</h3>
+      <div class="form-grid">
+        <div class="field"><label for="up-printer">Target Printer</label><select id="up-printer"></select></div>
+        <div class="field"><label for="up-file">Sliced File (max 64 MB)</label><input id="up-file" type="file" accept=".gcode,.bgcode,.3mf,.gco"></div>
+        <div class="field"><label for="up-mode">Action</label>
+          <select id="up-mode">
+            <option value="upload">Upload Only</option>
+            <option value="print">Upload &amp; Start Print</option>
+            <option value="queue">Add to Print Queue</option>
+          </select>
+        </div>
+      </div>
+      <button id="up-submit" class="primary">Send File</button>
+    </div>
+    <div class="section-box">
+      <h3>OrcaSlicer Native Setup (Zero Plugins Required)</h3>
+      <p class="muted">In OrcaSlicer Printer Settings -&gt; Physical Printer -&gt; Host Type: select OctoPrint OR Klipper/Moonraker, paste the printer URL below, and set API Key to your PhoneCluster APP_API_TOKEN.</p>
+      <div id="orcaslicer-urls"></div>
+    </div>
+    <div class="section-box">
+      <h3>Print Queue</h3>
+      <table>
+        <thead><tr><th>Job ID</th><th>Printer</th><th>File</th><th>Metadata</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody id="queue-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+  <section id="view-ai" class="view">
+    <div class="section-box">
+      <h3>Register Remote AI Vision Phone</h3>
+      <div class="form-grid">
+        <div class="field"><label for="aiw-url">AI Worker URL (LAN / WireGuard)</label><input id="aiw-url" placeholder="http://10.77.2.2:8181"></div>
+        <div class="field"><label for="aiw-name">Friendly Name</label><input id="aiw-name" placeholder="pixel-vision-node"></div>
+      </div>
+      <div class="btn-row">
+        <button id="aiw-add" class="primary">Register AI Phone</button>
+        <button id="ai-briefing-btn">Request Advisory LLM Briefing</button>
+      </div>
+      <div id="ai-briefing-out" class="codebox" style="margin-top:10px;display:none;"></div>
+    </div>
+    <div class="section-box">
+      <h3>Active AI Vision Workers</h3>
+      <table>
+        <thead><tr><th>ID</th><th>URL</th><th>Status</th><th>Backend</th><th>Latency</th><th>Req / Fail</th><th>Action</th></tr></thead>
+        <tbody id="workers-tbody"></tbody>
+      </table>
+    </div>
+    <div class="section-box">
+      <h3>Recent Alerts &amp; AI Detections</h3>
+      <table>
+        <thead><tr><th>Time</th><th>Kind / Printer</th><th>Detail</th></tr></thead>
+        <tbody id="alerts-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+  <section id="view-add" class="view">
+    <div class="section-box">
+      <h3>Configure &amp; Save Printer</h3>
+      <div class="form-grid">
+        <div class="field"><label for="p-id">Printer ID (a-z0-9_-)</label><input id="p-id" placeholder="snapmaker-u1-lab"></div>
+        <div class="field"><label for="p-name">Display Name</label><input id="p-name" placeholder="Snapmaker U1"></div>
+        <div class="field"><label for="p-preset">Preset ID</label><input id="p-preset" placeholder="snapmaker-u1"></div>
+        <div class="field"><label for="p-driver">Driver</label>
+          <select id="p-driver">
+            <option value="moonraker">moonraker</option>
+            <option value="octoprint">octoprint</option>
+            <option value="prusalink">prusalink</option>
+            <option value="bambu_lan">bambu_lan</option>
+            <option value="elegoo_sdcp">elegoo_sdcp</option>
+            <option value="snapmaker_v1">snapmaker_v1</option>
+            <option value="flashforge">flashforge</option>
+            <option value="duet_rrf">duet_rrf</option>
+          </select>
+        </div>
+        <div class="field"><label for="p-host">LAN Host / IP</label><input id="p-host" placeholder="192.168.1.50"></div>
+        <div class="field"><label for="p-port">Port</label><input id="p-port" type="number" value="7125"></div>
+        <div class="field"><label for="p-apikey">API Key / Token</label><input id="p-apikey" type="password" placeholder="Optional X-Api-Key / Token"></div>
+        <div class="field"><label for="p-access">Bambu Access Code</label><input id="p-access" type="password" placeholder="8-char LAN Access Code"></div>
+        <div class="field"><label for="p-serial">Serial / Mainboard ID</label><input id="p-serial" placeholder="Bambu Serial or SDCP MainboardID"></div>
+        <div class="field"><label for="p-cam">Camera URL Override</label><input id="p-cam" placeholder="http://192.168.1.50/webcam/?action=snapshot"></div>
+        <div class="field"><label for="p-mat">Active Material</label>
+          <select id="p-mat"><option>PLA</option><option>PETG</option><option>TPU</option><option>ABS</option><option>ASA</option><option>NYLON</option><option>PC</option><option>OTHER</option></select>
+        </div>
+        <div class="field"><label for="p-autopause">Per-Printer Auto-Pause Opt-In</label>
+          <select id="p-autopause"><option value="false">Disabled (Alert-Only Safe Default)</option><option value="true">Enabled (Requires Global AUTO_PAUSE=TRUE)</option></select>
+        </div>
+      </div>
+      <p class="muted" id="preset-hint">Select any printer preset below to auto-fill driver, port, and setup tips.</p>
+      <button id="p-save" class="primary">Save Printer</button>
+    </div>
+    <div class="section-box">
+      <h3>Built-In Multi-Vendor Presets</h3>
+      <div class="brand-bar" id="brand-filters"></div>
+      <input id="preset-search" placeholder="Search brand or model (e.g. Snapmaker U1, CORE One, Centauri Carbon, SV08, H2D)..." style="width:100%;max-width:480px;">
+      <div class="preset-grid" id="preset-grid"></div>
+    </div>
+  </section>
+</main>
+<div id="toast" class="toast"></div>
+<script>
+(function(){
+  "use strict";
+  var state = { status: null, presets: [], selectedBrand: "All", snapTick: 0 };
+  var memToken = "";
+  try { memToken = sessionStorage.getItem("pc_hub_token") || ""; } catch (e) {}
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) { node.className = cls; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+  function clearNode(node) {
+    while (node.firstChild) { node.removeChild(node.firstChild); }
+  }
+  function toast(msg) {
+    var box = document.getElementById("toast");
+    box.textContent = String(msg);
+    box.style.display = "block";
+    clearTimeout(box._t);
+    box._t = setTimeout(function(){ box.style.display = "none"; }, 4200);
+  }
+  function authHeaders(extra) {
+    var h = extra ? Object.assign({}, extra) : {};
+    if (memToken) { h["Authorization"] = "Bearer " + memToken; }
+    return h;
+  }
+  function apiFetch(url, opts) {
+    var o = Object.assign({ headers: authHeaders() }, opts || {});
+    if (opts && opts.headers) { o.headers = authHeaders(opts.headers); }
+    return fetch(url, o).then(function(resp){
+      return resp.text().then(function(txt){
+        var data = {};
+        try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = { raw: txt }; }
+        if (!resp.ok) { throw new Error(data.error || ("HTTP " + resp.status)); }
+        return data;
+      });
+    });
+  }
+
+  // Token bar
+  var tokInput = document.getElementById("token-input");
+  if (memToken) { tokInput.value = memToken; }
+  document.getElementById("token-save").addEventListener("click", function(){
+    memToken = tokInput.value.trim();
+    try { sessionStorage.setItem("pc_hub_token", memToken); } catch (e) {}
+    toast(memToken ? "API token stored in browser session." : "API token cleared.");
+  });
+  document.getElementById("token-clear").addEventListener("click", function(){
+    memToken = ""; tokInput.value = "";
+    try { sessionStorage.removeItem("pc_hub_token"); } catch (e) {}
+    toast("API token cleared.");
+  });
+  document.getElementById("refresh-btn").addEventListener("click", function(){ refreshAll(); });
+
+  // Tabs
+  var navBtns = document.querySelectorAll(".tab-btn");
+  for (var i = 0; i < navBtns.length; i++) {
+    navBtns[i].addEventListener("click", function(ev){
+      var target = ev.currentTarget.getAttribute("data-tab");
+      for (var j = 0; j < navBtns.length; j++) {
+        navBtns[j].classList.toggle("active", navBtns[j].getAttribute("data-tab") === target);
+      }
+      var views = document.querySelectorAll(".view");
+      for (var k = 0; k < views.length; k++) {
+        views[k].classList.toggle("active", views[k].id === "view-" + target);
+      }
+    });
+  }
+
+  function statePillClass(st) {
+    if (st === "printing") return "pill ok";
+    if (st === "paused") return "pill warn";
+    if (st === "failed" || st === "offline") return "pill err";
+    return "pill";
+  }
+
+  function renderHeader(st) {
+    var box = document.getElementById("header-pills");
+    clearNode(box);
+    var fl = st.fleet || {};
+    box.appendChild(el("span", "pill ok", (fl.printing_count || 0) + " Printing"));
+    box.appendChild(el("span", "pill accent", (fl.online_count || 0) + " / " + (st.printers || []).length + " Online"));
+    box.appendChild(el("span", (fl.paused_or_failed || 0) > 0 ? "pill err" : "pill", (fl.paused_or_failed || 0) + " Paused/Failed"));
+    box.appendChild(el("span", "pill", (st.ai_workers || []).length + " AI Phones"));
+    box.appendChild(el("span", st.auto_pause ? "pill warn" : "pill", st.auto_pause ? "Auto-Pause: ARMED" : "Auto-Pause: SAFE OFF"));
+  }
+
+  function sendCommand(pid, action, params) {
+    apiFetch("/api/printers/" + encodeURIComponent(pid) + "/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ action: action }, params || {}))
+    }).then(function(r){
+      toast(pid + " " + action + ": " + (r.ok ? "OK" : (r.detail || "failed")));
+      refreshAll();
+    }).catch(function(e){ toast("Error: " + e.message); });
+  }
+
+  function renderFleet(st) {
+    var grid = document.getElementById("fleet-grid");
+    clearNode(grid);
+    var printers = st.printers || [];
+    if (!printers.length) {
+      var empty = el("div", "card");
+      empty.appendChild(el("div", "card-title", "No printers registered yet"));
+      empty.appendChild(el("p", "muted", "Open the 'Add Printer (Presets)' tab to add your Snapmaker U1, Prusa CORE One/MK4S, Bambu X1C/P1S/A1/H2D, Elegoo Centauri Carbon, Sovol SV08, Creality K2/K1, Voron, QIDI, FlashForge, or any Klipper/OctoPrint printer."));
+      grid.appendChild(empty);
+      return;
+    }
+    var origin = window.location.origin;
+    printers.forEach(function(p){
+      var t = p.telemetry || {};
+      var ai = p.ai || {};
+      var pState = String(t.state || p.state || "offline");
+      var card = el("div", "card");
+
+      var head = el("div", "card-head");
+      var titleCol = el("div");
+      titleCol.appendChild(el("div", "card-title", p.name || p.id));
+      titleCol.appendChild(el("div", "muted", (p.brand || "") + " · " + (p.model || "") + " · " + p.driver + " (" + (p.host || p.url || "") + ")"));
+      head.appendChild(titleCol);
+      var badges = el("div", "pills");
+      badges.appendChild(el("span", statePillClass(pState), pState.toUpperCase()));
+      badges.appendChild(el("span", ai.is_failure ? "pill err" : "pill", "AI " + Number(ai.score || 0).toFixed(2)));
+      head.appendChild(badges);
+      card.appendChild(head);
+
+      var img = el("img", "snap");
+      img.alt = p.name || p.id;
+      img.src = "/api/printers/" + encodeURIComponent(p.id) + "/snapshot?t=" + state.snapTick;
+      img.addEventListener("error", function(){ img.style.opacity = "0.25"; });
+      card.appendChild(img);
+
+      var metrics = el("div", "metrics");
+      var m1 = el("div", "metric");
+      m1.appendChild(el("div", "metric-lbl", "Nozzle"));
+      m1.appendChild(el("div", "metric-val", (t.nozzle_temp != null ? t.nozzle_temp + "C" : "--") + (t.nozzle_target != null ? " / " + t.nozzle_target + "C" : "")));
+      var m2 = el("div", "metric");
+      m2.appendChild(el("div", "metric-lbl", "Bed"));
+      m2.appendChild(el("div", "metric-val", (t.bed_temp != null ? t.bed_temp + "C" : "--") + (t.bed_target != null ? " / " + t.bed_target + "C" : "")));
+      var m3 = el("div", "metric");
+      m3.appendChild(el("div", "metric-lbl", "Progress"));
+      m3.appendChild(el("div", "metric-val", Number(t.progress_pct || 0).toFixed(1) + "%"));
+      metrics.appendChild(m1); metrics.appendChild(m2); metrics.appendChild(m3);
+      card.appendChild(metrics);
+
+      if (Array.isArray(t.toolheads) && t.toolheads.length > 1) {
+        var thTxt = t.toolheads.map(function(x){ return x.id + ": " + (x.temp != null ? x.temp + "C" : "--"); }).join("  |  ");
+        card.appendChild(el("div", "muted", "Toolheads: " + thTxt));
+      }
+
+      var pw = el("div", "prog-wrap");
+      var pb = el("div", "prog-bar");
+      pb.style.width = Math.max(0, Math.min(100, Number(t.progress_pct || 0))) + "%";
+      pw.appendChild(pb);
+      card.appendChild(pw);
+
+      var infoLine = (t.filename || "No active file") + (t.layer != null ? (" · Layer " + t.layer + (t.total_layers ? "/" + t.total_layers : "")) : "") + " · " + (p.material || "PLA");
+      card.appendChild(el("div", "muted", infoLine));
+      if (ai.worker_url) {
+        card.appendChild(el("div", "muted", "AI: " + (ai.label || "ok") + " via " + ai.worker_url + " (" + (ai.backend || "") + ", streak " + (ai.failure_streak || 0) + ")"));
+      }
+
+      var btns = el("div", "btn-row");
+      function addBtn(lbl, cls, fn) {
+        var b = el("button", "small " + (cls || ""), lbl);
+        b.addEventListener("click", fn);
+        btns.appendChild(b);
+      }
+      addBtn("Pause", "warn", function(){ sendCommand(p.id, "pause"); });
+      addBtn("Resume", "", function(){ sendCommand(p.id, "resume"); });
+      addBtn("Cancel", "danger", function(){ sendCommand(p.id, "cancel"); });
+      addBtn("E-Stop", "danger", function(){ sendCommand(p.id, "estop"); });
+      addBtn("Home", "", function(){ sendCommand(p.id, "home"); });
+      addBtn("Preheat PLA", "", function(){ sendCommand(p.id, "preheat", { nozzle: 210, bed: 60 }); });
+      addBtn("Poll", "", function(){
+        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/poll", { method: "POST" })
+          .then(function(r){ toast(p.id + " polled: " + (r.ok ? "online" : r.error)); refreshAll(); })
+          .catch(function(e){ toast("Poll error: " + e.message); });
+      });
+      addBtn("AI Check", "primary", function(){
+        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/ai-check", { method: "POST" })
+          .then(function(r){ toast(p.id + " AI score=" + r.score + " (" + r.label + " via " + r.worker_url + ")"); refreshAll(); })
+          .catch(function(e){ toast("AI check error: " + e.message); });
+      });
+      addBtn("Delete", "danger", function(){
+        apiFetch("/api/printers/" + encodeURIComponent(p.id), { method: "DELETE" })
+          .then(function(){ toast("Deleted " + p.id); refreshAll(); })
+          .catch(function(e){ toast("Delete error: " + e.message); });
+      });
+      card.appendChild(btns);
+
+      var slicerUrl = origin + "/slicer/" + p.id;
+      var sRow = el("div", "codebox", "OrcaSlicer URL: " + slicerUrl);
+      card.appendChild(sRow);
+
+      grid.appendChild(card);
+    });
+  }
+
+  function renderCameras(st) {
+    var grid = document.getElementById("camera-grid");
+    clearNode(grid);
+    (st.printers || []).forEach(function(p){
+      var ai = p.ai || {};
+      var card = el("div", "card");
+      var head = el("div", "card-head");
+      head.appendChild(el("div", "card-title", (p.name || p.id) + " (" + (p.brand || "") + ")"));
+      head.appendChild(el("span", ai.is_failure ? "pill err" : "pill ok", (ai.label || "ok") + " · " + Number(ai.score || 0).toFixed(2)));
+      card.appendChild(head);
+      var img = el("img", "cam-snap");
+      img.alt = p.id;
+      img.src = "/api/printers/" + encodeURIComponent(p.id) + "/snapshot?t=" + state.snapTick;
+      card.appendChild(img);
+      var row = el("div", "btn-row");
+      var b = el("button", "small primary", "Inspect with AI Phone");
+      b.addEventListener("click", function(){
+        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/ai-check", { method: "POST" })
+          .then(function(r){ toast(p.id + ": score=" + r.score + " (" + r.worker_url + ")"); refreshAll(); })
+          .catch(function(e){ toast("Error: " + e.message); });
+      });
+      row.appendChild(b);
+      card.appendChild(row);
+      grid.appendChild(card);
+    });
+  }
+
+  function renderSlicerAndQueue(st) {
+    var sel = document.getElementById("up-printer");
+    var prevVal = sel.value;
+    clearNode(sel);
+    var urlsBox = document.getElementById("orcaslicer-urls");
+    clearNode(urlsBox);
+    var origin = window.location.origin;
+
+    (st.printers || []).forEach(function(p){
+      var opt = el("option", "", (p.name || p.id) + " [" + p.driver + "]");
+      opt.value = p.id;
+      sel.appendChild(opt);
+      var line = el("div", "codebox", p.id + " (" + p.brand + " " + p.model + ") -> " + origin + "/slicer/" + p.id);
+      line.style.marginBottom = "6px";
+      urlsBox.appendChild(line);
+    });
+    if (prevVal) { sel.value = prevVal; }
+
+    var tb = document.getElementById("queue-tbody");
+    clearNode(tb);
+    var q = st.queue || [];
+    if (!q.length) {
+      var tr0 = el("tr");
+      var td0 = el("td", "muted", "Print queue is empty.");
+      td0.colSpan = 6;
+      tr0.appendChild(td0);
+      tb.appendChild(tr0);
+      return;
+    }
+    q.forEach(function(item){
+      var tr = el("tr");
+      tr.appendChild(el("td", "", item.id));
+      tr.appendChild(el("td", "", item.printer_id));
+      tr.appendChild(el("td", "", item.filename));
+      var md = item.metadata || {};
+      var mdTxt = [md.slicer, md.filament_type, md.filament_grams ? (md.filament_grams + "g") : "", md.nozzle_temp ? ("N:" + md.nozzle_temp + "C") : ""].filter(Boolean).join(" · ") || "-";
+      tr.appendChild(el("td", "", mdTxt));
+      tr.appendChild(el("td", "", item.status));
+      var actTd = el("td");
+      var bStart = el("button", "small primary", "Start");
+      bStart.style.marginRight = "6px";
+      bStart.addEventListener("click", function(){
+        apiFetch("/api/queue/" + encodeURIComponent(item.id) + "/start", { method: "POST" })
+          .then(function(r){ toast("Queue start: " + (r.ok ? "started" : "failed")); refreshAll(); })
+          .catch(function(e){ toast("Error: " + e.message); });
+      });
+      var bDel = el("button", "small danger", "Delete");
+      bDel.addEventListener("click", function(){
+        apiFetch("/api/queue/" + encodeURIComponent(item.id), { method: "DELETE" })
+          .then(function(){ toast("Removed " + item.id); refreshAll(); })
+          .catch(function(e){ toast("Error: " + e.message); });
+      });
+      actTd.appendChild(bStart); actTd.appendChild(bDel);
+      tr.appendChild(actTd);
+      tb.appendChild(tr);
+    });
+  }
+
+  function renderAIWorkers(st) {
+    var tb = document.getElementById("workers-tbody");
+    clearNode(tb);
+    var workers = st.ai_workers || [];
+    if (!workers.length) {
+      var tr0 = el("tr");
+      var td0 = el("td", "muted", "No remote AI phones registered — local stdlib fallback active.");
+      td0.colSpan = 7;
+      tr0.appendChild(td0);
+      tb.appendChild(tr0);
+    } else {
+      workers.forEach(function(w){
+        var tr = el("tr");
+        tr.appendChild(el("td", "", w.id));
+        tr.appendChild(el("td", "", w.url));
+        tr.appendChild(el("td", "", w.healthy ? "HEALTHY" : ("ERROR: " + (w.last_error || "unreachable"))));
+        tr.appendChild(el("td", "", w.last_backend || "-"));
+        tr.appendChild(el("td", "", (w.last_latency_ms || 0) + " ms"));
+        tr.appendChild(el("td", "", (w.requests || 0) + " / " + (w.failures || 0)));
+        var tdA = el("td");
+        var bDel = el("button", "small danger", "Remove");
+        bDel.addEventListener("click", function(){
+          apiFetch("/api/ai/workers/" + encodeURIComponent(w.id), { method: "DELETE" })
+            .then(function(){ toast("Removed AI worker " + w.id); refreshAll(); })
+            .catch(function(e){ toast("Error: " + e.message); });
+        });
+        tdA.appendChild(bDel);
+        tr.appendChild(tdA);
+        tb.appendChild(tr);
+      });
+    }
+
+    var ab = document.getElementById("alerts-tbody");
+    clearNode(ab);
+    var alerts = st.alerts || [];
+    if (!alerts.length) {
+      var tr1 = el("tr");
+      var td1 = el("td", "muted", "No alerts recorded yet.");
+      td1.colSpan = 3;
+      tr1.appendChild(td1);
+      ab.appendChild(tr1);
+    } else {
+      alerts.forEach(function(a){
+        var tr = el("tr");
+        tr.appendChild(el("td", "", new Date((a.ts || 0) * 1000).toLocaleTimeString()));
+        tr.appendChild(el("td", "", a.kind || "alert"));
+        tr.appendChild(el("td", "", a.message || ""));
+        ab.appendChild(tr);
+      });
+    }
+  }
+
+  function renderPresets() {
+    var brands = ["All"];
+    state.presets.forEach(function(p){ if (brands.indexOf(p.brand) === -1) brands.push(p.brand); });
+    var bBar = document.getElementById("brand-filters");
+    clearNode(bBar);
+    brands.forEach(function(b){
+      var btn = el("button", "small " + (state.selectedBrand === b ? "primary" : ""), b);
+      btn.addEventListener("click", function(){ state.selectedBrand = b; renderPresets(); });
+      bBar.appendChild(btn);
+    });
+
+    var q = (document.getElementById("preset-search").value || "").trim().toLowerCase();
+    var grid = document.getElementById("preset-grid");
+    clearNode(grid);
+    state.presets.filter(function(p){
+      if (state.selectedBrand !== "All" && p.brand !== state.selectedBrand) return false;
+      if (q && (p.brand + " " + p.model + " " + p.driver + " " + p.id).toLowerCase().indexOf(q) === -1) return false;
+      return true;
+    }).forEach(function(p){
+      var card = el("div", "preset-card");
+      card.appendChild(el("div", "card-title", p.model));
+      card.appendChild(el("div", "muted", p.brand + " · driver: " + p.driver + " · port " + p.default_port));
+      card.appendChild(el("div", "muted", (p.build_volume_mm || []).join("x") + " mm · " + p.toolheads + "T" + (p.ams_supported ? " · AMS/MMU" : "")));
+      card.addEventListener("click", function(){
+        document.getElementById("p-preset").value = p.id;
+        document.getElementById("p-name").value = p.model;
+        document.getElementById("p-driver").value = p.driver;
+        document.getElementById("p-port").value = String(p.default_port);
+        if (!document.getElementById("p-id").value) {
+          document.getElementById("p-id").value = p.id;
+        }
+        document.getElementById("preset-hint").textContent = p.notes || ("Selected " + p.model);
+        toast("Loaded preset: " + p.model);
+      });
+      grid.appendChild(card);
+    });
+  }
+
+  document.getElementById("preset-search").addEventListener("input", renderPresets);
+
+  document.getElementById("p-save").addEventListener("click", function(){
+    var payload = {
+      id: document.getElementById("p-id").value.trim().toLowerCase(),
+      name: document.getElementById("p-name").value.trim(),
+      preset_id: document.getElementById("p-preset").value.trim().toLowerCase(),
+      driver: document.getElementById("p-driver").value,
+      host: document.getElementById("p-host").value.trim(),
+      port: Number(document.getElementById("p-port").value || 7125),
+      api_key: document.getElementById("p-apikey").value.trim(),
+      access_code: document.getElementById("p-access").value.trim(),
+      serial: document.getElementById("p-serial").value.trim(),
+      camera_url: document.getElementById("p-cam").value.trim(),
+      material: document.getElementById("p-mat").value,
+      auto_pause: document.getElementById("p-autopause").value === "true"
+    };
+    apiFetch("/api/printers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function(r){
+      toast("Saved printer: " + (r.printer ? r.printer.id : payload.id));
+      refreshAll();
+    }).catch(function(e){ toast("Save failed: " + e.message); });
+  });
+
+  document.getElementById("up-submit").addEventListener("click", function(){
+    var pid = document.getElementById("up-printer").value;
+    var fInput = document.getElementById("up-file");
+    var mode = document.getElementById("up-mode").value;
+    if (!pid) { toast("Select a target printer first."); return; }
+    if (!fInput.files || !fInput.files.length) { toast("Select a sliced file first."); return; }
+    var file = fInput.files[0];
+    var fd = new FormData();
+    fd.append("file", file, file.name);
+    var qs = mode === "print" ? "?print=1" : (mode === "queue" ? "?queue=1" : "?print=0");
+    apiFetch("/api/printers/" + encodeURIComponent(pid) + "/upload" + qs, {
+      method: "POST",
+      body: fd
+    }).then(function(r){
+      toast("File " + r.filename + (r.queued ? " queued" : (r.print_started ? " started!" : " uploaded.")));
+      refreshAll();
+    }).catch(function(e){ toast("Upload failed: " + e.message); });
+  });
+
+  document.getElementById("aiw-add").addEventListener("click", function(){
+    var payload = {
+      url: document.getElementById("aiw-url").value.trim(),
+      name: document.getElementById("aiw-name").value.trim()
+    };
+    apiFetch("/api/ai/workers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function(r){
+      toast("Registered AI phone: " + (r.worker ? r.worker.url : payload.url));
+      refreshAll();
+    }).catch(function(e){ toast("Error: " + e.message); });
+  });
+
+  document.getElementById("ai-briefing-btn").addEventListener("click", function(){
+    apiFetch("/api/ai/briefing", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+      .then(function(r){
+        var box = document.getElementById("ai-briefing-out");
+        box.style.display = "block";
+        box.textContent = r.briefing || r.deterministic_summary || r.error || "Done";
+      })
+      .catch(function(e){ toast("Briefing error: " + e.message); });
+  });
+
+  function refreshAll() {
+    state.snapTick += 1;
+    apiFetch("/api/status").then(function(st){
+      state.status = st;
+      renderHeader(st);
+      renderFleet(st);
+      renderCameras(st);
+      renderSlicerAndQueue(st);
+      renderAIWorkers(st);
+    }).catch(function(e){ toast("Status error: " + e.message); });
+  }
+
+  apiFetch("/api/presets").then(function(data){
+    state.presets = data.presets || [];
+    renderPresets();
+  }).catch(function(){});
+
+  refreshAll();
+  setInterval(refreshAll, 5000);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Hardened HTTP Server & Request Router
+# ---------------------------------------------------------------------------
+
+
+class _HardenedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _truthy_flag(val: Any) -> bool:
+    return str(val or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
+    write_token = resolve_api_token(api_token, env_key="APP_API_TOKEN")
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            self.request.settimeout(30.0)
+            super().setup()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, ctype: str, raw: bytes, *, extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(int(code))
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            self._send(code, "application/json", json.dumps(obj).encode("utf-8"))
+
+        def _require_write_auth(self, *, allow_api_key: bool = False) -> bool:
+            if not write_token:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "write API disabled: set APP_API_TOKEN (PhoneCluster generates it at deploy time)"},
+                )
+                return False
+            if bearer_matches(self.headers.get("Authorization"), write_token):
+                return True
+            if allow_api_key and api_key_matches(self.headers.get("X-Api-Key"), write_token):
+                return True
+            hint = "Authorization: Bearer <APP_API_TOKEN> or X-Api-Key: <APP_API_TOKEN>" if allow_api_key else "Authorization: Bearer <APP_API_TOKEN>"
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": f"unauthorized: send {hint}"})
+            return False
+
+        def _read_body(self, max_bytes: int) -> bytes | None:
+            te = str(self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                out = bytearray()
+                while True:
+                    size_line = self.rfile.readline(64)
+                    if not size_line:
+                        break
+                    size_str = size_line.split(b";", 1)[0].strip()
+                    try:
+                        chunk_len = int(size_str, 16)
+                    except ValueError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid chunked encoding"})
+                        return None
+                    if chunk_len == 0:
+                        self.rfile.readline(64)
+                        break
+                    if len(out) + chunk_len > max_bytes:
+                        self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"})
+                        return None
+                    chunk = self.rfile.read(chunk_len)
+                    out.extend(chunk)
+                    self.rfile.read(2)  # trailing CRLF
+                return bytes(out)
+
+            raw_clen = self.headers.get("Content-Length")
+            if raw_clen is None:
+                return b""
+            try:
+                clen = int(raw_clen)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+                return None
+            if clen < 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+                return None
+            if clen > max_bytes:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"})
+                return None
+            return self.rfile.read(clen) if clen > 0 else b""
+
+        def _parse_path_and_query(self) -> tuple[str, dict[str, str]]:
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = {k: v for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)}
+            return parsed.path, qs
+
+        # --------------------------------------------------------------
+        # GET Routes
+        # --------------------------------------------------------------
+
+        def do_GET(self) -> None:  # noqa: N802
+            path, qs = self._parse_path_and_query()
+            if path == "/":
+                self._send(
+                    HTTPStatus.OK,
+                    "text/html; charset=utf-8",
+                    _WEB_UI_HTML.encode("utf-8"),
+                    extra_headers={"Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"},
+                )
+                return
+            if path == "/health":
+                with hub._lock:
+                    n = len(hub.printers)
+                self._send_json(HTTPStatus.OK, {"ok": True, "service": "printfarm-hub", "printers": n})
+                return
+            if path == "/api/status":
+                self._send_json(HTTPStatus.OK, hub.status())
+                return
+            if path == "/api/presets":
+                brand_f = qs.get("brand", "").strip().lower()
+                driver_f = qs.get("driver", "").strip().lower()
+                items = list(PRINTER_PRESETS.values())
+                if brand_f:
+                    items = [p for p in items if p["brand"].lower() == brand_f]
+                if driver_f:
+                    items = [p for p in items if p["driver"].lower() == driver_f]
+                self._send_json(HTTPStatus.OK, {"count": len(items), "presets": items})
+                return
+            if path == "/api/printers":
+                self._send_json(HTTPStatus.OK, {"printers": hub.list_printers()})
+                return
+            if path == "/api/queue":
+                self._send_json(HTTPStatus.OK, {"queue": hub.list_queue()})
+                return
+            if path == "/api/ai/workers":
+                self._send_json(HTTPStatus.OK, {"workers": hub.list_ai_workers()})
+                return
+
+            # /api/printers/<id> and /api/printers/<id>/snapshot
+            m_snap = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})/snapshot", path)
+            if m_snap:
+                pid = m_snap.group(1)
+                try:
+                    raw_img, ctype = hub.fetch_printer_snapshot(pid)
+                    self._send(HTTPStatus.OK, ctype, raw_img, extra_headers={"Cache-Control": "no-store"})
+                except KeyError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"printer '{pid}' not found"})
+                except (ValueError, OSError) as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": redact_url(str(exc))[:200]})
+                return
+
+            m_pr = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})", path)
+            if m_pr:
+                p = hub.get_printer(m_pr.group(1))
+                if p is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "printer not found"})
+                else:
+                    self._send_json(HTTPStatus.OK, {"printer": p})
+                return
+
+            # OrcaSlicer Gateway GET routes (/slicer/<printer_id>/...)
+            m_slicer = re.fullmatch(r"/slicer/([a-z0-9][a-z0-9_-]{0,47})(/.*)", path)
+            if m_slicer:
+                pid, sub = m_slicer.group(1), m_slicer.group(2)
+                p = hub.get_printer(pid)
+                if p is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"printer '{pid}' not found"})
+                    return
+                telem = p.get("telemetry") if isinstance(p.get("telemetry"), dict) else {}
+                pstate = str(telem.get("state") or p.get("state") or "idle")
+                if sub == "/api/version":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"api": "0.1", "server": "1.9.0", "text": "PhoneCluster PrintFarm Hub (OrcaSlicer Gateway)"},
+                    )
+                    return
+                if sub == "/api/connection":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "current": {
+                                "state": "Printing" if pstate == "printing" else ("Paused" if pstate == "paused" else "Operational"),
+                                "port": p.get("driver"),
+                                "printerProfile": p.get("preset_id") or "_default",
+                            },
+                            "options": {"ports": [p.get("driver")], "baudrates": [115200]},
+                        },
+                    )
+                    return
+                if sub == "/api/job":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "state": "Printing" if pstate == "printing" else ("Paused" if pstate == "paused" else "Operational"),
+                            "job": {"file": {"name": telem.get("filename") or None, "origin": "local"}},
+                            "progress": {
+                                "completion": telem.get("progress_pct", 0.0),
+                                "printTime": telem.get("print_duration_sec"),
+                                "printTimeLeft": telem.get("time_remaining_sec"),
+                            },
+                        },
+                    )
+                    return
+                if sub == "/server/info":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "result": {
+                                "klippy_connected": True,
+                                "klippy_state": "ready",
+                                "components": ["file_manager", "machine"],
+                                "api_version": [1, 4, 0],
+                                "api_version_string": "1.4.0",
+                            }
+                        },
+                    )
+                    return
+                if sub == "/printer/info":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"result": {"state": "ready", "hostname": pid, "state_message": f"Bridged via {p.get('driver')}"}},
+                    )
+                    return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        # --------------------------------------------------------------
+        # POST Routes
+        # --------------------------------------------------------------
+
+        def do_POST(self) -> None:  # noqa: N802
+            path, qs = self._parse_path_and_query()
+            is_slicer = path.startswith("/slicer/")
+            is_upload = (
+                path.endswith("/upload")
+                or path.endswith("/api/files/local")
+                or path.endswith("/server/files/upload")
+            )
+
+            # Check auth BEFORE reading large bodies!
+            if not self._require_write_auth(allow_api_key=is_slicer):
+                return
+
+            raw = self._read_body(MAX_UPLOAD_BYTES if is_upload else MAX_BODY_BYTES)
+            if raw is None:
+                return
+            ct = str(self.headers.get("Content-Type") or "")
+
+            try:
+                # 1. OrcaSlicer OctoPrint upload: POST /slicer/<id>/api/files/local
+                m_octo = re.fullmatch(r"/slicer/([a-z0-9][a-z0-9_-]{0,47})/api/files/local", path)
+                if m_octo:
+                    pid = m_octo.group(1)
+                    fields, files = parse_multipart_form_data(ct, raw)
+                    fobj = files.get("file") or (next(iter(files.values())) if files else None)
+                    if fobj is None:
+                        raise ValueError("Missing multipart 'file' field")
+                    start_p = _truthy_flag(fields.get("print") or qs.get("print"))
+                    enq = _truthy_flag(fields.get("queue") or qs.get("queue"))
+                    res = hub.handle_upload(pid, fobj["filename"], fobj["data"], start_print=start_p, enqueue=enq, source="orcaslicer-octoprint")
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {
+                            "files": {
+                                "local": {
+                                    "name": res["filename"],
+                                    "path": res["filename"],
+                                    "origin": "local",
+                                    "size": res.get("size_bytes", len(fobj["data"])),
+                                }
+                            },
+                            "done": True,
+                            "hub": res,
+                        },
+                    )
+                    return
+
+                # 2. OrcaSlicer Moonraker upload: POST /slicer/<id>/server/files/upload
+                m_moon = re.fullmatch(r"/slicer/([a-z0-9][a-z0-9_-]{0,47})/server/files/upload", path)
+                if m_moon:
+                    pid = m_moon.group(1)
+                    fields, files = parse_multipart_form_data(ct, raw)
+                    fobj = files.get("file") or (next(iter(files.values())) if files else None)
+                    if fobj is None:
+                        raise ValueError("Missing multipart 'file' field")
+                    start_p = _truthy_flag(fields.get("print") or qs.get("print"))
+                    enq = _truthy_flag(fields.get("queue") or qs.get("queue"))
+                    res = hub.handle_upload(pid, fobj["filename"], fobj["data"], start_print=start_p, enqueue=enq, source="orcaslicer-moonraker")
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {
+                            "result": {
+                                "item": {
+                                    "path": res["filename"],
+                                    "root": "gcodes",
+                                    "size": res.get("size_bytes", len(fobj["data"])),
+                                },
+                                "print_started": bool(res.get("print_started")),
+                                "action": "create_file",
+                                "hub": res,
+                            }
+                        },
+                    )
+                    return
+
+                # 3. Direct Hub upload: POST /api/printers/<id>/upload
+                m_up = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})/upload", path)
+                if m_up:
+                    pid = m_up.group(1)
+                    if ct.lower().startswith("multipart/form-data"):
+                        fields, files = parse_multipart_form_data(ct, raw)
+                        fobj = files.get("file") or (next(iter(files.values())) if files else None)
+                        if fobj is None:
+                            raise ValueError("Missing multipart 'file' field")
+                        fn = fobj["filename"]
+                        data = fobj["data"]
+                        start_p = _truthy_flag(fields.get("print") or qs.get("print"))
+                        enq = _truthy_flag(fields.get("queue") or qs.get("queue"))
+                    else:
+                        fn = str(self.headers.get("X-Filename") or qs.get("filename") or "")
+                        data = raw
+                        start_p = _truthy_flag(qs.get("print"))
+                        enq = _truthy_flag(qs.get("queue"))
+                    res = hub.handle_upload(pid, fn, data, start_print=start_p, enqueue=enq, source="hub-upload")
+                    self._send_json(HTTPStatus.CREATED, res)
+                    return
+
+                # 4. Printer registration: POST /api/printers
+                if path == "/api/printers":
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    view = hub.upsert_printer(obj)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "printer": view})
+                    return
+
+                # 5. Printer poll: POST /api/printers/<id>/poll
+                m_poll = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})/poll", path)
+                if m_poll:
+                    res = hub.poll_printer(m_poll.group(1))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                # 6. Printer command: POST /api/printers/<id>/command
+                m_cmd = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})/command", path)
+                if m_cmd:
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    if not isinstance(obj, dict) or not obj.get("action"):
+                        raise ValueError("Provide JSON object with 'action'")
+                    res = hub.command_printer(m_cmd.group(1), str(obj["action"]), obj)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                # 7. Printer AI check: POST /api/printers/<id>/ai-check
+                m_ai = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})/ai-check", path)
+                if m_ai:
+                    img_bytes: bytes | None = None
+                    if raw.strip():
+                        if "application/json" in ct.lower():
+                            obj = json.loads(raw.decode("utf-8"))
+                            if isinstance(obj, dict) and obj.get("image_b64"):
+                                img_bytes = base64.b64decode(str(obj["image_b64"]), validate=True)
+                        else:
+                            img_bytes = raw
+                    res = hub.run_ai_check(m_ai.group(1), image_bytes=img_bytes)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                # 8. Queue enqueue & start
+                if path == "/api/queue":
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    res = hub.enqueue_job(obj)
+                    self._send_json(HTTPStatus.CREATED, res)
+                    return
+
+                m_qs = re.fullmatch(r"/api/queue/([a-zA-Z0-9_-]{1,48})/start", path)
+                if m_qs:
+                    res = hub.start_queued_job(m_qs.group(1))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                # 9. Remote AI workers & AI briefing & materials
+                if path == "/api/ai/workers":
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    w = hub.register_ai_worker(obj)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "worker": w})
+                    return
+
+                if path == "/api/ai/briefing":
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    res = hub.request_ai_briefing(obj if isinstance(obj, dict) and obj else None, trigger="api")
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/materials/usage":
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    if not isinstance(obj, dict) or "grams" not in obj:
+                        raise ValueError("Provide JSON object with numeric 'grams'")
+                    res = hub.record_material_usage(str(obj.get("material") or "OTHER"), float(obj["grams"]))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
+            except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+
+        # --------------------------------------------------------------
+        # PUT & DELETE Routes
+        # --------------------------------------------------------------
+
+        def do_PUT(self) -> None:  # noqa: N802
+            path, _qs = self._parse_path_and_query()
+            if not self._require_write_auth(allow_api_key=path.startswith("/slicer/")):
+                return
+            raw = self._read_body(MAX_BODY_BYTES)
+            if raw is None:
+                return
+            m_pr = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})", path)
+            if not m_pr:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            try:
+                obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                view = hub.upsert_printer(obj, explicit_id=m_pr.group(1))
+                self._send_json(HTTPStatus.OK, {"ok": True, "printer": view})
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path, _qs = self._parse_path_and_query()
+            if not self._require_write_auth(allow_api_key=path.startswith("/slicer/")):
+                return
+            m_pr = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})", path)
+            if m_pr:
+                if hub.delete_printer(m_pr.group(1)):
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": m_pr.group(1)})
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "printer not found"})
+                return
+            m_q = re.fullmatch(r"/api/queue/([a-zA-Z0-9_-]{1,48})", path)
+            if m_q:
+                if hub.delete_queued_job(m_q.group(1)):
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": m_q.group(1)})
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "queue job not found"})
+                return
+            m_w = re.fullmatch(r"/api/ai/workers/([a-z0-9][a-z0-9_-]{0,47})", path)
+            if m_w:
+                if hub.delete_ai_worker(m_w.group(1)):
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": m_w.group(1)})
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "ai worker not found"})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    return Handler
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
+    data_dir = Path(os.environ.get("DATA_DIR", "./data"))
+    hub = PrintFarmHub(
+        data_dir=data_dir,
+        auto_pause=_truthy_flag(os.environ.get("AUTO_PAUSE", "FALSE")),
+        streak_threshold=int(os.environ.get("FAILURE_STREAK_THRESHOLD", "3")),
+        score_threshold=float(os.environ.get("SCORE_THRESHOLD", "0.65")),
+        poll_interval_sec=float(os.environ.get("POLL_INTERVAL_SEC", "8")),
+        ai_check_interval_sec=float(os.environ.get("AI_CHECK_INTERVAL_SEC", "15")),
+        allow_public_urls=_truthy_flag(os.environ.get("ALLOW_PUBLIC_URLS", "FALSE")),
+        allow_loopback_urls=_truthy_flag(os.environ.get("ALLOW_LOOPBACK_URLS", "FALSE")),
+        ai_vision_workers=os.environ.get("AI_VISION_WORKERS", ""),
+        ai_vision_token=os.environ.get("AI_VISION_TOKEN", ""),
+        air_quality_hub_url=os.environ.get("AIR_QUALITY_HUB_URL", ""),
+        air_quality_hub_token=os.environ.get("AIR_QUALITY_HUB_TOKEN", ""),
+        spoolman_url=os.environ.get("SPOOLMAN_URL", ""),
+        go2rtc_url=os.environ.get("GO2RTC_URL", ""),
+        ai_supervisor_url=os.environ.get("AI_SUPERVISOR_URL", "") or os.environ.get("PHONECLUSTER_LLAMA_API_URL", ""),
+        ai_supervisor_model=os.environ.get("AI_SUPERVISOR_MODEL", "local-model"),
+        alert_webhook_url=os.environ.get("ALERT_WEBHOOK_URL", ""),
+        mqtt_host=os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", ""),
+        mqtt_port=int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT", "1883")),
+        mqtt_username=os.environ.get("MQTT_USERNAME") or os.environ.get("PHONECLUSTER_MQTT_USERNAME", ""),
+        mqtt_password=os.environ.get("MQTT_PASSWORD") or os.environ.get("PHONECLUSTER_MQTT_PASSWORD", ""),
+    )
+    hub.start_background_threads()
+    if not resolve_api_token():
+        print("WARN: APP_API_TOKEN is not set; mutating and OrcaSlicer upload endpoints are disabled.", flush=True)
+    srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(hub))
+    print(
+        f"printfarm_hub listening on 0.0.0.0:{port} "
+        f"(presets={len(PRINTER_PRESETS)}, drivers={len(DRIVER_CLASSES)}, "
+        f"ai_workers={len(hub.ai_workers)}, AUTO_PAUSE={hub.auto_pause})",
+        flush=True,
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        hub.stop_background_threads()
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

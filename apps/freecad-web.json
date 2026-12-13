@@ -1,0 +1,81 @@
+{
+  "name": "freecad-web",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "freecad",
+    "cad",
+    "3dprinting",
+    "modeling",
+    "step",
+    "stl",
+    "printfarm"
+  ],
+  "hardware_notes": "Browser FreeCAD parametric 3D CAD studio (3023 HTTP / 3024 HTTPS) for designing STL/STEP/3MF parts for your print farm. Protected by generated login (pc apps credentials freecad-web). ~1 GB RAM.",
+  "description": "FreeCAD Browser Parametric 3D CAD Studio for STL/STEP/3MF Modeling (3023/3024 tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "freecad-web",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3023
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3024
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "FreeCAD",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:freecad-web}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/freecad:26.3-ls163",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

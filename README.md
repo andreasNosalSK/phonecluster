@@ -129,8 +129,8 @@ hostname settings. Details: [Security Architecture](docs/SECURITY.md#4-dashboard
 
 ## Apps & Stacks
 
-184 ready-made profiles (apps, toolchains and multi-app stacks) deploy as Docker containers (Tier 3), Debian services
-(Tier 2) or Termux processes (Tier 1):
+258 ready-made profiles (212 apps/toolchains and 46 multi-app stacks) deploy as Docker containers (Tier 3), Debian services
+(Tier 2) or Termux processes (Tier 1) — including a unified multi-vendor 3D Print Farm Hub (Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, Duet) with OrcaSlicer upload and offloaded AI phone failure detection ([Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md)):
 
 ```bash
 pc apps                       # categories, counts and how to browse
@@ -175,7 +175,7 @@ extras: **Tab** focuses one phone in every box, `v` switches the proc box to ser
 - **Secure by Default:** Silent on UDP unless pairing; 2048-bit DH + 6-digit PIN pairing; unique per-node tokens; pinned TLS + HMAC-signed Master ↔ worker API; one-command dashboard login (`pc dashboard-login on`); friendly HTTPS hostname proxy (`:9443`) + forward-auth SSO; encrypted `secret://` vault; optional Master Network Guard (dashboard → Advanced tools).
 - **Hardware-Safe 24/7 Operation:** Thermal gate (`40 °C` phones / `65 °C` battery-less SBCs), built-in UPS blackout shedding (`pc ups`), and 45–60% battery hysteresis (`vr-25/acc`, `pc charge-loop`, or smart-plug webhook).
 - **Zero Pip Dependencies:** Pure Python 3.9+ standard library across Master, Worker, CLI, Dashboard, Ingress, and Onboarding.
-- **Mixed Tiers & 243 Built-In Apps & Stacks:** Mix unrooted Termux, rooted Debian 13 chroot, Android 16 AVF, Ubuntu Touch, postmarketOS, and `arm64`/`amd64` Linux nodes in one cluster with automatic tier routing and `.cluster` service discovery.
+- **Mixed Tiers & 258 Built-In Apps & Stacks:** Mix unrooted Termux, rooted Debian 13 chroot, Android 16 AVF, Ubuntu Touch, postmarketOS, and `arm64`/`amd64` Linux nodes in one cluster with automatic tier routing and `.cluster` service discovery.
 
 ---
 
@@ -185,7 +185,7 @@ extras: **Tab** focuses one phone in every box, `v` switches the proc box to ser
 | :--- | :---: | :--- |
 | **Tier 1: Termux** *(default)* | No | Parallel Python/Bash, `distcc`, `llama.cpp` RPC, Web Dashboard |
 | **Tier 2: Debian 13 chroot / Android 16 AVF** | Yes (chroot) / No (AVF) | Full `apt`/glibc services (MQTT, AdGuard Home, Home Assistant Core, Tailscale), kernel `vr-25/acc`; optionally container apps with Podman when no Tier 3 phone fits ([how](docs/DEBIAN13_AND_DOCKER.md#step-5-optional-container-apps-with-podman-on-tier-2)) |
-| **Tier 3: Ubuntu Touch / postmarketOS / Linux Docker** | No (UT/Linux) | Snap Docker / Docker Engine containers, Docker Swarm, 243 catalog apps & stacks |
+| **Tier 3: Ubuntu Touch / postmarketOS / Linux Docker** | No (UT/Linux) | Snap Docker / Docker Engine containers, Docker Swarm, 258 catalog apps & stacks |
 
 Install Tier 2 Debian 13 directly with `pc onboard usb --mode tier2-debian --verify-reboot`, or migrate a rooted Termux worker anytime with `pc onboard --upgrade-tier2 <node_id> --uninstall-termux`.
 
@@ -209,6 +209,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 | **Hardware recipes (Pi 5, Orange Pi, Redmi)** | [Tested Hardware Playbook](docs/DEVICES.md) |
 | **Manual setup, Wi-Fi pairing & verified updates** | [Complete Setup Guide](docs/SETUP_GUIDE.md) |
 | **Zero-Wi-Fi USB 3.0 Hub & `/30` routing** | [USB 3.0 Hub Routing Guide](docs/USB_HUB_ROUTING.md) |
+| **Multi-brand 3D Print Farm, OrcaSlicer & AI phone** | [Unified 3D Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md) |
 | **Run any Docker app (import docker-compose)** | [Make Any App Cluster-Ready](docs/MAKE_ANY_APP_CLUSTER_READY.md) |
 | **Tier 2 Debian 13 & Tier 3 Docker** | [Debian 13 & Docker Guide](docs/DEBIAN13_AND_DOCKER.md) · [Ubuntu Touch Docker Guide](docs/UBUNTU_TOUCH_DOCKER.md) |
 | **Threat model, pairing crypto & pinned TLS** | [Security Architecture](docs/SECURITY.md) |

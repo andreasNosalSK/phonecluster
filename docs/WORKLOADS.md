@@ -268,6 +268,7 @@ All templates work with PhoneCluster's secure-by-default services (generated app
 Jobs and pipeline steps receive those service tokens as JSON in `$PHONECLUSTER_APP_TOKENS` (for example `json.loads(os.environ['PHONECLUSTER_APP_TOKENS'])['vibration-fft-analyzer']`), and send them as `Authorization: Bearer <token>`. The Master adds them only when it dispatches a job, never to the dashboard's public endpoints.
 
 ### 1-Click Engineering & Lab Stacks (`apps/`)
+- **Unified Multi-Vendor 3D Print Farm**: `pc apps deploy unified-printfarm-stack` (or `printfarm-slicer-studio-stack`, `klipper-fleet-stack`, `bambu-local-farm-stack`) — control Snapmaker U1, Prusa, Bambu Lab LAN, Elegoo Centauri Carbon/Neptune 4, Sovol SV08/SV06 ACE/Zero, Creality K1/K2, Voron, QIDI, FlashForge, Anycubic, and Duet3D from one hub (`:8185`) with OrcaSlicer direct upload, unified cameras, Spoolman, and offloaded AI failure detection on a second phone (`printfarm-ai-node` `:8181` or `printguard` `:8187`). Full walkthrough: [Unified 3D Print Farm Guide](PRINTFARM_UNIFIED_GUIDE.md).
 - **Smart Print-Lab**: `pc apps deploy printlab-smart-home-stack` (or `printfarm-ai-stack`) — Mosquitto + go2rtc + Air Quality Hub + PrintFarm Fleet AI + Spoolman.
 - **Mechatronics & Robotics Lab**: `pc apps deploy mechatronics-robotics-lab-stack` — Mosquitto + Node-RED PLC Lab + 3-Axis Vibration FFT + ROS 2 / Foxglove Edge.
 - **Electrical & Embedded Lab**: `pc apps deploy electrical-embedded-lab-stack` — Mosquitto + DSP Signal Workbench + CAN-Bus Automotive Lab + Engineering JupyterLab.

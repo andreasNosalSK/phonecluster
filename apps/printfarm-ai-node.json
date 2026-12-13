@@ -1,0 +1,102 @@
+{
+  "name": "printfarm-ai-node",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "3dprinting",
+    "printfarm",
+    "ai",
+    "vision",
+    "spaghetti",
+    "onnx",
+    "vlm"
+  ],
+  "hardware_notes": "Distributed local AI vision worker (8181/tcp) offloading 3D print failure detection for printfarm-hub. Runs zero-pip stdlib CV by default; optional ONNX (/models) or local VLM (Ollama/llama-server). ~128-512 MB RAM.",
+  "description": "Distributed Local AI Print-Failure Vision Worker (8181/tcp, ONNX / Local VLM / Zero-Pip Stdlib Multi-Zone CV)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 1024,
+  "max_cpus": 3.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    2,
+    3,
+    1
+  ],
+  "persistent_dir": "printfarm-ai-node",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8181,
+      "expose": 8181
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8181,
+    "interval_sec": 20
+  },
+  "env_defaults": {
+    "PORT": "8181",
+    "DATA_DIR": "./data",
+    "MODEL_PATH": "",
+    "VLM_URL": "",
+    "VLM_MODEL": "moondream",
+    "ENABLE_VLM": "FALSE",
+    "SCORE_THRESHOLD": "0.65",
+    "APP_API_TOKEN": "{{secret:printfarm-ai-node}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "python:3.12-slim",
+      "network_mode": "bridge",
+      "install_script": "scripts/apps/printfarm_ai_node.py",
+      "mounts": [
+        {
+          "subpath": "app",
+          "container": "/app"
+        },
+        {
+          "subpath": "models",
+          "container": "/models"
+        }
+      ],
+      "command": [
+        "python3",
+        "/app/printfarm_ai_node.py"
+      ],
+      "env": {
+        "PORT": "8181",
+        "DATA_DIR": "/app/data"
+      },
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ],
+      "pids_limit": 256
+    },
+    "tier2_debian": {
+      "apt": [
+        "python3"
+      ],
+      "install_script": "scripts/apps/printfarm_ai_node.py",
+      "workdir": "/srv/phonecluster/printfarm-ai-node",
+      "start_cmd": "python3 /srv/phonecluster/printfarm-ai-node/printfarm_ai_node.py"
+    },
+    "tier1_termux": {
+      "pkg": [
+        "python"
+      ],
+      "install_script": "scripts/apps/printfarm_ai_node.py",
+      "start_cmd": "python3 printfarm_ai_node.py"
+    }
+  }
+}

@@ -1,0 +1,85 @@
+{
+  "name": "bambuddy",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "bambuddy",
+    "bambu",
+    "3dprinting",
+    "printfarm",
+    "spoolman",
+    "lan",
+    "archive"
+  ],
+  "hardware_notes": "Local-only Bambu Lab LAN command center, archive & Spoolman sync for X1/P1/A1/H2D (8189/tcp). Enable authentication in Settings on first visit or deploy with --allow-from <LAN>.",
+  "description": "Bambuddy Cloud-Free Bambu Lab LAN Command Center, Archive & Spoolman Sync (8189/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "bambuddy",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8189
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PORT": "8000",
+    "DATA_DIR": "/app/data",
+    "LOG_DIR": "/app/logs"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/maziggy/bambuddy:1.4.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/app/data"
+        },
+        {
+          "subpath": "logs",
+          "container": "/app/logs"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETGID",
+        "SETPCAP",
+        "SETUID",
+        "SYS_CHROOT"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}

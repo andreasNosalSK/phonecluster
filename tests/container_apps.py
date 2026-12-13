@@ -1735,6 +1735,107 @@ def check_crafty_controller(ctx: Ctx) -> None:
     ctx.expect("serves Crafty login UI", "crafty" in body.lower() or code == 302, f"HTTP {code}")
 
 
+def check_printfarm_hub(ctx: Ctx) -> None:
+    base = ctx.base(8185)
+    ctx.expect("health endpoint answers", wait_http(base + "/health", 60) == 200)
+    code, body, _ = http("GET", base + "/api/presets")
+    raw_presets = json.loads(body).get("presets", []) if code == 200 else []
+    preset_ids = set(raw_presets.keys()) if isinstance(raw_presets, dict) else {p.get("id") for p in raw_presets if isinstance(p, dict)}
+    ctx.expect("ships 35+ multi-brand presets including Snapmaker U1", len(preset_ids) >= 35 and "snapmaker-u1" in preset_ids, f"HTTP {code} count={len(preset_ids)}")
+    anon = http("POST", base + "/api/printers", {"id": "u1", "preset": "snapmaker-u1", "host": "192.168.1.50"})[0]
+    ctx.expect("anonymous printer write is rejected", anon == 401, f"HTTP {anon}")
+    tok = ctx.env["APP_API_TOKEN"]
+    reg_code, reg_body, _ = http(
+        "POST",
+        base + "/api/printers",
+        {"id": "u1", "preset": "snapmaker-u1", "host": "192.168.1.50", "api_key": "secret-test-key"},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    ctx.expect("authenticated printer registration succeeds and redacts secrets", reg_code == 200 and "secret-test-key" not in reg_body, f"HTTP {reg_code}")
+    slicer_code, slicer_body, _ = http("GET", base + "/slicer/u1/api/version")
+    ctx.expect("OrcaSlicer gateway answers /slicer/<id>/api/version", slicer_code == 200 and "OrcaSlicer" in slicer_body, f"HTTP {slicer_code}")
+
+
+def check_printfarm_ai_node(ctx: Ctx) -> None:
+    base = ctx.base(8181)
+    ctx.expect("health endpoint answers", wait_http(base + "/api/health", 60) == 200)
+    anon = http("POST", base + "/api/infer", {"printer_id": "u1", "image_b64": base64.b64encode(b"\x80" * 512).decode()})[0]
+    ctx.expect("anonymous inference is rejected", anon == 401, f"HTTP {anon}")
+    tok = ctx.env["APP_API_TOKEN"]
+    calm_b64 = base64.b64encode(bytes([120, 121] * 2048)).decode()
+    code, body, _ = http(
+        "POST",
+        base + "/api/infer",
+        {"printer_id": "u1", "image_b64": calm_b64},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    parsed = json.loads(body) if code == 200 else {}
+    ctx.expect("authenticated calm frame inference succeeds", code == 200 and parsed.get("is_failure") is False, f"HTTP {code} {body[:120]}")
+
+
+def selkies_web_check(label: str) -> Callable[[Ctx], None]:
+    def check(ctx: Ctx) -> None:
+        base = ctx.base(3000)
+        code = poll(lambda: http("GET", base + "/", follow=False)[0], lambda c: c in (200, 401), 180, 3)
+        ctx.expect(f"{label} HTTP endpoint requires Basic auth", code == 401, f"HTTP {code}")
+        ok_code, _, _ = http("GET", base + "/", headers=basic(ctx.env["CUSTOM_USER"], ctx.env["PASSWORD"]))
+        ctx.expect(f"{label} accepts generated login", ok_code == 200, f"HTTP {ok_code}")
+        bad_code = http("GET", base + "/", headers=basic(ctx.env["CUSTOM_USER"], "wrong-pass"))[0]
+        ctx.expect(f"{label} rejects wrong password", bad_code == 401, f"HTTP {bad_code}")
+    return check
+
+
+def check_fluidd(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("web UI answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves Fluidd UI", code == 200 and "fluidd" in body.lower(), f"HTTP {code}")
+
+
+def check_mainsail(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("web UI answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves Mainsail UI", code == 200 and "mainsail" in body.lower(), f"HTTP {code}")
+
+
+def check_octoprint(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    ctx.expect("web UI answers", wait_http(base + "/", 120) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves OctoPrint UI", code == 200 and "octoprint" in body.lower(), f"HTTP {code}")
+
+
+def check_manyfold(ctx: Ctx) -> None:
+    import http.cookiejar
+
+    base = ctx.base(3214)
+    code = wait_http(base + "/", 180)
+    ctx.expect("web UI answers", code in (200, 302), f"HTTP {code}")
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar))
+    try:
+        with opener.open(base + "/", timeout=15) as resp:
+            c2, body = resp.status, resp.read(32768).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        c2, body = exc.code, exc.read(16384).decode("utf-8", "replace")
+    ctx.expect("serves Manyfold setup/login UI", c2 == 200 and "manyfold" in body.lower(), f"HTTP {c2}")
+
+
+def check_printguard(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    ctx.expect("health endpoint answers", wait_http(base + "/api/health", 120) == 200)
+    code, _, _ = http("GET", base + "/")
+    ctx.expect("web UI answers", code in (200, 302), f"HTTP {code}")
+
+
+def check_bambuddy(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    ctx.expect("web UI answers", wait_http(base + "/", 120) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves Bambuddy UI", code == 200 and "bambuddy" in body.lower(), f"HTTP {code}")
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -1875,6 +1976,17 @@ SPECS: dict[str, AppSpec] = {
     "steam-sven-coop": AppSpec(check=check_source_server, ready=(), settle=2400),
     "steam-kf2": AppSpec(check=steam_check(("GameEngine Initialized", "WebServer")), ready=(), settle=2400),
     "crafty-controller": AppSpec(check=check_crafty_controller, settle=240),
+    "printfarm-hub": AppSpec(check=check_printfarm_hub, settle=90),
+    "printfarm-ai-node": AppSpec(check=check_printfarm_ai_node, settle=90),
+    "orcaslicer": AppSpec(check=selkies_web_check("OrcaSlicer"), settle=240),
+    "freecad-web": AppSpec(check=selkies_web_check("FreeCAD"), settle=240),
+    "bambustudio": AppSpec(check=selkies_web_check("Bambu Studio"), settle=240),
+    "fluidd": AppSpec(check=check_fluidd, settle=90),
+    "mainsail": AppSpec(check=check_mainsail, settle=90),
+    "octoprint": AppSpec(check=check_octoprint, settle=180),
+    "manyfold": AppSpec(check=check_manyfold, settle=240),
+    "printguard": AppSpec(check=check_printguard, settle=180),
+    "bambuddy": AppSpec(check=check_bambuddy, settle=180),
 }
 
 

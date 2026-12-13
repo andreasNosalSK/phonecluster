@@ -1,0 +1,44 @@
+{
+  "name": "unified-printfarm-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "printfarm",
+    "3dprinting",
+    "klipper",
+    "prusa",
+    "bambu",
+    "snapmaker",
+    "ai",
+    "spoolman",
+    "stack"
+  ],
+  "hardware_notes": "Unified multi-brand 3D print farm: go2rtc cameras (1984), Spoolman filament (7912), offloaded AI worker phone (printfarm-ai-node) and unified hub (printfarm-hub) across cluster nodes.",
+  "description": "1-Click Unified Multi-Brand 3D Print Farm: One Hub (Snapmaker U1/Prusa/Bambu/Elegoo/Sovol) + Cameras + Spoolman + Offloaded AI Phone",
+  "services": [
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-ai-node",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

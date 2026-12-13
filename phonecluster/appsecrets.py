@@ -175,7 +175,9 @@ def describe_app_credentials(profile: Mapping[str, Any], key: str) -> dict[str, 
 BUNDLED_APP_TOKEN_LABELS: dict[str, str] = {
     "air-quality-ai-guardian": "air-quality-hub",
     "canbus-automotive-lab": "canbus-automotive-lab",
+    "printfarm-ai-node": "printfarm-ai-node",
     "printfarm-ai-watcher": "printfarm-ai-watcher",
+    "printfarm-hub": "printfarm-hub",
     "vibration-fft-analyzer": "vibration-fft-analyzer",
 }
 
