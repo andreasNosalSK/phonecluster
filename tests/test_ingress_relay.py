@@ -1,0 +1,563 @@
+"""Contract, backpressure, TLS pending-bound, half-close, and lifecycle tests for TcpIngressProxy."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import socket
+import ssl
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import phonecluster.ingress as ingress_mod
+from phonecluster.config import IngressRouteConfig
+from phonecluster.ingress import TcpIngressProxy
+from phonecluster.tls_ca import build_ingress_server_ssl_context, init_local_cluster_ca
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _make_route(port: int, target_port: int, *, tls: bool = False, max_connections: int = 32) -> IngressRouteConfig:
+    return IngressRouteConfig(
+        listen_port=port,
+        target_node="w1",
+        target_port=target_port,
+        proto="tcp",
+        bind_host="127.0.0.1",
+        tls=tls,
+        max_connections=max_connections,
+        idle_timeout_sec=10.0,
+    )
+
+
+def _open_fd_count() -> int:
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except OSError:
+        return -1
+
+
+class _TcpTestServer:
+    """Small deterministic TCP server for relay tests."""
+
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(32)
+        self._sock.settimeout(0.2)
+        self.port = int(self._sock.getsockname()[1])
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._accept = threading.Thread(target=self._loop, daemon=True)
+        self._accept.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(target=self._run_conn, args=(conn,), daemon=True)
+            self._threads.append(t)
+            t.start()
+
+    def _run_conn(self, conn: socket.socket) -> None:
+        try:
+            self._handler(conn)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._accept.join(timeout=2.0)
+        for t in self._threads:
+            t.join(timeout=1.0)
+
+
+class _PartialSendSocketWrapper:
+    """Wraps a real socket, capping each send() to a tiny slice and injecting BlockingIOError."""
+
+    def __init__(self, sock: socket.socket, *, max_send: int = 113) -> None:
+        self._sock = sock
+        self._max_send = max_send
+        self._send_calls = 0
+        self.max_seen_write_len = 0
+        self.shutdown_seen_after_bytes: int | None = None
+        self.total_sent = 0
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def setblocking(self, flag: bool) -> None:
+        self._sock.setblocking(flag)
+
+    def setsockopt(self, *args, **kwargs) -> None:
+        self._sock.setsockopt(*args, **kwargs)
+
+    def recv(self, n: int) -> bytes:
+        return self._sock.recv(n)
+
+    def recv_into(self, buf, nbytes: int = 0) -> int:
+        return self._sock.recv_into(buf, nbytes)
+
+    def send(self, data) -> int:
+        self._send_calls += 1
+        mv = memoryview(data)
+        try:
+            if len(mv) > self.max_seen_write_len:
+                self.max_seen_write_len = len(mv)
+            if self._send_calls % 3 == 0:
+                raise BlockingIOError("synthetic EAGAIN")
+            cap = min(len(mv), self._max_send)
+            sent = self._sock.send(mv[:cap])
+            self.total_sent += sent
+            return sent
+        finally:
+            mv.release()
+
+    def shutdown(self, how: int) -> None:
+        if how == socket.SHUT_WR:
+            self.shutdown_seen_after_bytes = self.total_sent
+        self._sock.shutdown(how)
+
+    def close(self) -> None:
+        self._sock.close()
+
+
+class TestTcpIngressRelay(unittest.TestCase):
+    def test_single_and_eight_streams_checksums_and_byte_counts(self) -> None:
+        def sha_sink(conn: socket.socket) -> None:
+            h = hashlib.sha256()
+            while True:
+                d = conn.recv(65536)
+                if not d:
+                    break
+                h.update(d)
+            conn.sendall(h.hexdigest().encode("ascii"))
+
+        srv = _TcpTestServer(sha_sink)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        proxy.start()
+        try:
+            payload = (b"0123456789abcdef" * 4096)  # 64 KiB
+            per_stream = 512 * 1024  # 512 KiB per stream
+            expected = hashlib.sha256(payload * (per_stream // len(payload))).hexdigest()
+
+            def run_stream(out_errs: list[str]) -> None:
+                try:
+                    with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as c:
+                        for _ in range(per_stream // len(payload)):
+                            c.sendall(payload)
+                        c.shutdown(socket.SHUT_WR)
+                        got = b""
+                        while len(got) < 64:
+                            part = c.recv(64 - len(got))
+                            if not part:
+                                break
+                            got += part
+                        if got.decode("ascii") != expected:
+                            out_errs.append(f"digest mismatch: {got!r}")
+                except Exception as exc:
+                    out_errs.append(str(exc))
+
+            # 1 stream
+            errs: list[str] = []
+            run_stream(errs)
+            self.assertEqual(errs, [])
+            # 8 concurrent streams
+            threads = [threading.Thread(target=run_stream, args=(errs,)) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15.0)
+            self.assertEqual(errs, [])
+
+            # Wait briefly for all relay threads to finish teardown
+            deadline = time.monotonic() + 2.0
+            while proxy.stats()["active_connections"] > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            st = proxy.stats()
+            self.assertEqual(st["active_connections"], 0)
+            self.assertEqual(st["total_connections"], 9)
+            self.assertEqual(st["bytes_out"], 9 * per_stream)
+            self.assertEqual(st["bytes_in"], 9 * 64)
+        finally:
+            proxy.stop()
+            srv.close()
+
+    def test_bidirectional_full_duplex_and_half_closes(self) -> None:
+        server_payload = bytes((i * 7) % 256 for i in range(256 * 1024))
+        client_payload = bytes((i * 13) % 256 for i in range(256 * 1024))
+        server_seen = []
+
+        def bidir_handler(conn: socket.socket) -> None:
+            def send_side() -> None:
+                conn.sendall(server_payload)
+                conn.shutdown(socket.SHUT_WR)
+
+            st = threading.Thread(target=send_side, daemon=True)
+            st.start()
+            chunks = []
+            while True:
+                d = conn.recv(32768)
+                if not d:
+                    break
+                chunks.append(d)
+            st.join(timeout=5.0)
+            server_seen.append(b"".join(chunks))
+
+        srv = _TcpTestServer(bidir_handler)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        proxy.start()
+        try:
+            with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as c:
+                def c_send() -> None:
+                    c.sendall(client_payload)
+                    c.shutdown(socket.SHUT_WR)
+
+                ct = threading.Thread(target=c_send, daemon=True)
+                ct.start()
+                got = []
+                while True:
+                    d = c.recv(32768)
+                    if not d:
+                        break
+                    got.append(d)
+                ct.join(timeout=5.0)
+            self.assertEqual(b"".join(got), server_payload)
+            deadline = time.monotonic() + 2.0
+            while not server_seen and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(server_seen, [client_payload])
+            deadline = time.monotonic() + 2.0
+            while proxy.stats()["active_connections"] > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            st = proxy.stats()
+            self.assertEqual(st["bytes_out"], len(client_payload))
+            self.assertEqual(st["bytes_in"], len(server_payload))
+        finally:
+            proxy.stop()
+            srv.close()
+
+    def test_upstream_half_close_before_client_finishes_sending(self) -> None:
+        upstream_received = []
+
+        def up_closes_first(conn: socket.socket) -> None:
+            conn.sendall(b"HELLO-FROM-UPSTREAM")
+            conn.shutdown(socket.SHUT_WR)
+            rest = []
+            while True:
+                d = conn.recv(4096)
+                if not d:
+                    break
+                rest.append(d)
+            upstream_received.append(b"".join(rest))
+
+        srv = _TcpTestServer(up_closes_first)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        proxy.start()
+        try:
+            with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as c:
+                got = b""
+                while True:
+                    part = c.recv(4096)
+                    if not part:
+                        break
+                    got += part
+                self.assertEqual(got, b"HELLO-FROM-UPSTREAM")
+                c.sendall(b"LATE-CLIENT-PAYLOAD")
+                c.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 2.0
+            while not upstream_received and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(upstream_received, [b"LATE-CLIENT-PAYLOAD"])
+        finally:
+            proxy.stop()
+            srv.close()
+
+    def test_partial_writes_backpressure_and_strict_buffer_bound(self) -> None:
+        payload = bytes((i * 31) % 256 for i in range(64 * 1024))
+        expected = hashlib.sha256(payload).hexdigest()
+        wrappers: list[_PartialSendSocketWrapper] = []
+        orig_create_conn = socket.create_connection
+
+        def wrapped_create_conn(addr, timeout=None):
+            raw = orig_create_conn(addr, timeout=timeout)
+            if addr[1] == srv.port:
+                w = _PartialSendSocketWrapper(raw, max_send=113)
+                wrappers.append(w)
+                return w
+            return raw
+
+        def sha_sink(conn: socket.socket) -> None:
+            h = hashlib.sha256()
+            while True:
+                d = conn.recv(4096)
+                if not d:
+                    break
+                h.update(d)
+            conn.sendall(h.hexdigest().encode("ascii"))
+
+        srv = _TcpTestServer(sha_sink)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        with mock.patch.object(ingress_mod, "RELAY_MAX_BUF_BYTES", 4096), \
+             mock.patch.object(ingress_mod, "RELAY_CHUNK_BYTES", 16384), \
+             mock.patch.object(socket, "create_connection", side_effect=wrapped_create_conn):
+            proxy.start()
+            try:
+                with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as c:
+                    c.sendall(payload)
+                    c.shutdown(socket.SHUT_WR)
+                    got = b""
+                    while len(got) < 64:
+                        part = c.recv(64 - len(got))
+                        if not part:
+                            break
+                        got += part
+                self.assertEqual(got.decode("ascii"), expected)
+                self.assertEqual(len(wrappers), 1)
+                # Strict bound: buffered write passed to upstream never exceeds max_buf (4096)
+                self.assertLessEqual(wrappers[0].max_seen_write_len, 4096)
+                # Half-close SHUT_WR was deferred until every single byte flushed
+                self.assertEqual(wrappers[0].shutdown_seen_after_bytes, len(payload))
+            finally:
+                proxy.stop()
+                srv.close()
+
+    def test_tls_pending_reads_strictly_bounded_by_free_buffer_space(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca_dir = Path(td) / "ca"
+            ca_info = init_local_cluster_ca(ca_dir=ca_dir)
+            srv_ctx = build_ingress_server_ssl_context(ca_dir=ca_dir)
+            cli_ctx = ssl.create_default_context(cafile=str(ca_info["ca_cert_path"]))
+            cli_ctx.check_hostname = False
+
+            wrappers: list[_PartialSendSocketWrapper] = []
+            orig_create_conn = socket.create_connection
+
+            def wrapped_create_conn(addr, timeout=None):
+                raw = orig_create_conn(addr, timeout=timeout)
+                if addr[1] == srv.port:
+                    w = _PartialSendSocketWrapper(raw, max_send=257)
+                    wrappers.append(w)
+                    return w
+                return raw
+
+            # Send 128 KiB client->upstream and 128 KiB upstream->client over TLS with tiny max_buf=4096
+            c2s = bytes((i * 17) % 256 for i in range(128 * 1024))
+            s2c = bytes((i * 23) % 256 for i in range(128 * 1024))
+
+            def echo_hash_and_reply(conn: socket.socket) -> None:
+                h = hashlib.sha256()
+                got = 0
+                while got < len(c2s):
+                    d = conn.recv(4096)
+                    if not d:
+                        break
+                    h.update(d)
+                    got += len(d)
+                conn.sendall(h.hexdigest().encode("ascii") + s2c)
+                conn.shutdown(socket.SHUT_WR)
+
+            srv = _TcpTestServer(echo_hash_and_reply)
+            proxy = TcpIngressProxy(
+                _make_route(_free_port(), srv.port, tls=True),
+                lambda: ("127.0.0.1", srv.port),
+                ssl_context=srv_ctx,
+            )
+            with mock.patch.object(ingress_mod, "RELAY_MAX_BUF_BYTES", 4096), \
+                 mock.patch.object(ingress_mod, "RELAY_CHUNK_BYTES", 16384), \
+                 mock.patch.object(socket, "create_connection", side_effect=wrapped_create_conn):
+                proxy.start()
+                try:
+                    with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as raw:
+                        with cli_ctx.wrap_socket(raw, server_hostname="localhost") as tls_c:
+                            tls_c.sendall(c2s)
+                            resp = bytearray()
+                            expected_len = 64 + len(s2c)
+                            while len(resp) < expected_len:
+                                part = tls_c.recv(16384)
+                                if not part:
+                                    break
+                                resp.extend(part)
+                    self.assertEqual(resp[:64].decode("ascii"), hashlib.sha256(c2s).hexdigest())
+                    self.assertEqual(bytes(resp[64:]), s2c)
+                    self.assertEqual(len(wrappers), 1)
+                    # Even when OpenSSL decrypts 16 KiB records into pending(), queued bytes never exceed max_buf!
+                    self.assertLessEqual(wrappers[0].max_seen_write_len, 4096)
+                finally:
+                    proxy.stop()
+                    srv.close()
+
+    def test_idle_expiry_closes_connection_and_releases_resources(self) -> None:
+        def silent(conn: socket.socket) -> None:
+            conn.settimeout(2.0)
+            try:
+                while conn.recv(1024):
+                    pass
+            except OSError:
+                pass
+
+        srv = _TcpTestServer(silent)
+        route = _make_route(_free_port(), srv.port)
+        proxy = TcpIngressProxy(route, lambda: ("127.0.0.1", srv.port))
+        proxy._MIN_IDLE_TIMEOUT_SEC = 0.05
+        # Override validated attribute directly on test instance so test runs in <0.5s
+        object.__setattr__(proxy.route, "idle_timeout_sec", 0.15)
+        proxy.start()
+        try:
+            with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=2.0) as c:
+                c.settimeout(2.0)
+                t0 = time.monotonic()
+                data = c.recv(1024)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(data, b"")
+                self.assertLess(elapsed, 1.5)
+            deadline = time.monotonic() + 1.0
+            while proxy.stats()["active_connections"] > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(proxy.stats()["active_connections"], 0)
+        finally:
+            proxy.stop()
+            srv.close()
+
+    def test_route_replacement_and_clean_shutdown_fd_cleanup(self) -> None:
+        def tag_server(tag: bytes):
+            def handler(conn: socket.socket) -> None:
+                conn.sendall(tag)
+                conn.shutdown(socket.SHUT_WR)
+                conn.settimeout(1.0)
+                try:
+                    while conn.recv(1024):
+                        pass
+                except OSError:
+                    pass
+            return handler
+
+        def hold_server(conn: socket.socket) -> None:
+            conn.settimeout(0.2)
+            while True:
+                try:
+                    d = conn.recv(1024)
+                    if not d:
+                        break
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        srv_a = _TcpTestServer(tag_server(b"UPSTREAM-A"))
+        srv_b = _TcpTestServer(tag_server(b"UPSTREAM-B"))
+        srv_hold = _TcpTestServer(hold_server)
+        port = _free_port()
+        try:
+            # Route A -> stop -> Route B on identical port
+            p1 = TcpIngressProxy(_make_route(port, srv_a.port), lambda: ("127.0.0.1", srv_a.port))
+            p1.start()
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as c:
+                self.assertEqual(c.recv(64), b"UPSTREAM-A")
+            p1.stop()
+            self.assertEqual(p1.stats()["active_connections"], 0)
+
+            p2 = TcpIngressProxy(_make_route(port, srv_b.port), lambda: ("127.0.0.1", srv_b.port))
+            p2.start()
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as c:
+                self.assertEqual(c.recv(64), b"UPSTREAM-B")
+            p2.stop()
+            self.assertEqual(p2.stats()["active_connections"], 0)
+
+            # Shutdown under 4 active connections & FD leak check
+            fd_before = _open_fd_count()
+            p3 = TcpIngressProxy(_make_route(_free_port(), srv_hold.port), lambda: ("127.0.0.1", srv_hold.port))
+            p3.start()
+            clients = []
+            try:
+                for _ in range(4):
+                    c = socket.create_connection(("127.0.0.1", p3.bound_port), timeout=2.0)
+                    c.sendall(b"ping")
+                    clients.append(c)
+                deadline = time.monotonic() + 2.0
+                while p3.stats()["active_connections"] < 4 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(p3.stats()["active_connections"], 4)
+                t0 = time.monotonic()
+                p3.stop()
+                self.assertLess(time.monotonic() - t0, 1.5)
+                self.assertEqual(p3.stats()["active_connections"], 0)
+                self.assertEqual(p3._conn_counters, {})
+                self.assertEqual(len(p3._relay_threads), 0)
+            finally:
+                for c in clients:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+            time.sleep(0.05)
+            fd_after = _open_fd_count()
+            if fd_before >= 0 and fd_after >= 0:
+                self.assertLessEqual(fd_after, fd_before + 2)
+        finally:
+            srv_a.close()
+            srv_b.close()
+            srv_hold.close()
+
+
+    def test_live_stats_while_connected_and_no_double_count_on_close(self) -> None:
+        def echo_handler(conn: socket.socket) -> None:
+            while True:
+                d = conn.recv(4096)
+                if not d:
+                    break
+                conn.sendall(d)
+
+        srv = _TcpTestServer(echo_handler)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        proxy.start()
+        try:
+            msg = b"LIVE-BYTE-COUNTER-CHECK!" * 100  # 2400 bytes
+            with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as c:
+                c.sendall(msg)
+                got = b""
+                while len(got) < len(msg):
+                    got += c.recv(len(msg) - len(got))
+                self.assertEqual(got, msg)
+                # While connection is STILL open, stats() must already report exact bytes
+                st_open = proxy.stats()
+                self.assertEqual(st_open["active_connections"], 1)
+                self.assertEqual(st_open["bytes_out"], len(msg))
+                self.assertEqual(st_open["bytes_in"], len(msg))
+            deadline = time.monotonic() + 2.0
+            while proxy.stats()["active_connections"] > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            # After close, totals must remain exact (no double counting)
+            st_closed = proxy.stats()
+            self.assertEqual(st_closed["active_connections"], 0)
+            self.assertEqual(st_closed["bytes_out"], len(msg))
+            self.assertEqual(st_closed["bytes_in"], len(msg))
+        finally:
+            proxy.stop()
+            srv.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

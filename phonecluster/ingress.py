@@ -48,7 +48,9 @@ from .tls_ca import (
 
 LOG = logging.getLogger("phonecluster.ingress")
 
-RELAY_CHUNK_BYTES = 16 * 1024
+RELAY_CHUNK_BYTES = 64 * 1024
+RELAY_MAX_BUF_BYTES = 64 * 1024
+_RELAY_MAX_BURST_READS = 4
 UDP_MAX_DATAGRAM = 65507
 DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
 _DENIED_LOG_INTERVAL_SEC = 30.0
@@ -192,6 +194,8 @@ def resolve_registered_target(
 class TcpIngressProxy:
     """Bounded, non-blocking stdlib TCP port forwarder with optional TLS termination & live byte stats."""
 
+    _MIN_IDLE_TIMEOUT_SEC = 5.0
+
     def __init__(
         self,
         route: IngressRouteConfig,
@@ -213,6 +217,9 @@ class TcpIngressProxy:
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
+        self._relay_threads: set[threading.Thread] = set()
+        self._conn_counters: dict[int, list[int]] = {}
+        self._next_conn_id = 0
         self.bound_port: int = int(route.listen_port)
         self.active_connections = 0
         self.total_connections = 0
@@ -248,16 +255,30 @@ class TcpIngressProxy:
 
     def stop(self) -> None:
         self._stop.set()
-        t = self._accept_thread
-        if t is not None and t.is_alive():
-            t.join(timeout=2.0)
         sock = self._sock
         self._sock = None
         if sock is not None:
             try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 sock.close()
             except OSError:
                 pass
+        t = self._accept_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        with self._lock:
+            relays = list(self._relay_threads)
+        deadline = time.monotonic() + 1.0
+        for rt in relays:
+            if not rt.is_alive():
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            rt.join(timeout=rem)
 
     def _accept_loop(self) -> None:
         while not self._stop.is_set():
@@ -291,11 +312,16 @@ class TcpIngressProxy:
             with self._lock:
                 self.active_connections += 1
                 self.total_connections += 1
+            t: threading.Thread | None = None
             try:
                 t = threading.Thread(target=self._relay_conn, args=(client,), daemon=True)
+                with self._lock:
+                    self._relay_threads.add(t)
                 t.start()
             except RuntimeError as exc:
                 with self._lock:
+                    if t is not None:
+                        self._relay_threads.discard(t)
                     self.active_connections = max(0, self.active_connections - 1)
                     self.rejected_connections += 1
                     self.last_error = str(exc)[:180]
@@ -312,6 +338,9 @@ class TcpIngressProxy:
         ssl_want_read = (ssl.SSLWantReadError,) if ssl is not None else ()
         ssl_want_write = (ssl.SSLWantWriteError,) if ssl is not None else ()
         ssl_eof_err = (ssl.SSLEOFError,) if ssl is not None else ()
+        conn_id: int | None = None
+        conn_bytes = [0, 0]  # [bytes_in (upstream->client), bytes_out (client->upstream)]
+        scratch_mv: memoryview | None = None
         try:
             # Perform TLS handshake inside the per-connection worker thread with a bounded timeout
             # so slowloris TLS handshakes can never starve the accept loop or open backend sockets.
@@ -330,31 +359,182 @@ class TcpIngressProxy:
             upstream = socket.create_connection((t_host, t_port), timeout=5.0)
             active_client.setblocking(False)
             upstream.setblocking(False)
+            for s in (active_client, upstream):
+                try:
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
+            with self._lock:
+                self._next_conn_id += 1
+                conn_id = self._next_conn_id
+                self._conn_counters[conn_id] = conn_bytes
+
             is_tls_client = ssl is not None and isinstance(active_client, ssl.SSLSocket)
+            chunk_size = max(1, int(RELAY_CHUNK_BYTES))
+            max_buf = max(1, int(RELAY_MAX_BUF_BYTES))
             peer = {active_client: upstream, upstream: active_client}
             out_buf = {active_client: bytearray(), upstream: bytearray()}
+            out_off = {active_client: 0, upstream: 0}
             eof_from = {active_client: False, upstream: False}
             shut_wr = {active_client: False, upstream: False}
             ssl_read_needs_write = {active_client: False, upstream: False}
             ssl_write_needs_read = {active_client: False, upstream: False}
-            max_buf = 64 * 1024
-            idle_to = max(5.0, float(self.route.idle_timeout_sec))
+            reg_mask = {active_client: 0, upstream: 0}
+            can_recv_into = {
+                active_client: (not is_tls_client) and hasattr(active_client, "recv_into"),
+                upstream: hasattr(upstream, "recv_into"),
+            }
+            scratch = bytearray(min(chunk_size, max_buf))
+            scratch_mv = memoryview(scratch)
+            idle_to = max(self._MIN_IDLE_TIMEOUT_SEC, float(self.route.idle_timeout_sec))
             last_act = time.monotonic()
+
+            def _queued(sock: socket.socket) -> int:
+                return len(out_buf[sock]) - out_off[sock]
+
+            def _append_out(dst: socket.socket, data: bytes | memoryview) -> None:
+                buf = out_buf[dst]
+                off = out_off[dst]
+                if off:
+                    if off >= len(buf):
+                        buf.clear()
+                        out_off[dst] = 0
+                    elif len(buf) + len(data) > max_buf:
+                        del buf[:off]
+                        out_off[dst] = 0
+                buf.extend(data)
 
             def _mark_eof(src: socket.socket) -> None:
                 eof_from[src] = True
                 other_s = peer[src]
-                if not out_buf[other_s] and not shut_wr[other_s]:
+                if _queued(other_s) == 0 and not shut_wr[other_s]:
                     shut_wr[other_s] = True
                     try:
                         other_s.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
 
+            def _flush_out(dst: socket.socket) -> tuple[int, bool]:
+                buf = out_buf[dst]
+                off = out_off[dst]
+                if off >= len(buf):
+                    if buf:
+                        buf.clear()
+                        out_off[dst] = 0
+                    return 0, False
+                base_mv = memoryview(buf)
+                view = base_mv[off:]
+                try:
+                    sent = dst.send(view)
+                except ssl_want_write:
+                    ssl_write_needs_read[dst] = False
+                    return 0, False
+                except ssl_want_read:
+                    ssl_write_needs_read[dst] = True
+                    return 0, False
+                except (BlockingIOError, InterruptedError):
+                    return 0, False
+                except OSError:
+                    return 0, True
+                finally:
+                    view.release()
+                    base_mv.release()
+                if sent > 0:
+                    ssl_write_needs_read[dst] = False
+                    new_off = off + sent
+                    if new_off >= len(buf):
+                        buf.clear()
+                        out_off[dst] = 0
+                    else:
+                        out_off[dst] = new_off
+                    if dst is upstream:
+                        conn_bytes[1] += sent
+                    else:
+                        conn_bytes[0] += sent
+                return sent, False
+
+            def _forward_or_buffer(dst: socket.socket, data: bytes | memoryview) -> tuple[bool, bool]:
+                """Opportunistically send directly when dst has no queued bytes; buffer any remainder."""
+                if out_off[dst] >= len(out_buf[dst]) and not ssl_write_needs_read[dst]:
+                    if out_buf[dst]:
+                        out_buf[dst].clear()
+                        out_off[dst] = 0
+                    try:
+                        sent = dst.send(data)
+                    except ssl_want_write:
+                        ssl_write_needs_read[dst] = False
+                        _append_out(dst, data)
+                        return False, False
+                    except ssl_want_read:
+                        ssl_write_needs_read[dst] = True
+                        _append_out(dst, data)
+                        return False, False
+                    except (BlockingIOError, InterruptedError):
+                        _append_out(dst, data)
+                        return False, False
+                    except OSError:
+                        return False, True
+                    if sent > 0:
+                        ssl_write_needs_read[dst] = False
+                        if dst is upstream:
+                            conn_bytes[1] += sent
+                        else:
+                            conn_bytes[0] += sent
+                        if sent >= len(data):
+                            return True, False
+                        _append_out(dst, data[sent:])
+                        return False, False
+                    _append_out(dst, data)
+                    return False, False
+                _append_out(dst, data)
+                return False, False
+
+            def _drain_tls_pending() -> bool:
+                """Drain already-decrypted TLS bytes strictly bounded by free buffer space."""
+                nonlocal last_act
+                while (
+                    not self._stop.is_set()
+                    and not eof_from[active_client]
+                    and active_client.pending() > 0  # type: ignore[attr-defined]
+                ):
+                    free = max_buf - _queued(upstream)
+                    if free <= 0:
+                        break
+                    to_read = min(chunk_size, free)
+                    try:
+                        chunk = active_client.recv(to_read)
+                    except ssl_want_read:
+                        ssl_read_needs_write[active_client] = False
+                        break
+                    except ssl_want_write:
+                        ssl_read_needs_write[active_client] = True
+                        break
+                    except ssl_eof_err:
+                        _mark_eof(active_client)
+                        break
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except OSError:
+                        return True
+                    if not chunk:
+                        _mark_eof(active_client)
+                        break
+                    ssl_read_needs_write[active_client] = False
+                    last_act = time.monotonic()
+                    fully_sent, abort_now = _forward_or_buffer(upstream, chunk)
+                    if abort_now:
+                        return True
+                    if not fully_sent and _queued(upstream) >= max_buf:
+                        break
+                return False
+
             while not self._stop.is_set():
                 if (
-                    (eof_from[active_client] and not out_buf[upstream])
-                    and (eof_from[upstream] and not out_buf[active_client])
+                    eof_from[active_client]
+                    and _queued(upstream) == 0
+                    and eof_from[upstream]
+                    and _queued(active_client) == 0
                 ):
                     break
 
@@ -363,65 +543,41 @@ class TcpIngressProxy:
                 if (
                     is_tls_client
                     and not eof_from[active_client]
-                    and len(out_buf[upstream]) < max_buf
+                    and _queued(upstream) < max_buf
                     and active_client.pending() > 0  # type: ignore[attr-defined]
                 ):
-                    abort_pending = False
-                    while (
-                        not eof_from[active_client]
-                        and len(out_buf[upstream]) < max_buf
-                        and active_client.pending() > 0  # type: ignore[attr-defined]
-                    ):
-                        try:
-                            chunk = active_client.recv(RELAY_CHUNK_BYTES)
-                        except ssl_want_read:
-                            ssl_read_needs_write[active_client] = False
-                            break
-                        except ssl_want_write:
-                            ssl_read_needs_write[active_client] = True
-                            break
-                        except ssl_eof_err:
-                            _mark_eof(active_client)
-                            break
-                        except (BlockingIOError, InterruptedError):
-                            break
-                        except OSError:
-                            abort_pending = True
-                            break
-                        if not chunk:
-                            _mark_eof(active_client)
-                            break
-                        ssl_read_needs_write[active_client] = False
-                        out_buf[upstream].extend(chunk)
-                        last_act = time.monotonic()
-                    if abort_pending:
+                    if _drain_tls_pending():
                         break
                     if (
-                        (eof_from[active_client] and not out_buf[upstream])
-                        and (eof_from[upstream] and not out_buf[active_client])
+                        eof_from[active_client]
+                        and _queued(upstream) == 0
+                        and eof_from[upstream]
+                        and _queued(active_client) == 0
                     ):
                         break
 
                 for s in (active_client, upstream):
+                    other_s = peer[s]
                     mask = 0
-                    if not eof_from[s] and len(out_buf[peer[s]]) < max_buf:
+                    if not eof_from[s] and _queued(other_s) < max_buf:
                         mask |= selectors.EVENT_WRITE if ssl_read_needs_write[s] else selectors.EVENT_READ
-                    if out_buf[s]:
+                    if _queued(s) > 0:
                         mask |= selectors.EVENT_READ if ssl_write_needs_read[s] else selectors.EVENT_WRITE
-                    try:
-                        existing = sel.get_key(s)
-                    except KeyError:
-                        existing = None
-                    if mask == 0:
-                        if existing is not None:
+                    prev_mask = reg_mask[s]
+                    if mask != prev_mask:
+                        if mask == 0:
                             sel.unregister(s)
-                    elif existing is None:
-                        sel.register(s, mask)
-                    elif existing.events != mask:
-                        sel.modify(s, mask)
-                if not sel.get_map():
+                        elif prev_mask == 0:
+                            sel.register(s, mask)
+                        else:
+                            sel.modify(s, mask)
+                        reg_mask[s] = mask
+                if reg_mask[active_client] == 0 and reg_mask[upstream] == 0:
                     break
-                events = sel.select(timeout=0.5)
+                rem_idle = idle_to - (time.monotonic() - last_act)
+                if rem_idle <= 0.0:
+                    break
+                events = sel.select(timeout=min(0.2, rem_idle))
                 if not events:
                     if time.monotonic() - last_act >= idle_to:
                         break
@@ -431,34 +587,17 @@ class TcpIngressProxy:
                 for key, mask in events:
                     s: socket.socket = key.fileobj  # type: ignore[assignment]
                     other = peer[s]
-                    write_ready = bool(out_buf[s]) and (
+                    write_ready = _queued(s) > 0 and (
                         bool(mask & selectors.EVENT_READ)
                         if ssl_write_needs_read[s]
                         else bool(mask & selectors.EVENT_WRITE)
                     )
                     if write_ready:
-                        try:
-                            sent = s.send(out_buf[s])
-                        except ssl_want_write:
-                            ssl_write_needs_read[s] = False
-                            sent = 0
-                        except ssl_want_read:
-                            ssl_write_needs_read[s] = True
-                            sent = 0
-                        except (BlockingIOError, InterruptedError):
-                            sent = 0
-                        except OSError:
+                        _, abort_w = _flush_out(s)
+                        if abort_w:
                             abort = True
                             break
-                        if sent > 0:
-                            ssl_write_needs_read[s] = False
-                            del out_buf[s][:sent]
-                            with self._lock:
-                                if s is upstream:
-                                    self.bytes_out += sent
-                                else:
-                                    self.bytes_in += sent
-                        if not out_buf[s] and eof_from[other] and not shut_wr[s]:
+                        if _queued(s) == 0 and eof_from[other] and not shut_wr[s]:
                             shut_wr[s] = True
                             try:
                                 s.shutdown(socket.SHUT_WR)
@@ -466,7 +605,7 @@ class TcpIngressProxy:
                                 pass
                     read_ready = (
                         not eof_from[s]
-                        and len(out_buf[other]) < max_buf
+                        and _queued(other) < max_buf
                         and (
                             bool(mask & selectors.EVENT_WRITE)
                             if ssl_read_needs_write[s]
@@ -474,62 +613,89 @@ class TcpIngressProxy:
                         )
                     )
                     if read_ready:
-                        try:
-                            chunk = s.recv(RELAY_CHUNK_BYTES)
-                        except ssl_want_read:
-                            ssl_read_needs_write[s] = False
-                            continue
-                        except ssl_want_write:
-                            ssl_read_needs_write[s] = True
-                            continue
-                        except ssl_eof_err:
-                            _mark_eof(s)
-                            continue
-                        except (BlockingIOError, InterruptedError):
-                            continue
-                        except OSError:
-                            abort = True
-                            break
-                        if not chunk:
-                            _mark_eof(s)
+                        if s is active_client and is_tls_client:
+                            free = max_buf - _queued(other)
+                            if free > 0:
+                                to_read = min(chunk_size, free)
+                                try:
+                                    chunk = s.recv(to_read)
+                                except ssl_want_read:
+                                    ssl_read_needs_write[s] = False
+                                    continue
+                                except ssl_want_write:
+                                    ssl_read_needs_write[s] = True
+                                    continue
+                                except ssl_eof_err:
+                                    _mark_eof(s)
+                                    continue
+                                except (BlockingIOError, InterruptedError):
+                                    continue
+                                except OSError:
+                                    abort = True
+                                    break
+                                if not chunk:
+                                    _mark_eof(s)
+                                else:
+                                    ssl_read_needs_write[s] = False
+                                    _, abort_f = _forward_or_buffer(other, chunk)
+                                    if abort_f:
+                                        abort = True
+                                        break
+                                    if _drain_tls_pending():
+                                        abort = True
+                                        break
                         else:
-                            ssl_read_needs_write[s] = False
-                            out_buf[other].extend(chunk)
-                            # Opportunistically drain additional buffered TLS plaintext records
-                            if s is active_client and is_tls_client:
-                                while (
-                                    not eof_from[s]
-                                    and len(out_buf[other]) < max_buf
-                                    and s.pending() > 0  # type: ignore[attr-defined]
-                                ):
+                            for _ in range(_RELAY_MAX_BURST_READS):
+                                if self._stop.is_set() or eof_from[s]:
+                                    break
+                                free = max_buf - _queued(other)
+                                if free <= 0:
+                                    break
+                                to_read = min(chunk_size, free)
+                                if can_recv_into[s]:
                                     try:
-                                        extra = s.recv(RELAY_CHUNK_BYTES)
-                                    except ssl_want_read:
-                                        ssl_read_needs_write[s] = False
-                                        break
-                                    except ssl_want_write:
-                                        ssl_read_needs_write[s] = True
-                                        break
-                                    except ssl_eof_err:
-                                        _mark_eof(s)
-                                        break
+                                        n = s.recv_into(scratch_mv, to_read)
                                     except (BlockingIOError, InterruptedError):
                                         break
                                     except OSError:
                                         abort = True
                                         break
-                                    if not extra:
+                                    if n == 0:
                                         _mark_eof(s)
                                         break
-                                    out_buf[other].extend(extra)
-                                if abort:
+                                    view = scratch_mv[:n]
+                                    try:
+                                        fully_sent, abort_f = _forward_or_buffer(other, view)
+                                    finally:
+                                        view.release()
+                                else:
+                                    try:
+                                        chunk = s.recv(to_read)
+                                    except (BlockingIOError, InterruptedError):
+                                        break
+                                    except OSError:
+                                        abort = True
+                                        break
+                                    if not chunk:
+                                        _mark_eof(s)
+                                        break
+                                    n = len(chunk)
+                                    fully_sent, abort_f = _forward_or_buffer(other, chunk)
+                                if abort_f:
+                                    abort = True
                                     break
+                                if not fully_sent or n < to_read:
+                                    break
+                            if abort:
+                                break
                 if abort:
                     break
         except (OSError, ValueError, LocalCAError) as exc:
             with self._lock:
                 self.last_error = str(exc)[:180]
         finally:
+            if scratch_mv is not None:
+                scratch_mv.release()
             sel.close()
             try:
                 active_client.close()
@@ -546,11 +712,18 @@ class TcpIngressProxy:
                 except OSError:
                     pass
             with self._lock:
+                if conn_id is not None:
+                    self.bytes_in += conn_bytes[0]
+                    self.bytes_out += conn_bytes[1]
+                    self._conn_counters.pop(conn_id, None)
+                self._relay_threads.discard(threading.current_thread())
                 self.active_connections = max(0, self.active_connections - 1)
             self._sem.release()
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
+            live_in = sum(c[0] for c in self._conn_counters.values())
+            live_out = sum(c[1] for c in self._conn_counters.values())
             return {
                 "running": self.is_running,
                 "bound_port": self.bound_port,
@@ -561,8 +734,8 @@ class TcpIngressProxy:
                 "denied_connections": self._denied.count,
                 "last_denied_from": self._denied.last_peer,
                 "active_sessions": 0,
-                "bytes_in": self.bytes_in,
-                "bytes_out": self.bytes_out,
+                "bytes_in": self.bytes_in + live_in,
+                "bytes_out": self.bytes_out + live_out,
                 "last_error": self.last_error,
             }
 
