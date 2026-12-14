@@ -4,20 +4,24 @@ Provides `pc logs --all --follow [--stack <s|app>] [--node <n>] [--level <l>]`
 and `/api/logs/recent` + `/api/logs/stream` SSE helpers with:
 - Pure Python 3.9+ stdlib (zero pip dependencies)
 - Bounded in-memory ring buffer (`collections.deque(maxlen=2000)`, zero MicroSD writes)
-- Per-(node, app) sliding tail deduplication across poll iterations
+- Per-(node, app) collection cursor separated from per-viewer display windows & event IDs
+- Globally bounded parallel fan-out (max 1 active fetch per worker node, finite deadlines, deterministic merge)
+- Overlapping request coalescing within a sampling interval & stale-completion rejection
 - Automatic redaction of bearer tokens, passwords, secrets, and URL credentials
-- Strict SSE concurrent-client limiter (`max_clients=4`) and immediate shutdown via `stop_event`
+- Strict SSE concurrent-client limiter (`max_clients=4`), bounded frame batching, and immediate shutdown via `stop_event`
 """
 
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import datetime
 import hashlib
 import http
 import re
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
 from .auth import safe_json_dumps
@@ -26,6 +30,13 @@ DEFAULT_RING_BUFFER_SIZE = 2000
 MAX_SSE_CLIENTS = 4
 _MAX_CURSOR_KEYS = 256
 _MAX_CURSOR_LINES = 1000
+_MAX_FANOUT_WORKERS = 6
+_MAX_TARGETS_PER_POLL = 128
+_DEFAULT_COLLECT_TAIL = 200
+_DEFAULT_POLL_DEADLINE_SEC = 10.0
+_SSE_BATCH_MAX_BYTES = 16384
+_SSE_BATCH_MAX_EVENTS = 32
+_SSE_BATCH_MAX_SEC = 0.05
 
 LEVEL_RANK: dict[str, int] = {
     "debug": 10,
@@ -171,21 +182,74 @@ def _line_fingerprint(raw_line: str) -> str:
     return hashlib.blake2b(raw_line.encode("utf-8", errors="replace"), digest_size=12).hexdigest()
 
 
-def _dedup_tail_lines(prev_hashes: list[str], raw_lines: list[str]) -> tuple[list[str], list[str]]:
-    """Return `(new_lines, updated_hashes)` using longest suffix-prefix overlap."""
+def _longest_suffix_prefix_overlap(prev_hashes: list[str], curr_hashes: list[str]) -> int:
+    """Return max k <= min(len(prev), len(curr)) such that prev[-k:] == curr[:k] in O(n+m)."""
+    max_k = min(len(prev_hashes), len(curr_hashes))
+    if max_k == 0:
+        return 0
+    # KMP prefix function over `curr[:max_k] + [None] + prev[-max_k:]`
+    seq: list[str | None] = list(curr_hashes[:max_k])
+    seq.append(None)
+    seq.extend(prev_hashes[-max_k:])
+    pi = [0] * len(seq)
+    j = 0
+    for i in range(1, len(seq)):
+        while j > 0 and seq[i] != seq[j]:
+            j = pi[j - 1]
+        if seq[i] == seq[j]:
+            j += 1
+            pi[i] = j
+    return pi[-1]
+
+
+def _find_rightmost_sublist(haystack: list[str], needle: list[str]) -> int:
+    """Return rightmost start index where `haystack[i:i+len(needle)] == needle`, or -1."""
+    n = len(needle)
+    h = len(haystack)
+    if n == 0 or n > h:
+        return -1
+    first = needle[0]
+    for i in range(h - n, -1, -1):
+        if haystack[i] == first and haystack[i : i + n] == needle:
+            return i
+    return -1
+
+
+def _dedup_tail_lines(
+    prev_hashes: list[str],
+    raw_lines: list[str],
+    *,
+    prev_tail: int = 0,
+    curr_tail: int = 0,
+) -> tuple[list[str], list[str]]:
+    """Return `(new_lines, updated_hashes)` without shrinking the cursor on shorter tails."""
     curr_hashes = [_line_fingerprint(ln) for ln in raw_lines]
     if not curr_hashes:
         return [], prev_hashes
     if not prev_hashes:
         return list(raw_lines), curr_hashes[-_MAX_CURSOR_LINES:]
 
-    max_k = min(len(prev_hashes), len(curr_hashes))
-    overlap = 0
-    for k in range(max_k, 0, -1):
-        if prev_hashes[-k:] == curr_hashes[:k]:
-            overlap = k
-            break
-    return raw_lines[overlap:], curr_hashes[-_MAX_CURSOR_LINES:]
+    overlap = _longest_suffix_prefix_overlap(prev_hashes, curr_hashes)
+    if overlap > 0:
+        # Append only genuinely new hashes so a smaller tail window never truncates
+        # the cursor and causes replay when a larger tail window is fetched next.
+        new_hashes = curr_hashes[overlap:]
+        if new_hashes:
+            updated = (prev_hashes + new_hashes)[-_MAX_CURSOR_LINES:]
+        else:
+            updated = prev_hashes
+        return raw_lines[overlap:], updated
+
+    # When a viewer widens the tail window beyond what previously seeded the cursor,
+    # the prior cursor window can sit inside (or at the end of) the wider response.
+    if curr_tail > prev_tail > 0 and len(prev_hashes) < len(curr_hashes):
+        idx = _find_rightmost_sublist(curr_hashes, prev_hashes)
+        if idx != -1:
+            after = idx + len(prev_hashes)
+            return raw_lines[after:], curr_hashes[-_MAX_CURSOR_LINES:]
+
+    # No overlap (rotation or burst larger than cursor): reset cursor to new window.
+    return list(raw_lines), curr_hashes[-_MAX_CURSOR_LINES:]
 
 
 def format_log_line(entry: dict[str, Any]) -> str:
@@ -246,10 +310,39 @@ class SSEClientLimiter:
                 self._active -= 1
 
 
+@dataclass
+class _ServiceCursor:
+    """Per-(node, service) bounded collection cursor, independent of viewer display tails."""
+
+    hashes: list[str] = field(default_factory=list)
+    max_tail: int = 0
+    last_seq: int = 0
+    identity: tuple[Any, ...] = ()
+    last_ok_mono: float = 0.0
+
+
+@dataclass
+class _InFlightFetch:
+    """Coalescing token for an active fetch of one `(node_id, app_name)`."""
+
+    tail: int
+    identity: tuple[Any, ...]
+    done: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class _InFlightList:
+    """Coalescing token for an active service-inventory listing."""
+
+    done: threading.Event = field(default_factory=threading.Event)
+    rows: list[dict[str, Any]] = field(default_factory=list)
+
+
 class ClusterLogStream:
     """Aggregates, filters, deduplicates, and redacts service logs across cluster nodes.
 
     Stores recent lines strictly in an in-memory bounded ring buffer (zero MicroSD writes).
+    Polling is purely demand-driven (zero background threads when no viewers are active).
     """
 
     def __init__(
@@ -260,15 +353,86 @@ class ClusterLogStream:
         fetch_fn: Callable[..., dict[str, Any]] | None = None,
         list_fn: Callable[..., list[dict[str, Any]]] | None = None,
         now_fn: Callable[[], float] | None = None,
+        max_fanout_workers: int = _MAX_FANOUT_WORKERS,
+        poll_deadline_sec: float = _DEFAULT_POLL_DEADLINE_SEC,
     ) -> None:
         self.controller = controller
         self._fetch_fn = fetch_fn
         self._list_fn = list_fn
         self._now_fn = now_fn or time.time
+        self._max_fanout_workers = max(1, min(16, int(max_fanout_workers)))
+        self._poll_deadline_sec = max(0.5, float(poll_deadline_sec))
         self._lock = threading.RLock()
         self._buffer: collections.deque[dict[str, Any]] = collections.deque(maxlen=max(1, int(maxlen)))
-        self._cursors: dict[tuple[str, str], list[str]] = {}
+        self._cursors: dict[tuple[str, str], _ServiceCursor] = {}
+        self._node_locks: dict[str, threading.Lock] = {}
+        self._inflight_fetches: dict[tuple[str, str], _InFlightFetch] = {}
+        self._inflight_lists: dict[tuple[str | None, Any], _InFlightList] = {}
+        self._list_cache: dict[tuple[str | None, Any], tuple[float, list[dict[str, Any]]]] = {}
+        self._fetch_launch_seq = 0
+        self._last_config_gen: Any = None
         self._seq = 0
+
+    def _reset_on_config_change_locked(self, config_gen: Any) -> None:
+        if self.controller is None:
+            return
+        if self._last_config_gen is None:
+            self._last_config_gen = config_gen
+            return
+        if config_gen != self._last_config_gen:
+            self._buffer.clear()
+            self._cursors.clear()
+            self._list_cache.clear()
+            self._last_config_gen = config_gen
+
+    def _config_generation(self) -> Any:
+        ctrl = self.controller
+        if ctrl is None:
+            return 0
+        lock = getattr(ctrl, "config_lock", None)
+        cfg = None
+        if lock is not None:
+            try:
+                with lock:
+                    cfg = getattr(ctrl, "config", None)
+                    if cfg is not None:
+                        return (
+                            id(cfg),
+                            getattr(cfg, "cluster_name", ""),
+                            tuple(
+                                (n.id, getattr(n, "host", ""), getattr(n, "usb_host", ""), getattr(n, "wifi_host", ""))
+                                for n in (getattr(cfg, "nodes", None) or ())
+                            ),
+                        )
+            except Exception:
+                return 0
+        cfg = getattr(ctrl, "config", None)
+        return id(cfg) if cfg is not None else 0
+
+    @staticmethod
+    def _service_identity(svc: dict[str, Any] | None, config_gen: Any) -> tuple[Any, ...]:
+        if not isinstance(svc, dict):
+            return (config_gen, "", "", "", "")
+        adapter = str(svc.get("adapter") or "").strip()
+        dep_id = str(svc.get("deployment_id") or svc.get("installed_at") or "").strip()
+        # For Docker containers, container ID changes on recreate and resets `docker logs`.
+        cid = str(svc.get("pid_or_id") or "").strip() if adapter == "tier3_docker" else ""
+        host = str(svc.get("node_host") or "").strip()
+        return (config_gen, host, adapter, dep_id, cid)
+
+    def _node_lock(self, node_id: str) -> threading.Lock:
+        with self._lock:
+            lk = self._node_locks.get(node_id)
+            if lk is None:
+                if len(self._node_locks) >= _MAX_CURSOR_KEYS:
+                    # Drop an unheld lock entry to keep map bounded
+                    for k, existing in list(self._node_locks.items()):
+                        if not existing.locked():
+                            self._node_locks.pop(k, None)
+                            break
+                lk = threading.Lock()
+                self._node_locks[node_id] = lk
+            return lk
 
     def resolve_stack_apps(self, stack_or_app: str | None) -> set[str] | None:
         """Resolve a stack or app name into the set of member app names via `controller.apps.catalog`."""
@@ -315,13 +479,45 @@ class ClusterLogStream:
             return {clean_app}
         return None
 
-    def _list_services(self, node_id: str | None = None) -> list[dict[str, Any]]:
+    def _list_services(
+        self,
+        node_id: str | None = None,
+        *,
+        min_interval_sec: float = 0.0,
+        deadline_mono: float | None = None,
+        config_gen: Any = 0,
+    ) -> list[dict[str, Any]]:
         list_callable = self._list_fn
         if list_callable is None and self.controller is not None:
             apps_mgr = getattr(self.controller, "apps", None)
             list_callable = getattr(apps_mgr, "list_deployed", None) if apps_mgr is not None else None
         if not callable(list_callable):
             return []
+
+        cache_key = (node_id, config_gen)
+        now_m = time.monotonic()
+        wait_token: _InFlightList | None = None
+        own_token: _InFlightList | None = None
+        with self._lock:
+            if min_interval_sec > 0.0:
+                cached = self._list_cache.get(cache_key)
+                if cached is not None and (now_m - cached[0]) < min_interval_sec:
+                    return list(cached[1])
+            existing = self._inflight_lists.get(cache_key)
+            if existing is not None:
+                wait_token = existing
+            else:
+                own_token = _InFlightList()
+                self._inflight_lists[cache_key] = own_token
+
+        if wait_token is not None:
+            wait_to = max(0.05, (deadline_mono - time.monotonic()) if deadline_mono is not None else self._poll_deadline_sec)
+            if wait_token.done.wait(timeout=wait_to):
+                return list(wait_token.rows)
+            return []
+
+        assert own_token is not None
+        rows_out: list[dict[str, Any]] = []
         try:
             if node_id:
                 try:
@@ -330,9 +526,19 @@ class ClusterLogStream:
                     rows = list_callable()
             else:
                 rows = list_callable()
+            rows_out = [r for r in (rows or []) if isinstance(r, dict)]
         except Exception:
-            return []
-        return [r for r in (rows or []) if isinstance(r, dict)]
+            rows_out = []
+        finally:
+            own_token.rows = rows_out
+            with self._lock:
+                if len(self._list_cache) >= 64 and cache_key not in self._list_cache:
+                    self._list_cache.pop(next(iter(self._list_cache)), None)
+                self._list_cache[cache_key] = (time.monotonic(), list(rows_out))
+                if self._inflight_lists.get(cache_key) is own_token:
+                    self._inflight_lists.pop(cache_key, None)
+            own_token.done.set()
+        return rows_out
 
     def _fetch_service_logs(self, app_name: str, node_id: str, tail: int) -> dict[str, Any]:
         fetch_callable = self._fetch_fn
@@ -379,6 +585,92 @@ class ClusterLogStream:
                 return False
         return True
 
+    def _fetch_and_parse_one(
+        self,
+        nid: str,
+        sname: str,
+        tail: int,
+        identity: tuple[Any, ...],
+        *,
+        min_interval_sec: float,
+        deadline_mono: float,
+        batch_done: threading.Event,
+    ) -> tuple[int, list[str] | None, _InFlightFetch | None]:
+        """Fetch one `(node_id, service)` with per-node serialization and request coalescing.
+
+        Returns `(launch_seq, lines, own_token)` when fresh lines were fetched and ready for
+        cursor commit, or `(0, None, None)` if coalesced, skipped by interval, timed out, or failed.
+        When `own_token` is returned non-None, the caller must release it after committing to `_buffer`.
+        """
+        pair = (nid, sname)
+        wait_token: _InFlightFetch | None = None
+        own_token: _InFlightFetch | None = None
+        launch_seq = 0
+
+        with self._lock:
+            cur = self._cursors.get(pair)
+            now_m = time.monotonic()
+            if (
+                min_interval_sec > 0.0
+                and cur is not None
+                and cur.identity == identity
+                and cur.max_tail >= tail
+                and cur.last_ok_mono > 0.0
+                and (now_m - cur.last_ok_mono) < min_interval_sec
+            ):
+                return 0, None, None
+
+            existing = self._inflight_fetches.get(pair)
+            if existing is not None and existing.identity == identity and existing.tail >= tail:
+                wait_token = existing
+            else:
+                self._fetch_launch_seq += 1
+                launch_seq = self._fetch_launch_seq
+                own_token = _InFlightFetch(tail=tail, identity=identity, done=batch_done)
+                if existing is None:
+                    self._inflight_fetches[pair] = own_token
+
+        if wait_token is not None:
+            rem = deadline_mono - time.monotonic()
+            if rem > 0.0:
+                wait_token.done.wait(timeout=rem)
+            return 0, None, None
+
+        node_lk = self._node_lock(nid)
+        acquired = False
+        handed_off = False
+        try:
+            rem = deadline_mono - time.monotonic()
+            if rem <= 0.0:
+                return 0, None, None
+            acquired = node_lk.acquire(timeout=rem)
+            if not acquired:
+                return 0, None, None
+            if time.monotonic() >= deadline_mono:
+                return 0, None, None
+
+            resp = self._fetch_service_logs(sname, nid, tail)
+            if time.monotonic() >= deadline_mono:
+                return 0, None, None
+            if not resp.get("ok", True):
+                return 0, None, None
+            logs_raw = resp.get("logs")
+            if isinstance(logs_raw, list):
+                lines = [str(ln) for ln in logs_raw if str(ln).strip()]
+            elif isinstance(logs_raw, str):
+                lines = [ln for ln in logs_raw.splitlines() if ln.strip()]
+            else:
+                return 0, None, None
+            handed_off = True
+            return launch_seq, lines, own_token
+        finally:
+            if acquired:
+                node_lk.release()
+            if not handed_off and own_token is not None:
+                with self._lock:
+                    if self._inflight_fetches.get(pair) is own_token:
+                        self._inflight_fetches.pop(pair, None)
+
     def poll_once(
         self,
         *,
@@ -388,16 +680,27 @@ class ClusterLogStream:
         level: str | None = None,
         tail: int = 100,
         exact_level: bool = False,
+        min_interval_sec: float = 0.0,
+        deadline_sec: float | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch logs from matching cluster services, deduplicate, redact, buffer, and return new lines."""
         min_level = normalize_level(level)
         clean_node = str(node_id).strip() if node_id else None
         allowed_apps = self._allowed_apps(stack=stack, app=app)
         safe_tail = max(1, min(1000, int(tail)))
+        eff_deadline_sec = self._poll_deadline_sec if deadline_sec is None else max(0.1, float(deadline_sec))
+        deadline_mono = time.monotonic() + eff_deadline_sec
+        config_gen = self._config_generation()
+        with self._lock:
+            self._reset_on_config_change_locked(config_gen)
 
-        services = self._list_services(node_id=clean_node)
-        targets: list[tuple[str, str]] = []
-        seen_pairs: set[tuple[str, str]] = set()
+        services = self._list_services(
+            node_id=clean_node,
+            min_interval_sec=min_interval_sec,
+            deadline_mono=deadline_mono,
+            config_gen=config_gen,
+        )
+        targets_map: dict[tuple[str, str], tuple[Any, ...]] = {}
         for svc in services:
             nid = str(svc.get("node_id") or "").strip()
             sname = str(svc.get("name") or svc.get("app") or "").strip()
@@ -408,72 +711,177 @@ class ClusterLogStream:
             if allowed_apps is not None and sname not in allowed_apps:
                 continue
             pair = (nid, sname)
-            if pair not in seen_pairs:
-                seen_pairs.add(pair)
-                targets.append(pair)
+            if pair not in targets_map:
+                targets_map[pair] = self._service_identity(svc, config_gen)
 
         # Support direct single-service fetch when node_id + app are explicitly given
-        if not targets and clean_node and allowed_apps and len(allowed_apps) == 1 and self._fetch_fn is not None:
-            targets.append((clean_node, next(iter(allowed_apps))))
+        if not targets_map and clean_node and allowed_apps and len(allowed_apps) == 1 and self._fetch_fn is not None:
+            pair = (clean_node, next(iter(allowed_apps)))
+            targets_map[pair] = self._service_identity(None, config_gen)
 
+        if not targets_map:
+            return []
+
+        # Deterministic sorted target list bounded to _MAX_TARGETS_PER_POLL
+        ordered_targets = sorted(targets_map.items(), key=lambda kv: kv[0])[:_MAX_TARGETS_PER_POLL]
         poll_ts = float(self._now_fn())
-        raw_entries: list[tuple[float, int, str, str, str]] = []
-        order_idx = 0
+        batch_done = threading.Event()
 
-        for nid, sname in targets:
-            resp = self._fetch_service_logs(sname, nid, safe_tail)
-            if not resp.get("ok", True) and not resp.get("logs"):
-                continue
-            logs_raw = resp.get("logs")
-            if isinstance(logs_raw, list):
-                lines = [str(ln) for ln in logs_raw if str(ln).strip()]
-            elif isinstance(logs_raw, str):
-                lines = [ln for ln in logs_raw.splitlines() if ln.strip()]
-            else:
-                continue
-            if not lines:
-                continue
+        # Group by node_id so each worker thread handles one node sequentially (max 1 active fetch/node)
+        by_node: dict[str, list[tuple[int, str, str, tuple[Any, ...]]]] = collections.OrderedDict()
+        for t_idx, ((nid, sname), ident) in enumerate(ordered_targets):
+            by_node.setdefault(nid, []).append((t_idx, nid, sname, ident))
 
+        fetched: list[tuple[int, str, str, tuple[Any, ...], int, list[str]]] = []
+        owned_tokens: list[tuple[tuple[str, str], _InFlightFetch]] = []
+        tokens_lock = threading.Lock()
+
+        def _fetch_node_batch(
+            items: list[tuple[int, str, str, tuple[Any, ...]]]
+        ) -> list[tuple[int, str, str, tuple[Any, ...], int, list[str]]]:
+            local_res: list[tuple[int, str, str, tuple[Any, ...], int, list[str]]] = []
+            for t_idx, nid, sname, ident in items:
+                if time.monotonic() >= deadline_mono:
+                    break
+                lseq, lines, tok = self._fetch_and_parse_one(
+                    nid,
+                    sname,
+                    safe_tail,
+                    ident,
+                    min_interval_sec=min_interval_sec,
+                    deadline_mono=deadline_mono,
+                    batch_done=batch_done,
+                )
+                if tok is not None:
+                    with tokens_lock:
+                        owned_tokens.append(((nid, sname), tok))
+                if lseq > 0 and lines is not None:
+                    local_res.append((t_idx, nid, sname, ident, lseq, lines))
+            return local_res
+
+        emitted: list[dict[str, Any]] = []
+        try:
+            pool_size = min(self._max_fanout_workers, len(by_node))
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=pool_size)
+            try:
+                futs = [pool.submit(_fetch_node_batch, items) for items in by_node.values()]
+                rem = max(0.0, deadline_mono - time.monotonic())
+                done, not_done = concurrent.futures.wait(futs, timeout=rem)
+                for fut in done:
+                    try:
+                        fetched.extend(fut.result())
+                    except Exception:
+                        continue
+                for fut in not_done:
+                    fut.cancel()
+            finally:
+                pool.shutdown(wait=False)
+
+            if fetched:
+                emitted = self._commit_fetched_batch(
+                    fetched,
+                    poll_ts=poll_ts,
+                    safe_tail=safe_tail,
+                    allowed_apps=allowed_apps,
+                    clean_node=clean_node,
+                    min_level=min_level,
+                    exact_level=exact_level,
+                )
+        finally:
+            with tokens_lock:
+                to_clear = list(owned_tokens)
             with self._lock:
-                prev_hashes = self._cursors.get((nid, sname), [])
-                new_lines, updated_hashes = _dedup_tail_lines(prev_hashes, lines)
-                if len(self._cursors) >= _MAX_CURSOR_KEYS and (nid, sname) not in self._cursors:
-                    oldest_key = next(iter(self._cursors))
-                    self._cursors.pop(oldest_key, None)
-                self._cursors[(nid, sname)] = updated_hashes
+                for pair, tok in to_clear:
+                    if self._inflight_fetches.get(pair) is tok:
+                        self._inflight_fetches.pop(pair, None)
+                # Also sweep any inflight entries bound to this batch_done (in case a timed-out task registered one)
+                for pair, existing in list(self._inflight_fetches.items()):
+                    if existing.done is batch_done:
+                        self._inflight_fetches.pop(pair, None)
+            batch_done.set()
 
-            for idx, ln in enumerate(new_lines):
-                line_ts = _parse_line_timestamp(ln, poll_ts + (idx * 1e-6))
-                raw_entries.append((line_ts, order_idx, nid, sname, ln))
-                order_idx += 1
+        return emitted
 
-        raw_entries.sort(key=lambda item: (item[0], item[1]))
+    def _commit_fetched_batch(
+        self,
+        fetched: list[tuple[int, str, str, tuple[Any, ...], int, list[str]]],
+        *,
+        poll_ts: float,
+        safe_tail: int,
+        allowed_apps: set[str] | None,
+        clean_node: str | None,
+        min_level: str | None,
+        exact_level: bool,
+    ) -> list[dict[str, Any]]:
+        """Commit fetched service batches into cursors & ring buffer in deterministic order."""
+        fetched.sort(key=lambda row: row[0])
+        raw_entries: list[tuple[float, int, int, str, str, str]] = []
+        now_done = time.monotonic()
         emitted: list[dict[str, Any]] = []
 
         with self._lock:
-            for line_ts, _ord, nid, sname, ln in raw_entries:
-                self._seq += 1
-                redacted = redact_log_line(ln)
-                lvl = classify_log_level(redacted)
-                entry = {
-                    "id": self._seq,
-                    "ts": round(line_ts, 6),
-                    "timestamp": _format_iso_utc(line_ts),
-                    "node_id": nid,
-                    "app": sname,
-                    "level": lvl,
-                    "message": redacted,
-                }
-                self._buffer.append(entry)
-                if self._matches_filters(
-                    entry,
-                    allowed_apps=allowed_apps,
-                    node_id=clean_node,
-                    min_level=min_level,
-                    exact_level=exact_level,
-                ):
-                    emitted.append(entry)
+            for t_idx, nid, sname, ident, lseq, lines in fetched:
+                pair = (nid, sname)
+                cur = self._cursors.get(pair)
+                if cur is None:
+                    if len(self._cursors) >= _MAX_CURSOR_KEYS:
+                        oldest_key = next(iter(self._cursors))
+                        self._cursors.pop(oldest_key, None)
+                    cur = _ServiceCursor(identity=ident)
+                    self._cursors[pair] = cur
+                elif cur.identity != ident:
+                    # Deployment or config generation changed: start a clean cursor for this service.
+                    cur = _ServiceCursor(identity=ident)
+                    self._cursors[pair] = cur
+                elif lseq < cur.last_seq:
+                    # Stale older response arrived after a newer fetch already committed:
+                    # drop it so it never rolls the cursor backward or duplicates entries.
+                    continue
 
+                if not lines:
+                    cur.last_seq = max(cur.last_seq, lseq)
+                    cur.last_ok_mono = now_done
+                    continue
+
+                new_lines, updated_hashes = _dedup_tail_lines(
+                    cur.hashes,
+                    lines,
+                    prev_tail=cur.max_tail,
+                    curr_tail=safe_tail,
+                )
+                cur.hashes = updated_hashes
+                cur.max_tail = max(cur.max_tail, safe_tail)
+                cur.last_seq = max(cur.last_seq, lseq)
+                cur.last_ok_mono = now_done
+
+                for line_idx, ln in enumerate(new_lines):
+                    line_ts = _parse_line_timestamp(ln, poll_ts + (line_idx * 1e-6))
+                    raw_entries.append((line_ts, t_idx, line_idx, nid, sname, ln))
+
+            if raw_entries:
+                raw_entries.sort(key=lambda item: (item[0], item[1], item[2]))
+                for line_ts, _t_idx, _line_idx, nid, sname, ln in raw_entries:
+                    self._seq += 1
+                    redacted = redact_log_line(ln)
+                    lvl = classify_log_level(redacted)
+                    entry = {
+                        "id": self._seq,
+                        "ts": round(line_ts, 6),
+                        "timestamp": _format_iso_utc(line_ts),
+                        "node_id": nid,
+                        "app": sname,
+                        "level": lvl,
+                        "message": redacted,
+                    }
+                    self._buffer.append(entry)
+                    if self._matches_filters(
+                        entry,
+                        allowed_apps=allowed_apps,
+                        node_id=clean_node,
+                        min_level=min_level,
+                        exact_level=exact_level,
+                    ):
+                        emitted.append(entry)
         return emitted
 
     def recent(
@@ -520,16 +928,21 @@ class ClusterLogStream:
         limit: int = 200,
         poll: bool = True,
         exact_level: bool = False,
+        min_interval_sec: float = 0.0,
     ) -> list[dict[str, Any]]:
         """Return a time-sorted snapshot of recent logs (for one-shot CLI / `/api/logs/recent`)."""
         if poll:
+            # Separate per-service collection tail from smaller viewer windows so
+            # concurrent viewers requesting different tails share one backfill cleanly.
+            collect_tail = max(1, min(1000, max(int(tail), int(limit), _DEFAULT_COLLECT_TAIL)))
             self.poll_once(
                 stack=stack,
                 app=app,
                 node_id=node_id,
                 level=level,
-                tail=tail,
+                tail=collect_tail,
                 exact_level=exact_level,
+                min_interval_sec=min_interval_sec,
             )
         return self.recent(
             stack=stack,
@@ -556,6 +969,8 @@ class ClusterLogStream:
         """Continuously yield merged, redacted log entries until `stop_event` is set."""
         stopper = stop_event if stop_event is not None else threading.Event()
         interval = max(0.05, float(poll_interval))
+        collect_tail = max(1, min(1000, max(int(tail), _DEFAULT_COLLECT_TAIL)))
+        viewer_limit = max(1, min(1000, int(tail)))
         last_id = 0
         polls = 0
 
@@ -565,15 +980,16 @@ class ClusterLogStream:
                 app=app,
                 node_id=node_id,
                 level=level,
-                tail=tail,
+                tail=collect_tail,
                 exact_level=exact_level,
+                min_interval_sec=max(0.0, interval * 0.5) if polls > 0 else 0.0,
             )
             batch = self.recent(
                 stack=stack,
                 app=app,
                 node_id=node_id,
                 level=level,
-                limit=len(self._buffer) or 200,
+                limit=viewer_limit if polls == 0 else (len(self._buffer) or 200),
                 after_id=last_id,
                 exact_level=exact_level,
             )
@@ -602,6 +1018,57 @@ def _send_json_fallback(handler: Any, status: int, payload: dict[str, Any]) -> N
     handler.end_headers()
     handler.wfile.write(body)
     handler.wfile.flush()
+
+
+def _write_sse_batch(
+    handler: Any,
+    entries: list[dict[str, Any]],
+    *,
+    stop_event: threading.Event,
+    last_id: int,
+    max_batch_bytes: int = _SSE_BATCH_MAX_BYTES,
+    max_batch_events: int = _SSE_BATCH_MAX_EVENTS,
+    max_batch_sec: float = _SSE_BATCH_MAX_SEC,
+) -> tuple[int, bool, float]:
+    """Write complete SSE frames in bounded batches, returning `(new_last_id, stopped, last_write_mono)`."""
+    buf = bytearray()
+    count = 0
+    batch_start = time.monotonic()
+    last_write = batch_start
+
+    def _flush() -> None:
+        nonlocal count, batch_start, last_write
+        if not buf:
+            return
+        handler.wfile.write(bytes(buf))
+        handler.wfile.flush()
+        buf.clear()
+        count = 0
+        last_write = time.monotonic()
+        batch_start = last_write
+
+    for entry in entries:
+        if stop_event.is_set():
+            _flush()
+            return last_id, True, last_write
+        frame = format_sse_event(entry, event="log", event_id=entry["id"])
+        # Flush before appending if adding this complete frame would exceed byte budget
+        if buf and (len(buf) + len(frame) > max_batch_bytes):
+            _flush()
+            if stop_event.is_set():
+                return last_id, True, last_write
+        buf.extend(frame)
+        count += 1
+        last_id = max(last_id, int(entry["id"]))
+        if (
+            len(buf) >= max_batch_bytes
+            or count >= max_batch_events
+            or (time.monotonic() - batch_start) >= max_batch_sec
+        ):
+            _flush()
+
+    _flush()
+    return last_id, False, last_write
 
 
 def stream_sse_response(
@@ -642,6 +1109,9 @@ def stream_sse_response(
 
     interval = max(0.05, float(poll_interval))
     hb_sec = max(1.0, float(heartbeat_sec))
+    viewer_tail = max(1, min(500, int(tail)))
+    collect_tail = max(viewer_tail, _DEFAULT_COLLECT_TAIL)
+    coalesce_window = max(0.05, interval * 0.75)
     last_id = 0
 
     try:
@@ -661,24 +1131,24 @@ def stream_sse_response(
         handler.wfile.flush()
         last_write = time.monotonic()
 
-        # Initial backlog snapshot
+        # Initial backlog snapshot (shared collection window, viewer-specific display limit)
         if not stop_event.is_set():
             initial = stream.snapshot(
                 stack=stack,
                 app=app,
                 node_id=node_id,
                 level=level,
-                tail=tail,
-                limit=max(1, min(500, int(tail))),
+                tail=collect_tail,
+                limit=viewer_tail,
                 poll=True,
+                min_interval_sec=coalesce_window,
             )
-            for entry in initial:
-                if stop_event.is_set():
+            if initial:
+                last_id, stopped, last_write = _write_sse_batch(
+                    handler, initial, stop_event=stop_event, last_id=last_id
+                )
+                if stopped:
                     return True
-                last_id = max(last_id, int(entry["id"]))
-                handler.wfile.write(format_sse_event(entry, event="log", event_id=entry["id"]))
-                handler.wfile.flush()
-                last_write = time.monotonic()
 
         while not stop_event.is_set():
             if stop_event.wait(timeout=interval):
@@ -688,7 +1158,8 @@ def stream_sse_response(
                 app=app,
                 node_id=node_id,
                 level=level,
-                tail=tail,
+                tail=collect_tail,
+                min_interval_sec=coalesce_window,
             )
             batch = stream.recent(
                 stack=stack,
@@ -699,13 +1170,11 @@ def stream_sse_response(
                 after_id=last_id,
             )
             if batch:
-                for entry in batch:
-                    if stop_event.is_set():
-                        return True
-                    last_id = max(last_id, int(entry["id"]))
-                    handler.wfile.write(format_sse_event(entry, event="log", event_id=entry["id"]))
-                    handler.wfile.flush()
-                    last_write = time.monotonic()
+                last_id, stopped, last_write = _write_sse_batch(
+                    handler, batch, stop_event=stop_event, last_id=last_id
+                )
+                if stopped:
+                    return True
             elif (time.monotonic() - last_write) >= hb_sec:
                 handler.wfile.write(b": heartbeat\n\n")
                 handler.wfile.flush()
