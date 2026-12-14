@@ -9352,6 +9352,12 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self.sample_live_in_background = False
         self.latest_live: dict[str, Any] | None = None
         self._live_sampled_mono: float = 0.0
+        self._live_state_lock = threading.Lock()
+        self._live_invalidation_gen: int = 0
+        self._live_sample_gen: int = 0
+        self._live_cached_obj_id: int = 0
+        self._live_cached_cfg_sig: tuple[Any, ...] = ()
+        self._live_json_cache: dict[tuple[int, bool], bytes] = {}
         self._live_sample_lock = threading.Lock()
         self._live_refresh_event = threading.Event()
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
@@ -9496,33 +9502,136 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             return False
         return self._config_reloader.check_and_reload()
 
+    def _live_config_sig(self) -> tuple[Any, ...]:
+        """Cheap fingerprint of config / TLS metadata that affects `/api/live` payloads."""
+        with self.controller.config_lock:
+            cfg = self.controller.config
+            return (
+                id(cfg),
+                bool(cfg.network.require_worker_tls),
+                bool(cfg.dashboard_require_auth),
+                tuple(sorted(getattr(cfg.network, "allow_http_fallback_nodes", ()) or ())),
+                tuple(
+                    (n.id, n.host, n.usb_host, n.wifi_host, n.tls_fingerprint)
+                    for n in cfg.nodes
+                ),
+            )
+
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
-        self.latest_live = None
-        self._live_sampled_mono = 0.0
+        with self._live_state_lock:
+            self._live_invalidation_gen += 1
+            self.latest_live = None
+            self._live_sampled_mono = 0.0
+            self._live_cached_obj_id = 0
+            self._live_cached_cfg_sig = ()
+            self._live_json_cache.clear()
         self._live_refresh_event.set()
+
+    def _commit_live_sample(
+        self,
+        live: dict[str, Any],
+        *,
+        started_invalidation_gen: int,
+        cfg_sig: tuple[Any, ...],
+    ) -> bool:
+        """Store a freshly sampled live snapshot unless an invalidation happened while in flight."""
+        with self._live_state_lock:
+            if self._live_invalidation_gen != started_invalidation_gen:
+                return False
+            self._live_sample_gen += 1
+            self.latest_live = live
+            self._live_sampled_mono = time.monotonic()
+            self._live_cached_obj_id = id(live)
+            self._live_cached_cfg_sig = cfg_sig
+            self._live_json_cache.clear()
+            return True
 
     def get_live_snapshot(self, fresh: bool = False) -> dict[str, Any] | None:
         """Return cached background sample or trigger a coalesced live resample when `fresh=True`."""
         reloaded = self.maybe_reload_config()
         if reloaded:
             fresh = True
+        cfg_sig = self._live_config_sig()
+        with self._live_state_lock:
+            if self.latest_live is not None and self._live_cached_cfg_sig and self._live_cached_cfg_sig != cfg_sig:
+                fresh = True
         if not self.sample_live_in_background or fresh:
             with self._live_sample_lock:
-                now = time.monotonic()
-                if (
-                    fresh
-                    and self.sample_live_in_background
-                    and self.latest_live is not None
-                    and self._live_sampled_mono > 0.0
-                    and (now - self._live_sampled_mono) < 0.4
-                ):
-                    return self.latest_live
-                live = _collect_live(self.controller)
-                self.latest_live = live
-                self._live_sampled_mono = time.monotonic()
-                return live
+                for _attempt in range(2):
+                    now = time.monotonic()
+                    cfg_sig = self._live_config_sig()
+                    with self._live_state_lock:
+                        cur_live = self.latest_live
+                        cur_mono = self._live_sampled_mono
+                        cur_sig = self._live_cached_cfg_sig
+                        start_inv = self._live_invalidation_gen
+                    if (
+                        fresh
+                        and self.sample_live_in_background
+                        and cur_live is not None
+                        and cur_sig == cfg_sig
+                        and cur_mono > 0.0
+                        and (now - cur_mono) < 0.4
+                    ):
+                        return cur_live
+                    live = _collect_live(self.controller)
+                    if self._commit_live_sample(live, started_invalidation_gen=start_inv, cfg_sig=cfg_sig):
+                        return live
+                    # Invalidated while sampling: resample once against the new state
+                return self.latest_live
         return self.latest_live
+
+    def get_live_json_bytes(self, *, is_authed: bool, fresh: bool = False) -> bytes | None:
+        """Return strict UTF-8 JSON bytes for `/api/live`, cached by immutable sample generation and access level."""
+        reloaded = self.maybe_reload_config()
+        if reloaded:
+            fresh = True
+        cfg_sig = self._live_config_sig()
+        if not self.sample_live_in_background or fresh:
+            live_obj = self.get_live_snapshot(fresh=True)
+            if live_obj is None:
+                return None
+            cfg_sig = self._live_config_sig()
+        else:
+            with self._live_state_lock:
+                if self.latest_live is not None and self._live_cached_cfg_sig and self._live_cached_cfg_sig != cfg_sig:
+                    needs_refresh = True
+                else:
+                    needs_refresh = False
+            if needs_refresh:
+                live_obj = self.get_live_snapshot(fresh=True)
+                if live_obj is None:
+                    return None
+                cfg_sig = self._live_config_sig()
+
+        access_key = bool(is_authed)
+        with self._live_state_lock:
+            live = self.latest_live
+            if live is None:
+                return None
+            # Handle tests or callers that assign `server.latest_live` directly without `_commit_live_sample`
+            if id(live) != self._live_cached_obj_id:
+                self._live_sample_gen += 1
+                self._live_cached_obj_id = id(live)
+                self._live_cached_cfg_sig = cfg_sig
+                self._live_json_cache.clear()
+            sample_gen = self._live_sample_gen
+            cached = self._live_json_cache.get((sample_gen, access_key))
+            if cached is not None:
+                return cached
+
+        payload = live
+        if not access_key and isinstance(live, dict) and isinstance(live.get("summary"), dict):
+            payload = {**live, "summary": _redact_unauthenticated_summary(live["summary"])}
+        encoded = safe_json_dumps(payload).encode("utf-8")
+        with self._live_state_lock:
+            if self._live_sample_gen == sample_gen and self.latest_live is live:
+                # Keep cache strictly bounded to the current immutable sample generation (at most 2 access levels)
+                if len(self._live_json_cache) >= 2 and (sample_gen, access_key) not in self._live_json_cache:
+                    self._live_json_cache.clear()
+                self._live_json_cache[(sample_gen, access_key)] = encoded
+        return encoded
 
     def usb_watchdog_status(self) -> dict[str, Any]:
         with self._usb_watchdog_lock:
@@ -10512,13 +10621,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/live":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 want_fresh = str((qs.get("fresh") or [""])[0]).strip().lower() in {"1", "true", "yes"}
-                live = self.server.get_live_snapshot(fresh=want_fresh)
-                if live is None:
+                live_bytes = self.server.get_live_json_bytes(is_authed=is_authed, fresh=want_fresh)
+                if live_bytes is None:
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Waiting for first health sample"})
                 else:
-                    if not is_authed and isinstance(live, dict) and isinstance(live.get("summary"), dict):
-                        live = {**live, "summary": _redact_unauthenticated_summary(live["summary"])}
-                    self._send_json(HTTPStatus.OK, live)
+                    self._send(HTTPStatus.OK, "application/json", live_bytes)
             elif path == "/api/jobs":
                 self._send_json(HTTPStatus.OK, {"nodes": self.server.controller.get_all_jobs()})
             elif path == "/api/services":
@@ -13288,9 +13395,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:
+    if callable(getattr(controller, "cluster_summary_and_jobs", None)):
+        summary, jobs = controller.cluster_summary_and_jobs()
+        summary = _attach_worker_tls(controller, summary)
+    else:
+        summary = _cluster_summary_with_tls(controller)
+        jobs = controller.get_all_jobs()
     return {
-        "summary": _cluster_summary_with_tls(controller),
-        "jobs": controller.get_all_jobs(),
+        "summary": summary,
+        "jobs": jobs,
         "history": controller.metrics_history.snapshot(),
     }
 
@@ -13308,8 +13421,15 @@ def _start_background_sampler(
             try:
                 server.maybe_reload_config()
                 with server._live_sample_lock:
-                    server.latest_live = _collect_live(server.controller)
-                    server._live_sampled_mono = time.monotonic()
+                    cfg_sig = server._live_config_sig()
+                    with server._live_state_lock:
+                        start_inv = server._live_invalidation_gen
+                    live = _collect_live(server.controller)
+                    committed = server._commit_live_sample(
+                        live, started_invalidation_gen=start_inv, cfg_sig=cfg_sig
+                    )
+                    if not committed:
+                        server._live_refresh_event.set()
             except Exception:
                 LOG.exception("Dashboard live sampling failed")
             deadline = time.monotonic() + interval_sec

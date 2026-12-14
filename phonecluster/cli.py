@@ -2459,7 +2459,7 @@ def _cmd_top(args: argparse.Namespace) -> int:
         from .btop import TopModel, UIState, canvas_to_ansi, render_screen
 
         model = TopModel()
-        model.ingest(ctrl.cluster_summary(), ctrl.get_all_jobs())
+        model.ingest(*ctrl.cluster_summary_and_jobs())
         size = shutil.get_terminal_size((120, 34))
         canvas = render_screen(model, UIState(interval=args.interval), size.columns, max(10, size.lines - 1))
         print(canvas_to_ansi(canvas) if sys.stdout.isatty() else canvas.text())

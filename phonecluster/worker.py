@@ -117,6 +117,9 @@ _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]")
 MAX_OUTPUT_BYTES = 512 * 1024  # 512 KiB per stream to protect 4 GB phones from OOM
 MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB max JSON payload (allows inline scripts)
 MAX_UPDATE_REQUEST_BYTES = 24 * 1024 * 1024  # 24 MiB ceiling ONLY for /update/apply & /backup/* transfers
+_MAX_HEALTH_PART_BYTES = 256 * 1024
+_MAX_JOBS_PART_BYTES = 512 * 1024
+WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs",)
 WEBHOOK_RETRY_SEC = 30
 HEALTH_SAMPLE_INTERVAL_SEC = 3.0
 HEALTH_SAMPLE_MAX_AGE_SEC = 20.0
@@ -2464,39 +2467,74 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _build_health_payload(self) -> dict[str, Any]:
+        auto_guard = getattr(self.server.state, "autonomous_power_guard", None)
+        if auto_guard is not None:
+            auto_guard.record_master_contact()
+        health = self.server.state.get_health()
+        with self.server.state.lock:
+            health["recent_alerts"] = list(self.server.state.recent_alerts)[:5]
+            health["thermal_limits"] = {
+                "block_temp_c": self.server.state.safety.max_temp_c,
+                "resume_temp_c": self.server.state.safety.resume_temp_c,
+                "pause_running_at_c": self.server.state.safety.pause_running_at_c,
+            }
+        svc_snap = self.server.state.supervisor.health_snapshot()
+        health["ram_reserved_mb"] = svc_snap["ram_reserved_mb"]
+        health["managed_services_count"] = svc_snap["managed_services_count"]
+        health["managed_services"] = svc_snap["managed_services"]
+        # The Master places deploys that need a capability (e.g. allow_from) only on workers listing it.
+        health["service_features"] = list(SERVICE_FEATURES)
+        health["worker_capabilities"] = list(WORKER_CAPABILITIES)
+        health["code_version"] = self.server.state._code_version
+        health["code_sha"] = self.server.state._code_sha
+        plat = getattr(self.server.state, "_platform_info", None)
+        if isinstance(plat, dict):
+            health["platform"] = dict(plat)
+            health["arch_normalized"] = str(plat.get("arch") or "unknown")
+        health["needs_secret_hydration"] = svc_snap["needs_secret_hydration"]
+        if svc_snap["service_snapshot_age_sec"] is not None:
+            health["service_snapshot_age_sec"] = svc_snap["service_snapshot_age_sec"]
+        return health
+
     def _handle_get(self) -> None:
         path = self.path.split("?", 1)[0]
         ok, _ = self._authenticate("GET", path, read_body=False)
         if not ok:
             return
         if path == "/health":
-            auto_guard = getattr(self.server.state, "autonomous_power_guard", None)
-            if auto_guard is not None:
-                auto_guard.record_master_contact()
-            health = self.server.state.get_health()
-            with self.server.state.lock:
-                health["recent_alerts"] = list(self.server.state.recent_alerts)[:5]
-                health["thermal_limits"] = {
-                    "block_temp_c": self.server.state.safety.max_temp_c,
-                    "resume_temp_c": self.server.state.safety.resume_temp_c,
-                    "pause_running_at_c": self.server.state.safety.pause_running_at_c,
-                }
-            svc_snap = self.server.state.supervisor.health_snapshot()
-            health["ram_reserved_mb"] = svc_snap["ram_reserved_mb"]
-            health["managed_services_count"] = svc_snap["managed_services_count"]
-            health["managed_services"] = svc_snap["managed_services"]
-            # The Master places deploys that need a capability (e.g. allow_from) only on workers listing it.
-            health["service_features"] = list(SERVICE_FEATURES)
-            health["code_version"] = self.server.state._code_version
-            health["code_sha"] = self.server.state._code_sha
-            plat = getattr(self.server.state, "_platform_info", None)
-            if isinstance(plat, dict):
-                health["platform"] = dict(plat)
-                health["arch_normalized"] = str(plat.get("arch") or "unknown")
-            health["needs_secret_hydration"] = svc_snap["needs_secret_hydration"]
-            if svc_snap["service_snapshot_age_sec"] is not None:
-                health["service_snapshot_age_sec"] = svc_snap["service_snapshot_age_sec"]
-            self._send_json(HTTPStatus.OK, health)
+            self._send_json(HTTPStatus.OK, self._build_health_payload())
+        elif path == "/health-jobs":
+            health = self._build_health_payload()
+            jobs_ok = True
+            jobs_error = ""
+            jobs_data: dict[str, Any] | None = None
+            try:
+                candidate_jobs = self.server.state.list_jobs()
+                if not isinstance(candidate_jobs, dict):
+                    raise ValueError("invalid jobs snapshot")
+                # Enforce the 512 KiB jobs budget independently so large recent history never breaks health
+                encoded_jobs = safe_json_dumps(candidate_jobs).encode("utf-8")
+                if len(encoded_jobs) > _MAX_JOBS_PART_BYTES:
+                    trimmed = dict(candidate_jobs)
+                    recent_list = list(trimmed.get("recent") or [])
+                    while recent_list and len(safe_json_dumps({**trimmed, "recent": recent_list}).encode("utf-8")) > _MAX_JOBS_PART_BYTES:
+                        recent_list = recent_list[: len(recent_list) // 2]
+                    trimmed["recent"] = recent_list
+                    if len(safe_json_dumps(trimmed).encode("utf-8")) > _MAX_JOBS_PART_BYTES:
+                        jobs_ok = False
+                        jobs_error = "jobs payload exceeded 512 KiB limit"
+                    else:
+                        jobs_data = trimmed
+                else:
+                    jobs_data = candidate_jobs
+            except Exception as exc:
+                jobs_ok = False
+                jobs_error = str(exc)[:200]
+            body_out: dict[str, Any] = {"health": health, "jobs_ok": jobs_ok, "jobs": jobs_data}
+            if not jobs_ok:
+                body_out["jobs_error"] = jobs_error or "jobs unavailable"
+            self._send_json(HTTPStatus.OK, body_out)
         elif path == "/jobs":
             self._send_json(HTTPStatus.OK, self.server.state.list_jobs())
         elif path == "/services":

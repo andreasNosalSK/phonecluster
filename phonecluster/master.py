@@ -69,6 +69,7 @@ LOG = logging.getLogger("phonecluster.master")
 _DIRECT_OPENER = build_worker_opener()
 _MAX_HEALTH_RESP_BYTES = 256 * 1024
 _MAX_JOBS_RESP_BYTES = 512 * 1024
+_MAX_HEALTH_JOBS_RESP_BYTES = _MAX_HEALTH_RESP_BYTES + _MAX_JOBS_RESP_BYTES + (16 * 1024)
 _MAX_CTRL_RESP_BYTES = 64 * 1024
 _MAX_JOB_TIMEOUT_SEC = 86400.0
 
@@ -443,6 +444,8 @@ class MasterController:
         self._battery_ingress_manager: Any | None = None
         self._node_online_state: dict[str, bool] = {}
         self._node_overheated_state: dict[str, bool] = {}
+        self._caps_lock = threading.Lock()
+        self._combined_caps: dict[str, tuple[str, int, bool]] = {}
 
     def _headers_for(
         self, node: NodeConfig, method: str = "GET", path: str = "/", body: bytes = b""
@@ -481,6 +484,27 @@ class MasterController:
         want = set(tags)
         return [n for n in nodes if want.issubset(set(n.tags))]
 
+    def _record_worker_capabilities(
+        self, node_id: str, ctl_host: str, ctl_port: int, health: dict[str, Any]
+    ) -> None:
+        caps = health.get("worker_capabilities") if isinstance(health, dict) else None
+        supported = isinstance(caps, list) and "combined_health_jobs" in caps
+        with self._caps_lock:
+            self._combined_caps[node_id] = (ctl_host, ctl_port, supported)
+
+    def _supports_combined_health_jobs(self, node: NodeConfig) -> bool:
+        ctl_host, ctl_port, _ = self.transport.control_endpoint(node)
+        with self._caps_lock:
+            return self._combined_caps.get(node.id) == (ctl_host, ctl_port, True)
+
+    @staticmethod
+    def _normalize_jobs_payload(node_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        raw_active = data.get("active")
+        raw_recent = data.get("recent")
+        active = [j for j in raw_active if isinstance(j, dict)][:64] if isinstance(raw_active, list) else []
+        recent = [j for j in raw_recent if isinstance(j, dict)][:50] if isinstance(raw_recent, list) else []
+        return {"node_id": node_id, "online": True, "active": active, "recent": recent}
+
     def check_node_health(self, node: NodeConfig) -> NodeSnapshot:
         """Query GET /health on a single worker node via its active control plane."""
         health_to = max(0.5, float(self.config.health_timeout_sec))
@@ -500,6 +524,7 @@ class MasterController:
                     data = read_json_object_bounded(resp, _MAX_HEALTH_RESP_BYTES, deadline_sec=health_to)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
+                    self._record_worker_capabilities(node.id, ctl_host, ctl_port, data)
                     return NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=data)
             except urllib.error.HTTPError as exc:
                 err_body = _read_http_error_body(exc, 4096)[:200]
@@ -518,6 +543,126 @@ class MasterController:
                 if (next_h, next_p) in tried:
                     break
         return NodeSnapshot(node=node, online=False, error=last_err or "unreachable")
+
+    def check_node_health_and_jobs(self, node: NodeConfig) -> tuple[NodeSnapshot, dict[str, Any]]:
+        """Query health + jobs for one worker, using authenticated GET /health-jobs once negotiated."""
+        if not self._supports_combined_health_jobs(node):
+            snap = self.check_node_health(node)
+            if not snap.online:
+                return snap, {
+                    "node_id": node.id,
+                    "online": False,
+                    "error": snap.error or "unreachable",
+                    "active": [],
+                    "recent": [],
+                }
+            jobs_rec = self.get_node_jobs(node)
+            return snap, jobs_rec
+
+        health_to = max(0.5, float(self.config.health_timeout_sec))
+        tried: set[tuple[str, int]] = set()
+        last_err = ""
+        for _attempt in range(2):
+            ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
+            if (ctl_host, ctl_port) in tried:
+                break
+            tried.add((ctl_host, ctl_port))
+            req = worker_request(
+                node,
+                ctl_host,
+                ctl_port,
+                "/health-jobs",
+                headers=self._headers_for(node, "GET", "/health-jobs"),
+                method="GET",
+            )
+            t0 = time.monotonic()
+            try:
+                with _DIRECT_OPENER.open(req, timeout=health_to) as resp:
+                    data = read_json_object_bounded(resp, _MAX_HEALTH_JOBS_RESP_BYTES, deadline_sec=health_to)
+                    latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                    health_obj = data.get("health")
+                    if not isinstance(health_obj, dict):
+                        raise ValueError("combined response missing health object")
+                    if len(safe_json_dumps(health_obj).encode("utf-8")) > _MAX_HEALTH_RESP_BYTES:
+                        raise ValueError("combined health payload exceeded 256 KiB limit")
+                    self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
+                    self._record_worker_capabilities(node.id, ctl_host, ctl_port, health_obj)
+                    snap = NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=health_obj)
+
+                    jobs_ok = data.get("jobs_ok", True)
+                    jobs_obj = data.get("jobs")
+                    if jobs_ok is True and isinstance(jobs_obj, dict):
+                        if len(safe_json_dumps(jobs_obj).encode("utf-8")) <= _MAX_JOBS_RESP_BYTES:
+                            return snap, self._normalize_jobs_payload(node.id, jobs_obj)
+                        jobs_err = "jobs payload exceeded 512 KiB limit"
+                    else:
+                        jobs_err = str(data.get("jobs_error") or "jobs unavailable")[:200]
+                    # Preserve valid health snapshot when jobs sub-read failed or was oversized
+                    return snap, {
+                        "node_id": node.id,
+                        "online": False,
+                        "error": jobs_err,
+                        "active": [],
+                        "recent": [],
+                    }
+            except urllib.error.HTTPError as exc:
+                err_body = _read_http_error_body(exc, 4096)[:200]
+                if exc.code in (HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED):
+                    # Worker downgraded or lacks /health-jobs: disable combined mode cleanly
+                    # without recording a transport failure, then fall back to legacy endpoints.
+                    with self._caps_lock:
+                        self._combined_caps[node.id] = (ctl_host, ctl_port, False)
+                    snap = self.check_node_health(node)
+                    if not snap.online:
+                        return snap, {
+                            "node_id": node.id,
+                            "online": False,
+                            "error": snap.error or "unreachable",
+                            "active": [],
+                            "recent": [],
+                        }
+                    return snap, self.get_node_jobs(node)
+                # Auth / permission / server errors must NOT silently fall back or count twice
+                last_err = f"HTTP {exc.code}: {err_body}"
+                self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                return NodeSnapshot(node=node, online=False, error=last_err), {
+                    "node_id": node.id,
+                    "online": False,
+                    "error": last_err,
+                    "active": [],
+                    "recent": [],
+                }
+            except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError, ValueError, OverflowError) as exc:
+                last_err = str(exc)
+                self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                next_h, next_p, _ = self.transport.control_endpoint(node)
+                if (next_h, next_p) in tried:
+                    break
+        err_msg = last_err or "unreachable"
+        return NodeSnapshot(node=node, online=False, error=err_msg), {
+            "node_id": node.id,
+            "online": False,
+            "error": err_msg,
+            "active": [],
+            "recent": [],
+        }
+
+    def poll_health_and_jobs(self) -> tuple[list[NodeSnapshot], list[dict[str, Any]]]:
+        """Poll health and jobs across all configured nodes in parallel, preserving config ordering."""
+        with self.config_lock:
+            nodes = list(self.config.nodes)
+        if not nodes:
+            return [], []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+            futures = {pool.submit(self.check_node_health_and_jobs, n): idx for idx, n in enumerate(nodes)}
+            snaps_out: list[NodeSnapshot | None] = [None] * len(nodes)
+            jobs_out: list[dict[str, Any] | None] = [None] * len(nodes)
+            for fut in concurrent.futures.as_completed(futures):
+                idx = futures[fut]
+                snap, job_rec = fut.result()
+                snaps_out[idx] = snap
+                jobs_out[idx] = job_rec
+        return [s for s in snaps_out if s is not None], [j for j in jobs_out if j is not None]
 
     def poll_health(self, tags: list[str] | None = None) -> list[NodeSnapshot]:
         """Poll all configured nodes in parallel and preserve config ordering."""
@@ -1849,7 +1994,25 @@ class MasterController:
 
     def cluster_summary(self, record_history: bool = True) -> dict[str, Any]:
         """Return an aggregate 'one PC' resource summary across all nodes."""
-        snapshots = self.poll_health()
+        return self._build_cluster_summary(self.poll_health(), record_history=record_history)
+
+    def cluster_summary_and_jobs(self, record_history: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Collect fleet summary and job feeds together using single-request `/health-jobs` when supported."""
+        if (
+            type(self).cluster_summary is not MasterController.cluster_summary
+            or "cluster_summary" in self.__dict__
+            or type(self).poll_health is not MasterController.poll_health
+            or "poll_health" in self.__dict__
+            or type(self).get_all_jobs is not MasterController.get_all_jobs
+            or "get_all_jobs" in self.__dict__
+        ):
+            return self.cluster_summary(record_history=record_history), self.get_all_jobs()
+        snapshots, all_jobs = self.poll_health_and_jobs()
+        return self._build_cluster_summary(snapshots, record_history=record_history), all_jobs
+
+    def _build_cluster_summary(
+        self, snapshots: list[NodeSnapshot], *, record_history: bool = True
+    ) -> dict[str, Any]:
         with self.config_lock:
             quarantined = set(self.config.gateway.quarantined_nodes)
             s_cfg = replace(self.config.safety)

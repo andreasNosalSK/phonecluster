@@ -1447,6 +1447,8 @@ def run_btop(controller: Any, refresh_sec: float = 2.0) -> int:
     ui = UIState(interval=max(MIN_INTERVAL, min(MAX_INTERVAL, float(refresh_sec))))
 
     def fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if callable(getattr(controller, "cluster_summary_and_jobs", None)):
+            return controller.cluster_summary_and_jobs()
         return controller.cluster_summary(), controller.get_all_jobs()
 
     poller = Poller(fetch, model, ui)

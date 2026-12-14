@@ -803,6 +803,12 @@ def _prompt_line(prompt_text: str, old_termios: Any) -> str:
     return ans
 
 
+def _fetch_summary_and_jobs(controller: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if callable(getattr(controller, "cluster_summary_and_jobs", None)):
+        return controller.cluster_summary_and_jobs()
+    return controller.cluster_summary(), controller.get_all_jobs()
+
+
 def run_top_tui(
     controller: MasterController,
     refresh_sec: float = 2.0,
@@ -810,8 +816,7 @@ def run_top_tui(
 ) -> int:
     """Launch the interactive multi-device btop Terminal Control UI."""
     if once or not sys.stdin.isatty() or not sys.stdout.isatty() or termios is None or tty is None:
-        summary = controller.cluster_summary()
-        all_jobs = controller.get_all_jobs()
+        summary, all_jobs = _fetch_summary_and_jobs(controller)
         frame = render_top_frame(
             summary=summary,
             history=controller.metrics_history.snapshot(),
@@ -826,8 +831,7 @@ def run_top_tui(
     try:
         old_settings = termios.tcgetattr(fd)
     except (OSError, termios.error):
-        summary = controller.cluster_summary()
-        all_jobs = controller.get_all_jobs()
+        summary, all_jobs = _fetch_summary_and_jobs(controller)
         print(
             render_top_frame(
                 summary=summary,
@@ -847,8 +851,7 @@ def run_top_tui(
     last_banner = ""
     speed = max(0.5, refresh_sec)
 
-    summary = controller.cluster_summary()
-    all_jobs = controller.get_all_jobs()
+    summary, all_jobs = _fetch_summary_and_jobs(controller)
     last_poll = time.monotonic()
 
     stop_requested = False
@@ -874,8 +877,7 @@ def run_top_tui(
         while not stop_requested:
             now = time.monotonic()
             if (not paused and (now - last_poll >= speed)) or last_poll == 0.0:
-                summary = controller.cluster_summary()
-                all_jobs = controller.get_all_jobs()
+                summary, all_jobs = _fetch_summary_and_jobs(controller)
                 last_poll = now
 
             all_nodes = summary.get("nodes", [])
