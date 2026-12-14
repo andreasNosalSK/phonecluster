@@ -64,6 +64,14 @@ class DashboardControls(unittest.TestCase):
         else:
             route.fulfill(json={})
 
+    def open_advanced_tab(self, name):
+        toggle = self.page.locator("#btn-advanced-toggle")
+        if toggle.get_attribute("aria-expanded") != "true":
+            toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        self.page.locator(f"#tab-{name}").click()
+        expect(self.page.locator(f"#panel-{name}")).to_be_visible()
+
     def test_removed_terminal_target_requires_operator_choice(self):
         self.page.locator("[data-action='terminal']").click()
         command = self.page.locator("#term-input")
@@ -111,7 +119,7 @@ class DashboardControls(unittest.TestCase):
 
     def test_batch_shortcut_while_pending(self):
         self.hold_paths.add("/api/map")
-        self.page.locator("#tab-jobs").click()
+        self.open_advanced_tab("jobs")
         with self.page.expect_request("**/api/map"):
             self.page.locator("#btn-run-map").click()
         self.page.locator("#map-commands").press("Control+Enter")
@@ -122,14 +130,14 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator("#btn-run-map")).to_be_enabled()
 
     def test_batch_shows_both_output_streams_and_error(self):
-        self.page.locator("#tab-jobs").click()
+        self.open_advanced_tab("jobs")
         self.page.locator("#btn-run-map").click()
         out = self.page.locator("#map-out")
         for message in ("collection complete", "assertion failed", "worker detail"):
             expect(out).to_contain_text(message)
 
     def test_pipeline_results_belong_to_submitted_draft(self):
-        self.page.locator("#tab-jobs").click()
+        self.open_advanced_tab("jobs")
         self.hold_paths.add("/api/pipeline")
         with self.page.expect_request("**/api/pipeline"):
             self.page.locator("#btn-run-pipe").click()
@@ -148,7 +156,7 @@ class DashboardControls(unittest.TestCase):
 
     def test_raw_pipeline_draft_survives_navigation_and_requires_apply(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
-        self.page.locator("#tab-jobs").click()
+        self.open_advanced_tab("jobs")
         self.page.locator("#btn-toggle-pipe-json").click()
         raw = self.page.locator("#pipe-json")
         raw.fill("[invalid")
@@ -159,7 +167,7 @@ class DashboardControls(unittest.TestCase):
         draft = '[{"name":"My draft","command":"echo draft","target":"phone-a"}]'
         raw.fill(draft)
         self.page.locator("#tab-overview").click()
-        self.page.locator("#tab-jobs").click()
+        self.open_advanced_tab("jobs")
         expect(raw).to_have_value(draft)
         self.assertEqual(self.calls, [])
         apply_edits.click()
@@ -172,7 +180,7 @@ class DashboardControls(unittest.TestCase):
         self.assertEqual(submission.value.post_data_json["steps"][0]["command"], "echo draft")
 
     def test_unknown_delivery_in_batch_and_pipeline(self):
-        self.page.locator("#tab-jobs").click()
+        self.open_advanced_tab("jobs")
         self.responses["/api/map"]["results"][0]["outcome_unknown"] = True
         self.page.locator("#btn-run-map").click()
         expect(self.page.locator("#map-summary-chips")).to_contain_text("Unknown: 1")
@@ -187,7 +195,7 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator("#pipe-out")).to_be_visible()
 
     def test_pending_policy_and_empty_fleet(self):
-        self.page.locator("#tab-network").click()
+        self.open_advanced_tab("network")
         push = self.page.get_by_role("button", name="Push Live Policy to All Workers")
         for total, live, disk, tone in [(1, 1, 0, "warn"), (0, 0, 0, "warn"), (2, 2, 2, "ok")]:
             self.responses["/api/network/push-config"] = {
