@@ -12,8 +12,8 @@
     "ai",
     "stack"
   ],
-  "hardware_notes": "End-to-end 3D print studio: Manyfold model library (3214), browser OrcaSlicer (3021/3022), Spoolman (7912), offloaded AI worker phone (printfarm-ai-node) and unified fleet hub (printfarm-hub).",
-  "description": "1-Click 3D Print Studio & Fleet: Manyfold Model Library + Browser OrcaSlicer + Spoolman + Offloaded AI Phone + Unified Fleet Hub",
+  "hardware_notes": "Heavier studio edition (~1.8 GB+ RAM): adds Manyfold STL/3MF library (3214) & browser OrcaSlicer (3021/3022) to Spoolman, AI phone & printfarm-hub. Skip if you already slice on desktop OrcaSlicer (use unified-printfarm-stack).",
+  "description": "Browser Slicing Studio: Adds Manyfold 3D model library + in-browser OrcaSlicer onto PrintFarm Hub, Spoolman & AI phone (slice from any tablet)",
   "services": [
     {
       "app": "manyfold",

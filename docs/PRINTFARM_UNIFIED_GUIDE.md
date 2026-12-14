@@ -4,29 +4,31 @@
 
 ---
 
-## 1-Click Deployment
+## Start Here — The Universal Pick
 
-Pick the stack that fits your cluster:
+If you just want **one place to control all your 3D printers** (any mix of Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, or Duet), deploy **`unified-printfarm-stack`**:
 
 ```bash
-# Option A: Flagship Unified Multi-Brand Hub + Cameras + Spoolman + Distributed AI Phone
 pc apps deploy unified-printfarm-stack
-
-# Option B: Complete Studio (Manyfold 3D Library + Browser OrcaSlicer + Spoolman + AI Phone + Unified Hub)
-pc apps deploy printfarm-slicer-studio-stack
-
-# Option C: Dedicated Klipper/Moonraker Fleet (Fluidd + Mainsail + go2rtc + Spoolman + PrintGuard AI)
-pc apps deploy klipper-fleet-stack
-
-# Option D: Cloud-Free Bambu Lab LAN Farm (Bambuddy + go2rtc + Spoolman + PrintGuard AI + Unified Hub)
-pc apps deploy bambu-local-farm-stack
-```
-
-Retrieve every generated login & API token in one command:
-
-```bash
 pc apps credentials unified-printfarm-stack
 ```
+
+*(Want a single lightweight app with zero extras? Deploy just `pc apps deploy printfarm-hub` on port `:8185` — runs on Tier 1 Termux, Tier 2 Debian, or Tier 3 Docker.)*
+
+---
+
+## Which 3D Printing Stack Should I Pick?
+
+Every stack in the `printfarm` category solves a different setup so you only deploy what you actually need:
+
+| Stack | Pick This If… | What's Inside |
+| :--- | :--- | :--- |
+| **`unified-printfarm-stack`** *(★ Recommended Default)* | You want **one universal controller for any/mixed printer brands** + OrcaSlicer upload + cameras + filament tracking + AI phone (lightweight — slice on desktop OrcaSlicer) | `printfarm-hub` (`:8185`) + `go2rtc-camera-hub` + `spoolman` + `printfarm-ai-node` (`:8181`) |
+| **`printfarm-slicer-studio-stack`** | You also want to **browse STLs and slice in a web browser** (e.g. from a tablet/Chromebook) — heavier (~1.8 GB+ RAM) | Everything in `unified-printfarm-stack` *(minus go2rtc)* **plus** `manyfold` (STL/3MF library `:3214`) & browser `orcaslicer` (`:3021/:3022`) |
+| **`klipper-fleet-stack`** | **Every printer you own runs Klipper/Moonraker** (Snapmaker U1, Sovol SV08/SV06 ACE/Zero, Elegoo N4, Creality K1/K2, Voron, QIDI) and you prefer native **Fluidd/Mainsail** instead of `printfarm-hub` | `fluidd` (`:7126`) + `mainsail` (`:7127`) + `go2rtc-camera-hub` + `spoolman` + `printguard` ONNX AI (`:8187`) |
+| **`bambu-local-farm-stack`** | **Bambu Lab X1/P1/A1/H2D** are your main printers and you want deep Bambu-specific **AMS history, archives & timelapses** alongside the unified hub | `bambuddy` (`:8189`) + `printguard` AI (`:8187`) + `go2rtc-camera-hub` + `spoolman` + `printfarm-hub` |
+| **`printlab-smart-home-stack`** | You want **enclosure VOC/PM2.5 fume exhaust automation & Home Assistant** MQTT auto-discovery *(air-safety stack, not a full multi-printer controller)* | `mosquitto` + `air-quality-ai-guardian` (HA discovery ON, `:8182`) + `go2rtc-camera-hub` + `spoolman` + `printfarm-ai-watcher` |
+| **`printfarm-ai-stack`** | You want the **minimal fume + failure alert starter** without cameras or Home Assistant *(lighter version of `printlab-smart-home-stack`)* | `mosquitto` + `spoolman` + `air-quality-ai-guardian` + `printfarm-ai-watcher` |
 
 ### Split AI Error Detection onto a Second Phone (Recommended)
 

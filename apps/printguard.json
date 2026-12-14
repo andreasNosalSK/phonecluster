@@ -14,7 +14,7 @@
     "octoprint"
   ],
   "hardware_notes": "Local edge AI spaghetti & failure detector (<1 GB RAM, ONNX/LiteRT) for Klipper, OctoPrint, Bambu, Elegoo & Prusa (8187/tcp). Run on a second phone; deploy with --allow-from <LAN> and create scoped API tokens in Settings.",
-  "description": "PrintGuard Local Edge AI Spaghetti & 3D Print Failure Detector (8187/tcp)",
+  "description": "Standalone Edge AI Failure Detector: PrintGuard ONNX/LiteRT spaghetti monitor with its own Web UI & alerts (8187/tcp)",
   "arch": "any",
   "arches": [
     "arm64",

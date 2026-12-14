@@ -13,8 +13,8 @@
     "printguard",
     "stack"
   ],
-  "hardware_notes": "Klipper/Moonraker fleet suite: Fluidd (7126), Mainsail (7127), go2rtc cameras (1984), Spoolman (7912) and PrintGuard AI (8187). Deploy Fluidd, Mainsail and PrintGuard with --allow-from <LAN>.",
-  "description": "1-Click Klipper/Moonraker Fleet Stack (Snapmaker U1, Sovol, Elegoo N4, Creality K1/K2, Voron, QIDI): Fluidd + Mainsail + Cameras + Spoolman + PrintGuard AI",
+  "hardware_notes": "For all-Klipper/Moonraker fleets (Snapmaker U1, Sovol, Elegoo N4, Creality K1/K2, Voron, QIDI) that prefer native Fluidd (7126) & Mainsail (7127) + PrintGuard AI (8187) instead of printfarm-hub. Use --allow-from <LAN>.",
+  "description": "Klipper-Only Native UIs: Fluidd + Mainsail + go2rtc + Spoolman + PrintGuard ONNX AI (no unified hub; for pure Klipper/Moonraker printers)",
   "services": [
     {
       "app": "fluidd",

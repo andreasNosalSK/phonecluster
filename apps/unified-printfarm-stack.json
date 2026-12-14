@@ -13,8 +13,8 @@
     "spoolman",
     "stack"
   ],
-  "hardware_notes": "Unified multi-brand 3D print farm: go2rtc cameras (1984), Spoolman filament (7912), offloaded AI worker phone (printfarm-ai-node) and unified hub (printfarm-hub) across cluster nodes.",
-  "description": "1-Click Unified Multi-Brand 3D Print Farm: One Hub (Snapmaker U1/Prusa/Bambu/Elegoo/Sovol) + Cameras + Spoolman + Offloaded AI Phone",
+  "hardware_notes": "Start here for any mixed-brand FDM farm (Snapmaker U1, Prusa, Bambu LAN, Elegoo, Sovol, Klipper). Deploys go2rtc (1984), Spoolman (7912), AI phone (8181) & printfarm-hub (8185); use desktop OrcaSlicer or add orcaslicer.",
+  "description": "RECOMMENDED (All Brands): Universal 3D printer controller stack — PrintFarm Hub (40+ models), OrcaSlicer upload, cameras, Spoolman & AI phone",
   "services": [
     {
       "app": "go2rtc-camera-hub",

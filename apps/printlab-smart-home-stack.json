@@ -3,8 +3,8 @@
   "type": "stack",
   "category": "printfarm",
   "tags": ["3dprinting", "printfarm", "smart-home", "air-quality", "go2rtc", "spoolman", "mqtt", "home-assistant", "stack"],
-  "hardware_notes": "Plug-and-play lab bundle; optional add-ons: homeassistant, tuya-local-bridge, usb-pm-sds011-bridge, and Tailscale subnet router.",
-  "description": "Complete Smart Print-Lab Stack: Mosquitto MQTT -> go2rtc Camera Hub -> Air Quality Hub -> PrintFarm Fleet AI -> Spoolman",
+  "hardware_notes": "Workshop fume-safety & Home Assistant stack (not a multi-brand printer controller): Mosquitto MQTT + Air Quality Guardian (HA discovery ON, 8182) + go2rtc + Spoolman + printfarm-ai-watcher. For printer control use unified-printfarm-stack.",
+  "description": "Air Quality & Home Assistant Lab: Enclosure VOC/PM2.5 fume exhaust + HA MQTT discovery + go2rtc + Spoolman + watcher (not a full controller)",
   "services": [
     { "app": "mosquitto", "env": {}, "node": null, "tier": null },
     { "app": "go2rtc-camera-hub", "env": {}, "node": null, "tier": null },

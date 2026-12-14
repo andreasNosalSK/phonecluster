@@ -13,7 +13,7 @@
     "vlm"
   ],
   "hardware_notes": "Distributed local AI vision worker (8181/tcp) offloading 3D print failure detection for printfarm-hub. Runs zero-pip stdlib CV by default; optional ONNX (/models) or local VLM (Ollama/llama-server). ~128-512 MB RAM.",
-  "description": "Distributed Local AI Print-Failure Vision Worker (8181/tcp, ONNX / Local VLM / Zero-Pip Stdlib Multi-Zone CV)",
+  "description": "AI Worker for 2nd Phone: Offloaded spaghetti/failure vision backend for printfarm-hub (ONNX / local VLM / zero-pip CV, 8181/tcp)",
   "arch": "any",
   "arches": [
     "arm64",

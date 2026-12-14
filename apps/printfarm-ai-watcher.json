@@ -5,7 +5,7 @@
   "category": "printfarm",
   "tags": ["3dprinting", "printfarm-fleet-ai", "ai", "spaghetti", "moonraker", "octoprint", "bambu", "spoolman"],
   "hardware_notes": "Runs on Tier 1/2/3; links to air-quality-ai-guardian via $PHONECLUSTER_SERVICES or AIR_QUALITY_HUB_URL; AUTO_PAUSE=FALSE default.",
-  "description": "3D Print Farm Fleet AI Watcher (Failure Detection, Air-Hub Sync, Material Gram Counters, Batch Safe-To-Enter & Local LLM Hook)",
+  "description": "Air-Hub Print Watcher: Lightweight camera failure watcher tied to Air Quality Guardian & MQTT restock alerts (not a full controller, 8180/tcp)",
   "arch": "any",
   "min_ram_mb": 256,
   "max_ram_mb": 1024,

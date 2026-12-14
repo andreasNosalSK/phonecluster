@@ -15,8 +15,8 @@
     "snapmaker",
     "ai"
   ],
-  "hardware_notes": "Unified multi-vendor 3D print farm hub (40 presets, 8 native drivers, OrcaSlicer gateway & distributed AI phones) on 8185/tcp. AUTO_PAUSE=FALSE default; links to printfarm-ai-node, air-quality-hub, spoolman & go2rtc.",
-  "description": "Unified Multi-Vendor 3D Print Farm Hub (Snapmaker, Prusa, Bambu, Elegoo, Sovol, Creality, Klipper, OrcaSlicer Gateway & Distributed AI)",
+  "hardware_notes": "Start here if deploying a single controller app (no stack). Controls 40+ printer presets via 8 native drivers, OrcaSlicer upload gateway, cameras & offloaded AI phones (8185/tcp). AUTO_PAUSE=FALSE safe default.",
+  "description": "RECOMMENDED Controller (All Brands): One UI for 40+ FDM printers (Snapmaker U1, Prusa, Bambu, Elegoo, Sovol, Klipper) + OrcaSlicer gateway (8185)",
   "arch": "any",
   "arches": [
     "arm64",
