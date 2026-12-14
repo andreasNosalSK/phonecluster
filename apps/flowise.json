@@ -56,7 +56,8 @@
         }
       ],
       "env": {
-        "HOME": "/data"
+        "HOME": "/data",
+        "SHELL": "/bin/sh"
       },
       "no_new_privileges": true,
       "pids_limit": 256,

@@ -57,6 +57,7 @@ NEW_STACKS = {
 # Root images that must manage their own processes/ports: exact minimal capabilities each keeps
 KEEPS_CAPS: dict[str, set[str]] = {
     "bazarr": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
+    "hedgedoc": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
     "omni-tools": {"DAC_OVERRIDE", "CHOWN", "SETUID", "SETGID", "NET_BIND_SERVICE"},
 }
 ALL_CAPS = {

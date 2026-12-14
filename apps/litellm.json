@@ -46,7 +46,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/berriai/litellm:v1.83.14-stable",
+      "image": "ghcr.io/berriai/litellm:v1.113.4",
       "network_mode": "bridge",
       "mounts": [
         {

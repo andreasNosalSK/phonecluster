@@ -37,10 +37,14 @@ def _add_case(app: str, tier: int) -> None:
         self.check_app(app, tier)
 
     test.__doc__ = f"{app} on Tier {tier}"
-    known_issue = ca.SPECS[app].known_issue
-    if known_issue:
-        test.__doc__ += f" (known issue: {known_issue})"
-        test = unittest.expectedFailure(test)
+    if not ca.app_supports_arch(app):
+        arches = ", ".join(ca.app_arches(app))
+        test = unittest.skip(f"{app} targets {arches}, not {ca.host_arch()}")(test)
+    else:
+        known_issue = ca.SPECS[app].known_issue
+        if known_issue:
+            test.__doc__ += f" (known issue: {known_issue})"
+            test = unittest.expectedFailure(test)
     setattr(ContainerAppTests, f"test_tier{tier}_{app.replace('-', '_')}", test)
 
 

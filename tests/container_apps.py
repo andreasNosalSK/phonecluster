@@ -36,6 +36,7 @@ import contextlib
 import http.client
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -335,10 +336,70 @@ def minecraft_status(port: int) -> dict[str, Any]:
         return {}
 
 
+_BENIGN_PERMISSION_LINE_RE = re.compile(
+    r"sudo:\s+unable to send audit message:\s+operation not permitted",
+    re.IGNORECASE,
+)
+
+
 def permission_errors(log_text: str) -> list[str]:
     # whole words only: "eacces" must not match inside a file name such as failureaccess-1.0.1.jar
-    lowered = log_text.lower()
+    filtered = "\n".join(
+        line for line in log_text.splitlines() if not _BENIGN_PERMISSION_LINE_RE.search(line)
+    )
+    lowered = filtered.lower()
     return sorted({m for m in PERMISSION_MARKERS if re.search(r"(?<![a-z0-9_])" + re.escape(m) + r"(?![a-z0-9_])", lowered)})
+
+
+def host_arch() -> str:
+    """Normalized CPU architecture matching `apps/*.json` `arches` values."""
+    raw = platform.machine().strip().lower()
+    if raw in ("aarch64", "arm64"):
+        return "arm64"
+    if raw in ("x86_64", "amd64"):
+        return "amd64"
+    if raw.startswith("armv7") or raw.startswith("armv6") or raw == "arm":
+        return "arm"
+    return raw
+
+
+def app_arches(app: str) -> list[str]:
+    profile = load_profile(app)
+    arches = profile.get("arches")
+    if isinstance(arches, list) and arches:
+        return [str(a).strip().lower() for a in arches if str(a).strip()]
+    single = str(profile.get("arch") or "").strip().lower()
+    if single and single != "any":
+        return [single]
+    return ["arm64", "amd64"]
+
+
+def app_supports_arch(app: str, arch: str | None = None) -> bool:
+    target = (arch or host_arch()).strip().lower()
+    supported = app_arches(app)
+    return "any" in supported or target in supported
+
+
+def filter_apps_for_arch(
+    apps: list[str],
+    *,
+    arch: str | None = None,
+    exclusive: bool = False,
+    skip_steam: bool = False,
+) -> list[str]:
+    """Filter `apps` to those runnable on `arch` (or exclusively targeting `arch` when `exclusive=True`)."""
+    target = (arch or host_arch()).strip().lower()
+    out: list[str] = []
+    for app in dict.fromkeys(apps):
+        if skip_steam and app.startswith("steam-"):
+            continue
+        supported = app_arches(app)
+        if exclusive:
+            if supported == [target]:
+                out.append(app)
+        elif "any" in supported or target in supported:
+            out.append(app)
+    return out
 
 
 def profile_path(app: str) -> Path | None:
@@ -419,13 +480,37 @@ class Engine:
             return image
         return f"docker.io/{image}" if "/" in image else f"docker.io/library/{image}"
 
+    _TRANSIENT_PULL_MARKERS = (
+        "toomanyrequests",
+        "too many requests",
+        "rate limit",
+        "timeout",
+        "temporary failure",
+        "connection reset",
+        "unexpected eof",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+    )
+    _PULL_RETRY_DELAYS = (15.0, 45.0)
+
     def ensure_image(self, image: str) -> None:
         ref = self.qualified(image)
         if self.cli("image", "inspect", ref, timeout=60).returncode == 0:
             return
-        res = self.cli("pull", ref, timeout=1800)
-        if res.returncode != 0:
-            raise RuntimeError(f"could not pull {ref}: {(res.stderr or res.stdout).strip()[-400:]}")
+        attempts = 1 + len(self._PULL_RETRY_DELAYS)
+        last_err = ""
+        for idx in range(attempts):
+            res = self.cli("pull", ref, timeout=1800)
+            if res.returncode == 0:
+                return
+            last_err = (res.stderr or res.stdout).strip()[-400:]
+            lowered = last_err.lower()
+            is_transient = any(marker in lowered for marker in self._TRANSIENT_PULL_MARKERS)
+            if not is_transient or idx >= len(self._PULL_RETRY_DELAYS):
+                break
+            time.sleep(self._PULL_RETRY_DELAYS[idx])
+        raise RuntimeError(f"could not pull {ref}: {last_err}")
 
     def remove_image(self, image: str) -> None:
         self.cli("rmi", "-f", self.qualified(image), timeout=300)
@@ -2206,6 +2291,20 @@ def main(argv: list[str]) -> int:
             return 1
         apps = apps_for_paths(res.stdout.splitlines())
         print("all" if apps is None else ",".join(apps))
+        return 0
+    if cmd == "filter-arch" and rest:
+        exclusive = "--exclusive" in rest
+        skip_steam = "--skip-steam" in rest
+        positional = [a for a in rest if a not in ("--exclusive", "--skip-steam")]
+        if len(positional) != 1:
+            print(__doc__)
+            return 2
+        raw_apps = positional[0].strip()
+        if not raw_apps:
+            print("")
+            return 0
+        apps = sorted(SPECS) if raw_apps == "all" else [a.strip() for a in raw_apps.split(",") if a.strip()]
+        print(",".join(filter_apps_for_arch(apps, exclusive=exclusive, skip_steam=skip_steam)))
         return 0
     if cmd == "run" and rest:
         tier = 3

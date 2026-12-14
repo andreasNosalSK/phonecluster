@@ -122,6 +122,58 @@ class TestHelpers(unittest.TestCase):
         # whole words only (itzg/minecraft-server unpacks failureaccess-1.0.1.jar)
         self.assertEqual(ca.permission_errors("Unpacking com/google/guava/failureaccess/1.0.1/failureaccess-1.0.1.jar"), [])
         self.assertEqual(ca.permission_errors("open(): EACCES (13)"), ["eacces"])
+        # benign sudo audit-socket notice when CAP_AUDIT_WRITE is dropped (e.g. crafty-controller)
+        self.assertEqual(ca.permission_errors("sudo: unable to send audit message: Operation not permitted\n"), [])
+        # real filesystem Operation not permitted must still fail
+        self.assertEqual(ca.permission_errors("chown: /data: Operation not permitted"), ["operation not permitted"])
+
+    def test_arch_filtering_separates_arm64_and_amd64_apps(self) -> None:
+        self.assertTrue(ca.app_supports_arch("flowise", arch="arm64"))
+        self.assertFalse(ca.app_supports_arch("bambustudio", arch="arm64"))
+        self.assertTrue(ca.app_supports_arch("bambustudio", arch="amd64"))
+        self.assertEqual(
+            ca.filter_apps_for_arch(["flowise", "bambustudio", "steam-cs2"], arch="arm64"),
+            ["flowise"],
+        )
+        self.assertEqual(
+            ca.filter_apps_for_arch(["flowise", "bambustudio", "steam-cs2"], arch="amd64", exclusive=True, skip_steam=True),
+            ["bambustudio"],
+        )
+        self.assertEqual(
+            ca.filter_apps_for_arch(["flowise", "bambustudio", "steam-cs2"], arch="amd64", exclusive=True, skip_steam=False),
+            ["bambustudio", "steam-cs2"],
+        )
+
+    def test_ensure_image_retries_transient_rate_limits_but_not_missing_manifests(self) -> None:
+        eng = ca.Engine("docker")
+        calls: list[tuple[str, ...]] = []
+
+        def fake_cli(*args: str, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:2] == ("image", "inspect"):
+                return subprocess.CompletedProcess(list(args), 1, "", "")
+            if len(calls) == 2:
+                return subprocess.CompletedProcess(list(args), 1, "", "toomanyrequests: You have reached your pull rate limit")
+            return subprocess.CompletedProcess(list(args), 0, "Pulled", "")
+
+        with mock.patch.object(eng, "cli", side_effect=fake_cli), mock.patch.object(ca.time, "sleep") as sleep_mock:
+            eng.ensure_image("lscr.io/linuxserver/prowlarr:3.1.0.5799-ls172")
+        self.assertEqual(len(calls), 3)
+        sleep_mock.assert_called_once()
+
+        calls.clear()
+
+        def fake_missing_manifest(*args: str, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:2] == ("image", "inspect"):
+                return subprocess.CompletedProcess(list(args), 1, "", "")
+            return subprocess.CompletedProcess(list(args), 1, "", "no matching manifest for linux/arm64/v8")
+
+        with mock.patch.object(eng, "cli", side_effect=fake_missing_manifest), mock.patch.object(ca.time, "sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "no matching manifest"):
+                eng.ensure_image("teamspeak:3.13.9")
+        self.assertEqual(len(calls), 2)
+        sleep_mock.assert_not_called()
 
 
 if __name__ == "__main__":

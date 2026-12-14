@@ -57,9 +57,9 @@
       ],
       "run_as_worker_user": true,
       "tmpfs": [
-        "/run:rw,nosuid,nodev",
-        "/tmp:rw,nosuid,nodev",
-        "/var/lib/nginx/tmp:rw,nosuid,nodev"
+        "/run:rw,nosuid,nodev,exec,mode=1777",
+        "/tmp:rw,nosuid,nodev,mode=1777",
+        "/var/lib/nginx/tmp:rw,nosuid,nodev,mode=1777"
       ]
     }
   }
