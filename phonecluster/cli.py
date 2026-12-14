@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import errno
+import functools
+import importlib
 import ipaddress
 import json
 import logging
@@ -19,20 +21,13 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import uuid
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import __version__
-from .allowfrom import format_allow_from, parse_allow_from_args
-from .apps import MAX_PROFILE_BYTES
-from .appsecrets import app_tokens_env, mqtt_client_env
-from .bundled import bundled_script
 from .config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
@@ -54,67 +49,124 @@ from .config import (
     validate_pool_name,
     validate_thermal_policy,
 )
-from .dashboard import serve_dashboard
-from .discovery import detect_local_ip, discover_lan_nodes
-from .doctor import run_doctor
-from .gateway import (
-    GATEWAY_PRESETS,
-    GatewayManager,
-    _rndis_master_host_for_node,
-    apply_gateway_preset,
-    get_worker_proxy_credentials,
-)
-from .ingress import IngressManager
-from .master import JobOutcome, JobSpec, MasterController
-from .netguard import apply_security_profile, audit_cluster_network
-from .pairing import (
-    DEFAULT_PAIR_PORT,
-    discover_pairing_masters,
-    join_cluster_via_pairing,
-    run_cli_pairing_host,
-)
-from .telemetry import detect_os_environment, is_ubuntu_touch_os
-from .tui import run_top_tui
-from .updater import UpdateError, env_flag, update_checkout
-from .usbhub import (
-    DEFAULT_ADB_SSH_BASE_PORT,
-    DEFAULT_ADB_WORKER_BASE_PORT,
-    DEFAULT_USB_SUBNET_PREFIX,
-    UsbHubWatchdog,
-    apply_adb_usb_hub,
-    build_rndis_router_commands,
-    detect_usb_hub_topology,
-    generate_usb_hub_systemd_unit,
-    plan_adb_usb_hub,
-    plan_rndis_usb_hub,
-    probe_adb_device_profile,
-    sync_usb_hub_into_config,
-    validate_subnet_prefix,
-    verify_usb_hub_connectivity,
-)
-from .wizard import _print_doctor_report, run_interactive_menu, run_setup_wizard
-from .worker import WorkerState, serve_worker
-from .workertls import (
-    MODE_LEGACY_HTTP,
-    MODE_LOCAL_HTTP,
-    MODE_UNPINNED,
-    TRANSPORT_MODE_LABELS,
-    TLSIdentityError,
-    ensure_worker_identity,
-    format_fingerprint,
-    http_fallback_targets,
-    is_same_host_endpoint,
-    load_worker_identity,
-    node_transport_modes,
-    node_transport_summary,
-    normalize_fingerprint,
-    pin_node,
-    probe_worker_certificate,
-    require_tls_blockers,
-    set_http_fallback,
-    setup_worker_tls,
-    short_fingerprint,
-)
+
+# Literal parser defaults mirrored from pairing/usbhub so `build_parser()` stays fast without eager daemon imports.
+DEFAULT_PAIR_PORT = 8767
+DEFAULT_USB_SUBNET_PREFIX = "10.77"
+DEFAULT_ADB_WORKER_BASE_PORT = 18760
+DEFAULT_ADB_SSH_BASE_PORT = 18020
+
+_DEFERRED_MODULES: dict[str, tuple[str, ...]] = {
+    "allowfrom": ("format_allow_from", "parse_allow_from_args"),
+    "apps": ("MAX_PROFILE_BYTES",),
+    "appsecrets": ("app_tokens_env", "mqtt_client_env"),
+    "bundled": ("bundled_script",),
+    "dashboard": ("serve_dashboard",),
+    "discovery": ("detect_local_ip", "discover_lan_nodes"),
+    "doctor": ("run_doctor",),
+    "gateway": (
+        "GATEWAY_PRESETS",
+        "GatewayManager",
+        "_rndis_master_host_for_node",
+        "apply_gateway_preset",
+        "get_worker_proxy_credentials",
+    ),
+    "ingress": ("IngressManager",),
+    "master": ("JobOutcome", "JobSpec", "MasterController"),
+    "netguard": ("apply_security_profile", "audit_cluster_network"),
+    "pairing": (
+        "DEFAULT_PAIR_PORT",
+        "discover_pairing_masters",
+        "join_cluster_via_pairing",
+        "run_cli_pairing_host",
+    ),
+    "telemetry": ("detect_os_environment", "is_ubuntu_touch_os"),
+    "tui": ("run_top_tui",),
+    "updater": ("UpdateError", "env_flag", "update_checkout"),
+    "usbhub": (
+        "DEFAULT_ADB_SSH_BASE_PORT",
+        "DEFAULT_ADB_WORKER_BASE_PORT",
+        "DEFAULT_USB_SUBNET_PREFIX",
+        "UsbHubWatchdog",
+        "apply_adb_usb_hub",
+        "build_rndis_router_commands",
+        "detect_usb_hub_topology",
+        "generate_usb_hub_systemd_unit",
+        "plan_adb_usb_hub",
+        "plan_rndis_usb_hub",
+        "probe_adb_device_profile",
+        "sync_usb_hub_into_config",
+        "validate_subnet_prefix",
+        "verify_usb_hub_connectivity",
+    ),
+    "wizard": ("_print_doctor_report", "run_interactive_menu", "run_setup_wizard"),
+    "worker": ("WorkerState", "serve_worker"),
+    "workertls": (
+        "MODE_LEGACY_HTTP",
+        "MODE_LOCAL_HTTP",
+        "MODE_UNPINNED",
+        "TRANSPORT_MODE_LABELS",
+        "TLSIdentityError",
+        "ensure_worker_identity",
+        "format_fingerprint",
+        "http_fallback_targets",
+        "is_same_host_endpoint",
+        "load_worker_identity",
+        "node_transport_modes",
+        "node_transport_summary",
+        "normalize_fingerprint",
+        "pin_node",
+        "probe_worker_certificate",
+        "require_tls_blockers",
+        "set_http_fallback",
+        "setup_worker_tls",
+        "short_fingerprint",
+    ),
+}
+_DEFERRED_SYMBOL_TO_MODULE: dict[str, str] = {
+    sym: mod_name for mod_name, syms in _DEFERRED_MODULES.items() for sym in syms
+}
+_DEFERRED_SYMBOL_TO_MODULE["_TLS_MODE_LABELS"] = "workertls"
+_LOADED_DEFERRED_MODULES: set[str] = set()
+
+
+def _load_modules(*mod_names: str) -> None:
+    """Import deferred command modules on demand without overwriting any monkeypatched globals."""
+    g = globals()
+    for mod_name in mod_names:
+        syms = _DEFERRED_MODULES[mod_name]
+        if (
+            mod_name in _LOADED_DEFERRED_MODULES
+            and all(s in g for s in syms)
+            and (mod_name != "workertls" or "_TLS_MODE_LABELS" in g)
+        ):
+            continue
+        mod = importlib.import_module(f".{mod_name}", __package__)
+        for sym in syms:
+            if sym not in g:
+                g[sym] = getattr(mod, sym)
+        if mod_name == "workertls" and "_TLS_MODE_LABELS" not in g:
+            g["_TLS_MODE_LABELS"] = g["TRANSPORT_MODE_LABELS"]
+        _LOADED_DEFERRED_MODULES.add(mod_name)
+
+
+def _needs(*mod_names: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorator ensuring deferred sibling modules are imported before running a CLI handler."""
+    def _decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            _load_modules(*mod_names)
+            return fn(*args, **kwargs)
+        return _wrapped
+    return _decorate
+
+
+def __getattr__(name: str) -> Any:
+    mod_name = _DEFERRED_SYMBOL_TO_MODULE.get(name)
+    if mod_name is not None:
+        _load_modules(mod_name)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -160,6 +212,7 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("worker", "workertls")
 def _cmd_worker(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
@@ -256,6 +309,7 @@ def _fmt_table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(out)
 
 
+@_needs("allowfrom")
 def _fmt_service_allow_from(svc: dict[str, Any]) -> str:
     """`pc apps ps` cell: who may connect to the service's ports (`any` when unrestricted)."""
     ports = [p for p in (svc.get("ports") or []) if isinstance(p, dict)]
@@ -273,6 +327,7 @@ def _fmt_service_allow_from(svc: dict[str, Any]) -> str:
     return "; ".join(f"{k}={v}" for k, v in lists.items()) + relay
 
 
+@_needs("allowfrom")
 def _fmt_guard_lines(guards: Any) -> list[str]:
     """Deploy output lines for the allow_from guards a worker confirmed."""
     lines: list[str] = []
@@ -288,6 +343,7 @@ def _fmt_guard_lines(guards: Any) -> list[str]:
     return lines
 
 
+@_needs("master")
 def _render_status_once(ctrl: MasterController, as_json: bool) -> None:
     summary = ctrl.cluster_summary()
     if as_json:
@@ -394,6 +450,7 @@ def _render_status_once(ctrl: MasterController, as_json: bool) -> None:
         )
 
 
+@_needs("master")
 def _cmd_status(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -418,6 +475,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_run(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -508,6 +566,7 @@ def _load_lines(source: str) -> list[str]:
     return lines
 
 
+@_needs("master")
 def _cmd_map(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -749,6 +808,7 @@ def _cmd_map(args: argparse.Namespace) -> int:
     return 0 if ok_count == len(outcomes) else 1
 
 
+@_needs("master")
 def _cmd_distcc_env(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -760,6 +820,7 @@ def _cmd_distcc_env(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_llama_rpc(args: argparse.Namespace) -> int:
     if not (1 <= int(args.port) <= 65535):
         print(f"Error: --port must be between 1 and 65535 (got {args.port})", file=sys.stderr)
@@ -778,6 +839,7 @@ def _cmd_llama_rpc(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_mpi_hostfile(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -793,6 +855,7 @@ def _cmd_mpi_hostfile(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_docker(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -894,6 +957,7 @@ def _cmd_docker(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("bundled", "master", "usbhub")
 def _cmd_usb_hub(args: argparse.Namespace) -> int:
     action = str(args.action or "scan").strip().lower()
 
@@ -1571,6 +1635,9 @@ def _reload_running_dashboard_gateway(
 
     # 1. Poke local Dashboard `/api/auth/verify` (bypasses system proxy) to trigger ConfigAutoReloader immediately
     if dash_port > 0 and _poll_local_tcp_port(dash_port, timeout_sec=0.3):
+        import urllib.error
+        import urllib.request
+
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             req = urllib.request.Request(
@@ -1626,6 +1693,7 @@ def _reload_running_dashboard_gateway(
     }
 
 
+@_needs("gateway", "master")
 def _cmd_gateway(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
@@ -1809,6 +1877,7 @@ def _cmd_gateway(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master", "netguard")
 def _cmd_net_audit(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
@@ -2012,6 +2081,7 @@ def _install_dashboard_systemd_service(
     return result
 
 
+@_needs("dashboard", "master")
 def _cmd_dashboard(args: argparse.Namespace) -> int:
     if args.port is not None and not (0 <= int(args.port) <= 65535):
         print(f"Error: --port must be between 0 and 65535 (got {args.port})", file=sys.stderr)
@@ -2078,6 +2148,7 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("discovery")
 def _dashboard_port_help(exc: OSError, port: int, cfg_path: Path) -> str:
     """Plain-English advice when the dashboard cannot listen on its port."""
     if exc.errno == errno.EACCES:
@@ -2102,6 +2173,9 @@ def _dashboard_port_help(exc: OSError, port: int, cfg_path: Path) -> str:
 
 def _phonecluster_dashboard_answers(port: int) -> bool:
     """True when the program on `port` is a PhoneCluster dashboard (it answers /api/auth/status)."""
+    import urllib.error
+    import urllib.request
+
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://127.0.0.1:{port}/api/auth/status", timeout=1.5) as resp:
@@ -2111,6 +2185,7 @@ def _phonecluster_dashboard_answers(port: int) -> bool:
         return False
 
 
+@_needs("pairing")
 def _cmd_pair(args: argparse.Namespace) -> int:
     if not (0 <= int(args.port) <= 65535):
         print(f"Error: --port must be between 0 and 65535 (got {args.port})", file=sys.stderr)
@@ -2126,6 +2201,7 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     )
 
 
+@_needs("bundled", "pairing", "telemetry", "workertls")
 def _cmd_join(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 300.0:
         print(f"Error: --timeout must be a finite number between 0 and 300 (got {args.timeout})", file=sys.stderr)
@@ -2169,6 +2245,8 @@ def _cmd_join(args: argparse.Namespace) -> int:
     if args.master:
         raw_m = args.master.strip()
         if raw_m.lower().startswith(("http://", "https://")):
+            import urllib.parse
+
             try:
                 parsed_m = urllib.parse.urlsplit(raw_m)
                 master_host = normalize_host(parsed_m.hostname or "")
@@ -2401,14 +2479,17 @@ def _cmd_join(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("wizard")
 def _cmd_wizard(args: argparse.Namespace) -> int:
     return run_setup_wizard(args.config, master_id=args.master_id, transport=getattr(args, "transport", "ask"))
 
 
+@_needs("wizard")
 def _cmd_menu(args: argparse.Namespace) -> int:
     return run_interactive_menu(args.config)
 
 
+@_needs("discovery")
 def _cmd_discover(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 300.0:
         print(f"Error: --timeout must be a finite number between 0 and 300 (got {args.timeout})", file=sys.stderr)
@@ -2437,6 +2518,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("doctor", "wizard")
 def _cmd_doctor(args: argparse.Namespace) -> int:
     report = run_doctor(args.config, check_remote=not args.local_only)
     if args.json:
@@ -2446,6 +2528,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["overall"] != "fail" else 1
 
 
+@_needs("master", "tui")
 def _cmd_top(args: argparse.Namespace) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0 or args.interval > 86400.0:
         print(f"Error: --interval must be a finite number between 0 and 86400 (got {args.interval})", file=sys.stderr)
@@ -2477,6 +2560,7 @@ def _cmd_top(args: argparse.Namespace) -> int:
         return run_top_tui(ctrl, refresh_sec=args.interval)
 
 
+@_needs("master")
 def _cmd_jobs(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -2508,6 +2592,7 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_cancel(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -2673,6 +2758,7 @@ def _render_transport_table(stat: dict[str, Any]) -> None:
             )
 
 
+@_needs("gateway", "master")
 def _cmd_transport(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
@@ -2817,6 +2903,7 @@ def _cmd_transport(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("master")
 def _cmd_ssh(args: argparse.Namespace) -> int:
     from .ssh_helper import build_ssh_command, run_ssh_session, write_ssh_config
 
@@ -2912,6 +2999,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     return rc_all
 
 
+@_needs("master")
 def _cmd_push_config(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.node_id:
@@ -2947,6 +3035,7 @@ def _cmd_push_config(args: argparse.Namespace) -> int:
     return status
 
 
+@_needs("bundled")
 def _cmd_sync(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config).resolve()
     script = bundled_script("03_sync_cluster.sh")
@@ -2965,10 +3054,10 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return subprocess.call(cmd, env={**os.environ, "PHONECLUSTER_MODULE_ROOT": str(REPO_ROOT)})
 
 
-_TLS_MODE_LABELS = TRANSPORT_MODE_LABELS
 _TLS_RELOAD_HINT = "If the dashboard is running, click 'Reload Config from Disk' (or restart it) to apply."
 
 
+@_needs("workertls")
 def _tls_show(args: argparse.Namespace) -> int:
     tls_dir = getattr(args, "tls_dir", "") or None
     try:
@@ -2992,6 +3081,7 @@ def _tls_show(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("workertls")
 def _tls_status(cfg: Any, args: argparse.Namespace) -> int:
     do_probe = bool(getattr(args, "probe", False))
     timeout = float(getattr(args, "timeout", 3.0))
@@ -3062,6 +3152,7 @@ def _tls_status(cfg: Any, args: argparse.Namespace) -> int:
     return 1 if mismatch else 0
 
 
+@_needs("workertls")
 def _tls_pin(cfg: Any, cfg_path: Path, args: argparse.Namespace) -> int:
     node = cfg.get_node(args.node_id)
     if args.local:
@@ -3113,6 +3204,7 @@ def _tls_pin(cfg: Any, cfg_path: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("workertls")
 def _cmd_tls(args: argparse.Namespace) -> int:
     action = getattr(args, "tls_action", None) or "status"
     if action == "show":
@@ -3183,6 +3275,7 @@ def _cmd_tls(args: argparse.Namespace) -> int:
         cfg.network.require_worker_tls = want
         save_config(cfg, cfg_path)
         if getattr(args, "apply", False):
+            _load_modules("master")
             ctrl = MasterController(cfg)
             res = ctrl.push_config_to_all()
             print(
@@ -3198,6 +3291,7 @@ def _cmd_tls(args: argparse.Namespace) -> int:
     if action == "rotate":
         from .tls_rotate import rotate_worker_tls
 
+        _load_modules("master")
         ctrl = MasterController(cfg)
         node_arg = str(getattr(args, "node", "") or "").strip() or None
         rot_all = bool(getattr(args, "all", False))
@@ -3262,6 +3356,7 @@ def _cmd_tls(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("master")
 def _cmd_pools(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -3289,6 +3384,7 @@ def _cmd_pools(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("appsecrets", "master")
 def _cmd_services(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -3329,6 +3425,7 @@ def _cmd_services(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_pipeline(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -3368,6 +3465,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+@_needs("updater")
 def _cmd_update(args: argparse.Namespace) -> int:
     if not (REPO_ROOT / ".git").exists() or not (REPO_ROOT / "install.sh").is_file():
         print("Use the package manager that installed PhoneCluster to update it, then run pc sync.", file=sys.stderr)
@@ -3503,6 +3601,7 @@ def _apps_browse(args: argparse.Namespace, action: str) -> int:
     return 0
 
 
+@_needs("master")
 def _apps_info(
     ctrl: MasterController | None,
     name: str,
@@ -3616,6 +3715,8 @@ def _cmd_apps(args: argparse.Namespace) -> int:
 
     if action in {"overview", "list", "search", "categories", "tags"}:
         return _apps_browse(args, action)
+
+    _load_modules("allowfrom", "apps", "ingress", "master")
 
     if action == "import":
         from .apps import AppCatalog
@@ -4108,6 +4209,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("master")
 def _cmd_auto_update(args: argparse.Namespace) -> int:
     from .autoupdate import AutoUpdateEngine
 
@@ -4382,6 +4484,7 @@ def _cmd_auto_update(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("allowfrom", "ingress", "master")
 def _cmd_expose(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
@@ -4447,6 +4550,7 @@ def _cmd_expose(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("ingress", "master")
 def _cmd_unexpose(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
@@ -4467,6 +4571,7 @@ def _cmd_unexpose(args: argparse.Namespace) -> int:
     return 1
 
 
+@_needs("allowfrom", "discovery", "ingress", "master")
 def _cmd_ingress(args: argparse.Namespace) -> int:
     action = str(getattr(args, "ingress_action", None) or getattr(args, "action", None) or "list").lower()
     if action == "tls":
@@ -4690,6 +4795,7 @@ def _cmd_storage_audit(args: argparse.Namespace) -> int:
     return 0 if rep.get("status") != "fail" else 1
 
 
+@_needs("discovery", "master")
 def _cmd_thermal(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
@@ -4829,6 +4935,7 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("master")
 def _cmd_alerts(args: argparse.Namespace) -> int:
     from .alerts import redact_alerts_config, validate_alert_url
     from .config import VALID_ALERT_SEVERITIES
@@ -4981,6 +5088,7 @@ def _cmd_alerts(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("ingress", "master")
 def _cmd_node(args: argparse.Namespace) -> int:
     from .battery_guard import cordon_node, drain_node, uncordon_node
 
@@ -5296,6 +5404,7 @@ def _cmd_onboard(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+@_needs("ingress", "master")
 def _cmd_stack(args: argparse.Namespace) -> int:
     from .stack_sync import apply_cluster_stack, export_cluster_stack, plan_cluster_stack, write_stack_file
 
@@ -5441,6 +5550,7 @@ def _cmd_net_config(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_logs(args: argparse.Namespace) -> int:
     from .log_stream import ClusterLogStream, format_log_line
 
@@ -5484,6 +5594,7 @@ def _cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_power(args: argparse.Namespace) -> int:
     from .power import DEFAULT_KWH_RATE, estimate_cluster_power
 
@@ -5524,6 +5635,7 @@ def _cmd_power(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_bench(args: argparse.Namespace) -> int:
     from .bench import (
         format_bench_markdown,
@@ -5614,6 +5726,7 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("master")
 def _cmd_ups(args: argparse.Namespace) -> int:
     from .ups_guard import UpsGuardConfig
 
@@ -5644,6 +5757,7 @@ def _cmd_ups(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_charge_loop(args: argparse.Namespace) -> int:
     from .charge_loop import ChargeLoopConfig
 
@@ -5685,6 +5799,7 @@ def _cmd_charge_loop(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_wan_failover(args: argparse.Namespace) -> int:
     from .wan_failover import WanFailoverConfig, generate_wan_failover_setup_script
 
@@ -5729,6 +5844,7 @@ def _cmd_wan_failover(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_sensors(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
@@ -5759,6 +5875,7 @@ def _cmd_sensors(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_secrets(args: argparse.Namespace) -> int:
     import getpass
     from .secrets_store import EncryptedSecretsStore
@@ -5827,6 +5944,7 @@ def _cmd_secrets(args: argparse.Namespace) -> int:
     return 2
 
 
+@_needs("master")
 def _cmd_cron(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
@@ -5870,6 +5988,7 @@ def _cmd_cron(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
 def _cmd_master(args: argparse.Namespace) -> int:
     from .master_standby import StandbyConfig, init_standby_key, load_standby_key, promote_standby, standby_status, sync_to_standby
 
@@ -7234,6 +7353,7 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway", "ingress"})
     if not subcmd:
         if sys.stdin.isatty():
+            _load_modules("wizard")
             return run_interactive_menu(args.config)
         parser.print_help()
         return 0
