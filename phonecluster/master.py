@@ -50,6 +50,7 @@ from .config import (
 from .discovery import detect_local_ip
 from .gateway import _rndis_master_host_for_node, build_worker_proxy_env
 from .routing import (
+    WorkloadRoute,
     build_cluster_dns_hosts,
     build_cross_tier_env,
     build_service_registry,
@@ -177,6 +178,17 @@ class JobSpec:
             return self.command
         args_s = " ".join(self.args)
         return f"{self.script_name or 'script'} {args_s}".strip()
+
+
+@dataclass
+class _PendingRun:
+    """Consecutive jobs with the same placement rules. Each retry gets its own run."""
+
+    route: WorkloadRoute | None
+    jobs: collections.deque[tuple[int, JobSpec]] = field(default_factory=collections.deque)
+    attempt: int = 0
+    failed_nodes: set[str] = field(default_factory=set)
+    reason: str = ""
 
 
 @dataclass
@@ -921,7 +933,6 @@ class MasterController:
 
         total_jobs = len(jobs)
         outcomes_by_slot: dict[int, JobOutcome] = {}
-        last_reason_by_slot: dict[int, str] = {}
         unconfirmed_by_slot: dict[int, list[str]] = collections.defaultdict(list)
         completed_count = 0
 
@@ -952,7 +963,27 @@ class MasterController:
                     _record_immediate_fail(slot_idx, job, "none", msg, msg)
                 return [outcomes_by_slot[i] for i in range(total_jobs)]
 
-        pending: collections.deque[tuple[int, JobSpec, int, set[str]]] = collections.deque()
+        pending: collections.deque[_PendingRun] = collections.deque()
+        unclassified: collections.deque[tuple[int, JobSpec]] = collections.deque()
+
+        def _route(spec: JobSpec) -> WorkloadRoute | None:
+            if target == "auto":
+                return classify_workload(spec.command, spec.script_content, hint=workload_hint)
+            return None
+
+        def _route_key(route: WorkloadRoute | None) -> tuple[Any, ...] | None:
+            if route is None:
+                return None
+            return (
+                route.category,
+                tuple(route.preferred_tiers),
+                route.preferred_pool,
+                route.strict,
+                route.required_tool,
+                route.preferred_service,
+                route.reason,
+            )
+
         if target not in {"auto", "best", "all"} and not target.startswith(("tier:", "pool:")):
             with self.config_lock:
                 known_ids = {n.id for n in self.config.nodes}
@@ -981,18 +1012,18 @@ class MasterController:
                         f"Blocked: node '{target}' is quarantined",
                     )
                 else:
-                    pending.append((slot_idx, job, 0, set()))
-            if not pending:
+                    unclassified.append((slot_idx, job))
+            if not unclassified:
                 return [outcomes_by_slot[i] for i in range(total_jobs)]
         else:
             for slot_idx, job in enumerate(jobs):
-                pending.append((slot_idx, job, 0, set()))
+                unclassified.append((slot_idx, job))
 
         in_flight_per_node: dict[str, int] = collections.defaultdict(int)
         external_active: dict[str, int] = collections.defaultdict(int)
         running_futures: dict[
             concurrent.futures.Future[tuple[str, dict[str, Any]]],
-            tuple[int, JobSpec, NodeSnapshot, int, set[str], str],
+            tuple[int, JobSpec, WorkloadRoute | None, NodeSnapshot, int, set[str], str],
         ] = {}
 
         snapshots: list[NodeSnapshot] = []
@@ -1038,7 +1069,7 @@ class MasterController:
         )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            while pending or running_futures:
+            while pending or unclassified or running_futures:
                 now = time.monotonic()
                 if now - last_poll >= health_refresh_sec:
                     _refresh_health()
@@ -1046,19 +1077,67 @@ class MasterController:
                 dispatched_any = False
                 quarantined = self._unschedulable_ids()
                 # Dispatch as many pending jobs as there are free compatible healthy slots
-                deferred: list[tuple[int, JobSpec, int, set[str]]] = []
-                while pending:
-                    slot_idx, spec, attempt, failed_nodes = pending.popleft()
-                    route = (
-                        classify_workload(spec.command, spec.script_content, hint=workload_hint)
-                        if target == "auto"
-                        else None
-                    )
-                    busy_ids = {
-                        s.node.id
-                        for s in snapshots
-                        if (external_active[s.node.id] + in_flight_per_node[s.node.id]) >= s.max_concurrency
-                    }
+                deferred: list[_PendingRun] = []
+                blocked_in_pass: dict[tuple[Any, ...], str] = {}
+                busy_ids = {
+                    s.node.id
+                    for s in snapshots
+                    if (external_active[s.node.id] + in_flight_per_node[s.node.id]) >= s.max_concurrency
+                }
+
+                def _defer_run(run_to_defer: _PendingRun) -> None:
+                    if (
+                        deferred
+                        and run_to_defer.attempt == 0
+                        and not run_to_defer.failed_nodes
+                        and deferred[-1].attempt == 0
+                        and not deferred[-1].failed_nodes
+                        and deferred[-1].route == run_to_defer.route
+                        and deferred[-1].jobs[0][1].force == run_to_defer.jobs[0][1].force
+                    ):
+                        deferred[-1].jobs.extend(run_to_defer.jobs)
+                        deferred[-1].reason = run_to_defer.reason
+                    else:
+                        deferred.append(run_to_defer)
+
+                while pending or unclassified:
+                    if running_futures and all(not s.online or s.node.id in busy_ids for s in snapshots):
+                        break
+                    from_pending = bool(pending)
+                    if from_pending:
+                        run = pending[0]
+                        slot_idx, spec = run.jobs[0]
+                        route, attempt, failed_nodes = run.route, run.attempt, run.failed_nodes
+                    else:
+                        slot_idx, spec = unclassified.popleft()
+                        route = _route(spec)
+                        attempt = 0
+                        failed_nodes = set()
+                        run = None
+
+                    defer_key = (_route_key(route), spec.force, frozenset(failed_nodes))
+                    if defer_key in blocked_in_pass:
+                        reason = blocked_in_pass[defer_key]
+                        if from_pending:
+                            assert run is not None
+                            run.reason = reason
+                            _defer_run(pending.popleft())
+                        else:
+                            if (
+                                deferred
+                                and deferred[-1].attempt == 0
+                                and not deferred[-1].failed_nodes
+                                and deferred[-1].route == route
+                                and deferred[-1].jobs[0][1].force == spec.force
+                            ):
+                                deferred[-1].jobs.append((slot_idx, spec))
+                                deferred[-1].reason = reason
+                            else:
+                                new_run = _PendingRun(route, reason=reason)
+                                new_run.jobs.append((slot_idx, spec))
+                                deferred.append(new_run)
+                        continue
+
                     if failed_nodes:
                         eligible, reason = select_snapshots_for_target(
                             snapshots,
@@ -1086,11 +1165,34 @@ class MasterController:
                             busy_node_ids=busy_ids,
                             excluded_node_ids=quarantined,
                         )
-                    last_reason_by_slot[slot_idx] = reason
                     if not eligible:
-                        # Continue inspecting remaining jobs so busy Tier X does not block Tier Y
-                        deferred.append((slot_idx, spec, attempt, failed_nodes))
+                        # Free capacity can only decrease in this pass. Cache this blocked
+                        # placement key and skip equivalent runs while checking other tiers.
+                        blocked_in_pass[defer_key] = reason
+                        if from_pending:
+                            assert run is not None
+                            run.reason = reason
+                            _defer_run(pending.popleft())
+                        else:
+                            if (
+                                deferred
+                                and deferred[-1].attempt == 0
+                                and not deferred[-1].failed_nodes
+                                and deferred[-1].route == route
+                                and deferred[-1].jobs[0][1].force == spec.force
+                            ):
+                                deferred[-1].jobs.append((slot_idx, spec))
+                                deferred[-1].reason = reason
+                            else:
+                                new_run = _PendingRun(route, reason=reason)
+                                new_run.jobs.append((slot_idx, spec))
+                                deferred.append(new_run)
                         continue
+                    if from_pending:
+                        assert run is not None
+                        run.jobs.popleft()
+                        if not run.jobs:
+                            pending.popleft()
 
                     # Prefer nodes that didn't just reject this job if alternatives exist
                     preferred = [s for s in eligible if s.node.id not in failed_nodes]
@@ -1104,10 +1206,13 @@ class MasterController:
                         reverse=True,
                     )
                     chosen_snap = pool_candidates[0]
-                    in_flight_per_node[chosen_snap.node.id] += 1
+                    chosen_id = chosen_snap.node.id
+                    in_flight_per_node[chosen_id] += 1
+                    if external_active[chosen_id] + in_flight_per_node[chosen_id] >= chosen_snap.max_concurrency:
+                        busy_ids.add(chosen_id)
                     enriched = self._with_node_env(spec, chosen_snap.node, cross_envs[chosen_snap.node.id])
                     fut = pool.submit(self.exec_on_node, chosen_snap.node, enriched)
-                    running_futures[fut] = (slot_idx, spec, chosen_snap, attempt + 1, failed_nodes, reason)
+                    running_futures[fut] = (slot_idx, spec, route, chosen_snap, attempt + 1, failed_nodes, reason)
                     dispatched_any = True
                     no_ready_since = None
 
@@ -1126,7 +1231,7 @@ class MasterController:
                     )
                     needs_refresh = False
                     for fut in done:
-                        slot_idx, spec, snap, attempt, failed_nodes, reason = running_futures.pop(fut)
+                        slot_idx, spec, route, snap, attempt, failed_nodes, reason = running_futures.pop(fut)
                         in_flight_per_node[snap.node.id] = max(
                             0, in_flight_per_node[snap.node.id] - 1
                         )
@@ -1135,8 +1240,10 @@ class MasterController:
                         if kind == "unknown" and snap.node.id not in unconfirmed_by_slot[slot_idx]:
                             unconfirmed_by_slot[slot_idx].append(snap.node.id)
                         if attempt <= retries and (kind == "retryable" or (kind == "unknown" and retry_unknown)):
-                            failed_nodes.add(snap.node.id)
-                            pending.appendleft((slot_idx, spec, attempt, failed_nodes))
+                            # Keep failed-node history private to this slot.
+                            retry = _PendingRun(route, attempt=attempt, failed_nodes=failed_nodes | {snap.node.id})
+                            retry.jobs.append((slot_idx, spec))
+                            pending.appendleft(retry)
                             needs_refresh = True
                             continue
 
@@ -1159,7 +1266,7 @@ class MasterController:
                     if needs_refresh:
                         # Refresh health once per completed batch since a node throttled or dropped
                         _refresh_health()
-                elif pending and not dispatched_any:
+                elif (pending or unclassified) and not dispatched_any:
                     # No jobs running and no compatible node currently ready (all hot/offline)
                     if no_ready_since is None:
                         no_ready_since = time.monotonic()
@@ -1167,8 +1274,11 @@ class MasterController:
                     if elapsed_wait >= wait_for_ready_sec:
                         # Fail remaining jobs clearly instead of hanging forever
                         while pending:
-                            slot_idx, spec, attempt, _ = pending.popleft()
-                            why = last_reason_by_slot.get(slot_idx, "")
+                            run = pending[0]
+                            slot_idx, spec = run.jobs.popleft()
+                            why, attempt = run.reason, run.attempt
+                            if not run.jobs:
+                                pending.popleft()
                             err_text = (
                                 f"{why} (waited {wait_for_ready_sec:.0f}s)"
                                 if why
