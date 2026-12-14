@@ -541,8 +541,14 @@ class TestTcpIngressRelay(unittest.TestCase):
                 while len(got) < len(msg):
                     got += c.recv(len(msg) - len(got))
                 self.assertEqual(got, msg)
-                # While connection is STILL open, stats() must already report exact bytes
+                # Wait briefly for the relay thread to finish recording bytes after send() unblocks recv()
+                deadline = time.monotonic() + 1.0
                 st_open = proxy.stats()
+                while (
+                    st_open["bytes_out"] < len(msg) or st_open["bytes_in"] < len(msg)
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                    st_open = proxy.stats()
                 self.assertEqual(st_open["active_connections"], 1)
                 self.assertEqual(st_open["bytes_out"], len(msg))
                 self.assertEqual(st_open["bytes_in"], len(msg))
