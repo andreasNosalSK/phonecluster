@@ -1011,6 +1011,7 @@ class ServiceSupervisor:
         cmd_runner: CommandRunner | None = None,
         chroot_path: str = "",
         thermal_poll_sec: float = 5.0,
+        status_refresh_sec: float = 5.0,
         load_persisted: bool = True,
     ) -> None:
         self.worker_state = worker_state
@@ -1026,11 +1027,20 @@ class ServiceSupervisor:
         self._cmd_runner = cmd_runner or subprocess.run
         self._default_chroot_path = validate_chroot_path(chroot_path) if chroot_path else ""
         self._thermal_poll_sec = max(0.5, float(thermal_poll_sec))
+        self._status_refresh_sec = max(0.5, float(status_refresh_sec))
 
         self._lock = threading.RLock()
         self._thermal_lock = threading.Lock()
         self._op_locks: dict[str, threading.Lock] = {}
         self._services: dict[str, ManagedService] = {}
+        self._service_generations: dict[str, int] = {}
+        self._last_inspect_ok: dict[str, bool] = {}
+        self._snapshot_generation: int = 0
+        self._status_refreshed_mono: float = 0.0
+        self._refresh_lock = threading.Lock()
+        self._refresh_inflight: threading.Event | None = None
+        self._refresh_wake = threading.Event()
+        self._refresh_thread: threading.Thread | None = None
         self._stop_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
@@ -1044,6 +1054,15 @@ class ServiceSupervisor:
         if load_persisted:
             self._load_persisted_thermal()
             self._load_persisted_services()
+
+    def _mark_service_mutated_locked(self, name: str | None = None) -> None:
+        """Bump deployment/snapshot generation on mutation and wake background status refresh."""
+        if name is not None:
+            self._service_generations[name] = self._service_generations.get(name, 0) + 1
+            self._last_inspect_ok.pop(name, None)
+        self._snapshot_generation += 1
+        self._status_refreshed_mono = 0.0
+        self._refresh_wake.set()
 
     def _service_op_lock(self, name: str) -> threading.Lock:
         with self._lock:
@@ -1228,13 +1247,20 @@ class ServiceSupervisor:
     # Lifecycle & Background Thermal Auto-Pause Monitor
     # ------------------------------------------------------------------
     def start(self) -> None:
-        """Start background thermal monitor and auto-start persisted `autostart=True` services."""
+        """Start background thermal monitor, status refresher, and persisted `autostart=True` services."""
         with self._lock:
+            self._monitor_stop.clear()
             if self._monitor_thread is None or not self._monitor_thread.is_alive():
-                self._monitor_stop.clear()
                 t = threading.Thread(target=self._monitor_loop, name="service-supervisor-monitor", daemon=True)
                 t.start()
                 self._monitor_thread = t
+            if self._refresh_thread is None or not self._refresh_thread.is_alive():
+                self._refresh_wake.clear()
+                rt = threading.Thread(
+                    target=self._status_refresh_loop, name="service-supervisor-refresh", daemon=True
+                )
+                rt.start()
+                self._refresh_thread = rt
             to_start = [
                 s.name for s in self._services.values()
                 if s.autostart and not s.bootstrap_pending and s.desired_state == "running" and s.status != "running"
@@ -1244,21 +1270,41 @@ class ServiceSupervisor:
                 self._start_service_internal(name)
             except Exception as exc:
                 LOG.warning("Autostart failed for service '%s': %s", name, exc)
+        self._refresh_wake.set()
 
     def stop(self) -> None:
-        """Stop monitor thread and gracefully stop locally supervised process threads (Docker containers keep running).
+        """Stop monitor/refresh threads and locally supervised process threads (Docker containers keep running).
 
         allow_from guards stop with the worker. Their containers keep running but stay reachable
         only on 127.0.0.1 until the next start recreates the container and its guard.
         """
         self._monitor_stop.set()
+        self._refresh_wake.set()
         with self._lock:
             names = [s.name for s in self._services.values() if s.adapter != "tier3_docker"]
             guarded = list(self._guards.keys())
+            rt = self._refresh_thread
         for name in names:
             self._stop_local_supervisor_thread(name)
         for name in guarded:
             self._stop_port_guards(name)
+        if rt is not None and rt.is_alive() and rt is not threading.current_thread():
+            rt.join(timeout=1.0)
+
+    def _status_refresh_loop(self) -> None:
+        """Periodically refresh container statuses off the `GET /health` request path."""
+        while not self._monitor_stop.is_set():
+            self._refresh_wake.clear()
+            try:
+                self.refresh_docker_statuses(force=False, max_age_sec=self._status_refresh_sec * 0.5)
+            except Exception as exc:
+                LOG.warning("Supervisor status refresh error: %s", exc)
+            deadline = time.monotonic() + self._status_refresh_sec
+            while not self._monitor_stop.is_set() and not self._refresh_wake.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._refresh_wake.wait(min(0.25, rem))
 
     def _monitor_loop(self) -> None:
         while not self._monitor_stop.is_set():
@@ -1333,6 +1379,7 @@ class ServiceSupervisor:
                     svc.status = "thermal_paused"
                     svc.desired_state = "thermal_paused"
                     svc.last_error = f"auto-paused at {temp_c:.1f}C (limit {limit_c:.1f}C)"
+                    self._mark_service_mutated_locked(name)
                     self._save_services_locked()
                     return True
             return False
@@ -1346,8 +1393,11 @@ class ServiceSupervisor:
                 LOG.info("Thermal auto-resume '%s' at %.1fC (<= %.1fC)", name, temp_c, resume_c)
                 svc.desired_state = "running"
                 svc.last_error = ""
+                self._mark_service_mutated_locked(name)
                 self._save_services_locked()
             ok, _err = self._start_service_internal(name)
+            with self._lock:
+                self._mark_service_mutated_locked(name)
             return ok
 
     # ------------------------------------------------------------------
@@ -1361,23 +1411,131 @@ class ServiceSupervisor:
                 if s.status in {"running", "restarting", "thermal_paused"}
             )
 
-    def list_services(self) -> list[dict[str, Any]]:
+    def health_snapshot(self, summary_limit: int = 32) -> dict[str, Any]:
+        """Return a consistent, bounded in-memory service snapshot for `GET /health`.
+
+        Performs zero container-engine inspections and never exposes secret values.
+        Counts, reserved RAM, and secret-hydration checks cover the full service inventory
+        even beyond `summary_limit`. Services whose latest container inspection failed are
+        excluded from secret hydration so an unavailable engine never forces redeployment.
+        """
+        now_wall = time.time()
+        now_mono = time.monotonic()
         with self._lock:
-            names = list(self._services.keys())
-        out: list[dict[str, Any]] = []
-        for name in names:
-            with self._lock:
-                svc = self._services.get(name)
-                if svc is None:
+            ram_reserved = 0
+            summaries: list[dict[str, Any]] = []
+            hydration_rows: list[dict[str, Any]] = []
+            has_docker = False
+            for svc in self._services.values():
+                if svc.status in {"running", "restarting", "thermal_paused"}:
+                    ram_reserved += int(svc.ram_mb_reserved or 0)
+                if svc.adapter == "tier3_docker" and not svc.bootstrap_pending:
+                    has_docker = True
+                summaries.append(
+                    {
+                        "name": svc.name,
+                        "status": svc.status,
+                        "adapter": svc.adapter,
+                        "restarts": int(svc.restarts),
+                        "uptime_sec": max(0, int(now_wall - svc.started_at))
+                        if (svc.status == "running" and svc.started_at > 0)
+                        else 0,
+                        "ram_mb_reserved": int(svc.ram_mb_reserved or 0),
+                    }
+                )
+                # Failed container inspection must not imply a stopped container or force secret redeploy.
+                if svc.adapter == "tier3_docker" and self._last_inspect_ok.get(svc.name) is False:
                     continue
-                is_docker = svc.adapter == "tier3_docker" and not svc.bootstrap_pending
-            if is_docker:
-                self._refresh_docker_status(name)
+                hydration_rows.append(svc.to_status_dict())
+            count = len(self._services)
+            refreshed_mono = self._status_refreshed_mono
+            gen = self._snapshot_generation
+
+        summaries.sort(key=lambda s: s["name"])
+        from .secrets_store import collect_worker_needs_secret_hydration
+
+        needs_hydration = collect_worker_needs_secret_hydration(hydration_rows)
+        age_sec: float | None = None
+        if refreshed_mono > 0.0:
+            age_sec = round(max(0.0, now_mono - refreshed_mono), 3)
+        elif not has_docker:
+            age_sec = 0.0
+        return {
+            "ram_reserved_mb": ram_reserved,
+            "managed_services_count": count,
+            "managed_services": summaries[: max(0, int(summary_limit))],
+            "needs_secret_hydration": needs_hydration,
+            "service_snapshot_age_sec": age_sec,
+            "service_snapshot_generation": gen,
+        }
+
+    def refresh_docker_statuses(
+        self,
+        *,
+        force: bool = False,
+        max_age_sec: float = 0.0,
+        per_service_timeout_sec: float = 5.0,
+        total_budget_sec: float = 15.0,
+    ) -> dict[str, Any]:
+        """Coalesced, bounded container-status refresh across all `tier3_docker` services.
+
+        Never holds `self._lock` across external container engine commands.
+        """
+        wait_evt: threading.Event | None = None
+        own_evt: threading.Event | None = None
+        with self._refresh_lock:
+            now_m = time.monotonic()
+            if (
+                not force
+                and max_age_sec > 0.0
+                and self._status_refreshed_mono > 0.0
+                and (now_m - self._status_refreshed_mono) < max_age_sec
+            ):
+                return {"refreshed": 0, "coalesced": False, "skipped_fresh": True}
+            if self._refresh_inflight is not None:
+                wait_evt = self._refresh_inflight
+            else:
+                own_evt = threading.Event()
+                self._refresh_inflight = own_evt
+
+        if wait_evt is not None:
+            wait_evt.wait(timeout=max(0.1, float(total_budget_sec)))
+            return {"refreshed": 0, "coalesced": True, "skipped_fresh": False}
+
+        assert own_evt is not None
+        inspected = 0
+        succeeded = 0
+        try:
             with self._lock:
-                svc = self._services.get(name)
-                if svc is not None:
-                    out.append(self._status_with_guards(svc))
-        return out
+                docker_names = [
+                    name
+                    for name, svc in self._services.items()
+                    if svc.adapter == "tier3_docker" and not svc.bootstrap_pending
+                ]
+            deadline = time.monotonic() + max(0.5, float(total_budget_sec))
+            for name in docker_names:
+                if self._monitor_stop.is_set() and not force:
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                inspected += 1
+                if self._refresh_docker_status(name, timeout_sec=min(float(per_service_timeout_sec), rem)):
+                    succeeded += 1
+            with self._lock:
+                self._status_refreshed_mono = time.monotonic()
+            return {"refreshed": inspected, "succeeded": succeeded, "coalesced": False, "skipped_fresh": False}
+        finally:
+            with self._refresh_lock:
+                if self._refresh_inflight is own_evt:
+                    self._refresh_inflight = None
+            own_evt.set()
+
+    def list_services(self, *, refresh: bool = True) -> list[dict[str, Any]]:
+        if refresh:
+            self.refresh_docker_statuses(force=True)
+        with self._lock:
+            return [self._status_with_guards(svc) for svc in self._services.values()]
 
     def _status_with_guards(self, svc: ManagedService) -> dict[str, Any]:
         """`svc.to_status_dict()` plus the live state of its allow_from guards; caller holds `_lock`."""
@@ -1538,10 +1696,12 @@ class ServiceSupervisor:
 
             with self._lock:
                 self._services[name] = svc
+                self._mark_service_mutated_locked(name)
                 try:
                     self._save_services_locked(strict=create_only)
                 except OSError as exc:
                     self._services.pop(name, None)
+                    self._mark_service_mutated_locked(name)
                     return 507, {"error": f"Could not save destination registration: {exc}"}
                 if create_only:
                     return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": svc.to_status_dict()}
@@ -1552,6 +1712,7 @@ class ServiceSupervisor:
                 if cur_svc is None:
                     return 409, {"error": f"Service '{name}' was removed concurrently during deploy"}
                 cur_svc.manifest.pop("_install_script_content", None)
+                self._mark_service_mutated_locked(name)
                 rec = self._status_with_guards(cur_svc)
             if not ok:
                 return 500, {"error": err or "service deploy failed", "service": rec}
@@ -1585,6 +1746,7 @@ class ServiceSupervisor:
                 with self._lock:
                     svc.desired_state = "stopped"
                     svc.status = "stopped"
+                    self._mark_service_mutated_locked(clean_name)
                     self._save_services_locked()
                     return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
 
@@ -1603,6 +1765,7 @@ class ServiceSupervisor:
                         svc.desired_state = "stopped"
                         return 507, {"error": f"Could not checkpoint first start: {exc}. Retry start on this worker"}
                     svc.manifest.pop("_install_script_content", None)
+                    self._mark_service_mutated_locked(clean_name)
                     # With the guard state, so the Master can confirm allow_from on a moved app.
                     return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
 
@@ -1610,9 +1773,11 @@ class ServiceSupervisor:
                 with self._lock:
                     svc.desired_state = "running"
                     svc.last_error = ""
+                    self._mark_service_mutated_locked(clean_name)
                     self._save_services_locked()
                 ok, err = self._start_service_internal(clean_name, bootstrap=False)
                 with self._lock:
+                    self._mark_service_mutated_locked(clean_name)
                     rec = self._status_with_guards(svc)
                 return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
 
@@ -1632,9 +1797,11 @@ class ServiceSupervisor:
                         svc._runtime_secret_env = dict(recreate_secret_env)
                     svc.desired_state = "running"
                     svc.last_error = ""
+                    self._mark_service_mutated_locked(clean_name)
                     self._save_services_locked()
                 ok, err = self._start_service_internal(clean_name, bootstrap=False)
                 with self._lock:
+                    self._mark_service_mutated_locked(clean_name)
                     rec = self._status_with_guards(svc)
                 return (200, {"ok": True, "action": action, "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
 
@@ -1683,11 +1850,13 @@ class ServiceSupervisor:
                     return 500, {"error": f"Data cleanup incomplete for {clean_name}. Check the worker and retry: {exc}"}
             with self._lock:
                 self._services.pop(clean_name, None)
+                self._mark_service_mutated_locked(clean_name)
                 try:
                     self._save_services_locked(strict=True)
                 except OSError as exc:
                     svc.status = "stopped"
                     self._services[clean_name] = svc
+                    self._mark_service_mutated_locked(clean_name)
                     return 507, {"error": f"Could not clear the registration for {clean_name}. Check storage and retry: {exc}"}
             return 200, {"ok": True, "action": "remove", "name": clean_name, "data_purged": data_purged}
 
@@ -1722,11 +1891,13 @@ class ServiceSupervisor:
                 self._stop_service_internal(clean_name)
                 ok, err = self._start_service_internal(clean_name, bootstrap=False)
                 with self._lock:
+                    self._mark_service_mutated_locked(clean_name)
                     rec = self._status_with_guards(svc)
                 if not ok:
                     return 500, {"ok": False, "error": err, "service": rec}
                 return 200, {"ok": True, "hydrated": True, "recreated": True, "service": rec}
             with self._lock:
+                self._mark_service_mutated_locked(clean_name)
                 rec = self._status_with_guards(svc)
             return 200, {"ok": True, "hydrated": True, "recreated": False, "service": rec}
 
@@ -2373,10 +2544,28 @@ class ServiceSupervisor:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _refresh_docker_status(self, name: str) -> None:
+    def _refresh_docker_status(self, name: str, *, timeout_sec: float = 5.0) -> bool:
+        with self._lock:
+            svc_snap = self._services.get(name)
+            if svc_snap is None or svc_snap.adapter != "tier3_docker" or svc_snap.bootstrap_pending:
+                return False
+            captured_gen = self._service_generations.get(name, 0)
+            captured_dep_id = str(svc_snap.manifest.get("_deployment_id", ""))
+
+        def _mark_inspect_failed() -> None:
+            with self._lock:
+                cur = self._services.get(name)
+                if (
+                    cur is svc_snap
+                    and self._service_generations.get(name, 0) == captured_gen
+                    and str(cur.manifest.get("_deployment_id", "")) == captured_dep_id
+                ):
+                    self._last_inspect_ok[name] = False
+
         eng = self._container_engine()
         if eng is None:
-            return
+            _mark_inspect_failed()
+            return False
         cname = f"pc-app-{name}"
         try:
             res = self._cmd_runner(
@@ -2384,31 +2573,41 @@ class ServiceSupervisor:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=5.0,
+                timeout=max(0.5, float(timeout_sec)),
             )
             if res.returncode != 0:
-                return
+                _mark_inspect_failed()
+                return False
             parts = (res.stdout or "").strip().split("|")
             d_st = (parts[0] if parts else "").lower()
             r_cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
             cid = parts[2][:12] if len(parts) > 2 else ""
             with self._lock:
                 svc = self._services.get(name)
-                if svc is None:
-                    return
+                if (
+                    svc is not svc_snap
+                    or self._service_generations.get(name, 0) != captured_gen
+                    or str(svc.manifest.get("_deployment_id", "")) != captured_dep_id
+                ):
+                    # Service was removed, replaced, or mutated while inspect ran: discard stale sample.
+                    return False
+                self._last_inspect_ok[name] = True
                 if cid:
                     svc.pid_or_id = cid
                 svc.restarts = max(svc.restarts, r_cnt)
+                self._snapshot_generation += 1
                 if svc.status == "thermal_paused" and d_st in {"exited", "created", "paused"}:
-                    return
+                    return True
                 if d_st == "running":
                     svc.status = "running"
                 elif d_st == "restarting":
                     svc.status = "restarting"
                 elif d_st in {"exited", "dead"}:
                     svc.status = "stopped" if svc.desired_state == "stopped" else "failed"
+            return True
         except (OSError, subprocess.SubprocessError, ValueError):
-            return
+            _mark_inspect_failed()
+            return False
 
     # ------------------------------------------------------------------
     # Tier 2 Debian Chroot & Tier 1 Termux Supervised Daemon Loop
@@ -2991,6 +3190,7 @@ class ServiceSupervisor:
                                 ),
                                 secret_refs=parsed_refs,
                             )
+                            self._mark_service_mutated_locked(name)
                         except (ValueError, TypeError):
                             continue
         # Ensure any autostart + desired running service that isn't running yet gets started

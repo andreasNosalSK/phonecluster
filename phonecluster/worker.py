@@ -2481,9 +2481,10 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "resume_temp_c": self.server.state.safety.resume_temp_c,
                     "pause_running_at_c": self.server.state.safety.pause_running_at_c,
                 }
-            health["ram_reserved_mb"] = self.server.state.supervisor.total_reserved_ram_mb()
-            health["managed_services_count"] = self.server.state.supervisor.service_count()
-            health["managed_services"] = self.server.state.supervisor.service_summaries()
+            svc_snap = self.server.state.supervisor.health_snapshot()
+            health["ram_reserved_mb"] = svc_snap["ram_reserved_mb"]
+            health["managed_services_count"] = svc_snap["managed_services_count"]
+            health["managed_services"] = svc_snap["managed_services"]
             # The Master places deploys that need a capability (e.g. allow_from) only on workers listing it.
             health["service_features"] = list(SERVICE_FEATURES)
             health["code_version"] = self.server.state._code_version
@@ -2492,11 +2493,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             if isinstance(plat, dict):
                 health["platform"] = dict(plat)
                 health["arch_normalized"] = str(plat.get("arch") or "unknown")
-            from .secrets_store import collect_worker_needs_secret_hydration
-
-            health["needs_secret_hydration"] = collect_worker_needs_secret_hydration(
-                self.server.state.supervisor.list_services()
-            )
+            health["needs_secret_hydration"] = svc_snap["needs_secret_hydration"]
+            if svc_snap["service_snapshot_age_sec"] is not None:
+                health["service_snapshot_age_sec"] = svc_snap["service_snapshot_age_sec"]
             self._send_json(HTTPStatus.OK, health)
         elif path == "/jobs":
             self._send_json(HTTPStatus.OK, self.server.state.list_jobs())
