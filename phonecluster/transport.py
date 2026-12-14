@@ -116,7 +116,14 @@ class TransportManager:
         self._events: collections.deque[dict[str, Any]] = collections.deque(maxlen=_MAX_EVENT_HISTORY)
         self._last_probe_ts: float = 0.0
         self._prober_thread: TransportProbeThread | None = None
+        self._generation: int = 0
         self.sync_nodes()
+
+    @property
+    def generation(self) -> int:
+        """Monotonic counter incremented whenever any node's active plane or endpoint changes."""
+        with self._lock:
+            return self._generation
 
     def _get_config_snapshot(self) -> tuple[TransportConfig, list[NodeConfig]]:
         lock = getattr(self.controller, "config_lock", None)
@@ -160,6 +167,7 @@ class TransportManager:
                 state=init_state,
             )
             self._states[node.id] = st
+            self._generation += 1
             self._reconcile_node_locked(st, node, tcfg, reason="initial config", emit_event=False)
             return st
 
@@ -172,6 +180,7 @@ class TransportManager:
             st.wifi = self._build_plane_health(node, "wifi")
             changed = True
         if changed:
+            self._generation += 1
             if st.manual_override == "usb" and not st.usb.configured:
                 st.manual_override = ""
             elif st.manual_override == "wifi" and not st.wifi.configured:
@@ -192,6 +201,7 @@ class TransportManager:
             active_ids = {n.id for n in nodes}
             for stale_id in [nid for nid in self._states if nid not in active_ids]:
                 self._states.pop(stale_id, None)
+                self._generation += 1
             for node in nodes:
                 self._sync_single_node_locked(node, tcfg)
 
@@ -326,6 +336,9 @@ class TransportManager:
         st.data_plane = new_dat
         st.state = new_state
         st.failover_active = new_failover
+
+        if new_state != prev_state or new_ctl != prev_ctl or new_dat != prev_dat:
+            self._generation += 1
 
         if (new_state != prev_state or new_ctl != prev_ctl or new_dat != prev_dat) and emit_event:
             now = time.time()

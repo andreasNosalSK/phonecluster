@@ -683,18 +683,21 @@ class MasterController:
             snapshots = all_snapshots
         master_lan = self._resolve_master_lan_host_unlocked()
         with self.config_lock:
-            cross_envs = {
-                snap.node.id: build_cross_tier_env(
+            quarantined = set(self.config.gateway.quarantined_nodes)
+        snap_by_id = {s.node.id: s for s in snapshots}
+
+        def _job_for(node: NodeConfig) -> JobSpec:
+            # The environment is destination-specific and scans the entire fleet.
+            # Keep all discovery sources but prepare only actual destinations.
+            with self.config_lock:
+                cross_env = build_cross_tier_env(
                     all_snapshots,
                     self.config,
-                    for_node=snap.node,
+                    for_node=node,
                     master_lan_host=master_lan,
                     transport_manager=self.transport,
                 )
-                for snap in snapshots if snap.online
-            }
-            quarantined = set(self.config.gateway.quarantined_nodes)
-        snap_by_id = {s.node.id: s for s in snapshots}
+            return self._with_node_env(spec, node, cross_env, master_lan_host=master_lan)
 
         if target == "all":
             chosen = [
@@ -719,14 +722,11 @@ class MasterController:
                     )
                 ]
             outcomes: list[JobOutcome] = []
+            prepared = [(s, _job_for(s.node)) for s in chosen]
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(chosen))) as pool:
                 fut_map = {
-                    pool.submit(
-                        self.exec_on_node,
-                        s.node,
-                        self._with_node_env(spec, s.node, cross_envs[s.node.id]),
-                    ): s
-                    for s in chosen
+                    pool.submit(self.exec_on_node, s.node, enriched): s
+                    for s, enriched in prepared
                 }
                 for fut in concurrent.futures.as_completed(fut_map):
                     snap = fut_map[fut]
@@ -803,9 +803,7 @@ class MasterController:
             for cand in candidates:
                 attempts += 1
                 last_snap = cand
-                last_kind, last_data = self.exec_on_node(
-                    cand.node, self._with_node_env(spec, cand.node, cross_envs[cand.node.id])
-                )
+                last_kind, last_data = self.exec_on_node(cand.node, _job_for(cand.node))
                 if last_kind == "unknown":
                     unconfirmed_nodes.append(cand.node.id)
                     if not retry_unknown:
@@ -882,19 +880,7 @@ class MasterController:
         tier, pool_name = resolve_node_tier_and_pool(
             node, snap.health if snap and snap.online else None
         )
-        node_cross_env = cross_envs.get(node.id)
-        if node_cross_env is None:
-            with self.config_lock:
-                node_cross_env = build_cross_tier_env(
-                    all_snapshots,
-                    self.config,
-                    for_node=node,
-                    master_lan_host=master_lan,
-                    transport_manager=self.transport,
-                )
-        kind, data = self.exec_on_node(
-            node, self._with_node_env(spec, node, node_cross_env, master_lan_host=master_lan)
-        )
+        kind, data = self.exec_on_node(node, _job_for(node))
         return [
             self._to_outcome(
                 spec,
@@ -1026,12 +1012,29 @@ class MasterController:
             tuple[int, JobSpec, WorkloadRoute | None, NodeSnapshot, int, set[str], str],
         ] = {}
 
+        all_snaps: list[NodeSnapshot] = []
         snapshots: list[NodeSnapshot] = []
         cross_envs: dict[str, dict[str, str]] = {}
+        cross_env_epoch: tuple[Any, ...] = ()
+        m_lan = ""
         last_poll = 0.0
 
+        def _cross_env_token() -> tuple[Any, ...]:
+            with self.config_lock:
+                cfg = self.config
+                return (
+                    id(cfg),
+                    cfg.cluster_name,
+                    cfg.transport.mode,
+                    cfg.network.adguard_url,
+                    tuple(sorted(cfg.custom_services.items())),
+                    tuple(sorted(cfg.gateway.quarantined_nodes)),
+                    tuple((n.id, n.host, n.usb_host, n.wifi_host) for n in cfg.nodes),
+                    getattr(self.transport, "generation", None),
+                )
+
         def _refresh_health() -> None:
-            nonlocal snapshots, cross_envs, last_poll
+            nonlocal all_snaps, snapshots, cross_env_epoch, m_lan, last_poll
             all_snaps = self.poll_health()
             if tags:
                 want_tags = set(tags)
@@ -1039,21 +1042,32 @@ class MasterController:
             else:
                 snapshots = all_snaps
             m_lan = self._resolve_master_lan_host_unlocked()
-            with self.config_lock:
-                cross_envs = {
-                    snap.node.id: build_cross_tier_env(
-                        all_snaps,
-                        self.config,
-                        for_node=snap.node,
-                        master_lan_host=m_lan,
-                        transport_manager=self.transport,
-                    )
-                    for snap in snapshots if snap.online
-                }
+            cross_envs.clear()
+            cross_env_epoch = _cross_env_token()
             last_poll = time.monotonic()
             for s in snapshots:
                 # Account for jobs already running on this phone outside this map_jobs() batch
                 external_active[s.node.id] = max(0, s.active_jobs - in_flight_per_node[s.node.id])
+
+        def _map_job_for(spec: JobSpec, node: NodeConfig) -> JobSpec:
+            nonlocal cross_env_epoch, m_lan
+            token = _cross_env_token()
+            if token != cross_env_epoch:
+                cross_envs.clear()
+                m_lan = self._resolve_master_lan_host_unlocked()
+                cross_env_epoch = token
+            cached = cross_envs.get(node.id)
+            if cached is None:
+                with self.config_lock:
+                    cached = build_cross_tier_env(
+                        all_snaps,
+                        self.config,
+                        for_node=node,
+                        master_lan_host=m_lan,
+                        transport_manager=self.transport,
+                    )
+                cross_envs[node.id] = cached
+            return self._with_node_env(spec, node, cached, master_lan_host=m_lan)
 
         _refresh_health()
         no_ready_since: float | None = None
@@ -1210,7 +1224,7 @@ class MasterController:
                     in_flight_per_node[chosen_id] += 1
                     if external_active[chosen_id] + in_flight_per_node[chosen_id] >= chosen_snap.max_concurrency:
                         busy_ids.add(chosen_id)
-                    enriched = self._with_node_env(spec, chosen_snap.node, cross_envs[chosen_snap.node.id])
+                    enriched = _map_job_for(spec, chosen_snap.node)
                     fut = pool.submit(self.exec_on_node, chosen_snap.node, enriched)
                     running_futures[fut] = (slot_idx, spec, route, chosen_snap, attempt + 1, failed_nodes, reason)
                     dispatched_any = True
