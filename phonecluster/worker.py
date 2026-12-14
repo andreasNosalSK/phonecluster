@@ -1176,6 +1176,7 @@ def _run_process_bounded(
     timed_out = False
     returncode = -1
     lock = job.proc_lock if job is not None else threading.Lock()
+    eof_delay = 0.001
     try:
         while True:
             with lock:
@@ -1191,11 +1192,14 @@ def _run_process_bounded(
                 _terminate_process_group(proc, job=job)
                 returncode = -9
                 break
-            step = min(0.1, max(0.01, deadline - now))
+            step = min(0.1, deadline - now)
             if sel.get_map():
                 _drain_ready(step)
             else:
-                time.sleep(step)
+                # EOF can precede exit by a few milliseconds. Check promptly at
+                # first, then back off for processes that stay alive without pipes.
+                time.sleep(min(eof_delay, step))
+                eof_delay = min(0.1, eof_delay * 2)
 
         # Brief post-exit drain so trailing buffered output is captured without stalling on leaked grandchild FDs
         drain_end = time.monotonic() + 0.15
