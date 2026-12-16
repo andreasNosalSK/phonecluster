@@ -5934,7 +5934,8 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
         now = float(st["now"])
         if st.get("policy_error"):
             print(f"Backup settings problem: {st['policy_error']}", file=sys.stderr)
-        print(f"Scheduled backups: {'ON' if st['enabled'] else 'OFF (turn on with \"backups\": {\"enabled\": true} in cluster.json)'}")
+        off_hint = 'OFF (turn on with "backups": {"enabled": true} in cluster.json)'
+        print(f"Scheduled backups: {'ON' if st['enabled'] else off_hint}")
         if not st["apps"]:
             print("No deployed apps yet.")
             return 0
