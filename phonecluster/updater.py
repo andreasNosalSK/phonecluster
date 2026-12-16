@@ -15,7 +15,11 @@ same scenarios, so change their rules and messages together.
   An invalid signature is refused. One from an unknown key (such as GitHub's
   merge key) counts as unsigned, unless ``require_signed`` is set.
 * An unsigned target must fast-forward the current checkout, and the incoming
-  commits are printed first. ``require_signed`` refuses unsigned targets.
+  commits are printed first. ``require_signed`` refuses unsigned targets; it is also
+  on when the checkout's git config has ``phonecluster.requireSigned=true``
+  (``pc update require-signed on``).
+* :func:`release_status` says, without fetching, whether the checkout runs a verified
+  signed release or unsigned code (``pc update status``, ``pc doctor``).
 * The checkout ends on a detached HEAD at the verified commit.
 """
 
@@ -26,7 +30,7 @@ import re
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 REMOTE = "origin"
@@ -54,10 +58,28 @@ class Target:
     kind: str  # "tag", "commit" or "branch"
     commit: str  # full commit id
     explicit: bool  # named by the user rather than picked by default
+    verified: bool = False  # a trusted key verified its signature (set by update_checkout)
 
 
 def env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _TRUE_VALUES
+
+
+# Stored in the checkout's own .git/config by `pc update require-signed on`; install.sh reads it too.
+REQUIRE_SIGNED_CONFIG_KEY = "phonecluster.requireSigned"
+
+
+def config_requires_signed(repo: Path) -> bool:
+    """Whether this checkout was told to accept only verified signed releases."""
+    proc = _git(Path(repo), "config", "--bool", REQUIRE_SIGNED_CONFIG_KEY, check=False)
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
+def set_config_requires_signed(repo: Path, enabled: bool) -> None:
+    if enabled:
+        _git(Path(repo), "config", "--bool", REQUIRE_SIGNED_CONFIG_KEY, "true")
+    else:
+        _git(Path(repo), "config", "--unset-all", REQUIRE_SIGNED_CONFIG_KEY, check=False)
 
 
 def validate_ref(ref: str) -> str:
@@ -238,12 +260,14 @@ _BAD_SIGNATURE_MARKERS = ("BAD signature", "incorrect signature")
 def _untrusted_error(target: Target) -> UpdateError:
     return UpdateError(
         f"the signature on {target.name} could not be verified against a trusted key; refusing to switch.\n"
-        "  Import the maintainer's key (gpg --import KEYFILE with full/ultimate trust, or set"
-        " gpg.ssh.allowedSignersFile for SSH signatures) and retry."
+        "  Trust the maintainer's release key with `pc update trust-key <file|url>`"
+        " (see docs/release-keys/README.md) and retry."
     )
 
 
-def _verify_signature(repo: Path, target: Target, *, verify_commit_only: bool = False) -> bool:
+def _verify_signature(
+    repo: Path, target: Target, *, verify_commit_only: bool = False, quiet: bool = False
+) -> bool:
     """True when a trusted key verifies the signature, False when its key is unknown or untrusted.
 
     Raises :class:`UpdateError` for a signature that does not match the content or whose key was revoked.
@@ -253,7 +277,7 @@ def _verify_signature(repo: Path, target: Target, *, verify_commit_only: bool = 
         proc = _git(repo, "-c", "gpg.minTrustLevel=fully", "verify-commit", target.commit, check=False)
     else:
         proc = _git(repo, "-c", "gpg.minTrustLevel=fully", "tag", "-v", target.name, check=False)
-    if proc.stderr.strip():
+    if proc.stderr.strip() and not quiet:
         print(_indented(proc.stderr))
     if proc.returncode == 0:
         return True
@@ -307,6 +331,9 @@ def update_checkout(
     repo = Path(repo)
     if ref:
         validate_ref(ref)
+    if not require_signed and config_requires_signed(repo):
+        print(f"Signed releases are required on this phone ({REQUIRE_SIGNED_CONFIG_KEY}=true).")
+        require_signed = True
     print(f"Fetching PhoneCluster releases from {REMOTE}...")
     fetch(repo)
     head = _commit_of(repo, "HEAD")
@@ -349,7 +376,7 @@ def update_checkout(
             if _git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip():
                 raise UpdateError(f"{repo} has local changes to tracked files; commit or stash them first.")
             _git(repo, "checkout", "--quiet", "--detach", head)
-        return target
+        return replace(target, verified=signed)
     if _is_ancestor(repo, head, target.commit):
         _print_incoming(repo, head, target.commit)
     elif signed and target.explicit:
@@ -362,7 +389,7 @@ def update_checkout(
             " ahead of it; leaving it as is."
         )
         print(f"To switch to the release anyway, review it and run: git -C {quoted_repo} checkout --detach {target.name}")
-        return target
+        return replace(target, verified=signed)
     else:
         raise UpdateError(
             f"{target.name} ({target.commit[:12]}) is not a fast-forward of the current checkout"
@@ -376,7 +403,110 @@ def update_checkout(
         raise UpdateError(f"{repo} has local changes to tracked files; commit or stash them first.")
     if dry_run:
         print("Dry run: the checkout was not changed.")
-        return target
+        return replace(target, verified=signed)
     _git(repo, "checkout", "--quiet", "--detach", target.commit)
     print(f"PhoneCluster is now at {target.name} ({target.commit[:12]}).")
-    return target
+    return replace(target, verified=signed)
+
+
+# --- What is this checkout running? (pc update status, pc doctor, after pc update) ---------
+
+STATE_SIGNED = "signed-release"  # newest-style release tag whose signature a trusted key verified
+STATE_UNTRUSTED = "untrusted-release"  # signed release tag, but no trusted key for it here
+STATE_UNSIGNED_RELEASE = "unsigned-release"  # release tag without a signature
+STATE_UNRELEASED = "unreleased"  # a commit that is not a release (e.g. the tip of main)
+STATE_INVALID = "invalid-signature"  # the release tag's signature does not match: tampering
+STATE_NOT_GIT = "not-git"  # installed from a package; the package manager updates it
+
+
+@dataclass(frozen=True)
+class ReleaseStatus:
+    state: str
+    commit: str = ""
+    tag: str = ""
+    require_signed: bool = False
+    detail: str = ""
+    fix: str = ""
+
+    @property
+    def is_signed_release(self) -> bool:
+        return self.state == STATE_SIGNED
+
+    @property
+    def headline(self) -> str:
+        short = self.commit[:12]
+        return {
+            STATE_SIGNED: f"SIGNED release {self.tag} (signature verified with a trusted key)",
+            STATE_UNTRUSTED: f"release {self.tag}, signed by a key this phone does not trust yet",
+            STATE_UNSIGNED_RELEASE: f"UNSIGNED release {self.tag}",
+            STATE_UNRELEASED: f"UNSIGNED commit {short}, not a release (unreviewed code from a branch such as main)",
+            STATE_INVALID: f"release {self.tag} with an INVALID signature",
+            STATE_NOT_GIT: "installed from a package (not a git checkout)",
+        }.get(self.state, self.state)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            "signed_release": self.is_signed_release,
+            "commit": self.commit,
+            "tag": self.tag,
+            "require_signed": self.require_signed,
+            "headline": self.headline,
+            "detail": self.detail,
+            "fix": self.fix,
+        }
+
+
+TRUST_KEY_HINT = (
+    "pc update trust-key https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/docs/release-keys/maintainer.pub"
+)
+
+
+def release_status(repo: Path) -> ReleaseStatus:
+    """Describe the checked-out commit without fetching: signed release, unsigned release or unreleased."""
+    repo = Path(repo)
+    if not (repo / ".git").exists():
+        return ReleaseStatus(STATE_NOT_GIT, detail="Update it with the package manager that installed it.")
+    head = _commit_of(repo, "HEAD")
+    if head is None:
+        raise UpdateError(f"{repo} has no checked-out commit.")
+    require = config_requires_signed(repo) or env_flag("PHONECLUSTER_REQUIRE_SIGNED")
+    points_at = _git(repo, "tag", "--points-at", head, "--list", "v*").stdout.split()
+    versions = sorted(
+        ((tuple(int(p) for p in m.groups()), name) for name in points_at if (m := RELEASE_TAG_RE.fullmatch(name))),
+        reverse=True,
+    )
+    if not versions:
+        described = _git(
+            repo, "describe", "--tags", "--abbrev=12", "--match", "v[0-9]*.[0-9]*.[0-9]*", head, check=False
+        ).stdout.strip()
+        detail = f"{clean(described)} (commits after that release)" if described else "No release tag is reachable from it."
+        fix = (
+            "Run `pc update` to move to the newest signed release once one is published,"
+            " then `pc update require-signed on` so this phone never takes unsigned code again."
+        )
+        return ReleaseStatus(STATE_UNRELEASED, head, "", require, detail, fix)
+    tag = versions[0][1]
+    target = Target(tag, "tag", head, explicit=False)
+    if not is_signed(repo, target):
+        return ReleaseStatus(
+            STATE_UNSIGNED_RELEASE, head, tag, require,
+            "The release tag has no signature, so nothing proves the maintainer published it.",
+            "Ask the maintainer for a signed release (scripts/release.sh), then `pc update`.",
+        )
+    try:
+        verified = _verify_signature(repo, target, quiet=True)
+    except UpdateError as exc:
+        return ReleaseStatus(
+            STATE_INVALID, head, tag, require, str(exc),
+            "Do not run this code. Reinstall from a trusted source and tell the maintainer.",
+        )
+    if verified:
+        return ReleaseStatus(STATE_SIGNED, head, tag, require, "", "" if require else (
+            "Optional: `pc update require-signed on` refuses every update that is not a verified signed release."
+        ))
+    return ReleaseStatus(
+        STATE_UNTRUSTED, head, tag, require,
+        "The tag is signed, but no key trusted on this phone verifies it.",
+        f"Trust the maintainer's key and check its fingerprint: {TRUST_KEY_HINT}",
+    )

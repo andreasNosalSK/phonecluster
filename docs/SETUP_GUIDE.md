@@ -64,6 +64,70 @@ pc doctor     # per-worker checks: offline workers get a fix that matches how th
 
 ---
 
+## First Real-Phone Test
+
+Do this once when the first phones are in the cluster, and again after big changes (a new phone,
+a `pc update`, a new router). It takes a few minutes.
+
+**1. Add the phones** (on the Master, phones attached by USB or Wireless debugging, screens on and unlocked):
+
+```bash
+pc adb setup          # installs, pairs (pinned TLS + per-phone token) and starts each phone's worker
+pc adb list           # every phone should show the node ID it became
+```
+
+**2. Preview the self-test.** It only reads: health over pinned TLS, versions, backup folders.
+
+```bash
+pc selftest --dry-run
+```
+
+**3. Run it:**
+
+```bash
+pc selftest                   # every node
+pc selftest --node node1      # or one phone (repeat --node for several)
+pc selftest --reboot-test     # also restart one worker's daemon and check it comes back
+```
+
+Each step prints `PASS`, `FAIL` (with a `fix:` line) or `SKIP`, and the command exits 0 only when nothing failed. For example, with two worker phones:
+
+```text
+PhoneCluster 0.1.0 self-test (live) on all 3 node(s)
+PASS  Node answers (pinned TLS, version) [node0]: same-device loopback, version 0.1.0, 11 ms
+PASS  Node answers (pinned TLS, version) [node1]: pinned TLS, version 0.1.0, 14 ms
+PASS  Node answers (pinned TLS, version) [node2]: pinned TLS, version 0.1.0, 12 ms
+PASS  Test app via ingress [node1]: tier1_termux on port 18799 answered through a Master ingress relay
+PASS  Test app via ingress [node2]: tier1_termux on port 18799 answered through a Master ingress relay
+PASS  Job round trip [node0]: echo job ran and its output came back
+PASS  Job round trip [node1]: echo job ran and its output came back
+PASS  Job round trip [node2]: echo job ran and its output came back
+PASS  Test app removed [node1]: removed with its data folder
+PASS  Test app removed [node2]: removed with its data folder
+PASS  Backups writable [master]: ~/.local/share/phonecluster/backups/pre-update: a test file was written and deleted, 17791 MB free
+PASS  Backups writable [node1]: ~/.phonecluster/backups/pre-update: writable, 2210 MB free
+PASS  Backups writable [node2]: ~/.phonecluster/backups/pre-update: writable, 1874 MB free
+
+Self-test PASSED: 13 passed, 0 failed, 0 skipped in 2.3s
+```
+
+What each step checks:
+
+| Step | Checks | Typical fix it prints |
+| :--- | :--- | :--- |
+| Node answers | `/health` over the **pinned** TLS certificate with the phone's own token, and the same PhoneCluster version as the Master | `pc tls pin <node> --from-probe`, `pc sync --node <node>`, re-pair |
+| Test app via ingress | A throwaway echo service (`pc-selftest`, port 18799, `--app-port` to change) is deployed to each worker and must answer a random path through the Master's ingress relay | Phone too hot / low on RAM, port in use, Docker not usable |
+| Job round trip | `echo <random token>` runs on every node and the token comes back | `pc status` (hot, busy or cordoned phone) |
+| Worker restart (`--reboot-test`) | One worker's daemon is restarted with `pc sync --node` (SSH); it must come back as a new process, with its services running and the test app answering again | `pc ssh <node>`, Termux:Boot |
+| Test app removed | The test app is removed from every phone it reached, also after a failure or Ctrl-C | `pc selftest --cleanup --node <node>` |
+| Backups writable | The Master writes and deletes a small file in its backup folder; each phone reports a writable folder with free space | `pc auto-update config --master-backup-dir/--worker-backup-dir` |
+
+It is safe on a running cluster: apart from the `pc-selftest` service (always removed) it changes
+nothing. `cluster.json`, app records and your ingress routes are never written; the relay it uses
+listens on 127.0.0.1 only, for the few seconds of the test. Add `--json` for a machine-readable report.
+
+---
+
 ## Advanced: USB Transport and Tier 2 Install (`pc onboard`)
 
 `pc onboard` covers the cases `pc adb setup` leaves out: workers that talk to the Master over the USB cable itself (ADB peer mesh or Layer-3 RNDIS), installing a Debian 13 chroot, ACC battery limits and reboot verification. Run it straight from your Master:
@@ -218,16 +282,22 @@ If a check fails, the checkout is left as it was and `pc update` exits with an e
 
 If your checkout is already ahead of the newest release (for example it was installed from `main` before releases existed), `pc update` leaves it in place. It moves to the next release that includes your commit.
 
-**Require signed releases.** If the maintainer signs releases, import their public key on each phone and turn on the requirement:
+**Require signed releases.** Releases are `vX.Y.Z` tags signed with the maintainer's own key
+(see [release keys](release-keys/README.md)). Trust that key once on each phone, after comparing
+its fingerprint with the one the maintainer published:
 
 ```bash
-gpg --import maintainer.asc        # OpenPGP-signed tags
-# or, for SSH-signed tags: one line per key, "release@example.org ssh-ed25519 AAAA..."
-git -C ~/phonecluster config gpg.ssh.allowedSignersFile ~/.config/phonecluster/allowed_signers
-export PHONECLUSTER_REQUIRE_SIGNED=1   # e.g. in ~/.bashrc, or pass --require-signed
+pc update trust-key https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/docs/release-keys/maintainer.pub \
+  --fingerprint SHA256:<published fingerprint> --require-signed
+pc update            # moves to the newest verified release
+pc update status     # "SIGNED release vX.Y.Z" or "UNSIGNED commit ..." (pc doctor shows the same)
 ```
 
-With the requirement on, a ref is installed only when a trusted key verifies it: unsigned refs and refs signed by other keys (including GitHub's merge key) are refused. Without it, those are treated as unsigned and must fast-forward the current checkout.
+`--require-signed` is stored in the checkout (`pc update require-signed on|off`); `pc update` and
+re-runs of `install.sh` then install a ref only when a trusted key verifies it. Unsigned refs and
+refs signed by other keys (including GitHub's merge key) are refused. Without it, those are
+treated as unsigned and must fast-forward the current checkout. `PHONECLUSTER_REQUIRE_SIGNED=1`
+or `--require-signed` turn the requirement on for one run.
 
 **Rolling back.** A signed older release can be selected with `pc update --ref <tag>`. Moving back to an older *unsigned* release is refused automatically. Review it, switch by hand, then sync:
 
@@ -247,9 +317,9 @@ pc sync
 | `pc discover` finds 0 phones | Router AP/Client Isolation enabled, or worker daemons not running | Disable AP Isolation in router Wi-Fi settings, or enter static phone IPs manually in `pc wizard`. |
 | Phone shows `PAUSED (overheated)` | Temperature reached `40.0 °C` | Stand phones vertically with air gaps. Running jobs continue. The worker accepts new jobs again at `37.0 °C`. |
 | `HTTP 401 unauthorized` | The worker's local credential differs from its entry on the Master. | Run `pc sync` on the Master. If it reports shared or missing credentials, follow the [credential migration steps](SECURITY.md#migrating-a-cluster-that-used-shared-credentials). |
-| `WARNING: No PhoneCluster release tags (vX.Y.Z) exist yet` | No release has been published, so the installer used the tip of `main` | Expected until the first release. Pin a commit you reviewed with `PHONECLUSTER_REF=<commit>`. |
+| `WARNING: No PhoneCluster release tags (vX.Y.Z) exist yet` | No release has been published, so the installer used the tip of `main` | Expected until the first release. Pin a commit you reviewed with `PHONECLUSTER_REF=<commit>`. `pc update status` shows "UNSIGNED commit" until then. |
 | Update refused: `not a fast-forward of the current checkout` | `origin`'s history was rewritten, or the ref is an older unsigned release | Ask the maintainer what changed. To go back on purpose, see **Rolling back** in [section 6](#6-updating-safely). |
-| Update refused: `could not be verified against a trusted key` | Signed releases are required (`--require-signed`), and the release is signed by a key this phone does not trust | Import the maintainer's key ([section 6](#6-updating-safely)). Do not work around the check. |
+| Update refused: `could not be verified against a trusted key` | Signed releases are required (`--require-signed`), and the release is signed by a key this phone does not trust | Trust the maintainer's key with `pc update trust-key` ([section 6](#6-updating-safely)). Do not work around the check. |
 | Update refused: `signature ... is invalid` | The commit or tag was changed after it was signed, or its key was revoked | Do not install it; check the repository on GitHub. |
 | Update refused: `refusing the ambiguous ref` | A tag or branch named like the commit id you pinned points to a different commit | Treat it as tampering and ask the maintainer. Do not delete the tag to get past the check; pin a commit or signed release you have reviewed. |
 | Update refused: `origin moved a release tag` | A published tag was changed on GitHub | Ask the maintainer. Delete the local tag (`git -C ~/phonecluster tag -d <tag>`) only once you trust the new one. |

@@ -54,3 +54,40 @@ bash scripts/build_deb.sh --out-dir /tmp/pc-deb-check
 ```
 
 All unit tests must be 100% offline-safe, keep modified files non-world-writable (`chmod go-w`, `0644` for `.py`/`.json`/`.md`, `0755` for `.sh`), and pass with zero warnings under `python3 -W error` on Python 3.9–3.13.
+
+---
+
+## Cutting a Signed Release
+
+Releases are annotated `vX.Y.Z` tags signed with the maintainer's own SSH or GPG key, on the
+maintainer's own machine. CI never holds a signing key: pushing the tag runs
+`.github/workflows/release.yml`, which verifies the signature against `docs/release-keys/` on
+`main`, runs the CI and ARM64 catalog suites, builds the `.deb` and `SHA256SUMS`, and publishes
+the GitHub release. Nothing on `main` is released automatically.
+
+One-time setup (SSH signing shown; a GPG key works too):
+
+```bash
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub
+```
+
+Cut a release from an up-to-date `main` (it bumps `pyproject.toml`, `phonecluster/__init__.py`
+and `CHANGELOG.md`, runs `python3 -W error -m unittest discover -s tests`, commits, creates the
+signed tag and checks it verifies; the first release also adds your public key as
+`docs/release-keys/maintainer.pub`). It never pushes:
+
+```bash
+git switch main && git pull --ff-only
+scripts/release.sh 0.2.0
+git push origin main          # only if the script says so (it made the release commit on main)
+git push origin v0.2.0        # starts the Release workflow
+```
+
+If `main` only accepts pull requests: `scripts/release.sh 0.2.0 --prepare` commits the bump on
+`release/v0.2.0`; merge that PR with a merge commit or fast-forward (not squash or rebase), then
+run `scripts/release.sh 0.2.0` on the updated `main` to create and push only the tag.
+
+Publish the key fingerprint the script prints somewhere phones' owners can check it (README,
+release notes). Phones trust it with `pc update trust-key <maintainer.pub URL> --fingerprint <it>`;
+see [docs/release-keys/README.md](docs/release-keys/README.md).

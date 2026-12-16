@@ -46,7 +46,8 @@ Options:
   --dir <path>        Install directory (default: ~/phonecluster)
   --ref <ref>         Release tag, commit or origin branch to install (default: $PHONECLUSTER_REF,
                       else the newest vX.Y.Z release tag, or main with a warning while none exists)
-  --require-signed    Refuse refs without a verified git signature (or PHONECLUSTER_REQUIRE_SIGNED=1)
+  --require-signed    Refuse refs without a verified git signature (or PHONECLUSTER_REQUIRE_SIGNED=1;
+                      an existing install also honours `pc update require-signed on`)
   --non-interactive   Skip prompts and use flags/defaults
   -h, --help          Show this help
 
@@ -238,7 +239,7 @@ pc_untrusted_signature() {  # $1: refuse (1) or continue as unsigned (0)
   fi
   if [[ "$1" -eq 1 ]]; then
     echo "Error: the signature on ${PC_NAME} could not be verified against a trusted key; refusing to switch." >&2
-    echo "  Import the maintainer's key (gpg --import KEYFILE with full/ultimate trust, or set gpg.ssh.allowedSignersFile for SSH signatures) and retry." >&2
+    echo "  Trust the maintainer's release key with \`pc update trust-key <file|url>\` (see docs/release-keys/README.md) and retry." >&2
     return 1
   fi
   echo "WARNING: ${PC_NAME} is signed by a key this machine does not trust (commits merged on github.com carry GitHub's own key). Treating it as unsigned: it must fast-forward the current checkout." >&2
@@ -425,6 +426,10 @@ fi
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
   if command -v git >/dev/null 2>&1; then
     echo "Existing installation found at ${INSTALL_DIR} — updating..."
+    # `pc update require-signed on` (or `pc update trust-key --require-signed`) stores this in the checkout.
+    if [[ "$(pc_git config --bool phonecluster.requireSigned 2>/dev/null || true)" == "true" ]]; then
+      REQUIRE_SIGNED=1
+    fi
     if ! pc_checkout_release existing; then
       if [[ -n "${RELEASE_REF}" || "${REQUIRE_SIGNED}" -eq 1 ]]; then
         echo "Error: the requested PhoneCluster release was not installed; ${INSTALL_DIR} is unchanged." >&2

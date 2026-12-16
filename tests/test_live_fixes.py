@@ -845,6 +845,7 @@ class TestDoctorAndContainerAuditFixes(unittest.TestCase):
                 mock.patch("phonecluster.doctor._read_listening_tcp_map", return_value={22: True}),
                 mock.patch("phonecluster.doctor._local_tls_check", return_value=__import__("phonecluster.doctor", fromlist=["CheckResult"]).CheckResult("Worker TLS Certificate", "ok", "ok")),
                 mock.patch("phonecluster.doctor._master_storage_check", return_value=__import__("phonecluster.doctor", fromlist=["CheckResult"]).CheckResult("Master Storage & MicroSD Wear Guard", "ok", "ok")),
+                mock.patch("phonecluster.doctor._release_check", return_value=__import__("phonecluster.doctor", fromlist=["CheckResult"]).CheckResult("PhoneCluster Release", "ok", "ok")),
                 mock.patch("phonecluster.doctor.detect_capabilities", return_value={"tools": {"python3": True}, "services": {}, "docker_runtime": {"installed": False}}),
             ):
                 os.chmod(cfg_path, 0o600)

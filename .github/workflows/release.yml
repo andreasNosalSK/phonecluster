@@ -1,15 +1,19 @@
 name: Release
 
-# Publishes vX.Y.Z after CI and the ARM64 catalog checks pass when the version in pyproject.toml
-# (and phonecluster/__init__.py) changes on main. A maintainer may instead push a
-# signed vX.Y.Z tag; it is tested and published the same way. Set the repository
-# variable RELEASE_TAGGING=manual to publish only pushed tags (for signed releases).
-# Phones install the newest vX.Y.Z tag by default, so unreleased commits on main
-# never reach them.
+# Publishes a GitHub release (with the .deb and SHA256SUMS) for a signed vX.Y.Z tag.
+#
+# Releases are cut on the maintainer's own machine with `scripts/release.sh X.Y.Z`, which bumps
+# the version, runs the tests and creates an annotated tag signed with the maintainer's SSH or
+# GPG key. Pushing that tag runs this workflow. CI holds no signing key: it only checks the tag's
+# signature against the public keys in docs/release-keys/ on main, runs the full test suites, and
+# publishes. Phones verify the same signature themselves (`pc update trust-key`), so a release
+# this workflow publishes is not trusted on a phone just because CI published it.
+#
+# Nothing on main is released automatically, and this workflow never creates or moves a tag.
+# To retry a failed publish, run it manually ("Run workflow") and pick the tag, not a branch.
 
 on:
   push:
-    branches: [main]
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
 
@@ -22,13 +26,12 @@ concurrency:
 
 jobs:
   plan:
-    name: Check for a version bump
+    name: Check the signed release tag
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.plan.outputs.release }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
-      tag_exists: ${{ steps.plan.outputs.tag_exists }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -40,70 +43,71 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before }}
-          RELEASE_TAGGING: ${{ vars.RELEASE_TAGGING }}
         run: |
           set -euo pipefail
-          read_version() {
-            python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["project"]["version"])'
-          }
-          version="$(read_version < pyproject.toml)"
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            echo "::error::Releases are published from a signed vX.Y.Z tag. Push one made with scripts/release.sh, or run this workflow on the tag."
+            exit 1
+          fi
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$tag is not a vMAJOR.MINOR.PATCH release tag."
+            exit 1
+          fi
+          # actions/checkout may have fetched a lightweight copy of the tag; get the real tag object.
+          git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
+          version="$(python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["project"]["version"])' < pyproject.toml)"
           package_version="$(python3 -c 'import phonecluster; print(phonecluster.__version__)')"
-          if [[ "$package_version" != "$version" ]]; then
-            echo "::error file=phonecluster/__init__.py::__version__ is $package_version but pyproject.toml says $version"
+          if [[ "v$version" != "$tag" || "v$package_version" != "$tag" ]]; then
+            echo "::error::Tag $tag does not match pyproject.toml ($version) / phonecluster/__init__.py ($package_version) at that commit."
             exit 1
           fi
-          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error file=pyproject.toml::version $version is not MAJOR.MINOR.PATCH"
+          if [[ "$(git cat-file -t "refs/tags/$tag")" != tag ]]; then
+            echo "::error::$tag is a lightweight tag. Create releases with scripts/release.sh (git tag -s)."
             exit 1
           fi
-          tag="v$version"
-          tag_commit="$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}" || true)"
-
-          wanted=false
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            if [[ "$GITHUB_REF_NAME" != "$tag" ]]; then
-              echo "::error::Tag $GITHUB_REF_NAME does not match version $version in pyproject.toml at that commit."
-              exit 1
-            fi
-            wanted=true
-          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            wanted=true
-          else
-            previous=""
-            if [[ ! "$BEFORE" =~ ^0*$ ]] && git cat-file -e "$BEFORE:pyproject.toml" 2>/dev/null; then
-              previous="$(git show "$BEFORE:pyproject.toml" | read_version)"
-            fi
-            if [[ "$previous" != "$version" ]]; then
-              wanted=true
-            else
-              echo "Version $version is unchanged; nothing to release."
-            fi
-          fi
-          if [[ "$wanted" == true && "$GITHUB_REF_TYPE" != tag && "${RELEASE_TAGGING:-auto}" == manual ]]; then
-            echo "RELEASE_TAGGING=manual: push a (signed) $tag tag to publish this version."
-            wanted=false
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main; releases are cut from main only."
+            exit 1
           fi
 
-          release=false
-          if [[ "$wanted" == true ]]; then
-            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              echo "Release $tag already exists."
-            elif [[ -n "$tag_commit" && "$tag_commit" != "$GITHUB_SHA" ]]; then
-              echo "::error::Tag $tag already points to $tag_commit, not $GITHUB_SHA. Published tags never move: bump the version, or run this workflow on the tag to publish it."
-              exit 1
-            elif ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-              echo "::error::$GITHUB_SHA is not on main; releases are cut from main only."
-              exit 1
-            else
-              release=true
-            fi
+          # Verify the signature with the maintainer public keys published on main (never the tag's own copy).
+          keys="$RUNNER_TEMP/release-keys"
+          mkdir -p "$keys"
+          git archive origin/main docs/release-keys | tar -x -C "$keys"
+          signers="$RUNNER_TEMP/allowed_signers"
+          : > "$signers"
+          shopt -s nullglob
+          for pub in "$keys"/docs/release-keys/*.pub; do
+            while read -r ktype kdata _; do
+              [[ -n "$ktype" && "$ktype" != \#* ]] && printf 'phonecluster-release namespaces="git" %s %s\n' "$ktype" "$kdata" >> "$signers"
+            done < "$pub"
+          done
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 -p "$GNUPGHOME"
+          for asc in "$keys"/docs/release-keys/*.asc; do
+            gpg --batch --import "$asc"
+            gpg --batch --with-colons --import-options show-only --import "$asc" \
+              | awk -F: '$1=="pub"{p=1} $1=="fpr"&&p{print $10":6:"; p=0}' | gpg --batch --import-ownertrust
+          done
+          if [[ ! -s "$signers" && -z "$(gpg --batch --list-keys 2>/dev/null)" ]]; then
+            echo "::error::docs/release-keys/ on main has no public key (*.pub or *.asc), so $tag cannot be verified. See docs/release-keys/README.md."
+            exit 1
+          fi
+          if ! git -c gpg.ssh.allowedSignersFile="$signers" -c gpg.minTrustLevel=fully tag -v "$tag"; then
+            echo "::error::The signature on $tag does not verify against docs/release-keys/ on main. Refusing to publish."
+            exit 1
+          fi
+
+          release=true
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            release=false
           fi
           {
             echo "release=$release"
             echo "version=$version"
             echo "tag=$tag"
-            if [[ -n "$tag_commit" ]]; then echo "tag_exists=true"; else echo "tag_exists=false"; fi
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -130,7 +134,6 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
-      TAG_EXISTS: ${{ needs.plan.outputs.tag_exists }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -144,7 +147,7 @@ jobs:
           set -euo pipefail
           bash scripts/build_deb.sh
           cat dist/SHA256SUMS
-      - name: Create the tag and GitHub release
+      - name: Publish the GitHub release for the signed tag
         run: |
           set -euo pipefail
           notes="$(cat <<EOF
@@ -161,16 +164,13 @@ jobs:
           sudo apt install ./phonecluster_${VERSION}_all.deb
           \`\`\`
 
-          Update a phone that is already installed: \`pc update --ref ${TAG}\` (or \`pc auto-update run\` for signed-tag canary updates).
+          Update a phone that is already installed: \`pc update\` (newest signed release). Trust the
+          maintainer key once with \`pc update trust-key <docs/release-keys URL> --fingerprint <published fingerprint>\`.
+          Check what a phone runs: \`pc update status\`.
 
           Commit: \`${GITHUB_SHA}\`
           EOF
           )"
-          if [[ "$TAG_EXISTS" == true ]]; then
-            # A maintainer pushed this (possibly signed) tag; publish it as it is.
-            where=(--verify-tag)
-          else
-            where=(--target "$GITHUB_SHA")
-          fi
-          gh release create "$TAG" "${where[@]}" --title "PhoneCluster $VERSION" --notes "$notes" --generate-notes \
+          # The maintainer's signed tag is published as it is; CI never creates or moves tags.
+          gh release create "$TAG" --verify-tag --title "PhoneCluster $VERSION" --notes "$notes" --generate-notes \
             "dist/phonecluster_${VERSION}_all.deb" "dist/SHA256SUMS"

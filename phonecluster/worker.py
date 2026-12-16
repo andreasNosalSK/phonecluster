@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
+from . import __version__ as PHONECLUSTER_VERSION
 from .auth import (
     HMAC_AUTH_SCHEME,
     MAX_EXEC_RESPONSE_BYTES,
@@ -230,6 +231,9 @@ class WorkerState:
         self._platform_info = detect_platform_info()
         self._code_version = ""
         self._code_sha = ""
+        # Changes on every daemon start, so `pc selftest --reboot-test` can tell that a worker restarted.
+        self._instance_id = uuid.uuid4().hex[:16]
+        self._process_started_at = time.time()
         ver_file = self.supervisor.state_dir / "worker_code_version.json"
         if ver_file.is_file() and not ver_file.is_symlink():
             try:
@@ -2488,6 +2492,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         health["worker_capabilities"] = list(WORKER_CAPABILITIES)
         health["code_version"] = self.server.state._code_version
         health["code_sha"] = self.server.state._code_sha
+        health["phonecluster_version"] = PHONECLUSTER_VERSION
+        health["worker_instance"] = getattr(self.server.state, "_instance_id", "")
+        health["worker_started_at"] = round(float(getattr(self.server.state, "_process_started_at", 0.0)), 1)
         plat = getattr(self.server.state, "_platform_info", None)
         if isinstance(plat, dict):
             health["platform"] = dict(plat)
