@@ -281,3 +281,42 @@ Turn the opt-in watchdog on in **Advanced tools → Network, gateway & USB → U
 ### 6. Dashboard & `pc doctor` Audits
 - Open **Advanced tools → Network, gateway & USB → USB Hardening, Link Health & Watchdog** for live USB driver badges (`cdc_ncm`/`cdc_ether` preferred; `rndis_host` informational), USB speed, `power/control`, RX/TX error spikes, one-click previews of `75-udev` / `nftables` / `USBGuard` / `Socket Helper`, and Watchdog policy controls (mutating controls return **`HTTP 403`** unless the dashboard runs with `--require-auth`).
 - Run **`pc doctor`** to audit `75-phonecluster-usb.rules`, USB driver/cable error spikes, IPv4/IPv6 isolation (plus air-gapped NTP check), USBGuard BadUSB rule precedence, `~/.android/adbkey` permissions (`0600`), and mode-aware ADB posture.
+
+## USB Radios on the Hub: Zigbee, Z-Wave and LoRa for Apps on the Phones
+
+In the hub setup the Master is the USB host, so a Zigbee coordinator, Z-Wave stick or LoRa module
+plugged into the hub belongs to the Master. A phone cannot open it directly. Most of these radios are
+USB serial devices, though, and the software that drives them accepts a serial port over TCP. So the
+Master shares the stick's serial port on a TCP port, and Home Assistant or Zigbee2MQTT on any phone
+connects to it.
+
+```bash
+pc serial-bridge list                                  # adapters on the Master, e.g. /dev/serial/by-id/usb-ITead_Sonoff_...
+pc serial-bridge add zigbee /dev/serial/by-id/usb-ITead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_...-if00-port0
+sudo pc serial-bridge service --apply                  # keeps it running, also after reboots and re-plugs
+sudo pc usb-hub isolate --apply                        # only if you use USB isolation: opens the bridge port to the phones
+```
+
+Then point the app at the Master's address as the phones see it (`10.77.<k>.1` in RNDIS mode, the
+Master's LAN IP on Wi-Fi):
+
+| App | Setting |
+|---|---|
+| Home Assistant ZHA | Add the Zigbee integration, choose to enter the radio path manually: `socket://<master-ip>:6638` and the radio type (EZSP for Sonoff -E / SkyConnect, ZNP for Sonoff -P / CC2652) |
+| Zigbee2MQTT | `pc apps deploy zigbee2mqtt --env ZIGBEE2MQTT_CONFIG_SERIAL_PORT=tcp://<master-ip>:6638 --env ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER=ember` (or `zstack`) |
+| Z-Wave JS UI | Serial port `tcp://<master-ip>:6639` (add the stick as a second bridge with `--port 6639`) |
+| LoRa / Meshtastic serial modules | Any app that takes a TCP serial port; add the module with its baud rate, e.g. `--baud 9600` |
+
+How the bridge behaves:
+- **One owner per radio.** Only one app can talk to a radio at a time. A new connection replaces the
+  previous one, so a restarted Zigbee2MQTT or Home Assistant is never locked out by its own stale connection.
+- **Only cluster nodes can connect.** The port has no login, so the bridge accepts only the cluster's
+  own nodes and the Master itself (loopback, used by ADB-mode tunnels). Add more with `--allow IP|CIDR`.
+- **Unplug and re-plug are handled.** When the stick disappears the app is disconnected, and the bridge
+  reopens the stick as soon as it is back. Using the `/dev/serial/by-id/...` name (`add` picks it for
+  you) keeps working when the tty number changes.
+- **ADB mode (Mode 1):** phones reach the Master through ADB tunnels. Add a reverse tunnel for the
+  bridge port on each phone: `adb -s <serial> reverse tcp:6638 tcp:6638`, then use `127.0.0.1:6638` on the phone.
+- Some Ember/EZSP sticks need hardware flow control: `pc serial-bridge add zigbee <device> --rtscts`.
+- Keep the link stable: a Zigbee network does not like its coordinator connection dropping, so a wired
+  hub link is better than Wi-Fi. A network-native coordinator (SLZB-06, TubesZB) skips USB entirely.

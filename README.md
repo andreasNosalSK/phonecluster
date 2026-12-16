@@ -153,6 +153,18 @@ The dashboard mirrors this: **Deploy** (pick a profile → details → Deploy), 
 
 ---
 
+## USB Radios on the Hub (Zigbee, Z-Wave, LoRa)
+
+A Zigbee or Z-Wave stick plugged into the Master's USB hub can serve Home Assistant or Zigbee2MQTT on any phone:
+
+```bash
+pc serial-bridge add zigbee /dev/serial/by-id/usb-...     # see pc serial-bridge list
+sudo pc serial-bridge service --apply
+# Home Assistant ZHA: socket://<master-ip>:6638    Zigbee2MQTT: tcp://<master-ip>:6638
+```
+
+Only the cluster's own nodes can connect. See [USB hub routing](docs/USB_HUB_ROUTING.md#usb-radios-on-the-hub-zigbee-z-wave-and-lora-for-apps-on-the-phones).
+
 ## Backups & Failover
 
 Turn on in `cluster.json` and the Master daemon backs up every app that keeps data (nightly by default), test-restores

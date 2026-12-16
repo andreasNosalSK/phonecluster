@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "homelab",
   "tags": ["zigbee", "zigbee2mqtt", "mqtt", "iot", "homeassistant", "homelab"],
-  "hardware_notes": "Zigbee coordinator bridge (8098/tcp) for mosquitto. Set ZIGBEE2MQTT_CONFIG_SERIAL_PORT (tcp://<coordinator>:6638) and ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER (zstack, ember, ...). Tier 2 also supports USB /dev/ttyUSB0.",
+  "hardware_notes": "Zigbee bridge (8098/tcp) for mosquitto. Set ZIGBEE2MQTT_CONFIG_SERIAL_PORT=tcp://<ip>:6638: a network coordinator, or a stick on the Master's hub shared with pc serial-bridge. Set ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER (zstack, ember).",
   "description": "Zigbee2MQTT Smart Home Zigbee-to-MQTT Bridge (8098/tcp UI, PoE/TCP on Tier 3 or USB on Tier 2)",
   "arch": "arm64",
   "min_ram_mb": 256,

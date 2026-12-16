@@ -1346,6 +1346,7 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
                 mqtt_port=int(getattr(args, "mqtt_port", 1883) or 1883),
                 allow_discovery=bool(getattr(args, "allow_discovery", False)),
                 allow_swarm=bool(getattr(args, "allow_swarm", False)),
+                serial_bridge_ports=_serial_bridge_ports(),
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -4962,6 +4963,138 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
     return 0
 
 
+def _serial_bridge_ports() -> list[int]:
+    """Ports of the configured serial bridges (opened in the USB isolation firewall)."""
+    from .serial_bridge import load_bridges
+
+    try:
+        return [b.port for b in load_bridges()]
+    except (OSError, ValueError):
+        return []
+
+
+def _cmd_serial_bridge(args: argparse.Namespace) -> int:
+    """`pc serial-bridge`: share USB serial adapters (Zigbee, Z-Wave, LoRa) with apps on the phones."""
+    import logging as _logging
+    import threading as _threading
+
+    from . import serial_bridge as sb
+
+    action = getattr(args, "sb_action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if action == "list":
+            adapters = sb.list_adapters()
+            bridges = sb.load_bridges()
+            if as_json:
+                print(json.dumps({"adapters": adapters, "bridges": [b.__dict__ for b in bridges]}, indent=2))
+                return 0
+            print("USB serial adapters on this machine:")
+            for a in adapters or [None]:
+                print("  none found" if a is None else f"  {a['tty']:<14} {a['by_id'] or '(no stable by-id name)'}")
+            print("Serial bridges:")
+            if not bridges:
+                print("  none. Add one: pc serial-bridge add zigbee <by-id path> [--port 6638]")
+            for b in bridges:
+                state = "plugged in" if sb.resolve_device(b.device) else "NOT plugged in"
+                extra = f", also allows {', '.join(b.allow)}" if b.allow else ""
+                print(f"  {b.name:<12} {b.device} -> tcp port {b.port} ({b.baud} baud{', RTS/CTS' if b.rtscts else ''}; {state}{extra})")
+            return 0
+
+        if action == "add":
+            bridges = sb.load_bridges()
+            device = sb.normalize_device(args.device)
+            if device.startswith("/dev/tty"):
+                for a in sb.list_adapters():
+                    if a["tty"] == device and a["by_id"]:
+                        print(f"Using the stable name {a['by_id']} for {device} (tty numbers change between plug-ins).")
+                        device = a["by_id"]
+            new = sb.BridgeConfig.from_dict({"name": args.name, "device": device, "port": args.port, "baud": args.baud,
+                                             "rtscts": bool(args.rtscts), "bind": args.bind, "allow": args.allow})
+            bridges = [b for b in bridges if b.name != new.name] + [new]
+            path = sb.save_bridges(bridges)
+            if as_json:
+                print(json.dumps({"saved": str(path), "bridge": new.__dict__}, indent=2))
+                return 0
+            print(f"Saved bridge '{new.name}': {new.device} -> tcp port {new.port} ({path}).")
+            print("Start it: sudo pc serial-bridge service --apply   (or run it in the foreground: pc serial-bridge run)")
+            print(f"Then point the app at the Master: Zigbee2MQTT tcp://<master-ip>:{new.port}, Home Assistant ZHA socket://<master-ip>:{new.port}")
+            print("Using USB isolation on the hub? Re-apply it so phones can reach the port: sudo pc usb-hub isolate --apply")
+            return 0
+
+        if action == "remove":
+            bridges = sb.load_bridges()
+            kept = [b for b in bridges if b.name != args.name]
+            if len(kept) == len(bridges):
+                print(f"Error: no serial bridge named '{args.name}'", file=sys.stderr)
+                return 2
+            sb.save_bridges(kept)
+            print(f"Removed bridge '{args.name}'. A running bridge service picks this up when restarted.")
+            return 0
+
+        if action == "run":
+            bridges = sb.load_bridges()
+            if args.names:
+                unknown = sorted(set(args.names) - {b.name for b in bridges})
+                if unknown:
+                    print(f"Error: no serial bridge named {', '.join(unknown)}", file=sys.stderr)
+                    return 2
+                bridges = [b for b in bridges if b.name in args.names]
+            if not bridges:
+                print("No serial bridges configured. Add one: pc serial-bridge add <name> <device>", file=sys.stderr)
+                return 2
+            _logging.basicConfig(level=_logging.INFO, format="%(asctime)s %(message)s")
+            cfg_path = resolve_config_path(args.config)
+            allowed = sb.cluster_node_addresses(load_config(cfg_path)) if cfg_path.is_file() else ["127.0.0.1", "::1"]
+            stop = _threading.Event()
+            threads = sb.run_bridges(bridges, allowed, stop)
+            print(f"Serving {len(bridges)} serial bridge(s); allowed: cluster nodes {', '.join(allowed)} plus per-bridge extras. Ctrl+C stops.")
+            try:
+                while any(t.is_alive() for t in threads):
+                    for t in threads:
+                        t.join(timeout=1.0)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                stop.set()
+                for t in threads:
+                    t.join(timeout=5.0)
+            return 0
+
+        # service
+        import getpass
+        import shutil as _shutil
+
+        user = os.environ.get("SUDO_USER") or getpass.getuser()
+        found = _shutil.which("pc")
+        pc_path: str | list[str] = found if found else [sys.executable, "-m", "phonecluster.cli"]
+        cfg_path = str(resolve_config_path(args.config).resolve())
+        unit = sb.systemd_unit(pc_path=pc_path, user=user, config_path=cfg_path)
+        unit_path = Path("/etc/systemd/system/phonecluster-serial-bridge.service")
+        if not args.apply:
+            print(f"# {unit_path}  (preview; add --apply under sudo to install and start it)")
+            print(unit)
+            return 0
+        if os.geteuid() != 0:
+            print("Error: installing the service needs root: run the same command with sudo", file=sys.stderr)
+            return 2
+        tmp = unit_path.with_suffix(".tmp")
+        tmp.write_text(unit, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, unit_path)
+        for argv in (["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", unit_path.name],
+                     ["systemctl", "restart", unit_path.name]):
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                print(f"Error: {' '.join(argv)}: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+                return 1
+        print(f"Installed and started {unit_path.name} (runs as {user}). Logs: journalctl -u {unit_path.name} -f")
+        return 0
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
 def _cmd_storage_audit(args: argparse.Namespace) -> int:
     from .storage_guard import enforce_log_rotation_caps, run_storage_audit
 
@@ -7248,6 +7381,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.set_defaults(func=_cmd_ingress)
 
     # storage-audit (Master MicroSD Wear Guard & tmpfs / Log Cap Audit)
+    # serial-bridge: share USB radios on the Master's hub with apps on the phones
+    p_sb = sub.add_parser("serial-bridge", help="Share USB serial adapters (Zigbee, Z-Wave, LoRa) with apps on the phones over TCP")
+    sb_sub = p_sb.add_subparsers(dest="sb_action")
+    p_sb_list = sb_sub.add_parser("list", help="Serial adapters on this machine and configured bridges")
+    p_sb_list.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_sb_add = sb_sub.add_parser("add", help="Share an adapter on a TCP port (saved; start it with run or service)")
+    p_sb_add.add_argument("name", help="Short name, e.g. zigbee")
+    p_sb_add.add_argument("device", help="/dev/serial/by-id/... path (preferred) or /dev/ttyUSB0")
+    p_sb_add.add_argument("--port", type=int, default=6638, help="TCP port (default: 6638)")
+    p_sb_add.add_argument("--baud", type=int, default=115200, help="Baud rate (default: 115200, what Zigbee sticks use)")
+    p_sb_add.add_argument("--rtscts", action="store_true", help="Hardware flow control (some EZSP/Ember sticks need it)")
+    p_sb_add.add_argument("--bind", default="0.0.0.0", help="Address to listen on (default: all)")
+    p_sb_add.add_argument("--allow", action="append", default=[], metavar="IP|CIDR",
+                          help="Also allow this address or network (the cluster's nodes are always allowed; repeatable)")
+    p_sb_add.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_sb_rm = sb_sub.add_parser("remove", help="Remove a bridge")
+    p_sb_rm.add_argument("name")
+    p_sb_run = sb_sub.add_parser("run", help="Run the bridges in the foreground")
+    p_sb_run.add_argument("names", nargs="*", help="Only these bridges (default: all)")
+    p_sb_svc = sb_sub.add_parser("service", help="systemd service that keeps the bridges running (preview; --apply under sudo)")
+    p_sb_svc.add_argument("--apply", action="store_true", help="Install, enable and start it (needs root)")
+    p_sb.set_defaults(func=_cmd_serial_bridge)
+
     p_sa = sub.add_parser("storage-audit", help="Audit Master tmpfs runtime, MicroSD wear posture, free space & log caps")
     p_sa.add_argument("--cap-logs", action="store_true", help="Enforce rolling log rotation caps on oversized state logs")
     p_sa.add_argument("--dry-run", action="store_true", help="With --cap-logs: preview actions without modifying files")
