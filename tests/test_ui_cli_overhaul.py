@@ -599,13 +599,47 @@ class TestSysinfo(unittest.TestCase):
         out = (b"    PID %CPU %MEM   RSS NLWP USER     COMMAND         COMMAND\n"
                b"   4242 12.5  1.2 20480    7 alice    python3         python3 -m http.server 8000\n"
                b"      9  0.0  0.0     0    1 root     ps              ps -eo\n")
+        no_proc = Path("/nonexistent-proc-for-test")  # /proc unusable -> `ps` fallback
         with mock.patch("shutil.which", return_value="/bin/ps"), mock.patch("subprocess.check_output", return_value=out):
-            rows = read_process_table()
+            rows = read_process_table(proc_dir=no_proc)
         self.assertEqual(rows, [{"pid": 4242, "cpu_pct": 12.5, "mem_pct": 1.2, "mem_mb": 20.0, "threads": 7, "user": "alice",
                                  "name": "python3", "command": "python3 -m http.server 8000"}])
         with mock.patch("shutil.which", return_value="/bin/ps"), \
                 mock.patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "ps")):
-            self.assertEqual(read_process_table(), [])  # e.g. toybox ps without these columns
+            self.assertEqual(read_process_table(proc_dir=no_proc), [])  # e.g. toybox ps without these columns
+
+    def test_process_table_reads_proc_without_spawning_ps(self) -> None:
+        hz, page_kb = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE") // 1024
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+            (proc / "uptime").write_text("1000.00 4000.00\n", encoding="utf-8")
+            (proc / "meminfo").write_text("MemTotal:        2048000 kB\nMemFree:  1000 kB\n", encoding="utf-8")
+            (proc / "self").mkdir()  # non-numeric entries are skipped
+
+            def add(pid: int, comm: str, ticks: int, start_sec: float, rss_kb: int, threads: int, cmdline: bytes) -> None:
+                d = proc / str(pid)
+                d.mkdir()
+                rest = ["S", "1"] + ["0"] * 9 + [str(ticks), "0"] + ["0"] * 4 + [str(threads), "0",
+                                                                              str(int(start_sec * hz)), "0", str(rss_kb // page_kb)]
+                (d / "stat").write_bytes(f"{pid} ({comm}) ".encode() + " ".join(rest).encode() + b" 0 0 0\n")
+                (d / "cmdline").write_bytes(cmdline)
+
+            # 50 s of CPU over 500 s alive = 10 %; 400 MiB RSS of 2000 MiB = 20 %
+            add(4242, "python3", 50 * hz, 500.0, 409600, 7, b"python3\0-m\0http.server\0\x1b[2J8000\0")
+            add(17, "kworker/0:1", 0, 1.0, 0, 1, b"")  # kernel thread: no cmdline
+            add(9, "ps", 900 * hz, 999.0, 1024, 1, b"ps\0")  # never listed, like the ps-based reader
+            (proc / "77").mkdir()  # exited between listdir and open
+
+            with mock.patch("subprocess.check_output", side_effect=AssertionError("must not spawn ps")):
+                rows = read_process_table(limit=5, proc_dir=proc)
+        user = rows[0]["user"]
+        self.assertTrue(user)
+        self.assertEqual(rows, [
+            {"pid": 4242, "cpu_pct": 10.0, "mem_pct": 20.0, "mem_mb": 400.0, "threads": 7, "user": user,
+             "name": "python3", "command": "python3 -m http.server  [2J8000"},
+            {"pid": 17, "cpu_pct": 0.0, "mem_pct": 0.0, "mem_mb": 0.0, "threads": 1, "user": user,
+             "name": "kworker/0:1", "command": "[kworker/0:1]"},
+        ])
 
     def test_unauthenticated_viewers_do_not_see_commands_users_or_mounts(self) -> None:
         from phonecluster.dashboard import _redact_unauthenticated_summary

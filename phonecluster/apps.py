@@ -18,7 +18,9 @@ import math
 import os
 import re
 import socket
+import stat
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -479,6 +481,56 @@ def analyze_profile_security(raw: Any) -> dict[str, Any]:
 # App Catalog (built-in `apps/` + custom `apps/custom/`)
 # ---------------------------------------------------------------------------
 
+def _copy_profile(value: Any) -> Any:
+    """Copy a validated profile (plain JSON types only) so callers may mutate what they get back."""
+    if type(value) is dict:
+        return {k: (_copy_profile(v) if type(v) in _CONTAINERS else v) for k, v in value.items()}
+    if type(value) is list:
+        return [(_copy_profile(v) if type(v) in _CONTAINERS else v) for v in value]
+    return value
+
+
+_CONTAINERS = (dict, list)
+
+
+# Parsed + validated profiles keyed by file path. Validation dominates catalog loading (~70 % of
+# the cost for 250+ profiles), and the dashboard, scheduler and log views read the catalog often,
+# so each file is parsed again only when its stat signature (inode, size, mtime) changes.
+_PROFILE_CACHE_LOCK = threading.Lock()
+_PROFILE_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, Any] | None, str]] = {}
+
+
+def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _load_profile_file(path: Path, sig: tuple[int, int, int, int] | None) -> dict[str, Any]:
+    """Return the validated profile at `path` (shared cached object: copy before handing it out).
+
+    Raises OSError/ValueError like the uncached read. Failures are cached too, so a broken custom
+    profile is reported once per change instead of on every catalog listing.
+    """
+    key = str(path)
+    if sig is not None:
+        with _PROFILE_CACHE_LOCK:
+            hit = _PROFILE_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            if hit[1] is None:
+                raise ValueError(hit[2])
+            return hit[1]
+    try:
+        clean = validate_profile(json.loads(path.read_text(encoding="utf-8")))
+    except ValueError as exc:
+        if sig is not None:
+            with _PROFILE_CACHE_LOCK:
+                _PROFILE_CACHE[key] = (sig, None, str(exc))
+        raise
+    if sig is not None:
+        with _PROFILE_CACHE_LOCK:
+            _PROFILE_CACHE[key] = (sig, clean, "")
+    return clean
+
+
 class AppCatalog:
     """Loads built-in starter apps and manages custom user-imported profiles."""
 
@@ -497,19 +549,32 @@ class AppCatalog:
         category: str | None = None,
         search: str | None = None,
     ) -> list[dict[str, Any]]:
-        profiles: dict[str, dict[str, Any]] = {}
+        profiles: dict[str, tuple[dict[str, Any], str]] = {}
         for folder, source in ((self.apps_dir, "builtin"), (self.custom_dir, "custom")):
             if not folder.is_dir():
                 continue
-            for p in sorted(folder.glob("*.json")):
+            try:
+                with os.scandir(folder) as it:
+                    entries = sorted((e for e in it if e.name.endswith(".json")), key=lambda e: e.name)
+            except OSError as exc:
+                LOG.warning("Cannot list app profiles in %s: %s", folder, exc)
+                continue
+            for entry in entries:
+                p = Path(entry.path)
                 try:
-                    raw = json.loads(p.read_text(encoding="utf-8"))
-                    clean = validate_profile(raw)
-                    clean["source"] = source
-                    profiles[clean["name"]] = clean
+                    sig = _stat_signature(entry.stat())
+                except OSError:
+                    sig = None
+                try:
+                    with _PROFILE_CACHE_LOCK:
+                        hit = _PROFILE_CACHE.get(entry.path)
+                    fresh = sig is None or hit is None or hit[0] != sig
+                    clean = _load_profile_file(p, sig)
+                    profiles[clean["name"]] = (clean, source)
                 except (OSError, ValueError) as exc:
-                    LOG.warning("Skipping invalid app profile %s: %s", p, exc)
-        items = [profiles[k] for k in sorted(profiles.keys())]
+                    if fresh:  # warn once per file change, not on every listing
+                        LOG.warning("Skipping invalid app profile %s: %s", p, exc)
+        items = [{**_copy_profile(profiles[k][0]), "source": profiles[k][1]} for k in sorted(profiles.keys())]
         cat_f = str(category or "").strip().lower()
         if cat_f and cat_f != "all":
             if cat_f == "custom":
@@ -535,13 +600,35 @@ class AppCatalog:
             items = filtered
         return items
 
+    def listing_token(self) -> tuple[Any, ...]:
+        """Cheap change token for `list_profiles()` (names + stat signatures, no parsing)."""
+        parts: list[Any] = []
+        for folder in (self.apps_dir, self.custom_dir):
+            parts.append(str(folder))
+            try:
+                with os.scandir(folder) as it:
+                    rows = []
+                    for e in it:
+                        if e.name.endswith(".json"):
+                            try:
+                                rows.append((e.name, _stat_signature(e.stat())))
+                            except OSError:
+                                rows.append((e.name, None))
+                parts.extend(sorted(rows))
+            except OSError:
+                parts.append(None)
+        return tuple(parts)
+
     def get_profile(self, name: str) -> dict[str, Any]:
         clean_name = validate_app_name(name)
         for folder, source in ((self.custom_dir, "custom"), (self.apps_dir, "builtin")):
             cand = folder / f"{clean_name}.json"
-            if cand.is_file():
-                raw = json.loads(cand.read_text(encoding="utf-8"))
-                clean = validate_profile(raw)
+            try:
+                st = cand.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                clean = _copy_profile(_load_profile_file(cand, _stat_signature(st)))
                 clean["source"] = source
                 return clean
         raise KeyError(f"App or stack profile '{clean_name}' not found in catalog")

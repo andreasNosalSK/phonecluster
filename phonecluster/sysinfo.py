@@ -25,6 +25,7 @@ CPUINFO_PATH = Path("/proc/cpuinfo")
 CPU_SYS_DIR = Path("/sys/devices/system/cpu")
 THERMAL_DIR = Path("/sys/class/thermal")
 HWMON_DIR = Path("/sys/class/hwmon")
+PROC_DIR = Path("/proc")
 _CPU_HWMON_NAMES = {"coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal", "soc_thermal", "scpi_sensors"}
 
 # Filesystems that hold user data; pseudo filesystems (proc, tmpfs, overlay, squashfs ...) are skipped.
@@ -222,9 +223,12 @@ def read_cpu_info(
     temps = []
     try:
         for zone in sorted(thermal_dir.glob("thermal_zone*")):
-            ztype = _read(zone / "type").strip()
+            # Check the cheap type file first: reading a zone's temp makes the kernel poll that sensor,
+            # and phones expose dozens of non-CPU zones (battery, PMIC, skin, modem ...).
+            if not _CPU_THERMAL_RE.search(_read(zone / "type").strip()):
+                continue
             raw = _read(zone / "temp").strip().lstrip("-")
-            if not raw.isdigit() or not _CPU_THERMAL_RE.search(ztype):
+            if not raw.isdigit():
                 continue
             val = int(raw) / (1000.0 if int(raw) > 1000 else 1.0)
             if 0 < val < 150:
@@ -249,12 +253,125 @@ def read_cpu_info(
     }
 
 
-def read_process_table(limit: int = 15, timeout_sec: float = 1.5) -> list[dict[str, Any]]:
+_USER_NAMES: dict[int, str] = {}
+
+
+def _user_name(uid: int) -> str:
+    name = _USER_NAMES.get(uid)
+    if name is None:
+        try:
+            import pwd
+
+            name = pwd.getpwuid(uid).pw_name
+        except (ImportError, KeyError, OverflowError):
+            name = str(uid)
+        if len(_USER_NAMES) < 512:
+            _USER_NAMES[uid] = name
+    return name
+
+
+# Like ps: control characters (newlines, terminal escapes) in names and command lines print as spaces.
+_CTRL_TO_SPACE = bytes(0x20 if (b < 0x20 or b == 0x7F) else b for b in range(256))
+
+
+def _read_small(path: str) -> bytes:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.read(fd, 8192)
+    finally:
+        os.close(fd)
+
+
+def _read_process_table_proc(limit: int, proc_dir: Path) -> list[dict[str, Any]] | None:
+    """`ps -eo pid,pcpu,pmem,rss,nlwp,user,comm,args` computed straight from /proc, without a subprocess.
+
+    The worker samples this every few seconds, and forking + exec'ing `ps` from a 50 MB Python process
+    cost more CPU than the sample itself on phone ARM cores. %CPU and %MEM follow procps: lifetime CPU
+    time over elapsed time since the process started, and resident memory over MemTotal. Only the
+    `limit` busiest rows pay for the owner and command line lookups. Returns None when /proc is not
+    usable, so the caller can fall back to `ps`.
+    """
+    root = str(proc_dir)
+    try:
+        hertz = os.sysconf("SC_CLK_TCK")
+        page_kb = os.sysconf("SC_PAGE_SIZE") // 1024
+        uptime = float(_read_small(f"{root}/uptime").split()[0])
+        mem_total_kb = 0
+        for line in _read_small(f"{root}/meminfo").splitlines():
+            if line.startswith(b"MemTotal:"):
+                mem_total_kb = int(line.split()[1])
+                break
+        names = os.listdir(root)
+    except (OSError, ValueError, IndexError):
+        return None
+    if hertz <= 0 or page_kb <= 0:
+        return None
+    rows: list[tuple[float, float, int, int, int, str]] = []
+    for entry in names:
+        if not entry.isdigit():
+            continue
+        try:
+            raw = _read_small(f"{root}/{entry}/stat")
+        except OSError:
+            continue  # exited between listdir and open, or hidden by hidepid
+        lpar, rpar = raw.find(b"("), raw.rfind(b")")
+        if lpar < 0 or rpar < lpar:
+            continue
+        fields = raw[rpar + 2:].split()
+        if len(fields) < 22:
+            continue
+        try:
+            total_ticks = int(fields[11]) + int(fields[12])
+            threads = int(fields[17])
+            start_ticks = int(fields[19])
+            rss_kb = int(fields[21]) * page_kb
+        except ValueError:
+            continue
+        elapsed = uptime - start_ticks / hertz
+        cpu = (total_ticks / hertz) * 100.0 / elapsed if elapsed > 0 else 0.0
+        mem = rss_kb * 100.0 / mem_total_kb if mem_total_kb > 0 else 0.0
+        comm = raw[lpar + 1:rpar].translate(_CTRL_TO_SPACE).decode("utf-8", errors="replace")
+        rows.append((round(cpu, 1), round(mem, 1), int(entry), rss_kb, threads, comm))
+    if not rows:
+        return None
+    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    out: list[dict[str, Any]] = []
+    for cpu, mem, pid, rss_kb, threads, comm in rows:
+        if comm == "ps":
+            continue
+        try:
+            uid = os.stat(f"{root}/{pid}").st_uid
+            cmdline = _read_small(f"{root}/{pid}/cmdline")
+        except OSError:
+            continue  # exited while we were reading
+        args = cmdline.rstrip(b"\0").translate(_CTRL_TO_SPACE).decode("utf-8", errors="replace").strip()
+        out.append(
+            {
+                "pid": pid,
+                "cpu_pct": cpu,
+                "mem_pct": mem,
+                "mem_mb": round(rss_kb / 1024, 1),
+                "threads": threads,
+                "user": _user_name(uid)[:16],
+                "name": comm[:32],
+                "command": (args or f"[{comm}]")[:120],
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+def read_process_table(limit: int = 15, timeout_sec: float = 1.5, proc_dir: Path = PROC_DIR) -> list[dict[str, Any]]:
     """Top processes by CPU with btop's columns: pid, program, command, threads, user, mem, cpu.
 
-    Keys `pid`, `cpu_pct`, `mem_pct`, `name` match the older `top_processes` format. Returns [] when
-    `ps` cannot produce the extra columns (older toybox), so callers fall back to the old reader.
+    Keys `pid`, `cpu_pct`, `mem_pct`, `name` match the older `top_processes` format. Reads /proc
+    directly when it can and only runs `ps` where /proc is unavailable. Returns [] when `ps` cannot
+    produce the extra columns (older toybox), so callers fall back to the old reader.
     """
+    from_proc = _read_process_table_proc(limit, proc_dir)
+    if from_proc is not None:
+        return from_proc
     ps_bin = shutil.which("ps")
     if not ps_bin:
         return []
