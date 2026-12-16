@@ -14,6 +14,8 @@ throwaway directory, and records the results in `config/backup_status.json`.
   "verify": "daily",            // how often the newest archive is re-checked ("off" = only new ones)
   "include": "stateful",        // "stateful" (apps with data) | "all"
   "stale_after_hours": 0,       // 0 = twice the schedule interval plus an hour
+  "container_test": false,      // also start each checked backup in a throwaway, offline container
+  "container_test_settle_sec": 20,
   "apps": {"homeassistant": {"schedule": "hourly", "retention": 24,
                              "expect_files": ["docker-data/configuration.yaml"]},
            "scratchpad": {"enabled": false}}
@@ -121,6 +123,8 @@ class AppBackupPolicy:
     verify_interval_sec: int  # 0 = verify only archives that were never checked
     stale_after_sec: int
     expect_files: tuple[str, ...] = ()
+    container_test: bool = False
+    container_settle_sec: int = 20
 
     @property
     def interval_sec(self) -> int:
@@ -139,6 +143,9 @@ class BackupPolicy:
     stale_after_hours: float = 0.0
     retry_after_min: int = 30
     target_dir: str = ""
+    container_test: bool = False
+    container_test_settle_sec: int = 20
+    container_test_pull: bool = True
     apps: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
@@ -159,6 +166,12 @@ class BackupPolicy:
             retry_min = int(data.get("retry_after_min", 30) or 30)
         except (TypeError, ValueError):
             raise ValueError("backups.stale_after_hours and backups.retry_after_min must be numbers") from None
+        try:
+            settle = int(data.get("container_test_settle_sec", 20) or 20)
+        except (TypeError, ValueError):
+            raise ValueError("backups.container_test_settle_sec must be a whole number of seconds") from None
+        if not (5 <= settle <= 600):
+            raise ValueError(f"backups.container_test_settle_sec must be between 5 and 600 (got {settle})")
         if stale_h < 0 or retry_min < 1:
             raise ValueError("backups.stale_after_hours must be >= 0 and backups.retry_after_min >= 1")
         apps_raw = data.get("apps") or {}
@@ -181,6 +194,9 @@ class BackupPolicy:
             stale_after_hours=stale_h,
             retry_after_min=retry_min,
             target_dir=str(data.get("target_dir") or "").strip(),
+            container_test=bool(data.get("container_test", False)),
+            container_test_settle_sec=settle,
+            container_test_pull=bool(data.get("container_test_pull", True)),
             apps=apps,
         )
         for name in apps:
@@ -214,6 +230,8 @@ class BackupPolicy:
             app=app, enabled=enabled, schedule=schedule, at_minute=at_minute, weekday=self.weekday,
             retention=retention, verify_interval_sec=SCHEDULE_INTERVALS.get(verify, 0),
             stale_after_sec=stale_sec, expect_files=tuple(e.strip() for e in expect),
+            container_test=bool(over.get("container_test", self.container_test)),
+            container_settle_sec=self.container_test_settle_sec,
         )
 
 
@@ -375,6 +393,9 @@ class AppBackupManager:
         self._last_policy_error = ""
         self._stale_alerted: set[str] = set()
         self._store: BackupStatusStore | None = None
+        from .restore_container_test import run_container_restore_test
+
+        self.container_test_fn: Callable[..., dict[str, Any]] = run_container_restore_test  # replaceable in tests
         self.eval_interval_sec = 60.0  # schedules are minute-grained; avoid re-reading state every poll
         self._next_eval = 0.0
 
@@ -632,14 +653,19 @@ class AppBackupManager:
         try:
             res.update(verify_archive_by_restore(
                 self.read_archive_plain(arc), app, stateful=self._is_stateful(app),
-                expect_files=apol.expect_files,
+                expect_files=apol.expect_files, container_check=self._container_check(app, apol),
             ))
             res["checks"].insert(0, "checksum matches the one recorded at backup time")
         except (ValueError, OSError, RuntimeError) as exc:
             res["ok"] = False
             res["error"] = str(exc)
+            if str(exc).startswith("Container test:"):
+                res["container_test"] = {"result": "failed", "detail": str(exc)[len("Container test: "):]}
 
         def _apply(entry: dict[str, Any]) -> None:
+            if res.get("container_test"):
+                entry["last_container_test"] = {"at": int(now), "result": res["container_test"].get("result"),
+                                                "detail": str(res["container_test"].get("detail") or "")[:500]}
             entry["last_verify_at"] = int(now)
             entry["last_verify_ok"] = bool(res["ok"])
             entry["last_verified_snapshot_id"] = arc.get("snapshot_id")
@@ -655,6 +681,21 @@ class AppBackupManager:
                         f"The newest backup of '{app}' ({arc.get('snapshot_id')}) did not pass its restore test: "
                         f"{res.get('error')}. Run `pc backup run {app}` to make a fresh one.", severity="critical")
         return res
+
+    def _container_check(self, app: str, apol: AppBackupPolicy) -> Callable[[Path, dict[str, Any]], dict[str, Any]] | None:
+        if not apol.container_test:
+            return None
+        try:
+            profile = self.controller.apps.catalog.get_profile(app)
+        except (KeyError, ValueError, OSError):
+            return None
+        pull = self.policy().container_test_pull
+        runner = self.container_test_fn
+
+        def check(root: Path, meta: dict[str, Any]) -> dict[str, Any]:
+            return runner(app, profile, root, meta, settle_sec=apol.container_settle_sec, pull=pull)
+
+        return check
 
     # -- status -----------------------------------------------------------
 
@@ -708,6 +749,8 @@ class AppBackupManager:
                 "last_verify_ok": entry.get("last_verify_ok"),
                 "last_verified_ok_at": entry.get("last_verified_ok_at"),
                 "last_verify_error": entry.get("last_verify_error") or "",
+                "container_test": apol.container_test,
+                "last_container_test": entry.get("last_container_test"),
                 "archives": len(entry.get("archives") or []),
                 "next_due_at": int(slot + interval) if (apol.enabled and slot) else None,
                 "stale": stale,
@@ -820,6 +863,7 @@ def verify_archive_by_restore(
     stateful: bool,
     expect_files: tuple[str, ...] = (),
     work_dir: Path | None = None,
+    container_check: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Restore the app's files into a private throwaway directory and check them.
 
@@ -878,10 +922,19 @@ def verify_archive_by_restore(
                 if not ok:
                     raise ValueError(f"Database {rel!r} is damaged: {'; '.join(msgs)}")
                 sqlite_checked.append(rel)
+        container: dict[str, Any] | None = None
+        if container_check is not None:
+            container = container_check(root, meta)
+            if container.get("result") == "failed":
+                raise ValueError(f"Container test: {container.get('detail')}")
     checks.append(f"restored {len(mine)} files ({_fmt_size(total)}) into a throwaway folder and read them back")
     if sqlite_checked:
         checks.append(f"{len(sqlite_checked)} SQLite database(s) passed integrity_check")
+    if container is not None:
+        checks.append(("container test: " if container.get("result") == "passed" else "container test skipped: ")
+                      + str(container.get("detail") or ""))
     return {
+        "container_test": container,
         "ok": True,
         "checks": checks,
         "files_restored": len(mine),

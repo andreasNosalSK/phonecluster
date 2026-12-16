@@ -7825,7 +7825,16 @@ function renderReliabilityPanel(data) {
         tr.appendChild(stTd);
         tr.appendChild(_usbhEl('td', '', _relAge(r.last_success_at, now)));
         tr.appendChild(_usbhEl('td', '', _relSize(r.last_size_bytes)));
-        tr.appendChild(_usbhEl('td', '', _relAge(r.last_verified_ok_at, now)));
+        const verTd = _usbhEl('td', '', _relAge(r.last_verified_ok_at, now));
+        const ct = r.last_container_test || null;
+        if (r.container_test && ct && ct.result) {
+          verTd.appendChild(document.createTextNode(' '));
+          const ctPill = _usbhPill(ct.result === 'passed' ? 'ok' : (ct.result === 'failed' ? 'bad' : 'neutral'),
+            ct.result === 'passed' ? 'container ok' : (ct.result === 'failed' ? 'container failed' : 'container skipped'));
+          ctPill.title = String(ct.detail || '');
+          verTd.appendChild(ctPill);
+        }
+        tr.appendChild(verTd);
         tr.appendChild(_usbhEl('td', '', _REL_MODE[modes[r.app]] || '-'));
         const act = _usbhEl('td');
         const job = jobs[r.app];

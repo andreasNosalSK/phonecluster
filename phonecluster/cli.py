@@ -5951,6 +5951,9 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
                 print(f"  {r['app']}: last error: {r['last_error']}")
             if r["last_verify_ok"] is False:
                 print(f"  {r['app']}: last check failed: {r['last_verify_error']}")
+            ct = r.get("last_container_test") or {}
+            if r.get("container_test") and ct.get("result") in {"passed", "skipped"}:
+                print(f"  {r['app']}: container test {ct['result']}: {str(ct.get('detail') or '').splitlines()[0]}")
         return 0
 
     target = str(getattr(args, "app", "") or "").strip()

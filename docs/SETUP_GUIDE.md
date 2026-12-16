@@ -457,6 +457,7 @@ Short-lived commands such as `pc status` never move apps; only the running dashb
 | `stale_after_hours` | Alert when the last good backup is older than this (default: twice the schedule plus one hour). |
 | `expect_files` | Per app: patterns (relative to the app's data, e.g. `docker-data/*.db`) that must be in every backup. |
 | `target_dir` | Where archives go. Default: `<auto_update.master_backup_dir>/apps/<app>/`. |
+| `container_test` | `true` (cluster-wide or per app) also starts each checked backup in a throwaway container on the Master. Off by default. `container_test_settle_sec` (default 20) is how long it must keep running; `container_test_pull: false` stops it from downloading images. |
 
 What happens on each run:
 
@@ -471,6 +472,15 @@ What happens on each run:
    that the archive opens, every file matches the manifest's SHA-256, the app's settings are there, apps with
    data really contain data files, `expect_files` match, each restored file reads back correctly, and SQLite
    databases pass `PRAGMA integrity_check`. The result is stored as **last verified**.
+
+5. With `container_test` on, the restored copy is then started in a throwaway container on the Master using the
+   app's own image, mounts and saved settings. It runs with **no network**, so it cannot talk to real devices or
+   clients while the live app runs elsewhere. The data goes into the container's own temporary volumes, and the
+   container and volumes are removed afterwards. The check passes if the copy keeps running for
+   `container_test_settle_sec` or reports healthy. It fails, with the app's last log lines, if it exits or reports
+   unhealthy: for example a database that refuses its restored files. It is reported as *skipped*, not failed, when the
+   Master has no Docker or Podman, the app has no container version, or the image is not built for the Master's CPU
+   (an ARM-only image on an x86 Master). It needs the image on the Master, so the first check may download it.
 
 Failures, failed checks and backups older than `stale_after_hours` raise alerts (`pc alerts`). A failed run is
 retried after `retry_after_min` (default 30) minutes. A phone that is offline is not asked for a backup.

@@ -747,6 +747,175 @@ class CliTests(ClusterFixture):
         self.assertIn("Done: 'db' now runs on w2, 2 files restored.", out)
 
 
+class _FakeEngine:
+    kind = "docker"
+    label = "Docker"
+
+    def argv(self, args):
+        return ["docker", *args]
+
+
+class FakeContainerCli:
+    """Answers docker CLI calls; `states` is the sequence of `.State` values `inspect` returns."""
+
+    def __init__(self, states, *, image_present=True, pull_rc=0, pull_err="", start_rc=0, start_err="", logs="") -> None:
+        self.states = list(states)
+        self.image_present, self.pull_rc, self.pull_err = image_present, pull_rc, pull_err
+        self.start_rc, self.start_err, self.logs = start_rc, start_err, logs
+        self.calls: list[list[str]] = []
+        self.env_file_text = ""
+        self.env_file_mode = 0
+
+    def __call__(self, argv, **_kw):
+        import subprocess
+
+        self.calls.append(list(argv))
+        sub = argv[1]
+        out, err, rc = "", "", 0
+        if sub == "image":
+            rc = 0 if self.image_present else 1
+        elif sub == "pull":
+            rc, err = self.pull_rc, self.pull_err
+        elif sub == "create":
+            if "--env-file" in argv:
+                p = Path(argv[argv.index("--env-file") + 1])
+                self.env_file_text, self.env_file_mode = p.read_text(), p.stat().st_mode & 0o777
+        elif sub == "start":
+            rc, err = self.start_rc, self.start_err
+        elif sub == "inspect":
+            st = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+            out = json.dumps(st) + "\n"
+        elif sub == "logs":
+            out = self.logs
+        return subprocess.CompletedProcess(argv, rc, out, err)
+
+    def subcommands(self):
+        return [c[1] for c in self.calls]
+
+
+HA = validate_profile({"name": "homeassistant", "move_requires_restore": True,
+                       "adapters": {"tier3_docker": {"image": "ha:1", "mounts": [{"subpath": "config", "container": "/config"}],
+                                                     "cap_drop": ["NET_RAW"]}}, "ports": []})
+
+
+class ContainerRestoreTestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        (self.root / "docker-data" / "config").mkdir(parents=True)
+        (self.root / "docker-data" / "config" / "configuration.yaml").write_text("x: 1\n")
+        self.clock = Clock(1000.0)
+        self.meta = {"name": "homeassistant", "env": {"TZ": "UTC", "PASSWORD": "s3cret", "TOKEN": "secret://ha-token"}}
+
+    def run_test(self, cli, **kw):
+        from phonecluster.restore_container_test import run_container_restore_test
+
+        return run_container_restore_test("homeassistant", HA, self.root, self.meta, engine=_FakeEngine(), runner=cli,
+                                          sleep=self.clock.advance, monotonic=self.clock, settle_sec=20, **kw)
+
+    def test_passes_when_it_keeps_running_offline_and_always_cleans_up(self):
+        cli = FakeContainerCli([{"Status": "running"}])
+        res = self.run_test(cli)
+        self.assertEqual(res["result"], "passed", res)
+        self.assertIn("kept running for 20s", res["detail"])
+        create = next(c for c in cli.calls if c[1] == "create")
+        self.assertEqual(create[create.index("--network") + 1], "none")
+        self.assertIn("/config", create)  # anonymous volume, not a bind mount of a Master folder
+        self.assertFalse(any(":" in a and a.startswith(str(self.root)) for a in create))
+        self.assertIn("NET_RAW", create)
+        cp = next(c for c in cli.calls if c[1] == "cp")
+        self.assertEqual(cp[2:], ["-a", f"{self.root}/docker-data/config/.", f"{create[create.index('--name') + 1]}:/config"])
+        self.assertEqual(cli.calls[-1][1:4], ["rm", "-f", "-v"])
+        # env: from the backup through a 0600 file, never on the command line; secret:// left out
+        self.assertEqual(cli.env_file_text, "PASSWORD=s3cret\nTZ=UTC\n")
+        self.assertEqual(cli.env_file_mode, 0o600)
+        self.assertFalse(any("s3cret" in a for c in cli.calls for a in c))
+        self.assertEqual(self.clock(), 1020.0)  # waited the settle time on the injected clock only
+
+    def test_exit_or_unhealthy_fails_with_logs(self):
+        cli = FakeContainerCli([{"Status": "running"}, {"Status": "exited", "ExitCode": 1}], logs="boot\nERROR: database is locked\n")
+        res = self.run_test(cli)
+        self.assertEqual(res["result"], "failed")
+        self.assertIn("stopped (exit code 1)", res["detail"])
+        self.assertIn("database is locked", res["detail"])
+        self.assertEqual(cli.calls[-1][1], "rm")
+        res = self.run_test(FakeContainerCli([{"Status": "running", "Health": {"Status": "unhealthy"}}]))
+        self.assertIn("reported unhealthy", res["detail"])
+
+    def test_healthy_passes_without_waiting(self):
+        res = self.run_test(FakeContainerCli([{"Status": "running", "Health": {"Status": "healthy"}}]))
+        self.assertEqual(res["result"], "passed")
+        self.assertEqual(self.clock(), 1000.0)
+
+    def test_skips_instead_of_failing_when_it_cannot_judge(self):
+        from phonecluster.restore_container_test import run_container_restore_test
+
+        with mock.patch("phonecluster.container_engine.resolve_container_engine", return_value=None):
+            res = run_container_restore_test("web", WEB, self.root, {}, runner=FakeContainerCli([{}]))
+        self.assertEqual((res["result"], res["detail"]),
+                         ("skipped", "the Master has no Docker or Podman, so the container test was skipped"))
+        no_adapter = validate_profile({"name": "tool", "adapters": {"tier1_termux": {"start_cmd": "true"}}, "ports": []})
+        res = run_container_restore_test("tool", no_adapter, self.root, {}, engine=_FakeEngine(), runner=FakeContainerCli([{}]))
+        self.assertIn("no container version", res["detail"])
+        res = self.run_test(FakeContainerCli([{}], image_present=False, pull_rc=1, pull_err="no matching manifest for linux/amd64"))
+        self.assertEqual((res["result"], res["detail"]), ("skipped", "image ha:1 is not built for the Master's CPU"))
+        cli = FakeContainerCli([{}], image_present=False)
+        res = self.run_test(cli, pull=False)
+        self.assertEqual(res["result"], "skipped")
+        self.assertNotIn("pull", cli.subcommands())
+
+    def test_start_failure_is_reported_and_cleaned_up(self):
+        cli = FakeContainerCli([{}], start_rc=125, start_err="OCI runtime create failed: permission denied")
+        res = self.run_test(cli)
+        self.assertEqual(res["result"], "failed")
+        self.assertIn("did not start", res["detail"])
+        self.assertEqual(cli.subcommands()[-1], "rm")
+
+
+class ContainerTestInVerifyTests(ClusterFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        PROFILES["homeassistant"] = HA
+        self.addCleanup(PROFILES.pop, "homeassistant", None)
+        self.ctrl.config.backups["apps"] = {"homeassistant": {"container_test": True}}
+        self.place("homeassistant", "w1", {"docker-data/config/configuration.yaml": b"x: 1\n"})
+        self.backups.run_backup("homeassistant")
+        self.seen: list = []
+
+    def fake(self, result):
+        def fn(app, profile, root, meta, *, settle_sec, pull):
+            self.seen.append((app, (root / "docker-data/config/configuration.yaml").read_bytes(), meta["name"], settle_sec))
+            return result
+        return fn
+
+    def test_failed_container_test_fails_the_check_and_alerts(self):
+        self.backups.container_test_fn = self.fake({"result": "failed", "detail": "the restored copy stopped (exit code 1)"})
+        res = self.backups.run_verify("homeassistant")
+        self.assertFalse(res["ok"])
+        self.assertIn("Container test: the restored copy stopped", res["error"])
+        self.assertEqual(self.seen, [("homeassistant", b"x: 1\n", "homeassistant", 20)])
+        self.assertIn("backup:homeassistant:verify", self.alerts.keys())
+        row = self.backups.status()["apps"][0]
+        self.assertEqual(row["last_container_test"]["result"], "failed")
+
+    def test_passed_or_skipped_container_test_is_recorded(self):
+        self.backups.container_test_fn = self.fake({"result": "passed", "detail": "kept running for 20s"})
+        res = self.backups.run_verify("homeassistant")
+        self.assertTrue(res["ok"], res)
+        self.assertIn("container test: kept running for 20s", res["checks"])
+        self.backups.container_test_fn = self.fake({"result": "skipped", "detail": "the Master has no Docker or Podman"})
+        res = self.backups.run_verify("homeassistant")
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.backups.status()["apps"][0]["last_container_test"]["result"], "skipped")
+
+    def test_off_by_default(self):
+        self.ctrl.config.backups["apps"] = {}
+        self.backups.container_test_fn = self.fake({"result": "failed", "detail": "x"})
+        self.assertTrue(self.backups.run_verify("homeassistant")["ok"])
+        self.assertEqual(self.seen, [])
+
+
 class DashboardActionTests(ClusterFixture):
     """The dashboard's Back up now / Check / Restore buttons."""
 
