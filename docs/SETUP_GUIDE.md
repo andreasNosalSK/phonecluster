@@ -494,7 +494,7 @@ pc backup verify /path/to/snap-....tar.gz   # check one archive file (the older 
 ```
 
 The dashboard shows the same per-app table, including last backup and last verified time, under
-**Apps → Backups & failover**.
+**Apps → Backups & failover**, with **Back up now** and **Check** buttons per app (these need the dashboard token).
 
 #### Automatic failover
 
@@ -563,7 +563,9 @@ away (`return_action: "remove"`, the default). Their data stays on that phone in
 again there and their "waiting" entry clears once the phone has been back for `recovery_sec`.
 
 Every step is recorded in `config/failover_state.json`, sent as an alert, listed by `pc failover events`, and shown
-in the dashboard under **Apps → Backups & failover**.
+in the dashboard under **Apps → Backups & failover**. A waiting app there has a **Restore on <node>…** button that
+shows the same data-loss warning and asks you to type the app name. It only works with dashboard login on
+(`pc dashboard-login on`), because restoring moves an app between phones.
 
 ### 3. Declarative Cluster-as-Code (`pc stack`)
 Export a 100% secret-free `cluster-stack.json` suitable for Git, preview drift, and rebuild a cluster idempotently:

@@ -57,6 +57,12 @@ class FakeAlerts:
     def keys(self) -> list[str]:
         return [a["key"] for a in self.sent]
 
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
 
 def _sqlite_bytes() -> bytes:
     with tempfile.TemporaryDirectory() as td:
@@ -739,6 +745,113 @@ class CliTests(ClusterFixture):
         rc, out = self.run_cli("failover", "restore", "db", "--to", "w2", "--yes")
         self.assertEqual(rc, 0, out)
         self.assertIn("Done: 'db' now runs on w2, 2 files restored.", out)
+
+
+class DashboardActionTests(ClusterFixture):
+    """The dashboard's Back up now / Check / Restore buttons."""
+
+    TOKEN = "local-test-token-0123456789"
+
+    def setUp(self) -> None:
+        super().setUp()
+        import urllib.request
+
+        from phonecluster.dashboard import DashboardHTTPServer
+
+        self.ctrl.app_backups = self.backups
+        self.ctrl.failover = self.fo
+        self.srv = DashboardHTTPServer(("127.0.0.1", 0), self.ctrl, config_path=self.cfg_path,
+                                       enable_usb_watchdog=False, enable_transport_prober=False,
+                                       enable_ingress=False, enable_alerts=False)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def req(self, path: str, body: dict | None = None) -> tuple[int, dict]:
+        import urllib.error
+        import urllib.request
+
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": f"Bearer {self.TOKEN}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        r = urllib.request.Request(f"http://127.0.0.1:{self.srv.server_address[1]}{path}", data=data,
+                                   headers=headers, method="POST" if data is not None else "GET")
+        try:
+            with self.opener.open(r, timeout=10) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read() or b"{}")
+
+    def finish_jobs(self) -> None:
+        for t in [t for t in threading.enumerate() if t.name.startswith("dash-")]:
+            t.join(10)
+
+    def test_backup_and_check_buttons(self):
+        self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes()})
+        code, out = self.req("/api/backup/run", {"app": "db"})
+        self.assertEqual((code, out["kind"]), (202, "backup"))
+        self.finish_jobs()
+        code, out = self.req("/api/backup/verify", {"app": "db"})
+        self.assertEqual(code, 202)
+        self.finish_jobs()
+        code, rel = self.req("/api/reliability")
+        self.assertEqual(code, 200)
+        row = rel["backups"]["apps"][0]
+        self.assertEqual((row["app"], row["health"]), ("db", "ok"))
+        self.assertEqual(rel["jobs"][0]["state"], "done")
+        self.assertFalse(rel["can_restore"])
+
+        code, out = self.req("/api/backup/run", {"app": "../etc"})
+        self.assertEqual(code, 400)
+
+    def test_failed_backup_is_reported_on_the_card(self):
+        self.place("db", "w1", {"docker-data/x": b"1"})
+        self.cluster.online["w1"] = False
+        self.req("/api/backup/run", {"app": "db"})
+        self.finish_jobs()
+        job = self.req("/api/reliability")[1]["jobs"][0]
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("could not create the backup", job["error"])
+
+    def test_restore_needs_login_and_the_typed_name(self):
+        self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes()})
+        self.backups.run_backup("db")
+        self.backups.run_verify("db")
+        self.poll(1)
+        self.cluster.online["w1"] = False
+        self.poll(7)
+        body = {"app": "db", "to_node": "w2", "confirm": "db"}
+        code, out = self.req("/api/failover/restore", body)
+        self.assertEqual(code, 403)  # dashboard login is off
+        self.assertIn("pc dashboard-login on", out["error"])
+
+        self.ctrl.config.dashboard_require_auth = True
+        code, out = self.req("/api/failover/restore", {**body, "confirm": "nope"})
+        self.assertEqual(code, 400)
+        self.assertIn("Type the app name (db) to confirm", out["error"])
+        code, out = self.req("/api/failover/restore", {**body, "to_node": "w3"})
+        self.assertEqual(code, 409)  # cordoned phone: refused before anything starts
+        self.assertIn("cordoned", out["error"])
+        self.assertEqual(self.record("db")["node_id"], "w1")
+
+        code, out = self.req("/api/failover/restore", body)
+        self.assertEqual(code, 202, out)
+        self.finish_jobs()
+        self.assertEqual(self.record("db")["node_id"], "w2")
+        rel = self.req("/api/reliability")[1]
+        self.assertEqual(rel["jobs"][0]["state"], "done")
+        self.assertTrue(rel["can_restore"])
+        self.assertEqual(rel["failover"]["pending"], [])
+
+    def test_restore_refused_while_the_phone_is_online(self):
+        self.ctrl.config.dashboard_require_auth = True
+        self.place("web", "w1")
+        code, out = self.req("/api/failover/restore", {"app": "web", "confirm": "web"})
+        self.assertEqual(code, 409)
+        self.assertIn("w1 is online", out["error"])
 
 
 # ---------------------------------------------------------------------------

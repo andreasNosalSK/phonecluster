@@ -7781,6 +7781,8 @@ function renderReliabilityPanel(data) {
   const b = (data && data.backups) || {};
   const f = (data && data.failover) || {};
   const now = Number(b.now || f.now || Date.now() / 1000);
+  const jobs = {};
+  (Array.isArray(data && data.jobs) ? data.jobs : []).forEach(j => { if (j && j.app) jobs[j.app] = j; });
   const chips = document.getElementById('reliability-chips');
   if (chips) {
     chips.replaceChildren();
@@ -7807,7 +7809,7 @@ function renderReliabilityPanel(data) {
       const table = _usbhEl('table');
       const thead = _usbhEl('thead');
       const hr = _usbhEl('tr');
-      ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Last verified', 'If its phone dies'].forEach(h => hr.appendChild(_usbhEl('th', '', h)));
+      ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Last verified', 'If its phone dies', ''].forEach(h => hr.appendChild(_usbhEl('th', '', h)));
       thead.appendChild(hr);
       table.appendChild(thead);
       const tb = _usbhEl('tbody');
@@ -7825,6 +7827,32 @@ function renderReliabilityPanel(data) {
         tr.appendChild(_usbhEl('td', '', _relSize(r.last_size_bytes)));
         tr.appendChild(_usbhEl('td', '', _relAge(r.last_verified_ok_at, now)));
         tr.appendChild(_usbhEl('td', '', _REL_MODE[modes[r.app]] || '-'));
+        const act = _usbhEl('td');
+        const job = jobs[r.app];
+        if (job && job.state === 'running') {
+          act.appendChild(_usbhPill('warn', ({ backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…' }[job.kind] || 'Working…')));
+        } else {
+          if (r.deployed && r.health !== 'off') {
+            const bBtn = _usbhEl('button', 'small', 'Back up now');
+            bBtn.title = 'Back up ' + r.app + ' from ' + (r.node_id || 'its phone') + ' now';
+            bBtn.addEventListener('click', () => startReliabilityAction('/api/backup/run', { app: r.app }, 'Backup of ' + r.app + ' started'));
+            act.appendChild(bBtn);
+          }
+          if (r.archives) {
+            const vBtn = _usbhEl('button', 'small', 'Check');
+            vBtn.title = 'Test-restore the newest backup of ' + r.app + ' into a throwaway folder';
+            vBtn.style.marginLeft = '4px';
+            vBtn.addEventListener('click', () => startReliabilityAction('/api/backup/verify', { app: r.app }, 'Checking the newest backup of ' + r.app));
+            act.appendChild(vBtn);
+          }
+          if (job && job.state === 'failed') {
+            const fail = _usbhPill('bad', 'Last ' + job.kind + ' failed');
+            fail.title = job.error || '';
+            fail.style.marginLeft = '4px';
+            act.appendChild(fail);
+          }
+        }
+        tr.appendChild(act);
         tb.appendChild(tr);
       });
       table.appendChild(tb);
@@ -7842,6 +7870,21 @@ function renderReliabilityPanel(data) {
         ? ' Restore on another phone: pc failover restore ' + p.app + ' --to ' + (p.suggested_node || '<node>') + ' (backup ' + _relAge(p.backup_created_at, now) + '; newer changes are lost)'
         : ' No verified backup; it returns with ' + p.from_node + '.';
       line.appendChild(document.createTextNode(' ' + p.app + ' is down with ' + p.from_node + '.' + cmd));
+      const job = jobs[p.app];
+      if (job && job.state === 'running') {
+        line.appendChild(document.createTextNode(' '));
+        line.appendChild(_usbhPill('warn', 'Restoring…'));
+      } else if (p.backup_snapshot_id || p.stateless) {
+        const target = p.suggested_node || '';
+        const rBtn = _usbhEl('button', 'small', target ? 'Restore on ' + target + '…' : 'Restore elsewhere…');
+        rBtn.style.marginLeft = '6px';
+        if (!(data && data.can_restore)) {
+          rBtn.disabled = true;
+          rBtn.title = 'Restoring from the dashboard needs dashboard login: pc dashboard-login on';
+        }
+        rBtn.addEventListener('click', () => restoreFromDashboard(p, target, now));
+        line.appendChild(rBtn);
+      }
       waiting.appendChild(line);
     });
     (f.stale_copies || []).forEach(c => {
@@ -7867,6 +7910,29 @@ function renderReliabilityPanel(data) {
   }
 }
 
+let _relPollTimer = null;
+
+async function startReliabilityAction(url, payload, startedMsg) {
+  const res = await authPost(url, payload);
+  if (res && res.error) { showToast(res.error, 'bad'); return; }
+  showToast(startedMsg, 'ok');
+  loadReliabilityPanel();
+}
+
+async function restoreFromDashboard(p, target, now) {
+  const when = p.backup_created_at ? new Date(Number(p.backup_created_at) * 1000).toLocaleString() : '';
+  const msg = p.backup_snapshot_id
+    ? 'Restore ' + p.app + ' on ' + (target || 'the best other phone') + ' from the backup taken ' + when + ' (' + _relAge(p.backup_created_at, now) + ').\n\n'
+      + 'Anything ' + p.app + ' saved after that backup will NOT be in the restored copy. The old copy on ' + p.from_node
+      + ' is kept and stopped when that phone returns.\n\nType the app name to confirm:'
+    : 'Redeploy ' + p.app + ' on ' + (target || 'the best other phone') + '? It keeps no data.\n\nType the app name to confirm:';
+  const typed = (typeof prompt === 'function') ? prompt(msg, '') : null;
+  if (typed === null) return;
+  if (String(typed).trim() !== p.app) { showToast('Not restored: the name did not match.', 'warn'); return; }
+  await startReliabilityAction('/api/failover/restore', { app: p.app, to_node: target || undefined, confirm: p.app },
+    'Restoring ' + p.app + (target ? ' on ' + target : '') + '…');
+}
+
 async function loadReliabilityPanel() {
   if (!getToken()) return;
   try {
@@ -7878,6 +7944,12 @@ async function loadReliabilityPanel() {
       return;
     }
     renderReliabilityPanel(d);
+    // While something started here is still running, refresh until it finishes.
+    clearTimeout(_relPollTimer);
+    const busy = Array.isArray(d.jobs) && d.jobs.some(j => j && j.state === 'running');
+    if (busy && document.getElementById('panel-apps')?.classList.contains('active')) {
+      _relPollTimer = setTimeout(loadReliabilityPanel, 3000);
+    }
   } catch (_e) {
     /* keep existing state */
   }
@@ -9556,6 +9628,8 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
         self._shutdown_event = threading.Event()
         self.sse_limiter = SSEClientLimiter(max_clients=4)
+        self.reliability_jobs: dict[str, dict[str, Any]] = {}  # dashboard-started backup/verify/restore per app
+        self.reliability_jobs_lock = threading.Lock()
         self.adb_rndis_hook = AdbRndisRecoveryHook(
             self.autoupdate_engine.state_dir,
             enabled=bool(getattr(controller.config.usb_watchdog, "enabled", False)),
@@ -10170,6 +10244,68 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return self._require_auth()
         return True
 
+    def _handle_reliability_action(self, path: str, body: dict[str, Any]) -> None:
+        """Start a backup, a backup check or a failover restore in the background (one per app at a time)."""
+        from .config import validate_app_name, validate_node_id
+
+        ctrl = self.server.controller
+        try:
+            app = validate_app_name(str(body.get("app") or ""))
+            to_node = validate_node_id(str(body["to_node"])) if body.get("to_node") else None
+        except (ValueError, TypeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        if path == "/api/failover/restore":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            if str(body.get("confirm") or "") != app:
+                self._send_json(HTTPStatus.BAD_REQUEST, {
+                    "error": f"Type the app name ({app}) to confirm. Changes made after its backup will be lost"})
+                return
+            try:
+                plan = ctrl.failover.plan_restore(app, to_node=to_node)
+            except (KeyError, ValueError, RuntimeError, OSError) as exc:
+                msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+                self._send_json(HTTPStatus.CONFLICT, {"error": msg})
+                return
+            target = plan["to_node"]
+            kind = "restore"
+
+            def work() -> dict[str, Any]:
+                return ctrl.failover.restore(app, to_node=target, confirmed=True, reason="dashboard restore")
+        elif path == "/api/backup/run":
+            kind = "backup"
+
+            def work() -> dict[str, Any]:
+                return ctrl.app_backups.run_backup(app)
+        else:
+            kind = "verify"
+
+            def work() -> dict[str, Any]:
+                return ctrl.app_backups.run_verify(app)
+
+        jobs = self.server.reliability_jobs
+        with self.server.reliability_jobs_lock:
+            running = jobs.get(app)
+            if running and running.get("state") == "running":
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"A {running['kind']} of '{app}' is already running"})
+                return
+            jobs[app] = {"app": app, "kind": kind, "state": "running", "started_at": int(time.time())}
+
+        def runner() -> None:
+            try:
+                res = work()
+                ok, err = bool(res.get("ok")), str(res.get("error") or "")
+            except Exception as exc:  # reported on the card instead of a silent thread death
+                LOG.exception("Dashboard %s of %s failed", kind, app)
+                ok, err = False, str(exc)
+            with self.server.reliability_jobs_lock:
+                jobs[app] = {"app": app, "kind": kind, "state": "done" if ok else "failed", "error": err[:300],
+                             "finished_at": int(time.time())}
+
+        threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
+        self._send_json(HTTPStatus.ACCEPTED, {"started": True, "app": app, "kind": kind, "to_node": to_node})
+
     def _require_strict_dashboard_auth_lock(self) -> bool:
         """Enforce HTTP 403 lockout on sensitive mutating routes unless `--require-auth` is enabled."""
         if not self.server.login_required():
@@ -10461,9 +10597,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 )
             elif path == "/api/reliability":
                 ctrl = self.server.controller
+                with self.server.reliability_jobs_lock:
+                    jobs = [dict(j) for j in self.server.reliability_jobs.values()]
                 self._send_json(HTTPStatus.OK, {
                     "backups": ctrl.app_backups.status(),
                     "failover": ctrl.failover.status(event_limit=20),
+                    "jobs": jobs,
+                    "can_restore": self.server.login_required(),
                 })
             elif path == "/api/cron":
                 st = self.server.controller.cron.status()
@@ -10939,6 +11079,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/wan-failover/config",
             "/api/cron/trigger",
             "/api/cron/pause",
+            "/api/backup/run",
+            "/api/backup/verify",
+            "/api/failover/restore",
             "/api/ingress/hostname/register",
             "/api/ingress/hostname/remove",
         }
@@ -13478,6 +13621,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                         return
             self._send_json(HTTPStatus.OK, {"ok": True, "wan_failover": ctrl.wan_failover.status()})
+
+        elif path in {"/api/backup/run", "/api/backup/verify", "/api/failover/restore"}:
+            self._handle_reliability_action(path, body)
 
         elif path == "/api/cron/trigger":
             if not self._require_strict_dashboard_auth_lock():
