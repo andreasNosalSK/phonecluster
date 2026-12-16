@@ -624,7 +624,59 @@ class FailoverManager:
         if res.get("ok"):
             with self.store().edit() as st:
                 st["pending"].pop(app, None)
+            moved = self._retarget_hostname_routes(app, from_node, str(res.get("node_id") or ""),
+                                                   str(rec.get("adapter") or ""), str(res.get("adapter") or ""),
+                                                   ingress, save)
+            if moved:
+                res["hostname_routes"] = moved
         return res
+
+    def _retarget_hostname_routes(self, app: str, from_node: str, to_node: str, old_adapter: str,
+                                  new_adapter: str, ingress: Any, save: Any) -> list[str]:
+        """Point the app's friendly HTTPS hostnames (`*.home.arpa`) at the phone it now runs on."""
+        if not to_node:
+            return []
+        with self.controller.config_lock:
+            routes = [dict(r) for r in getattr(self.controller.config, "hostname_routes", []) or [] if isinstance(r, dict)]
+            try:
+                src = self.controller.config.get_node(from_node)
+                dst = self.controller.config.get_node(to_node)
+            except KeyError:
+                return []
+        transport = getattr(self.controller, "transport", None)
+        old_hosts = {h for h in (src.host, getattr(src, "wifi_host", ""), getattr(src, "usb_host", "")) if h}
+        try:
+            if transport is not None:
+                old_hosts.add(transport.data_host(src))
+            new_host = transport.data_host(dst) if transport is not None else dst.host
+        except Exception:
+            new_host = dst.host
+        port_map: dict[int, int] = {}
+        try:
+            prof = self.controller.apps.catalog.get_profile(app)
+            for spec in prof.get("ports") or []:
+                a = self.controller.apps._worker_port_for_adapter(prof, old_adapter or new_adapter, spec)
+                b = self.controller.apps._worker_port_for_adapter(prof, new_adapter or old_adapter, spec)
+                port_map[int(a)] = int(b)
+        except Exception:
+            port_map = {}
+        moved: list[str] = []
+        for r in routes:
+            if r.get("app_name") != app or r.get("target_host") not in old_hosts:
+                continue
+            updated = {**r, "target_host": new_host,
+                       "target_port": port_map.get(int(r.get("target_port") or 0), int(r.get("target_port") or 0))}
+            try:
+                ingress.register_hostname_route(updated, save_fn=save)
+                moved.append(str(r.get("hostname")))
+            except Exception as exc:
+                self._event("hostname_failed",
+                            f"Could not point https://{r.get('hostname')} at {to_node}: {exc}. "
+                            f"Update it with `pc ingress hostname-add` or the dashboard", app=app, node_id=from_node)
+        if moved:
+            self._event("hostnames_moved", f"{', '.join(moved)} now point at {to_node} ({new_host})",
+                        app=app, node_id=from_node, to_node=to_node)
+        return moved
 
     def _plan(self, app: str, to_node: str | None, snapshot_id: str, require_offline_poll: bool) -> dict[str, Any]:
         from .apps import select_node_for_app

@@ -523,7 +523,7 @@ When a phone is down, each app on it is handled by its mode:
 
 | Mode | Default for | What happens |
 |---|---|---|
-| `auto` | apps without persistent data | Redeployed on the best other phone with the normal placement rules (cordoned, quarantined, overheated or too-full phones are skipped). Its saved settings, environment and routes go with it. |
+| `auto` | apps without persistent data | Redeployed on the best other phone with the normal placement rules (cordoned, quarantined, overheated or too-full phones are skipped). Its saved settings, environment, ingress ports and friendly `.home.arpa` hostnames go with it. |
 | `manual` | apps with data | Not moved. A critical alert names the newest verified backup and the exact command to restore it elsewhere. |
 | `auto_restore` | opt-in | Restored automatically on another phone from the newest **verified** backup, if it is younger than `auto_restore_max_age_hours`. Otherwise it falls back to `manual` and the alert says why. |
 | `pinned` | opt-in | Never moved (for example an app wired to a USB stick on that phone). It comes back with the phone. |

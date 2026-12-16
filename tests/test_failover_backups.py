@@ -668,6 +668,22 @@ class FailoverTests(ClusterFixture):
         self.assertIn("failover:web:failed", self.alerts.keys())
         self.assertTrue(self.fo_state()["pending"]["web"]["stateless"])
 
+    def test_hostname_routes_follow_the_moved_app(self):
+        self.ctrl.config.hostname_routes = [
+            {"hostname": "web.home.arpa", "app_name": "web", "target_host": "127.0.0.11", "target_port": 8123},
+            {"hostname": "other.home.arpa", "app_name": "other", "target_host": "127.0.0.11", "target_port": 9000},
+        ]
+        self.place("web", "w1")
+        self.poll(1)
+        self.go_down("w1")
+        routes = {r["hostname"]: r for r in self.ctrl.config.hostname_routes}
+        self.assertEqual(routes["web.home.arpa"]["target_host"], "127.0.0.12")  # w2
+        self.assertEqual(routes["web.home.arpa"]["target_port"], 8123)
+        self.assertEqual(routes["other.home.arpa"]["target_host"], "127.0.0.11")  # another app: untouched
+        saved = {r["hostname"]: r for r in load_config(self.cfg_path).hostname_routes}
+        self.assertEqual(saved["web.home.arpa"]["target_host"], "127.0.0.12")
+        self.assertIn("hostnames_moved", [e["kind"] for e in self.fo_state()["events"]])
+
     def test_status_reports_nodes_modes_and_events(self):
         self.place("web", "w1")
         self.place("db", "w2", {"docker-data/x": b"1"})
