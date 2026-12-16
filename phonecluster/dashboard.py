@@ -1294,6 +1294,17 @@ DASHBOARD_HTML = r"""<!doctype html>
         <p class="hint" style="margin-top:0;">Every app restarts by itself if it crashes, survives reboots, and heavy apps pause while a phone is too hot. Logs and generated logins: <strong>Logs &amp; logins</strong>. Terminal: <code class="mono">pc apps ps</code>.</p>
         <div id="apps-deployed-table" class="hint" style="margin-bottom:10px;">Log in (top of the page) to inspect and manage supervised services.</div>
       </div>
+      <div class="card" id="reliability-card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Backups &amp; failover</h2>
+          <button class="small" onclick="loadReliabilityPanel()">Refresh</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Scheduled backups are checked by restoring them into a throwaway folder. If a phone stays offline, apps without data move automatically; apps with data wait for <code class="mono">pc failover restore &lt;app&gt; --to &lt;node&gt;</code>. Settings: <code class="mono">"backups"</code> and <code class="mono">"failover"</code> in cluster.json.</p>
+        <div id="reliability-chips" class="row" style="margin:0 0 8px 0;"></div>
+        <div id="reliability-backups" class="hint">Log in to see backup and failover status.</div>
+        <div id="reliability-waiting" style="margin-top:8px;"></div>
+        <div id="reliability-events" style="margin-top:8px;"></div>
+      </div>
     </section>
 
     <!-- DEPLOY: catalog, profile details, custom import -->
@@ -3798,7 +3809,7 @@ function selectTab(name, opts) {
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') loadNetworkCenter();
-  if (name === 'apps') loadDeployedServices();
+  if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); }
   if (name === 'deploy') loadAppCatalog();
   if (name === 'logs') loadLogsTab();
   if (name === 'ingress') loadIngressRoutes();
@@ -7745,6 +7756,133 @@ async function deployCatalogApp(name, isOptIn, btnEl) {
   });
 }
 
+function _relAge(ts, now) {
+  if (!ts) return 'never';
+  const s = Math.max(0, Number(now) - Number(ts));
+  if (s < 90) return Math.round(s) + 's ago';
+  if (s < 5400) return Math.round(s / 60) + ' min ago';
+  if (s < 172800) return Math.round(s / 3600) + ' h ago';
+  return Math.round(s / 86400) + ' days ago';
+}
+
+function _relSize(n) {
+  n = Number(n || 0);
+  if (!n) return '-';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : String(n)) + ' ' + u[i];
+}
+
+const _REL_TONE = { ok: 'ok', unverified: 'warn', pending: 'neutral', retrying: 'warn', stale: 'bad', failing: 'bad', off: 'neutral' };
+const _REL_MODE = { auto: 'moves automatically', manual: 'alert + restore offer', auto_restore: 'auto-restores from backup', pinned: 'pinned, stays down' };
+
+function renderReliabilityPanel(data) {
+  const b = (data && data.backups) || {};
+  const f = (data && data.failover) || {};
+  const now = Number(b.now || f.now || Date.now() / 1000);
+  const chips = document.getElementById('reliability-chips');
+  if (chips) {
+    chips.replaceChildren();
+    chips.appendChild(_usbhPill(b.enabled ? 'ok' : 'neutral', 'Scheduled backups: ' + (b.enabled ? 'on' : 'off')));
+    chips.appendChild(_usbhPill(f.enabled ? 'ok' : 'neutral', 'Automatic failover: ' + (f.enabled ? 'on' : 'off')));
+    Object.entries(f.nodes || {}).forEach(([nid, info]) => {
+      const st = String((info && info.state) || 'unknown');
+      const tone = st === 'online' ? 'ok' : (st === 'down' ? 'bad' : (st === 'unknown' ? 'neutral' : 'warn'));
+      let label = nid + ': ' + ({ online: 'online', suspect: 'missing polls', down: 'DOWN', recovering: 'back, settling', unknown: 'not seen yet' }[st] || st);
+      if (st === 'suspect' && info.failover_in_sec !== undefined) label += ' (acts in ' + info.failover_in_sec + 's)';
+      chips.appendChild(_usbhPill(tone, label));
+    });
+    [b.policy_error, f.policy_error].filter(Boolean).forEach(err => chips.appendChild(_usbhPill('bad', 'Settings problem: ' + err)));
+  }
+  const wrap = document.getElementById('reliability-backups');
+  if (wrap) {
+    wrap.replaceChildren();
+    const rows = Array.isArray(b.apps) ? b.apps : [];
+    if (!rows.length) {
+      wrap.textContent = 'No deployed apps yet.';
+    } else {
+      const box = _usbhEl('div');
+      box.style.overflowX = 'auto';
+      const table = _usbhEl('table');
+      const thead = _usbhEl('thead');
+      const hr = _usbhEl('tr');
+      ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Last verified', 'If its phone dies'].forEach(h => hr.appendChild(_usbhEl('th', '', h)));
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tb = _usbhEl('tbody');
+      const modes = f.app_modes || {};
+      rows.forEach(r => {
+        const tr = _usbhEl('tr');
+        tr.appendChild(_usbhEl('td', 'mono', r.app));
+        tr.appendChild(_usbhEl('td', '', r.node_id || '-'));
+        const stTd = _usbhEl('td');
+        stTd.appendChild(_usbhPill(_REL_TONE[r.health] || 'neutral', String(r.health || '').toUpperCase()));
+        if (r.last_error && r.health !== 'ok') stTd.title = r.last_error;
+        if (r.last_verify_ok === false && r.last_verify_error) stTd.title = 'Check failed: ' + r.last_verify_error;
+        tr.appendChild(stTd);
+        tr.appendChild(_usbhEl('td', '', _relAge(r.last_success_at, now)));
+        tr.appendChild(_usbhEl('td', '', _relSize(r.last_size_bytes)));
+        tr.appendChild(_usbhEl('td', '', _relAge(r.last_verified_ok_at, now)));
+        tr.appendChild(_usbhEl('td', '', _REL_MODE[modes[r.app]] || '-'));
+        tb.appendChild(tr);
+      });
+      table.appendChild(tb);
+      box.appendChild(table);
+      wrap.appendChild(box);
+    }
+  }
+  const waiting = document.getElementById('reliability-waiting');
+  if (waiting) {
+    waiting.replaceChildren();
+    (f.pending || []).forEach(p => {
+      const line = _usbhEl('p', 'hint');
+      line.appendChild(_usbhPill('bad', 'WAITING'));
+      const cmd = p.backup_snapshot_id
+        ? ' Restore on another phone: pc failover restore ' + p.app + ' --to ' + (p.suggested_node || '<node>') + ' (backup ' + _relAge(p.backup_created_at, now) + '; newer changes are lost)'
+        : ' No verified backup; it returns with ' + p.from_node + '.';
+      line.appendChild(document.createTextNode(' ' + p.app + ' is down with ' + p.from_node + '.' + cmd));
+      waiting.appendChild(line);
+    });
+    (f.stale_copies || []).forEach(c => {
+      const line = _usbhEl('p', 'hint');
+      line.appendChild(_usbhPill('warn', 'OLD COPY'));
+      line.appendChild(document.createTextNode(' ' + c.app + ' on ' + c.node_id + (c.stopped ? ' was stopped; remove it once checked.' : ' will be stopped when that phone returns.')));
+      waiting.appendChild(line);
+    });
+  }
+  const evWrap = document.getElementById('reliability-events');
+  if (evWrap) {
+    evWrap.replaceChildren();
+    const evs = Array.isArray(f.events) ? f.events.slice(0, 8) : [];
+    if (evs.length) {
+      evWrap.appendChild(_usbhEl('h3', '', 'Recent failover events'));
+      const ul = _usbhEl('ul', 'hint');
+      evs.forEach(ev => {
+        const when = new Date(Number(ev.at) * 1000).toLocaleString();
+        ul.appendChild(_usbhEl('li', '', when + ' - ' + ev.message));
+      });
+      evWrap.appendChild(ul);
+    }
+  }
+}
+
+async function loadReliabilityPanel() {
+  if (!getToken()) return;
+  try {
+    const r = await apiFetch('/api/reliability', { timeoutMs: 10000 });
+    const d = await readJsonSafe(r);
+    if (!r.ok || !d) {
+      const wrap = document.getElementById('reliability-backups');
+      if (wrap) wrap.textContent = 'Could not load backup status: ' + ((d && d.error) || ('HTTP ' + r.status));
+      return;
+    }
+    renderReliabilityPanel(d);
+  } catch (_e) {
+    /* keep existing state */
+  }
+}
+
 async function loadDeployedServices() {
   const tbl = document.getElementById('apps-deployed-table');
   if (!tbl || !getToken()) return;
@@ -10186,6 +10324,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/phone-native/status",
             "/api/secrets",
             "/api/cron",
+            "/api/reliability",
             "/api/standby",
             "/api/ingress/hostnames",
             "/api/ingress/dns-rewrites",
@@ -10320,6 +10459,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
                     },
                 )
+            elif path == "/api/reliability":
+                ctrl = self.server.controller
+                self._send_json(HTTPStatus.OK, {
+                    "backups": ctrl.app_backups.status(),
+                    "failover": ctrl.failover.status(event_limit=20),
+                })
             elif path == "/api/cron":
                 st = self.server.controller.cron.status()
                 st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
@@ -13463,6 +13608,11 @@ def serve_dashboard(
         force_require_auth=force_require_auth,
     )
     stop_event = threading.Event()
+    if config_path is not None:
+        # This process is the Master daemon: let it run backup schedules and automatic failover.
+        controller.failover._config_path = Path(config_path)
+        controller.app_backups._config_path = Path(config_path)
+        controller.reliability_daemon = True
     _start_background_sampler(server, stop_event, interval_sec=4.0)
 
     sigterm_event = threading.Event()

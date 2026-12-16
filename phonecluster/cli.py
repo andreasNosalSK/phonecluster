@@ -5877,11 +5877,127 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+@_needs("master")
+def _reliability_ctrl(args: argparse.Namespace) -> tuple[Any, Path]:
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    ctrl = MasterController(load_config(cfg_path))
+    ctrl.app_backups._config_path = cfg_path
+    ctrl.failover._config_path = cfg_path
+    return ctrl, cfg_path
+
+
+def _ts_text(ts: Any, now: float) -> str:
+    from .app_backups import describe_age
+
+    if not ts:
+        return "never"
+    return f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(float(ts)))} ({describe_age(ts, now)})"
+
+
+def _print_backup_result(res: dict[str, Any]) -> None:
+    from .app_backups import describe_size
+
+    app = res.get("app")
+    if not res.get("ok"):
+        print(f"{app}: FAILED - {res.get('error')}")
+        return
+    if res.get("unchanged"):
+        print(f"{app}: OK - unchanged since {res.get('snapshot_id')}, nothing new written")
+    else:
+        print(f"{app}: OK - saved {describe_size(res.get('size_bytes'))} from {res.get('node_id')} ({res.get('snapshot_id')})")
+    for w in res.get("warnings") or []:
+        print(f"  note: {w}")
+
+
+def _print_verify_result(res: dict[str, Any]) -> None:
+    app = res.get("app")
+    if res.get("ok"):
+        print(f"{app}: VERIFIED - {res.get('snapshot_id')}")
+        for c in res.get("checks") or []:
+            print(f"  ok: {c}")
+    else:
+        print(f"{app}: FAILED - {res.get('error')}")
+
+
+@_needs("master")
+def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
+    from .app_backups import describe_size
+
+    ctrl, _cfg_path = _reliability_ctrl(args)
+    mgr = ctrl.app_backups
+    as_json = bool(getattr(args, "json", False))
+    if action == "status":
+        st = mgr.status()
+        if as_json:
+            print(json.dumps(st, indent=2))
+            return 0
+        now = float(st["now"])
+        if st.get("policy_error"):
+            print(f"Backup settings problem: {st['policy_error']}", file=sys.stderr)
+        print(f"Scheduled backups: {'ON' if st['enabled'] else 'OFF (turn on with \"backups\": {\"enabled\": true} in cluster.json)'}")
+        if not st["apps"]:
+            print("No deployed apps yet.")
+            return 0
+        rows = [[
+            r["app"], r["node_id"] or "-", r["schedule"] if r["enabled"] else "off", r["health"].upper(),
+            _ts_text(r["last_success_at"], now) if r["last_success_at"] else "never",
+            describe_size(r["last_size_bytes"]),
+            (_ts_text(r["last_verified_ok_at"], now) if r["last_verified_ok_at"] else "never"),
+        ] for r in st["apps"]]
+        print(_fmt_table(["APP", "NODE", "SCHEDULE", "STATE", "LAST BACKUP", "SIZE", "LAST VERIFIED"], rows))
+        for r in st["apps"]:
+            if r["last_error"] and r["health"] != "ok":
+                print(f"  {r['app']}: last error: {r['last_error']}")
+            if r["last_verify_ok"] is False:
+                print(f"  {r['app']}: last check failed: {r['last_verify_error']}")
+        return 0
+
+    target = str(getattr(args, "app", "") or "").strip()
+    if target:
+        apps = [target]
+    else:
+        st = mgr.status()
+        if action == "run":
+            apps = mgr.manual_candidates()
+        else:
+            apps = [r["app"] for r in st["apps"] if r["archives"]]
+        if not apps:
+            print("Nothing to do: no apps with data are deployed." if action == "run" else "No app backups recorded yet.")
+            return 0
+    results = []
+    for app in apps:
+        try:
+            res = mgr.run_backup(app) if action == "run" else mgr.run_verify(app)
+        except ValueError as exc:
+            res = {"ok": False, "app": app, "error": str(exc)}
+        results.append(res)
+        if not as_json:
+            (_print_backup_result if action == "run" else _print_verify_result)(res)
+    if as_json:
+        print(json.dumps({"results": results}, indent=2))
+    return 0 if all(r.get("ok") for r in results) else 1
+
+
+def _looks_like_archive(target: str) -> bool:
+    from .backup_verify import _is_backup_archive_name
+
+    return "/" in target or target.startswith(".") or _is_backup_archive_name(target) or Path(target).is_file()
+
+
 def _cmd_backup(args: argparse.Namespace) -> int:
     from .backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups
     from .state_vault import validate_vault_keyfile
 
-    action = getattr(args, "backup_action", None) or "verify"
+    action = getattr(args, "backup_action", None) or "status"
+    if action in {"status", "run"}:
+        return _cmd_app_backups(args, action)
+    if action == "verify":
+        target = str(getattr(args, "archive", "") or "").strip()
+        explicit_vault = bool(getattr(args, "vault_dir", "") or getattr(args, "sha256", "") or getattr(args, "key_file", ""))
+        if not explicit_vault and not (target and _looks_like_archive(target)):
+            if target or _app_backups_recorded(args):
+                args.app = target
+                return _cmd_app_backups(args, "verify")
     key_bytes: bytes | None = None
     key_file = str(getattr(args, "key_file", "") or "").strip()
     if key_file:
@@ -5994,6 +6110,115 @@ def _cmd_charge_loop(args: argparse.Namespace) -> int:
     else:
         print(f"Charge-Loop: enabled={st.get('enabled')} backend={st.get('backend')} range={st.get('low_pct')}%-{st.get('high_pct')}%")
     return 0
+
+
+def _app_backups_recorded(args: argparse.Namespace) -> bool:
+    from .app_backups import STATUS_FILENAME, BackupStatusStore
+
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    data = BackupStatusStore(cfg_path.parent / STATUS_FILENAME).load()
+    return any((e or {}).get("archives") for e in data["apps"].values())
+
+
+@_needs("master")
+def _cmd_failover(args: argparse.Namespace) -> int:
+    from .app_backups import describe_age
+
+    ctrl, _cfg_path = _reliability_ctrl(args)
+    mgr = ctrl.failover
+    action = getattr(args, "failover_action", None) or "status"
+    as_json = bool(getattr(args, "json", False))
+    if action in {"status", "events"}:
+        live = {snap.node.id: snap for snap in ctrl.poll_health() if snap.node.role == "worker"} if action == "status" else {}
+        st = mgr.status(event_limit=int(getattr(args, "limit", 20) or 20))
+        if as_json:
+            print(json.dumps(st if action == "status" else {"events": st["events"]}, indent=2))
+            return 0
+        now = float(st["now"])
+        if action == "status":
+            if st.get("policy_error"):
+                print(f"Failover settings problem: {st['policy_error']}", file=sys.stderr)
+            print(f"Automatic failover: {'ON' if st['enabled'] else 'OFF'} "
+                  f"(acts after {st['grace_sec']}s and {st['min_failed_polls']} missed polls; "
+                  f"old copies on returning phones: {st['return_action']})")
+            rows = [[nid, "reachable" if snap.online else f"UNREACHABLE ({(snap.error or 'no reply')[:60]})"]
+                    for nid, snap in sorted(live.items())]
+            if rows:
+                print(_fmt_table(["NODE", "NOW"], rows))
+            if st["app_modes"]:
+                print(_fmt_table(["APP", "IF ITS PHONE DIES"], [[a, {
+                    "auto": "move automatically", "manual": "alert + offer restore from backup",
+                    "auto_restore": "restore from verified backup automatically", "pinned": "stay down (pinned)",
+                }.get(m, m)] for a, m in st["app_modes"].items()]))
+            for p in st["pending"]:
+                when = describe_age(p.get("backup_created_at"), now) if p.get("backup_created_at") else ""
+                print(f"\nWAITING: '{p['app']}' is down with {p['from_node']} (since {describe_age(p.get('since'), now)}).")
+                if p.get("backup_snapshot_id"):
+                    print(f"  Newest verified backup: {p['backup_snapshot_id']} ({when}).")
+                    print(f"  Restore it elsewhere:   pc failover restore {p['app']} --to {p.get('suggested_node') or '<node>'}")
+                elif p.get("stateless"):
+                    print(f"  Retry the move:         pc failover restore {p['app']} --to <node>")
+                else:
+                    print("  No verified backup exists; it comes back when the phone returns.")
+                if p.get("note"):
+                    print(f"  Note: {p['note']}")
+            for c in st["stale_copies"]:
+                print(f"\nOLD COPY: '{c['app']}' on {c['node_id']} will be "
+                      f"{'stopped (done, waiting for you to remove it)' if c.get('stopped') else 'stopped and unregistered when that phone returns'}.")
+            if not st["pending"] and not st["stale_copies"]:
+                print("\nNothing waiting.")
+        events = st["events"]
+        if action == "events" or events:
+            print("\nRecent events:" if action == "status" else "Failover events (newest first):")
+            for ev in events[: (5 if action == "status" else len(events))]:
+                print(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(ev['at']))}  {ev['message']}")
+            if not events:
+                print("  (none)")
+        return 0
+
+    if action == "restore":
+        app = str(args.app)
+        to_node = str(getattr(args, "to", "") or "") or None
+        snap_id = str(getattr(args, "snapshot", "") or "")
+        try:
+            plan = mgr.plan_restore(app, to_node=to_node, snapshot_id=snap_id)
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            print(f"Error: {exc.args[0] if isinstance(exc, KeyError) and exc.args else exc}", file=sys.stderr)
+            return 1
+        arc = plan.get("backup")
+        print(f"Plan: bring '{plan['app']}' back on {plan['to_node']} (it was on {plan['from_node']}, which is offline).")
+        print(f"  Placement: {plan['placement_reason']}")
+        if arc:
+            created = float(arc.get("created_at") or 0)
+            print(f"  Data: backup {arc.get('snapshot_id')} taken {_ts_text(created, time.time())}.")
+            print(f"  WARNING: anything '{plan['app']}' saved after {time.strftime('%Y-%m-%d %H:%M', time.localtime(created))} "
+                  "will NOT be in the restored copy.")
+            print(f"  The old copy on {plan['from_node']} is not deleted: when that phone returns it is stopped and its data kept.")
+            if not getattr(args, "yes", False):
+                if not sys.stdin.isatty():
+                    print("Re-run with --yes to confirm.", file=sys.stderr)
+                    return 1
+                if input("Type 'yes' to restore: ").strip().lower() != "yes":
+                    print("Cancelled.")
+                    return 1
+        else:
+            print("  This app keeps no data; it is simply redeployed.")
+        try:
+            res = mgr.restore(app, to_node=plan["to_node"], confirmed=True, snapshot_id=snap_id)
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            print(f"Error: {exc.args[0] if isinstance(exc, KeyError) and exc.args else exc}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res, indent=2, default=str))
+        elif res.get("ok"):
+            extra = f", {res['restored_files']} files restored" if res.get("restored_files") else ""
+            print(f"Done: '{res['app']}' now runs on {res['to_node']}{extra}.")
+        else:
+            print(f"Restore failed: {res.get('error')}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    print(f"Unknown failover action: {action}", file=sys.stderr)
+    return 2
 
 
 @_needs("master")
@@ -7423,10 +7648,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--json", action="store_true", help="Output raw JSON")
     p_bench.set_defaults(func=_cmd_bench)
 
-    p_bak = sub.add_parser("backup", help="Verify Profile Vault / app backup integrity (SHA-256 + SQLite) and sync off-site")
+    p_bak = sub.add_parser("backup", help="Scheduled app backups: status, run now, verify by test restore; also off-site sync")
     bak_sub = p_bak.add_subparsers(dest="backup_action")
-    p_bak_v = bak_sub.add_parser("verify", help="Verify archive SHA-256, tar path safety, and SQLite PRAGMA integrity_check")
-    p_bak_v.add_argument("archive", nargs="?", default="", help="Specific backup archive path (omit to scan --vault-dir)")
+    p_bak_st = bak_sub.add_parser("status", help="Last backup, size and last verified time for each app")
+    p_bak_st.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_bak_r = bak_sub.add_parser("run", help="Back up an app's data now (all apps with data when omitted)")
+    p_bak_r.add_argument("app", nargs="?", default="", help="App name (omit for every deployed app that keeps data)")
+    p_bak_r.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_bak_v = bak_sub.add_parser(
+        "verify",
+        help="Test-restore the newest backup of an app into a throwaway folder (or check an archive file)",
+    )
+    p_bak_v.add_argument("archive", nargs="?", default="",
+                         help="App name, or a backup archive path (omit to check every app's newest backup)")
     p_bak_v.add_argument("--vault-dir", default="", help="Vault directory to verify")
     p_bak_v.add_argument("--sha256", default="", help="Expected archive SHA-256 hex digest")
     p_bak_v.add_argument("--key-file", default="", help="External 0600 keyfile for PCENC1 encrypted archives")
@@ -7439,6 +7673,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak_s.add_argument("--dry-run", action="store_true", help="Preview sync without transferring files")
     p_bak_s.add_argument("--json", action="store_true", help="Output raw JSON")
     p_bak.set_defaults(func=_cmd_backup)
+
+    p_fo = sub.add_parser("failover", help="Automatic app failover: status, events, restore an app on another phone")
+    fo_sub = p_fo.add_subparsers(dest="failover_action")
+    p_fo_st = fo_sub.add_parser("status", help="Which phones are reachable, what happens to each app, what is waiting")
+    p_fo_st.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_fo_ev = fo_sub.add_parser("events", help="Recent failover events")
+    p_fo_ev.add_argument("--limit", type=int, default=50, help="How many events to show (default: 50)")
+    p_fo_ev.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_fo_rs = fo_sub.add_parser(
+        "restore",
+        help="Bring an app whose phone is offline back on another phone (from its newest verified backup)",
+    )
+    p_fo_rs.add_argument("app", help="App name")
+    p_fo_rs.add_argument("--to", default="", help="Destination node (default: best placement)")
+    p_fo_rs.add_argument("--snapshot", default="", help="Use this backup instead of the newest verified one")
+    p_fo_rs.add_argument("--yes", action="store_true", help="Skip the data-loss confirmation")
+    p_fo_rs.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_fo.set_defaults(func=_cmd_failover)
 
     p_ups = sub.add_parser("ups", help="Configure or inspect built-in battery blackout detection & load shedding")
     ups_sub = p_ups.add_subparsers(dest="ups_action")

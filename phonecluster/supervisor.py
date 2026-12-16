@@ -1434,6 +1434,7 @@ class ServiceSupervisor:
                 summaries.append(
                     {
                         "name": svc.name,
+                        "deployment_id": str(svc.manifest.get("_deployment_id", "") or ""),
                         "status": svc.status,
                         "adapter": svc.adapter,
                         "restarts": int(svc.restarts),

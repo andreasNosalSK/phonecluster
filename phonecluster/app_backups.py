@@ -1,0 +1,919 @@
+"""Scheduled, verified app backups (`pc backup status | run | verify`).
+
+The Master daemon (the dashboard process) backs up each deployed app's persistent data on a
+schedule set in `cluster.json` under `"backups"`, checks every new archive by restoring it into a
+throwaway directory, and records the results in `config/backup_status.json`.
+
+```json
+"backups": {
+  "enabled": true,
+  "schedule": "daily",          // "hourly" | "daily" | "weekly" | "off"
+  "at": "02:30",                // local time (minute past the hour for "hourly")
+  "weekday": "sun",             // for "weekly"
+  "retention": 7,               // archives kept per app
+  "verify": "daily",            // how often the newest archive is re-checked ("off" = only new ones)
+  "include": "stateful",        // "stateful" (apps with data) | "all"
+  "stale_after_hours": 0,       // 0 = twice the schedule interval plus an hour
+  "apps": {"homeassistant": {"schedule": "hourly", "retention": 24,
+                             "expect_files": ["docker-data/configuration.yaml"]},
+           "scratchpad": {"enabled": false}}
+}
+```
+
+Design notes:
+- Archives always land on the Master (`<master_backup_dir>/apps/<app>/`, or `backups.target_dir`).
+  A backup kept only on the phone it protects is useless when that phone dies, and failover
+  restores read from here. `pc backup sync` can copy the directory off-site.
+- SD-card friendly: the worker builds the archive in memory and streams it over pinned TLS, the
+  Master writes it once (atomically, mode 0600), skips the write entirely when the app's files are
+  unchanged since the last archive, and rewrites the status file only when something changed.
+- Encryption follows `auto_update.encrypt_backups` / `backup_key_file` (Encrypt-then-MAC).
+- Every timing decision takes `now` from an injectable clock, so tests never sleep.
+
+Python 3.9+ standard library only.
+"""
+
+from __future__ import annotations
+
+import base64
+import fnmatch
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, tzinfo
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable
+
+from .config import exclusive_file_lock, validate_app_name
+from .state_vault import (
+    _atomic_write_bytes,
+    decrypt_vault_bytes,
+    encrypt_vault_bytes,
+    ensure_secure_dir,
+    generate_snapshot_id,
+    read_and_verify_snapshot_bytes,
+    sha256_bytes,
+    sha256_file,
+    validate_backup_path,
+)
+
+LOG = logging.getLogger(__name__)
+
+SCHEDULE_INTERVALS: dict[str, int] = {"hourly": 3600, "daily": 86400, "weekly": 7 * 86400}
+VALID_SCHEDULES = frozenset(SCHEDULE_INTERVALS) | {"off"}
+VALID_INCLUDE = frozenset({"stateful", "all"})
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+MAX_RETENTION = 365
+MAX_HISTORY = 20
+STATUS_FILENAME = "backup_status.json"
+_DATA_BUCKETS = ("docker-data/", "service-home/")
+
+
+# ---------------------------------------------------------------------------
+# Policy (parsed from cluster.json "backups")
+# ---------------------------------------------------------------------------
+
+def _parse_hhmm(raw: Any) -> int:
+    text = str(raw if raw is not None else "02:30").strip()
+    parts = text.split(":")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"backups.at must look like HH:MM (got {text!r})")
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"backups.at must be a time between 00:00 and 23:59 (got {text!r})")
+    return hh * 60 + mm
+
+
+def _parse_schedule(raw: Any, where: str) -> str:
+    val = str(raw or "daily").strip().lower()
+    if val not in VALID_SCHEDULES:
+        raise ValueError(f"{where} must be one of {', '.join(sorted(VALID_SCHEDULES))} (got {val!r})")
+    return val
+
+
+def _parse_retention(raw: Any, where: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{where} must be a whole number")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{where} must be a whole number (got {raw!r})") from None
+    if not (1 <= val <= MAX_RETENTION):
+        raise ValueError(f"{where} must be between 1 and {MAX_RETENTION} (got {val})")
+    return val
+
+
+@dataclass(frozen=True)
+class AppBackupPolicy:
+    """Effective policy for one app after merging per-app overrides."""
+
+    app: str
+    enabled: bool
+    schedule: str
+    at_minute: int
+    weekday: int
+    retention: int
+    verify_interval_sec: int  # 0 = verify only archives that were never checked
+    stale_after_sec: int
+    expect_files: tuple[str, ...] = ()
+
+    @property
+    def interval_sec(self) -> int:
+        return SCHEDULE_INTERVALS.get(self.schedule, 0)
+
+
+@dataclass
+class BackupPolicy:
+    enabled: bool = False
+    schedule: str = "daily"
+    at_minute: int = 2 * 60 + 30
+    weekday: int = 6
+    retention: int = 7
+    verify: str = "daily"
+    include: str = "stateful"
+    stale_after_hours: float = 0.0
+    retry_after_min: int = 30
+    target_dir: str = ""
+    apps: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "BackupPolicy":
+        """Parse and validate `cluster.json` `"backups"`. Raises ValueError with a plain message."""
+        data = dict(raw or {})
+        weekday_raw = str(data.get("weekday", "sun")).strip().lower()[:3]
+        if weekday_raw not in _WEEKDAYS:
+            raise ValueError(f"backups.weekday must be one of {', '.join(_WEEKDAYS)} (got {data.get('weekday')!r})")
+        verify = str(data.get("verify", "daily") or "daily").strip().lower()
+        if verify not in VALID_SCHEDULES:
+            raise ValueError(f"backups.verify must be one of {', '.join(sorted(VALID_SCHEDULES))} (got {verify!r})")
+        include = str(data.get("include", "stateful") or "stateful").strip().lower()
+        if include not in VALID_INCLUDE:
+            raise ValueError(f"backups.include must be 'stateful' or 'all' (got {include!r})")
+        try:
+            stale_h = float(data.get("stale_after_hours", 0) or 0)
+            retry_min = int(data.get("retry_after_min", 30) or 30)
+        except (TypeError, ValueError):
+            raise ValueError("backups.stale_after_hours and backups.retry_after_min must be numbers") from None
+        if stale_h < 0 or retry_min < 1:
+            raise ValueError("backups.stale_after_hours must be >= 0 and backups.retry_after_min >= 1")
+        apps_raw = data.get("apps") or {}
+        if not isinstance(apps_raw, dict):
+            raise ValueError("backups.apps must be an object of app name -> settings")
+        apps: dict[str, dict[str, Any]] = {}
+        for name, over in apps_raw.items():
+            clean = validate_app_name(str(name))
+            if not isinstance(over, dict):
+                raise ValueError(f"backups.apps.{clean} must be an object")
+            apps[clean] = dict(over)
+        pol = cls(
+            enabled=bool(data.get("enabled", False)),
+            schedule=_parse_schedule(data.get("schedule", "daily"), "backups.schedule"),
+            at_minute=_parse_hhmm(data.get("at", "02:30")),
+            weekday=_WEEKDAYS.index(weekday_raw),
+            retention=_parse_retention(data.get("retention", 7), "backups.retention"),
+            verify=verify,
+            include=include,
+            stale_after_hours=stale_h,
+            retry_after_min=retry_min,
+            target_dir=str(data.get("target_dir") or "").strip(),
+            apps=apps,
+        )
+        for name in apps:
+            pol.for_app(name, stateful=True)  # validate overrides eagerly
+        return pol
+
+    def for_app(self, app: str, *, stateful: bool) -> AppBackupPolicy:
+        over = self.apps.get(app, {})
+        where = f"backups.apps.{app}"
+        schedule = _parse_schedule(over.get("schedule", self.schedule), f"{where}.schedule")
+        at_minute = _parse_hhmm(over["at"]) if "at" in over else self.at_minute
+        retention = _parse_retention(over.get("retention", self.retention), f"{where}.retention")
+        if "enabled" in over:
+            enabled = bool(over["enabled"])
+        else:
+            enabled = stateful or self.include == "all"
+        enabled = enabled and self.enabled and schedule != "off"
+        expect = over.get("expect_files") or []
+        if not isinstance(expect, list) or not all(isinstance(e, str) and e.strip() for e in expect):
+            raise ValueError(f"{where}.expect_files must be a list of file patterns")
+        for pat in expect:
+            if pat.startswith("/") or ".." in PurePosixPath(pat).parts:
+                raise ValueError(f"{where}.expect_files entries must be relative paths inside the app's data ({pat!r})")
+        verify = str(over.get("verify", self.verify)).strip().lower()
+        if verify not in VALID_SCHEDULES:
+            raise ValueError(f"{where}.verify must be one of {', '.join(sorted(VALID_SCHEDULES))}")
+        interval = SCHEDULE_INTERVALS.get(schedule, 0)
+        stale_h = float(over.get("stale_after_hours", self.stale_after_hours) or 0)
+        stale_sec = int(stale_h * 3600) if stale_h > 0 else (2 * interval + 3600 if interval else 0)
+        return AppBackupPolicy(
+            app=app, enabled=enabled, schedule=schedule, at_minute=at_minute, weekday=self.weekday,
+            retention=retention, verify_interval_sec=SCHEDULE_INTERVALS.get(verify, 0),
+            stale_after_sec=stale_sec, expect_files=tuple(e.strip() for e in expect),
+        )
+
+
+def last_slot(now: float, pol: AppBackupPolicy, tz: tzinfo | None = None) -> float:
+    """Return the most recent scheduled start time at or before `now` (0 when unscheduled)."""
+    if pol.schedule not in SCHEDULE_INTERVALS:
+        return 0.0
+    cur = datetime.fromtimestamp(now, tz=tz) if tz is not None else datetime.fromtimestamp(now)
+    if pol.schedule == "hourly":
+        slot = cur.replace(minute=pol.at_minute % 60, second=0, microsecond=0)
+        if slot > cur:
+            slot -= timedelta(hours=1)
+        return slot.timestamp()
+    slot = cur.replace(hour=pol.at_minute // 60, minute=pol.at_minute % 60, second=0, microsecond=0)
+    if slot > cur:
+        slot -= timedelta(days=1)
+    if pol.schedule == "weekly":
+        slot -= timedelta(days=(slot.weekday() - pol.weekday) % 7)
+    return slot.timestamp()
+
+
+def backup_due(entry: dict[str, Any], pol: AppBackupPolicy, now: float, *,
+               retry_after_sec: int, tz: tzinfo | None = None) -> bool:
+    """True when the app's newest scheduled slot has no successful backup yet (with retry back-off)."""
+    if not pol.enabled:
+        return False
+    slot = last_slot(now, pol, tz)
+    if slot <= 0:
+        return False
+    last_ok = float(entry.get("last_success_at") or 0)
+    last_try = float(entry.get("last_attempt_at") or 0)
+    if last_ok >= slot:
+        return False
+    if last_try >= slot:
+        return (now - last_try) >= retry_after_sec
+    return True
+
+
+def verify_due(entry: dict[str, Any], pol: AppBackupPolicy, now: float) -> bool:
+    """True when the newest archive was never checked, or its last check is older than the interval."""
+    archives = entry.get("archives") or []
+    if not archives:
+        return False
+    newest = archives[-1]
+    if entry.get("last_verified_snapshot_id") != newest.get("snapshot_id"):
+        return True
+    if pol.verify_interval_sec <= 0:
+        return False
+    return (now - float(entry.get("last_verify_at") or 0)) >= pol.verify_interval_sec
+
+
+def content_fingerprint(manifest_files: dict[str, str], app: str) -> str:
+    """Hash of the app's own files only (other apps' and node-wide files change independently)."""
+    prefix = f"appdata/{app}/"
+    mine = {k: v for k, v in sorted(manifest_files.items()) if k.startswith(prefix)}
+    return hashlib.sha256(json.dumps(mine, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _fmt_age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 90 * 60:
+        return f"{seconds // 60} min"
+    if seconds < 48 * 3600:
+        return f"{seconds // 3600} h"
+    return f"{seconds // 86400} days"
+
+
+def _fmt_size(n: int) -> str:
+    size = float(max(0, int(n)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+# ---------------------------------------------------------------------------
+# Status store (config/backup_status.json), written only on change
+# ---------------------------------------------------------------------------
+
+class BackupStatusStore:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._last_written: bytes | None = None
+
+    def load(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                if self.path.is_symlink():
+                    raise ValueError(f"Refusing symlink at {self.path}")
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return {"schema_version": 1, "apps": {}}
+            except (OSError, ValueError) as exc:
+                LOG.warning("Ignoring unreadable backup status file %s: %s", self.path, exc)
+                return {"schema_version": 1, "apps": {}}
+            if not isinstance(raw, dict) or not isinstance(raw.get("apps"), dict):
+                return {"schema_version": 1, "apps": {}}
+            return raw
+
+    def save(self, data: dict[str, Any]) -> bool:
+        payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        with self._lock:
+            if payload == self._last_written:
+                return False
+            try:
+                if self.path.read_bytes() == payload:
+                    self._last_written = payload
+                    return False
+            except OSError:
+                pass
+            _atomic_write_bytes(self.path, payload, mode=0o600)
+            self._last_written = payload
+            return True
+
+    def update_app(self, app: str, fn: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+        lock_path = self.path.with_name(f".{self.path.name}.lock")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, exclusive_file_lock(lock_path):
+            data = self.load()
+            entry = data["apps"].setdefault(app, {})
+            fn(entry)
+            self.save(data)
+            return dict(entry)
+
+
+# ---------------------------------------------------------------------------
+# Manager: run, verify, restore, schedule
+# ---------------------------------------------------------------------------
+
+class AppBackupManager:
+    """Runs scheduled app backups and verifications for the Master.
+
+    `worker_call_fn(node, path, payload, timeout_sec) -> (status, json)` and `now_fn` are
+    injectable for tests; by default calls go over the pinned-TLS, per-node-token transport.
+    """
+
+    def __init__(
+        self,
+        controller: Any,
+        *,
+        config_path: Path | str | None = None,
+        now_fn: Callable[[], float] | None = None,
+        worker_call_fn: Callable[[Any, str, dict[str, Any], float], tuple[int, dict[str, Any]]] | None = None,
+        tz: tzinfo | None = None,
+        run_async: bool = True,
+    ) -> None:
+        self.controller = controller
+        self._config_path = Path(config_path) if config_path is not None else None
+        self._now = now_fn or time.time
+        self._worker_call_fn = worker_call_fn
+        self._tz = tz
+        self._run_async = run_async
+        self._job_lock = threading.Lock()  # one backup/verify at a time: gentle on CPU, network and SD
+        self._thread: threading.Thread | None = None
+        self._last_policy_error = ""
+        self._stale_alerted: set[str] = set()
+        self._store: BackupStatusStore | None = None
+        self.eval_interval_sec = 60.0  # schedules are minute-grained; avoid re-reading state every poll
+        self._next_eval = 0.0
+
+    # -- plumbing ---------------------------------------------------------
+
+    def config_path(self) -> Path:
+        if self._config_path is not None:
+            return self._config_path
+        from .config import DEFAULT_CONFIG_PATH
+
+        src = getattr(self.controller.config, "_source", None)
+        return Path(src[0]) if src else DEFAULT_CONFIG_PATH
+
+    def store(self) -> BackupStatusStore:
+        path = self.config_path().parent / STATUS_FILENAME
+        if self._store is None or self._store.path != path:
+            self._store = BackupStatusStore(path)
+        return self._store
+
+    def policy(self) -> BackupPolicy:
+        with self.controller.config_lock:
+            raw = dict(getattr(self.controller.config, "backups", {}) or {})
+        return BackupPolicy.from_dict(raw)
+
+    def _vault(self) -> Any:
+        return self.controller.apps._build_vault(config_path=self.config_path())
+
+    def _call(self, node: Any, path: str, payload: dict[str, Any], timeout_sec: float) -> tuple[int, dict[str, Any]]:
+        if self._worker_call_fn is not None:
+            return self._worker_call_fn(node, path, payload, timeout_sec)
+        from .state_vault import BACKUP_REPLY_MAX_BYTES
+
+        return self.controller.apps._worker_request(
+            node, "POST", path, payload=payload, timeout_sec=timeout_sec,
+            max_response_bytes=BACKUP_REPLY_MAX_BYTES,
+        )
+
+    def _alert(self, key: str, title: str, message: str, severity: str = "warning", node_id: str = "") -> None:
+        alerts = getattr(self.controller, "alerts", None)
+        if alerts is None:
+            return
+        try:
+            alerts.dispatch(key, title, message, severity=severity, node_id=node_id)
+        except Exception as exc:  # alerts must never break backups
+            LOG.warning("Backup alert dispatch failed: %s", exc)
+
+    def target_dir(self, pol: BackupPolicy | None = None) -> Path:
+        pol = pol or self.policy()
+        vault = self._vault()
+        if pol.target_dir:
+            au = vault._au_cfg()
+            base = validate_backup_path(pol.target_dir, role="master", repo_root=vault.repo_root,
+                                        home_dir=vault.home_dir, extra_allowed_roots=au.extra_backup_roots)
+            return base
+        return vault.resolve_master_backup_dir() / "apps"
+
+    def _is_stateful(self, app: str) -> bool:
+        try:
+            prof = self.controller.apps.catalog.get_profile(app)
+        except (KeyError, ValueError, OSError):
+            return True  # unknown profile: assume it holds data (the safe side)
+        return bool(prof.get("move_requires_restore"))
+
+    def deployed_apps(self) -> dict[str, dict[str, Any]]:
+        recs = self.controller.apps.load_apps_state(config_path=self.config_path())
+        return {k: v for k, v in recs.items() if isinstance(v, dict) and v.get("node_id")}
+
+    def app_policy(self, app: str, pol: BackupPolicy | None = None) -> AppBackupPolicy:
+        pol = pol or self.policy()
+        return pol.for_app(app, stateful=self._is_stateful(app))
+
+    def manual_candidates(self) -> list[str]:
+        """Apps `pc backup run` covers with no name: deployed apps with data, honouring per-app opt-in/out."""
+        pol = self.policy()
+        out = []
+        for app in sorted(self.deployed_apps()):
+            over = pol.apps.get(app, {})
+            if "enabled" in over:
+                if over["enabled"]:
+                    out.append(app)
+            elif self._is_stateful(app) or pol.include == "all":
+                out.append(app)
+        return out
+
+    # -- backup -----------------------------------------------------------
+
+    def run_backup(self, app: str, *, reason: str = "manual") -> dict[str, Any]:
+        """Back up one app's persistent data from its worker to the Master. Records the outcome."""
+        clean = validate_app_name(app)
+        with self._job_lock:
+            return self._run_backup_locked(clean, reason=reason)
+
+    def _run_backup_locked(self, app: str, *, reason: str) -> dict[str, Any]:
+        now = float(self._now())
+        store = self.store()
+        pol = self.policy()
+        apol = self.app_policy(app, pol)
+        rec = self.deployed_apps().get(app)
+        node_id = str((rec or {}).get("node_id") or "")
+        result: dict[str, Any] = {"ok": False, "app": app, "node_id": node_id, "reason": reason, "at": int(now)}
+        try:
+            if rec is None:
+                raise ValueError(f"'{app}' is not deployed (no record in apps_state.json)")
+            with self.controller.config_lock:
+                node = self.controller.config.get_node(node_id)
+            vault = self._vault()
+            au = vault._au_cfg()
+            snap_id = generate_snapshot_id("scheduled" if reason == "scheduled" else "manual", app)
+            code, resp = self._call(node, "/backup/snapshot", {
+                "snapshot_id": snap_id, "from_ref": "app-backup", "to_ref": app,
+                "backup_app_data": True, "max_app_backup_mb": int(au.max_app_backup_mb),
+                "min_free_disk_mb": int(au.min_free_disk_mb), "keep_backups": int(au.keep_backups),
+                "store_local": False, "return_archive_b64": True, "tier": int(node.tier or 0),
+                "app_filter": app,
+            }, 180.0)
+            if code != 200 or not resp.get("ok"):
+                raise RuntimeError(f"{node_id} could not create the backup: {resp.get('error') or f'HTTP {code}'}")
+            manifest = resp.get("manifest") if isinstance(resp.get("manifest"), dict) else {}
+            files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+            if f"appdata/{app}/meta.json" not in files:
+                raise RuntimeError(f"{node_id} returned no data for '{app}'. Is it still registered there? Check `pc apps ps`")
+            raw = base64.b64decode(str(resp.get("archive_b64") or ""), validate=True)
+            sent_sha = str(resp.get("archive_sha256") or "")
+            if sent_sha and sha256_bytes(raw) != sent_sha.lower():
+                raise RuntimeError("The archive was damaged in transit (checksum mismatch). It was not saved")
+            warnings = [str(w) for w in resp.get("warnings") or []]
+            fingerprint = content_fingerprint(files, app)
+            data_files = sum(1 for k in files if k.startswith(f"appdata/{app}/") and k.split("/", 2)[2].startswith(_DATA_BUCKETS))
+
+            prev = store.load()["apps"].get(app, {})
+            prev_archives = list(prev.get("archives") or [])
+            newest = prev_archives[-1] if prev_archives else None
+            if (newest and newest.get("fingerprint") == fingerprint and Path(str(newest.get("path"))).is_file()
+                    and newest.get("node_id") == node_id):
+                # Nothing changed: record a successful check without writing another archive.
+                result.update(ok=True, unchanged=True, snapshot_id=newest["snapshot_id"],
+                              size_bytes=int(newest.get("size_bytes") or 0), path=newest.get("path"),
+                              warnings=warnings, data_files=data_files)
+            else:
+                key = vault._load_encryption_key_bytes()
+                ext = ".tar.gz.pcenc" if key is not None else ".tar.gz"
+                stored = encrypt_vault_bytes(raw, key) if key is not None else raw
+                dest_dir = self.target_dir(pol) / app
+                ensure_secure_dir(dest_dir)
+                dest = dest_dir / f"{snap_id}-{node_id}{ext}"
+                _atomic_write_bytes(dest, stored, mode=0o600)
+                arc = {
+                    "snapshot_id": snap_id, "path": str(dest), "sha256": sha256_bytes(stored),
+                    "size_bytes": len(stored), "created_at": int(now), "node_id": node_id,
+                    "adapter": str(rec.get("adapter") or ""), "tier": rec.get("tier"),
+                    "encrypted": key is not None, "file_count": len(files), "data_files": data_files,
+                    "fingerprint": fingerprint, "warnings": warnings[:5],
+                }
+                result.update(ok=True, unchanged=False, snapshot_id=snap_id, size_bytes=len(stored),
+                              path=str(dest), warnings=warnings, data_files=data_files, archive=arc)
+            if self._is_stateful(app) and data_files == 0:
+                result["warnings"] = list(result.get("warnings") or []) + [
+                    f"'{app}' keeps data but no data files were found; check its persistent folder on {node_id}"]
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            result["error"] = str(exc)
+
+        def _apply(entry: dict[str, Any]) -> None:
+            entry["last_attempt_at"] = int(now)
+            entry["node_id"] = node_id
+            entry.setdefault("first_seen_at", int(now))
+            hist = list(entry.get("history") or [])
+            hist.append({k: result.get(k) for k in ("at", "ok", "reason", "snapshot_id", "size_bytes", "unchanged", "error")
+                         if result.get(k) is not None})
+            entry["history"] = hist[-MAX_HISTORY:]
+            if result["ok"]:
+                entry["last_success_at"] = int(now)
+                entry["last_size_bytes"] = int(result.get("size_bytes") or 0)
+                entry["last_snapshot_id"] = result.get("snapshot_id")
+                entry["last_error"] = ""
+                entry["consecutive_failures"] = 0
+                entry["last_warnings"] = list(result.get("warnings") or [])[:5]
+                if result.get("archive"):
+                    archives = list(entry.get("archives") or [])
+                    archives.append(result["archive"])
+                    entry["archives"] = self._prune(archives, apol.retention, entry.get("last_verified_ok_snapshot_id"))
+            else:
+                entry["last_error"] = str(result.get("error") or "unknown error")
+                entry["consecutive_failures"] = int(entry.get("consecutive_failures") or 0) + 1
+
+        entry = store.update_app(app, _apply)
+        if result["ok"]:
+            self._stale_alerted.discard(app)
+        else:
+            sev = "critical" if int(entry.get("consecutive_failures") or 0) >= 3 else "warning"
+            self._alert(f"backup:{app}:failed", f"Backup of '{app}' failed",
+                        f"The {reason} backup of '{app}' on {node_id or 'an unknown phone'} failed: {result['error']}. "
+                        f"Retry with `pc backup run {app}`.", severity=sev, node_id=node_id)
+        result.pop("archive", None)
+        return result
+
+    @staticmethod
+    def _prune(archives: list[dict[str, Any]], retention: int, keep_snapshot: Any) -> list[dict[str, Any]]:
+        """Drop the oldest archives beyond `retention`, never the newest verified-good one."""
+        keep = list(archives)
+        while len(keep) > retention:
+            victim_idx = next((i for i, a in enumerate(keep) if a.get("snapshot_id") != keep_snapshot), None)
+            if victim_idx is None or victim_idx == len(keep) - 1:
+                break
+            victim = keep.pop(victim_idx)
+            try:
+                p = Path(str(victim.get("path") or ""))
+                if p.is_file() and not p.is_symlink():
+                    p.unlink()
+            except OSError as exc:
+                LOG.warning("Could not delete old backup %s: %s", victim.get("path"), exc)
+        return keep
+
+    # -- verification -----------------------------------------------------
+
+    def latest_archive(self, app: str, *, verified_only: bool = False) -> dict[str, Any] | None:
+        entry = self.store().load()["apps"].get(app) or {}
+        archives = list(entry.get("archives") or [])
+        if verified_only:
+            good = entry.get("last_verified_ok_snapshot_id")
+            archives = [a for a in archives if a.get("snapshot_id") == good]
+        return dict(archives[-1]) if archives else None
+
+    def _key_bytes(self) -> bytes | None:
+        return self._vault()._load_encryption_key_bytes()
+
+    def read_archive_plain(self, arc: dict[str, Any]) -> bytes:
+        """Read an archive, check its recorded SHA-256 and return the plain tar.gz bytes."""
+        path = Path(str(arc.get("path") or ""))
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Backup file is missing: {path}")
+        data = path.read_bytes()
+        if sha256_bytes(data) != str(arc.get("sha256") or "").lower():
+            raise ValueError(f"Backup file {path.name} changed since it was written (checksum mismatch)")
+        if arc.get("encrypted"):
+            key = self._key_bytes()
+            if key is None:
+                raise ValueError("This backup is encrypted but no backup key file is configured")
+            data = decrypt_vault_bytes(data, key)
+        return data
+
+    def run_verify(self, app: str, *, reason: str = "manual") -> dict[str, Any]:
+        clean = validate_app_name(app)
+        with self._job_lock:
+            return self._run_verify_locked(clean, reason=reason)
+
+    def _run_verify_locked(self, app: str, *, reason: str) -> dict[str, Any]:
+        now = float(self._now())
+        apol = self.app_policy(app)
+        arc = self.latest_archive(app)
+        res: dict[str, Any] = {"ok": False, "app": app, "reason": reason, "at": int(now), "checks": []}
+        if arc is None:
+            res["error"] = f"'{app}' has no backup yet. Run `pc backup run {app}` first"
+            return res
+        res["snapshot_id"] = arc.get("snapshot_id")
+        try:
+            res.update(verify_archive_by_restore(
+                self.read_archive_plain(arc), app, stateful=self._is_stateful(app),
+                expect_files=apol.expect_files,
+            ))
+            res["checks"].insert(0, "checksum matches the one recorded at backup time")
+        except (ValueError, OSError, RuntimeError) as exc:
+            res["ok"] = False
+            res["error"] = str(exc)
+
+        def _apply(entry: dict[str, Any]) -> None:
+            entry["last_verify_at"] = int(now)
+            entry["last_verify_ok"] = bool(res["ok"])
+            entry["last_verified_snapshot_id"] = arc.get("snapshot_id")
+            entry["last_verify_error"] = "" if res["ok"] else str(res.get("error") or "")
+            if res["ok"]:
+                entry["last_verified_ok_at"] = int(now)
+                entry["last_verified_ok_snapshot_id"] = arc.get("snapshot_id")
+                entry["last_verified_files"] = int(res.get("files_restored") or 0)
+
+        self.store().update_app(app, _apply)
+        if not res["ok"]:
+            self._alert(f"backup:{app}:verify", f"Backup check failed for '{app}'",
+                        f"The newest backup of '{app}' ({arc.get('snapshot_id')}) did not pass its restore test: "
+                        f"{res.get('error')}. Run `pc backup run {app}` to make a fresh one.", severity="critical")
+        return res
+
+    # -- status -----------------------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        now = float(self._now())
+        try:
+            pol = self.policy()
+            pol_err = ""
+        except ValueError as exc:
+            pol, pol_err = BackupPolicy(), str(exc)
+        data = self.store().load()["apps"]
+        rows: list[dict[str, Any]] = []
+        deployed = self.deployed_apps()
+        for app in sorted(set(deployed) | set(data)):
+            entry = data.get(app, {})
+            try:
+                apol = self.app_policy(app, pol)
+            except ValueError as exc:
+                pol_err = pol_err or str(exc)
+                continue
+            last_ok = int(entry.get("last_success_at") or 0)
+            stale = bool(apol.enabled and apol.stale_after_sec and app in deployed
+                         and (now - (last_ok or int(entry.get("first_seen_at") or now))) > apol.stale_after_sec)
+            if not apol.enabled:
+                health = "off"
+            elif entry.get("last_verify_ok") is False or (entry.get("last_error") and not last_ok):
+                health = "failing"
+            elif stale or (entry.get("last_error") and int(entry.get("consecutive_failures") or 0) > 0):
+                health = "stale" if stale else "retrying"
+            elif not last_ok:
+                health = "pending"
+            elif entry.get("last_verified_snapshot_id") != entry.get("last_snapshot_id"):
+                health = "unverified"
+            else:
+                health = "ok"
+            slot = last_slot(now, apol, self._tz)
+            interval = apol.interval_sec
+            rows.append({
+                "app": app,
+                "deployed": app in deployed,
+                "node_id": (deployed.get(app) or {}).get("node_id") or entry.get("node_id") or "",
+                "enabled": apol.enabled,
+                "schedule": apol.schedule,
+                "retention": apol.retention,
+                "health": health,
+                "last_success_at": last_ok or None,
+                "last_attempt_at": entry.get("last_attempt_at"),
+                "last_size_bytes": entry.get("last_size_bytes"),
+                "last_error": entry.get("last_error") or "",
+                "last_verify_at": entry.get("last_verify_at"),
+                "last_verify_ok": entry.get("last_verify_ok"),
+                "last_verified_ok_at": entry.get("last_verified_ok_at"),
+                "last_verify_error": entry.get("last_verify_error") or "",
+                "archives": len(entry.get("archives") or []),
+                "next_due_at": int(slot + interval) if (apol.enabled and slot) else None,
+                "stale": stale,
+            })
+        return {"enabled": pol.enabled, "policy_error": pol_err, "now": int(now), "apps": rows}
+
+    # -- daemon tick ------------------------------------------------------
+
+    def tick(self, snapshots: list[Any] | None = None) -> list[tuple[str, str]]:
+        """Decide what is due and run it (in a background thread unless `run_async=False`).
+
+        Returns the planned `(kind, app)` jobs. Never blocks the caller on network I/O when async.
+        """
+        try:
+            pol = self.policy()
+        except ValueError as exc:
+            if str(exc) != self._last_policy_error:
+                self._last_policy_error = str(exc)
+                LOG.warning("Scheduled backups are paused: %s", exc)
+            return []
+        self._last_policy_error = ""
+        if not pol.enabled:
+            return []
+        if self._thread is not None and self._thread.is_alive():
+            return []
+        now = float(self._now())
+        if now < self._next_eval:
+            return []
+        self._next_eval = now + self.eval_interval_sec
+        online = {s.node.id for s in (snapshots or []) if getattr(s, "online", False)} if snapshots is not None else None
+        data = self.store().load()["apps"]
+        jobs: list[tuple[str, str]] = []
+        for app, rec in sorted(self.deployed_apps().items()):
+            try:
+                apol = self.app_policy(app, pol)
+            except ValueError:
+                continue
+            entry = data.get(app, {})
+            if not apol.enabled:
+                continue
+            if not entry:
+                self.store().update_app(app, lambda e: e.setdefault("first_seen_at", int(now)))
+            node_ok = online is None or rec.get("node_id") in online
+            if node_ok and backup_due(entry, apol, now, retry_after_sec=pol.retry_after_min * 60, tz=self._tz):
+                jobs.append(("backup", app))
+            elif verify_due(entry, apol, now):
+                jobs.append(("verify", app))
+            self._check_stale(app, entry, apol, now)
+        if not jobs:
+            return []
+        if self._run_async:
+            self._thread = threading.Thread(target=self._run_jobs, args=(jobs,), name="app-backups", daemon=True)
+            self._thread.start()
+        else:
+            self._run_jobs(jobs)
+        return jobs
+
+    def _run_jobs(self, jobs: list[tuple[str, str]]) -> None:
+        for kind, app in jobs:
+            try:
+                if kind == "backup":
+                    res = self.run_backup(app, reason="scheduled")
+                    if res.get("ok"):
+                        apol = self.app_policy(app)
+                        if verify_due(self.store().load()["apps"].get(app, {}), apol, float(self._now())):
+                            self.run_verify(app, reason="after backup")
+                else:
+                    self.run_verify(app, reason="scheduled")
+            except Exception:
+                LOG.exception("Scheduled %s of '%s' crashed", kind, app)
+
+    def _check_stale(self, app: str, entry: dict[str, Any], apol: AppBackupPolicy, now: float) -> None:
+        if not apol.stale_after_sec:
+            return
+        since = float(entry.get("last_success_at") or entry.get("first_seen_at") or now)
+        if now - since <= apol.stale_after_sec:
+            self._stale_alerted.discard(app)
+            return
+        if app in self._stale_alerted:
+            return
+        self._stale_alerted.add(app)
+        last = entry.get("last_success_at")
+        when = f"{_fmt_age(now - float(last))} ago" if last else "never"
+        self._alert(f"backup:{app}:stale", f"Backup of '{app}' is out of date",
+                    f"The last good backup of '{app}' was {when} (schedule: {apol.schedule}). "
+                    f"Last error: {entry.get('last_error') or 'none recorded'}. Check with `pc backup status`.",
+                    severity="critical", node_id=str(entry.get("node_id") or ""))
+
+    # -- restore onto another node (used by failover) ---------------------
+
+    def restore_to_node(self, app: str, node: Any, arc: dict[str, Any]) -> dict[str, Any]:
+        """Write the app's data from `arc` onto `node` (before the app is deployed there)."""
+        plain = self.read_archive_plain(arc)
+        code, resp = self._call(node, "/backup/restore-app", {
+            "app": app,
+            "archive_b64": base64.b64encode(plain).decode("ascii"),
+            "archive_sha256": sha256_bytes(plain),
+        }, 180.0)
+        if code == 404 and "not found" in str(resp.get("error") or "").lower():
+            raise RuntimeError(f"{node.id} runs an older PhoneCluster without app restore. Update it first (`pc update`)")
+        if code != 200 or not resp.get("restored"):
+            raise RuntimeError(f"{node.id} could not restore the data: {resp.get('error') or f'HTTP {code}'}")
+        return resp
+
+
+def verify_archive_by_restore(
+    plain_tar_gz: bytes,
+    app: str,
+    *,
+    stateful: bool,
+    expect_files: tuple[str, ...] = (),
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Restore the app's files into a private throwaway directory and check them.
+
+    Checks: the archive opens, tar members are safe, every file matches the SHA-256 in the
+    manifest, the app's `meta.json` is there and names the app, stateful apps contain data,
+    `expect_files` patterns match, every restored file reads back with the right hash, and
+    SQLite databases pass `PRAGMA integrity_check`. The live app is never touched.
+    """
+    from .backup_verify import _check_sqlite_integrity
+
+    checks: list[str] = []
+    manifest, entries, _plain = read_and_verify_snapshot_bytes(plain_tar_gz, archive_name=f"{app}.tar.gz")
+    checks.append(f"archive opens and all {len(entries)} files match the manifest")
+    prefix = f"appdata/{app}/"
+    mine = {k[len(prefix):]: v for k, v in entries.items() if k.startswith(prefix)}
+    if "meta.json" not in mine:
+        raise ValueError(f"The backup has no '{app}' data at all (meta.json missing)")
+    try:
+        meta = json.loads(mine["meta.json"].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError(f"The saved settings of '{app}' (meta.json) are unreadable") from None
+    if not isinstance(meta, dict) or meta.get("name") != app:
+        raise ValueError(f"meta.json in the backup does not belong to '{app}'")
+    checks.append("app settings (meta.json) present and readable")
+    data_rel = [r for r in mine if r.startswith(_DATA_BUCKETS)]
+    if stateful and not data_rel:
+        raise ValueError(f"'{app}' keeps data, but the backup contains no data files")
+    missing = [pat for pat in expect_files if not any(fnmatch.fnmatchcase(r, pat) for r in mine)]
+    if missing:
+        raise ValueError(f"Expected files are missing from the backup: {', '.join(missing)}")
+    if expect_files:
+        checks.append(f"expected files present ({len(expect_files)} pattern(s))")
+
+    sqlite_checked: list[str] = []
+    total = 0
+    with tempfile.TemporaryDirectory(prefix="pc-restore-test-", dir=str(work_dir) if work_dir else None) as td:
+        root = Path(td).resolve()
+        os.chmod(root, 0o700)
+        for rel, blob in sorted(mine.items()):
+            parts = PurePosixPath(rel).parts
+            if not parts or any(p in {"", ".", ".."} for p in parts) or rel.startswith("/"):
+                raise ValueError(f"Unsafe path in backup: {rel!r}")
+            dest = root.joinpath(*parts)
+            if root not in dest.resolve().parents:
+                raise ValueError(f"Unsafe path in backup: {rel!r}")
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with open(dest, "wb") as fh:
+                fh.write(blob)
+            total += len(blob)
+        for rel, blob in sorted(mine.items()):
+            dest = root.joinpath(*PurePosixPath(rel).parts)
+            if sha256_file(dest) != sha256_bytes(blob):
+                raise ValueError(f"Restored file {rel!r} does not read back correctly")
+            if rel.endswith((".db", ".sqlite", ".sqlite3")):
+                ok, msgs = _check_sqlite_integrity(dest)
+                if not ok:
+                    raise ValueError(f"Database {rel!r} is damaged: {'; '.join(msgs)}")
+                sqlite_checked.append(rel)
+    checks.append(f"restored {len(mine)} files ({_fmt_size(total)}) into a throwaway folder and read them back")
+    if sqlite_checked:
+        checks.append(f"{len(sqlite_checked)} SQLite database(s) passed integrity_check")
+    return {
+        "ok": True,
+        "checks": checks,
+        "files_restored": len(mine),
+        "data_files": len(data_rel),
+        "bytes_restored": total,
+        "sqlite_checked": sqlite_checked,
+        "source_node": manifest.get("node_id", ""),
+        "backup_created_at": manifest.get("created_at"),
+    }
+
+
+def describe_age(ts: Any, now: float) -> str:
+    """'3 h ago' / 'never' for CLI and dashboard text."""
+    if not ts:
+        return "never"
+    return f"{_fmt_age(now - float(ts))} ago"
+
+
+def describe_size(n: Any) -> str:
+    return _fmt_size(int(n or 0)) if n else "-"
+
+
+__all__ = [
+    "AppBackupManager",
+    "AppBackupPolicy",
+    "BackupPolicy",
+    "BackupStatusStore",
+    "backup_due",
+    "content_fingerprint",
+    "describe_age",
+    "describe_size",
+    "last_slot",
+    "verify_archive_by_restore",
+    "verify_due",
+]
