@@ -595,6 +595,7 @@ class ClusterLogStream:
         min_interval_sec: float,
         deadline_mono: float,
         batch_done: threading.Event,
+        deferred_waits: list[_InFlightFetch] | None = None,
     ) -> tuple[int, list[str] | None, _InFlightFetch | None]:
         """Fetch one `(node_id, service)` with per-node serialization and request coalescing.
 
@@ -631,6 +632,11 @@ class ClusterLogStream:
                     self._inflight_fetches[pair] = own_token
 
         if wait_token is not None:
+            if deferred_waits is not None:
+                # Wait only after this poll has committed its own fetches (see poll_once): two polls
+                # waiting on each other's unfinished batches would otherwise stall until the deadline.
+                deferred_waits.append(wait_token)
+                return 0, None, None
             rem = deadline_mono - time.monotonic()
             if rem > 0.0:
                 wait_token.done.wait(timeout=rem)
@@ -734,6 +740,7 @@ class ClusterLogStream:
 
         fetched: list[tuple[int, str, str, tuple[Any, ...], int, list[str]]] = []
         owned_tokens: list[tuple[tuple[str, str], _InFlightFetch]] = []
+        deferred_waits: list[_InFlightFetch] = []
         tokens_lock = threading.Lock()
 
         def _fetch_node_batch(
@@ -751,6 +758,7 @@ class ClusterLogStream:
                     min_interval_sec=min_interval_sec,
                     deadline_mono=deadline_mono,
                     batch_done=batch_done,
+                    deferred_waits=deferred_waits,
                 )
                 if tok is not None:
                     with tokens_lock:
@@ -799,6 +807,14 @@ class ClusterLogStream:
                     if existing.done is batch_done:
                         self._inflight_fetches.pop(pair, None)
             batch_done.set()
+
+        # Services another poll was already fetching: wait (now that ours are committed and released)
+        # until that poll has committed them too, so a snapshot taken right after sees every service.
+        for tok in list(deferred_waits):
+            rem = deadline_mono - time.monotonic()
+            if rem <= 0.0:
+                break
+            tok.done.wait(timeout=rem)
 
         return emitted
 

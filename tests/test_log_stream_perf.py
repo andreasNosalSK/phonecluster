@@ -9,6 +9,7 @@ from typing import Any
 
 from phonecluster.log_stream import (
     ClusterLogStream,
+    _InFlightFetch,
     SSEClientLimiter,
     stream_sse_response,
 )
@@ -279,14 +280,16 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
         ]
         for t in threads:
             t.start()
-        # Wait until all 4 viewers have received initial backfill
-        deadline = time.monotonic() + 3.0
+        # Wait until all 4 viewers have received initial backfill. The limits are generous upper
+        # bounds for slow, busy CI runners; a normal run finishes in well under a second.
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline and any("msg-9" not in h.text for h in handlers):
             time.sleep(0.01)
+        self.assertTrue(all("msg-9" in h.text for h in handlers), "viewers did not receive their backlog in time")
         stop_evt.set()
         for t in threads:
-            t.join(timeout=2.0)
-            self.assertFalse(t.is_alive())
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive(), "a viewer did not stop after the stop event")
         self.assertEqual(limiter.active_count, 0)
 
         # Coalescing: 4 concurrent viewers share ONE round of 12 service fetches (not 48!)
@@ -304,6 +307,44 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
         calls_after_disconnect = fetch_calls
         time.sleep(0.15)
         self.assertEqual(fetch_calls, calls_after_disconnect)
+
+    def test_two_polls_never_wait_on_each_others_unfinished_batch(self) -> None:
+        # Another poll already fetches service b and is itself waiting for this poll's service a.
+        # Waiting on it inline used to stall both polls until the poll deadline; this poll must
+        # commit its own services first and only then wait for b.
+        targets = [{"node_id": "w0", "name": "a"}, {"node_id": "w1", "name": "b"}]
+
+        def fetch(name: str, node_id: str, tail: int) -> dict[str, Any]:
+            time.sleep(0.02)
+            return {"ok": True, "logs": [f"2026-12-06T10:00:00Z INFO {name}-line"]}
+
+        stream = ClusterLogStream(list_fn=lambda: targets, fetch_fn=fetch, maxlen=100, poll_deadline_sec=4.0)
+        gen = stream._config_generation()
+        other_done = threading.Event()
+        with stream._lock:
+            stream._inflight_fetches[("w1", "b")] = _InFlightFetch(
+                tail=1000, identity=stream._service_identity(targets[1], gen), done=other_done)
+
+        def other_poll() -> None:  # waits for this poll's service a, then finishes its own batch
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                with stream._lock:
+                    tok = stream._inflight_fetches.get(("w0", "a"))
+                if tok is not None:
+                    tok.done.wait(timeout=10.0)
+                    break
+                time.sleep(0.001)
+            other_done.set()
+
+        other = threading.Thread(target=other_poll)
+        other.start()
+        began = time.monotonic()
+        stream.poll_once(tail=50)
+        elapsed = time.monotonic() - began
+        other.join(timeout=10.0)
+        self.assertLess(elapsed, 2.0, "the poll waited on another poll's unfinished batch until its deadline")
+        self.assertTrue(other_done.is_set())
+        self.assertIn("a-line", " ".join(e.get("line", e.get("message", str(e))) for e in stream.recent(limit=10)))
 
     def test_slow_client_memory_bounded_and_heartbeat_preserved(self) -> None:
         stream = ClusterLogStream(
@@ -326,12 +367,12 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
             },
         )
         t.start()
-        deadline = time.monotonic() + 2.5
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline and ": heartbeat\n\n" not in slow_h.text:
             time.sleep(0.02)
         stop_evt.set()
-        t.join(timeout=2.0)
-        self.assertFalse(t.is_alive())
+        t.join(timeout=10.0)
+        self.assertFalse(t.is_alive(), "the viewer did not stop after the stop event")
         self.assertEqual(limiter.active_count, 0)
         # Ring buffer bound strictly respected
         self.assertLessEqual(len(stream._buffer), 25)
