@@ -56,6 +56,24 @@ class CheckResult:
         return asdict(self)
 
 
+def _release_check(repo_root: Path | None = None) -> CheckResult:
+    """Is this device running a verified signed release, or unsigned code such as the tip of main?"""
+    from .updater import STATE_INVALID, STATE_NOT_GIT, STATE_SIGNED, UpdateError, release_status
+
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent
+    name = "PhoneCluster Release"
+    try:
+        status = release_status(root)
+    except (UpdateError, OSError) as exc:
+        return CheckResult(name, "warn", f"Could not read the release status: {exc}", "Run `pc update status`.")
+    if status.state == STATE_NOT_GIT:
+        return CheckResult(name, "info", status.headline, status.detail)
+    detail = status.headline + ("; signed releases required" if status.require_signed else "")
+    if status.state == STATE_SIGNED:
+        return CheckResult(name, "ok", detail, status.fix)
+    return CheckResult(name, "fail" if status.state == STATE_INVALID else "warn", detail, status.fix)
+
+
 def _local_tls_check() -> CheckResult:
     """Can a worker on this device serve pinned TLS? (openssl CLI + existing certificate)."""
     try:
@@ -1365,6 +1383,8 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                     )
         except Exception:
             pass
+
+    checks.append(_release_check())
 
     ok_n = sum(1 for c in checks if c.status == "ok")
     info_n = sum(1 for c in checks if c.status == "info")

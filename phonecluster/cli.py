@@ -3465,22 +3465,164 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def _print_release_status(status: Any) -> None:
+    """One clear line (plus a fix) saying whether this checkout runs a verified signed release."""
+    label = "OK  " if status.is_signed_release else "WARN"
+    print(f"[{label}] PhoneCluster {__version__}: {status.headline}")
+    if status.detail:
+        print(f"       {status.detail}")
+    print(f"       Signed releases required on this phone: {'yes' if status.require_signed else 'no'}")
+    if status.fix:
+        print(f"       Next: {status.fix}")
+
+
+@_needs("updater")
+def _update_status(args: argparse.Namespace) -> int:
+    from .release_keys import trusted_ssh_keys
+    from .updater import release_status
+
+    try:
+        status = release_status(REPO_ROOT)
+    except UpdateError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    signers_path, ssh_fps = trusted_ssh_keys(REPO_ROOT) if (REPO_ROOT / ".git").exists() else ("", [])
+    if getattr(args, "json", False):
+        print(json.dumps({**status.to_dict(), "version": __version__, "allowed_signers_file": signers_path,
+                          "trusted_ssh_keys": ssh_fps}, indent=2))
+        return 0
+    _print_release_status(status)
+    if signers_path:
+        print(f"       Trusted SSH release keys ({signers_path}): {', '.join(ssh_fps) or 'none readable'}")
+    else:
+        print("       Trusted SSH release keys: none (GPG keys are checked against your gpg keyring)")
+    return 0
+
+
+@_needs("updater")
+def _update_trust_key(args: argparse.Namespace) -> int:
+    from .release_keys import (
+        GpgKey,
+        TrustKeyError,
+        fingerprint_matches,
+        key_fingerprints,
+        parse_key,
+        read_key_source,
+        trust_gpg_key,
+        trust_ssh_key,
+    )
+    from .updater import set_config_requires_signed
+
+    try:
+        key = parse_key(read_key_source(args.source))
+    except TrustKeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    kind = "GPG" if isinstance(key, GpgKey) else f"SSH {key.key_type}"
+    print(f"Release key from {args.source} ({kind}):")
+    for fp in key_fingerprints(key):
+        print(f"  fingerprint: {fp}")
+    for uid in getattr(key, "uids", ()) or ([key.comment] if getattr(key, "comment", "") else []):
+        print(f"  identity:    {uid}")
+    if args.fingerprint:
+        if not fingerprint_matches(key, args.fingerprint):
+            print(f"Error: the key's fingerprint does not match --fingerprint {args.fingerprint}; nothing was trusted.",
+                  file=sys.stderr)
+            return 1
+        print("  The fingerprint matches --fingerprint.")
+    elif not args.yes:
+        if not sys.stdin.isatty():
+            print("Error: compare the fingerprint with the one the maintainer published, then re-run with "
+                  "--fingerprint <fingerprint> (or --yes).", file=sys.stderr)
+            return 1
+        print("Compare this fingerprint with the one the maintainer published (README, release notes, in person).")
+        try:
+            answer = input("Trust this key for PhoneCluster releases? Type 'yes': ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer != "yes":
+            print("Nothing was trusted.", file=sys.stderr)
+            return 1
+    try:
+        if isinstance(key, GpgKey):
+            trust_gpg_key(key)
+            print("Imported the GPG key into your keyring with ultimate owner trust.")
+        else:
+            path = trust_ssh_key(key, REPO_ROOT)
+            print(f"Added the key to {path} and set gpg.ssh.allowedSignersFile in {REPO_ROOT}/.git/config.")
+            print(f"  Canary auto-updates can use the same file: pc auto-update config --allowed-signers {shlex.quote(str(path))}")
+        if args.require_signed:
+            set_config_requires_signed(REPO_ROOT, True)
+            print("Signed releases are now required: pc update and install.sh refuse unsigned or unverified code.")
+    except (TrustKeyError, UpdateError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if not args.require_signed:
+        print("Next: `pc update` (then optionally `pc update require-signed on`).")
+    return 0
+
+
+@_needs("updater")
+def _update_require_signed(args: argparse.Namespace) -> int:
+    from .updater import config_requires_signed, release_status, set_config_requires_signed
+
+    try:
+        if args.state == "status":
+            print("on" if config_requires_signed(REPO_ROOT) else "off")
+            return 0
+        if args.state == "on":
+            status = release_status(REPO_ROOT)
+            set_config_requires_signed(REPO_ROOT, True)
+            print("Signed releases are now required: pc update and install.sh refuse unsigned or unverified code.")
+            if not status.is_signed_release:
+                print(f"Note: this phone currently runs {status.headline}. "
+                      "The next `pc update` moves it to the newest verified release, or fails until one exists "
+                      "and its key is trusted (pc update trust-key).", file=sys.stderr)
+        else:
+            set_config_requires_signed(REPO_ROOT, False)
+            print("Signed releases are no longer required (unsigned updates must still fast-forward).")
+    except UpdateError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 @_needs("updater")
 def _cmd_update(args: argparse.Namespace) -> int:
     if not (REPO_ROOT / ".git").exists() or not (REPO_ROOT / "install.sh").is_file():
         print("Use the package manager that installed PhoneCluster to update it, then run pc sync.", file=sys.stderr)
         return 2
+    action = getattr(args, "update_action", None)
+    if action == "status":
+        return _update_status(args)
+    if action == "trust-key":
+        return _update_trust_key(args)
+    if action == "require-signed":
+        return _update_require_signed(args)
     ref = args.ref if args.ref is not None else os.environ.get("PHONECLUSTER_REF", "")
     require_signed = args.require_signed or env_flag("PHONECLUSTER_REQUIRE_SIGNED")
     print(f"Updating PhoneCluster in {REPO_ROOT}...")
     try:
-        update_checkout(REPO_ROOT, ref or None, require_signed=require_signed, dry_run=args.dry_run)
+        target = update_checkout(REPO_ROOT, ref or None, require_signed=require_signed, dry_run=args.dry_run)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     except UpdateError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    if args.dry_run:
+        if target is not None:
+            verified = bool(getattr(target, "verified", False))
+            kind = "a verified SIGNED release" if verified and target.kind == "tag" else (
+                "UNSIGNED code" if not verified else f"a verified signed {target.kind}")
+            print(f"Dry run: {target.name} is {kind}.")
+    else:
+        from .updater import release_status
+
+        try:
+            _print_release_status(release_status(REPO_ROOT))
+        except UpdateError as exc:
+            print(f"Warning: could not read the release status: {exc}", file=sys.stderr)
     if args.sync and not args.dry_run:
         cfg_path = resolve_config_path(args.config).resolve()
         if not cfg_path.exists():
@@ -3491,6 +3633,61 @@ def _cmd_update(args: argparse.Namespace) -> int:
             cwd=str(REPO_ROOT),
         )
     return 0
+
+
+@_needs("master")
+def _cmd_selftest(args: argparse.Namespace) -> int:
+    from .selftest import ClusterOps, SelfTest, format_result, format_summary, report_json
+
+    cfg_path = resolve_config_path(args.config).resolve()
+    if not cfg_path.exists():
+        print(f"Error: no cluster config at {cfg_path}. Run this on the Master (pc init / install.sh --master).",
+              file=sys.stderr)
+        return 2
+    if not (1024 <= args.app_port <= 65535):
+        print("Error: --app-port must be between 1024 and 65535.", file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config(cfg_path)
+    except (OSError, ValueError) as exc:
+        print(f"Error: cannot load {cfg_path}: {exc}", file=sys.stderr)
+        return 2
+    ctrl = MasterController(cfg)
+    as_json = bool(args.json)
+
+    def emit(res: Any) -> None:
+        if not as_json:
+            print(format_result(res), flush=True)
+
+    test = SelfTest(
+        ClusterOps(ctrl, cfg_path, REPO_ROOT),
+        node_ids=args.node,
+        reboot_test=args.reboot_test or bool(args.reboot_node),
+        reboot_node=args.reboot_node,
+        dry_run=args.dry_run,
+        app_port=args.app_port,
+        app_timeout=args.timeout,
+        restart_timeout=args.restart_timeout,
+        emit=emit,
+    )
+    if not as_json:
+        scope = ", ".join(args.node) if args.node else f"all {len(cfg.nodes)} node(s)"
+        mode = "cleanup" if args.cleanup else ("dry run" if args.dry_run else "live")
+        print(f"PhoneCluster {__version__} self-test ({mode}) on {scope}", flush=True)
+    try:
+        report = test.cleanup_only() if args.cleanup else test.run()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted. The test app was removed from every node it reached (see above).", file=sys.stderr)
+        return 130
+    if as_json:
+        print(report_json(report))
+    else:
+        print()
+        print(format_summary(report))
+    return 0 if report["ok"] else 1
 
 
 def _parse_kv_env_list(items: list[str] | None) -> dict[str, str]:
@@ -6161,6 +6358,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--json", action="store_true", help="Output raw JSON")
     p_disc.set_defaults(func=_cmd_discover)
 
+    # selftest
+    p_self = sub.add_parser(
+        "selftest",
+        help="Check the whole cluster end to end (TLS, versions, a throwaway app via ingress, jobs, backups); PASS/FAIL per step",
+    )
+    p_self.add_argument("--node", action="append", default=[], help="Only test this node (repeat for several)")
+    p_self.add_argument("--dry-run", action="store_true", help="Only the read-only checks; print what else would run")
+    p_self.add_argument("--reboot-test", action="store_true", help="Also restart one worker's daemon and check it and its services come back")
+    p_self.add_argument("--reboot-node", default="", help="Worker to restart for --reboot-test (default: the first online worker)")
+    p_self.add_argument("--app-port", type=int, default=18799, help="Port of the throwaway test app on the phones (default: 18799)")
+    p_self.add_argument("--timeout", type=float, default=90.0, help="Seconds to wait for the test app to answer (default: 90)")
+    p_self.add_argument("--restart-timeout", type=float, default=180.0, help="Seconds to wait for a restarted worker (default: 180)")
+    p_self.add_argument("--cleanup", action="store_true", help="Only remove a test app left by an interrupted self-test")
+    p_self.add_argument("--json", action="store_true", help="Output the report as JSON")
+    p_self.set_defaults(func=_cmd_selftest)
+
     # doctor
     p_doc = sub.add_parser("doctor", help="Run automated health, SSH, thermal, and 24/7 battery checks")
     p_doc.add_argument("--local-only", action="store_true", help="Skip polling remote worker phones")
@@ -6378,7 +6591,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fetch and verify, print the incoming commits, but do not switch",
     )
     p_upd.add_argument("--sync", action="store_true", help="Also sync the update to all worker phones")
-    p_upd.set_defaults(func=_cmd_update)
+    p_upd.set_defaults(func=_cmd_update, update_action=None)
+    upd_sub = p_upd.add_subparsers(dest="update_action", metavar="{status,trust-key,require-signed}")
+    p_upd_st = upd_sub.add_parser("status", help="Show whether this phone runs a verified signed release or unsigned code")
+    p_upd_st.add_argument("--json", action="store_true", help="Output JSON")
+    p_upd_tk = upd_sub.add_parser(
+        "trust-key",
+        help="Trust the maintainer's release-signing key (SSH .pub or armored GPG key, from a file or https URL)",
+    )
+    p_upd_tk.add_argument("source", help="Key file path or https:// URL (see docs/release-keys/README.md)")
+    p_upd_tk.add_argument(
+        "--fingerprint", default="",
+        help="Expected fingerprint (SHA256:... for SSH, 40 hex digits for GPG); refuse the key if it differs",
+    )
+    p_upd_tk.add_argument("--yes", action="store_true", help="Trust without the confirmation prompt")
+    p_upd_tk.add_argument(
+        "--require-signed", action="store_true",
+        help="Afterwards accept only verified signed releases on this phone (pc update require-signed on)",
+    )
+    p_upd_rs = upd_sub.add_parser("require-signed", help="Accept only verified signed releases on this phone (on|off)")
+    p_upd_rs.add_argument("state", choices=["on", "off", "status"])
 
     # auto-update (Zero-Trust Canary Auto-Updates & Profile Backup Vault)
     p_au = sub.add_parser(

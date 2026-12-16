@@ -102,6 +102,8 @@ pc logs --all --follow                # Unified live cluster log stream
 pc power                              # Live cluster wattage & estimated monthly cost
 pc doctor                             # Check SSH, TLS, temps, clock skew & battery safety
 pc update --sync                      # Update to the latest verified release & push to workers
+pc update status                      # Signed release or unsigned code? (trust the key: pc update trust-key)
+pc selftest                           # End-to-end cluster check: TLS, versions, test app via ingress, jobs, backups
 pc node remove usb1 --purge-udev      # Cleanly retire a phone
 ```
 
@@ -225,7 +227,7 @@ python3 -W error -m unittest discover -s tests -q
 sh tests/check_shell_syntax.sh
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for opt-in container tests, release pinning (`PHONECLUSTER_REF`), and signed release tagging.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for opt-in container tests, release pinning (`PHONECLUSTER_REF`), and [cutting a signed release](CONTRIBUTING.md#cutting-a-signed-release) (`scripts/release.sh`).
 
 ## License
 
