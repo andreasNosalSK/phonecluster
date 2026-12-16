@@ -1472,6 +1472,8 @@ class ClusterConfig:
     hostname_routes: list[dict[str, Any]] = field(default_factory=list)
     standby: dict[str, Any] = field(default_factory=dict)
     cron_enabled: bool = False
+    backups: dict[str, Any] = field(default_factory=dict)  # Scheduled app backups (see app_backups.py)
+    failover: dict[str, Any] = field(default_factory=dict)  # Automatic app failover (see failover.py)
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1567,6 +1569,8 @@ class ClusterConfig:
             hostname_routes=hostname_routes,
             standby=dict(data.get("standby")) if isinstance(data.get("standby"), dict) else {},
             cron_enabled=bool(data.get("cron_enabled", False)),
+            backups=dict(data.get("backups")) if isinstance(data.get("backups"), dict) else {},
+            failover=dict(data.get("failover")) if isinstance(data.get("failover"), dict) else {},
         )
 
     def to_dict(self) -> dict[str, Any]:

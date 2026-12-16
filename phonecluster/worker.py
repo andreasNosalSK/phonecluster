@@ -55,6 +55,7 @@ from .config import (
     load_config,
     normalize_host,
     save_config,
+    validate_app_name,
     validate_tls_fingerprint,
 )
 from .discovery import DISCOVERY_PORT, DiscoveryResponder
@@ -64,6 +65,7 @@ from .state_vault import (
     _ARCHIVE_FILENAME_RE,
     create_worker_state_snapshot,
     probe_backup_location,
+    read_and_verify_snapshot_bytes,
     restore_worker_state_snapshot,
     sha256_bytes,
     store_received_backup_archive,
@@ -120,7 +122,7 @@ MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB max JSON payload (allows inline scr
 MAX_UPDATE_REQUEST_BYTES = 24 * 1024 * 1024  # 24 MiB ceiling ONLY for /update/apply & /backup/* transfers
 _MAX_HEALTH_PART_BYTES = 256 * 1024
 _MAX_JOBS_PART_BYTES = 512 * 1024
-WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs",)
+WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs", "app_restore")
 WEBHOOK_RETRY_SEC = 30
 HEALTH_SAMPLE_INTERVAL_SEC = 3.0
 HEALTH_SAMPLE_MAX_AGE_SEC = 20.0
@@ -2580,7 +2582,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_post(self) -> None:
         path = self.path.split("?", 1)[0]
-        is_large_transfer = path in {"/update/apply", "/backup/receive", "/backup/restore"}
+        is_large_transfer = path in {"/update/apply", "/backup/receive", "/backup/restore", "/backup/restore-app"}
         ok, raw_body = self._authenticate(
             "POST",
             path,
@@ -2884,6 +2886,40 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Provide either 'archive_b64' or 'archive_path' for backup restore")
                 res["node_id"] = self.server.state.node_id
                 self._send_json(HTTPStatus.OK, res)
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"restored": False, "error": str(exc)})
+            except OSError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"restored": False, "error": str(exc)})
+        elif path == "/backup/restore-app":
+            # Failover restore: write ONE app's data from a verified archive onto this phone before
+            # the app is deployed here. Never touches services.json or other apps' data.
+            try:
+                app = validate_app_name(str(payload.get("app") or ""))
+                raw = base64.b64decode(str(payload.get("archive_b64") or "").encode("ascii"), validate=True)
+                if not raw or len(raw) > MAX_REMOTE_ARCHIVE_BYTES:
+                    raise ValueError("Restore archive is empty or exceeds the maximum transfer size")
+                want_sha = str(payload.get("archive_sha256") or "").strip().lower()
+                if not want_sha or not hmac.compare_digest(sha256_bytes(raw), want_sha):
+                    raise ValueError("Restore archive checksum mismatch (damaged in transit)")
+                supervisor = self.server.state.supervisor
+                if any(isinstance(s, dict) and s.get("name") == app for s in supervisor.list_services()):
+                    self._send_json(HTTPStatus.CONFLICT, {
+                        "restored": False,
+                        "error": f"'{app}' is already registered on this phone; remove it before restoring data",
+                    })
+                    return
+                _manifest, entries, _plain = read_and_verify_snapshot_bytes(raw, archive_name=f"{app}.tar.gz")
+                prefix = f"appdata/{app}/"
+                app_files = {k: v for k, v in entries.items() if k.startswith(prefix)}
+                if f"{prefix}meta.json" not in app_files:
+                    raise ValueError(f"The archive holds no data for '{app}'")
+                restored = supervisor.restore_app_backup_entries(app_files)
+                self._send_json(HTTPStatus.OK, {
+                    "restored": True,
+                    "app": app,
+                    "files_restored": len(restored),
+                    "node_id": self.server.state.node_id,
+                })
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"restored": False, "error": str(exc)})
             except OSError as exc:

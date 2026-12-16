@@ -131,6 +131,8 @@ _SYSTEM_BLOCKED_DIRS: tuple[Path, ...] = (
 
 _SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,95}$")
 MAX_REMOTE_ARCHIVE_BYTES = 16 * 1024 * 1024  # 16 MiB transfer cap per HTTP snapshot call
+# A base64 archive in a JSON reply is ~4/3 the size, plus the manifest and other fields.
+BACKUP_REPLY_MAX_BYTES = MAX_REMOTE_ARCHIVE_BYTES * 4 // 3 + 4 * 1024 * 1024
 MAX_CODE_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB max single code file
 
 VAULT_ENC_MAGIC = b"PCENC1\x00\x01"
@@ -1297,8 +1299,12 @@ class StateVault:
     ) -> tuple[int, dict[str, Any]]:
         if self._worker_call_fn is not None:
             return self._worker_call_fn(node, path, payload, timeout_sec)
-        # Default: send through AppManager's authenticated pinned-TLS transport
-        return self.controller.apps._worker_request(node, "POST", path, payload=payload, timeout_sec=timeout_sec)
+        # Default: send through AppManager's authenticated pinned-TLS transport. Archive replies are
+        # base64 JSON, so allow up to the transfer cap (plus encoding overhead) instead of 1 MiB.
+        return self.controller.apps._worker_request(
+            node, "POST", path, payload=payload, timeout_sec=timeout_sec,
+            max_response_bytes=BACKUP_REPLY_MAX_BYTES,
+        )
 
     def probe_location(
         self,

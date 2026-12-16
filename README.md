@@ -104,6 +104,8 @@ pc doctor                             # Check SSH, TLS, temps, clock skew & batt
 pc update --sync                      # Update to the latest verified release & push to workers
 pc update status                      # Signed release or unsigned code? (trust the key: pc update trust-key)
 pc selftest                           # End-to-end cluster check: TLS, versions, test app via ingress, jobs, backups
+pc backup status                      # Last backup and last verified restore test for every app
+pc failover status                    # Which phones are down and what happens to their apps
 pc node remove usb1 --purge-udev      # Cleanly retire a phone
 ```
 
@@ -148,6 +150,31 @@ pc apps credentials mosquitto # the logins PhoneCluster generated for it
 
 The dashboard mirrors this: **Deploy** (pick a profile → details → Deploy), **Apps** (what is running) and
 **Logs & logins**.
+
+---
+
+## Backups & Failover
+
+Turn on in `cluster.json` and the Master daemon backs up every app that keeps data (nightly by default), test-restores
+each backup into a throwaway folder, and alerts when a backup fails or gets old. If a phone stays offline past a grace
+period (5 minutes and 3 missed polls by default, so reboots and Wi-Fi blips are ignored), apps without data move to
+another phone by themselves. Apps with data wait for you, with a one-command restore from the newest verified backup.
+When the phone comes back, its old copies are stopped before both can run.
+
+```json
+"backups":  {"enabled": true, "schedule": "daily", "at": "02:30", "retention": 7},
+"failover": {"enabled": true, "grace_sec": 300, "apps": {"homeassistant": {"mode": "manual"}}}
+```
+
+```bash
+pc backup status                                  # last backup, size, last verified per app
+pc backup run homeassistant                       # back up now
+pc backup verify homeassistant                    # test-restore the newest backup now
+pc failover status                                # what is down, what is waiting
+pc failover restore homeassistant --to node2      # bring it back elsewhere (warns about data since the backup)
+```
+
+Details, all settings and the split-brain rules: [Setup Guide](docs/SETUP_GUIDE.md#2b-scheduled-verified-backups-and-automatic-failover-pc-backup-pc-failover).
 
 ---
 

@@ -31,6 +31,8 @@ from .power import PowerTracker
 from .secrets_store import EncryptedSecretsStore, reconcile_secret_hydration
 from .ups_guard import ClusterUpsGuard
 from .wan_failover import WanFailoverController
+from .app_backups import AppBackupManager
+from .failover import FailoverManager
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
     build_auth_headers,
@@ -434,6 +436,11 @@ class MasterController:
             is_node_intentionally_off_fn=self.charge_loop.is_node_intentionally_off,
         )
         self.wan_failover = WanFailoverController(self)
+        self.app_backups = AppBackupManager(self)
+        self.failover = FailoverManager(self, backups=self.app_backups)
+        # Only the long-running Master daemon (the dashboard) acts on failover and backup schedules;
+        # short-lived CLI processes that also poll health must never start moving apps.
+        self.reliability_daemon = False
         self.phone_sensors = PhoneSensorManager(self)
         self.secrets_store = EncryptedSecretsStore(Path.home() / ".phonecluster")
         self.cron = ClusterCronScheduler(
@@ -2041,6 +2048,15 @@ class MasterController:
                 self.wan_failover.tick(snapshots=snapshots)
         except Exception as exc:
             LOG.warning("WAN failover tick error: %s", exc)
+        if self.reliability_daemon:
+            try:
+                self.failover.tick(snapshots)
+            except Exception as exc:
+                LOG.warning("Failover tick error: %s", exc)
+            try:
+                self.app_backups.tick(snapshots)
+            except Exception as exc:
+                LOG.warning("Backup schedule tick error: %s", exc)
         try:
             if any(
                 snap.online and isinstance(snap.health, dict) and snap.health.get("needs_secret_hydration")

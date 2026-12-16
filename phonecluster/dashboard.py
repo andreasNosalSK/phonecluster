@@ -1294,6 +1294,17 @@ DASHBOARD_HTML = r"""<!doctype html>
         <p class="hint" style="margin-top:0;">Every app restarts by itself if it crashes, survives reboots, and heavy apps pause while a phone is too hot. Logs and generated logins: <strong>Logs &amp; logins</strong>. Terminal: <code class="mono">pc apps ps</code>.</p>
         <div id="apps-deployed-table" class="hint" style="margin-bottom:10px;">Log in (top of the page) to inspect and manage supervised services.</div>
       </div>
+      <div class="card" id="reliability-card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Backups &amp; failover</h2>
+          <button class="small" onclick="loadReliabilityPanel()">Refresh</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Scheduled backups are checked by restoring them into a throwaway folder. If a phone stays offline, apps without data move automatically; apps with data wait for <code class="mono">pc failover restore &lt;app&gt; --to &lt;node&gt;</code>. Settings: <code class="mono">"backups"</code> and <code class="mono">"failover"</code> in cluster.json.</p>
+        <div id="reliability-chips" class="row" style="margin:0 0 8px 0;"></div>
+        <div id="reliability-backups" class="hint">Log in to see backup and failover status.</div>
+        <div id="reliability-waiting" style="margin-top:8px;"></div>
+        <div id="reliability-events" style="margin-top:8px;"></div>
+      </div>
     </section>
 
     <!-- DEPLOY: catalog, profile details, custom import -->
@@ -3798,7 +3809,7 @@ function selectTab(name, opts) {
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') loadNetworkCenter();
-  if (name === 'apps') loadDeployedServices();
+  if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); }
   if (name === 'deploy') loadAppCatalog();
   if (name === 'logs') loadLogsTab();
   if (name === 'ingress') loadIngressRoutes();
@@ -7745,6 +7756,214 @@ async function deployCatalogApp(name, isOptIn, btnEl) {
   });
 }
 
+function _relAge(ts, now) {
+  if (!ts) return 'never';
+  const s = Math.max(0, Number(now) - Number(ts));
+  if (s < 90) return Math.round(s) + 's ago';
+  if (s < 5400) return Math.round(s / 60) + ' min ago';
+  if (s < 172800) return Math.round(s / 3600) + ' h ago';
+  return Math.round(s / 86400) + ' days ago';
+}
+
+function _relSize(n) {
+  n = Number(n || 0);
+  if (!n) return '-';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : String(n)) + ' ' + u[i];
+}
+
+const _REL_TONE = { ok: 'ok', unverified: 'warn', pending: 'neutral', retrying: 'warn', stale: 'bad', failing: 'bad', off: 'neutral' };
+const _REL_MODE = { auto: 'moves automatically', manual: 'alert + restore offer', auto_restore: 'auto-restores from backup', pinned: 'pinned, stays down' };
+
+function renderReliabilityPanel(data) {
+  const b = (data && data.backups) || {};
+  const f = (data && data.failover) || {};
+  const now = Number(b.now || f.now || Date.now() / 1000);
+  const jobs = {};
+  (Array.isArray(data && data.jobs) ? data.jobs : []).forEach(j => { if (j && j.app) jobs[j.app] = j; });
+  const chips = document.getElementById('reliability-chips');
+  if (chips) {
+    chips.replaceChildren();
+    chips.appendChild(_usbhPill(b.enabled ? 'ok' : 'neutral', 'Scheduled backups: ' + (b.enabled ? 'on' : 'off')));
+    chips.appendChild(_usbhPill(f.enabled ? 'ok' : 'neutral', 'Automatic failover: ' + (f.enabled ? 'on' : 'off')));
+    Object.entries(f.nodes || {}).forEach(([nid, info]) => {
+      const st = String((info && info.state) || 'unknown');
+      const tone = st === 'online' ? 'ok' : (st === 'down' ? 'bad' : (st === 'unknown' ? 'neutral' : 'warn'));
+      let label = nid + ': ' + ({ online: 'online', suspect: 'missing polls', down: 'DOWN', recovering: 'back, settling', unknown: 'not seen yet' }[st] || st);
+      if (st === 'suspect' && info.failover_in_sec !== undefined) label += ' (acts in ' + info.failover_in_sec + 's)';
+      chips.appendChild(_usbhPill(tone, label));
+    });
+    [b.policy_error, f.policy_error].filter(Boolean).forEach(err => chips.appendChild(_usbhPill('bad', 'Settings problem: ' + err)));
+  }
+  const wrap = document.getElementById('reliability-backups');
+  if (wrap) {
+    wrap.replaceChildren();
+    const rows = Array.isArray(b.apps) ? b.apps : [];
+    if (!rows.length) {
+      wrap.textContent = 'No deployed apps yet.';
+    } else {
+      const box = _usbhEl('div');
+      box.style.overflowX = 'auto';
+      const table = _usbhEl('table');
+      const thead = _usbhEl('thead');
+      const hr = _usbhEl('tr');
+      ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Last verified', 'If its phone dies', ''].forEach(h => hr.appendChild(_usbhEl('th', '', h)));
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tb = _usbhEl('tbody');
+      const modes = f.app_modes || {};
+      rows.forEach(r => {
+        const tr = _usbhEl('tr');
+        tr.appendChild(_usbhEl('td', 'mono', r.app));
+        tr.appendChild(_usbhEl('td', '', r.node_id || '-'));
+        const stTd = _usbhEl('td');
+        stTd.appendChild(_usbhPill(_REL_TONE[r.health] || 'neutral', String(r.health || '').toUpperCase()));
+        if (r.last_error && r.health !== 'ok') stTd.title = r.last_error;
+        if (r.last_verify_ok === false && r.last_verify_error) stTd.title = 'Check failed: ' + r.last_verify_error;
+        tr.appendChild(stTd);
+        tr.appendChild(_usbhEl('td', '', _relAge(r.last_success_at, now)));
+        tr.appendChild(_usbhEl('td', '', _relSize(r.last_size_bytes)));
+        const verTd = _usbhEl('td', '', _relAge(r.last_verified_ok_at, now));
+        const ct = r.last_container_test || null;
+        if (r.container_test && ct && ct.result) {
+          verTd.appendChild(document.createTextNode(' '));
+          const ctPill = _usbhPill(ct.result === 'passed' ? 'ok' : (ct.result === 'failed' ? 'bad' : 'neutral'),
+            ct.result === 'passed' ? 'container ok' : (ct.result === 'failed' ? 'container failed' : 'container skipped'));
+          ctPill.title = String(ct.detail || '');
+          verTd.appendChild(ctPill);
+        }
+        tr.appendChild(verTd);
+        tr.appendChild(_usbhEl('td', '', _REL_MODE[modes[r.app]] || '-'));
+        const act = _usbhEl('td');
+        const job = jobs[r.app];
+        if (job && job.state === 'running') {
+          act.appendChild(_usbhPill('warn', ({ backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…' }[job.kind] || 'Working…')));
+        } else {
+          if (r.deployed && r.health !== 'off') {
+            const bBtn = _usbhEl('button', 'small', 'Back up now');
+            bBtn.title = 'Back up ' + r.app + ' from ' + (r.node_id || 'its phone') + ' now';
+            bBtn.addEventListener('click', () => startReliabilityAction('/api/backup/run', { app: r.app }, 'Backup of ' + r.app + ' started'));
+            act.appendChild(bBtn);
+          }
+          if (r.archives) {
+            const vBtn = _usbhEl('button', 'small', 'Check');
+            vBtn.title = 'Test-restore the newest backup of ' + r.app + ' into a throwaway folder';
+            vBtn.style.marginLeft = '4px';
+            vBtn.addEventListener('click', () => startReliabilityAction('/api/backup/verify', { app: r.app }, 'Checking the newest backup of ' + r.app));
+            act.appendChild(vBtn);
+          }
+          if (job && job.state === 'failed') {
+            const fail = _usbhPill('bad', 'Last ' + job.kind + ' failed');
+            fail.title = job.error || '';
+            fail.style.marginLeft = '4px';
+            act.appendChild(fail);
+          }
+        }
+        tr.appendChild(act);
+        tb.appendChild(tr);
+      });
+      table.appendChild(tb);
+      box.appendChild(table);
+      wrap.appendChild(box);
+    }
+  }
+  const waiting = document.getElementById('reliability-waiting');
+  if (waiting) {
+    waiting.replaceChildren();
+    (f.pending || []).forEach(p => {
+      const line = _usbhEl('p', 'hint');
+      line.appendChild(_usbhPill('bad', 'WAITING'));
+      const cmd = p.backup_snapshot_id
+        ? ' Restore on another phone: pc failover restore ' + p.app + ' --to ' + (p.suggested_node || '<node>') + ' (backup ' + _relAge(p.backup_created_at, now) + '; newer changes are lost)'
+        : ' No verified backup; it returns with ' + p.from_node + '.';
+      line.appendChild(document.createTextNode(' ' + p.app + ' is down with ' + p.from_node + '.' + cmd));
+      const job = jobs[p.app];
+      if (job && job.state === 'running') {
+        line.appendChild(document.createTextNode(' '));
+        line.appendChild(_usbhPill('warn', 'Restoring…'));
+      } else if (p.backup_snapshot_id || p.stateless) {
+        const target = p.suggested_node || '';
+        const rBtn = _usbhEl('button', 'small', target ? 'Restore on ' + target + '…' : 'Restore elsewhere…');
+        rBtn.style.marginLeft = '6px';
+        if (!(data && data.can_restore)) {
+          rBtn.disabled = true;
+          rBtn.title = 'Restoring from the dashboard needs dashboard login: pc dashboard-login on';
+        }
+        rBtn.addEventListener('click', () => restoreFromDashboard(p, target, now));
+        line.appendChild(rBtn);
+      }
+      waiting.appendChild(line);
+    });
+    (f.stale_copies || []).forEach(c => {
+      const line = _usbhEl('p', 'hint');
+      line.appendChild(_usbhPill('warn', 'OLD COPY'));
+      line.appendChild(document.createTextNode(' ' + c.app + ' on ' + c.node_id + (c.stopped ? ' was stopped; remove it once checked.' : ' will be stopped when that phone returns.')));
+      waiting.appendChild(line);
+    });
+  }
+  const evWrap = document.getElementById('reliability-events');
+  if (evWrap) {
+    evWrap.replaceChildren();
+    const evs = Array.isArray(f.events) ? f.events.slice(0, 8) : [];
+    if (evs.length) {
+      evWrap.appendChild(_usbhEl('h3', '', 'Recent failover events'));
+      const ul = _usbhEl('ul', 'hint');
+      evs.forEach(ev => {
+        const when = new Date(Number(ev.at) * 1000).toLocaleString();
+        ul.appendChild(_usbhEl('li', '', when + ' - ' + ev.message));
+      });
+      evWrap.appendChild(ul);
+    }
+  }
+}
+
+let _relPollTimer = null;
+
+async function startReliabilityAction(url, payload, startedMsg) {
+  const res = await authPost(url, payload);
+  if (res && res.error) { showToast(res.error, 'bad'); return; }
+  showToast(startedMsg, 'ok');
+  loadReliabilityPanel();
+}
+
+async function restoreFromDashboard(p, target, now) {
+  const when = p.backup_created_at ? new Date(Number(p.backup_created_at) * 1000).toLocaleString() : '';
+  const msg = p.backup_snapshot_id
+    ? 'Restore ' + p.app + ' on ' + (target || 'the best other phone') + ' from the backup taken ' + when + ' (' + _relAge(p.backup_created_at, now) + ').\n\n'
+      + 'Anything ' + p.app + ' saved after that backup will NOT be in the restored copy. The old copy on ' + p.from_node
+      + ' is kept and stopped when that phone returns.\n\nType the app name to confirm:'
+    : 'Redeploy ' + p.app + ' on ' + (target || 'the best other phone') + '? It keeps no data.\n\nType the app name to confirm:';
+  const typed = (typeof prompt === 'function') ? prompt(msg, '') : null;
+  if (typed === null) return;
+  if (String(typed).trim() !== p.app) { showToast('Not restored: the name did not match.', 'warn'); return; }
+  await startReliabilityAction('/api/failover/restore', { app: p.app, to_node: target || undefined, confirm: p.app },
+    'Restoring ' + p.app + (target ? ' on ' + target : '') + '…');
+}
+
+async function loadReliabilityPanel() {
+  if (!getToken()) return;
+  try {
+    const r = await apiFetch('/api/reliability', { timeoutMs: 10000 });
+    const d = await readJsonSafe(r);
+    if (!r.ok || !d) {
+      const wrap = document.getElementById('reliability-backups');
+      if (wrap) wrap.textContent = 'Could not load backup status: ' + ((d && d.error) || ('HTTP ' + r.status));
+      return;
+    }
+    renderReliabilityPanel(d);
+    // While something started here is still running, refresh until it finishes.
+    clearTimeout(_relPollTimer);
+    const busy = Array.isArray(d.jobs) && d.jobs.some(j => j && j.state === 'running');
+    if (busy && document.getElementById('panel-apps')?.classList.contains('active')) {
+      _relPollTimer = setTimeout(loadReliabilityPanel, 3000);
+    }
+  } catch (_e) {
+    /* keep existing state */
+  }
+}
+
 async function loadDeployedServices() {
   const tbl = document.getElementById('apps-deployed-table');
   if (!tbl || !getToken()) return;
@@ -9418,6 +9637,8 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
         self._shutdown_event = threading.Event()
         self.sse_limiter = SSEClientLimiter(max_clients=4)
+        self.reliability_jobs: dict[str, dict[str, Any]] = {}  # dashboard-started backup/verify/restore per app
+        self.reliability_jobs_lock = threading.Lock()
         self.adb_rndis_hook = AdbRndisRecoveryHook(
             self.autoupdate_engine.state_dir,
             enabled=bool(getattr(controller.config.usb_watchdog, "enabled", False)),
@@ -10032,6 +10253,68 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return self._require_auth()
         return True
 
+    def _handle_reliability_action(self, path: str, body: dict[str, Any]) -> None:
+        """Start a backup, a backup check or a failover restore in the background (one per app at a time)."""
+        from .config import validate_app_name, validate_node_id
+
+        ctrl = self.server.controller
+        try:
+            app = validate_app_name(str(body.get("app") or ""))
+            to_node = validate_node_id(str(body["to_node"])) if body.get("to_node") else None
+        except (ValueError, TypeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        if path == "/api/failover/restore":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            if str(body.get("confirm") or "") != app:
+                self._send_json(HTTPStatus.BAD_REQUEST, {
+                    "error": f"Type the app name ({app}) to confirm. Changes made after its backup will be lost"})
+                return
+            try:
+                plan = ctrl.failover.plan_restore(app, to_node=to_node)
+            except (KeyError, ValueError, RuntimeError, OSError) as exc:
+                msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+                self._send_json(HTTPStatus.CONFLICT, {"error": msg})
+                return
+            target = plan["to_node"]
+            kind = "restore"
+
+            def work() -> dict[str, Any]:
+                return ctrl.failover.restore(app, to_node=target, confirmed=True, reason="dashboard restore")
+        elif path == "/api/backup/run":
+            kind = "backup"
+
+            def work() -> dict[str, Any]:
+                return ctrl.app_backups.run_backup(app)
+        else:
+            kind = "verify"
+
+            def work() -> dict[str, Any]:
+                return ctrl.app_backups.run_verify(app)
+
+        jobs = self.server.reliability_jobs
+        with self.server.reliability_jobs_lock:
+            running = jobs.get(app)
+            if running and running.get("state") == "running":
+                self._send_json(HTTPStatus.CONFLICT, {"error": f"A {running['kind']} of '{app}' is already running"})
+                return
+            jobs[app] = {"app": app, "kind": kind, "state": "running", "started_at": int(time.time())}
+
+        def runner() -> None:
+            try:
+                res = work()
+                ok, err = bool(res.get("ok")), str(res.get("error") or "")
+            except Exception as exc:  # reported on the card instead of a silent thread death
+                LOG.exception("Dashboard %s of %s failed", kind, app)
+                ok, err = False, str(exc)
+            with self.server.reliability_jobs_lock:
+                jobs[app] = {"app": app, "kind": kind, "state": "done" if ok else "failed", "error": err[:300],
+                             "finished_at": int(time.time())}
+
+        threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
+        self._send_json(HTTPStatus.ACCEPTED, {"started": True, "app": app, "kind": kind, "to_node": to_node})
+
     def _require_strict_dashboard_auth_lock(self) -> bool:
         """Enforce HTTP 403 lockout on sensitive mutating routes unless `--require-auth` is enabled."""
         if not self.server.login_required():
@@ -10186,6 +10469,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/phone-native/status",
             "/api/secrets",
             "/api/cron",
+            "/api/reliability",
             "/api/standby",
             "/api/ingress/hostnames",
             "/api/ingress/dns-rewrites",
@@ -10320,6 +10604,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
                     },
                 )
+            elif path == "/api/reliability":
+                ctrl = self.server.controller
+                with self.server.reliability_jobs_lock:
+                    jobs = [dict(j) for j in self.server.reliability_jobs.values()]
+                self._send_json(HTTPStatus.OK, {
+                    "backups": ctrl.app_backups.status(),
+                    "failover": ctrl.failover.status(event_limit=20),
+                    "jobs": jobs,
+                    "can_restore": self.server.login_required(),
+                })
             elif path == "/api/cron":
                 st = self.server.controller.cron.status()
                 st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
@@ -10794,6 +11088,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/wan-failover/config",
             "/api/cron/trigger",
             "/api/cron/pause",
+            "/api/backup/run",
+            "/api/backup/verify",
+            "/api/failover/restore",
             "/api/ingress/hostname/register",
             "/api/ingress/hostname/remove",
         }
@@ -13334,6 +13631,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         return
             self._send_json(HTTPStatus.OK, {"ok": True, "wan_failover": ctrl.wan_failover.status()})
 
+        elif path in {"/api/backup/run", "/api/backup/verify", "/api/failover/restore"}:
+            self._handle_reliability_action(path, body)
+
         elif path == "/api/cron/trigger":
             if not self._require_strict_dashboard_auth_lock():
                 return
@@ -13463,6 +13763,11 @@ def serve_dashboard(
         force_require_auth=force_require_auth,
     )
     stop_event = threading.Event()
+    if config_path is not None:
+        # This process is the Master daemon: let it run backup schedules and automatic failover.
+        controller.failover._config_path = Path(config_path)
+        controller.app_backups._config_path = Path(config_path)
+        controller.reliability_daemon = True
     _start_background_sampler(server, stop_event, interval_sec=4.0)
 
     sigterm_event = threading.Event()

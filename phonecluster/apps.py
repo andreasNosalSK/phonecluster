@@ -954,8 +954,13 @@ class AppManager:
         payload: dict[str, Any] | None = None,
         timeout_sec: float = 15.0,
         max_attempts: int = 2,
+        max_response_bytes: int | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Send an authenticated Master -> Worker request via `controller.transport.control_endpoint`."""
+        """Send an authenticated Master -> Worker request via `controller.transport.control_endpoint`.
+
+        `max_response_bytes` raises the 1 MiB reply cap for calls that return archives (`/backup/*`).
+        """
+        resp_cap = _MAX_WORKER_SVC_RESP_BYTES if max_response_bytes is None else max(1024, int(max_response_bytes))
         body = safe_json_dumps(payload).encode("utf-8") if payload is not None else b""
         tried: set[tuple[str, int]] = set()
         last_err = ""
@@ -982,7 +987,7 @@ class AppManager:
             )
             try:
                 with _DIRECT_OPENER.open(req, timeout=per_try_timeout) as resp:
-                    data = read_json_object_bounded(resp, _MAX_WORKER_SVC_RESP_BYTES, deadline_sec=per_try_timeout)
+                    data = read_json_object_bounded(resp, resp_cap, deadline_sec=per_try_timeout)
                     self.controller.transport.record_probe(node.id, ctl_plane, True)
                     return int(resp.status), data
             except urllib.error.HTTPError as exc:

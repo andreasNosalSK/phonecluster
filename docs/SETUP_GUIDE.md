@@ -426,6 +426,157 @@ If a destination check fails, correct the reported problem and retry `--finish`.
 
 Profiles declaring Docker data mounts require the explicit restore steps by default. Custom profiles can set `"move_requires_restore": true` for native data and `false` for a disposable deployment. `pc node drain` and `pc stack apply` report apps that need operator restoration. A profile without persistent state can still move in one command.
 
+### 2b. Scheduled, Verified Backups and Automatic Failover (`pc backup`, `pc failover`)
+
+The Master daemon (`pc dashboard`, or its systemd service) can back up every app's data on a schedule, prove
+each backup restores, and react when a phone dies. Both are **off** until you add them to `cluster.json`.
+Short-lived commands such as `pc status` never move apps; only the running dashboard does.
+
+#### Scheduled backups
+
+```json
+"backups": {
+  "enabled": true,
+  "schedule": "daily",
+  "at": "02:30",
+  "retention": 7,
+  "verify": "daily",
+  "apps": {
+    "homeassistant": {"schedule": "hourly", "retention": 24, "expect_files": ["docker-data/config/configuration.yaml"]},
+    "scratch-notes": {"enabled": false}
+  }
+}
+```
+
+| Setting | Meaning |
+|---|---|
+| `schedule` | `hourly`, `daily`, `weekly` or `off`. `at` is the local time (for `hourly`, only the minutes count); `weekday` (`mon`..`sun`) picks the day for `weekly`. |
+| `retention` | Archives kept per app. The newest archive that passed its check is never deleted. |
+| `verify` | How often the newest archive is test-restored again. Every new archive is checked once straight after it is made. |
+| `include` | `stateful` (default: apps whose profile keeps data) or `all`. Per app, `"enabled": true/false` overrides it. |
+| `stale_after_hours` | Alert when the last good backup is older than this (default: twice the schedule plus one hour). |
+| `expect_files` | Per app: patterns (relative to the app's data, e.g. `docker-data/*.db`) that must be in every backup. |
+| `target_dir` | Where archives go. Default: `<auto_update.master_backup_dir>/apps/<app>/`. |
+| `container_test` | `true` (cluster-wide or per app) also starts each checked backup in a throwaway container on the Master. Off by default. `container_test_settle_sec` (default 20) is how long it must keep running; `container_test_pull: false` stops it from downloading images. |
+
+What happens on each run:
+
+1. The worker packs the app's data in memory (the same bounded collector as the Profile Vault, capped by
+   `auto_update.max_app_backup_mb`) and streams it to the Master over pinned TLS with that phone's own token.
+2. The Master checks the archive's checksum, encrypts it when `auto_update.encrypt_backups` is on, and writes it
+   once, mode `0600`. Backups always land on the Master: a copy kept only on the phone it protects is useless
+   when that phone dies. Use `pc backup sync` to copy the folder off-site.
+3. If the app's files have not changed since the last archive, nothing is written; the run is still recorded
+   as a success. With the status file only rewritten when something changes, an idle cluster barely touches the SD card.
+4. Verification restores the app's files into a private throwaway folder (never over the live app) and checks
+   that the archive opens, every file matches the manifest's SHA-256, the app's settings are there, apps with
+   data really contain data files, `expect_files` match, each restored file reads back correctly, and SQLite
+   databases pass `PRAGMA integrity_check`. The result is stored as **last verified**.
+
+5. With `container_test` on, the restored copy is then started in a throwaway container on the Master using the
+   app's own image, mounts and saved settings. It runs with **no network**, so it cannot talk to real devices or
+   clients while the live app runs elsewhere. The data goes into the container's own temporary volumes, and the
+   container and volumes are removed afterwards. The check passes if the copy keeps running for
+   `container_test_settle_sec` or reports healthy. It fails, with the app's last log lines, if it exits or reports
+   unhealthy: for example a database that refuses its restored files. It is reported as *skipped*, not failed, when the
+   Master has no Docker or Podman, the app has no container version, or the image is not built for the Master's CPU
+   (an ARM-only image on an x86 Master). It needs the image on the Master, so the first check may download it.
+
+Failures, failed checks and backups older than `stale_after_hours` raise alerts (`pc alerts`). A failed run is
+retried after `retry_after_min` (default 30) minutes. A phone that is offline is not asked for a backup.
+
+```text
+$ pc backup status
+Scheduled backups: ON
+APP            NODE   SCHEDULE  STATE  LAST BACKUP                    SIZE     LAST VERIFIED
+-------------  -----  --------  -----  -----------------------------  -------  -----------------------------
+homeassistant  node1  hourly    OK     2026-12-16 12:00 (4 min ago)   18.2 MB  2026-12-16 12:00 (4 min ago)
+mosquitto      node2  daily     OK     2026-12-16 02:30 (9 h ago)     6.1 KB   2026-12-16 02:30 (9 h ago)
+whoami         node2  off       OFF    never                          -        never
+```
+
+```bash
+pc backup run                  # back up every deployed app that keeps data, now
+pc backup run homeassistant    # just one app
+pc backup verify homeassistant # test-restore its newest backup now
+pc backup verify               # check every app's newest backup
+pc backup verify /path/to/snap-....tar.gz   # check one archive file (the older archive-level check)
+```
+
+The dashboard shows the same per-app table, including last backup and last verified time, under
+**Apps → Backups & failover**, with **Back up now** and **Check** buttons per app (these need the dashboard token).
+
+#### Automatic failover
+
+```json
+"failover": {
+  "enabled": true,
+  "grace_sec": 300,
+  "min_failed_polls": 3,
+  "recovery_sec": 120,
+  "return_action": "remove",
+  "auto_restore_max_age_hours": 48,
+  "apps": {
+    "homeassistant": {"mode": "auto_restore"},
+    "zigbee2mqtt": {"mode": "pinned"}
+  }
+}
+```
+
+A phone counts as **down** only after it has been unreachable for `grace_sec` seconds **and** missed
+`min_failed_polls` health polls in a row. One successful poll in between resets both, so a reboot or a Wi-Fi blip
+does nothing. If more than half of the workers (`max_down_fraction`, default `0.5`) vanish at once, the Master
+assumes its own network is down, moves nothing and sends one "Failover on hold" alert. Phones switched off on
+purpose by the charge loop are left alone. A Master restart starts every timer again.
+
+When a phone is down, each app on it is handled by its mode:
+
+| Mode | Default for | What happens |
+|---|---|---|
+| `auto` | apps without persistent data | Redeployed on the best other phone with the normal placement rules (cordoned, quarantined, overheated or too-full phones are skipped). Its saved settings, environment, ingress ports and friendly `.home.arpa` hostnames go with it. |
+| `manual` | apps with data | Not moved. A critical alert names the newest verified backup and the exact command to restore it elsewhere. |
+| `auto_restore` | opt-in | Restored automatically on another phone from the newest **verified** backup, if it is younger than `auto_restore_max_age_hours`. Otherwise it falls back to `manual` and the alert says why. |
+| `pinned` | opt-in | Never moved (for example an app wired to a USB stick on that phone). It comes back with the phone. |
+
+```text
+$ pc failover status
+Automatic failover: ON (acts after 300s and 3 missed polls; old copies on returning phones: remove)
+NODE   NOW
+-----  --------------------------------
+node1  UNREACHABLE (timed out)
+node2  reachable
+...
+WAITING: 'homeassistant' is down with node1 (since 6 min ago).
+  Newest verified backup: snap-20261216T020000Z-scheduled-to-homeassistant (10 h ago).
+  Restore it elsewhere:   pc failover restore homeassistant --to node2
+```
+
+```text
+$ pc failover restore homeassistant --to node2
+Plan: bring 'homeassistant' back on node2 (it was on node1, which is offline).
+  Data: backup snap-20261216T020000Z-scheduled-to-homeassistant taken 2026-12-16 02:00 (10 h ago).
+  WARNING: anything 'homeassistant' saved after 2026-12-16 02:00 will NOT be in the restored copy.
+  The old copy on node1 is not deleted: when that phone returns it is stopped and its data kept.
+Type 'yes' to restore: yes
+Done: 'homeassistant' now runs on node2, 214 files restored.
+```
+
+`pc failover restore` refuses while the app's phone is still reachable (use `pc apps move` then), so it can never
+start a second live copy. Restores keep the backup's tier, because data layouts differ between Docker and
+Debian. `--snapshot <id>` picks an older backup; `--yes` skips the question for scripts.
+
+**When the dead phone comes back**, its supervisor may start the old copy on boot. On the very first successful
+poll, before the phone even counts as back, the Master stops and unregisters every old copy of an app that moved
+away (`return_action: "remove"`, the default). Their data stays on that phone in case you need something from it. With
+`"stop"`, or when the copy found is not the one the Master expected, it is only stopped and you remove it with
+`pc apps remove <app> --node <node>` after checking. Apps that stayed (`manual` with no restore, `pinned`) simply run
+again there and their "waiting" entry clears once the phone has been back for `recovery_sec`.
+
+Every step is recorded in `config/failover_state.json`, sent as an alert, listed by `pc failover events`, and shown
+in the dashboard under **Apps → Backups & failover**. A waiting app there has a **Restore on <node>…** button that
+shows the same data-loss warning and asks you to type the app name. It only works with dashboard login on
+(`pc dashboard-login on`), because restoring moves an app between phones.
+
 ### 3. Declarative Cluster-as-Code (`pc stack`)
 Export a 100% secret-free `cluster-stack.json` suitable for Git, preview drift, and rebuild a cluster idempotently:
 
