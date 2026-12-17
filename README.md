@@ -148,7 +148,7 @@ pc apps logs mosquitto        # its logs
 pc apps credentials mosquitto # the logins PhoneCluster generated for it
 ```
 
-The dashboard mirrors this: **Deploy** (pick a profile → details → Deploy), **Apps** (what is running) and
+The dashboard's Overview opens with a **Needs attention** list (offline phones, failing backups, unplugged radios, remote access problems), each with its fix. The dashboard also mirrors this: **Deploy** (pick a profile → details → Deploy), **Apps** (what is running) and
 **Logs & logins**.
 
 ---
