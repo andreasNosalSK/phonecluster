@@ -274,6 +274,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 | **Multi-brand 3D Print Farm, OrcaSlicer & AI phone** | [Unified 3D Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md) |
 | **Run any Docker app (import docker-compose)** | [Make Any App Cluster-Ready](docs/MAKE_ANY_APP_CLUSTER_READY.md) |
 | **Tier 2 Debian 13 & Tier 3 Docker** | [Debian 13 & Docker Guide](docs/DEBIAN13_AND_DOCKER.md) · [Ubuntu Touch Docker Guide](docs/UBUNTU_TOUCH_DOCKER.md) |
+| **Test everything on your own hardware** | [Field Test Checklist](docs/FIELD_TEST.md) |
 | **Reach the cluster from outside home** | [Remote Access (WireGuard & Tailscale)](docs/REMOTE_ACCESS.md) |
 | **Threat model, pairing crypto & pinned TLS** | [Security Architecture](docs/SECURITY.md) |
 | **Parallel jobs, `distcc`, `llama.cpp` & API** | [Workloads Cookbook](docs/WORKLOADS.md) · [REST & Discovery API](docs/API.md) |
