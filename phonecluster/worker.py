@@ -84,6 +84,7 @@ from .telemetry import (
     SNAP_BIN_DIR,
     SNAP_DOCKER_VAR_DIR,
     CpuSampler,
+    ExecutableCache,
     NetSampler,
     ThermalGate,
     collect_node_health,
@@ -195,6 +196,7 @@ class WorkerState:
 
         self.disk_io_sampler = DiskIoSampler()
         self.iface_sampler = NetIfaceSampler()
+        self.exec_cache = ExecutableCache()
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
         self.replay_cache = ReplayCache(ttl_sec=150.0, max_entries=4096)
         self._update_replay_cache = ReplayCache(ttl_sec=600.0, max_entries=1024)
@@ -364,15 +366,17 @@ class WorkerState:
                         self._health_sample = started_at, health
                 except Exception:
                     LOG.exception("Worker health sampling failed")
-                # Sleep until interval elapses, wakeup is triggered, or daemon stops
-                deadline = time.monotonic() + HEALTH_SAMPLE_INTERVAL_SEC
-                while not stop_event.is_set() and not self._health_wakeup.is_set():
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    self._health_wakeup.wait(min(0.25, rem))
+                # Sleep until the interval elapses, a wakeup is triggered, or the daemon stops. One
+                # timed wait per sample (not 0.25 s slices) keeps an idle phone's CPU asleep;
+                # `stop_health_sampler` sets the wakeup event so shutdown is still immediate.
+                if not stop_event.is_set():
+                    self._health_wakeup.wait(HEALTH_SAMPLE_INTERVAL_SEC)
 
         threading.Thread(target=sample_loop, name="worker-health", daemon=True).start()
+
+    def stop_health_sampler(self) -> None:
+        """Wake the background sampler so it sees its (already set) stop event without waiting out the interval."""
+        self._health_wakeup.set()
 
     def _merge_safety_telemetry(self, safety_health: dict[str, Any]) -> None:
         """Merge live safety_only readings into the cached health snapshot so /health stays consistent with /exec."""
@@ -424,6 +428,7 @@ class WorkerState:
             chroot_path=self.chroot_path,
             disk_io_sampler=self.disk_io_sampler,
             iface_sampler=self.iface_sampler,
+            exec_cache=self.exec_cache,
         )
 
     def get_health(self) -> dict[str, Any]:
@@ -3053,14 +3058,16 @@ def serve_worker(
     shutdown_watcher_stop = threading.Event()
 
     def _sigterm_watcher() -> None:
-        while not shutdown_watcher_stop.is_set():
-            if sigterm_event.wait(timeout=0.25):
-                LOG.info("Received SIGTERM; shutting down worker '%s'...", state.node_id)
-                stop_event.set()
-                if responder is not None:
-                    responder.stop()
-                server.shutdown()
-                return
+        # Block until SIGTERM (or normal shutdown, which also sets the event) instead of polling.
+        sigterm_event.wait()
+        if shutdown_watcher_stop.is_set():
+            return
+        LOG.info("Received SIGTERM; shutting down worker '%s'...", state.node_id)
+        stop_event.set()
+        state.stop_health_sampler()
+        if responder is not None:
+            responder.stop()
+        server.shutdown()
 
     watcher_t = threading.Thread(target=_sigterm_watcher, name="worker-sigterm", daemon=True)
     watcher_t.start()
@@ -3095,7 +3102,9 @@ def serve_worker(
         pass
     finally:
         shutdown_watcher_stop.set()
+        sigterm_event.set()
         stop_event.set()
+        state.stop_health_sampler()
         if responder is not None:
             responder.stop()
         state.supervisor.stop()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import gzip
 import http.client
 import ipaddress
 import json
@@ -9771,6 +9772,45 @@ scheduleRefresh();
 """
 
 
+_STATIC_GZIP_LOCK = threading.Lock()
+_DASHBOARD_PAGE: tuple[bytes, bytes] | None = None
+
+
+def _dashboard_page_bytes() -> tuple[bytes, bytes]:
+    """The dashboard page as UTF-8 bytes and gzip, encoded once per process.
+
+    The page is ~470 KB of inline HTML/JS/CSS and contains no per-user data or secrets, so the
+    gzip form (~110 KB) is safe to serve (no BREACH-style secret + reflection mix) and cuts every
+    page load over phone Wi-Fi by about 4x.
+    """
+    global _DASHBOARD_PAGE
+    page = _DASHBOARD_PAGE
+    if page is None:
+        with _STATIC_GZIP_LOCK:
+            page = _DASHBOARD_PAGE
+            if page is None:
+                raw = DASHBOARD_HTML.encode("utf-8")
+                page = _DASHBOARD_PAGE = (raw, gzip.compress(raw, compresslevel=9, mtime=0))
+    return page
+
+
+def _accepts_gzip(accept_encoding: str | None) -> bool:
+    """True when an `Accept-Encoding` header allows gzip (honours `q=0` refusals)."""
+    for part in str(accept_encoding or "").split(","):
+        token, _, params = part.partition(";")
+        if token.strip().lower() not in ("gzip", "x-gzip"):
+            continue
+        for param in params.split(";"):
+            key, _, val = param.strip().partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    return float(val.strip()) > 0
+                except ValueError:
+                    return False
+        return True
+    return False
+
+
 class DashboardHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -9803,6 +9843,8 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._live_cached_obj_id: int = 0
         self._live_cached_cfg_sig: tuple[Any, ...] = ()
         self._live_json_cache: dict[tuple[int, bool], bytes] = {}
+        self._catalog_cache_lock = threading.Lock()
+        self._catalog_cache: tuple[Any, bytes, bytes] | None = None
         self._live_sample_lock = threading.Lock()
         self._live_refresh_event = threading.Event()
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
@@ -9963,6 +10005,20 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                     for n in cfg.nodes
                 ),
             )
+
+    def full_catalog_bytes(self, catalog: Any) -> tuple[bytes, bytes]:
+        """`/api/apps/catalog` body (JSON, gzip) for the unfiltered catalog, rebuilt only when a profile file changes."""
+        token = catalog.listing_token()
+        with self._catalog_cache_lock:
+            cached = self._catalog_cache
+            if cached is not None and cached[0] == token:
+                return cached[1], cached[2]
+        profs = catalog.list_profiles()
+        raw = safe_json_dumps({"profiles": profs, "count": len(profs)}).encode("utf-8")
+        gz = gzip.compress(raw, compresslevel=6, mtime=0)
+        with self._catalog_cache_lock:
+            self._catalog_cache = (token, raw, gz)
+        return raw, gz
 
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
@@ -10259,6 +10315,31 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to persist cluster config: {exc}"})
             return False
+
+    def _send_maybe_gzip(
+        self, status: int, content_type: str, raw: bytes, gz: bytes, *, head_only: bool = False
+    ) -> None:
+        """Send pre-encoded bytes, gzip-compressed when the client accepts it.
+
+        Only for bodies without secrets or request-reflected text (static page, public catalog):
+        compressing secrets next to attacker-chosen input would open BREACH-style leaks.
+        """
+        use_gz = _accepts_gzip(self.headers.get("Accept-Encoding"))
+        body = gz if use_gz else raw
+        self.send_response(int(status))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self._write_security_headers(content_type)
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
 
     def _send(self, status: int, content_type: str, raw: bytes) -> None:
         self.send_response(int(status))
@@ -10588,12 +10669,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
         if path in {"/", "/index.html"}:
-            raw = DASHBOARD_HTML.encode("utf-8")
-            self.send_response(int(HTTPStatus.OK))
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self._write_security_headers("text/html; charset=utf-8")
-            self.end_headers()
+            raw, gz = _dashboard_page_bytes()
+            self._send_maybe_gzip(HTTPStatus.OK, "text/html; charset=utf-8", raw, gz, head_only=True)
         else:
             self.send_response(int(HTTPStatus.NOT_FOUND))
             self.send_header("Content-Type", "application/json")
@@ -10609,7 +10686,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
         if path in {"/", "/index.html"}:
-            self._send(HTTPStatus.OK, "text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8"))
+            raw, gz = _dashboard_page_bytes()
+            self._send_maybe_gzip(HTTPStatus.OK, "text/html; charset=utf-8", raw, gz)
             return
         if path == "/favicon.ico":
             self._send(HTTPStatus.NO_CONTENT, "image/x-icon", b"")
@@ -10989,7 +11067,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 cat_q = (qs.get("category") or [""])[0].strip().lower() or None
                 search_q = (qs.get("search") or [""])[0].strip() or None
-                profs = self.server.controller.apps.catalog.list_profiles(
+                catalog = self.server.controller.apps.catalog
+                if cat_q is None and search_q is None:
+                    # The dashboard always asks for the full catalog (it filters client side): serve
+                    # cached JSON + gzip until a profile file changes.
+                    raw, gz = self.server.full_catalog_bytes(catalog)
+                    self._send_maybe_gzip(HTTPStatus.OK, "application/json", raw, gz)
+                    return
+                profs = catalog.list_profiles(
                     category=cat_q,
                     search=search_q,
                 )

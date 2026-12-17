@@ -6618,7 +6618,71 @@ def _cmd_chaos(args: argparse.Namespace) -> int:
     return 0 if rep.get("ok") else 1
 
 
-def build_parser() -> argparse.ArgumentParser:
+class _NeedFullParser(Exception):
+    """Raised when argparse picked a subcommand that a lazily built parser skipped."""
+
+
+class _SkippedParser:
+    """Stand-in for a subcommand parser that this invocation will never use.
+
+    Every method call (add_argument, set_defaults, add_subparsers, add_parser, groups ...) is
+    absorbed and returns the stand-in itself, so `build_parser` runs unchanged.
+    """
+
+    def __getattr__(self, _name: str) -> Any:
+        return self._absorb
+
+    def _absorb(self, *_args: Any, **_kwargs: Any) -> "_SkippedParser":
+        return self
+
+    def parse_known_args(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise _NeedFullParser()
+
+
+class _LazySubParsersAction(argparse._SubParsersAction):
+    """Builds only the parser of the subcommand being run.
+
+    Constructing all ~175 (sub)parsers costs more than the rest of `pc` startup on a phone (argparse
+    resolves gettext translations for every parser). Skipped commands keep their names, so usage
+    and "invalid choice" errors list every command exactly as the full parser would.
+    """
+
+    _pc_wanted = ""
+
+    def add_parser(self, name: str, **kwargs: Any) -> Any:  # type: ignore[override]
+        names = (name, *kwargs.get("aliases", ()))
+        if self._pc_wanted in names:
+            return super().add_parser(name, **kwargs)
+        skipped = _SkippedParser()
+        for alias in names:
+            self._name_parser_map[alias] = skipped  # type: ignore[assignment]
+        return skipped
+
+
+_GLOBAL_FLAGS = {"-v", "--verbose"}
+_GLOBAL_VALUE_OPTS = {"-c", "--config"}
+
+
+def _subcommand_from_argv(argv: list[str]) -> str:
+    """The subcommand argparse will pick, or "" when a full parser is needed (help, odd global flags)."""
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _GLOBAL_FLAGS:
+            i += 1
+        elif tok in _GLOBAL_VALUE_OPTS:
+            i += 2
+        elif tok.startswith("--config=") or (tok.startswith("-c") and len(tok) > 2 and not tok.startswith("--")):
+            i += 1
+        elif tok.startswith("-") or not tok:
+            return ""  # -h, --version, abbreviations, `--`, combined flags: build everything
+        else:
+            return tok
+    return ""
+
+
+def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
+    """Build the CLI parser; with `only_subcommand`, the other subcommands get cheap stand-ins."""
     parser = argparse.ArgumentParser(
         prog="phonecluster",
         description="Unified Master-Worker toolkit for Android (Termux / Debian 13) phone clusters.",
@@ -6632,7 +6696,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
 
-    sub = parser.add_subparsers(dest="subcommand", required=False)
+    if only_subcommand:
+        sub = parser.add_subparsers(dest="subcommand", required=False, action=_LazySubParsersAction)
+        sub._pc_wanted = only_subcommand  # type: ignore[attr-defined]
+    else:
+        sub = parser.add_subparsers(dest="subcommand", required=False)
 
     # pair & join (security-first zero-config phone onboarding)
     p_pair = sub.add_parser(
@@ -7988,8 +8056,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    arg_list = list(sys.argv[1:] if argv is None else argv)
+    wanted = _subcommand_from_argv(arg_list)
+    parser = build_parser(only_subcommand=wanted)
+    try:
+        args = parser.parse_args(arg_list)
+    except _NeedFullParser:  # argparse chose a different subcommand than predicted: be exact
+        parser = build_parser()
+        args = parser.parse_args(arg_list)
     subcmd = getattr(args, "subcommand", None)
     _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway", "ingress"})
     if not subcmd:

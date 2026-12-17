@@ -139,6 +139,57 @@ def find_executable(name: str) -> str | None:
     return None
 
 
+class ExecutableCache:
+    """Memoizes `find_executable` lookups for the worker's periodic health sampler.
+
+    `detect_capabilities` looks up about 30 tool names every sample (each a `shutil.which` walk
+    over PATH plus fallbacks: hundreds of stat calls every 3 seconds). Installing or removing a
+    program changes the mtime of the directory it lands in, so the cache is dropped whenever
+    PATH, a searched directory's inode/mtime, or the fallback directories change, and after
+    `max_age_sec` at the latest (for `chmod +x` on an existing file).
+    """
+
+    def __init__(self, max_age_sec: float = 60.0) -> None:
+        self.max_age_sec = float(max_age_sec)
+        self._lock = threading.Lock()
+        self._found: dict[str, str | None] = {}
+        self._signature: tuple[Any, ...] | None = None
+        self._born = 0.0
+
+    @staticmethod
+    def _signature_now() -> tuple[Any, ...]:
+        path_env = os.environ.get("PATH", os.defpath)
+        home = _safe_home()
+        extra = [str(SNAP_BIN_DIR)] + ([str(home / ".local" / "bin")] if home is not None else [])
+        sig: list[Any] = [path_env]
+        for d in (*path_env.split(os.pathsep), *extra):
+            try:
+                st = os.stat(d or ".")
+                sig.append((d, st.st_ino, st.st_mtime_ns))
+            except OSError:
+                sig.append((d, None))
+        return tuple(sig)
+
+    def refresh(self) -> None:
+        """Re-validate once per sample (one stat per search directory), not once per lookup."""
+        sig = self._signature_now()
+        now = time.monotonic()
+        with self._lock:
+            if sig != self._signature or now - self._born >= self.max_age_sec:
+                self._found = {}
+                self._signature = sig
+                self._born = now
+
+    def find(self, name: str) -> str | None:
+        with self._lock:
+            if name in self._found:
+                return self._found[name]
+        found = find_executable(name)
+        with self._lock:
+            self._found[name] = found
+        return found
+
+
 def _safe_home() -> Path | None:
     try:
         return Path.home()
@@ -146,10 +197,11 @@ def _safe_home() -> Path | None:
         return None
 
 
-def detect_docker_runtime() -> dict[str, Any]:
+def detect_docker_runtime(exec_cache: ExecutableCache | None = None) -> dict[str, Any]:
     """Inspect Docker/Podman availability including Snap-installed Docker on Ubuntu Touch."""
-    docker_bin = find_executable("docker")
-    podman_bin = find_executable("podman")
+    find = exec_cache.find if exec_cache is not None else find_executable
+    docker_bin = find("docker")
+    podman_bin = find("podman")
     snap_docker_bin = SNAP_BIN_DIR / "docker"
     snap_docker_exec = snap_docker_bin.is_file() and os.access(snap_docker_bin, os.X_OK)
     is_snap = bool(
@@ -178,7 +230,7 @@ def detect_docker_runtime() -> dict[str, Any]:
             continue
 
     compose_avail = bool(
-        find_executable("docker-compose")
+        find("docker-compose")
         or Path("/snap/docker/current/bin/docker-compose").exists()
         or Path("/usr/libexec/docker/cli-plugins/docker-compose").exists()
         or Path("/usr/lib/docker/cli-plugins/docker-compose").exists()
@@ -1067,19 +1119,25 @@ def read_listening_tcp_ports(
     return [{"port": p, "exposed": exp} for p, exp in sorted(ports.items())][:64]
 
 
-def detect_capabilities(listening_map: dict[int, bool] | None = None) -> dict[str, Any]:
+def detect_capabilities(
+    listening_map: dict[int, bool] | None = None, exec_cache: ExecutableCache | None = None
+) -> dict[str, Any]:
     """Detect installed tools and live local services across Tier 1/2/3 nodes.
 
     Uses `/proc/net/tcp*` when readable (detecting services bound to `0.0.0.0`, `::`,
     `127.0.0.1`, `::1`, OR a specific LAN IP without spamming daemon logs with dummy TCP
     probes), and falls back to `is_local_port_open()` on platforms where `/proc/net/tcp*`
-    is restricted (e.g. strict Android SELinux).
+    is restricted (e.g. strict Android SELinux). `exec_cache` lets a long-running sampler reuse
+    tool lookups between samples.
     """
-    docker_rt = detect_docker_runtime()
+    if exec_cache is not None:
+        exec_cache.refresh()
+    find = exec_cache.find if exec_cache is not None else find_executable
+    docker_rt = detect_docker_runtime(exec_cache)
     adguard_installed = bool(
-        find_executable("AdGuardHome")
+        find("AdGuardHome")
         or Path("/opt/AdGuardHome/AdGuardHome").exists()
-        or find_executable("pihole")
+        or find("pihole")
     )
     home_dir = _safe_home()
     llama_dir = (home_dir / "llama.cpp") if home_dir is not None else None
@@ -1092,34 +1150,34 @@ def detect_capabilities(listening_map: dict[int, bool] | None = None) -> dict[st
         else ()
     )
     tools = {
-        "python3": bool(find_executable("python3")),
-        "clang": bool(find_executable("clang")),
-        "gcc": bool(find_executable("gcc")),
-        "distccd": bool(find_executable("distccd")),
-        "mpirun": bool(find_executable("mpirun")),
+        "python3": bool(find("python3")),
+        "clang": bool(find("clang")),
+        "gcc": bool(find("gcc")),
+        "distccd": bool(find("distccd")),
+        "mpirun": bool(find("mpirun")),
         "llama_rpc": bool(
-            find_executable("ggml-rpc-server") or find_executable("rpc-server")
+            find("ggml-rpc-server") or find("rpc-server")
             or any(path.is_file() and os.access(path, os.X_OK) for path in local_rpc_binaries)
         ),
         "llama_cli": bool(
-            find_executable("llama-cli")
-            or find_executable("llama-server")
+            find("llama-cli")
+            or find("llama-server")
             or (llama_dir is not None and (llama_dir / "build" / "bin" / "llama-cli").exists())
         ),
         "docker": bool(docker_rt["docker_bin"]),
         "docker_snap": bool(docker_rt["is_snap"]),
         "docker_compose": bool(docker_rt["compose_available"]),
-        "snap": bool(find_executable("snap")),
-        "k3s": bool(find_executable("k3s") or find_executable("kubectl")),
-        "podman": bool(find_executable("podman")),
-        "crictl": bool(find_executable("crictl")),
-        "nerdctl": bool(find_executable("nerdctl")),
-        "ctr": bool(find_executable("ctr")),
-        "homeassistant": bool(find_executable("hass")),
-        "mosquitto": bool(find_executable("mosquitto") or find_executable("mosquitto_pub")),
+        "snap": bool(find("snap")),
+        "k3s": bool(find("k3s") or find("kubectl")),
+        "podman": bool(find("podman")),
+        "crictl": bool(find("crictl")),
+        "nerdctl": bool(find("nerdctl")),
+        "ctr": bool(find("ctr")),
+        "homeassistant": bool(find("hass")),
+        "mosquitto": bool(find("mosquitto") or find("mosquitto_pub")),
         "adguard": adguard_installed,
-        "apt": bool(find_executable("apt-get")),
-        "tmux": bool(find_executable("tmux")),
+        "apt": bool(find("apt-get")),
+        "tmux": bool(find("tmux")),
     }
     lmap = listening_map if listening_map is not None else _read_listening_tcp_map()
 
@@ -1191,6 +1249,7 @@ def collect_node_health(
     chroot_path: str = "",
     disk_io_sampler: Any | None = None,
     iface_sampler: Any | None = None,
+    exec_cache: ExecutableCache | None = None,
 ) -> dict[str, Any]:
     """Assemble full btop-grade node health payload for `/health` and master scheduling.
 
@@ -1317,7 +1376,7 @@ def collect_node_health(
         listening_ports = [{"port": p, "exposed": exp} for p, exp in prioritized]
     else:
         listening_ports = []
-    caps = detect_capabilities(listening_map=listening_map)
+    caps = detect_capabilities(listening_map=listening_map, exec_cache=exec_cache)
     docker_rt = caps.get("docker_runtime") or {}
     runtime_env = detect_runtime_env(os_env=os_env, docker_runtime=docker_rt, chroot_path=chroot_path)
     chroot_flag = bool(chroot_installed or runtime_env == "debian-chroot")

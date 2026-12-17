@@ -1299,12 +1299,9 @@ class ServiceSupervisor:
                 self.refresh_docker_statuses(force=False, max_age_sec=self._status_refresh_sec * 0.5)
             except Exception as exc:
                 LOG.warning("Supervisor status refresh error: %s", exc)
-            deadline = time.monotonic() + self._status_refresh_sec
-            while not self._monitor_stop.is_set() and not self._refresh_wake.is_set():
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                self._refresh_wake.wait(min(0.25, rem))
+            # One timed wait per pass (no 0.25 s polling); stop() and callers wanting an early refresh set _refresh_wake.
+            if not self._monitor_stop.is_set():
+                self._refresh_wake.wait(self._status_refresh_sec)
 
     def _monitor_loop(self) -> None:
         while not self._monitor_stop.is_set():
