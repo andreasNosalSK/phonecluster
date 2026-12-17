@@ -1,5 +1,7 @@
 # Android Beginner Guide — From Zero to 24/7 Android Worker
 
+> **New here?** Start with **[Set Up a Phone](PHONES.md)**: one page with every phone type, step by step. This page is the detailed reference.
+
 This guide takes a spare Android phone from a desk drawer to a thermally safe, pinned-TLS, hands-free 24/7 PhoneCluster worker using **one command from your Master** (`pc onboard`), with zero long URLs typed on tiny phone screens.
 
 ---

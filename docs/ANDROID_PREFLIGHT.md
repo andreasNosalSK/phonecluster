@@ -1,5 +1,7 @@
 # Android Pre-Flight Checklist (1-Page Scannable Card)
 
+> **New here?** Start with **[Set Up a Phone](PHONES.md)**: one page with every phone type, step by step. This page is the detailed reference.
+
 Complete these checks on each Android phone **before** running `pc onboard` from your Master ([compare all 3 Android setup paths](INSTALL_PATHS.md)). Every item maps 1-to-1 to `pc onboard` Stage 2.
 
 > **Path 3 (`--mode tier2-debian`) requires ZERO Termux apps** — only **Magisk root + USB Debugging + USB Tethering**. **Paths 1 & 2** (`--mode unrooted-termux` / `--mode rooted-termux`) use locally cached matching GitHub/F-Droid Termux APKs.

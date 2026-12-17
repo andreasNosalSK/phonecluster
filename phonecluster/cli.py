@@ -2418,6 +2418,24 @@ def _cmd_join(args: argparse.Namespace) -> int:
                 if chk.returncode == 0:
                     started_by_systemd = True
                     print("  Worker Daemon    : Active via systemd --user (phonecluster-worker.service)")
+    elif not args.no_start and sys.platform.startswith("linux"):
+        from .autostart import init_system, install_systemd_user_worker, openrc_boot_command
+
+        init = init_system()
+        if init == "systemd":
+            boot = install_systemd_user_worker(
+                REPO_ROOT, res["node_id"], int(args.worker_port),
+                stop_pid_file=REPO_ROOT / "logs" / f"worker-{res['node_id']}.pid")
+            if boot["ok"]:
+                started_by_systemd = True
+                print(f"  Worker Daemon    : Active via systemd --user ({boot['message']}); starts again at boot")
+                if not boot.get("linger"):
+                    print(f"  Note: so it also starts before anyone logs in, run once: sudo loginctl enable-linger {boot.get('user', '$USER')}")
+            elif "skipped" not in boot["message"]:
+                print(f"  Start at boot not set up: {boot['message']}")
+        elif init == "openrc":
+            print("  To start the worker at boot (postmarketOS / Alpine), run once:")
+            print(f"    {openrc_boot_command(REPO_ROOT, res['node_id'], int(args.worker_port))}")
 
     if not args.no_start and not started_by_systemd:
         log_dir = REPO_ROOT / "logs"
@@ -5859,6 +5877,38 @@ def _stdin_is_tty() -> bool:
         return False
 
 
+def _cmd_ssh_setup(args: argparse.Namespace) -> int:
+    """`pc ssh-setup user@phone`: set up a Linux phone (postmarketOS, Mobian, Droidian, …) over SSH."""
+    from .adb_setup import AdbSetupError
+    from .ssh_setup import SshSetupOptions, setup_linux_phone
+
+    opts = SshSetupOptions(
+        target=args.target, config_path=args.config, port=args.port, identity=args.identity or "",
+        master_host=args.master_host or "", pair_port=args.pair_port, worker_port=args.worker_port,
+        docker=bool(args.docker), force=bool(args.force), dry_run=bool(args.dry_run),
+        verify_health=not bool(args.no_verify),
+    )
+    say = (lambda _m: None) if args.json else print
+    try:
+        res = setup_linux_phone(opts, say=say)
+    except AdbSetupError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc), "fix": exc.fix}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+            if exc.fix:
+                print(f"  fix: {exc.fix}", file=sys.stderr)
+        return 1
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res["status"] == "ok":
+        print(f"Done: {res['node_id']} is in the cluster. Check it with: pc doctor")
+    return 0
+
+
 def _cmd_adb(args: argparse.Namespace) -> int:
     from .adb_setup import (
         AdbClient,
@@ -8106,6 +8156,20 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_onb.set_defaults(func=_cmd_onboard)
 
     # adb: one command per phone over USB or wireless ADB
+    p_ssh = sub.add_parser("ssh-setup", help="Set up a Linux phone or board over SSH (postmarketOS, Mobian, Droidian, …) in one command")
+    p_ssh.add_argument("target", help="user@phone-address, e.g. user@192.168.1.60")
+    p_ssh.add_argument("--port", type=int, default=22, help="SSH port on the phone (default: 22)")
+    p_ssh.add_argument("-i", "--identity", default="", help="SSH private key to log in with")
+    p_ssh.add_argument("--master-host", default="", help="Master address the phone pairs with (default: this machine's LAN IP)")
+    p_ssh.add_argument("--pair-port", type=int, default=0, help="Pairing port on the Master (default: 8767)")
+    p_ssh.add_argument("--worker-port", type=int, default=8765, help="Worker port on the phone (default: 8765)")
+    p_ssh.add_argument("--docker", action="store_true", help="Also install and enable Docker for Docker apps")
+    p_ssh.add_argument("--force", action="store_true", help="Redo a phone that is already set up and answering")
+    p_ssh.add_argument("--dry-run", action="store_true", help="Only log in, identify the phone and show the plan")
+    p_ssh.add_argument("--no-verify", action="store_true", help="Skip the final worker health check")
+    p_ssh.add_argument("--json", action="store_true", help="Print the result as JSON")
+    p_ssh.set_defaults(func=_cmd_ssh_setup)
+
     p_adb = sub.add_parser(
         "adb",
         help="Set up every phone attached over USB or wireless ADB in one go (`pc adb setup`)",

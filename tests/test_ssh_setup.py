@@ -1,0 +1,277 @@
+"""`pc ssh-setup user@phone` (Linux phones over SSH) and start-at-boot for `pc join` on Linux."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+TESTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS_DIR))
+
+import fake_adb  # noqa: E402
+
+from phonecluster import autostart  # noqa: E402
+from phonecluster.adb_setup import AdbSetupError  # noqa: E402
+from phonecluster.config import load_config  # noqa: E402
+from phonecluster.ssh_setup import (  # noqa: E402
+    PROBE_SCRIPT,
+    SshClient,
+    SshSetupOptions,
+    classify,
+    parse_probe,
+    parse_target,
+    setup_linux_phone,
+)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _probe(home: Path, **over: str) -> str:
+    kv = {"os_id": "postmarketos", "os_like": "alpine", "os_name": "postmarketOS v24.06", "user": "user", "uid": "1000",
+          "home": str(home), "init": "openrc", "ip": "127.0.0.1", "has_doas": "1", "has_apk": "1"}
+    for tool in ("bash", "python3", "openssl", "tar"):
+        kv[f"has_{tool}"] = "1"
+    kv.update(over)
+    return "".join(f"{k}={v}\n" for k, v in kv.items() if v != "")
+
+
+class TestParsing(unittest.TestCase):
+    def test_targets(self) -> None:
+        self.assertEqual(parse_target("user@192.168.1.60"), ("user@192.168.1.60", "user", "192.168.1.60"))
+        self.assertEqual(parse_target("pine.lan")[2], "pine.lan")
+        for bad in ("-oProxyCommand=evil", "user@-x", "us er@host", "user@host;rm", "", "user@"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_target(bad)
+
+    def test_families(self) -> None:
+        self.assertEqual(classify({"os_id": "postmarketos"}), "alpine")
+        self.assertEqual(classify({"os_id": "mobian", "os_like": "debian"}), "debian")
+        self.assertEqual(classify({"os_id": "droidian", "os_like": "debian"}), "debian")
+        self.assertEqual(classify({"os_id": "manjaro-arm", "os_like": "arch"}), "arch")
+        self.assertEqual(classify({"os_id": "fedora"}), "fedora")
+        self.assertEqual(classify({"os_id": "ubuntu", "ut": "1"}), "ubuntu-touch")
+        self.assertEqual(classify({"os_id": "nixos"}), "unknown")
+
+    def test_probe_parsing_and_missing_tools(self) -> None:
+        info = parse_probe("user@h", "h", _probe(Path("/home/user"), has_bash="", has_python3="", ip="not-an-ip"))
+        self.assertEqual((info.family, info.init, info.uid, info.elevate), ("alpine", "openrc", 1000, "doas"))
+        self.assertEqual(info.missing, ["bash", "python3"])
+        self.assertEqual(info.ip, "")
+        self.assertTrue(PROBE_SCRIPT.startswith("#pc-probe"))
+        self.assertNotIn("bash", PROBE_SCRIPT.split("\n", 1)[0])
+
+    def test_ssh_argv_has_no_option_injection_and_shares_one_connection(self) -> None:
+        c = SshClient("user@192.168.1.60", binary="/usr/bin/ssh", port=2222)
+        try:
+            argv = c._argv("echo hi", tty=False)
+            self.assertEqual(argv[-3:], ["--", "user@192.168.1.60", "echo hi"])
+            self.assertIn("ControlMaster=auto", argv)
+            self.assertIn("2222", argv)
+        finally:
+            c.close()
+
+
+class FakeLinuxPhone:
+    def __init__(self, **probe_over: str) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="pc-ssh-test-")
+        self.base = Path(self._tmp.name)
+        self.state = self.base / "ssh"
+        self.state.mkdir()
+        self.root = self.base / "phone"
+        (self.root / "home").mkdir(parents=True)
+        self.ssh_bin = self.base / "bin" / "ssh"
+        self.ssh_bin.parent.mkdir()
+        self.ssh_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{TESTS_DIR / "fake_ssh.py"}" "$@"\n')
+        self.ssh_bin.chmod(0o755)
+        self.config = self.base / "master" / "cluster.json"
+        self.write(probe=_probe(self.root / "home", **probe_over))
+        self._env = mock.patch.dict(os.environ, {"FAKE_SSH_DIR": str(self.state)})
+        self._env.start()
+
+    def write(self, **kw: object) -> None:
+        path = self.state / "phone.json"
+        data = json.loads(path.read_text()) if path.exists() else {"root": str(self.root)}
+        data.update(kw)
+        path.write_text(json.dumps(data))
+
+    def calls(self) -> list[dict]:
+        path = self.state / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def options(self, **kw: object) -> SshSetupOptions:
+        base = dict(target="user@127.0.0.1", config_path=str(self.config), master_host="127.0.0.1",
+                    pair_port=_free_port(), worker_port=_free_port(), ssh_binary=str(self.ssh_bin),
+                    setup_timeout=180.0, health_timeout=30.0)
+        base.update(kw)
+        return SshSetupOptions(**base)  # type: ignore[arg-type]
+
+    def close(self) -> None:
+        fake_adb.stop_phone(self.root)
+        time.sleep(0.2)
+        self._env.stop()
+        self._tmp.cleanup()
+
+
+def _fast_sleep(sec: float) -> None:
+    time.sleep(min(sec, 0.2))
+
+
+class TestEndToEnd(unittest.TestCase):
+    def test_postmarketos_phone_end_to_end_then_skipped(self) -> None:
+        w = FakeLinuxPhone()
+        self.addCleanup(w.close)
+        lines: list[str] = []
+        res = setup_linux_phone(w.options(), say=lines.append, sleep=_fast_sleep)
+        self.assertEqual(res["status"], "ok", "\n".join(lines))
+        self.assertTrue(any("answers over pinned TLS" in s for s in res["steps"]))
+        cfg = load_config(w.config)
+        node = next(n for n in cfg.nodes if n.id == res["node_id"])
+        self.assertTrue(node.tls_fingerprint and node.auth_token != cfg.auth_token)
+        self.assertIn("ssh-host:127.0.0.1", node.tags)
+        self.assertTrue((w.root / "home/phonecluster/phonecluster_cli.py").is_file())
+        self.assertFalse(list((w.root / "home/.cache/phonecluster-setup").glob("ssh-*")), "staging cleaned up")
+
+        calls = w.calls()
+        elevated = [c["argv"][-1] for c in calls if c["argv"][-1].startswith(("doas ", "sudo "))]
+        self.assertEqual(len(elevated), 1, elevated)
+        self.assertIn("09_postmarketos_node_setup.sh", elevated[0])
+        self.assertIn("--no-docker", elevated[0])
+        self.assertIn(f"--node-id {node.id}", elevated[0])
+        # The one-time PIN never appeared on any ssh command line.
+        self.assertFalse(any(__import__("re").search(r"\b\d{6}\b", c["argv"][-1]) for c in calls))
+
+        res2 = setup_linux_phone(w.options(worker_port=node.worker_port), say=lambda _m: None, sleep=_fast_sleep)
+        self.assertEqual(res2["status"], "skipped")
+
+    def test_missing_packages_are_installed_with_the_right_tool(self) -> None:
+        w = FakeLinuxPhone(os_id="mobian", os_like="debian", init="systemd", has_doas="", has_sudo="1",
+                           has_apk="", has_apt_get="1", has_openssl="")
+        self.addCleanup(w.close)
+        w.write(fail_install=True)  # stop right after the install attempt
+        with self.assertRaises(AdbSetupError):
+            setup_linux_phone(w.options(), say=lambda _m: None, sleep=_fast_sleep)
+        elevated = [c["argv"][-1] for c in w.calls() if c["argv"][-1].startswith("sudo ")]
+        self.assertEqual(len(elevated), 1)
+        self.assertIn("apt-get install -y bash python3 openssl", elevated[0])
+        self.assertIn("-t", w.calls()[-1]["argv"], "a terminal, so sudo can ask for the password")
+
+    def test_refusals_and_dry_run(self) -> None:
+        w = FakeLinuxPhone(uid="0", user="root")
+        self.addCleanup(w.close)
+        with self.assertRaises(AdbSetupError) as ctx:
+            setup_linux_phone(w.options(), say=lambda _m: None)
+        self.assertIn("root", str(ctx.exception))
+        w.write(probe=_probe(w.root / "home", has_python3="", has_doas="", has_sudo=""))
+        with self.assertRaises(AdbSetupError) as ctx:
+            setup_linux_phone(w.options(), say=lambda _m: None)
+        self.assertIn("no sudo or doas", str(ctx.exception))
+        w.write(probe=_probe(w.root / "home"))
+        res = setup_linux_phone(w.options(dry_run=True), say=lambda _m: None)
+        self.assertEqual(res["status"], "planned")
+        self.assertFalse(w.config.exists(), "a dry run changes nothing on the Master")
+
+    def test_cli(self) -> None:
+        from phonecluster.cli import main
+
+        w = FakeLinuxPhone()
+        self.addCleanup(w.close)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out), mock.patch.dict(os.environ, {"PHONECLUSTER_SSH": str(w.ssh_bin)}):
+            code = main(["--config", str(w.config), "ssh-setup", "user@127.0.0.1", "--dry-run", "--json"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["status"], "planned")
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = main(["--config", str(w.config), "ssh-setup", "--", "-oProxyCommand=x"])
+        self.assertEqual(code, 2)
+
+
+class TestAutostart(unittest.TestCase):
+    def test_unit_and_guards(self) -> None:
+        unit = autostart.systemd_user_unit(Path("/home/u/phonecluster"), "pine", 8765, python="/usr/bin/python3")
+        self.assertIn("ExecStart=/usr/bin/python3 /home/u/phonecluster/phonecluster_cli.py --config "
+                      "/home/u/phonecluster/config/cluster.json worker --node-id pine --bind 0.0.0.0 --port 8765", unit)
+        self.assertIn("WantedBy=default.target", unit)
+        for bad in ("pi ne", "-x", "a;b"):
+            with self.assertRaises(ValueError):
+                autostart.systemd_user_unit(Path("/x"), bad, 8765)
+        with mock.patch.dict(os.environ, {"PHONECLUSTER_NO_BOOT_SETUP": "1"}):
+            self.assertIn("PHONECLUSTER_NO_BOOT_SETUP", autostart.boot_setup_disabled())
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HOME": tmp}):
+            os.environ.pop("PHONECLUSTER_NO_BOOT_SETUP", None)
+            self.assertIn("HOME", autostart.boot_setup_disabled(), "a sandboxed HOME never touches real services")
+
+    def test_install_with_fake_systemctl(self) -> None:
+        calls: list[list[str]] = []
+
+        def run(argv, **_kw):
+            calls.append(argv)
+            out = "no" if argv[:2] == ["loginctl", "show-user"] else ""
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(autostart, "boot_setup_disabled", return_value=""), \
+                mock.patch.object(Path, "home", return_value=Path(tmp)), \
+                mock.patch.object(autostart.shutil, "which", return_value="/usr/bin/x"):
+            res = autostart.install_systemd_user_worker(Path(tmp) / "phonecluster", "pine", 8765, run=run)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue((Path(tmp) / ".config/systemd/user/phonecluster-worker.service").is_file())
+        self.assertIn(["systemctl", "--user", "enable", "phonecluster-worker.service"], calls)
+        self.assertIn(["systemctl", "--user", "restart", "phonecluster-worker.service"], calls)
+        self.assertEqual(calls[-1][:2], ["loginctl", "enable-linger"])
+
+    def test_openrc_command(self) -> None:
+        cmd = autostart.openrc_boot_command(Path("/home/u/phonecluster"), "pine", 8765)
+        self.assertIn("09_postmarketos_node_setup.sh --node-id pine --port 8765", cmd)
+        self.assertTrue(cmd.endswith("--no-docker"))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestInstaller(unittest.TestCase):
+    """install.sh on a plain Linux phone: join codes are accepted, and missing tools are named with the fix."""
+
+    def _run(self, *args: str, tools: tuple[str, ...]) -> subprocess.CompletedProcess:
+        import shutil
+
+        tmp = tempfile.mkdtemp(prefix="pc-inst-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bindir = Path(tmp) / "bin"
+        bindir.mkdir()
+        for tool in ("bash", "id", "dirname", "cat", "sed", "grep", "tr", "uname", "hostname", *tools):
+            src = shutil.which(tool)
+            if src:
+                (bindir / tool).symlink_to(src)
+        for fake in ("apk", "doas"):
+            (bindir / fake).write_text("#!/bin/sh\nexit 0\n")
+            (bindir / fake).chmod(0o755)
+        script = Path(__file__).resolve().parent.parent / "install.sh"
+        return subprocess.run([str(bindir / "bash"), str(script), *args], capture_output=True, text=True,
+                              env={"HOME": tmp, "PATH": str(bindir)}, timeout=60)
+
+    def test_join_code_accepted_and_missing_tools_named(self) -> None:
+        res = self._run("--join", "192.168.1.20:8767/A4F2-91C8", tools=("python3", "openssl", "tar", "curl"))
+        self.assertNotIn("Invalid --join code", res.stderr)
+        self.assertIn("missing on this device: git", res.stderr)
+        self.assertIn("doas apk add git", res.stderr)
+        self.assertEqual(res.returncode, 1)
+        bad = self._run("--join", "evil;rm/A4F2-91C8", tools=("python3", "openssl", "tar", "curl"))
+        self.assertIn("Invalid --join code", bad.stderr)
+        self.assertEqual(bad.returncode, 2)
+        v6 = self._run("--join", "[fd00::5]:8767/A4F2-91C8", tools=("python3", "openssl", "tar", "curl"))
+        self.assertNotIn("Invalid --join code", v6.stderr)

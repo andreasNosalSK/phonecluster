@@ -521,6 +521,21 @@ else
   chmod 0755 "${INIT_PATH}"
   rc-update add phonecluster-worker default
   if [ -f "${REPO_DIR}/config/cluster.json" ]; then
+    # `pc join` already started a worker in the background; stop it so the service can take the port.
+    _pidf="${REPO_DIR}/logs/worker-${NODE_ID}.pid"
+    if [ -f "${_pidf}" ]; then
+      _old_pid="$(cat "${_pidf}" 2>/dev/null || true)"
+      case "${_old_pid}" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ -r "/proc/${_old_pid}/cmdline" ] && tr '\000' ' ' < "/proc/${_old_pid}/cmdline" | grep -q phonecluster; then
+            kill "${_old_pid}" 2>/dev/null || true
+            sleep 2
+          fi
+          ;;
+      esac
+      rm -f "${_pidf}"
+    fi
     rc-service phonecluster-worker restart || rc-service phonecluster-worker start
   else
     printf '  Installed %s. After creating %s/config/cluster.json, start with:\n' "${INIT_PATH}" "${REPO_DIR}"

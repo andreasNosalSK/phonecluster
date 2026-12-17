@@ -1,5 +1,7 @@
 # Tested Hardware Playbook (`docs/DEVICES.md`)
 
+> **New here?** Start with **[Set Up a Phone](PHONES.md)**: one page with every phone type, step by step. This page is the detailed reference.
+
 Field-tested device profiles, quirks, power/thermal policies, and recovery tips verified on live hardware.
 
 ---

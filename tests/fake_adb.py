@@ -51,6 +51,7 @@ def log_call(argv: list[str], stdin: str = "") -> None:
 def clean_env(root: Path, termux: bool) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PHONECLUSTER", "PYTHON", "FAKE_ADB"))}
     env["HOME"] = str(root / "home")
+    env["PHONECLUSTER_NO_BOOT_SETUP"] = "1"  # never install services for the real user from a test
     env["FAKE_PHONE_LOG"] = str(root / "phone.log")
     if termux:
         prefix = root / "data/data/com.termux/files/usr"

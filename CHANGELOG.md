@@ -6,6 +6,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **`pc ssh-setup user@phone`: one command for Linux phones and boards over SSH** (postmarketOS, Mobian, Droidian, Manjaro ARM, Ubuntu Touch with SSH, a Pi). It:
+  - identifies the system;
+  - installs what is missing with `apk`, `apt`, `dnf` or `pacman`, asking for the sudo/doas password on the Master's terminal (one shared SSH connection, so a password login is asked for once);
+  - copies the Master's own code over (SHA-256 checked) and pairs the phone with a one-time PIN sent on stdin;
+  - adds the start-at-boot service (systemd `--user` with linger, or the OpenRC service on postmarketOS/Alpine), with `--docker` to also install Docker;
+  - checks the worker answers over pinned TLS.
+
+  It refuses to run the worker as root and refuses targets that could become ssh options. Running it again skips a working phone.
+- **`pc join` on plain Linux now makes the worker start at boot:** a `systemd --user` service (with `loginctl enable-linger` when allowed), or on OpenRC it prints the one root command. The postmarketOS script now stops the worker `pc join` started before its service takes over.
+- **`install.sh` on plain Linux names what's missing** (git, python3, openssl, curl, tar) with the exact `apk`/`apt-get`/`dnf`/`pacman` command, instead of failing midway.
+- **New guide: [Set Up a Phone](docs/PHONES.md).** One page with every phone type, step by step: unrooted Android, rooted Android, Android with Debian, the Android 16 Linux Terminal, Ubuntu Touch, postmarketOS and other Linux phones. The README's three overlapping "get started" sections are now one, and the older setup pages point to the guide.
+
+### Fixed
+- `install.sh --join <code>` rejected every join code: the pattern escaped `]` with a backslash inside a bracket expression, which POSIX regex doesn't support. IPv4 and `[IPv6]` codes are accepted again, and malformed ones are still refused.
 - **Phones without a battery (`pc node no-battery <phone> on|off`, or Runs without a battery on the phone page):** for phones whose battery was removed and that run from a regulator or dummy battery. The Master marks their health `has_battery: false` even if the board still reports a "battery". The phone is told on the next settings push and remembers it. Both battery guards (Master and phone) skip them, so a dummy battery showing DEAD or 0% raises no alerts or cordons. The charge loop never switches their power off, and a manual `pc charge-loop off` is refused.
 - **Battery care in the dashboard:**
   - Needs attention lists swell-risk findings from the battery guard (with **Open phone**).

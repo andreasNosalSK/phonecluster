@@ -1,5 +1,7 @@
 # Ubuntu Touch + Snap Docker Clustering Guide (Tier 3)
 
+> **New here?** Start with **[Set Up a Phone](PHONES.md)**: one page with every phone type, step by step. This page is the detailed reference.
+
 PhoneCluster natively supports uniting **two (or more) Ubuntu Touch (UBports) phones** running **Docker via Snap** into one unified Tier 3 container cluster — safely respecting Ubuntu Touch's read-only rootfs, Snap home confinement, and `repowerd` power management.
 
 ---
