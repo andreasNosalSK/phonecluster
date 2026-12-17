@@ -165,6 +165,14 @@ sudo pc serial-bridge service --apply
 
 Only the cluster's own nodes can connect. See [USB hub routing](docs/USB_HUB_ROUTING.md#usb-radios-on-the-hub-zigbee-z-wave-and-lora-for-apps-on-the-phones).
 
+## Alerts on Your Phone
+
+```bash
+pc alerts phone --test     # private ntfy topic + QR code; scan it with the free ntfy app
+```
+
+Or **Settings → Notify my phone** in the dashboard. Offline phones, failed backups and failovers then reach your lock screen.
+
 ## Remote Access
 
 Reach the dashboard from outside home without opening it to the internet (needs `pc dashboard-login on`):

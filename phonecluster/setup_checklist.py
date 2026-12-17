@@ -72,7 +72,8 @@ def build(controller: Any, *, login_required: bool,
               action_label="Turn on backups"),
         _step("alerts", "Get alerts on your phone", alerts_configured(cfg),
               "Hear about an offline phone or a failed backup even with the dashboard closed (ntfy, Telegram, "
-              "Discord or a webhook).", tab="setup"),
+              "Discord or a webhook).", command="pc alerts phone --test", tab="settings",
+              action="" if alerts_configured(cfg) else "notify-phone", action_label="Set up notifications"),
         _step("remote", "Set up remote access", bool(remote),
               {"wireguard": "WireGuard on the Master.", "tailscale": "Published in your tailnet."}.get(
                   remote, "Reach the dashboard from outside home, without opening it to the internet."),
