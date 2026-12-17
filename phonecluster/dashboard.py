@@ -850,6 +850,18 @@ DASHBOARD_HTML = r"""<!doctype html>
   .search-label { font-weight: 600; overflow-wrap: anywhere; }
   .search-hint { color: var(--muted); font-size: 0.84rem; overflow-wrap: anywhere; }
   @media (max-width: 640px) { .search-btn-label { display: none; } }
+  details.adv-group > summary { cursor: pointer; list-style: none; padding: 4px 0; }
+  details.adv-group > summary::-webkit-details-marker { display: none; }
+  details.adv-group > summary::before { content: '▸ '; color: var(--muted); }
+  details.adv-group[open] > summary::before { content: '▾ '; }
+  details.adv-group[open] > summary { margin-bottom: 10px; }
+  details.adv-group > .card { margin-top: 12px; }
+  button.linklike { background: none; border: none; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
+  .add-cmd { cursor: pointer; }
+  .add-phone-list { list-style: none; margin: 8px 0 0; padding: 0; }
+  .add-phone-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+  .add-phone-list li span { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+  .add-phone-list li code { overflow-wrap: anywhere; }
   .search-flash { outline: 3px solid var(--accent); outline-offset: 3px; transition: outline-color 1.2s; }
   .phone-card { max-width: 760px; max-height: calc(100vh - 32px); overflow-y: auto; }
   .phone-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 10px 0; }
@@ -1195,7 +1207,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <button role="tab" id="tab-jobs" aria-selected="false" tabindex="-1" aria-controls="panel-jobs" onclick="selectTab('jobs')">Batch &amp; pipelines</button>
       <button role="tab" id="tab-workloads" aria-selected="false" tabindex="-1" aria-controls="panel-workloads" onclick="selectTab('workloads')">Services &amp; mesh</button>
       <button role="tab" id="tab-network" aria-selected="false" tabindex="-1" aria-controls="panel-network" onclick="selectTab('network')">Network, gateway &amp; USB</button>
-      <button role="tab" id="tab-setup" aria-selected="false" tabindex="-1" aria-controls="panel-setup" onclick="selectTab('setup')">Phones, alerts &amp; TLS</button>
+      <button role="tab" id="tab-setup" aria-selected="false" tabindex="-1" aria-controls="panel-setup" onclick="selectTab('setup')">Phones &amp; alerts</button>
       <button role="tab" id="tab-ingress" aria-selected="false" tabindex="-1" aria-controls="panel-ingress" onclick="selectTab('ingress')">Ingress ports</button>
     </div>
   </nav>
@@ -1830,7 +1842,7 @@ pc dashboard-login status  # check</pre>
     <!-- TAB 3: PARALLEL BATCH & CROSS-TIER PIPELINES -->
     <section id="panel-jobs" class="panel" role="tabpanel" aria-labelledby="tab-jobs">
       <div class="card">
-        <h2>Parallel Batch Runner (Smart Tier Auto-Routing)</h2>
+        <h2>Run a command on many phones at once</h2>
         <div class="row">
           <label for="map-mode">Mode:</label>
           <select id="map-mode" onchange="toggleMapMode()">
@@ -1915,7 +1927,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Visual Cross-Tier Pipeline Builder (No JSON Needed!)</h2>
+          <h2 style="margin:0;">Pipelines: chain steps across phones</h2>
           <div class="row" style="margin:0;">
             <label class="small" style="cursor:pointer; border:1px solid var(--border); border-radius:8px; padding:5px 9px;">
               Import .json <input id="pipe-import" type="file" accept=".json" style="display:none" onchange="importPipeJsonFile(this)" />
@@ -1967,7 +1979,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
     <section id="panel-workloads" class="panel" role="tabpanel" aria-labelledby="tab-workloads">
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <h2 style="margin:0;">Live Cross-Tier Service Mesh &amp; Auto-Discovery</h2>
+          <h2 style="margin:0;">Services running on the phones</h2>
           <button class="small primary" onclick="loadWorkloads()">Rescan Services</button>
         </div>
         <p class="hint" style="margin-top:0;">Every tier sees every other tier's live services automatically — zero hardcoded IPs. Click <strong>Test</strong> to verify live reachability from your Master, or register extra custom apps below.</p>
@@ -2005,7 +2017,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
       <div class="col-grid">
         <div class="card">
-          <h2>Compiler PC (distcc)</h2>
+          <h2>Compile faster with the phones (distcc)</h2>
           <p class="hint">Spread C/C++ builds across all healthy ARM64 cores.</p>
           <div class="row">
             <input id="distcc-cidr" type="text" value="192.168.1.0/24" aria-label="Allowed LAN subnet" style="width:165px" oninput="this.dataset.edited='user'" />
@@ -2017,7 +2029,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
         </div>
 
         <div class="card">
-          <h2>Local AI (llama.cpp RPC)</h2>
+          <h2>Local AI across the phones (llama.cpp)</h2>
           <p class="hint">Pool phone RAM via RPC, or use Parallel Batch to run compact 1.5B–3B models per phone.</p>
           <div class="row">
             <button class="small primary" onclick="workloadAction('llama-rpc-start')">Start RPC Workers</button>
@@ -2028,7 +2040,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
         </div>
 
         <div class="card">
-          <h2>OpenMPI HPC Hostfile</h2>
+          <h2>OpenMPI hostfile</h2>
           <div class="row">
             <button class="small" onclick="copyEl('wl-mpi')">Copy Hostfile</button>
           </div>
@@ -2050,44 +2062,56 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
     <!-- TAB 5: NETWORK & PI GUARD (MASTER/WORKER HARDENING, ADGUARD HOME, WATCHGUARD PROXY) -->
     <section id="panel-network" class="panel" role="tabpanel" aria-labelledby="tab-network">
+      <div class="card" id="remote-card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Remote access</h2>
+          <button class="small" onclick="loadRemotePanel()">Refresh</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Reach this dashboard and your exposed apps from outside home, without opening them to the internet. Devices on the VPN reach only the Master, never the phones directly. Terminal: <code class="mono">pc remote status</code>.</p>
+        <div id="remote-chips" class="row" style="margin:0 0 8px 0;"></div>
+        <div id="remote-body" class="hint">Log in to see remote access.</div>
+        <div id="remote-new-device" style="display:none; margin-top:10px; border:1px solid var(--border); border-radius:10px; padding:12px;"></div>
+      </div>
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Master &amp; Raspberry Pi Network Command Center</h2>
-          <button class="small primary" onclick="loadNetworkCenter()">Refresh Audit</button>
+          <h2 style="margin:0;">Network &amp; security</h2>
+          <button class="small primary" onclick="loadNetworkCenter()">Check again</button>
         </div>
         <div id="net-hero-chips" class="chips" style="margin-bottom:10px;">
           <span class="pill neutral">Scanning Master controller &amp; cluster security posture...</span>
         </div>
-        <p class="hint" style="margin:0 0 8px;">Pick a <strong>1-Click Security Profile</strong> below (can be switched back to Standard Home LAN anytime — no Docker required!):</p>
+        <p class="hint" style="margin:0 0 8px;">How locked down should the cluster be? Pick one; you can switch back any time.</p>
         <div class="profile-grid">
           <button type="button" id="btn-prof-standard" class="profile-btn" onclick="applySecurityProfile('standard')">
-            <strong>🟢 Standard Home LAN (Default)</strong>
-            <span>Network Guard OFF, direct LAN peers, zero friction on a trusted home Wi-Fi.</span>
+            <strong>🟢 Home Wi-Fi (default)</strong>
+            <span>Phones talk directly on your home network. The easiest choice on a Wi-Fi you trust.</span>
           </button>
           <button type="button" id="btn-prof-airgap_workers" class="profile-btn" onclick="applySecurityProfile('airgap_workers')">
-            <strong>🛡️ Air-Gapped Old Phones (Recommended)</strong>
-            <span>Network Guard Allowlist ON, SSRF Private-IP Guard ON, Per-Phone Rate Quota ON. Ideal when router blocks worker WAN.</span>
+            <strong>🛡️ Keep old phones off the internet</strong>
+            <span>Recommended for phones that no longer get security updates. Phones reach only approved sites, through the Master. Block their internet on your router too.</span>
           </button>
           <button type="button" id="btn-prof-lockdown" class="profile-btn" onclick="applySecurityProfile('lockdown')">
-            <strong>🔒 Maximum Lockdown (Strict)</strong>
-            <span>Air-Gap Proxy (block_all), Dashboard Read-Auth Lock ON, Worker Master-IP Allowlist ON, 60 req/min cap.</span>
+            <strong>🔒 Strictest</strong>
+            <span>No internet for the phones at all, dashboard login needed even to look, and phones accept commands only from the Master.</span>
           </button>
         </div>
       </div>
 
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <h2 style="margin:0;">1. Per-Phone Attack Surface, Quarantine &amp; WAN Isolation</h2>
-          <button class="small primary" onclick="checkWanIsolation()">Verify Router WAN Block on Workers</button>
+          <h2 style="margin:0;">What each phone exposes</h2>
+          <button class="small primary" onclick="checkWanIsolation()">Check phones can't reach the internet</button>
         </div>
-        <p class="hint" style="margin-top:0;">Inspect token isolation, Master-IP allowlist enforcement, unexpected open TCP ports (<code class="mono">/proc/net/tcp</code>), and instantly <strong>Quarantine</strong> any suspicious worker phone with 1 click.</p>
+        <p class="hint" style="margin-top:0;">For each phone: does it have its own login token, does it accept commands only from the Master, and does it have unexpected open ports? <strong>Quarantine</strong> cuts a suspicious phone off with one click.</p>
         <div id="net-nodes-table" class="hint">Loading cluster network posture...</div>
         <div id="gw-isolation-box" class="hint" style="margin-top:10px;"></div>
       </div>
 
+      <details class="card adv-group" id="net-advanced">
+        <summary><strong>Advanced network tools</strong> <span class="hint">internet filter for phones, AdGuard Home, firewall rules, USB hub networking, USB + Wi-Fi failover, USB watchdog</span></summary>
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">2. Optional Master Network Guard (Allowlist Proxy &amp; Traffic Log)</h2>
+          <h2 style="margin:0;">Internet filter for phones (Network Guard)</h2>
           <div class="row" style="margin:0;">
             <span id="gw-status-pill" class="pill neutral">OFF (Direct LAN)</span>
             <button class="small" onclick="loadGatewayStatus()">Refresh Log</button>
@@ -2171,7 +2195,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
       <div class="col-grid">
         <div class="card">
-          <h2>3. Native AdGuard Home (No Docker!) &amp; Raspberry Pi Hub</h2>
+          <h2>AdGuard Home: ad blocking for the whole network</h2>
           <p class="hint" style="margin-top:0;"><strong>No Docker required:</strong> AdGuard Home is a single ~12 MB native Go binary (~30–60 MB RAM) — runs effortlessly on a <strong>Raspberry Pi Zero 2 W</strong> or <strong>Tier 2 Debian 13</strong> phone.</p>
           <div id="net-adguard-status" class="check-item" style="margin-bottom:10px;">Checking AdGuard Home status...</div>
           <div class="row" style="justify-content:space-between; margin-bottom:4px;">
@@ -2194,7 +2218,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
         </div>
 
         <div class="card">
-          <h2>4. Master &amp; Worker Hardening + Firewall Rules</h2>
+          <h2>Firewall rules for the Master and phones</h2>
           <div class="form-grid" style="margin-bottom:8px;">
             <div class="field"><label for="hard-subnet">Home LAN Subnet (CIDR)</label><input id="hard-subnet" placeholder="192.168.1.0/24" /></div>
             <div class="field"><label for="hard-ag-url">Custom AdGuard URL (optional)</label><input id="hard-ag-url" placeholder="http://192.168.1.200:3000" /></div>
@@ -2243,7 +2267,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <h2 style="margin:0;">5. USB 3.0 Hub Routing (Zero Wi-Fi Multi-Phone Mode)</h2>
+          <h2 style="margin:0;">USB hub networking (phones without Wi-Fi)</h2>
           <div class="row" style="margin:0;">
             <button class="small primary" onclick="loadUsbHub()">Scan USB Hub</button>
             <button class="small" onclick="applyUsbHubSetup('adb')">Apply ADB Hub</button>
@@ -2268,7 +2292,7 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
 
       <div id="transport-card" class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">6. Dual-Plane Transport &amp; Automatic Failover (USB Control + Wi-Fi Data)</h2>
+          <h2 style="margin:0;">USB and Wi-Fi together, with automatic failover</h2>
           <div class="row" style="margin:0;">
             <span id="tr-status-pill" class="pill neutral">AUTO</span>
             <button id="btn-tr-probe" class="small primary" onclick="probeTransportNow()">Probe Both Planes Now</button>
@@ -2332,7 +2356,7 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
       <div id="usb-hardening-card" class="card">
         <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
           <div>
-            <h2 style="margin:0;">7. USB Hardening, Link Health &amp; Socket-Isolated Watchdog</h2>
+            <h2 style="margin:0;">USB hub health and watchdog</h2>
             <p class="hint" style="margin:2px 0 0;">Serial-pinned <code class="mono">pcusb*</code> interfaces (<code class="mono">75-phonecluster-usb.rules</code>), dedicated IPv4/IPv6 <code class="mono">nftables</code> isolation, BadUSB USBGuard protection, and zero-<code class="mono">sudo</code> rate-limited freeze recovery.</p>
           </div>
           <div class="row" style="margin:0;">
@@ -2410,16 +2434,7 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
         <h3 style="margin:10px 0 6px;">Recent USB Watchdog Events</h3>
         <div id="usbh-events-table" class="hint">No USB freeze watchdog events recorded yet.</div>
       </div>
-      <div class="card" id="remote-card">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Remote access</h2>
-          <button class="small" onclick="loadRemotePanel()">Refresh</button>
-        </div>
-        <p class="hint" style="margin-top:0;">Reach this dashboard and your exposed apps from outside home, without opening them to the internet. Devices on the VPN reach only the Master, never the phones directly. Terminal: <code class="mono">pc remote status</code>.</p>
-        <div id="remote-chips" class="row" style="margin:0 0 8px 0;"></div>
-        <div id="remote-body" class="hint">Log in to see remote access.</div>
-        <div id="remote-new-device" style="display:none; margin-top:10px; border:1px solid var(--border); border-radius:10px; padding:12px;"></div>
-      </div>
+      </details>
     </section>
 
     <!-- ADVANCED: phones, pairing, USB hub, alerts, TLS, power, secrets -->
@@ -2427,26 +2442,26 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
       <div class="card" style="margin-bottom:14px;">
         <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
           <div>
-            <h2 style="margin:0;">How do you want to connect your phones?</h2>
-            <p class="hint" style="margin:2px 0 0;">Pick <strong>Wireless (Wi-Fi / LAN)</strong> for phones on your router, or <strong>USB 3.0 Hub (Zero Wi-Fi)</strong> to connect 2–6 phones through one powered USB 3.0 hub.</p>
+            <h2 style="margin:0;">Add a phone</h2>
+            <p class="hint" style="margin:2px 0 0;">The quickest way is one command on the Master. Or pair from this page over Wi-Fi, or through a powered USB hub.</p>
           </div>
           <div class="row" style="margin:0;">
-            <button id="btn-setup-mode-wifi" class="primary" aria-pressed="true" onclick="setSetupConnectionMode('wifi')">📶 Wireless (Wi-Fi / LAN)</button>
-            <button id="btn-setup-mode-usb" aria-pressed="false" onclick="setSetupConnectionMode('usb')">🔌 USB 3.0 Hub (Zero Wi-Fi)</button>
+            <button id="btn-setup-mode-wifi" class="primary" aria-pressed="true" onclick="setSetupConnectionMode('wifi')">📶 Pair over Wi-Fi</button>
+            <button id="btn-setup-mode-usb" aria-pressed="false" onclick="setSetupConnectionMode('usb')">🔌 USB hub (no Wi-Fi)</button>
           </div>
         </div>
+        <ul class="add-phone-list">
+          <li><span>Android (rooted or not), Ubuntu Touch, on USB or Wireless debugging</span><code class="mono add-cmd" title="Click to copy">pc adb setup</code></li>
+          <li><span>postmarketOS, Mobian, Droidian, any Linux phone or board with SSH</span><code class="mono add-cmd" title="Click to copy">pc ssh-setup user@&lt;phone-ip&gt;</code></li>
+          <li><span>Android with a full Debian (rooted)</span><code class="mono add-cmd" title="Click to copy">pc onboard usb --mode tier2-debian</code></li>
+        </ul>
+        <p class="hint" style="margin:6px 0 0;">Click a command to copy it. Step-by-step for every phone type: <a href="https://github.com/andreasNosalSK/phonecluster/blob/main/docs/PHONES.md" target="_blank" rel="noopener noreferrer">Set Up a Phone</a>.</p>
       </div>
 
       <div class="col-grid">
         <div id="setup-wireless-card" class="card">
-          <h2>Wireless pairing — one-tap PIN (recommended)</h2>
-          <p class="hint">Cluster is completely silent to strangers on Wi-Fi until you open a temporary 2-minute pairing window.</p>
-          <div class="chips" style="margin-bottom:12px;">
-            <span class="pill ok">✓ 2048-bit DH Encrypted</span>
-            <span class="pill ok">✓ Unique Per-Phone Token</span>
-            <span class="pill neutral">5-Attempt Lockout</span>
-            <span class="pill neutral">Auto-Closes</span>
-          </div>
+          <h2>Pair a phone over Wi-Fi</h2>
+          <p class="hint">Opens a 2-minute window. On the new phone, run the join command below and type the 6-digit PIN shown here. The connection is encrypted, the PIN works once, and each phone gets its own login token.</p>
           <div class="row">
             <label for="pair-slots" class="sr-only">How many phones to pair</label>
             <select id="pair-slots" aria-label="How many phones to pair">
@@ -2471,14 +2486,15 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
             </div>
           </div>
 
-          <h3 style="margin-top:16px;">One-Line Termux Phone Installer</h3>
+          <h3 style="margin-top:16px;">On the new phone</h3>
           <div class="row" style="margin-bottom:4px;">
-            <span class="hint" style="margin:0;">Run in Termux on your new phone (auto-finds Master when pairing is open):</span>
+            <span class="hint" style="margin:0;">In Termux, Ubuntu Touch's Terminal or any Linux terminal. It finds the Master while the window is open:</span>
             <button class="small" onclick="copyEl('install-snippet')">Copy</button>
           </div>
           <pre id="install-snippet" class="code">curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash</pre>
 
-          <h3 style="margin-top:16px;">Add Phone Manually (Tailscale / Static IP)</h3>
+          <details style="margin-top:16px;">
+          <summary><strong>Add a phone by its address</strong> <span class="hint">(advanced: Tailscale or a fixed IP, over SSH)</span></summary>
           <div class="form-grid">
             <div class="field"><label for="add-host">IP or Tailscale IP</label><input id="add-host" placeholder="192.168.1.204" /></div>
             <div class="field"><label for="add-user">SSH User</label><input id="add-user" placeholder="u0_a250" /></div>
@@ -2500,13 +2516,14 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
             <button class="small primary" onclick="addManualNode()">+ Add Phone Manually</button>
             <button class="small" onclick="scanLan()">Scan Opt-In Workers</button>
           </div>
+          </details>
           <div id="add-node-next" aria-live="polite" class="hint" style="display:none;"></div>
           <div id="discover-list" aria-live="polite" class="hint"></div>
         </div>
 
         <div id="setup-usb-card" class="card" style="display:none;">
           <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
-            <h2 style="margin:0;">USB 3.0 hub setup (no Wi-Fi)</h2>
+            <h2 style="margin:0;">USB hub setup (no Wi-Fi)</h2>
             <span id="setup-usb-wd-badge" class="pill neutral">Watchdog: OFF</span>
           </div>
           <p class="hint" style="margin-top:0;">Plug 2–6 phones into a <strong>powered USB 3.0 hub</strong> attached to your Master Host. Phones talk to Master <em>and to each other</em> over USB with Wi-Fi OFF.</p>
@@ -2539,8 +2556,8 @@ pc usb-hub verify</pre>
       <div id="ops-alerts-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
           <div>
-            <h2 style="margin:0;">Push alerts, dead-man&#39;s switch &amp; cluster-as-code</h2>
-            <p class="hint" style="margin:2px 0 0;">Zero-dependency notifications (<code class="mono">ntfy</code>, Telegram, Discord, HMAC webhook) for node offline, battery swell-risk, thermal pause, USB watchdog, and canary updates — plus secret-free <code class="mono">cluster-stack.json</code> export &amp; diff.</p>
+            <h2 style="margin:0;">Alerts, dead-man&#39;s switch &amp; cluster-as-code</h2>
+            <p class="hint" style="margin:2px 0 0;">Just want alerts on your phone? Use <button type="button" class="linklike" onclick="openNotifyCard()">Settings → Notify my phone</button>: one tap. Here: Telegram, Discord, webhooks, a dead-man's switch that warns when the Master itself goes quiet, and exporting the cluster's setup as a file.</p>
           </div>
           <div class="row" style="margin:0;">
             <span id="ops-alerts-pill" class="pill neutral">ALERTS: OFF</span>
@@ -2632,9 +2649,11 @@ pc usb-hub verify</pre>
         <pre id="ops-stack-preview" class="code" style="display:none; max-height:240px;"></pre>
       </div>
 
+      <details class="card adv-group" id="setup-advanced" style="margin-top:14px;">
+        <summary><strong>Advanced</strong> <span class="hint">certificates and HTTPS, microSD wear, power and UPS, encrypted secrets, scheduled jobs, a standby Master</span></summary>
       <div id="ops-tls-storage-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Local HTTPS CA, TLS rotation &amp; microSD wear guard</h2>
+          <h2 style="margin:0;">Certificates, HTTPS and microSD wear</h2>
           <div class="row" style="margin:0;">
             <span id="ops-ca-pill" class="pill neutral">CA: checking...</span>
             <button class="small" onclick="loadHardeningSuiteSection()">Refresh</button>
@@ -2665,7 +2684,7 @@ pc usb-hub verify</pre>
 
       <div id="ops-wave1-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Power, UPS &amp; Phone-Native Guards</h2>
+          <h2 style="margin:0;">Power, UPS and phone guards</h2>
           <div class="row" style="margin:0;">
             <span id="ops-power-pill" class="pill neutral">Power: --</span>
             <span id="ops-ups-pill" class="pill neutral">UPS: standby</span>
@@ -2685,7 +2704,7 @@ pc usb-hub verify</pre>
 
       <div id="ops-wave2-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Encrypted secrets, cluster cron, standby &amp; HTTPS hostnames</h2>
+          <h2 style="margin:0;">Secrets, scheduled jobs, standby Master and HTTPS names</h2>
           <div class="row" style="margin:0;">
             <span id="ops-w2-https-pill" class="pill neutral">HTTPS Hostnames: --</span>
             <button class="small" onclick="loadWave2ResilienceSection()">Refresh</button>
@@ -2723,6 +2742,7 @@ pc usb-hub verify</pre>
         </div>
         <pre id="ops-wave2-preview" class="code" style="display:none; max-height:220px;"></pre>
       </div>
+      </details>
     </section>
 
     <!-- ADVANCED: Master ingress ports -->
@@ -10177,6 +10197,7 @@ function _panelTabOf(el) {
 
 function _flashElement(el) {
   if (!el) return;
+  for (let d = el.parentElement; d; d = d.parentElement) if (d.tagName === 'DETAILS') d.open = true;
   el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   el.classList.add('search-flash');
   setTimeout(() => el.classList.remove('search-flash'), 1600);
@@ -10581,6 +10602,15 @@ function renderPhonePage() {
   btn('Tier / pool', 'ghost', () => { closePhonePage(); openNodeTierEditor(n.id); });
   body.appendChild(actions);
 }
+
+function openNotifyCard() {
+  selectTab('settings', { fromUser: true });
+  setTimeout(() => _flashElement(document.getElementById('notify-card')), 60);
+}
+document.addEventListener('click', (e) => {
+  const c = e.target && e.target.closest ? e.target.closest('code.add-cmd') : null;
+  if (c) copyText(c.textContent || '', 'Copied: ' + (c.textContent || ''));
+});
 
 // ---- Notify my phone (ntfy) ----
 let _notifyView = null;

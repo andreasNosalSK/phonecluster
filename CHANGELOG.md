@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **Simpler Network and Phones screens in the dashboard.**
+  - **Network:** Remote access comes first. Security profiles are plain choices: Home Wi-Fi, Keep old phones off the internet, Strictest. "What each phone exposes" is explained in a sentence. The six specialist tools are folded into one closed **Advanced network tools** section, with plain titles: internet filter, AdGuard Home, firewall rules, USB hub networking, USB + Wi-Fi failover, USB watchdog.
+  - **Phones & alerts** (was "Phones, alerts & TLS"): it starts with **Add a phone**, the one command per phone type (click to copy) and a link to the guide. Wi-Fi pairing is explained in a sentence. Alerts point to Settings → Notify my phone. Certificates, power/UPS and secrets/scheduled jobs are folded under **Advanced**.
+  - **Jobs and Workloads:** plain titles.
+  - Every element ID is unchanged, and search opens a folded section when it jumps to a card inside it.
 - **`pc ssh-setup user@phone`: one command for Linux phones and boards over SSH** (postmarketOS, Mobian, Droidian, Manjaro ARM, Ubuntu Touch with SSH, a Pi). It:
   - identifies the system;
   - installs what is missing with `apk`, `apt`, `dnf` or `pacman`, asking for the sudo/doas password on the Master's terminal (one shared SSH connection, so a password login is asked for once);
