@@ -371,7 +371,9 @@ if [[ -n "${NODE_ID}" && ! "${NODE_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]];
   exit 2
 fi
 
-if [[ -n "${JOIN_CODE}" && ! "${JOIN_CODE}" =~ ^[A-Za-z0-9.:\[\]-]{1,80}/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$ ]]; then
+# In a POSIX bracket a backslash does not escape ']': list ']' first, keep the pattern in a variable.
+PC_JOIN_RE='^[][A-Za-z0-9.:-]{1,80}/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$'
+if [[ -n "${JOIN_CODE}" && ! "${JOIN_CODE}" =~ ${PC_JOIN_RE} ]]; then
   echo "Error: Invalid --join code '${JOIN_CODE}' (expected something like 192.168.1.20:8767/A4F2-91C8 from 'pc pair')." >&2
   exit 2
 fi
@@ -399,6 +401,36 @@ fi
 echo "============================================================"
 echo "  PhoneCluster Easy Installer"
 echo "============================================================"
+
+# Plain Linux (postmarketOS, Mobian, Droidian, a Pi…): say exactly what to install if something is missing.
+if [[ "${IS_TERMUX}" -eq 0 && "${IS_UBUNTU_TOUCH}" -eq 0 ]]; then
+  PC_MISSING=()
+  for pc_tool in git python3 openssl curl tar; do
+    command -v "${pc_tool}" >/dev/null 2>&1 || PC_MISSING+=("${pc_tool}")
+  done
+  if [[ "${#PC_MISSING[@]}" -gt 0 ]]; then
+    PC_ROOT=""
+    if [[ "$(id -u)" -ne 0 ]]; then
+      if command -v sudo >/dev/null 2>&1; then PC_ROOT="sudo "; elif command -v doas >/dev/null 2>&1; then PC_ROOT="doas "; fi
+    fi
+    if command -v apk >/dev/null 2>&1; then
+      PC_INSTALL="${PC_ROOT}apk add ${PC_MISSING[*]}"
+    elif command -v apt-get >/dev/null 2>&1; then
+      PC_INSTALL="${PC_ROOT}apt-get install -y ${PC_MISSING[*]}"
+    elif command -v dnf >/dev/null 2>&1; then
+      PC_INSTALL="${PC_ROOT}dnf install -y ${PC_MISSING[*]}"
+    elif command -v pacman >/dev/null 2>&1; then
+      PC_INSTALL="${PC_ROOT}pacman -S --needed ${PC_MISSING[*]/python3/python}"
+    else
+      PC_INSTALL="(install with your package manager) ${PC_MISSING[*]}"
+    fi
+    echo "Error: missing on this device: ${PC_MISSING[*]}" >&2
+    echo "Install them, then run this installer again:" >&2
+    echo "  ${PC_INSTALL}" >&2
+    echo "(Or set it up from the Master instead: pc ssh-setup <user>@<this device's address>)" >&2
+    exit 1
+  fi
+fi
 
 # Locate source directory if running from inside a cloned repo (unless --dir was explicitly set)
 SCRIPT_DIR=""

@@ -9,75 +9,36 @@
 
 ---
 
-## Quick Install (One Command via ADB)
+## Get Started
 
-Enable **USB Debugging** on your Android phone ([1-page checklist](docs/ANDROID_PREFLIGHT.md)), plug it in over USB, and run **one command** on your host:
-
-### Raspberry Pi (Debian / Pi OS)
-```bash
-sudo apt update && sudo apt install -y adb git python3 && curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive && ~/.local/bin/pc onboard usb --verify-reboot
-```
-
-### Linux PC
-```bash
-curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive && ~/.local/bin/pc onboard usb --verify-reboot
-```
-<sub>Need `adb` first? `sudo apt install -y adb` (Debian/Ubuntu) · `sudo dnf install -y android-tools` (Fedora) · `sudo pacman -S android-tools` (Arch).</sub>
-
-### Windows (PowerShell)
-```powershell
-git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster"; py -3 "$HOME\phonecluster\phonecluster_cli.py" onboard usb
-```
-<sub>Need tools first? Run `winget install Google.PlatformTools; winget install Git.Git; winget install Python.Python.3.12` and reopen PowerShell (or run the Linux command inside **Git Bash**).</sub>
-
-> **What this does automatically:** installs PhoneCluster, detects your connected phone over ADB, sets up key-only SSH, configures USB transport (Zero-Root ADB Peer Mesh on unrooted phones, or Layer-3 `/30` RNDIS + Magisk persistence + safe `vr-25/acc` battery cap on rooted phones), pins worker TLS certificates, and verifies reboot survival.
->
-> - **Preview first (no changes):** add `--dry-run` (`pc onboard usb --dry-run`).
-> - **Multiple phones plugged in:** already-onboarded phones are auto-skipped; with 2+ new phones, `pc onboard usb` prompts you to choose — or pass `--serial <SERIAL>` for one phone / `--all` to onboard every new phone sequentially.
-> - **Dual-Plane (USB control + Wi-Fi data):** `pc onboard dual --wifi-host <phone-ip> --verify-reboot`.
-> - **No PC / Termux only (Wi-Fi):** run `curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash` directly in Termux (F-Droid/GitHub build — never Google Play), then pair with `pc pair` and `pc join`.
-> - **24/7 Master `systemd` service:** `pc dashboard install-service --apply` (or full Pi setup + optional AdGuard Home: `sudo bash ~/phonecluster/scripts/setup_pi_master.sh`).
-
----
-
-## Add a Phone in 2 Minutes
-
-**1. Master (once).** On a Linux PC, Raspberry Pi or the Master phone:
+**1. The Master (once).** On a Raspberry Pi or Linux PC that stays on:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive
+pc doctor
 ```
 
-**2. Each worker phone.** Pick whichever fits; both pin TLS and give the phone its own token.
+<sub>Raspberry Pi OS: `sudo apt install -y adb git python3` first. Windows: install the tools (`winget install Google.PlatformTools`, `winget install Git.Git`, `winget install Python.Python.3.12`), run `git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster"` and use `py -3 "$HOME\phonecluster\phonecluster_cli.py"` wherever this README says `pc`. To keep the Master running as a service: `pc dashboard install-service --apply`.</sub>
 
-| You have | On the phone | On the Master |
-| :--- | :--- | :--- |
-| A USB cable, or Android 11+ **Wireless debugging** | Turn on USB debugging; for Android also install **Termux, Termux:Boot and Termux:API** from F-Droid (or let the Master install them) | `pc adb setup` |
-| No cable (Termux, Ubuntu Touch, any Linux) | `curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh \| bash -s -- --join <code>` then type the PIN | `pc pair` (prints the `<code>` and a PIN) |
+**2. Each phone.** One command from the Master, whatever the phone runs:
 
-`pc adb setup` handles every attached phone in turn. For each one it identifies the OS, installs the Master's own PhoneCluster version, pairs it over Wi-Fi with a fresh PIN that it types into the phone itself, starts the worker, and makes it start again on boot (Termux:Boot, `systemd --user`, or a Magisk hook for a rooted Debian chroot). It then checks the worker answers. Running it again is safe: phones that are already working are skipped. Keep each phone's screen unlocked while it runs.
+| Your phone | On the Master |
+| :--- | :--- |
+| Android (rooted or not), Ubuntu Touch: USB cable or Wireless debugging | `pc adb setup` |
+| postmarketOS, Mobian, Droidian, any Linux phone or board with SSH | `pc ssh-setup user@<phone-ip>` |
+| No cable and no SSH | `pc pair`, then on the phone: `curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh \| bash -s -- --join <code>` |
+
+Each one installs the Master's own PhoneCluster version on the phone and pairs it with a fresh PIN (pinned TLS, its own
+token). It also makes the worker start again after a reboot and checks it answers. Running it again is safe.
+
+**→ [Set Up a Phone](docs/PHONES.md)** walks through every phone type step by step: what to switch on first, how to check
+it worked, and the common problems. It covers unrooted Android, rooted Android, Android with a full Debian, the Android
+16 Linux Terminal, Ubuntu Touch, postmarketOS and other Linux phones.
 
 ```bash
-pc adb list                        # what is plugged in, and which phones are already in the cluster
-pc adb pair 192.168.1.50:37123     # Wireless debugging: pair once (asks for the 6-digit code)
-pc adb connect 192.168.1.50:41234  # ...then connect
-pc adb setup                       # all attached phones   (--serial X for one, --dry-run to preview)
-pc doctor                          # every worker, with a fix for anything that is wrong
+pc adb list      # phones plugged in, and which are already in the cluster
+pc doctor        # every phone, with a fix for anything that is wrong
 ```
-
-Full walkthrough per platform: [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md#0-add-a-phone-in-2-minutes).
-
----
-
-## 3-Path Android Setup
-
-Pick the exact onboarding path for each phone ([full decision matrix & air-gapped APT guide](docs/INSTALL_PATHS.md)):
-
-| Path | Command | Highlights |
-| :--- | :--- | :--- |
-| **1. Unrooted Termux** *(5 min)* | `pc onboard usb --mode unrooted-termux` | Zero bootloader unlock, ADB Peer Mesh, Tier 1 compute |
-| **2. Rooted + Termux** | `pc onboard usb --mode rooted-termux --verify-reboot` | Layer-3 `/30` USB, Magisk boot persistence, `vr-25/acc` 45–60% cap |
-| **3. Direct Tier 2 Debian 13** *(no Termux)* | `pc onboard usb --mode tier2-debian --verify-reboot` | Native `apt`/glibc + `sshd` `:22`, USB APT proxy (`--airgap-apt`); or migrate: `pc onboard --upgrade-tier2 usb1 --uninstall-termux` |
 
 ---
 
@@ -275,6 +236,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 | **Multi-brand 3D Print Farm, OrcaSlicer & AI phone** | [Unified 3D Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md) |
 | **Run any Docker app (import docker-compose)** | [Make Any App Cluster-Ready](docs/MAKE_ANY_APP_CLUSTER_READY.md) |
 | **Tier 2 Debian 13 & Tier 3 Docker** | [Debian 13 & Docker Guide](docs/DEBIAN13_AND_DOCKER.md) · [Ubuntu Touch Docker Guide](docs/UBUNTU_TOUCH_DOCKER.md) |
+| **Set up a phone (every phone type)** | [Set Up a Phone](docs/PHONES.md) |
 | **Test everything on your own hardware** | [Field Test Checklist](docs/FIELD_TEST.md) |
 | **Reach the cluster from outside home** | [Remote Access (WireGuard & Tailscale)](docs/REMOTE_ACCESS.md) |
 | **Threat model, pairing crypto & pinned TLS** | [Security Architecture](docs/SECURITY.md) |

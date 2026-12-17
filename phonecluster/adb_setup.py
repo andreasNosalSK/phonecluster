@@ -1317,12 +1317,25 @@ def _run_shell(
     else:
         cmd = f"bash {stage}/setup.sh; rc=$?; rm -rf {stage}; exit $rc"
     proc = adb.popen_shell(serial, cmd)
+    drive_shell_setup(proc, window, opts.setup_timeout, note, rerun="pc adb setup")
+
+
+def drive_shell_setup(
+    proc: subprocess.Popen,
+    window: "_PairingWindow",
+    timeout: float,
+    note: ProgressFn,
+    *,
+    rerun: str,
+) -> None:
+    """Follow a setup script's `@@pc-step` lines; at the PIN step open the pairing window for this phone and
+    send its fingerprint and one-time PIN on the script's stdin (never in argv or a file)."""
     assert proc.stdin is not None and proc.stdout is not None
     pin_sent = False
     tail: list[str] = []
     done = False
-    deadline = time.monotonic() + opts.setup_timeout
-    timer = threading.Timer(opts.setup_timeout, proc.kill)
+    deadline = time.monotonic() + timeout
+    timer = threading.Timer(timeout, proc.kill)
     timer.start()
     try:
         for line in proc.stdout:
@@ -1356,9 +1369,11 @@ def _run_shell(
             pass
         if proc.poll() is None:
             proc.kill()
+            proc.wait(timeout=10)
+        proc.stdout.close()
     if not done:
         detail = " | ".join(tail[-3:]) or f"exit code {proc.returncode}"
-        raise AdbSetupError(f"setup on the phone failed: {detail[:300]}", fix="Fix the problem shown and re-run `pc adb setup`.")
+        raise AdbSetupError(f"setup on the phone failed: {detail[:300]}", fix=f"Fix the problem shown and re-run `{rerun}`.")
 
 
 def list_phones(opts: AdbSetupOptions, adb: Optional[AdbClient] = None) -> list[dict[str, Any]]:

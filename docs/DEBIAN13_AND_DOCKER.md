@@ -1,5 +1,7 @@
 # Upgrading to Native Debian 13 ARM64 & Docker (Tier 2 & Tier 3)
 
+> **New here?** Start with **[Set Up a Phone](PHONES.md)**: one page with every phone type, step by step. This page is the detailed reference.
+
 PhoneCluster works immediately on unrooted Termux (Tier 1), and automatically adapts without code changes when you upgrade to native **Debian 13 (Trixie) ARM64**.
 
 ---

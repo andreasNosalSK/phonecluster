@@ -1,5 +1,7 @@
 # Android 3-Path Install & Air-Gapped APT Guide
 
+> **New here?** Start with **[Set Up a Phone](PHONES.md)**: one page with every phone type, step by step. This page is the detailed reference.
+
 Choose one of three Master-driven Android onboarding paths over USB ADB, plus optional air-gapped USB `apt` proxying and persistent Master `systemd` setup. Complete the [1-Page Android Pre-Flight Checklist](ANDROID_PREFLIGHT.md) before plugging in your phone.
 
 ---
