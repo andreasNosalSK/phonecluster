@@ -1,0 +1,191 @@
+"""One short list of everything in the cluster that needs the owner ("Needs attention").
+
+Each feature reports problems on its own dashboard card (backups on Apps, radios on Apps, remote
+access on Network, login on Settings). This gathers them, worst first, each with one plain sentence
+and one fix: a command to run or the tab that has the button. The Overview tab and `pc top` show it.
+
+`collect()` is a pure function over the status dicts the features already produce, so it is cheap
+and easy to test; `gather()` fetches those dicts from a running Master and never raises.
+"""
+
+from __future__ import annotations
+
+import logging
+import shlex
+import time
+from typing import Any, Callable
+
+LOG = logging.getLogger("phonecluster.attention")
+
+_RANK = {"bad": 0, "warn": 1}
+
+
+def _item(id_: str, severity: str, title: str, detail: str = "", *, command: str = "", tab: str = "") -> dict[str, Any]:
+    return {"id": id_, "severity": severity, "title": title, "detail": detail, "command": command, "tab": tab}
+
+
+def _ago(ts: Any, now: float) -> str:
+    try:
+        sec = max(0, int(now - float(ts)))
+    except (TypeError, ValueError):
+        return ""
+    if sec < 3600:
+        return f"{max(1, sec // 60)} min"
+    if sec < 86400 * 2:
+        return f"{sec // 3600} h"
+    return f"{sec // 86400} days"
+
+
+def collect(*, login_required: bool, backups: dict[str, Any] | None = None, failover: dict[str, Any] | None = None,
+            radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
+            nodes: list[dict[str, Any]] | None = None, now: float | None = None) -> list[dict[str, Any]]:
+    """Problems worth the owner's time, worst first. Inputs that are None were not available."""
+    t = time.time() if now is None else float(now)
+    items: list[dict[str, Any]] = []
+    remote = remote or {}
+    remote_on = bool(remote.get("wireguard") or remote.get("tailscale"))
+
+    if not login_required:
+        items.append(_item(
+            "login-off", "bad" if remote_on else "warn", "Dashboard login is off",
+            "Remote access is set up, so anyone who reaches the dashboard can control the cluster."
+            if remote_on else "Anyone on your network can use this dashboard and change the cluster.",
+            command="pc dashboard-login on", tab="settings"))
+
+    for n in nodes or []:
+        nid = str(n.get("id") or n.get("node_id") or "?")
+        if n.get("online") is False:
+            since = n.get("offline_since")
+            items.append(_item(f"node-offline:{nid}", "bad", f"Phone {nid} is offline",
+                               (f"Not answering for {_ago(since, t)}. " if since else "")
+                               + "Check it is powered and on Wi-Fi; apps on it are not running.",
+                               command="pc doctor", tab="overview"))
+        elif n.get("overheated") or (n.get("health") or {}).get("overheated"):
+            items.append(_item(f"node-hot:{nid}", "warn", f"Phone {nid} is too hot",
+                               "New work is held back until it cools down.", tab="overview"))
+
+    fo = failover or {}
+    if fo.get("policy_error"):
+        items.append(_item("failover-config", "bad", "Failover settings have a problem", str(fo["policy_error"]),
+                           tab="apps"))
+    for p in fo.get("pending") or []:
+        app = str(p.get("app") or "?")
+        target = str(p.get("suggested_node") or "")
+        cmd = f"pc failover restore {shlex.quote(app)}" + (f" --to {shlex.quote(target)}" if target else " --to <phone>")
+        detail = f"Its phone ({p.get('from_node') or '?'}) went offline"
+        if p.get("since"):
+            detail += f" {_ago(p['since'], t)} ago"
+        detail += ". Restore it on another phone from its last backup" if p.get("backup_snapshot_id") else \
+            ". There is no backup to restore it from"
+        items.append(_item(f"failover:{app}", "bad", f"{app} is down and waiting for a restore", detail + ".",
+                           command=cmd, tab="apps"))
+
+    bk = backups or {}
+    if bk.get("policy_error"):
+        items.append(_item("backup-config", "bad", "Backup settings have a problem", str(bk["policy_error"]), tab="apps"))
+    for row in bk.get("apps") or []:
+        app = str(row.get("app") or "?")
+        health = row.get("health")
+        if not row.get("deployed") or health in (None, "ok", "off", "pending", "unverified"):
+            continue
+        err = str(row.get("last_verify_error") or row.get("last_error") or "")
+        if health == "failing":
+            title = f"Backups of {app} are failing" if row.get("last_verify_ok") is not False \
+                else f"The last backup of {app} failed its check"
+            items.append(_item(f"backup:{app}", "bad", title, err[:200], command=f"pc backup run {shlex.quote(app)}",
+                               tab="apps"))
+        elif health == "stale":
+            last = row.get("last_success_at")
+            items.append(_item(f"backup:{app}", "warn", f"No recent backup of {app}",
+                               (f"Last good backup {_ago(last, t)} ago." if last else "It has never been backed up.")
+                               + (f" {err[:160]}" if err else ""),
+                               command=f"pc backup run {shlex.quote(app)}", tab="apps"))
+        elif health == "retrying":
+            items.append(_item(f"backup:{app}", "warn", f"Backup of {app} failed, retrying", err[:200], tab="apps"))
+
+    rv = radios or {}
+    bridges = rv.get("bridges") or []
+    svc = rv.get("service") or {}
+    if bridges and not svc.get("running"):
+        items.append(_item("radios-service", "warn", "Shared USB radios are not being served",
+                           "The serial bridge service is not running, so apps can't reach the sticks.",
+                           command="sudo pc serial-bridge service --apply", tab="apps"))
+    for b in bridges:
+        name = str(b.get("name") or "?")
+        st = b.get("status") or {}
+        plugged = bool(st.get("plugged")) if (svc.get("running") and st.get("state")) else bool(b.get("plugged_now"))
+        if not plugged:
+            items.append(_item(f"radio:{name}", "bad", f"USB radio {name} is unplugged",
+                               f"Plug {b.get('device') or 'the stick'} back into the Master's hub.", tab="apps"))
+        elif svc.get("running") and st.get("state") == "cannot open":
+            items.append(_item(f"radio:{name}", "bad", f"USB radio {name} can't be opened", str(st.get("error") or ""),
+                               tab="apps"))
+
+    wg = remote.get("wireguard")
+    if wg:
+        rs = remote.get("service") or {}
+        if not rs.get("running"):
+            items.append(_item("remote-service", "warn", "WireGuard remote access is not running",
+                               "Devices can't connect until the sync service runs on the Master.",
+                               command="sudo pc remote setup wireguard --apply", tab="network"))
+        elif not rs.get("interface_up"):
+            items.append(_item("remote-down", "bad", "The WireGuard tunnel is down",
+                               "Remote devices can't connect.",
+                               command=f"journalctl -u wg-quick@{wg.get('interface') or 'pcwg0'} -n 50", tab="network"))
+        if wg.get("endpoint_private"):
+            items.append(_item("remote-endpoint", "warn", "Remote devices dial a home-network address",
+                               f"{wg.get('endpoint')} only works at home. Use your public address or a dynamic-DNS name.",
+                               command="pc remote setup wireguard --endpoint <public address>", tab="network"))
+    ts = remote.get("tailscale")
+    if ts:
+        for hp in ts.get("funnel") or []:
+            items.append(_item(f"funnel:{hp}", "bad", "Tailscale Funnel makes the dashboard public",
+                               f"{hp} is reachable from the whole internet, not just your tailnet.",
+                               command="sudo tailscale funnel reset", tab="network"))
+        if ts.get("installed") and not ts.get("running"):
+            items.append(_item("tailscale-down", "warn", "Tailscale is not logged in on the Master",
+                               "Remote access over Tailscale doesn't work until it is.", command="sudo tailscale up",
+                               tab="network"))
+
+    items.sort(key=lambda i: (_RANK.get(i["severity"], 9), i["id"]))
+    return items
+
+
+def gather(controller: Any, *, login_required: bool | None = None, nodes: list[dict[str, Any]] | None = None,
+           radios_view: Callable[[Any], dict[str, Any]] | None = None,
+           remote_view: Callable[[Any], dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Collect from a running Master. A source that fails is left out instead of failing the list."""
+    cfg = controller.config
+
+    def safe(name: str, fn: Callable[[], Any]) -> Any:
+        try:
+            return fn()
+        except Exception:  # one broken source must not hide the others
+            LOG.debug("attention: %s unavailable", name, exc_info=True)
+            return None
+
+    if radios_view is None:
+        from .serial_bridge import dashboard_view as radios_view
+    if remote_view is None:
+        from .remote_access import dashboard_view as remote_view
+    backups = safe("backups", lambda: controller.app_backups.status()) if hasattr(controller, "app_backups") else None
+    failover = safe("failover", lambda: controller.failover.status(event_limit=1)) if hasattr(controller, "failover") else None
+    return collect(
+        login_required=bool(cfg.dashboard_require_auth) if login_required is None else login_required,
+        backups=backups, failover=failover,
+        radios=safe("radios", lambda: radios_view(cfg)),
+        remote=safe("remote", lambda: remote_view(cfg)),
+        nodes=nodes,
+    )
+
+
+def summary_line(items: list[dict[str, Any]]) -> str:
+    """'2 problems, 1 warning' style text for `pc top`; '' when nothing needs attention."""
+    bad = sum(1 for i in items if i["severity"] == "bad")
+    warn = len(items) - bad
+    parts = []
+    if bad:
+        parts.append(f"{bad} problem{'s' if bad != 1 else ''}")
+    if warn:
+        parts.append(f"{warn} warning{'s' if warn != 1 else ''}")
+    return ", ".join(parts)

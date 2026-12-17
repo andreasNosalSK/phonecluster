@@ -1165,6 +1165,13 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <main id="main-content">
     <section id="panel-overview" class="panel active" role="tabpanel" aria-labelledby="tab-overview">
+      <div class="card" id="attention-card" style="display:none; margin-bottom:14px;" aria-live="polite">
+        <div class="row" style="justify-content:space-between; margin:0 0 6px 0; gap:8px; flex-wrap:wrap;">
+          <h2 id="attention-title" style="margin:0;">Needs attention</h2>
+          <button class="small ghost" onclick="loadAttentionPanel(true)">Check again</button>
+        </div>
+        <div id="attention-list"></div>
+      </div>
       <div class="kpi-grid" aria-label="Unified one-computer telemetry">
         <div class="kpi-card">
           <div class="kpi-top"><span class="stat-label">Cluster CPU</span><span id="k-cores" class="pill neutral">-</span></div>
@@ -4051,6 +4058,7 @@ async function refreshLive(opts) {
     }
     document.body.classList.remove('locked');
     lastLive = live;
+    if (document.getElementById('panel-overview')?.classList.contains('active')) loadAttentionPanel(false);
     const d = live.summary;
     const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
     const hist = live.history || { cluster: [], nodes: {} };
@@ -7968,6 +7976,73 @@ async function restoreFromDashboard(p, target, now) {
 let _radioPollTimer = null;
 let _radioView = null;
 let _remotePollTimer = null;
+let _attentionLoadedAt = 0;
+let _attentionBusy = false;
+
+function renderAttentionPanel(items) {
+  const card = document.getElementById('attention-card');
+  const list = document.getElementById('attention-list');
+  const title = document.getElementById('attention-title');
+  if (!card || !list || !title) return;
+  list.replaceChildren();
+  card.style.display = '';
+  card.style.borderColor = items.some(i => i.severity === 'bad') ? 'var(--bad)' : (items.length ? 'var(--warn)' : '');
+  if (!items.length) {
+    title.textContent = 'All good';
+    list.appendChild(_usbhEl('div', 'hint', 'Nothing needs your attention: phones, backups, radios and remote access all look fine.'));
+    return;
+  }
+  const bad = items.filter(i => i.severity === 'bad').length;
+  title.textContent = 'Needs attention (' + items.length + ')';
+  items.forEach(it => {
+    const row = _usbhEl('div', 'row');
+    row.style.cssText = 'justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; margin:6px 0; padding:8px 10px; border-radius:10px; border:1px solid var(--border); border-left:4px solid ' + (it.severity === 'bad' ? 'var(--bad)' : 'var(--warn)') + ';';
+    const text = _usbhEl('div');
+    text.style.cssText = 'flex:1 1 260px; min-width:0;';
+    const head = _usbhEl('strong', '', it.title);
+    text.appendChild(head);
+    if (it.detail) {
+      const det = _usbhEl('div', 'hint', it.detail);
+      det.style.cssText = 'margin:2px 0 0 0; overflow-wrap:anywhere;';
+      text.appendChild(det);
+    }
+    row.appendChild(text);
+    const acts = _usbhEl('div', 'row');
+    acts.style.cssText = 'margin:0; gap:6px; flex-wrap:wrap;';
+    if (it.command) {
+      const cmd = _usbhEl('button', 'small', 'Copy fix');
+      cmd.title = it.command;
+      cmd.onclick = () => copyText(it.command, 'Copied: ' + it.command);
+      acts.appendChild(cmd);
+    }
+    if (it.tab && it.tab !== 'overview') {
+      const go = _usbhEl('button', 'small ghost', 'Open ' + (it.tab.charAt(0).toUpperCase() + it.tab.slice(1)));
+      go.onclick = () => selectTab(it.tab, { fromUser: true });
+      acts.appendChild(go);
+    }
+    if (acts.childNodes.length) row.appendChild(acts);
+    list.appendChild(row);
+  });
+  if (bad === 0) title.textContent = 'Worth a look (' + items.length + ')';
+}
+
+async function loadAttentionPanel(force) {
+  if (!getToken() || _attentionBusy) return;
+  if (!force && Date.now() - _attentionLoadedAt < 30000) return;
+  _attentionBusy = true;
+  try {
+    const r = await apiFetch('/api/attention', { timeoutMs: 10000 });
+    const d = await readJsonSafe(r);
+    if (r.ok && d && Array.isArray(d.items)) {
+      _attentionLoadedAt = Date.now();
+      renderAttentionPanel(d.items);
+    }
+  } catch (_e) {
+    /* keep the last list */
+  } finally {
+    _attentionBusy = false;
+  }
+}
 
 function _remoteSeen(d, now) {
   if (d.online) return 'Online' + (d.endpoint ? ' from ' + d.endpoint : '');
@@ -10942,6 +11017,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/reliability",
             "/api/serial-bridges",
             "/api/remote-access",
+            "/api/attention",
             "/api/standby",
             "/api/ingress/hostnames",
             "/api/ingress/dns-rewrites",
@@ -11094,6 +11170,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 view = dashboard_view(cfg_snap)
                 view["can_change"] = self.server.login_required()
                 self._send_json(HTTPStatus.OK, view)
+            elif path == "/api/attention":
+                from .attention import gather
+
+                live = self.server.latest_live or {}
+                nodes = [n for n in ((live.get("summary") or {}).get("nodes") or []) if n.get("role") != "master"]
+                items = gather(self.server.controller, login_required=self.server.login_required(), nodes=nodes)
+                self._send_json(HTTPStatus.OK, {"items": items, "checked_at": int(time.time())})
             elif path == "/api/remote-access":
                 from .remote_access import dashboard_view as remote_view
 

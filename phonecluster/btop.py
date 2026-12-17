@@ -439,6 +439,8 @@ class UIState:
     banner: list[str] = field(default_factory=list)
     prompt: str = ""
     prompt_text: str = ""
+    attention: str = ""  # "2 problems, 1 warning" from the Needs attention list; "" when all is well
+    attention_bad: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1180,6 +1182,22 @@ def radio_summary() -> str:
     return text
 
 
+ATTENTION_EVERY_SEC = 30.0
+
+
+def refresh_attention(ui: UIState, controller: Any, summary: dict[str, Any]) -> None:
+    """Count what the dashboard's Needs attention list shows (checked every 30 s, not every frame)."""
+    try:
+        from .attention import gather, summary_line
+
+        nodes = [n for n in (summary.get("nodes") or []) if n.get("role") != "master"]
+        items = gather(controller, nodes=nodes)
+    except Exception:  # pc top keeps running without the count
+        return
+    ui.attention = summary_line(items)
+    ui.attention_bad = any(i["severity"] == "bad" for i in items)
+
+
 def draw_bottom_line(cv: Canvas, ui: UIState) -> None:
     """Prompt, or key hints drawn into the bottom border like btop's border labels."""
     y = cv.h - 1
@@ -1191,13 +1209,21 @@ def draw_bottom_line(cv: Canvas, ui: UIState) -> None:
     hint = "? help  Tab phone  q quit"
     if cv.w > len(hint) + 12:
         cv.label(y, cv.w - len(hint) - 4, hint, "dim")
-    radios = radio_summary()
     room = cv.w - len(hint) - 12
+    x = 2
+    if ui.attention and room > 16:
+        text = f"⚠ {ui.attention}: dashboard → Overview"
+        if len(text) > room:
+            text = f"⚠ {ui.attention}"[:room]
+        cv.label(y, x, text, "bad" if ui.attention_bad else "warn")
+        x += len(text) + 4
+        room -= len(text) + 4
+    radios = radio_summary()
     if radios and room > 16:
         if len(radios) > room:
             radios = radios[: room - 1] + "…"
         tone = "warn" if ("unplugged" in radios or "not served" in radios) else "dim"
-        cv.label(y, 2, radios, tone)
+        cv.label(y, x, radios, tone)
 
 
 # ---------------------------------------------------------------------------
@@ -1498,10 +1524,17 @@ def run_btop(controller: Any, refresh_sec: float = 2.0) -> int:
     model = TopModel()
     ui = UIState(interval=max(MIN_INTERVAL, min(MAX_INTERVAL, float(refresh_sec))))
 
+    checked = {"at": 0.0}
+
     def fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         if callable(getattr(controller, "cluster_summary_and_jobs", None)):
-            return controller.cluster_summary_and_jobs()
-        return controller.cluster_summary(), controller.get_all_jobs()
+            summary, jobs = controller.cluster_summary_and_jobs()
+        else:
+            summary, jobs = controller.cluster_summary(), controller.get_all_jobs()
+        if time.monotonic() - checked["at"] >= ATTENTION_EVERY_SEC:
+            checked["at"] = time.monotonic()
+            refresh_attention(ui, controller, summary)
+        return summary, jobs
 
     poller = Poller(fetch, model, ui)
     poller.start()
