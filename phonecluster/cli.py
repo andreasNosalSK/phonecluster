@@ -261,6 +261,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         chroot_path=node.chroot_path,
         load_persisted_supervisor=True,
         ups_guard=dict(cfg.ups_guard) if isinstance(getattr(cfg, "ups_guard", None), dict) else None,
+        no_battery=bool(node.no_battery),
     )
     require_tls = bool(cfg.network.require_worker_tls)
     try:
@@ -5715,12 +5716,39 @@ def _cmd_alerts(args: argparse.Namespace) -> int:
 
 @_needs("ingress", "master")
 def _cmd_node(args: argparse.Namespace) -> int:
-    from .battery_guard import cordon_node, drain_node, uncordon_node
+    from .battery_guard import cordon_node, drain_node, set_no_battery, uncordon_node
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
     ctrl = MasterController(cfg)
     action = getattr(args, "node_action", None) or ""
+
+    if action == "no-battery":
+        if args.state is None:
+            try:
+                node = cfg.get_node(args.node_id)
+            except KeyError as exc:
+                print(f"Error: {exc.args[0]}", file=sys.stderr)
+                return 2
+            print(f"{node.id}: {'runs without a battery' if node.no_battery else 'has a battery'}")
+            return 0
+        try:
+            res = set_no_battery(ctrl, args.node_id, args.state == "on",
+                                 save_config_fn=lambda: save_config(ctrl.config, cfg_path))
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc.args[0] if exc.args else exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0
+        if res["no_battery"]:
+            print(f"{res['node_id']} runs without a battery: battery checks and charge limiting skip it, "
+                  "and its power is never switched off.")
+        else:
+            print(f"{res['node_id']} has a battery again: swell-risk checks and charge limiting apply.")
+        if not (res.get("pushed") or {}).get("ok", False) and res.get("pushed") is not None:
+            print("The phone didn't get the change yet (offline?); it gets it with the next pc push-config or pc sync.")
+        return 0
 
     if action == "cordon":
         try:
@@ -6515,7 +6543,11 @@ def _cmd_charge_loop(args: argparse.Namespace) -> int:
         if not node_id:
             print("Error: --node is required for on/off.", file=sys.stderr)
             return 2
-        res = ctrl.charge_loop.set_manual_power(node_id, action == "on")
+        try:
+            res = ctrl.charge_loop.set_manual_power(node_id, action == "on")
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc.args[0] if exc.args else exc}", file=sys.stderr)
+            return 2
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
         else:
@@ -8013,6 +8045,11 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     # node (Cordon, Uncordon & App Drain for 24/7 maintenance & battery swell-risk protection)
     p_nd = sub.add_parser("node", help="Cordon, uncordon, or gracefully drain managed apps off a cluster node")
     nd_sub = p_nd.add_subparsers(dest="node_action")
+    p_nd_nb = nd_sub.add_parser("no-battery", help="Mark a phone as running without a battery (regulator / dummy battery)")
+    p_nd_nb.add_argument("node_id", help="Node ID from cluster.json")
+    p_nd_nb.add_argument("state", nargs="?", choices=["on", "off"], default=None,
+                         help="on: battery removed; off: has a battery (default: show)")
+    p_nd_nb.add_argument("--json", action="store_true", help="Output raw JSON")
     p_nd_cor = nd_sub.add_parser("cordon", help="Mark node unschedulable (skipped by job scheduler & app smart placement)")
     p_nd_cor.add_argument("node_id", help="Node ID from cluster.json")
     p_nd_cor.add_argument("--reason", default="", help="Optional maintenance or safety reason")

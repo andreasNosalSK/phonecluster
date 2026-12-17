@@ -63,6 +63,14 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         elif n.get("overheated") or (n.get("health") or {}).get("overheated"):
             items.append(_item(f"node-hot:{nid}", "warn", f"Phone {nid} is too hot",
                                "New work is held back until it cools down.", tab="overview"))
+        bg = n.get("battery_guard") or {}
+        if n.get("online") is not False and not n.get("no_battery") and bg.get("risk_level") in ("warning", "critical"):
+            msgs = [str(f.get("message") or "") for f in bg.get("findings") or [] if f.get("message")]
+            items.append(_item(f"battery:{nid}", "bad" if bg["risk_level"] == "critical" else "warn",
+                               f"Battery risk on {nid}",
+                               ("; ".join(msgs)[:240] + ". " if msgs else "")
+                               + "Unplug it from the charger and check the battery for swelling.",
+                               tab="overview"))
 
     fo = failover or {}
     if fo.get("policy_error"):

@@ -4133,7 +4133,7 @@ async function refreshLive(opts) {
     }
     document.body.classList.remove('locked');
     lastLive = live;
-    if (_phonePageId && !document.getElementById('phone-modal')?.hidden) renderPhonePage();
+    if (_phonePageId && !_phoneBusy && !document.getElementById('phone-modal')?.hidden) renderPhonePage();
     if (document.getElementById('panel-overview')?.classList.contains('active')) { loadAttentionPanel(false); loadSetupChecklist(false); }
     const d = live.summary;
     const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
@@ -8114,7 +8114,12 @@ function renderSetupChecklist(steps) {
     if (!st.done) {
       const acts = _usbhEl('div', 'row');
       acts.style.cssText = 'margin:6px 0 0 0; gap:6px; flex-wrap:wrap;';
-      if (st.action === 'notify-phone') {
+      if (st.action && st.action.startsWith('open-phone:')) {
+        const pid = st.action.slice('open-phone:'.length);
+        const b = _usbhEl('button', 'small' + (isNext ? ' primary' : ''), st.action_label || 'Open phone');
+        b.onclick = () => openPhonePage(pid);
+        acts.appendChild(b);
+      } else if (st.action === 'notify-phone') {
         const b = _usbhEl('button', 'small' + (isNext ? ' primary' : ''), st.action_label || 'Set up');
         b.onclick = () => { selectTab('settings', { fromUser: true }); setTimeout(() => document.getElementById('notify-card')?.scrollIntoView(), 50); };
         acts.appendChild(b);
@@ -8132,7 +8137,7 @@ function renderSetupChecklist(steps) {
         const b = _usbhEl('button', 'small' + (isNext ? ' primary' : ''), _deferredInstall ? 'Install the app' : 'How to install');
         b.onclick = () => installDashboardApp();
         acts.appendChild(b);
-      } else if (st.tab && st.tab !== 'overview' && st.action !== 'notify-phone') {
+      } else if (st.tab && st.tab !== 'overview' && st.action !== 'notify-phone' && !String(st.action || '').startsWith('open-phone:')) {
         const go = _usbhEl('button', 'small' + (isNext && !st.action ? ' primary' : ' ghost'), 'Go to ' + _tabLabel(st.tab));
         go.onclick = () => selectTab(st.tab, { fromUser: true });
         acts.appendChild(go);
@@ -8205,7 +8210,7 @@ function renderAttentionPanel(items) {
       cmd.onclick = () => copyText(it.command, 'Copied: ' + it.command);
       acts.appendChild(cmd);
     }
-    const nodeMatch = /^node-(?:offline|hot):(.+)$/.exec(it.id || '');
+    const nodeMatch = /^(?:node-offline|node-hot|battery):(.+)$/.exec(it.id || '');
     if (nodeMatch) {
       const pg = _usbhEl('button', 'small ghost', 'Open phone');
       pg.onclick = () => openPhonePage(nodeMatch[1]);
@@ -10343,6 +10348,7 @@ function closeSearch(restoreFocus) {
 let _phonePageId = '';
 let _phoneReturnFocus = null;
 let _phoneAppsLoaded = false;
+let _phoneBusy = false;  // a change is being saved: don't rebuild the page under the user's hands
 
 function openPhonePage(nodeId) {
   const modal = document.getElementById('phone-modal');
@@ -10398,6 +10404,68 @@ function _phoneChart(title, values, color, max, unit) {
   return wrap;
 }
 
+function _phonePowerSection(n) {
+  const h = n.health || {};
+  const wrap = _usbhEl('div');
+  wrap.appendChild(_usbhEl('h3', '', 'Battery and power'));
+  const bg = n.battery_guard || {};
+  if (!n.no_battery) {
+    const facts = [];
+    if (h.battery_health) facts.push('health ' + String(h.battery_health).toLowerCase());
+    if (h.battery_status) facts.push(String(h.battery_status).toLowerCase().replace(/_/g, ' '));
+    if (h.battery_voltage_mv || h.voltage_mv) facts.push((h.battery_voltage_mv || h.voltage_mv) + ' mV');
+    if (facts.length) wrap.appendChild(_usbhEl('div', 'hint', 'Battery: ' + facts.join(' · ')));
+    if (bg.risk_level === 'warning' || bg.risk_level === 'critical') {
+      (bg.findings || []).forEach(f => {
+        const pill = _usbhPill(f.severity === 'critical' ? 'bad' : 'warn', f.message || f.code || 'Battery risk');
+        pill.style.whiteSpace = 'normal';
+        wrap.appendChild(pill);
+      });
+    } else if (n.online) {
+      wrap.appendChild(_usbhEl('div', 'hint', 'No swell-risk signs. Keep it between 45 and 60% (pc charge-loop) if it stays on a charger.'));
+    }
+  } else {
+    wrap.appendChild(_usbhEl('div', 'hint', 'Runs without a battery. Battery checks and charge limiting skip this phone, and its power is never switched off by the cluster.'));
+  }
+  const row = _usbhEl('label');
+  row.style.cssText = 'display:flex; flex-wrap:nowrap; gap:10px; align-items:flex-start; margin:10px 0 0 0; cursor:pointer;';
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.checked = Boolean(n.no_battery);
+  box.style.cssText = 'margin-top:3px; width:18px; height:18px; flex:0 0 auto;';
+  const txt = _usbhEl('span');
+  txt.style.cssText = 'flex:1 1 auto; min-width:0;';
+  txt.appendChild(_usbhEl('strong', '', 'Runs without a battery'));
+  txt.appendChild(_usbhEl('div', 'hint', 'The battery is removed and the phone is powered by a regulator or dummy battery.'));
+  row.appendChild(box);
+  row.appendChild(txt);
+  box.onchange = async () => {
+    const want = box.checked;
+    const msg = want
+      ? 'Mark ' + n.id + ' as running without a battery? Battery alerts and charge limiting stop for it, and the cluster will never switch its power off.'
+      : 'Mark ' + n.id + ' as having a battery again? Swell-risk checks and charge limiting apply again.';
+    _phoneBusy = true;
+    let res = null;
+    try {
+      if (!confirm(msg)) { box.checked = !want; return; }
+      box.disabled = true;
+      res = await authPost('/api/nodes/no-battery', { node_id: n.id, no_battery: want });
+      box.disabled = false;
+    } finally {
+      _phoneBusy = false;
+    }
+    if (!res || res.error) { box.checked = !want; showToast((res && res.error) || 'Could not save', 'bad'); return; }
+    n.no_battery = want;
+    const pushed = res.pushed || {};
+    showToast(want ? n.id + ' runs without a battery' + (pushed.ok ? '' : ' (the phone learns it when it is back online)')
+                   : n.id + ' has a battery again', 'ok');
+    refreshLive({ fresh: true });
+    if (typeof loadSetupChecklist === 'function') loadSetupChecklist(true);
+  };
+  wrap.appendChild(row);
+  return wrap;
+}
+
 function renderPhonePage() {
   const title = document.getElementById('phone-title');
   const body = document.getElementById('phone-body');
@@ -10450,7 +10518,9 @@ function renderPhonePage() {
     const resume = Number(n.effective_thermal?.resume_temp_c) || 40;
     stats.appendChild(_phoneStat('Temperature', Number.isFinite(t) && h.temp_c != null ? t.toFixed(1) + '°C' : '–',
       'pauses work at ' + block + '°C', !Number.isFinite(t) ? '' : (t >= block ? 'bad' : (t >= resume ? 'warn' : 'ok'))));
-    if (h.has_battery !== false && h.battery_pct != null) {
+    if (n.no_battery || h.no_battery) {
+      stats.appendChild(_phoneStat('Power', 'Direct', 'no battery: nothing to swell', 'ok'));
+    } else if (h.has_battery !== false && h.battery_pct != null) {
       const b = Number(h.battery_pct);
       stats.appendChild(_phoneStat('Battery', b + '%', h.charging ? 'charging' : (h.battery_status || ''), b <= 15 ? 'bad' : ''));
     }
@@ -10466,8 +10536,10 @@ function renderPhonePage() {
     body.appendChild(_usbhEl('h3', '', 'History' + (span > 0 ? ' (last ' + span + ' min)' : '')));
     body.appendChild(_phoneChart('CPU', hist.map(p => p.online ? p.cpu_pct : null), cssVar('--c-cpu', '#5ec8ff'), 100, '%'));
     body.appendChild(_phoneChart('Temperature', hist.map(p => p.temp_c), cssVar('--c-temp', '#ff9b54'), Math.max(55, ...hist.map(p => Number(p.temp_c) || 0)), '°C'));
-    if (hist.some(p => p.battery_pct != null)) body.appendChild(_phoneChart('Battery', hist.map(p => p.battery_pct), cssVar('--ok', '#50e08f'), 100, '%'));
+    if (!n.no_battery && hist.some(p => p.battery_pct != null)) body.appendChild(_phoneChart('Battery', hist.map(p => p.battery_pct), cssVar('--ok', '#50e08f'), 100, '%'));
   }
+
+  if (n.role !== 'master' || n.no_battery || (n.health || {}).has_battery !== false) body.appendChild(_phonePowerSection(n));
 
   const apps = (deployedServicesCache || []).filter(sv => String(sv.node_id) === String(n.id));
   body.appendChild(_usbhEl('h3', '', 'Apps on this phone'));
@@ -12440,6 +12512,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/setup/backups-on",
             "/api/notify-phone/setup",
             "/api/notify-phone/test",
+            "/api/nodes/no-battery",
             "/api/ingress/hostname/register",
             "/api/ingress/hostname/remove",
         }
@@ -15001,6 +15074,32 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})
             except (ValueError, TypeError, OSError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        elif path == "/api/nodes/no-battery":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from .battery_guard import set_no_battery
+
+            raw_nid = str(body.get("node_id") or "").strip()
+            want = body.get("no_battery")
+            if not raw_nid or not isinstance(want, bool):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "node_id and no_battery (true/false) are required"})
+                return
+
+            def _save_nb() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            try:
+                res = set_no_battery(ctrl, raw_nid, want, save_config_fn=_save_nb)
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})
+                return
+            except (ValueError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK, res)
 
         elif path in {"/api/notify-phone/setup", "/api/notify-phone/test"}:
             if not self._require_strict_dashboard_auth_lock():

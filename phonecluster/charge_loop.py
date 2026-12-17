@@ -739,6 +739,19 @@ class ChargeLoopController:
         """Manually switch charging ON or OFF for `node_id` (bypasses hysteresis cooldown)."""
         clean_id = validate_node_id(node_id)
         ts = float(self._now_fn() if now is None else now)
+        if not on:
+            target = node
+            if target is None and self.controller is not None:
+                try:
+                    with self.controller.config_lock:
+                        target = self.controller.config.get_node(clean_id)
+                except (KeyError, AttributeError):
+                    target = None
+            if getattr(target, "no_battery", False):
+                raise ValueError(
+                    f"{clean_id} runs without a battery: switching its power off would switch the phone off. "
+                    "Turn off 'Runs without a battery' first if a battery is back in."
+                )
         return self._execute_power_change(
             clean_id,
             bool(on),
@@ -766,6 +779,9 @@ class ChargeLoopController:
             nid = str(getattr(node, "id", "") or "").strip()
             if not nid:
                 continue
+            health = getattr(snap, "health", None) or {}
+            if getattr(node, "no_battery", False) or health.get("has_battery") is False or health.get("no_battery"):
+                continue  # no battery: its power must never be switched off
 
             has_plug = nid in cfg.node_plugs
             has_uhub_serial = cfg.backend == "uhubctl_socket" and bool(node_usb_serial(node))

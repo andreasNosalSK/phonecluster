@@ -409,6 +409,9 @@ class NodeConfig:
     # Maintenance / battery-guard scheduling cordon (skips new jobs & app placements while keeping existing workloads alive).
     cordoned: bool = False
     cordon_reason: str = ""
+    # The phone runs without a battery (removed; powered by a regulator or dummy battery). Battery checks,
+    # swell-risk alerts and charge limiting skip it: nothing can swell, and cutting its power switches it off.
+    no_battery: bool = False
 
     def effective_thermal_policy(self, safety: "SafetyConfig") -> dict[str, float]:
         """Return effective `{block_temp_c, resume_temp_c, pause_running_at_c}` merging per-node override."""
@@ -617,6 +620,9 @@ class NodeConfig:
         if raw_cr is not None and not isinstance(raw_cr, str):
             raise ValueError(f"cordon_reason for node '{node_id}' must be a string")
         cordon_reason = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(raw_cr or "")).strip()[:200]
+        no_battery = data.get("no_battery", False)
+        if not isinstance(no_battery, bool):
+            raise ValueError(f"no_battery for node '{node_id}' must be true or false")
         return cls(
             id=node_id,
             host=host,
@@ -647,6 +653,7 @@ class NodeConfig:
             usb_iface=usb_iface,
             cordoned=cordoned,
             cordon_reason=cordon_reason,
+            no_battery=no_battery,
         )
 
 

@@ -173,6 +173,7 @@ class WorkerState:
     reload_handler: Callable[[], dict[str, Any] | None] | None = None
     usb_reconcile_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     ups_guard: dict[str, Any] | None = None
+    no_battery: bool = False  # battery removed; powered directly (NodeConfig.no_battery)
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -467,6 +468,10 @@ class WorkerState:
             health["telemetry_stale"] = age > HEALTH_SAMPLE_MAX_AGE_SEC
         else:
             health = self._collect_health()
+        if self.no_battery:
+            # A regulator or dummy battery still shows up as a battery; report what is really there.
+            health["has_battery"] = False
+            health["no_battery"] = True
         health.setdefault("node_id", self.node_id)
         health.setdefault("role", self.role)
         health.setdefault("timestamp", int(now))
@@ -719,6 +724,12 @@ class WorkerState:
             except (ValueError, TypeError, OverflowError) as exc:
                 return HTTPStatus.BAD_REQUEST, {"error": f"invalid safety config: {exc}"}
 
+        new_no_battery: bool | None = None
+        if "no_battery" in payload:
+            if not isinstance(payload["no_battery"], bool):
+                return HTTPStatus.BAD_REQUEST, {"error": "invalid no_battery: must be true or false"}
+            new_no_battery = payload["no_battery"]
+
         new_max_conc: int | None = None
         if "max_concurrency" in payload:
             raw_mc = payload["max_concurrency"]
@@ -799,6 +810,8 @@ class WorkerState:
                 self._health_sample = None
             if new_max_conc is not None:
                 self.max_concurrency = new_max_conc
+            if new_no_battery is not None:
+                self.no_battery = new_no_battery
             if new_allowed_ips is not None and compiled_clients is not None:
                 self.allowed_client_ips = new_allowed_ips
                 self._allowed_exact_ips, self._allowed_networks = compiled_clients
@@ -854,6 +867,8 @@ class WorkerState:
                     disk_cfg.safety = new_safety
                 if new_max_conc is not None:
                     disk_node.max_concurrency = new_max_conc
+                if new_no_battery is not None:
+                    disk_node.no_battery = new_no_battery
                 if new_net_cfg is not None:
                     disk_cfg.network.enforce_worker_source_ip = new_net_cfg.enforce_worker_source_ip
                     disk_cfg.network.require_signed_requests = new_net_cfg.require_signed_requests
@@ -890,6 +905,7 @@ class WorkerState:
             "updated": True,
             "node_id": self.node_id,
             "max_concurrency": self.max_concurrency,
+            "no_battery": bool(self.no_battery),
             "max_temp_c": self.safety.max_temp_c,
             "resume_temp_c": self.safety.resume_temp_c,
             "source_ip_allowlist_active": bool(self.allowed_client_ips),
@@ -1720,7 +1736,7 @@ class BatteryGuardLoop(threading.Thread):
             )
             self.state._merge_safety_telemetry(health)
         safety = self.state.safety
-        has_battery = health.get("has_battery", True) is not False
+        has_battery = health.get("has_battery", True) is not False and not self.state.no_battery
         pct = health.get("battery_pct")
         status = str(health.get("battery_status", "UNKNOWN")).strip().upper().replace(" ", "_")
         bat_health = str(health.get("battery_health", "UNKNOWN")).strip().upper().replace(" ", "_")

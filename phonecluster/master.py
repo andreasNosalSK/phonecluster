@@ -532,6 +532,10 @@ class MasterController:
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
                     self._record_worker_capabilities(node.id, ctl_host, ctl_port, data)
+                    if node.no_battery and isinstance(data, dict):
+                        # Also for workers that haven't been told yet: a dummy battery is not a battery.
+                        data["has_battery"] = False
+                        data["no_battery"] = True
                     return NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=data)
             except urllib.error.HTTPError as exc:
                 err_body = _read_http_error_body(exc, 4096)[:200]
@@ -2172,6 +2176,7 @@ class MasterController:
                     "quarantined": is_q,
                     "cordoned": is_c,
                     "cordon_reason": getattr(snap.node, "cordon_reason", "") or "",
+                    "no_battery": bool(getattr(snap.node, "no_battery", False)),
                     "ready_for_jobs": snap.ready_for_jobs and not is_q and not is_c,
                     "latency_ms": snap.latency_ms,
                     "error": snap.error,
@@ -2950,6 +2955,7 @@ class MasterController:
         payload = {
             "target_node_id": node.id,
             "max_concurrency": node.max_concurrency,
+            "no_battery": bool(node.no_battery),
             "safety": safety_dict,
             "network": {
                 "enforce_worker_source_ip": enforce_ip,
