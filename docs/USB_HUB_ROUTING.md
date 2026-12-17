@@ -307,6 +307,13 @@ Master's LAN IP on Wi-Fi):
 | Z-Wave JS UI | Serial port `tcp://<master-ip>:6639` (add the stick as a second bridge with `--port 6639`) |
 | LoRa / Meshtastic serial modules | Any app that takes a TCP serial port; add the module with its baud rate, e.g. `--baud 9600` |
 
+**Seeing it:** the dashboard's **Apps** tab has a **USB radios on the Master** card. It shows each shared stick, whether it
+is plugged in, which phone's app is using it, the traffic, and refused connections. It has copy-ready settings for Home
+Assistant and Zigbee2MQTT, **Share** buttons for sticks that are not shared yet, and **Stop sharing** (sharing and
+stopping need dashboard login: `pc dashboard-login on`). The Zigbee2MQTT and Home Assistant deploy forms offer the
+shared stick, `pc serial-bridge list` shows the same live status, and `pc top` shows a one-line summary at the bottom.
+Bridges added or removed (dashboard or CLI) start or stop within a few seconds; the service never needs a restart.
+
 How the bridge behaves:
 - **One owner per radio.** Only one app can talk to a radio at a time. A new connection replaces the
   previous one, so a restarted Zigbee2MQTT or Home Assistant is never locked out by its own stale connection.

@@ -277,6 +277,83 @@ def save_bridges(bridges: list[BridgeConfig], path: Path | None = None) -> Path:
     return target
 
 
+# --------------------------------------------------------------------------- live status
+
+
+def default_status_file() -> Path:
+    return Path.home() / ".phonecluster" / "serial_bridges.status.json"
+
+
+class StatusBoard:
+    """What the running bridges are doing, for the dashboard and `pc serial-bridge list`.
+
+    Written atomically, and only when something changes (plugged in or out, a client connects,
+    disconnects or is refused); byte counters at most once a minute, so the SD card is spared.
+    """
+
+    def __init__(self, path: Path | None = None, *, clock: Callable[[], float] = time.time,
+                 bytes_interval: float = 60.0) -> None:
+        self.path = path or default_status_file()
+        self._clock = clock
+        self._bytes_interval = bytes_interval
+        self._lock = threading.Lock()
+        self._bridges: dict[str, dict[str, Any]] = {}
+        self._started = clock()
+        self._last_write = 0.0
+        self.writes = 0
+
+    def set(self, name: str, **fields: Any) -> None:
+        with self._lock:
+            cur = self._bridges.setdefault(name, {})
+            counters = {k: v for k, v in fields.items() if k.startswith("bytes_")}
+            other = {k: v for k, v in fields.items() if not k.startswith("bytes_")}
+            changed = any(cur.get(k) != v for k, v in other.items())
+            counters_changed = any(cur.get(k) != v for k, v in counters.items())
+            cur.update(fields)
+            due = counters_changed and self._clock() - self._last_write >= self._bytes_interval
+            if changed or due:
+                self._write_locked()
+
+    def forget(self, name: str) -> None:
+        with self._lock:
+            if self._bridges.pop(name, None) is not None:
+                self._write_locked()
+
+    def _write_locked(self) -> None:
+        now = self._clock()
+        data = {"pid": os.getpid(), "started_at": self._started, "updated_at": now, "bridges": self._bridges}
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".serial_status.", suffix=".tmp", dir=str(self.path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, self.path)
+            self._last_write = now
+            self.writes += 1
+        except OSError as exc:
+            LOG.warning("Could not save serial bridge status: %s", exc)
+
+
+def _pid_alive(pid: Any) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def read_status(path: Path | None = None) -> dict[str, Any]:
+    """The last saved status, with `running` telling whether the bridge process is still alive."""
+    try:
+        data = json.loads((path or default_status_file()).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"running": False, "bridges": {}}
+    if not isinstance(data, dict):
+        return {"running": False, "bridges": {}}
+    bridges = data.get("bridges") if isinstance(data.get("bridges"), dict) else {}
+    return {**data, "bridges": bridges, "running": _pid_alive(data.get("pid"))}
+
+
 # --------------------------------------------------------------------------- the relay
 
 
@@ -291,8 +368,10 @@ class SerialBridge:
         dev_root: Path = DEV_ROOT,
         opener: Callable[[str, int], int] | None = None,
         reopen_interval: float = 2.0,
+        status: StatusBoard | None = None,
     ) -> None:
         self.cfg = cfg
+        self.status = status
         self.allowed = allowed
         self.dev_root = dev_root
         self._opener = opener or (lambda path, baud: open_serial(path, baud, rtscts=cfg.rtscts))
@@ -300,6 +379,10 @@ class SerialBridge:
         self.ready = threading.Event()
         self.port = cfg.port  # the bound port (useful when cfg.port is 0 in tests)
         self.stats = {"clients": 0, "refused": 0, "to_serial": 0, "to_client": 0, "reopens": 0}
+
+    def _status(self, **fields: Any) -> None:
+        if self.status is not None:
+            self.status.set(self.cfg.name, **fields)
 
     def _listen(self) -> socket.socket:
         family = socket.AF_INET6 if ":" in self.cfg.bind else socket.AF_INET
@@ -321,12 +404,16 @@ class SerialBridge:
         to_client = bytearray()
         next_open = 0.0
         missing_logged = False
+        last_refused: tuple[str, float] = ("", 0.0)
         self.ready.set()
+        self._status(device=self.cfg.device, port=self.port, plugged=False, tty="", client="", client_since=0.0,
+                     state="starting")
 
         def drop_client(reason: str) -> None:
             nonlocal client
             if client is not None:
                 LOG.info("[%s] client disconnected (%s)", self.cfg.name, reason)
+                self._status(client="", client_since=0.0, last_disconnect=reason, last_disconnect_at=time.time())
                 try:
                     sel.unregister(client)
                 except (KeyError, ValueError):
@@ -364,6 +451,7 @@ class SerialBridge:
                         if not missing_logged:
                             LOG.warning("[%s] %s is not plugged in; waiting for it", self.cfg.name, self.cfg.device)
                             missing_logged = True
+                            self._status(plugged=False, tty="", state="waiting for the adapter", missing_since=time.time())
                     else:
                         try:
                             serial_fd = self._opener(path, self.cfg.baud)
@@ -371,9 +459,11 @@ class SerialBridge:
                             self.stats["reopens"] += 1
                             missing_logged = False
                             LOG.info("[%s] opened %s (%s) at %d baud", self.cfg.name, self.cfg.device, path, self.cfg.baud)
+                            self._status(plugged=True, tty=path, state="ready", opened_at=time.time(), error="")
                         except OSError as exc:
                             LOG.warning("[%s] cannot open %s: %s", self.cfg.name, path, exc)
                             serial_fd = None
+                            self._status(plugged=True, tty=path, state="cannot open", error=str(exc.strerror or exc))
                     if serial_fd is None:
                         next_open = now + self.reopen_interval
                 timeout = 0.5 if serial_fd is not None else max(0.05, min(0.5, next_open - time.monotonic()))
@@ -388,6 +478,11 @@ class SerialBridge:
                             self.stats["refused"] += 1
                             LOG.warning("[%s] refused a connection from %s (not allowed)", self.cfg.name, addr[0])
                             conn.close()
+                            # Saved once per address per minute, so a scanner cannot wear the SD card.
+                            if last_refused[0] != addr[0] or time.monotonic() - last_refused[1] >= 60.0:
+                                last_refused = (str(addr[0]), time.monotonic())
+                                self._status(last_refused=str(addr[0]), last_refused_at=time.time(),
+                                             refused=self.stats["refused"])
                             continue
                         if serial_fd is None:
                             self.stats["refused"] += 1
@@ -403,6 +498,7 @@ class SerialBridge:
                         sel.register(client, selectors.EVENT_READ, "client")
                         self.stats["clients"] += 1
                         LOG.info("[%s] client connected from %s", self.cfg.name, addr[0])
+                        self._status(client=str(addr[0]), client_since=time.time(), clients=self.stats["clients"])
                     elif tag == "serial" and serial_fd is not None:
                         if mask & selectors.EVENT_READ:
                             try:
@@ -457,6 +553,8 @@ class SerialBridge:
                 if len(to_serial) > 1 << 20:
                     drop_client("sending faster than the serial device accepts")
                 update_interest()
+                if client is not None:
+                    self._status(bytes_to_serial=self.stats["to_serial"], bytes_to_client=self.stats["to_client"])
         finally:
             drop_client("bridge stopping")
             if serial_fd is not None:
@@ -468,18 +566,119 @@ class SerialBridge:
             sel.unregister(srv)
             srv.close()
             sel.close()
+            self._status(state="stopped", plugged=False, client="",
+                         bytes_to_serial=self.stats["to_serial"], bytes_to_client=self.stats["to_client"])
 
 
-def run_bridges(bridges: list[BridgeConfig], allowed_base: list[str], stop: threading.Event,
-                **kwargs: Any) -> list[threading.Thread]:
-    """Start one thread per bridge; each allows the cluster's nodes plus its own extra entries."""
-    threads = []
-    for cfg in bridges:
-        bridge = SerialBridge(cfg, parse_allow([*allowed_base, *cfg.allow]), **kwargs)
-        th = threading.Thread(target=bridge.serve_forever, args=(stop,), name=f"serial-bridge-{cfg.name}", daemon=True)
-        th.start()
-        threads.append(th)
-    return threads
+class BridgeSupervisor:
+    """Runs the configured bridges and follows changes to the saved list without a restart."""
+
+    def __init__(self, allowed_base: list[str], *, status: StatusBoard | None = None, **bridge_kwargs: Any) -> None:
+        self.allowed_base = list(allowed_base)
+        self.status = status
+        self.bridge_kwargs = bridge_kwargs
+        self.running: dict[str, tuple[BridgeConfig, threading.Event, threading.Thread, SerialBridge]] = {}
+
+    def sync(self, bridges: list[BridgeConfig]) -> None:
+        wanted = {b.name: b for b in bridges}
+        for name, (cfg, stop, thread, _) in list(self.running.items()):
+            if wanted.get(name) != cfg:
+                stop.set()
+                thread.join(timeout=10.0)
+                del self.running[name]
+                if name not in wanted and self.status is not None:
+                    self.status.forget(name)
+                LOG.info("[%s] stopped (%s)", name, "changed" if name in wanted else "removed")
+        for name, cfg in wanted.items():
+            if name in self.running:
+                continue
+            bridge = SerialBridge(cfg, parse_allow([*self.allowed_base, *cfg.allow]), status=self.status,
+                                  **self.bridge_kwargs)
+            stop = threading.Event()
+            thread = threading.Thread(target=bridge.serve_forever, args=(stop,), name=f"serial-bridge-{name}", daemon=True)
+            thread.start()
+            self.running[name] = (cfg, stop, thread, bridge)
+
+    def stop_all(self) -> None:
+        self.sync([])
+
+    def follow(self, path: Path, stop: threading.Event, *, interval: float = 2.0,
+               only: set[str] | None = None) -> None:
+        """Apply the saved list now and again whenever the file changes, until `stop` is set."""
+        last_sig: tuple[int, int] | None = None
+        try:
+            while not stop.is_set():
+                try:
+                    st = path.stat()
+                    sig = (st.st_mtime_ns, st.st_size)
+                except FileNotFoundError:
+                    sig = (0, 0)
+                if sig != last_sig:
+                    last_sig = sig
+                    try:
+                        bridges = load_bridges(path)
+                    except (OSError, ValueError) as exc:
+                        LOG.warning("Ignoring an invalid %s: %s", path, exc)
+                    else:
+                        self.sync([b for b in bridges if only is None or b.name in only])
+                stop.wait(interval)
+        finally:
+            self.stop_all()
+
+
+SERVICE_UNIT_PATH = Path("/etc/systemd/system/phonecluster-serial-bridge.service")
+
+
+def dashboard_view(config: Any, *, state_file: Path | None = None, status_file: Path | None = None,
+                   dev_root: Path = DEV_ROOT) -> dict[str, Any]:
+    """Everything the dashboard's USB radios card shows."""
+    try:
+        bridges = load_bridges(state_file)
+        error = ""
+    except (OSError, ValueError) as exc:
+        bridges, error = [], str(exc)
+    live = read_status(status_file)
+    rows = []
+    for b in bridges:
+        st = live["bridges"].get(b.name) or {}
+        rows.append({**asdict(b), "plugged_now": resolve_device(b.device, dev_root) is not None,
+                     "status": st if live["running"] else {}})
+    used = {b.device for b in bridges}
+    adapters = [{**a, "bridged": (a["by_id"] or a["tty"]) in used} for a in list_adapters(dev_root)]
+    # Addresses the phones use to reach this Master, for copy-ready app settings.
+    hosts: list[str] = []
+    for node in getattr(config, "nodes", []) or []:
+        if getattr(node, "role", "") == "master":
+            for h in (node.all_hosts() if hasattr(node, "all_hosts") else [getattr(node, "host", "")]):
+                if h and h not in hosts:
+                    hosts.append(h)
+    return {"bridges": rows, "adapters": adapters, "error": error,
+            "service": {"running": live["running"], "pid": live.get("pid") if live["running"] else None,
+                        "installed": SERVICE_UNIT_PATH.exists()},
+            "master_hosts": hosts}
+
+
+def add_bridge(spec: dict[str, Any], *, state_file: Path | None = None, dev_root: Path = DEV_ROOT) -> BridgeConfig:
+    """Validate and save a bridge (a /dev/ttyX is stored by its stable by-id name when there is one)."""
+    data = dict(spec)
+    device = normalize_device(data.get("device"))
+    if device.startswith("/dev/tty"):
+        for a in list_adapters(dev_root):
+            if a["tty"] == device and a["by_id"]:
+                device = a["by_id"]
+    data["device"] = device
+    new = BridgeConfig.from_dict(data)
+    bridges = [b for b in load_bridges(state_file) if b.name != new.name] + [new]
+    save_bridges(bridges, state_file)
+    return new
+
+
+def remove_bridge(name: str, *, state_file: Path | None = None) -> None:
+    bridges = load_bridges(state_file)
+    kept = [b for b in bridges if b.name != name]
+    if len(kept) == len(bridges):
+        raise KeyError(f"No serial bridge named '{name}'")
+    save_bridges(kept, state_file)
 
 
 def systemd_unit(*, pc_path: str | list[str], user: str, config_path: str) -> str:

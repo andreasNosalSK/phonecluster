@@ -31,6 +31,12 @@ def _wait(pred, timeout: float = 10.0) -> bool:
     return pred()
 
 
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 def _recv_exact(sock: socket.socket, n: int, timeout: float = 10.0) -> bytes:
     sock.settimeout(timeout)
     out = b""
@@ -239,6 +245,160 @@ class TestCli(unittest.TestCase):
             code, _ = run("serial-bridge", "remove", "zigbee")
             self.assertEqual(code, 0)
             self.assertEqual(sb.load_bridges(Path(tmp) / ".phonecluster" / "serial_bridges.json"), [])
+
+
+class TestStatusAndSupervisor(unittest.TestCase):
+    def test_status_is_written_on_changes_and_byte_counters_at_most_once_a_minute(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [1000.0]
+            board = sb.StatusBoard(Path(tmp) / "status.json", clock=lambda: now[0], bytes_interval=60.0)
+            board.set("zigbee", plugged=True, client="")
+            board.set("zigbee", plugged=True, client="")  # nothing changed
+            self.assertEqual(board.writes, 1)
+            board.set("zigbee", client="10.77.2.2")
+            self.assertEqual(board.writes, 2)
+            for n in range(50):  # traffic flowing: counters change constantly
+                now[0] += 1
+                board.set("zigbee", bytes_to_serial=n * 10)
+            self.assertEqual(board.writes, 2, "byte counters alone wait for the minute")
+            now[0] += 60
+            board.set("zigbee", bytes_to_serial=999)
+            self.assertEqual(board.writes, 3)
+            live = sb.read_status(Path(tmp) / "status.json")
+            self.assertTrue(live["running"], "this test process wrote it and is alive")
+            self.assertEqual(live["bridges"]["zigbee"]["client"], "10.77.2.2")
+            board.forget("zigbee")
+            self.assertEqual(sb.read_status(Path(tmp) / "status.json")["bridges"], {})
+            data = json.loads((Path(tmp) / "status.json").read_text(encoding="utf-8"))
+            data["pid"] = 2 ** 22 + 12345  # a pid that is not running
+            (Path(tmp) / "status.json").write_text(json.dumps(data), encoding="utf-8")
+            self.assertFalse(sb.read_status(Path(tmp) / "status.json")["running"])
+            self.assertFalse(sb.read_status(Path(tmp) / "missing.json")["running"])
+
+    def test_supervisor_follows_bridges_added_and_removed_while_running(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "bridges.json"
+            board = sb.StatusBoard(Path(tmp) / "status.json")
+            sup = sb.BridgeSupervisor(["127.0.0.1"], status=board, dev_root=Path(tmp) / "dev", reopen_interval=0.05)
+            stop = threading.Event()
+            th = threading.Thread(target=sup.follow, args=(state,), kwargs={"stop": stop, "interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                sb.save_bridges([sb.BridgeConfig(name="zigbee", device="/dev/ttyUSB0", port=_free_port(), bind="127.0.0.1")], state)
+                self.assertTrue(_wait(lambda: "zigbee" in sup.running))
+                self.assertTrue(_wait(lambda: (sb.read_status(Path(tmp) / "status.json")["bridges"].get("zigbee") or {})
+                                      .get("state") == "waiting for the adapter"))
+                sb.save_bridges([sb.BridgeConfig(name="lora", device="/dev/ttyACM0", port=_free_port(), bind="127.0.0.1", baud=9600)], state)
+                self.assertTrue(_wait(lambda: set(sup.running) == {"lora"}))
+                self.assertNotIn("zigbee", sb.read_status(Path(tmp) / "status.json")["bridges"])
+            finally:
+                stop.set()
+                th.join(timeout=15)
+            self.assertEqual(sup.running, {})
+
+    def test_dashboard_view_and_add_remove_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = Path(tmp) / "dev"
+            (dev / "serial" / "by-id").mkdir(parents=True)
+            (dev / "ttyUSB0").write_text("")
+            (dev / "ttyACM0").write_text("")
+            (dev / "serial" / "by-id" / BY_ID).symlink_to("../../ttyUSB0")
+            state, status = Path(tmp) / "bridges.json", Path(tmp) / "status.json"
+            saved = sb.add_bridge({"name": "zigbee", "device": "/dev/ttyUSB0"}, state_file=state, dev_root=dev)
+            self.assertEqual(saved.device, f"/dev/serial/by-id/{BY_ID}", "tty numbers are replaced by the stable name")
+            sb.StatusBoard(status).set("zigbee", plugged=True, client="10.77.2.2", tty="/dev/ttyUSB0")
+            master = SimpleNamespace(role="master", all_hosts=lambda: ["10.77.2.1", "192.168.1.10"])
+            view = sb.dashboard_view(SimpleNamespace(nodes=[master, SimpleNamespace(role="worker", host="10.77.2.2")]),
+                                     state_file=state, status_file=status, dev_root=dev)
+            [row] = view["bridges"]
+            self.assertEqual((row["name"], row["port"], row["plugged_now"]), ("zigbee", 6638, True))
+            self.assertEqual(row["status"]["client"], "10.77.2.2")
+            self.assertTrue(view["service"]["running"])
+            self.assertEqual(view["master_hosts"], ["10.77.2.1", "192.168.1.10"])
+            self.assertEqual({a["tty"]: a["bridged"] for a in view["adapters"]}, {"/dev/ttyUSB0": True, "/dev/ttyACM0": False})
+            sb.remove_bridge("zigbee", state_file=state)
+            with self.assertRaises(KeyError):
+                sb.remove_bridge("zigbee", state_file=state)
+
+
+class TestDashboardApi(unittest.TestCase):
+    TOKEN = "local-test-token-0123456789"
+
+    def setUp(self) -> None:
+        import urllib.request
+
+        from phonecluster.config import ClusterConfig, NodeConfig, load_config, save_config
+        from phonecluster.dashboard import DashboardHTTPServer
+        from phonecluster.master import MasterController
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        patch = mock.patch.dict(os.environ, {"HOME": str(root)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        cfg_path = root / "cluster.json"
+        save_config(ClusterConfig(cluster_name="sb", auth_token=self.TOKEN,
+                                  nodes=[NodeConfig(id="pi", host="127.0.0.1", role="master")]), cfg_path)
+        self.ctrl = MasterController(load_config(cfg_path))
+        self.srv = DashboardHTTPServer(("127.0.0.1", 0), self.ctrl, config_path=cfg_path, enable_usb_watchdog=False,
+                                       enable_transport_prober=False, enable_ingress=False, enable_alerts=False)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def req(self, path: str, body: dict | None = None, token: str | None = None) -> tuple[int, dict]:
+        import urllib.error
+        import urllib.request
+
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": f"Bearer {token or self.TOKEN}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        r = urllib.request.Request(f"http://127.0.0.1:{self.srv.server_address[1]}{path}", data=data, headers=headers,
+                                   method="POST" if data is not None else "GET")
+        try:
+            with self.opener.open(r, timeout=10) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read() or b"{}")
+
+    def test_card_data_and_changes_need_login(self) -> None:
+        code, view = self.req("/api/serial-bridges")
+        self.assertEqual(code, 200, view)
+        self.assertEqual((view["bridges"], view["can_change"]), ([], False))
+        self.assertEqual(self.req("/api/serial-bridges", token="wrong-token-wrong-token")[0], 401)
+        body = {"name": "zigbee", "device": "/dev/ttyUSB0"}
+        code, out = self.req("/api/serial-bridges/add", body)
+        self.assertEqual(code, 403)  # dashboard login is off: sharing a radio opens a port
+        self.assertIn("pc dashboard-login on", out["error"])
+        self.ctrl.config.dashboard_require_auth = True
+        code, out = self.req("/api/serial-bridges/add", body)
+        self.assertEqual(code, 200, out)
+        code, view = self.req("/api/serial-bridges")
+        self.assertEqual([b["name"] for b in view["bridges"]], ["zigbee"])
+        self.assertTrue(view["can_change"])
+        self.assertEqual(self.req("/api/serial-bridges/add", {"name": "Bad", "device": "/dev/sda"})[0], 400)
+        self.assertEqual(self.req("/api/serial-bridges/remove", {"name": "zigbee"})[0], 200)
+        self.assertEqual(self.req("/api/serial-bridges/remove", {"name": "zigbee"})[0], 404)
+
+
+class TestTopLabel(unittest.TestCase):
+    def test_pc_top_shows_the_radios_and_warns_when_one_is_unplugged(self) -> None:
+        from phonecluster import btop
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HOME": tmp}):
+            btop._RADIO_CACHE.update(sig=None, text="")
+            self.assertEqual(btop.radio_summary(), "")
+            sb.save_bridges([sb.BridgeConfig(name="zigbee", device="/dev/ttyUSB0"),
+                             sb.BridgeConfig(name="zwave", device="/dev/ttyACM0", port=6639)])
+            self.assertEqual(btop.radio_summary(), "radios: zigbee not served, zwave not served")
+            board = sb.StatusBoard()
+            board.set("zigbee", plugged=True, client="10.77.2.2")
+            board.set("zwave", plugged=False, client="")
+            self.assertEqual(btop.radio_summary(), "radios: zigbee in use, zwave unplugged")
 
 
 if __name__ == "__main__":

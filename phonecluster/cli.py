@@ -4995,70 +4995,67 @@ def _cmd_serial_bridge(args: argparse.Namespace) -> int:
             print("Serial bridges:")
             if not bridges:
                 print("  none. Add one: pc serial-bridge add zigbee <by-id path> [--port 6638]")
+            live = sb.read_status()
             for b in bridges:
                 state = "plugged in" if sb.resolve_device(b.device) else "NOT plugged in"
                 extra = f", also allows {', '.join(b.allow)}" if b.allow else ""
                 print(f"  {b.name:<12} {b.device} -> tcp port {b.port} ({b.baud} baud{', RTS/CTS' if b.rtscts else ''}; {state}{extra})")
+                st = live["bridges"].get(b.name) or {}
+                if not live["running"]:
+                    print("      bridge service: not running (sudo pc serial-bridge service --apply)")
+                elif st.get("client"):
+                    print(f"      in use by {st['client']}; {st.get('bytes_to_serial', 0)} B to the radio, {st.get('bytes_to_client', 0)} B back")
+                else:
+                    print(f"      {st.get('state') or 'starting'}, no app connected"
+                          + (f"; last refused {st['last_refused']}" if st.get("last_refused") else ""))
             return 0
 
         if action == "add":
-            bridges = sb.load_bridges()
             device = sb.normalize_device(args.device)
-            if device.startswith("/dev/tty"):
-                for a in sb.list_adapters():
-                    if a["tty"] == device and a["by_id"]:
-                        print(f"Using the stable name {a['by_id']} for {device} (tty numbers change between plug-ins).")
-                        device = a["by_id"]
-            new = sb.BridgeConfig.from_dict({"name": args.name, "device": device, "port": args.port, "baud": args.baud,
-                                             "rtscts": bool(args.rtscts), "bind": args.bind, "allow": args.allow})
-            bridges = [b for b in bridges if b.name != new.name] + [new]
-            path = sb.save_bridges(bridges)
+            new = sb.add_bridge({"name": args.name, "device": device, "port": args.port, "baud": args.baud,
+                                 "rtscts": bool(args.rtscts), "bind": args.bind, "allow": args.allow})
+            if new.device != device:
+                print(f"Using the stable name {new.device} for {device} (tty numbers change between plug-ins).")
+            path = sb.default_state_file()
             if as_json:
                 print(json.dumps({"saved": str(path), "bridge": new.__dict__}, indent=2))
                 return 0
             print(f"Saved bridge '{new.name}': {new.device} -> tcp port {new.port} ({path}).")
-            print("Start it: sudo pc serial-bridge service --apply   (or run it in the foreground: pc serial-bridge run)")
+            print("A running bridge service starts it within a few seconds. Not running yet? sudo pc serial-bridge service --apply")
             print(f"Then point the app at the Master: Zigbee2MQTT tcp://<master-ip>:{new.port}, Home Assistant ZHA socket://<master-ip>:{new.port}")
             print("Using USB isolation on the hub? Re-apply it so phones can reach the port: sudo pc usb-hub isolate --apply")
             return 0
 
         if action == "remove":
-            bridges = sb.load_bridges()
-            kept = [b for b in bridges if b.name != args.name]
-            if len(kept) == len(bridges):
-                print(f"Error: no serial bridge named '{args.name}'", file=sys.stderr)
+            try:
+                sb.remove_bridge(args.name)
+            except KeyError as exc:
+                print(f"Error: {exc.args[0]}", file=sys.stderr)
                 return 2
-            sb.save_bridges(kept)
-            print(f"Removed bridge '{args.name}'. A running bridge service picks this up when restarted.")
+            print(f"Removed bridge '{args.name}'. A running bridge service stops it within a few seconds.")
             return 0
 
         if action == "run":
             bridges = sb.load_bridges()
-            if args.names:
-                unknown = sorted(set(args.names) - {b.name for b in bridges})
+            only = set(args.names) if args.names else None
+            if only:
+                unknown = sorted(only - {b.name for b in bridges})
                 if unknown:
                     print(f"Error: no serial bridge named {', '.join(unknown)}", file=sys.stderr)
                     return 2
-                bridges = [b for b in bridges if b.name in args.names]
-            if not bridges:
-                print("No serial bridges configured. Add one: pc serial-bridge add <name> <device>", file=sys.stderr)
-                return 2
             _logging.basicConfig(level=_logging.INFO, format="%(asctime)s %(message)s")
             cfg_path = resolve_config_path(args.config)
             allowed = sb.cluster_node_addresses(load_config(cfg_path)) if cfg_path.is_file() else ["127.0.0.1", "::1"]
             stop = _threading.Event()
-            threads = sb.run_bridges(bridges, allowed, stop)
-            print(f"Serving {len(bridges)} serial bridge(s); allowed: cluster nodes {', '.join(allowed)} plus per-bridge extras. Ctrl+C stops.")
+            supervisor = sb.BridgeSupervisor(allowed, status=sb.StatusBoard())
+            print(f"Serving {len(bridges)} serial bridge(s); bridges added or removed later start or stop by themselves.")
+            print(f"Allowed: cluster nodes {', '.join(allowed)}, plus each bridge's extras. Ctrl+C stops.")
             try:
-                while any(t.is_alive() for t in threads):
-                    for t in threads:
-                        t.join(timeout=1.0)
+                supervisor.follow(sb.default_state_file(), stop, only=only)
             except KeyboardInterrupt:
                 pass
             finally:
                 stop.set()
-                for t in threads:
-                    t.join(timeout=5.0)
             return 0
 
         # service
