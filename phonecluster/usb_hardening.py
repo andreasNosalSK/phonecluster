@@ -1114,6 +1114,7 @@ def generate_usb_isolation_rules(
     mqtt_port: int = 1883,
     allow_discovery: bool = False,
     allow_swarm: bool = False,
+    serial_bridge_ports: Any = (),
 ) -> dict[str, Any]:
     """Build dedicated `table inet phonecluster_usb` nftables ruleset + iptables/ip6tables fallback.
 
@@ -1126,6 +1127,8 @@ def generate_usb_isolation_rules(
     - Blocks lateral `pcusb*` -> `pcusb*` forwarding unless `--allow-swarm` opens Swarm overlay ports.
     """
     clean_mqtt = _validate_port(int(mqtt_port), "mqtt_port")
+    # Serial bridges (`pc serial-bridge`) share USB radios with the phones; each checks its own allow list.
+    bridge_ports = sorted({_validate_port(int(p), "serial bridge port") for p in serial_bridge_ports or ()})
     gw_enabled = bool(config.gateway.enabled)
     gw_port = _validate_port(int(config.gateway.port or 8888), "gateway.port") if gw_enabled else 0
 
@@ -1146,6 +1149,8 @@ def generate_usb_isolation_rules(
         in_rules.append(f'    tcp dport {clean_mqtt} accept comment "Cluster MQTT broker"')
     if allow_discovery:
         in_rules.append('    udp dport 8766 accept comment "Opt-in PhoneCluster UDP discovery"')
+    for port in bridge_ports:
+        in_rules.append(f'    tcp dport {port} accept comment "PhoneCluster serial bridge (USB radio shared with phones)"')
     in_rules.append(
         '    counter drop comment "Block unsolicited USB worker access to Master SSH (:22), Dashboard (:8080), etc."'
     )
@@ -1206,6 +1211,8 @@ def generate_usb_isolation_rules(
         ipt_cmds.append(["iptables", "-A", "PHONECLUSTER_USB_IN", "-i", "pcusb+", "-p", "tcp", "--dport", str(clean_mqtt), "-j", "ACCEPT"])
     if allow_discovery:
         ipt_cmds.append(["iptables", "-A", "PHONECLUSTER_USB_IN", "-i", "pcusb+", "-p", "udp", "--dport", "8766", "-j", "ACCEPT"])
+    for port in bridge_ports:
+        ipt_cmds.append(["iptables", "-A", "PHONECLUSTER_USB_IN", "-i", "pcusb+", "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"])
     ipt_cmds.extend(
         [
             ["iptables", "-A", "PHONECLUSTER_USB_IN", "-i", "pcusb+", "-j", "DROP"],
@@ -1247,6 +1254,7 @@ def generate_usb_isolation_rules(
             "allow_dns": bool(allow_dns),
             "allow_mqtt": bool(allow_mqtt),
             "mqtt_port": clean_mqtt if allow_mqtt else None,
+            "serial_bridge_ports": bridge_ports,
             "allow_discovery": bool(allow_discovery),
             "allow_swarm": bool(allow_swarm),
         },

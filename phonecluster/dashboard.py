@@ -1305,6 +1305,16 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div id="reliability-waiting" style="margin-top:8px;"></div>
         <div id="reliability-events" style="margin-top:8px;"></div>
       </div>
+      <div class="card" id="radios-card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">USB radios on the Master</h2>
+          <button class="small" onclick="loadRadiosPanel()">Refresh</button>
+        </div>
+        <p class="hint" style="margin-top:0;">A Zigbee, Z-Wave or LoRa stick in the Master's USB hub, shared with apps on the phones over the network. Only the cluster's own phones can connect, and one app uses a radio at a time. Terminal: <code class="mono">pc serial-bridge list</code>.</p>
+        <div id="radios-chips" class="row" style="margin:0 0 8px 0;"></div>
+        <div id="radios-bridges" class="hint">Log in to see the shared radios.</div>
+        <div id="radios-adapters" style="margin-top:8px;"></div>
+      </div>
     </section>
 
     <!-- DEPLOY: catalog, profile details, custom import -->
@@ -1360,6 +1370,7 @@ DASHBOARD_HTML = r"""<!doctype html>
             <label for="app-deploy-env">Settings (optional <code class="mono">KEY=VAL</code>, comma-separated)</label>
             <input id="app-deploy-env" placeholder="EULA=TRUE, MEMORY=2G" />
           </div>
+          <div id="app-deploy-radio" class="field" style="display:none;"></div>
           <div class="field" style="justify-content:flex-end;">
             <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:6px; margin-top:20px;">
               <input id="app-deploy-expose" type="checkbox" checked style="width:auto; padding:0;" /> Publish its ports on the Master
@@ -3809,7 +3820,7 @@ function selectTab(name, opts) {
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') loadNetworkCenter();
-  if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); }
+  if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); loadRadiosPanel(); }
   if (name === 'deploy') loadAppCatalog();
   if (name === 'logs') loadLogsTab();
   if (name === 'ingress') loadIngressRoutes();
@@ -7526,6 +7537,7 @@ async function openAppDetail(name) {
   activeAppDetailOptIn = Boolean(p.opt_in);
   if (title) title.textContent = activeAppDetail;
   if (cli) cli.textContent = 'pc apps deploy ' + activeAppDetail;
+  showRadioDeployHint(activeAppDetail);
   if (btn) btn.textContent = appKind(p) === 'stack' ? 'Deploy stack now' : (appKind(p) === 'toolchain' ? 'Install toolchain now' : 'Deploy now');
   if (result) { result.style.display = 'none'; result.replaceChildren(); }
   body.className = 'hint';
@@ -7940,6 +7952,220 @@ async function restoreFromDashboard(p, target, now) {
   if (String(typed).trim() !== p.app) { showToast('Not restored: the name did not match.', 'warn'); return; }
   await startReliabilityAction('/api/failover/restore', { app: p.app, to_node: target || undefined, confirm: p.app },
     'Restoring ' + p.app + (target ? ' on ' + target : '') + '…');
+}
+
+let _radioPollTimer = null;
+let _radioView = null;
+
+function _radioShortDevice(dev) {
+  const s = String(dev || '');
+  return s.startsWith('/dev/serial/by-id/') ? s.slice(18) : s;
+}
+
+function _radioAge(ts, now) {
+  if (!ts) return '';
+  const s = Math.max(0, Math.round(now - Number(ts)));
+  if (s < 90) return s + ' s';
+  if (s < 5400) return Math.round(s / 60) + ' min';
+  if (s < 172800) return Math.round(s / 3600) + ' h';
+  return Math.round(s / 86400) + ' days';
+}
+
+function renderRadiosPanel(v) {
+  _radioView = v;
+  const now = Date.now() / 1000;
+  const svc = v.service || {};
+  const bridges = Array.isArray(v.bridges) ? v.bridges : [];
+  const host = (v.master_hosts && v.master_hosts[0]) || '<master-ip>';
+  const chips = document.getElementById('radios-chips');
+  if (chips) {
+    chips.replaceChildren();
+    chips.appendChild(_usbhPill(svc.running ? 'ok' : (bridges.length ? 'bad' : 'neutral'),
+      'Bridge service: ' + (svc.running ? 'running' : 'not running')));
+    if (!svc.running && bridges.length) {
+      const pill = _usbhPill('warn', 'Start it once on the Master: sudo pc serial-bridge service --apply');
+      pill.style.cursor = 'pointer';
+      pill.title = 'Click to copy';
+      pill.onclick = () => copyText('sudo pc serial-bridge service --apply', 'Command copied');
+      chips.appendChild(pill);
+    }
+    if ((v.master_hosts || []).length) chips.appendChild(_usbhPill('neutral', 'Phones reach the Master at ' + v.master_hosts.join(', ')));
+    if (v.error) chips.appendChild(_usbhPill('bad', 'Settings problem: ' + v.error));
+  }
+  const wrap = document.getElementById('radios-bridges');
+  if (wrap) {
+    wrap.replaceChildren();
+    if (!bridges.length) {
+      wrap.textContent = 'No radios shared yet. Plug a Zigbee, Z-Wave or LoRa stick into the Master and share it below.';
+    }
+    bridges.forEach(b => {
+      const st = b.status || {};
+      const row = _usbhEl('div');
+      row.style.cssText = 'border:1px solid var(--border); border-radius:10px; padding:10px; margin:6px 0;';
+      const head = _usbhEl('div', 'row');
+      head.style.cssText = 'justify-content:space-between; margin:0; gap:8px; flex-wrap:wrap;';
+      const title = _usbhEl('div');
+      title.appendChild(_usbhEl('strong', 'mono', b.name));
+      title.appendChild(document.createTextNode(' '));
+      let tone = 'ok', label = 'Ready, no app connected';
+      // While the bridge runs, it knows best whether its stick is there; otherwise check /dev now.
+      const plugged = svc.running && st.state ? Boolean(st.plugged) : Boolean(b.plugged_now);
+      if (!plugged) { tone = 'bad'; label = 'Stick unplugged'; }
+      else if (!svc.running) { tone = 'neutral'; label = 'Not shared (service not running)'; }
+      else if (st.state === 'cannot open') { tone = 'bad'; label = 'Cannot open the stick: ' + (st.error || ''); }
+      else if (st.client) { tone = 'ok'; label = 'In use by ' + st.client + (st.client_since ? ' for ' + _radioAge(st.client_since, now) : ''); }
+      title.appendChild(_usbhPill(tone, label));
+      head.appendChild(title);
+      const acts = _usbhEl('div', 'row');
+      acts.style.margin = '0';
+      const urlHa = 'socket://' + host + ':' + b.port;
+      const urlZ2m = 'tcp://' + host + ':' + b.port;
+      const haBtn = _usbhEl('button', 'small', 'Copy for Home Assistant');
+      haBtn.title = urlHa + ' (ZHA: enter the radio path manually)';
+      haBtn.onclick = () => copyText(urlHa, 'Copied ' + urlHa);
+      const zBtn = _usbhEl('button', 'small', 'Copy for Zigbee2MQTT');
+      zBtn.title = urlZ2m + ' (ZIGBEE2MQTT_CONFIG_SERIAL_PORT)';
+      zBtn.onclick = () => copyText(urlZ2m, 'Copied ' + urlZ2m);
+      acts.appendChild(haBtn);
+      acts.appendChild(zBtn);
+      if (v.can_change) {
+        const rm = _usbhEl('button', 'small danger', 'Stop sharing');
+        rm.onclick = async () => {
+          if (!confirm('Stop sharing ' + b.name + '? Apps using it lose the radio until it is shared again.')) return;
+          const res = await authPost('/api/serial-bridges/remove', { name: b.name });
+          if (res && res.error) { showToast(res.error, 'bad'); return; }
+          showToast('Stopped sharing ' + b.name, 'ok');
+          setTimeout(loadRadiosPanel, 2500);
+        };
+        acts.appendChild(rm);
+      }
+      head.appendChild(acts);
+      row.appendChild(head);
+      const facts = [_radioShortDevice(b.device), 'port ' + b.port, b.baud + ' baud' + (b.rtscts ? ', RTS/CTS' : '')];
+      if (st.tty) facts.push('now ' + st.tty);
+      if (st.client || st.bytes_to_serial) facts.push(_relSize(st.bytes_to_serial || 0) + ' to the radio, ' + _relSize(st.bytes_to_client || 0) + ' back');
+      if (st.last_disconnect && !st.client) facts.push('last app left ' + _radioAge(st.last_disconnect_at, now) + ' ago: ' + st.last_disconnect);
+      const factLine = _usbhEl('div', 'hint mono', facts.join(' · '));
+      factLine.style.overflowWrap = 'anywhere';
+      row.appendChild(factLine);
+      if (st.last_refused) {
+        const warn = _usbhPill('warn', 'Refused ' + st.last_refused + ' ' + _radioAge(st.last_refused_at, now) + ' ago (not a cluster node)');
+        warn.title = 'Allow it with: pc serial-bridge add ' + b.name + ' ' + b.device + ' --port ' + b.port + ' --allow ' + st.last_refused;
+        warn.style.whiteSpace = 'normal';
+        row.appendChild(warn);
+      }
+      wrap.appendChild(row);
+    });
+  }
+  const ad = document.getElementById('radios-adapters');
+  if (ad) {
+    ad.replaceChildren();
+    const free = (v.adapters || []).filter(a => !a.bridged);
+    if (free.length) {
+      ad.appendChild(_usbhEl('div', 'hint', 'Sticks plugged into the Master but not shared:'));
+      free.forEach(a => {
+        const line = _usbhEl('div', 'row');
+        line.style.cssText = 'margin:4px 0; gap:8px; align-items:center;';
+        line.appendChild(_usbhEl('span', 'mono', a.tty + '  ' + _radioShortDevice(a.by_id || '')));
+        if (v.can_change) {
+          const share = _usbhEl('button', 'small primary', 'Share');
+          share.onclick = () => shareRadio(a);
+          line.appendChild(share);
+        }
+        ad.appendChild(line);
+      });
+    } else if (!bridges.length) {
+      ad.appendChild(_usbhEl('div', 'hint', 'No USB serial sticks found on the Master.'));
+    }
+    if (!v.can_change) {
+      ad.appendChild(_usbhEl('div', 'hint', 'To share or stop sharing radios here, turn on dashboard login (pc dashboard-login on), or use pc serial-bridge add on the Master.'));
+    }
+  }
+}
+
+async function shareRadio(adapter) {
+  const used = new Set(((_radioView && _radioView.bridges) || []).map(b => Number(b.port)));
+  let port = 6638;
+  while (used.has(port)) port += 1;
+  const name = (prompt('Name for this radio (lowercase, e.g. zigbee, zwave, lora):', used.size ? 'radio' + (used.size + 1) : 'zigbee') || '').trim();
+  if (!name) return;
+  const baudTxt = (prompt('Baud rate (Zigbee and most Z-Wave sticks: 115200; many LoRa modules: 9600):', '115200') || '').trim();
+  if (!baudTxt) return;
+  const res = await authPost('/api/serial-bridges/add', { name, device: adapter.by_id || adapter.tty, port, baud: Number(baudTxt) });
+  if (res && res.error) { showToast(res.error, 'bad'); return; }
+  showToast('Sharing ' + name + ' on port ' + port + '. The bridge service picks it up in a few seconds.', 'ok');
+  setTimeout(loadRadiosPanel, 2500);
+}
+
+// On the deploy form of a Zigbee app, offer a radio shared from the Master's USB hub.
+const _RADIO_APPS = { zigbee2mqtt: 'env', homeassistant: 'zha' };
+async function showRadioDeployHint(name) {
+  const box = document.getElementById('app-deploy-radio');
+  if (!box) return;
+  box.style.display = 'none';
+  box.replaceChildren();
+  const kind = _RADIO_APPS[String(name || '')];
+  if (!kind || !getToken()) return;
+  let v = _radioView;
+  if (!v) {
+    try {
+      const r = await apiFetch('/api/serial-bridges', { timeoutMs: 8000 });
+      v = r.ok ? await readJsonSafe(r) : null;
+      if (v) _radioView = v;
+    } catch (_e) { v = null; }
+  }
+  const bridges = (v && v.bridges) || [];
+  if (activeAppDetail !== name) return;
+  box.appendChild(_usbhEl('label', '', 'Zigbee stick on the Master'));
+  if (!bridges.length) {
+    box.appendChild(_usbhEl('div', 'hint', 'Share a stick plugged into the Master first (Apps → USB radios on the Master, or pc serial-bridge add).'));
+    box.style.display = '';
+    return;
+  }
+  const host = (v.master_hosts && v.master_hosts[0]) || '<master-ip>';
+  bridges.forEach(b => {
+    const line = _usbhEl('div', 'row');
+    line.style.cssText = 'margin:2px 0; gap:6px; align-items:center;';
+    if (kind === 'env') {
+      const use = _usbhEl('button', 'small', 'Use ' + b.name + ' (tcp://' + host + ':' + b.port + ')');
+      use.onclick = () => {
+        const inp = document.getElementById('app-deploy-env');
+        const kept = (inp.value || '').split(',').map(s => s.trim()).filter(s => s && !s.startsWith('ZIGBEE2MQTT_CONFIG_SERIAL_PORT='));
+        kept.push('ZIGBEE2MQTT_CONFIG_SERIAL_PORT=tcp://' + host + ':' + b.port);
+        inp.value = kept.join(', ');
+        showToast('Set the serial port. Also set ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER (ember or zstack) for your stick.', 'ok');
+      };
+      line.appendChild(use);
+    } else {
+      const url = 'socket://' + host + ':' + b.port;
+      const copy = _usbhEl('button', 'small', 'Copy ' + url);
+      copy.onclick = () => copyText(url, 'Copied ' + url);
+      line.appendChild(copy);
+      line.appendChild(_usbhEl('span', 'hint', 'After deploying: Settings → Devices → Add Zigbee (ZHA) → enter the radio path manually'));
+    }
+    box.appendChild(line);
+  });
+  box.style.display = '';
+}
+
+async function loadRadiosPanel() {
+  if (!getToken()) return;
+  try {
+    const r = await apiFetch('/api/serial-bridges', { timeoutMs: 8000 });
+    const d = await readJsonSafe(r);
+    if (!r.ok || !d) {
+      const wrap = document.getElementById('radios-bridges');
+      if (wrap) wrap.textContent = 'Could not load the shared radios: ' + ((d && d.error) || ('HTTP ' + r.status));
+      return;
+    }
+    renderRadiosPanel(d);
+    clearTimeout(_radioPollTimer);
+    if ((d.bridges || []).length && document.getElementById('panel-apps')?.classList.contains('active')) {
+      _radioPollTimer = setTimeout(loadRadiosPanel, 15000);
+    }
+  } catch (_e) {
+    /* keep existing state */
+  }
 }
 
 async function loadReliabilityPanel() {
@@ -10470,6 +10696,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/secrets",
             "/api/cron",
             "/api/reliability",
+            "/api/serial-bridges",
             "/api/standby",
             "/api/ingress/hostnames",
             "/api/ingress/dns-rewrites",
@@ -10614,6 +10841,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "jobs": jobs,
                     "can_restore": self.server.login_required(),
                 })
+            elif path == "/api/serial-bridges":
+                from .serial_bridge import dashboard_view
+
+                with self.server.controller.config_lock:
+                    cfg_snap = self.server.controller.config
+                view = dashboard_view(cfg_snap)
+                view["can_change"] = self.server.login_required()
+                self._send_json(HTTPStatus.OK, view)
             elif path == "/api/cron":
                 st = self.server.controller.cron.status()
                 st["dashboard_require_auth"] = bool(self.server.controller.config.dashboard_require_auth)
@@ -11091,6 +11326,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/backup/run",
             "/api/backup/verify",
             "/api/failover/restore",
+            "/api/serial-bridges/add",
+            "/api/serial-bridges/remove",
             "/api/ingress/hostname/register",
             "/api/ingress/hostname/remove",
         }
@@ -13633,6 +13870,25 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         elif path in {"/api/backup/run", "/api/backup/verify", "/api/failover/restore"}:
             self._handle_reliability_action(path, body)
+
+        elif path in {"/api/serial-bridges/add", "/api/serial-bridges/remove"}:
+            # Sharing a radio opens a TCP port to it, so this needs dashboard login like other risky changes.
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from . import serial_bridge as sb
+
+            try:
+                if path.endswith("/add"):
+                    spec = {k: body.get(k) for k in ("name", "device", "port", "baud", "rtscts", "allow") if k in body}
+                    saved = sb.add_bridge(spec)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "bridge": saved.__dict__})
+                else:
+                    sb.remove_bridge(sb.validate_name(body.get("name")))
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})
+            except (ValueError, TypeError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
         elif path == "/api/cron/trigger":
             if not self._require_strict_dashboard_auth_lock():

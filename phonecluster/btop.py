@@ -1135,6 +1135,51 @@ def draw_overlay(cv: Canvas, title: str, lines: Iterable[tuple[str, str] | str])
             cv.put(y + 1 + i, x + 2, k, "default", max_w=width - 4)
 
 
+_RADIO_CACHE: dict[str, Any] = {"sig": None, "text": ""}
+
+
+def radio_summary() -> str:
+    """Short state of the USB radios shared by `pc serial-bridge` on this machine ("" when there are none).
+
+    Re-read only when the bridge list or its status file changes, so a frame costs two stat() calls.
+    """
+    try:
+        from . import serial_bridge as sb
+    except ImportError:
+        return ""
+    sig = []
+    for path in (sb.default_state_file(), sb.default_status_file()):
+        try:
+            st = path.stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    if sig == _RADIO_CACHE["sig"]:
+        return str(_RADIO_CACHE["text"])
+    try:
+        bridges = sb.load_bridges()
+    except (OSError, ValueError):
+        bridges = []
+    text = ""
+    if bridges:
+        live = sb.read_status()
+        parts = []
+        for b in bridges:
+            st = live["bridges"].get(b.name) or {}
+            if not live["running"]:
+                state = "not served"
+            elif not st.get("plugged"):
+                state = "unplugged"
+            elif st.get("client"):
+                state = "in use"
+            else:
+                state = "ready"
+            parts.append(f"{b.name} {state}")
+        text = "radios: " + ", ".join(parts)
+    _RADIO_CACHE.update(sig=sig, text=text)
+    return text
+
+
 def draw_bottom_line(cv: Canvas, ui: UIState) -> None:
     """Prompt, or key hints drawn into the bottom border like btop's border labels."""
     y = cv.h - 1
@@ -1146,6 +1191,13 @@ def draw_bottom_line(cv: Canvas, ui: UIState) -> None:
     hint = "? help  Tab phone  q quit"
     if cv.w > len(hint) + 12:
         cv.label(y, cv.w - len(hint) - 4, hint, "dim")
+    radios = radio_summary()
+    room = cv.w - len(hint) - 12
+    if radios and room > 16:
+        if len(radios) > room:
+            radios = radios[: room - 1] + "…"
+        tone = "warn" if ("unplugged" in radios or "not served" in radios) else "dim"
+        cv.label(y, 2, radios, tone)
 
 
 # ---------------------------------------------------------------------------
