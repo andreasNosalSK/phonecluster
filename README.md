@@ -165,6 +165,19 @@ sudo pc serial-bridge service --apply
 
 Only the cluster's own nodes can connect. See [USB hub routing](docs/USB_HUB_ROUTING.md#usb-radios-on-the-hub-zigbee-z-wave-and-lora-for-apps-on-the-phones).
 
+## Remote Access
+
+Reach the dashboard from outside home without opening it to the internet (needs `pc dashboard-login on`):
+
+```bash
+sudo pc remote setup tailscale --apply                          # easiest: HTTPS inside your tailnet
+pc remote setup wireguard --endpoint myhome.duckdns.org         # or WireGuard, one router port
+sudo pc remote setup wireguard --apply
+pc remote add phone                                             # QR code for the WireGuard app
+```
+
+Devices on the VPN reach only the Master's dashboard and exposed apps. See [Remote access](docs/REMOTE_ACCESS.md).
+
 ## Backups & Failover
 
 Turn on in `cluster.json` and the Master daemon backs up every app that keeps data (nightly by default), test-restores
@@ -253,6 +266,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 | **Multi-brand 3D Print Farm, OrcaSlicer & AI phone** | [Unified 3D Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md) |
 | **Run any Docker app (import docker-compose)** | [Make Any App Cluster-Ready](docs/MAKE_ANY_APP_CLUSTER_READY.md) |
 | **Tier 2 Debian 13 & Tier 3 Docker** | [Debian 13 & Docker Guide](docs/DEBIAN13_AND_DOCKER.md) · [Ubuntu Touch Docker Guide](docs/UBUNTU_TOUCH_DOCKER.md) |
+| **Reach the cluster from outside home** | [Remote Access (WireGuard & Tailscale)](docs/REMOTE_ACCESS.md) |
 | **Threat model, pairing crypto & pinned TLS** | [Security Architecture](docs/SECURITY.md) |
 | **Parallel jobs, `distcc`, `llama.cpp` & API** | [Workloads Cookbook](docs/WORKLOADS.md) · [REST & Discovery API](docs/API.md) |
 | **Contributing & release history** | [Contributing Guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) |

@@ -85,7 +85,7 @@ pc dashboard-login status   # shows the setting, the systemd service flag, the t
   header to forget it. `GET /api/auth/status` (no token needed) only says whether login is on; it never returns the token.
 - **Brute-Force Protection (`AuthRateLimiter`):** Both the Master Dashboard and every Worker daemon track failed Bearer
   auth attempts per client IP (`10` failures per `60s` → `HTTP 429 Too Many Requests` for `60s`).
-- **Over the Internet / Untrusted Networks:** Never port-forward HTTP `8080` or `8765` to the public internet. Use **Tailscale** or **WireGuard** (encrypted WireGuard mesh) for remote access!
+- **Over the Internet / Untrusted Networks:** Never port-forward HTTP `8080` or `8765` to the public internet. Use `pc remote` instead ([Remote Access](REMOTE_ACCESS.md)): Tailscale publishing inside your tailnet, or WireGuard on the Master with one key pair per device. Both need dashboard login on. VPN clients reach only the dashboard and exposed ports, never the phones directly.
 
 ---
 

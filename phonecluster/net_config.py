@@ -153,6 +153,37 @@ def generate_mikrotik_config(
     }
 
 
+def wireguard_firewall(config: ClusterConfig, *, table: str = "phonecluster_wg") -> dict[str, Any]:
+    """wg-quick PostUp/PostDown lines that let VPN clients reach only the dashboard and active ingress ports."""
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", table):
+        raise ValueError(f"Invalid nft table name: {table!r}")
+    dash_port = int(config.dashboard_port or 8080)
+    ingress = _active_ingress_ports(config)
+    tcp_allowed = sorted({dash_port, *(r["port"] for r in ingress if r["proto"] == "tcp")})
+    udp_allowed = sorted({r["port"] for r in ingress if r["proto"] == "udp"})
+    nft_rules = [f"tcp dport {{ {', '.join(str(p) for p in tcp_allowed)} }} accept"]
+    if udp_allowed:
+        nft_rules.append(f"udp dport {{ {', '.join(str(p) for p in udp_allowed)} }} accept")
+    post_up = (
+        f'PostUp = nft add table inet {table}; nft flush table inet {table}; '
+        f'nft "add chain inet {table} input {{ type filter hook input priority 0; policy accept; }}"; '
+        f'nft "add rule inet {table} input iifname != \\"%i\\" return"; '
+        f'nft "add rule inet {table} input ct state established,related accept"; '
+        + "; ".join(f'nft "add rule inet {table} input {r}"' for r in nft_rules)
+        + f'; nft "add rule inet {table} input drop"; '
+        f'nft "add chain inet {table} forward {{ type filter hook forward priority 0; policy accept; }}"; '
+        f'nft "add rule inet {table} forward iifname \\"%i\\" drop"'
+    )
+    return {
+        "dashboard_port": dash_port,
+        "ingress": ingress,
+        "tcp": tcp_allowed,
+        "udp": udp_allowed,
+        "post_up": post_up,
+        "post_down": f"PostDown = nft delete table inet {table} 2>/dev/null || true",
+    }
+
+
 def generate_wireguard_config(
     config: ClusterConfig,
     *,
@@ -174,17 +205,9 @@ def generate_wireguard_config(
     if not (1 <= lp <= 65535):
         raise ValueError(f"Invalid WireGuard listen_port: {listen_port!r}")
 
-    dash_port = int(config.dashboard_port or 8080)
-    ingress = _active_ingress_ports(config)
-    tcp_allowed = sorted({dash_port, *(r["port"] for r in ingress if r["proto"] == "tcp")})
-    udp_allowed = sorted({r["port"] for r in ingress if r["proto"] == "udp"})
-
-    # Scoped PostUp/PostDown rules admitting ONLY Master Dashboard + active Ingress ports over wg0
-    nft_rules = [
-        f"tcp dport {{ {', '.join(str(p) for p in tcp_allowed)} }} accept",
-    ]
-    if udp_allowed:
-        nft_rules.append(f"udp dport {{ {', '.join(str(p) for p in udp_allowed)} }} accept")
+    rules = wireguard_firewall(config)
+    dash_port, ingress = rules["dashboard_port"], rules["ingress"]
+    tcp_allowed, udp_allowed = rules["tcp"], rules["udp"]
 
     server_conf = "\n".join(
         [
@@ -197,15 +220,8 @@ def generate_wireguard_config(
             f"ListenPort = {lp}",
             "PrivateKey = <MASTER_SERVER_PRIVATE_KEY>",
             "# Restrict WireGuard clients strictly to Master Dashboard + active Ingress ports (no direct worker routing):",
-            'PostUp = nft add table inet phonecluster_wg; nft flush table inet phonecluster_wg; '
-            'nft "add chain inet phonecluster_wg input { type filter hook input priority 0; policy accept; }"; '
-            'nft "add rule inet phonecluster_wg input iifname != \\"%i\\" return"; '
-            'nft "add rule inet phonecluster_wg input ct state established,related accept"; '
-            + "; ".join(f'nft "add rule inet phonecluster_wg input {r}"' for r in nft_rules)
-            + '; nft "add rule inet phonecluster_wg input drop"; '
-            'nft "add chain inet phonecluster_wg forward { type filter hook forward priority 0; policy accept; }"; '
-            'nft "add rule inet phonecluster_wg forward iifname \\"%i\\" drop"',
-            "PostDown = nft delete table inet phonecluster_wg 2>/dev/null || true",
+            rules["post_up"],
+            rules["post_down"],
             "",
             "[Peer]",
             "# Admin laptop / phone client",

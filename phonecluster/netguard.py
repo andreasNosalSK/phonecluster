@@ -306,6 +306,10 @@ def build_firewall_guides(config: ClusterConfig, host_info: dict[str, Any]) -> d
         n.tier == 3 or n.pool == "docker" for n in nodes_list
     )
     docker_tcp = {2377, 7946} if has_docker_nodes else set()
+    from .remote_access import INTERFACE as remote_iface
+    from .remote_access import wireguard_listen_port
+
+    remote_wg_port = wireguard_listen_port()
     udp_ports = sorted({53, 8766} | ({4789, 7946} if has_docker_nodes else set()))
     udp_port_list = ", ".join(str(p) for p in udp_ports)
 
@@ -418,9 +422,15 @@ def build_firewall_guides(config: ClusterConfig, host_info: dict[str, Any]) -> d
         "    ip protocol icmp accept",
         "    ip6 nexthdr ipv6-icmp accept",
         "",
-        "    # Allow Tailscale / WireGuard overlay if used",
-        '    iifname { "tailscale0", "wg0" } accept',
+        "    # Allow Tailscale / WireGuard overlay if used (pc remote's tunnel filters its own ports)",
+        f'    iifname {{ "tailscale0", "wg0", "{remote_iface}" }} accept',
     ]
+    if remote_wg_port:
+        nft_lines += [
+            "",
+            "    # pc remote: WireGuard from anywhere (the router forwards only this UDP port)",
+            f"    udp dport {remote_wg_port} accept",
+        ]
     nft_lines.extend(worker_restrict_lines)
     nft_lines.extend(
         [
@@ -449,7 +459,10 @@ def build_firewall_guides(config: ClusterConfig, host_info: dict[str, Any]) -> d
         "# Keep Tailscale / WireGuard overlay interfaces reachable so VPN SSH sessions never lock out",
         "sudo ufw allow in on tailscale0 comment 'Tailscale overlay'",
         "sudo ufw allow in on wg0 comment 'WireGuard overlay'",
+        f"sudo ufw allow in on {remote_iface} comment 'PhoneCluster remote access'",
     ]
+    if remote_wg_port:
+        ufw_lines.append(f"sudo ufw allow {remote_wg_port}/udp comment 'PhoneCluster remote access (WireGuard)'")
     for sp in ssh_ports:
         ufw_lines.append(f"sudo ufw allow from {subnet} to any port {sp} proto tcp comment 'PhoneCluster SSH'")
     ufw_lines.extend(

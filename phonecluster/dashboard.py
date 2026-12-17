@@ -2338,6 +2338,16 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
         <h3 style="margin:10px 0 6px;">Recent USB Watchdog Events</h3>
         <div id="usbh-events-table" class="hint">No USB freeze watchdog events recorded yet.</div>
       </div>
+      <div class="card" id="remote-card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">Remote access</h2>
+          <button class="small" onclick="loadRemotePanel()">Refresh</button>
+        </div>
+        <p class="hint" style="margin-top:0;">Reach this dashboard and your exposed apps from outside home, without opening them to the internet. Devices on the VPN reach only the Master, never the phones directly. Terminal: <code class="mono">pc remote status</code>.</p>
+        <div id="remote-chips" class="row" style="margin:0 0 8px 0;"></div>
+        <div id="remote-body" class="hint">Log in to see remote access.</div>
+        <div id="remote-new-device" style="display:none; margin-top:10px; border:1px solid var(--border); border-radius:10px; padding:12px;"></div>
+      </div>
     </section>
 
     <!-- ADVANCED: phones, pairing, USB hub, alerts, TLS, power, secrets -->
@@ -3820,7 +3830,7 @@ function selectTab(name, opts) {
   try { sessionStorage.setItem('pc_tab', name); } catch (_e) { /* private mode */ }
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
-  if (name === 'network') loadNetworkCenter();
+  if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
   if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); loadRadiosPanel(); }
   if (name === 'deploy') loadAppCatalog();
   if (name === 'logs') loadLogsTab();
@@ -7957,6 +7967,162 @@ async function restoreFromDashboard(p, target, now) {
 
 let _radioPollTimer = null;
 let _radioView = null;
+let _remotePollTimer = null;
+
+function _remoteSeen(d, now) {
+  if (d.online) return 'Online' + (d.endpoint ? ' from ' + d.endpoint : '');
+  if (d.last_handshake) return 'Last seen ' + _radioAge(d.last_handshake, now) + ' ago';
+  return 'Never connected';
+}
+
+function renderRemotePanel(v) {
+  const now = Date.now() / 1000;
+  const chips = document.getElementById('remote-chips');
+  const body = document.getElementById('remote-body');
+  if (!chips || !body) return;
+  chips.replaceChildren();
+  body.replaceChildren();
+  const wg = v.wireguard, ts = v.tailscale, svc = v.service || {};
+  const copyPill = (tone, text, cmd) => {
+    const pill = _usbhPill(tone, text);
+    pill.style.cursor = 'pointer';
+    pill.style.whiteSpace = 'normal';
+    pill.title = 'Click to copy: ' + cmd;
+    pill.onclick = () => copyText(cmd, 'Command copied');
+    return pill;
+  };
+  if (!v.login_required) chips.appendChild(copyPill('bad', 'Dashboard login is off: turn it on before using remote access', 'pc dashboard-login on'));
+  if (!wg && !ts) {
+    body.appendChild(_usbhEl('div', 'hint', 'Not set up. Pick one, on the Master:'));
+    [['Tailscale (easiest, works behind any router):', 'pc remote setup tailscale'],
+     ['WireGuard (no account; forward one UDP port on your router):', 'pc remote setup wireguard --endpoint <your public address>']]
+      .forEach(([label, cmd]) => {
+        const line = _usbhEl('div', 'row');
+        line.style.cssText = 'margin:4px 0; gap:8px; align-items:center; flex-wrap:wrap;';
+        line.appendChild(_usbhEl('span', '', label));
+        const c = _usbhEl('code', 'mono', cmd);
+        c.style.cssText = 'cursor:pointer; overflow-wrap:anywhere;';
+        c.title = 'Click to copy';
+        c.onclick = () => copyText(cmd, 'Command copied');
+        line.appendChild(c);
+        body.appendChild(line);
+      });
+    return;
+  }
+  if (ts) {
+    if (!ts.installed) chips.appendChild(_usbhPill('bad', 'Tailscale is not installed on the Master'));
+    else if (!ts.running) chips.appendChild(copyPill('warn', 'Tailscale is not logged in: sudo tailscale up', 'sudo tailscale up'));
+    else {
+      chips.appendChild(_usbhPill('ok', 'Tailscale: ' + (ts.dns_name || (ts.ips || []).join(', '))));
+      (ts.serve || []).forEach(srv => {
+        const pill = _usbhPill('ok', 'Tailnet URL: ' + srv.url);
+        pill.style.cursor = 'pointer';
+        pill.onclick = () => copyText(srv.url, 'Copied ' + srv.url);
+        chips.appendChild(pill);
+      });
+      if (!(ts.serve || []).length) chips.appendChild(copyPill('warn', 'Dashboard not published in the tailnet yet', 'sudo pc remote setup tailscale --apply'));
+    }
+    (ts.funnel || []).forEach(hp => chips.appendChild(copyPill('bad', 'Funnel is ON for ' + hp + ': that is public on the internet. Turn it off', 'sudo tailscale funnel reset')));
+  }
+  if (!wg) return;
+  if (!svc.running) chips.appendChild(copyPill('warn', 'WireGuard sync service not running: run once on the Master', 'sudo pc remote setup wireguard --apply'));
+  else if (!svc.interface_up) chips.appendChild(_usbhPill('bad', 'Tunnel ' + wg.interface + ' is down (journalctl -u wg-quick@' + wg.interface + ')'));
+  else chips.appendChild(_usbhPill('ok', 'WireGuard on UDP ' + wg.listen_port));
+  chips.appendChild(_usbhPill('neutral', 'Devices dial ' + wg.endpoint));
+  if (wg.endpoint_private) chips.appendChild(_usbhPill('warn', wg.endpoint + ' only works at home: use your public address or a dynamic-DNS name'));
+  const url = _usbhEl('div', 'hint', 'On the VPN, open the dashboard at ');
+  url.appendChild(_usbhEl('code', 'mono', wg.dashboard_url));
+  body.appendChild(url);
+  const devices = Array.isArray(v.devices) ? v.devices : [];
+  if (!devices.length) body.appendChild(_usbhEl('div', 'hint', 'No devices yet. Add your phone or laptop below.'));
+  devices.forEach(d => {
+    const row = _usbhEl('div', 'row');
+    row.style.cssText = 'justify-content:space-between; margin:6px 0; gap:8px; flex-wrap:wrap; border:1px solid var(--border); border-radius:10px; padding:8px 10px;';
+    const left = _usbhEl('div');
+    left.appendChild(_usbhEl('strong', 'mono', d.name));
+    left.appendChild(document.createTextNode(' '));
+    left.appendChild(_usbhPill(d.online ? 'ok' : 'neutral', _remoteSeen(d, now)));
+    const facts = [d.ip];
+    if (d.rx_bytes || d.tx_bytes) facts.push(_relSize(d.rx_bytes || 0) + ' in, ' + _relSize(d.tx_bytes || 0) + ' out');
+    const f = _usbhEl('div', 'hint mono', facts.join(' · '));
+    f.style.overflowWrap = 'anywhere';
+    left.appendChild(f);
+    row.appendChild(left);
+    if (v.can_change) {
+      const rm = _usbhEl('button', 'small danger', 'Revoke');
+      rm.onclick = async () => {
+        if (!confirm('Revoke ' + d.name + '? It loses access within a few seconds; add it again to make a new key.')) return;
+        const res = await authPost('/api/remote-access/remove', { name: d.name });
+        if (res && res.error) { showToast(res.error, 'bad'); return; }
+        showToast('Revoked ' + d.name, 'ok');
+        loadRemotePanel();
+      };
+      row.appendChild(rm);
+    }
+    body.appendChild(row);
+  });
+  if (v.can_change) {
+    const add = _usbhEl('button', 'small primary', 'Add a device');
+    add.onclick = addRemoteDevice;
+    body.appendChild(add);
+  } else {
+    body.appendChild(_usbhEl('div', 'hint', 'To add or revoke devices here, turn on dashboard login (pc dashboard-login on), or use pc remote add on the Master.'));
+  }
+}
+
+async function addRemoteDevice() {
+  const name = (prompt('Name for the device (e.g. phone, laptop):', 'phone') || '').trim().toLowerCase();
+  if (!name) return;
+  const res = await authPost('/api/remote-access/add', { name });
+  if (!res || res.error) { showToast((res && res.error) || 'Could not add the device', 'bad'); return; }
+  const box = document.getElementById('remote-new-device');
+  box.replaceChildren();
+  box.appendChild(_usbhEl('strong', '', 'Set up ' + res.device.name + ' (' + res.device.ip + ')'));
+  box.appendChild(_usbhEl('div', 'hint', 'Phone: in the WireGuard app tap + then Scan from QR code. Laptop: download the file and import it. This is shown once: the private key is not kept on the Master.'));
+  const img = document.createElement('img');
+  img.alt = 'WireGuard config QR code for ' + res.device.name;
+  img.src = 'data:image/svg+xml;base64,' + btoa(res.qr_svg);
+  img.style.cssText = 'width:min(320px,100%); height:auto; display:block; margin:10px 0; background:#fff; border-radius:8px; image-rendering:pixelated;';
+  box.appendChild(img);
+  const acts = _usbhEl('div', 'row');
+  acts.style.cssText = 'gap:8px; margin:0; flex-wrap:wrap;';
+  const dl = _usbhEl('button', 'small', 'Download ' + res.device.name + '.conf');
+  dl.onclick = () => {
+    const blob = new Blob([res.config], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'phonecluster-' + res.device.name + '.conf';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const done = _usbhEl('button', 'small ghost', 'Done (hide the key)');
+  done.onclick = () => { box.replaceChildren(); box.style.display = 'none'; };
+  acts.appendChild(dl);
+  acts.appendChild(done);
+  box.appendChild(acts);
+  box.style.display = '';
+  loadRemotePanel();
+}
+
+async function loadRemotePanel() {
+  if (!getToken()) return;
+  try {
+    const r = await apiFetch('/api/remote-access', { timeoutMs: 10000 });
+    const d = await readJsonSafe(r);
+    if (!r.ok || !d) {
+      const body = document.getElementById('remote-body');
+      if (body) body.textContent = 'Could not load remote access: ' + ((d && d.error) || ('HTTP ' + r.status));
+      return;
+    }
+    renderRemotePanel(d);
+    clearTimeout(_remotePollTimer);
+    if ((d.devices || []).length && document.getElementById('panel-network')?.classList.contains('active')) {
+      _remotePollTimer = setTimeout(loadRemotePanel, 20000);
+    }
+  } catch (_e) {
+    /* keep existing state */
+  }
+}
 
 function _radioShortDevice(dev) {
   const s = String(dev || '');
@@ -10775,6 +10941,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/cron",
             "/api/reliability",
             "/api/serial-bridges",
+            "/api/remote-access",
             "/api/standby",
             "/api/ingress/hostnames",
             "/api/ingress/dns-rewrites",
@@ -10925,6 +11092,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 with self.server.controller.config_lock:
                     cfg_snap = self.server.controller.config
                 view = dashboard_view(cfg_snap)
+                view["can_change"] = self.server.login_required()
+                self._send_json(HTTPStatus.OK, view)
+            elif path == "/api/remote-access":
+                from .remote_access import dashboard_view as remote_view
+
+                with self.server.controller.config_lock:
+                    cfg_snap = self.server.controller.config
+                try:
+                    view = remote_view(cfg_snap)
+                except ValueError as exc:
+                    view = {"mode": "", "wireguard": None, "tailscale": None, "devices": [], "service": {},
+                            "login_required": bool(cfg_snap.dashboard_require_auth), "error": str(exc)}
                 view["can_change"] = self.server.login_required()
                 self._send_json(HTTPStatus.OK, view)
             elif path == "/api/cron":
@@ -11413,6 +11592,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/failover/restore",
             "/api/serial-bridges/add",
             "/api/serial-bridges/remove",
+            "/api/remote-access/add",
+            "/api/remote-access/remove",
             "/api/ingress/hostname/register",
             "/api/ingress/hostname/remove",
         }
@@ -13969,6 +14150,34 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"ok": True, "bridge": saved.__dict__})
                 else:
                     sb.remove_bridge(sb.validate_name(body.get("name")))
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})
+            except (ValueError, TypeError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        elif path in {"/api/remote-access/add", "/api/remote-access/remove"}:
+            # A new device key lets someone into the network from outside: dashboard login only.
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from . import remote_access as ra
+            from .qr import encode as qr_encode
+            from .qr import to_svg
+
+            try:
+                if path.endswith("/add"):
+                    device, private, state = ra.add_device(str(body.get("name") or ""))
+                    with self.server.controller.config_lock:
+                        cfg_snap = self.server.controller.config
+                    from .net_config import wireguard_firewall
+
+                    conf = ra.client_config(state, device, private, dashboard_port=int(cfg_snap.dashboard_port or 8080),
+                                            exposed=wireguard_firewall(cfg_snap, table=ra.NFT_TABLE)["ingress"])
+                    public = {k: device[k] for k in ("name", "ip", "created")}
+                    self._send_json(HTTPStatus.OK, {"ok": True, "device": public, "config": conf,
+                                                    "qr_svg": to_svg(qr_encode(ra.qr_payload(conf)))})
+                else:
+                    ra.remove_device(str(body.get("name") or ""))
                     self._send_json(HTTPStatus.OK, {"ok": True})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})

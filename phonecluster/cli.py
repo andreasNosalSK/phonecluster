@@ -5092,6 +5092,278 @@ def _cmd_serial_bridge(args: argparse.Namespace) -> int:
         return 2
 
 
+def _remote_state_file(args: argparse.Namespace) -> Path:
+    """The user's device list, also when run under sudo (where HOME may be /root)."""
+    from .remote_access import user_state_file
+
+    explicit = str(getattr(args, "state", "") or "").strip()
+    return Path(explicit) if explicit else user_state_file()
+
+
+def _give_back_to_sudo_user(path: Path) -> None:
+    """Files written under sudo into the user's home stay owned by the user."""
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if os.geteuid() == 0 and uid and gid:
+        for p in (path.parent, path):
+            try:
+                os.chown(p, int(uid), int(gid))
+            except OSError:
+                pass
+
+
+def _cmd_remote(args: argparse.Namespace) -> int:
+    """`pc remote`: reach the dashboard and exposed apps from outside home, over WireGuard or Tailscale."""
+    import shutil as _shutil
+    import threading as _threading
+
+    from . import remote_access as ra
+    from .qr import encode as qr_encode
+    from .qr import to_terminal
+
+    action = getattr(args, "remote_action", None) or "status"
+    as_json = bool(getattr(args, "json", False))
+    state_file = _remote_state_file(args)
+    cfg_path = resolve_config_path(args.config).resolve()
+    try:
+        cfg = load_config(cfg_path) if cfg_path.is_file() else None
+        dash_port = int(getattr(cfg, "dashboard_port", 8080) or 8080)
+
+        if action == "status":
+            if cfg is None:
+                print(f"Error: no cluster config at {cfg_path}", file=sys.stderr)
+                return 2
+            view = ra.dashboard_view(cfg, state_file=state_file)
+            if as_json:
+                print(json.dumps(view, indent=2))
+                return 0
+            ts = view["tailscale"]
+            wg = view["wireguard"]
+            if not wg and not ts:
+                print("Remote access is not set up. Pick one:")
+                print("  pc remote setup tailscale             (easiest; works behind any router, also CGNAT)")
+                print("  pc remote setup wireguard --endpoint <your public address>   (no account; one router port)")
+                return 0
+            if not view["login_required"]:
+                print("WARNING: dashboard login is off, so anyone who reaches the dashboard can use it. pc dashboard-login on")
+            if wg:
+                svc = view["service"]
+                print(f"WireGuard: {wg['endpoint']} -> {ra.INTERFACE} {wg['server_ip']} (UDP {wg['listen_port']})")
+                print(f"  dashboard over the VPN: {wg['dashboard_url']}")
+                if not svc["running"]:
+                    print("  sync service: not running (sudo pc remote setup wireguard --apply)")
+                elif not svc["interface_up"]:
+                    print(f"  tunnel {ra.INTERFACE} is down; see journalctl -u wg-quick@{ra.INTERFACE}")
+                print("  devices:" if view["devices"] else "  devices: none yet. Add one: pc remote add <name>")
+                for d in view["devices"]:
+                    if d["online"]:
+                        seen = f"online from {d['endpoint'] or '?'}"
+                    elif d["last_handshake"]:
+                        seen = f"last seen {time.strftime('%Y-%m-%d %H:%M', time.localtime(d['last_handshake']))}"
+                    else:
+                        seen = "never connected"
+                    print(f"    {d['name']:<16} {d['ip']:<15} {seen}")
+            if ts:
+                if not ts["installed"]:
+                    print("Tailscale: not installed (curl -fsSL https://tailscale.com/install.sh | sh)")
+                elif not ts["running"]:
+                    print("Tailscale: installed but not logged in (sudo tailscale up)")
+                else:
+                    print(f"Tailscale: {ts['dns_name'] or ', '.join(ts['ips'])}")
+                    for srv in ts["serve"]:
+                        print(f"  serving {srv['url']} -> {srv['proxy']} (tailnet only)")
+                    if not ts["serve"]:
+                        print("  dashboard not published yet: sudo pc remote setup tailscale --apply")
+                for hp in ts.get("funnel") or []:
+                    print(f"  WARNING: Funnel is ON for {hp}: that makes it public on the internet. "
+                          "Turn it off: sudo tailscale funnel reset")
+            return 0
+
+        if action == "setup":
+            if cfg is None:
+                print(f"Error: no cluster config at {cfg_path}", file=sys.stderr)
+                return 2
+            if not cfg.dashboard_require_auth:
+                print("Error: turn on dashboard login first (pc dashboard-login on). Through a tunnel the dashboard "
+                      "must still ask for the Master token.", file=sys.stderr)
+                return 2
+            if args.method == "tailscale":
+                info = ra.tailscale_info()
+                if not info["installed"]:
+                    print("Tailscale is not installed. Install it on the Master, then run this again:")
+                    print("  curl -fsSL https://tailscale.com/install.sh | sh")
+                    return 1
+                if not info["running"]:
+                    print("Tailscale is installed but not logged in. Run, and open the link it prints:")
+                    print("  sudo tailscale up")
+                    return 1
+                serve = ra.tailscale_serve_command(dash_port)
+                if not args.apply:
+                    print("Publishes the dashboard in your tailnet only (not on the internet). Run with --apply, or:")
+                    print("  sudo " + " ".join(serve))
+                    return 0
+                res = subprocess.run(serve, capture_output=True, text=True, timeout=60)
+                if res.returncode != 0:
+                    print(f"Error: {' '.join(serve)}: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+                    print("Not root? Run it with sudo, or allow your user once: sudo tailscale set --operator=$USER",
+                          file=sys.stderr)
+                    return 1
+                path = state_file
+                ra.setup_tailscale(state_file=path)
+                _give_back_to_sudo_user(path)
+                name = info["dns_name"] or (info["ips"][0] if info["ips"] else "this machine")
+                print(f"Dashboard published in your tailnet: https://{name}/")
+                print("Open it from any device logged in to the same tailnet. Funnel (public access) stays off.")
+                return 0
+
+            # wireguard
+            if not args.endpoint and not ra.load_state(state_file).get("wireguard"):
+                print("Error: --endpoint is required: the public address of your home, e.g. myhome.duckdns.org "
+                      "(a dynamic-DNS name keeps working when your IP changes)", file=sys.stderr)
+                return 2
+            prev = ra.load_state(state_file).get("wireguard") or {}
+            state = ra.setup_wireguard(args.endpoint or prev.get("endpoint"),
+                                       subnet=args.subnet or prev.get("subnet") or ra.DEFAULT_SUBNET,
+                                       listen_port=args.listen_port or prev.get("listen_port") or ra.DEFAULT_LISTEN_PORT,
+                                       state_file=state_file)
+            _give_back_to_sudo_user(state_file)
+            wg = state["wireguard"]
+            port = wg["listen_port"]
+            if ra.endpoint_is_private(wg["endpoint"]):
+                print(f"Note: {wg['endpoint']} is a home-network address; devices outside home can't reach it. "
+                      "Use your public IP or a dynamic-DNS name.")
+            if not args.apply:
+                print(f"Saved WireGuard server ({wg['endpoint']}, VPN {wg['subnet']}) to {state_file}.")
+                print("Next: sudo pc remote setup wireguard --apply   (installs the tunnel and its sync service)")
+                return 0
+            if os.geteuid() != 0:
+                print("Error: --apply needs root: run the same command with sudo", file=sys.stderr)
+                return 2
+            missing = [t for t in ("wg", "wg-quick", "nft") if not _shutil.which(t)]
+            if missing:
+                print(f"Error: {', '.join(missing)} not found. Install: sudo apt install wireguard-tools nftables",
+                      file=sys.stderr)
+                return 1
+            found = _shutil.which("pc")
+            pc_path: str | list[str] = found if found else [sys.executable, "-m", "phonecluster.cli"]
+            unit = ra.sync_unit(pc_path=pc_path, config_path=str(cfg_path), state_file=str(state_file))
+            ra.apply_wireguard(state, cfg)
+            tmp = ra.SYNC_UNIT_PATH.with_suffix(".tmp")
+            tmp.write_text(unit, encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, ra.SYNC_UNIT_PATH)
+            for argv in (["systemctl", "daemon-reload"], ["systemctl", "enable", f"wg-quick@{ra.INTERFACE}"],
+                         ["systemctl", "enable", "--now", ra.SYNC_UNIT_PATH.name],
+                         ["systemctl", "restart", ra.SYNC_UNIT_PATH.name]):
+                res = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+                if res.returncode != 0:
+                    print(f"Error: {' '.join(argv)}: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+                    return 1
+            lan_ip = ""
+            try:
+                from .net_config import _detect_master_ip
+
+                lan_ip = _detect_master_ip(cfg)
+            except Exception:
+                pass
+            print(f"WireGuard is up on {ra.INTERFACE} ({wg['subnet']}); {ra.SYNC_UNIT_PATH.name} keeps devices in sync.")
+            print(f"On your router, forward UDP {port} to {lan_ip or 'this machine'} (only this one port).")
+            print("No public IPv4 from your provider (CGNAT)? Port forwarding can't work there: use pc remote setup tailscale.")
+            print("Using pc netguard's firewall? Re-apply it so the tunnel port is let in.")
+            print("Then add a device: pc remote add phone")
+            return 0
+
+        if action == "add":
+            device, private, state = ra.add_device(args.name, state_file=state_file)
+            exposed = []
+            if cfg is not None:
+                from .net_config import wireguard_firewall
+
+                exposed = wireguard_firewall(cfg, table=ra.NFT_TABLE)["ingress"]
+            conf = ra.client_config(state, device, private, dashboard_port=dash_port, exposed=exposed)
+            out = str(getattr(args, "out", "") or "").strip()
+            if out:
+                dest = Path(out)
+                fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(conf)
+            if as_json:
+                print(json.dumps({"device": device, "config": conf, "saved": out or None}, indent=2))
+                return 0
+            print(f"Added '{device['name']}' as {device['ip']}. This is shown once; the private key is not kept.")
+            if not args.no_qr:
+                print("Scan with the WireGuard app (+ > Scan from QR code):")
+                print(to_terminal(qr_encode(ra.qr_payload(conf))))
+            if out:
+                print(f"Config saved to {out} (import it in the WireGuard app, then delete the file).")
+            else:
+                print("--- config (for a laptop: save as phonecluster.conf and import it) ---")
+                print(conf)
+            if not ra.read_status()["running"]:
+                print("The sync service isn't running, so the Master doesn't know this device yet: "
+                      "sudo pc remote setup wireguard --apply")
+            return 0
+
+        if action == "remove":
+            try:
+                ra.remove_device(args.name, state_file=state_file)
+            except KeyError as exc:
+                print(f"Error: {exc.args[0]}", file=sys.stderr)
+                return 2
+            print(f"Removed '{args.name}'. Its key stops working within a few seconds.")
+            return 0
+
+        if action == "sync":
+            if os.geteuid() != 0:
+                print("Error: pc remote sync runs as root from the sync service", file=sys.stderr)
+                return 2
+            stop = _threading.Event()
+            print(f"Keeping {ra.INTERFACE} in sync with {state_file}")
+            try:
+                ra.follow(state_file, cfg_path, stop, log=lambda m: print(m, flush=True))
+            except KeyboardInterrupt:
+                stop.set()
+            return 0
+
+        if action == "off":
+            steps: list[list[str]] = []
+            state = ra.load_state(state_file)
+            if state.get("wireguard"):
+                steps += [["systemctl", "disable", "--now", ra.SYNC_UNIT_PATH.name],
+                          ["systemctl", "disable", "--now", f"wg-quick@{ra.INTERFACE}"]]
+            if state.get("tailscale"):
+                steps.append(["tailscale", "serve", "--https=443", "off"])
+            if not steps:
+                print("Remote access is not set up.")
+                return 0
+            if not args.apply:
+                print("Turns remote access off (devices and keys are kept; setup --apply turns it back on):")
+                for argv in steps:
+                    print("  sudo " + " ".join(argv))
+                print("Run with --apply under sudo to do it.")
+                return 0
+            if os.geteuid() != 0:
+                print("Error: --apply needs root: run the same command with sudo", file=sys.stderr)
+                return 2
+            failed = False
+            for argv in steps:
+                res = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+                if res.returncode != 0:
+                    failed = True
+                    print(f"Warning: {' '.join(argv)}: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+            state["mode"] = ""
+            state.pop("tailscale", None)
+            ra.save_state(state, state_file)
+            _give_back_to_sudo_user(state_file)
+            print("Remote access is off." if not failed else "Remote access is off, with warnings above.")
+            return 1 if failed else 0
+
+        print(f"Unknown remote action: {action}", file=sys.stderr)
+        return 2
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
 def _cmd_storage_audit(args: argparse.Namespace) -> int:
     from .storage_guard import enforce_log_rotation_caps, run_storage_audit
 
@@ -7468,6 +7740,31 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_sb_svc = sb_sub.add_parser("service", help="systemd service that keeps the bridges running (preview; --apply under sudo)")
     p_sb_svc.add_argument("--apply", action="store_true", help="Install, enable and start it (needs root)")
     p_sb.set_defaults(func=_cmd_serial_bridge)
+
+    # remote: reach the cluster from outside home (WireGuard on the Master, or Tailscale)
+    p_rm = sub.add_parser("remote", help="Safe remote access from outside home (WireGuard with QR codes, or Tailscale)")
+    rm_sub = p_rm.add_subparsers(dest="remote_action")
+    p_rm_st = rm_sub.add_parser("status", help="What is set up, and which devices are connected")
+    p_rm_st.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_rm_setup = rm_sub.add_parser("setup", help="Set up WireGuard or Tailscale (needs dashboard login on)")
+    p_rm_setup.add_argument("method", choices=["wireguard", "tailscale"])
+    p_rm_setup.add_argument("--endpoint", default="", help="WireGuard: your home's public address, e.g. myhome.duckdns.org[:51820]")
+    p_rm_setup.add_argument("--subnet", default="", help="WireGuard: VPN address range (default: 10.77.0.0/24)")
+    p_rm_setup.add_argument("--listen-port", type=int, default=0, help="WireGuard: UDP port to forward on the router (default: 51820)")
+    p_rm_setup.add_argument("--apply", action="store_true", help="Install and start it (needs root)")
+    p_rm_add = rm_sub.add_parser("add", help="Add a device; prints a QR code for the WireGuard app")
+    p_rm_add.add_argument("name", help="Device name, e.g. phone or laptop")
+    p_rm_add.add_argument("--out", default="", help="Also save the config to this file (mode 600)")
+    p_rm_add.add_argument("--no-qr", action="store_true", help="Don't print the QR code")
+    p_rm_add.add_argument("--json", action="store_true", help="Output raw JSON (includes the private key)")
+    p_rm_rm = rm_sub.add_parser("remove", help="Revoke a device")
+    p_rm_rm.add_argument("name")
+    p_rm_off = rm_sub.add_parser("off", help="Turn remote access off (keeps devices; preview, --apply under sudo)")
+    p_rm_off.add_argument("--apply", action="store_true", help="Do it (needs root)")
+    p_rm_sync = rm_sub.add_parser("sync", help=argparse.SUPPRESS)
+    for sp in (p_rm_st, p_rm_setup, p_rm_add, p_rm_rm, p_rm_off, p_rm_sync):
+        sp.add_argument("--state", default="", help=argparse.SUPPRESS)
+    p_rm.set_defaults(func=_cmd_remote)
 
     p_sa = sub.add_parser("storage-audit", help="Audit Master tmpfs runtime, MicroSD wear posture, free space & log caps")
     p_sa.add_argument("--cap-logs", action="store_true", help="Enforce rolling log rotation caps on oversized state logs")
