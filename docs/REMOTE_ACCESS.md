@@ -92,6 +92,14 @@ The dashboard does the same under **Network → Remote access**. It shows each d
 If you use `pc netguard`'s firewall, re-apply it after setup. It lets in the `pcwg0` interface and, while WireGuard remote
 access is set up, the WireGuard UDP port.
 
+## The dashboard as a phone app
+
+Over Tailscale the dashboard is HTTPS, so phones can install it: open `https://<master>.<tailnet>.ts.net/` and use
+**Settings → Phone app → Install the app** (Android, desktop Chrome or Edge), or **Share → Add to Home Screen** on
+iPhone. The app shows a badge with the number of problems on its icon. Opened while the Master can't be reached, it shows
+a page saying so instead of a browser error. Plain `http://` addresses on the home network can't be installed, only
+bookmarked.
+
 ## Turning it off
 
 ```bash

@@ -102,7 +102,7 @@ class TestHomeScreenInstall(unittest.TestCase):
         sw = SERVICE_WORKER_JS.decode("utf-8")
         for path in PWA_PNG_ICONS:
             self.assertIn("'" + path + "'", sw)
-        self.assertIn("phonecluster-pwa-static-v2", sw)
+        self.assertIn("phonecluster-pwa-static-v3", sw)
         self.assertNotIn("'/'", sw.split("STATIC_ASSETS = [", 1)[1].split("];", 1)[0])  # the page itself is never cached
 
 

@@ -31,6 +31,7 @@ PWA_ICON_PATH = "/pwa/icon.svg"
 PWA_CSS_PATH = "/pwa/mobile.css"
 PWA_SW_PATH = "/pwa/sw.js"
 PWA_REGISTER_PATH = "/pwa/register.js"
+PWA_OFFLINE_PATH = "/pwa/offline.html"
 # PNG icons for home-screen installs (Android wants 192/512 PNGs; iOS only reads apple-touch-icon PNGs).
 PWA_PNG_ICONS: dict[str, tuple[int, str]] = {
     "/pwa/icon-192.png": (192, "rounded"),
@@ -45,6 +46,15 @@ PWA_STATIC_CACHE_PATHS: tuple[str, ...] = (
     PWA_ICON_PATH,
     PWA_CSS_PATH,
     *PWA_PNG_ICONS,
+    PWA_OFFLINE_PATH,
+)
+
+# Long-press shortcuts on the installed app's icon; the dashboard opens the tab named in ?tab=.
+PWA_SHORTCUTS: tuple[tuple[str, str, str], ...] = (
+    ("Apps", "apps", "Running apps, backups and USB radios"),
+    ("Deploy", "deploy", "Install an app or stack"),
+    ("Logs", "logs", "Logs and logins"),
+    ("Remote access", "network", "Devices on the VPN"),
 )
 
 PWA_ROUTES: tuple[str, ...] = (
@@ -54,6 +64,7 @@ PWA_ROUTES: tuple[str, ...] = (
     PWA_SW_PATH,
     PWA_REGISTER_PATH,
     *PWA_PNG_ICONS,
+    PWA_OFFLINE_PATH,
 )
 
 
@@ -97,6 +108,11 @@ def build_web_manifest(
             {"src": "/pwa/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
             {"src": "/pwa/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
             {"src": "/pwa/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ],
+        "shortcuts": [
+            {"name": label, "short_name": label, "description": desc, "url": f"/?tab={tab}",
+             "icons": [{"src": "/pwa/icon-192.png", "sizes": "192x192", "type": "image/png"}]}
+            for label, tab, desc in PWA_SHORTCUTS
         ],
     }
     return (json.dumps(manifest, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
@@ -334,8 +350,10 @@ SERVICE_WORKER_JS: bytes = """/* PhoneCluster offline-safe Service Worker (stati
  */
 'use strict';
 
-const CACHE_NAME = 'phonecluster-pwa-static-v2';
+const CACHE_NAME = 'phonecluster-pwa-static-v3';
+const OFFLINE_PAGE = '/pwa/offline.html';
 const STATIC_ASSETS = [
+  '/pwa/offline.html',
   '/pwa/manifest.json',
   '/pwa/icon.svg',
   '/pwa/mobile.css',
@@ -400,6 +418,20 @@ self.addEventListener('fetch', function (event) {
   } catch (_err) {
     return;
   }
+  // Opening the app while the Master is out of reach (away without the VPN, Master off): show a
+  // friendly page instead of the browser's error. The dashboard itself is never served from cache.
+  if (req.mode === 'navigate' && req.method === 'GET' && url.origin === self.location.origin) {
+    event.respondWith(
+      fetch(req).catch(function () {
+        return caches.match(OFFLINE_PAGE).then(function (page) {
+          return page || new Response('PhoneCluster: the Master cannot be reached.', {
+            status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          });
+        });
+      })
+    );
+    return;
+  }
   if (isNetworkOnlyRequest(req, url)) {
     return;
   }
@@ -420,6 +452,48 @@ self.addEventListener('fetch', function (event) {
     })
   );
 });
+""".encode("utf-8")
+
+
+OFFLINE_HTML: bytes = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta http-equiv="refresh" content="20" />
+<meta name="theme-color" content="#0f1012" />
+<title>PhoneCluster: can't reach the Master</title>
+<style>
+  :root { color-scheme: dark light; --bg: #0f1012; --panel: #18191c; --text: #ececef; --muted: #a3a3ad; --accent: #e2574c; }
+  @media (prefers-color-scheme: light) { :root { --bg: #f6f6f7; --panel: #ffffff; --text: #17181b; --muted: #5c5d66; } }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text);
+         font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         padding: env(safe-area-inset-top, 0) 16px env(safe-area-inset-bottom, 0); box-sizing: border-box; }
+  main { max-width: 420px; background: var(--panel); border-radius: 16px; padding: 24px; }
+  img { width: 56px; height: 56px; }
+  h1 { font-size: 1.25rem; margin: 12px 0 8px; }
+  p, li { color: var(--muted); }
+  ul { padding-left: 1.2em; }
+  code { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--text); }
+  a.btn { display: inline-block; margin-top: 8px; background: var(--accent); color: #fff; text-decoration: none;
+          padding: 10px 18px; border-radius: 10px; font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <img src="/pwa/icon.svg" alt="" />
+  <h1>Can't reach the Master</h1>
+  <p>Your cluster may be fine. This device just can't get to the Master right now.</p>
+  <ul>
+    <li>Away from home? Turn on your VPN (WireGuard or Tailscale).</li>
+    <li>At home? Check you are on the home Wi-Fi.</li>
+    <li>Still nothing? Check the Master is powered on. On it, <code>pc remote status</code> shows remote access.</li>
+  </ul>
+  <a class="btn" href="/">Try again</a>
+  <p>Retrying by itself every 20 seconds.</p>
+</main>
+</body>
+</html>
 """.encode("utf-8")
 
 
@@ -485,6 +559,8 @@ def get_pwa_asset(
             "application/javascript; charset=utf-8",
             {"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
         )
+    if clean_path == PWA_OFFLINE_PATH:
+        return (OFFLINE_HTML, "text/html; charset=utf-8", {"Cache-Control": "public, max-age=3600"})
     if clean_path == PWA_REGISTER_PATH:
         return (
             PWA_REGISTER_JS.encode("utf-8"),
