@@ -150,6 +150,15 @@ class BatteryHealthGuard:
     ) -> dict[str, Any]:
         """Evaluate one node's battery telemetry for Li-Po swell-risk and critical discharge."""
         ts = float(self._now_fn() if now is None else now)
+        if isinstance(health, dict) and (health.get("has_battery") is False or health.get("no_battery")):
+            # No battery in the phone (removed, or a board with none): nothing can swell or run flat.
+            with self._lock:
+                self._float_since.pop(node_id, None)
+            result = {"node_id": node_id, "risk_level": "ok", "findings": [], "float_hours": 0.0,
+                      "details": {}, "no_battery": True, "evaluated_at": int(ts)}
+            with self._lock:
+                self._last_status_by_node[node_id] = result
+            return result
         det = extract_battery_details(health)
         findings: list[dict[str, str]] = []
 
@@ -355,6 +364,38 @@ class BatteryHealthGuard:
 # ---------------------------------------------------------------------------
 # Node Cordon, Uncordon & App Drain (`pc node cordon | uncordon | drain`)
 # ---------------------------------------------------------------------------
+
+def set_no_battery(
+    controller: Any,
+    node_id: str,
+    no_battery: bool,
+    *,
+    save_config_fn: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Mark a phone as running without a battery (or with one again), save it and tell the phone.
+
+    Without a battery the swell-risk checks and charge limiting skip it, and its power is never switched off.
+    """
+    clean_id = validate_node_id(node_id)
+    with controller.config_lock:
+        node = controller.config.get_node(clean_id)
+        prev = node.no_battery
+        node.no_battery = bool(no_battery)
+        if save_config_fn is not None:
+            try:
+                save_config_fn()
+            except Exception:
+                node.no_battery = prev
+                raise
+    pushed: dict[str, Any] = {}
+    push = getattr(controller, "push_config_to_node", None)
+    if callable(push):
+        try:
+            pushed = push(node)
+        except Exception as exc:  # the Master already treats it right; the phone learns on the next push
+            pushed = {"ok": False, "error": str(exc)}
+    return {"node_id": clean_id, "no_battery": bool(no_battery), "changed": prev != bool(no_battery), "pushed": pushed}
+
 
 def cordon_node(
     controller: Any,

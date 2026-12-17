@@ -36,7 +36,8 @@ def done(steps):
 class TestBuild(unittest.TestCase):
     def test_a_new_cluster_has_everything_to_do_in_order(self) -> None:
         steps = sc.build(_ctrl(_cfg()), login_required=False, remote_mode=lambda: "")
-        self.assertEqual([s["id"] for s in steps], ["login", "phone", "app", "backups", "alerts", "remote", "phone-app"])
+        self.assertEqual([s["id"] for s in steps],
+                         ["login", "phone", "batteries", "app", "backups", "alerts", "remote", "phone-app"])
         self.assertFalse(any(s["done"] for s in steps))
         by_id = {s["id"]: s for s in steps}
         self.assertEqual(by_id["backups"]["action"], "backups-on")
@@ -44,11 +45,11 @@ class TestBuild(unittest.TestCase):
 
     def test_steps_tick_off_from_real_state(self) -> None:
         cfg = _cfg(dashboard_require_auth=True, alerts=AlertsConfig(enabled=True, ntfy_url="https://ntfy.sh/my-cluster"))
-        cfg.nodes.append(NodeConfig(id="pixel", host="192.168.1.20", role="worker"))
+        cfg.nodes.append(NodeConfig(id="pixel", host="192.168.1.20", role="worker", no_battery=True))
         steps = sc.build(_ctrl(cfg, deployed={"jellyfin": {"node_id": "pixel"}}, backups_on=True),
                          login_required=True, remote_mode=lambda: "tailscale")
-        self.assertEqual(done(steps), {"login": True, "phone": True, "app": True, "backups": True, "alerts": True,
-                                       "remote": True, "phone-app": False})
+        self.assertEqual(done(steps), {"login": True, "phone": True, "batteries": True, "app": True, "backups": True,
+                                       "alerts": True, "remote": True, "phone-app": False})
         by_id = {s["id"]: s for s in steps}
         self.assertEqual(by_id["backups"]["action"], "", "no Turn on button once backups are on")
         self.assertIn("1 phone in", by_id["phone"]["detail"])

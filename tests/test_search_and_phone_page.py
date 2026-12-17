@@ -44,7 +44,7 @@ class TestPhonePage(unittest.TestCase):
         self.assertIn('id="phone-modal"', DASHBOARD_HTML)
         self.assertIn('data-action="page" onclick="openPhonePage(', DASHBOARD_HTML, "button on each phone card")
         self.assertIn("pg.onclick = () => openPhonePage(nodeMatch[1])", DASHBOARD_HTML, "from Needs attention")
-        self.assertIn("if (_phonePageId && !document.getElementById('phone-modal')?.hidden) renderPhonePage();",
+        self.assertIn("if (_phonePageId && !_phoneBusy && !document.getElementById('phone-modal')?.hidden) renderPhonePage();",
                       DASHBOARD_HTML, "stays live while open")
 
     def test_page_contents_and_actions(self) -> None:

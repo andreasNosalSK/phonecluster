@@ -258,6 +258,7 @@ Install Tier 2 Debian 13 directly with `pc onboard usb --mode tier2-debian --ver
 Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (accelerates swelling):
 - **Unrooted (Tier 1):** Configure `pc charge-loop` or `safety.battery_webhook_url` to toggle a smart plug / Home Assistant automation between **45% and 60%**.
 - **Rooted (Tier 2/3):** `pc onboard` configures [`vr-25/acc`](https://github.com/vr-25/acc) automatically (`pc=60 rc=55 mcv=3900 mcc=500`).
+- **No battery at all:** with the battery removed and the phone powered by a regulator or dummy battery, mark it with `pc node no-battery <phone> on` (or **Runs without a battery** on its phone page). Battery alerts and charge limiting then skip it, and the cluster never switches its power off.
 - **Cooling:** Stand phones **vertically with airflow gaps** — never stack flat.
 
 ---

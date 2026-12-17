@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **Phones without a battery (`pc node no-battery <phone> on|off`, or Runs without a battery on the phone page):** for phones whose battery was removed and that run from a regulator or dummy battery. The Master marks their health `has_battery: false` even if the board still reports a "battery". The phone is told on the next settings push and remembers it. Both battery guards (Master and phone) skip them, so a dummy battery showing DEAD or 0% raises no alerts or cordons. The charge loop never switches their power off, and a manual `pc charge-loop off` is refused.
+- **Battery care in the dashboard:**
+  - Needs attention lists swell-risk findings from the battery guard (with **Open phone**).
+  - The phone page has a **Battery and power** section: battery health and status, risk findings, and the no-battery switch.
+  - The setup checklist has a **Protect the batteries** step. It is done when every phone runs without a battery or is kept at 45–60% by `pc charge-loop`.
 - **Dashboard search (Ctrl+K, or 🔍 Search in the header):** type a phone, an app or a word like "backup", "login" or "radio". Results are tabs, every card on every tab, phones, running apps and apps from the catalog. Enter opens it: the tab with the card highlighted, the phone's page, or an app's deploy page. Keyboard navigation with ↑/↓/Enter/Esc and screen-reader labels.
 - **A page for each phone** (the **Phone page** button on each phone card, search, or **Open phone** in Needs attention):
   - status, CPU, memory, temperature (and where work pauses), battery and charging, jobs, reply time and uptime

@@ -30,6 +30,20 @@ def alerts_configured(config: Any) -> bool:
                ("ntfy_url", "telegram_chat_id", "discord_webhook_url", "webhook_url"))
 
 
+def battery_protection(config: Any) -> dict[str, Any]:
+    """Which worker phones are safe from battery swelling: no battery at all, or kept at 45-60% by pc charge-loop."""
+    raw = getattr(config, "charge_loop", {}) or {}
+    loop_on = bool(isinstance(raw, dict) and raw.get("enabled"))
+    plugs = set((raw.get("node_plugs") or {}) if isinstance(raw, dict) else {})
+    uhub = isinstance(raw, dict) and raw.get("backend") == "uhubctl_socket"
+    phones = [n for n in getattr(config, "nodes", []) or [] if getattr(n, "role", "") != "master"]
+    unprotected = [n.id for n in phones
+                   if not getattr(n, "no_battery", False)
+                   and not (loop_on and (n.id in plugs or (uhub and getattr(n, "usb_serial", ""))))]
+    return {"phones": len(phones), "no_battery": sum(1 for n in phones if getattr(n, "no_battery", False)),
+            "unprotected": unprotected}
+
+
 def build(controller: Any, *, login_required: bool,
           remote_mode: Callable[[], str] | None = None) -> list[dict[str, Any]]:
     """The checklist, in the order a new owner should do it. Never raises: an unknown step counts as not done."""
@@ -61,6 +75,7 @@ def build(controller: Any, *, login_required: bool,
               f"{len(phones)} phone{'s' if len(phones) != 1 else ''} in the cluster." if phones else
               "Plug a phone into the Master with USB debugging on, or pair one over Wi-Fi.",
               command="pc adb setup", tab="setup"),
+        _battery_step(cfg),
         _step("app", "Deploy an app", bool(deployed),
               f"{len(deployed)} app{'s' if len(deployed) != 1 else ''} running." if deployed else
               "Pick one from the catalog: Home Assistant, Jellyfin, a Minecraft server and 250 more.",
@@ -81,6 +96,25 @@ def build(controller: Any, *, login_required: bool,
         _step("phone-app", "Install the phone app", False,
               "The dashboard on your home screen, with a badge when something needs attention.", tab="settings"),
     ]
+
+
+def _battery_step(cfg: Any) -> dict[str, Any]:
+    bp = battery_protection(cfg)
+    if not bp["phones"]:
+        return _step("batteries", "Protect the batteries", False,
+                     "Add a phone first. Phones on a charger around the clock can swell; this step makes sure they don't.",
+                     tab="overview")
+    if not bp["unprotected"]:
+        detail = ("All phones run without a battery." if bp["no_battery"] == bp["phones"] else
+                  "Every phone runs without a battery or is kept at 45-60% charge.")
+        return _step("batteries", "Protect the batteries", True, detail, tab="overview")
+    names = ", ".join(bp["unprotected"][:6]) + ("…" if len(bp["unprotected"]) > 6 else "")
+    return _step("batteries", "Protect the batteries", False,
+                 f"Not protected yet: {names}. Either remove the battery and power the phone from a regulator, then "
+                 "switch on 'Runs without a battery' on its phone page; or keep it at 45-60% with pc charge-loop "
+                 "(smart plug or USB hub port).",
+                 command=f"pc node no-battery {bp['unprotected'][0]} on", tab="overview",
+                 action="open-phone:" + bp["unprotected"][0], action_label=f"Open {bp['unprotected'][0]}")
 
 
 def turn_on_backups(controller: Any, save: Callable[[Callable[[], None]], bool]) -> bool:
