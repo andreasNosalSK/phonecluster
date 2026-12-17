@@ -5544,6 +5544,32 @@ def _cmd_alerts(args: argparse.Namespace) -> int:
     ctrl = MasterController(cfg)
     action = getattr(args, "alerts_action", None) or "status"
 
+    if action == "phone":
+        from . import notify_phone as npm
+        from .qr import encode as qr_encode
+        from .qr import to_terminal
+
+        try:
+            url = npm.plan(cfg, server=args.server, new=bool(args.new_topic))
+            new_alerts = npm.apply(cfg, url)
+            validate_alert_url(new_alerts.ntfy_url, channel="ntfy", config=cfg)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        cfg.alerts = new_alerts
+        save_config(cfg, cfg_path)
+        print("Alerts are on and go to this private ntfy topic:")
+        print(f"  {url}")
+        print("On your phone: install the free ntfy app, then scan this with the camera (or open the address) and subscribe:")
+        print(to_terminal(qr_encode(url)))
+        print("Keep the address private: anyone who has it can read your cluster's alerts.")
+        if args.test:
+            ok, detail = npm.test_delivered(ctrl.alerts.send_test_alert(message="PhoneCluster can reach your phone."))
+            print("Test alert sent: check your phone." if ok else f"Test alert failed: {detail}")
+            return 0 if ok else 1
+        print("Send a test: pc alerts test.  A running dashboard or Master daemon picks the change up by itself.")
+        return 0
+
     if action == "status":
         st = ctrl.alerts.status(history_limit=20)
         if getattr(args, "json", False):
@@ -7976,6 +8002,10 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
         p_al_cfg.add_argument("--min-severity", choices=["info", "warning", "critical"], default=None, help="Minimum alert severity")
         p_al_cfg.add_argument("--cooldown", type=int, default=None, help="Per-event deduplication cooldown in seconds (0..86400)")
         p_al_cfg.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_al_ph = al_sub.add_parser("phone", help="Alerts on your phone via the ntfy app: private topic + QR code")
+    p_al_ph.add_argument("--server", default=None, help="ntfy server (default: https://ntfy.sh, or your own https server)")
+    p_al_ph.add_argument("--new-topic", action="store_true", help="Make a new private topic (old subscribers stop getting alerts)")
+    p_al_ph.add_argument("--test", action="store_true", help="Send a test alert afterwards")
     p_al_dis = al_sub.add_parser("disable", help="Disable outbound alerting")
     p_al_dis.add_argument("--json", action="store_true", help="Output raw JSON")
     p_al.set_defaults(func=_cmd_alerts)

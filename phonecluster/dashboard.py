@@ -1532,6 +1532,14 @@ pc dashboard-login status  # check</pre>
             <button id="btn-app-install" class="small primary" onclick="installDashboardApp()" hidden>Install the app</button>
           </div>
         </div>
+        <div id="notify-card" class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <h2 style="margin:0;">Notify my phone</h2>
+            <span id="notify-pill" class="pill neutral">Checking...</span>
+          </div>
+          <p class="hint" style="margin-top:0;">Get the cluster's alerts on your lock screen, even with the dashboard closed: a phone going offline, a failed backup, an app moved by failover, battery or update trouble. Uses the free <strong>ntfy</strong> app (Android and iPhone).</p>
+          <div id="notify-body" class="hint">Log in to set up notifications.</div>
+        </div>
         <div id="appearance-card" class="card">
           <h2>Appearance</h2>
           <div class="form-grid">
@@ -3867,6 +3875,7 @@ function selectTab(name, opts) {
     loadLoginStatus();
     renderAppInstallCard();
     loadAppInstallHttpsUrl();
+    loadNotifyCard();
     if (getToken()) {
       loadSafetySettings();
       loadThermalControls();
@@ -8060,7 +8069,11 @@ function renderSetupChecklist(steps) {
     if (!st.done) {
       const acts = _usbhEl('div', 'row');
       acts.style.cssText = 'margin:6px 0 0 0; gap:6px; flex-wrap:wrap;';
-      if (st.action === 'backups-on') {
+      if (st.action === 'notify-phone') {
+        const b = _usbhEl('button', 'small' + (isNext ? ' primary' : ''), st.action_label || 'Set up');
+        b.onclick = () => { selectTab('settings', { fromUser: true }); setTimeout(() => document.getElementById('notify-card')?.scrollIntoView(), 50); };
+        acts.appendChild(b);
+      } else if (st.action === 'backups-on') {
         const b = _usbhEl('button', 'small' + (isNext ? ' primary' : ''), st.action_label || 'Turn on');
         b.onclick = async () => {
           const res = await authPost('/api/setup/backups-on', {});
@@ -8074,7 +8087,7 @@ function renderSetupChecklist(steps) {
         const b = _usbhEl('button', 'small' + (isNext ? ' primary' : ''), _deferredInstall ? 'Install the app' : 'How to install');
         b.onclick = () => installDashboardApp();
         acts.appendChild(b);
-      } else if (st.tab && st.tab !== 'overview') {
+      } else if (st.tab && st.tab !== 'overview' && st.action !== 'notify-phone') {
         const go = _usbhEl('button', 'small' + (isNext && !st.action ? ' primary' : ' ghost'), 'Go to ' + _tabLabel(st.tab));
         go.onclick = () => selectTab(st.tab, { fromUser: true });
         acts.appendChild(go);
@@ -10096,6 +10109,88 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).catch(() => {});
 }
 
+// ---- Notify my phone (ntfy) ----
+let _notifyView = null;
+
+function renderNotifyCard(v) {
+  _notifyView = v;
+  const pill = document.getElementById('notify-pill');
+  const body = document.getElementById('notify-body');
+  if (!pill || !body) return;
+  body.replaceChildren();
+  const para = (text, cls) => { const el = _usbhEl('div', cls || '', text); el.style.margin = '6px 0'; body.appendChild(el); return el; };
+  const acts = _usbhEl('div', 'row');
+  acts.style.cssText = 'margin:10px 0 0 0; gap:6px; flex-wrap:wrap;';
+  if (!v.configured) {
+    pill.textContent = 'Off'; pill.className = 'pill neutral';
+    para('1. Install the free ntfy app on your phone (Play Store, F-Droid or App Store).');
+    para('2. Tap the button below. The Master makes a private topic for your cluster and shows a QR code to scan.');
+    if (v.alerts_enabled && (v.other_channels || []).length) para('Alerts already go to ' + v.other_channels.join(', ') + '; those keep working.');
+    const go = _usbhEl('button', 'small primary', 'Set up notifications');
+    go.onclick = () => setupNotifyPhone(false);
+    acts.appendChild(go);
+    if (!v.can_change) {
+      go.disabled = true;
+      para('Turning this on needs dashboard login (pc dashboard-login on), or run pc alerts phone on the Master.');
+    }
+    body.appendChild(acts);
+    return;
+  }
+  pill.textContent = 'On'; pill.className = 'pill ok';
+  para('Alerts go to this private ntfy topic. Scan it with your phone\'s camera, then subscribe in the ntfy app:');
+  if (v.qr_svg) {
+    const img = document.createElement('img');
+    img.alt = 'QR code of the ntfy topic address';
+    img.src = 'data:image/svg+xml;base64,' + btoa(v.qr_svg);
+    img.style.cssText = 'width:min(220px,100%); height:auto; display:block; margin:8px 0; background:#fff; border-radius:8px; image-rendering:pixelated;';
+    body.appendChild(img);
+  }
+  const link = document.createElement('a');
+  link.href = v.topic_url; link.textContent = v.topic_url; link.rel = 'noopener'; link.target = '_blank';
+  link.className = 'mono';
+  link.style.overflowWrap = 'anywhere';
+  const lp = para('');
+  lp.appendChild(link);
+  para('Keep it private: anyone with this address can read your cluster\'s alerts. Alerts at "' + (v.min_severity || 'warning') + '" level and above are sent.', 'hint');
+  const test = _usbhEl('button', 'small primary', 'Send a test');
+  test.onclick = async () => {
+    test.disabled = true;
+    const res = await authPost('/api/notify-phone/test', {});
+    test.disabled = false;
+    if (!res || res.error || !res.ok) { showToast('Not delivered: ' + ((res && (res.error || res.detail)) || 'unknown error'), 'bad'); return; }
+    showToast('Sent. It should be on your phone within seconds.', 'ok');
+  };
+  const copy = _usbhEl('button', 'small', 'Copy address');
+  copy.onclick = () => copyText(v.topic_url, 'Copied the topic address');
+  const fresh = _usbhEl('button', 'small ghost', 'New private topic');
+  fresh.title = 'Use if the address leaked. Phones must subscribe again.';
+  fresh.onclick = () => {
+    if (!confirm('Make a new private topic? Phones subscribed to the old one stop getting alerts until they subscribe again.')) return;
+    setupNotifyPhone(true);
+  };
+  if (v.can_change) { acts.appendChild(test); acts.appendChild(copy); acts.appendChild(fresh); }
+  else { acts.appendChild(copy); para('Sending a test needs dashboard login (pc dashboard-login on), or run pc alerts test on the Master.'); }
+  body.appendChild(acts);
+}
+
+async function setupNotifyPhone(newTopic) {
+  const res = await authPost('/api/notify-phone/setup', { new_topic: Boolean(newTopic) });
+  if (!res || res.error) { showToast((res && res.error) || 'Could not set up notifications', 'bad'); return; }
+  renderNotifyCard(res);
+  showToast('Notifications are on. Scan the code with your phone.', 'ok');
+  if (typeof loadSetupChecklist === 'function') loadSetupChecklist(true);
+  document.getElementById('notify-card')?.scrollIntoView({ block: 'nearest' });
+}
+
+async function loadNotifyCard() {
+  if (!getToken()) return;
+  try {
+    const r = await apiFetch('/api/notify-phone', { timeoutMs: 8000 });
+    const d = await readJsonSafe(r);
+    if (r.ok && d) renderNotifyCard(d);
+  } catch (_e) { /* keep the last state */ }
+}
+
 // ---- Phone app (install to home screen) ----
 let _deferredInstall = null;
 let _installHttpsUrl = '';
@@ -11107,6 +11202,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
         self._send_json(HTTPStatus.ACCEPTED, {"started": True, "app": app, "kind": kind, "to_node": to_node})
 
+    def _notify_phone_view(self) -> dict[str, Any]:
+        from .notify_phone import status
+        from .qr import encode as qr_encode
+        from .qr import to_svg
+
+        with self.server.controller.config_lock:
+            view = status(self.server.controller.config)
+        view["qr_svg"] = to_svg(qr_encode(view["topic_url"])) if view["topic_url"] else ""
+        view["can_change"] = self.server.login_required()
+        return view
+
     def _require_strict_dashboard_auth_lock(self) -> bool:
         """Enforce HTTP 403 lockout on sensitive mutating routes unless `--require-auth` is enabled."""
         if not self.server.login_required():
@@ -11263,6 +11369,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/remote-access",
             "/api/attention",
             "/api/setup-checklist",
+            "/api/notify-phone",
             "/api/standby",
             "/api/ingress/hostnames",
             "/api/ingress/dns-rewrites",
@@ -11415,6 +11522,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 view = dashboard_view(cfg_snap)
                 view["can_change"] = self.server.login_required()
                 self._send_json(HTTPStatus.OK, view)
+            elif path == "/api/notify-phone":
+                self._send_json(HTTPStatus.OK, self._notify_phone_view())
             elif path == "/api/setup-checklist":
                 from .setup_checklist import build
 
@@ -11928,6 +12037,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/remote-access/add",
             "/api/remote-access/remove",
             "/api/setup/backups-on",
+            "/api/notify-phone/setup",
+            "/api/notify-phone/test",
             "/api/ingress/hostname/register",
             "/api/ingress/hostname/remove",
         }
@@ -14489,6 +14600,34 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})
             except (ValueError, TypeError, OSError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        elif path in {"/api/notify-phone/setup", "/api/notify-phone/test"}:
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from . import notify_phone as npm
+
+            if path.endswith("/test"):
+                ok, detail = npm.test_delivered(ctrl.alerts.send_test_alert(message="PhoneCluster can reach your phone."))
+                self._send_json(HTTPStatus.OK, {"ok": ok, "detail": detail[:300]})
+                return
+            with ctrl.config_lock:
+                prev_al = copy.deepcopy(ctrl.config.alerts)
+                try:
+                    url = npm.plan(ctrl.config, server=body.get("server"), new=bool(body.get("new_topic")))
+                    new_al = npm.apply(ctrl.config, url)
+                    validate_alert_url(new_al.ntfy_url, channel="ntfy", config=ctrl.config)
+                except (TypeError, ValueError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                ctrl.config.alerts = new_al
+
+                def _rb_np() -> None:
+                    ctrl.config.alerts = prev_al
+
+                if not self._save_config_or_rollback(_rb_np):
+                    return
+            ctrl.alerts.start()
+            self._send_json(HTTPStatus.OK, self._notify_phone_view())
 
         elif path == "/api/setup/backups-on":
             if not self._require_strict_dashboard_auth_lock():
