@@ -58,3 +58,39 @@ class TestPhonePage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSimplerScreens(unittest.TestCase):
+    """The older Network and Phones screens: plain titles, everyday things first, specialist tools folded away."""
+
+    def _panel(self, name: str) -> str:
+        start = DASHBOARD_HTML.index(f'<section id="panel-{name}"')
+        return DASHBOARD_HTML[start:DASHBOARD_HTML.index("</section>", start)]
+
+    def test_network_screen(self) -> None:
+        net = self._panel("network")
+        self.assertLess(net.index('id="remote-card"'), net.index("Network &amp; security"), "remote access first")
+        adv = net[net.index('id="net-advanced"'):]
+        for title in ("Internet filter for phones", "AdGuard Home", "Firewall rules", "USB hub networking",
+                      "automatic failover", "USB hub health"):
+            self.assertIn(title, adv)
+        self.assertNotIn("<details class=\"card adv-group\" id=\"net-advanced\" open", net, "closed by default")
+        for jargon in ("Attack Surface", "Command Center", "1-Click Security Profile", "SSRF Private-IP"):
+            self.assertNotIn(jargon, net)
+        for kept_id in ('id="gw-enabled"', 'id="btn-prof-lockdown"', 'id="net-nodes-table"', 'id="usbh-events-table"'):
+            self.assertIn(kept_id, net, "the page's code still finds every element")
+
+    def test_phones_screen(self) -> None:
+        setup = self._panel("setup")
+        self.assertIn("<h2 style=\"margin:0;\">Add a phone</h2>", setup)
+        for cmd in ("pc adb setup", "pc ssh-setup user@&lt;phone-ip&gt;", "pc onboard usb --mode tier2-debian"):
+            self.assertIn(cmd, setup)
+        self.assertIn("openNotifyCard()", setup)
+        adv = setup[setup.index('id="setup-advanced"'):]
+        for card in ('id="ops-tls-storage-card"', "Power, UPS and phone guards", "Secrets, scheduled jobs"):
+            self.assertIn(card, adv)
+        self.assertIn(">Phones &amp; alerts</button>", DASHBOARD_HTML)
+
+    def test_search_opens_folded_sections(self) -> None:
+        body = _function_body("_flashElement")
+        self.assertIn("d.tagName === 'DETAILS'", body)

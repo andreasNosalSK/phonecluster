@@ -371,7 +371,7 @@ sudo bash scripts/install_apt_hook.sh --user-account pi
 ```
 
 ### 3. Manage in the Web Control Center
-Turn on dashboard login (`pc dashboard-login on`, or start the dashboard with `--require-auth`) to unlock Auto-Update and the Profile Backup Vault (**Settings**) and Alerts, Node Cordon/Drain and Stack controls (**Advanced tools → Phones, alerts & TLS**):
+Turn on dashboard login (`pc dashboard-login on`, or start the dashboard with `--require-auth`) to unlock Auto-Update and the Profile Backup Vault (**Settings**) and Alerts, Node Cordon/Drain and Stack controls (**Advanced tools → Phones & alerts**):
 
 ```bash
 pc dashboard --require-auth
