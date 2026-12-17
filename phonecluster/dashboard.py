@@ -1105,6 +1105,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <button id="login-chip" class="pill neutral login-chip" onclick="openLoginSettings()" title="Dashboard login: click for details">Login: checking</button>
       <span id="auth-pill" class="pill neutral">Read-only</span>
       <button id="btn-auth-lock" class="small ghost" onclick="clearToken()" hidden>Lock</button>
+      <button id="btn-header-install" class="small" onclick="installDashboardApp()" title="Add the dashboard to your home screen" hidden>Install app</button>
       <label class="sr-only" for="poll-select">Refresh rate</label>
       <select id="poll-select" aria-label="Refresh rate">
         <option value="2000">Live: 2s</option>
@@ -1171,6 +1172,14 @@ DASHBOARD_HTML = r"""<!doctype html>
           <button class="small ghost" onclick="loadAttentionPanel(true)">Check again</button>
         </div>
         <div id="attention-list"></div>
+      </div>
+      <div class="card" id="setup-card" style="display:none; margin-bottom:14px;">
+        <div class="row" style="justify-content:space-between; margin:0 0 6px 0; gap:8px; flex-wrap:wrap;">
+          <h2 id="setup-title" style="margin:0;">Get set up</h2>
+          <button class="small ghost" onclick="hideSetupChecklist()" title="You can bring it back from Settings → Appearance">Hide</button>
+        </div>
+        <div id="setup-progress" style="height:6px; border-radius:6px; background:var(--border); overflow:hidden; margin:4px 0 10px 0;"><div id="setup-progress-bar" style="height:100%; width:0; background:var(--ok, #50e08f); transition:width .3s;"></div></div>
+        <ol id="setup-steps" style="list-style:none; padding:0; margin:0;"></ol>
       </div>
       <div class="kpi-grid" aria-label="Unified one-computer telemetry">
         <div class="kpi-card">
@@ -1512,6 +1521,17 @@ pc dashboard-login show    # print the token
 pc dashboard-login rotate  # make a new token
 pc dashboard-login status  # check</pre>
         </div>
+        <div id="app-install-card" class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <h2 style="margin:0;">Phone app</h2>
+            <span id="app-install-pill" class="pill neutral">Checking...</span>
+          </div>
+          <p class="hint" style="margin-top:0;">Put the dashboard on your phone's home screen. It opens in its own window, its icon shows a badge when something needs attention, and a long press on the icon jumps straight to Apps, Deploy, Logs or Remote access.</p>
+          <div id="app-install-body" class="hint"></div>
+          <div class="row" style="margin:10px 0 0 0;">
+            <button id="btn-app-install" class="small primary" onclick="installDashboardApp()" hidden>Install the app</button>
+          </div>
+        </div>
         <div id="appearance-card" class="card">
           <h2>Appearance</h2>
           <div class="form-grid">
@@ -1533,6 +1553,7 @@ pc dashboard-login status  # check</pre>
             </div>
           </div>
           <div class="row" style="margin:0;">
+            <button class="small ghost" onclick="showSetupChecklist()">Show the setup checklist</button>
             <button id="btn-setup-reload-cfg" class="small ghost" onclick="reloadConfigFromDisk()" title="Reload cluster.json if edited via CLI">🔄 Reload config from disk</button>
           </div>
         </div>
@@ -3844,6 +3865,8 @@ function selectTab(name, opts) {
   if (name === 'ingress') loadIngressRoutes();
   if (name === 'settings') {
     loadLoginStatus();
+    renderAppInstallCard();
+    loadAppInstallHttpsUrl();
     if (getToken()) {
       loadSafetySettings();
       loadThermalControls();
@@ -4058,7 +4081,7 @@ async function refreshLive(opts) {
     }
     document.body.classList.remove('locked');
     lastLive = live;
-    if (document.getElementById('panel-overview')?.classList.contains('active')) loadAttentionPanel(false);
+    if (document.getElementById('panel-overview')?.classList.contains('active')) { loadAttentionPanel(false); loadSetupChecklist(false); }
     const d = live.summary;
     const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
     const hist = live.history || { cluster: [], nodes: {} };
@@ -7977,6 +8000,114 @@ let _radioPollTimer = null;
 let _radioView = null;
 let _remotePollTimer = null;
 let _attentionLoadedAt = 0;
+let _setupLoadedAt = 0;
+
+function _setupHidden() {
+  try { return localStorage.getItem('pc_setup_hidden') === '1'; } catch (_e) { return false; }
+}
+function hideSetupChecklist() {
+  try { localStorage.setItem('pc_setup_hidden', '1'); } catch (_e) { /* private mode */ }
+  const card = document.getElementById('setup-card');
+  if (card) card.style.display = 'none';
+  showToast('Hidden. Bring it back from Settings → Appearance.', 'ok');
+}
+function showSetupChecklist() {
+  try { localStorage.removeItem('pc_setup_hidden'); } catch (_e) { /* private mode */ }
+  selectTab('overview', { fromUser: true });
+  loadSetupChecklist(true);
+}
+function _phoneAppInstalled() {
+  if (typeof _isStandaloneApp === 'function' && _isStandaloneApp()) {
+    try { localStorage.setItem('pc_app_installed', '1'); } catch (_e) { /* private mode */ }
+    return true;
+  }
+  try { return localStorage.getItem('pc_app_installed') === '1'; } catch (_e) { return false; }
+}
+
+function renderSetupChecklist(steps) {
+  const card = document.getElementById('setup-card');
+  const list = document.getElementById('setup-steps');
+  if (!card || !list) return;
+  steps = steps.map(st => st.id === 'phone-app' ? Object.assign({}, st, { done: _phoneAppInstalled() }) : st);
+  const done = steps.filter(st => st.done).length;
+  if (done === steps.length || _setupHidden()) { card.style.display = 'none'; return; }
+  card.style.display = '';
+  document.getElementById('setup-title').textContent = 'Get set up (' + done + ' of ' + steps.length + ' done)';
+  document.getElementById('setup-progress-bar').style.width = Math.round(100 * done / steps.length) + '%';
+  list.replaceChildren();
+  const next = steps.find(st => !st.done);
+  steps.forEach(st => {
+    const li = document.createElement('li');
+    const isNext = st === next;
+    li.style.cssText = 'display:flex; gap:10px; align-items:flex-start; padding:8px 10px; margin:4px 0; border-radius:10px;'
+      + (isNext ? ' border:1px solid var(--accent); background:color-mix(in srgb, var(--accent) 8%, transparent);' : ' border:1px solid transparent;');
+    const mark = _usbhEl('span', '', st.done ? '✓' : '○');
+    mark.setAttribute('aria-hidden', 'true');
+    mark.style.cssText = 'flex:0 0 auto; width:1.4em; text-align:center; font-weight:700; color:' + (st.done ? 'var(--ok, #50e08f)' : 'var(--muted, #888)') + ';';
+    li.appendChild(mark);
+    const text = _usbhEl('div');
+    text.style.cssText = 'flex:1 1 auto; min-width:0;';
+    const title = _usbhEl('strong', '', st.title);
+    if (st.done) { title.style.opacity = '0.7'; title.style.fontWeight = '500'; }
+    text.appendChild(title);
+    const sr = _usbhEl('span', 'sr-only', st.done ? ' (done)' : ' (to do)');
+    text.appendChild(sr);
+    if (!st.done || isNext) {
+      const det = _usbhEl('div', 'hint', st.detail || '');
+      det.style.cssText = 'margin:2px 0 0 0; overflow-wrap:anywhere;';
+      text.appendChild(det);
+    }
+    if (!st.done) {
+      const acts = _usbhEl('div', 'row');
+      acts.style.cssText = 'margin:6px 0 0 0; gap:6px; flex-wrap:wrap;';
+      if (st.action === 'backups-on') {
+        const b = _usbhEl('button', 'small' + (isNext ? ' primary' : ''), st.action_label || 'Turn on');
+        b.onclick = async () => {
+          const res = await authPost('/api/setup/backups-on', {});
+          if (!res || res.error) { showToast((res && res.error) || 'Could not turn on backups', 'bad'); return; }
+          showToast('Backups are on: apps with data are backed up nightly', 'ok');
+          loadSetupChecklist(true);
+        };
+        acts.appendChild(b);
+      }
+      if (st.id === 'phone-app') {
+        const b = _usbhEl('button', 'small' + (isNext ? ' primary' : ''), _deferredInstall ? 'Install the app' : 'How to install');
+        b.onclick = () => installDashboardApp();
+        acts.appendChild(b);
+      } else if (st.tab && st.tab !== 'overview') {
+        const go = _usbhEl('button', 'small' + (isNext && !st.action ? ' primary' : ' ghost'), 'Go to ' + _tabLabel(st.tab));
+        go.onclick = () => selectTab(st.tab, { fromUser: true });
+        acts.appendChild(go);
+      }
+      if (st.command) {
+        const c = _usbhEl('button', 'small ghost', 'Copy command');
+        c.title = st.command;
+        c.onclick = () => copyText(st.command, 'Copied: ' + st.command);
+        acts.appendChild(c);
+      }
+      text.appendChild(acts);
+    }
+    li.appendChild(text);
+    list.appendChild(li);
+  });
+}
+
+function _tabLabel(tab) {
+  const btn = document.getElementById('tab-' + tab);
+  const t = btn ? (btn.textContent || '').trim() : '';
+  return t || (tab.charAt(0).toUpperCase() + tab.slice(1));
+}
+
+async function loadSetupChecklist(force) {
+  if (!getToken() || _setupHidden()) return;
+  if (!force && Date.now() - _setupLoadedAt < 60000) return;
+  _setupLoadedAt = Date.now();
+  try {
+    const r = await apiFetch('/api/setup-checklist', { timeoutMs: 10000 });
+    const d = await readJsonSafe(r);
+    if (r.ok && d && Array.isArray(d.steps)) renderSetupChecklist(d.steps);
+  } catch (_e) { /* keep the last state */ }
+}
 let _attentionBusy = false;
 
 function renderAttentionPanel(items) {
@@ -7987,6 +8118,7 @@ function renderAttentionPanel(items) {
   list.replaceChildren();
   card.style.display = '';
   card.style.borderColor = items.some(i => i.severity === 'bad') ? 'var(--bad)' : (items.length ? 'var(--warn)' : '');
+  setAppBadgeCount(items.filter(i => i.severity === 'bad').length);
   if (!items.length) {
     title.textContent = 'All good';
     list.appendChild(_usbhEl('div', 'hint', 'Nothing needs your attention: phones, backups, radios and remote access all look fine.'));
@@ -9964,6 +10096,109 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).catch(() => {});
 }
 
+// ---- Phone app (install to home screen) ----
+let _deferredInstall = null;
+let _installHttpsUrl = '';
+
+function _isStandaloneApp() {
+  return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+}
+function _isAppleMobile() {
+  const ua = navigator.userAgent || '';
+  return /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+function renderAppInstallCard() {
+  const pill = document.getElementById('app-install-pill');
+  const body = document.getElementById('app-install-body');
+  const btn = document.getElementById('btn-app-install');
+  const headerBtn = document.getElementById('btn-header-install');
+  if (!pill || !body || !btn) return;
+  body.replaceChildren();
+  const line = (text) => { const el = _usbhEl('div', '', text); el.style.margin = '4px 0'; body.appendChild(el); return el; };
+  btn.hidden = !_deferredInstall;
+  if (headerBtn) headerBtn.hidden = !_deferredInstall || _isStandaloneApp();
+  if (_isStandaloneApp()) {
+    pill.textContent = 'Installed'; pill.className = 'pill ok';
+    line('You are using the installed app. To remove it, long-press its icon on the home screen.');
+    return;
+  }
+  if (_deferredInstall) {
+    pill.textContent = 'Ready to install'; pill.className = 'pill ok';
+    line('Tap Install the app. It is added to your home screen and app list.');
+    return;
+  }
+  if (!window.isSecureContext) {
+    pill.textContent = 'Needs HTTPS'; pill.className = 'pill warn';
+    line('Phones install apps only from HTTPS pages, and this page is plain HTTP on your home network.');
+    if (_installHttpsUrl) {
+      const l = line('Open the dashboard through Tailscale and install it from there: ');
+      const a = document.createElement('a');
+      a.href = _installHttpsUrl; a.textContent = _installHttpsUrl; a.rel = 'noopener';
+      a.style.overflowWrap = 'anywhere';
+      l.appendChild(a);
+    } else {
+      const l = line('The easy way to HTTPS is Tailscale: on the Master run ');
+      const c = _usbhEl('code', 'mono', 'pc remote setup tailscale');
+      c.style.cursor = 'pointer'; c.title = 'Click to copy';
+      c.onclick = () => copyText('pc remote setup tailscale', 'Command copied');
+      l.appendChild(c);
+      l.appendChild(document.createTextNode(', then open the https://….ts.net address it prints on your phone and install from there.'));
+    }
+    line('Until then you can still add a bookmark to your home screen from the browser menu; it opens in the browser.');
+    return;
+  }
+  if (_isAppleMobile()) {
+    pill.textContent = 'Add from Safari'; pill.className = 'pill neutral';
+    line('On iPhone and iPad: tap the Share button, then Add to Home Screen.');
+    return;
+  }
+  pill.textContent = 'From the browser menu'; pill.className = 'pill neutral';
+  line('Use your browser menu: Install app (Chrome, Edge) or Add to Home screen. If it is missing, this browser can\'t install web apps.');
+}
+
+async function installDashboardApp() {
+  if (!_deferredInstall) { selectTab('settings', { fromUser: true }); document.getElementById('app-install-card')?.scrollIntoView(); return; }
+  const ev = _deferredInstall;
+  _deferredInstall = null;
+  try {
+    ev.prompt();
+    const choice = await ev.userChoice;
+    if (choice && choice.outcome === 'accepted') showToast('Installing the PhoneCluster app', 'ok');
+  } catch (_e) { /* the browser declined */ }
+  renderAppInstallCard();
+}
+
+async function loadAppInstallHttpsUrl() {
+  if (window.isSecureContext || !getToken()) return;
+  try {
+    const r = await apiFetch('/api/remote-access', { timeoutMs: 8000 });
+    const d = await readJsonSafe(r);
+    const srv = d && d.tailscale && (d.tailscale.serve || [])[0];
+    _installHttpsUrl = srv && /^https:\/\/[^\s"<>]+$/.test(srv.url) ? srv.url : '';
+  } catch (_e) { _installHttpsUrl = ''; }
+  renderAppInstallCard();
+}
+
+window.addEventListener('beforeinstallprompt', (ev) => {
+  ev.preventDefault();  // show our own button instead of the browser's mini-bar
+  _deferredInstall = ev;
+  renderAppInstallCard();
+});
+window.addEventListener('appinstalled', () => {
+  _deferredInstall = null;
+  showToast('PhoneCluster is on your home screen', 'ok');
+  renderAppInstallCard();
+});
+
+// The installed app's icon badge: how many problems the Needs attention list shows (cleared when none).
+function setAppBadgeCount(n) {
+  try {
+    if (n > 0 && navigator.setAppBadge) navigator.setAppBadge(n).catch(() => {});
+    else if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
+  } catch (_e) { /* not supported */ }
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
@@ -10003,6 +10238,15 @@ setInterval(loadLoginStatus, 60000);
 (function restoreTab() {
   let saved = '';
   try { saved = sessionStorage.getItem('pc_tab') || ''; } catch (_e) { saved = ''; }
+  // ?tab=apps (home-screen shortcuts) wins over the remembered tab, then leaves the address clean.
+  try {
+    const params = new URLSearchParams(location.search);
+    const wanted = params.get('tab') || '';
+    if (wanted) {
+      saved = wanted;
+      history.replaceState(null, '', location.pathname + location.hash);
+    }
+  } catch (_e) { /* old browser */ }
   if (saved && saved !== 'overview' && MAIN_TABS.concat(ADVANCED_TABS).includes(saved)) selectTab(saved);
 })();
 refreshLive({ fresh: false });
@@ -11018,6 +11262,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/serial-bridges",
             "/api/remote-access",
             "/api/attention",
+            "/api/setup-checklist",
             "/api/standby",
             "/api/ingress/hostnames",
             "/api/ingress/dns-rewrites",
@@ -11170,6 +11415,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 view = dashboard_view(cfg_snap)
                 view["can_change"] = self.server.login_required()
                 self._send_json(HTTPStatus.OK, view)
+            elif path == "/api/setup-checklist":
+                from .setup_checklist import build
+
+                self._send_json(HTTPStatus.OK, {"steps": build(self.server.controller,
+                                                               login_required=self.server.login_required())})
             elif path == "/api/attention":
                 from .attention import gather
 
@@ -11677,6 +11927,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/serial-bridges/remove",
             "/api/remote-access/add",
             "/api/remote-access/remove",
+            "/api/setup/backups-on",
             "/api/ingress/hostname/register",
             "/api/ingress/hostname/remove",
         }
@@ -14238,6 +14489,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})
             except (ValueError, TypeError, OSError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        elif path == "/api/setup/backups-on":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            from .setup_checklist import turn_on_backups
+
+            if turn_on_backups(self.server.controller, self._save_config_or_rollback):
+                self._send_json(HTTPStatus.OK, {"ok": True, "backups": dict(self.server.controller.config.backups)})
 
         elif path in {"/api/remote-access/add", "/api/remote-access/remove"}:
             # A new device key lets someone into the network from outside: dashboard login only.
