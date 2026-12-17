@@ -841,6 +841,21 @@ DASHBOARD_HTML = r"""<!doctype html>
     display: grid; place-items: center; padding: 16px;
   }
   .modal-backdrop[hidden] { display: none; }
+  .search-card { max-width: 620px; padding: 12px; align-self: start; margin-top: 8vh; }
+  .search-card input { width: 100%; font-size: 1.05rem; padding: 10px 12px; box-sizing: border-box; }
+  .search-results { list-style: none; margin: 8px 0 0; padding: 0; max-height: min(60vh, 520px); overflow-y: auto; }
+  .search-results li { display: flex; gap: 10px; align-items: baseline; padding: 8px 10px; border-radius: 8px; cursor: pointer; }
+  .search-results li[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .search-kind { flex: 0 0 4.6em; font-size: 0.72rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .search-label { font-weight: 600; overflow-wrap: anywhere; }
+  .search-hint { color: var(--muted); font-size: 0.84rem; overflow-wrap: anywhere; }
+  @media (max-width: 640px) { .search-btn-label { display: none; } }
+  .search-flash { outline: 3px solid var(--accent); outline-offset: 3px; transition: outline-color 1.2s; }
+  .phone-card { max-width: 760px; max-height: calc(100vh - 32px); overflow-y: auto; }
+  .phone-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 10px 0; }
+  .phone-stat { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+  .phone-stat .v { font-size: 1.15rem; font-weight: 700; }
+  .phone-chart { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; margin: 6px 0; }
   .modal-card {
     background: var(--surface); border: 1px solid var(--border-hi); border-radius: 14px;
     max-width: 520px; width: 100%; padding: 18px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
@@ -1068,6 +1083,25 @@ DASHBOARD_HTML = r"""<!doctype html>
   <span id="toast-msg"></span>
   <button class="small ghost" onclick="hideToast()" aria-label="Dismiss notification">✕</button>
 </div>
+<div id="search-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Search the dashboard" hidden onclick="if(event.target===this)closeSearch()">
+  <div class="modal-card search-card">
+    <label class="sr-only" for="search-input">Search apps, phones, settings and tabs</label>
+    <input id="search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Search apps, phones, settings…" aria-controls="search-results" aria-autocomplete="list" />
+    <ul id="search-results" class="search-results" role="listbox" aria-label="Results"></ul>
+    <p class="hint" style="margin:8px 2px 0; font-size:0.8rem;">↑ ↓ to choose · Enter to open · Esc to close · <span class="kbd">Ctrl</span>+<span class="kbd">K</span> anywhere</p>
+  </div>
+</div>
+
+<div id="phone-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="phone-title" hidden onclick="if(event.target===this)closePhonePage()">
+  <div class="modal-card phone-card">
+    <div class="row" style="justify-content:space-between; margin-bottom:4px; gap:8px; flex-wrap:wrap;">
+      <h2 id="phone-title" style="margin:0;">Phone</h2>
+      <button class="small ghost" onclick="closePhonePage()" aria-label="Close phone page">✕</button>
+    </div>
+    <div id="phone-body"></div>
+  </div>
+</div>
+
 <div id="shortcuts-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title" hidden onclick="if(event.target===this)toggleShortcutsModal(false)">
   <div class="modal-card">
     <div class="row" style="justify-content:space-between; margin-bottom:10px;">
@@ -1082,6 +1116,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">Enter</span></td><td>Run Parallel Batch or Pipeline step command</td></tr>
         <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">C</span></td><td>Cancel running terminal command (when focused in terminal)</td></tr>
         <tr><td><span class="kbd">Esc</span></td><td>Close overlays, editors, or toast notifications</td></tr>
+        <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">K</span></td><td>Search apps, phones, settings and tabs</td></tr>
         <tr><td><span class="kbd">?</span></td><td>Toggle this shortcuts dialog</td></tr>
       </tbody>
     </table>
@@ -1105,6 +1140,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <button id="login-chip" class="pill neutral login-chip" onclick="openLoginSettings()" title="Dashboard login: click for details">Login: checking</button>
       <span id="auth-pill" class="pill neutral">Read-only</span>
       <button id="btn-auth-lock" class="small ghost" onclick="clearToken()" hidden>Lock</button>
+      <button id="btn-search" class="small" onclick="openSearch()" title="Search apps, phones and settings (Ctrl+K)" aria-label="Search">🔍<span class="search-btn-label"> Search</span></button>
       <button id="btn-header-install" class="small" onclick="installDashboardApp()" title="Add the dashboard to your home screen" hidden>Install app</button>
       <label class="sr-only" for="poll-select">Refresh rate</label>
       <select id="poll-select" aria-label="Refresh rate">
@@ -3805,7 +3841,14 @@ function initPreferences() {
 
   // Global keyboard shortcuts (1-5 main sections, / search or terminal, r refresh, Esc close, ? help)
   document.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault();
+      openSearch();
+      return;
+    }
     if (e.key === 'Escape') {
+      const phone = document.getElementById('phone-modal');
+      if (phone && !phone.hidden) { closePhonePage(); return; }
       const modal = document.getElementById('shortcuts-modal');
       if (modal && !modal.hidden) { toggleShortcutsModal(false); return; }
       const detail = document.getElementById('app-detail');
@@ -4090,6 +4133,7 @@ async function refreshLive(opts) {
     }
     document.body.classList.remove('locked');
     lastLive = live;
+    if (_phonePageId && !document.getElementById('phone-modal')?.hidden) renderPhonePage();
     if (document.getElementById('panel-overview')?.classList.contains('active')) { loadAttentionPanel(false); loadSetupChecklist(false); }
     const d = live.summary;
     const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
@@ -4576,6 +4620,7 @@ function renderNodesGrid(live) {
       if (tlsPill && !tlsTitlePill) moreHtml = '<div class="chips">' + tlsPill + '</div>' + moreHtml;
 
       const actionsHtml = '<div class="node-actions">'
+        + '<button class="small" data-action="page" onclick="openPhonePage(' + jsArg(n.id) + ')" title="Everything about this phone on one page">Phone page</button>'
         + '<button class="small primary" data-action="terminal" onclick="openNodeTerminal(' + jsArg(n.id) + ')">Terminal</button>'
         + '<button class="small" data-action="edit" onclick="openNodeTierEditor(' + jsArg(n.id) + ')">Tier / Pool</button>'
         + '<button class="small" data-action="ssh" onclick="copyNodeSsh(' + jsArg(n.id) + ')" title="Copy SSH command">Copy SSH</button>'
@@ -8160,6 +8205,12 @@ function renderAttentionPanel(items) {
       cmd.onclick = () => copyText(it.command, 'Copied: ' + it.command);
       acts.appendChild(cmd);
     }
+    const nodeMatch = /^node-(?:offline|hot):(.+)$/.exec(it.id || '');
+    if (nodeMatch) {
+      const pg = _usbhEl('button', 'small ghost', 'Open phone');
+      pg.onclick = () => openPhonePage(nodeMatch[1]);
+      acts.appendChild(pg);
+    }
     if (it.tab && it.tab !== 'overview') {
       const go = _usbhEl('button', 'small ghost', 'Open ' + (it.tab.charAt(0).toUpperCase() + it.tab.slice(1)));
       go.onclick = () => selectTab(it.tab, { fromUser: true });
@@ -10107,6 +10158,356 @@ async function previewDnsRewritesUi() {
 
 if (window.isSecureContext && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).catch(() => {});
+}
+
+// ---- Search (Ctrl+K) ----
+let _searchItems = [];
+let _searchSel = 0;
+let _searchReturnFocus = null;
+
+function _panelTabOf(el) {
+  const panel = el && el.closest ? el.closest('section.panel') : null;
+  return panel && panel.id && panel.id.startsWith('panel-') ? panel.id.slice(6) : '';
+}
+
+function _flashElement(el) {
+  if (!el) return;
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  el.classList.add('search-flash');
+  setTimeout(() => el.classList.remove('search-flash'), 1600);
+}
+
+function _buildSearchIndex() {
+  const items = [];
+  document.querySelectorAll('[role="tab"][id^="tab-"]').forEach(btn => {
+    const tab = btn.id.slice(4);
+    const label = (btn.textContent || '').trim();
+    if (label) items.push({ kind: 'Tab', label, hint: 'Open the ' + label + ' tab', go: () => selectTab(tab, { fromUser: true }) });
+  });
+  const seen = new Set();
+  document.querySelectorAll('section.panel .card').forEach(card => {
+    const h = card.querySelector('h2');
+    const label = h ? (h.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    const tab = _panelTabOf(card);
+    if (!label || !tab || seen.has(tab + '|' + label)) return;
+    seen.add(tab + '|' + label);
+    const hintEl = card.querySelector('p.hint');
+    const tabLabel = _tabLabel(tab);
+    items.push({
+      kind: 'Section', label, hint: tabLabel + (hintEl ? ' · ' + (hintEl.textContent || '').trim().slice(0, 110) : ''),
+      words: hintEl ? (hintEl.textContent || '') : '',
+      go: () => { selectTab(tab, { fromUser: true }); setTimeout(() => _flashElement(card), 60); },
+    });
+  });
+  const nodes = (lastLive && lastLive.summary && Array.isArray(lastLive.summary.nodes)) ? lastLive.summary.nodes : [];
+  nodes.forEach(n => {
+    items.push({
+      kind: 'Phone', label: String(n.id),
+      hint: (n.online ? 'online' : 'offline') + ' · ' + (n.host || '') + (n.role === 'master' ? ' · Master' : '') + (n.notes ? ' · ' + n.notes : ''),
+      words: [(n.tags || []).join(' '), n.pool || '', (n.health && n.health.os_env) || ''].join(' '),
+      go: () => openPhonePage(String(n.id)),
+    });
+  });
+  (deployedServicesCache || []).forEach(sv => {
+    items.push({
+      kind: 'App', label: String(sv.name), hint: String(sv.status || 'stopped').replace(/_/g, ' ') + ' on ' + (sv.node_id || '?'),
+      go: () => { selectTab('apps', { fromUser: true }); setTimeout(() => _flashElement(document.getElementById('apps-deployed-table')), 60); },
+    });
+  });
+  const deployed = new Set((deployedServicesCache || []).map(sv => String(sv.name)));
+  (appCatalogCache || []).forEach(p => {
+    if (!p || !p.name || deployed.has(String(p.name))) return;
+    items.push({
+      kind: 'Install', label: String(p.name), hint: String(p.description || p.category || 'App from the catalog').slice(0, 120),
+      words: [p.category || '', (p.tags || []).join(' ')].join(' '),
+      go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openAppDetail(String(p.name)), 60); },
+    });
+  });
+  return items;
+}
+
+function _scoreSearch(item, words) {
+  const label = item.label.toLowerCase();
+  const hay = (label + ' ' + (item.hint || '') + ' ' + (item.words || '')).toLowerCase();
+  let score = 0;
+  for (const w of words) {
+    if (label === w) score += 100;
+    else if (label.startsWith(w)) score += 60;
+    else if (new RegExp('(^|[^a-z0-9])' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).test(label)) score += 40;
+    else if (label.includes(w)) score += 25;
+    else if (hay.includes(w)) score += 8;
+    else return 0;
+  }
+  const kindBoost = { Phone: 6, App: 5, Section: 3, Tab: 2, Install: 0 };
+  return score + (kindBoost[item.kind] || 0);
+}
+
+function renderSearchResults() {
+  const input = document.getElementById('search-input');
+  const list = document.getElementById('search-results');
+  if (!input || !list) return;
+  const words = (input.value || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const all = _buildSearchIndex();
+  let shown;
+  if (!words.length) {
+    shown = all.filter(i => i.kind === 'Phone' || i.kind === 'App' || i.kind === 'Tab').slice(0, 20);
+  } else {
+    shown = all.map(i => [i, _scoreSearch(i, words)]).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]).slice(0, 30).map(x => x[0]);
+  }
+  _searchItems = shown;
+  _searchSel = Math.min(_searchSel, Math.max(0, shown.length - 1));
+  list.replaceChildren();
+  if (!shown.length) {
+    const li = document.createElement('li');
+    li.setAttribute('role', 'option');
+    li.setAttribute('aria-disabled', 'true');
+    li.appendChild(_usbhEl('span', 'search-hint', 'Nothing matches. Try an app name, a phone name or a word like backup, login or radio.'));
+    list.appendChild(li);
+    return;
+  }
+  shown.forEach((it, idx) => {
+    const li = document.createElement('li');
+    li.id = 'search-opt-' + idx;
+    li.setAttribute('role', 'option');
+    li.setAttribute('aria-selected', idx === _searchSel ? 'true' : 'false');
+    li.appendChild(_usbhEl('span', 'search-kind', it.kind));
+    const txt = _usbhEl('span');
+    txt.appendChild(_usbhEl('div', 'search-label', it.label));
+    if (it.hint) txt.appendChild(_usbhEl('div', 'search-hint', it.hint));
+    li.appendChild(txt);
+    li.onmousemove = () => { if (_searchSel !== idx) { _searchSel = idx; _markSearchSel(); } };
+    li.onclick = () => chooseSearchResult(idx);
+    list.appendChild(li);
+  });
+  input.setAttribute('aria-activedescendant', 'search-opt-' + _searchSel);
+}
+
+function _markSearchSel() {
+  const list = document.getElementById('search-results');
+  if (!list) return;
+  [...list.children].forEach((li, idx) => li.setAttribute('aria-selected', idx === _searchSel ? 'true' : 'false'));
+  const cur = document.getElementById('search-opt-' + _searchSel);
+  if (cur) cur.scrollIntoView({ block: 'nearest' });
+  document.getElementById('search-input')?.setAttribute('aria-activedescendant', 'search-opt-' + _searchSel);
+}
+
+function chooseSearchResult(idx) {
+  const it = _searchItems[idx];
+  if (!it) return;
+  closeSearch(false);
+  try { it.go(); } catch (_e) { /* the target went away */ }
+}
+
+function openSearch() {
+  const modal = document.getElementById('search-modal');
+  const input = document.getElementById('search-input');
+  if (!modal || !input) return;
+  _searchReturnFocus = document.activeElement;
+  modal.hidden = false;
+  input.value = '';
+  _searchSel = 0;
+  renderSearchResults();
+  input.focus();
+  if (getToken() && !(appCatalogCache || []).length) {
+    apiFetch('/api/apps/catalog', { timeoutMs: 12000 }).then(r => readJsonSafe(r)).then(d => {
+      const list = d && (Array.isArray(d.profiles) ? d.profiles : (Array.isArray(d.apps) ? d.apps : null));
+      if (list && !(appCatalogCache || []).length) { appCatalogCache = list; if (!modal.hidden) renderSearchResults(); }
+    }).catch(() => {});
+  }
+  if (getToken() && !(deployedServicesCache || []).length) {
+    apiFetch('/api/apps/deployed', { timeoutMs: 12000 }).then(r => readJsonSafe(r)).then(d => {
+      if (d && Array.isArray(d.services)) { deployedServicesCache = d.services; if (!modal.hidden) renderSearchResults(); }
+    }).catch(() => {});
+  }
+}
+
+function closeSearch(restoreFocus) {
+  const modal = document.getElementById('search-modal');
+  if (modal) modal.hidden = true;
+  if (restoreFocus !== false && _searchReturnFocus && _searchReturnFocus.focus) _searchReturnFocus.focus();
+}
+
+(function wireSearch() {
+  const input = document.getElementById('search-input');
+  if (!input) return;
+  input.addEventListener('input', () => { _searchSel = 0; renderSearchResults(); });
+  input.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); _searchSel = Math.min(_searchItems.length - 1, _searchSel + 1); _markSearchSel(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); _searchSel = Math.max(0, _searchSel - 1); _markSearchSel(); }
+    else if (e.key === 'Enter') { e.preventDefault(); chooseSearchResult(_searchSel); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); }
+  });
+})();
+
+// ---- Phone page ----
+let _phonePageId = '';
+let _phoneReturnFocus = null;
+let _phoneAppsLoaded = false;
+
+function openPhonePage(nodeId) {
+  const modal = document.getElementById('phone-modal');
+  if (!modal) return;
+  _phonePageId = String(nodeId || '');
+  _phoneReturnFocus = document.activeElement;
+  modal.hidden = false;
+  renderPhonePage();
+  modal.querySelector('button')?.focus();
+  if (getToken()) {
+    apiFetch('/api/apps/deployed', { timeoutMs: 12000 }).then(r => readJsonSafe(r)).then(d => {
+      if (d && Array.isArray(d.services)) deployedServicesCache = d.services;
+      _phoneAppsLoaded = true;
+      if (!modal.hidden) renderPhonePage();
+    }).catch(() => { _phoneAppsLoaded = true; if (!modal.hidden) renderPhonePage(); });
+  }
+}
+
+function closePhonePage() {
+  const modal = document.getElementById('phone-modal');
+  if (modal) modal.hidden = true;
+  _phonePageId = '';
+  if (_phoneReturnFocus && _phoneReturnFocus.focus) _phoneReturnFocus.focus();
+}
+
+function _phoneStat(label, value, sub, tone) {
+  const box = _usbhEl('div', 'phone-stat');
+  box.appendChild(_usbhEl('div', 'hint', label));
+  const v = _usbhEl('div', 'v mono', value);
+  if (tone) v.style.color = 'var(--' + tone + ')';
+  box.appendChild(v);
+  if (sub) box.appendChild(_usbhEl('div', 'hint', sub));
+  return box;
+}
+
+function _phoneChart(title, values, color, max, unit) {
+  const wrap = _usbhEl('div', 'phone-chart');
+  const nums = values.filter(v => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number);
+  const last = nums.length ? nums[nums.length - 1] : null;
+  const head = _usbhEl('div', 'row');
+  head.style.cssText = 'justify-content:space-between; margin:0 0 4px 0;';
+  head.appendChild(_usbhEl('strong', '', title));
+  head.appendChild(_usbhEl('span', 'hint mono', nums.length
+    ? 'now ' + Math.round(last) + unit + ' · min ' + Math.round(Math.min(...nums)) + unit + ' · max ' + Math.round(Math.max(...nums)) + unit
+    : 'no data yet'));
+  wrap.appendChild(head);
+  const chart = _usbhEl('div', 'spark-wrap');
+  chart.style.height = '64px';
+  const svgText = chartSvg([{ values: values.map(v => (v === null || v === undefined) ? 0 : Number(v)), color }], { max, height: 64, grid: true });
+  const svgDoc = new DOMParser().parseFromString(svgText.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" '), 'image/svg+xml');
+  if (svgDoc.documentElement && svgDoc.documentElement.nodeName.toLowerCase() === 'svg') chart.appendChild(document.importNode(svgDoc.documentElement, true));
+  wrap.appendChild(chart);
+  return wrap;
+}
+
+function renderPhonePage() {
+  const title = document.getElementById('phone-title');
+  const body = document.getElementById('phone-body');
+  if (!title || !body || !_phonePageId) return;
+  const summary = (lastLive && lastLive.summary) || {};
+  const n = (summary.nodes || []).find(x => String(x.id) === _phonePageId);
+  title.textContent = _phonePageId;
+  body.replaceChildren();
+  if (!n) {
+    body.appendChild(_usbhEl('p', 'hint', 'This phone is not in the cluster any more, or the dashboard has not heard about it yet.'));
+    return;
+  }
+  const h = n.health || {};
+  const hist = ((lastLive.history || {}).nodes || {})[n.id] || [];
+  const chips = _usbhEl('div', 'row');
+  chips.style.cssText = 'gap:6px; flex-wrap:wrap; margin:4px 0 8px 0;';
+  let state = ['bad', 'Offline'];
+  if (n.quarantined) state = ['bad', 'Quarantined'];
+  else if (n.online && n.ready_for_jobs) state = ['ok', 'Ready'];
+  else if (n.online) state = ['warn', (Array.isArray(h.not_ready_reasons) && h.not_ready_reasons.length) ? h.not_ready_reasons.join(', ') : 'Paused'];
+  chips.appendChild(_usbhPill(state[0], state[1]));
+  if (n.cordoned) chips.appendChild(_usbhPill('warn', 'No new work' + (n.cordon_reason ? ': ' + n.cordon_reason : '')));
+  chips.appendChild(_usbhPill('neutral', (n.role === 'master' ? 'Master' : 'Worker') + ' · tier ' + (n.tier ?? '?') + ' · ' + (n.pool || 'compute')));
+  if (n.host) chips.appendChild(_usbhPill('neutral', String(n.host)));
+  if (h.os_env) chips.appendChild(_usbhPill('neutral', String(h.os_env)));
+  body.appendChild(chips);
+  if (n.notes) body.appendChild(_usbhEl('p', 'hint', n.notes));
+
+  if (!n.online) {
+    const why = _usbhEl('p', '', '');
+    why.appendChild(_usbhEl('strong', '', "Can't reach this phone. "));
+    why.appendChild(document.createTextNode(friendlyNodeError(n.error)));
+    body.appendChild(why);
+    const fix = 'pc sync --node-id ' + n.id;
+    const p = _usbhEl('p', 'hint', 'To start its worker again, run on the Master: ');
+    const c = _usbhEl('code', 'mono', fix);
+    c.style.cursor = 'pointer'; c.title = 'Click to copy';
+    c.onclick = () => copyText(fix, 'Copied: ' + fix);
+    p.appendChild(c);
+    body.appendChild(p);
+  } else {
+    const stats = _usbhEl('div', 'phone-stats');
+    const cpu = _nodeCpuPct(n);
+    stats.appendChild(_phoneStat('CPU', cpu.toFixed(0) + '%', (h.cpu_cores || '?') + ' cores · load ' + (h.load_1m ?? 0), cpu >= 85 ? 'bad' : (cpu >= 60 ? 'warn' : '')));
+    const ram = _nodeRamPct(n);
+    const memTot = Number(h.mem_total_mb) || 0;
+    stats.appendChild(_phoneStat('Memory', ram.toFixed(0) + '%', memTot ? (Math.round((memTot - (Number(h.mem_available_mb) || 0)) / 102.4) / 10) + ' / ' + (Math.round(memTot / 102.4) / 10) + ' GB' : '', ram >= 90 ? 'bad' : (ram >= 75 ? 'warn' : '')));
+    const t = Number(h.temp_c);
+    const block = Number(n.effective_thermal?.block_temp_c) || 45;
+    const resume = Number(n.effective_thermal?.resume_temp_c) || 40;
+    stats.appendChild(_phoneStat('Temperature', Number.isFinite(t) && h.temp_c != null ? t.toFixed(1) + '°C' : '–',
+      'pauses work at ' + block + '°C', !Number.isFinite(t) ? '' : (t >= block ? 'bad' : (t >= resume ? 'warn' : 'ok'))));
+    if (h.has_battery !== false && h.battery_pct != null) {
+      const b = Number(h.battery_pct);
+      stats.appendChild(_phoneStat('Battery', b + '%', h.charging ? 'charging' : (h.battery_status || ''), b <= 15 ? 'bad' : ''));
+    }
+    const jobsMax = Number(h.max_concurrency) || Number(n.max_concurrency) || 2;
+    stats.appendChild(_phoneStat('Jobs', String(h.active_jobs ?? 0) + ' / ' + jobsMax, n.latency_ms != null ? 'reply in ' + Math.round(n.latency_ms) + ' ms' : ''));
+    if (h.uptime_sec) stats.appendChild(_phoneStat('Up for', fmtUptime(h.uptime_sec), ''));
+    body.appendChild(stats);
+  }
+
+  const hasHistory = hist.filter(p => p.online).length > 1;
+  if (hasHistory) {
+    const span = hist.length > 1 ? Math.round(((hist[hist.length - 1].ts || 0) - (hist[0].ts || 0)) / 60) : 0;
+    body.appendChild(_usbhEl('h3', '', 'History' + (span > 0 ? ' (last ' + span + ' min)' : '')));
+    body.appendChild(_phoneChart('CPU', hist.map(p => p.online ? p.cpu_pct : null), cssVar('--c-cpu', '#5ec8ff'), 100, '%'));
+    body.appendChild(_phoneChart('Temperature', hist.map(p => p.temp_c), cssVar('--c-temp', '#ff9b54'), Math.max(55, ...hist.map(p => Number(p.temp_c) || 0)), '°C'));
+    if (hist.some(p => p.battery_pct != null)) body.appendChild(_phoneChart('Battery', hist.map(p => p.battery_pct), cssVar('--ok', '#50e08f'), 100, '%'));
+  }
+
+  const apps = (deployedServicesCache || []).filter(sv => String(sv.node_id) === String(n.id));
+  body.appendChild(_usbhEl('h3', '', 'Apps on this phone'));
+  if (!apps.length) {
+    body.appendChild(_usbhEl('p', 'hint', (_phoneAppsLoaded || (deployedServicesCache || []).length) ? 'None.' : 'Loading…'));
+  } else {
+    apps.forEach(sv => {
+      const row = _usbhEl('div', 'row');
+      row.style.cssText = 'justify-content:space-between; gap:8px; flex-wrap:wrap; margin:4px 0; padding:6px 8px; border:1px solid var(--border); border-radius:8px;';
+      const left = _usbhEl('div');
+      left.appendChild(_usbhEl('strong', '', String(sv.name)));
+      left.appendChild(document.createTextNode(' '));
+      const st = String(sv.status || 'stopped');
+      left.appendChild(_usbhPill(st === 'running' ? 'ok' : (st === 'failed' ? 'bad' : 'neutral'), st.replace(/_/g, ' ')));
+      row.appendChild(left);
+      const acts = _usbhEl('div', 'row');
+      acts.style.cssText = 'margin:0; gap:6px;';
+      const logs = _usbhEl('button', 'small', 'Logs');
+      logs.onclick = () => { closePhonePage(); viewAppLogs(sv.name, sv.node_id); };
+      const rs = _usbhEl('button', 'small', 'Restart');
+      rs.onclick = () => serviceActionUi(sv.name, sv.node_id, 'restart');
+      acts.appendChild(logs); acts.appendChild(rs);
+      row.appendChild(acts);
+      body.appendChild(row);
+    });
+  }
+
+  const actions = _usbhEl('div', 'row');
+  actions.style.cssText = 'gap:6px; flex-wrap:wrap; margin:14px 0 0 0;';
+  const btn = (label, cls, fn, tip) => { const b = _usbhEl('button', 'small' + (cls ? ' ' + cls : ''), label); if (tip) b.title = tip; b.onclick = fn; actions.appendChild(b); };
+  btn('Terminal', 'primary', () => { closePhonePage(); openNodeTerminal(n.id); }, 'Run commands on this phone');
+  if (n.role !== 'master') {
+    if (n.cordoned) btn('Allow new work', '', () => toggleNodeCordon(n.id, false), 'Jobs and apps may be placed here again');
+    else btn('Pause new work', '', () => toggleNodeCordon(n.id, true), 'Nothing new is placed here; running apps keep running');
+    btn('Move apps away', '', () => drainNodeApps(n.id), 'Pause new work and move its apps to other phones (e.g. before a repair)');
+  }
+  btn('Sync settings', '', () => pushSingleNodePolicy(n.id), 'Push the current cluster settings to this phone');
+  btn('Copy SSH', '', () => copyNodeSsh(n.id));
+  btn('Tier / pool', 'ghost', () => { closePhonePage(); openNodeTierEditor(n.id); });
+  body.appendChild(actions);
 }
 
 // ---- Notify my phone (ntfy) ----
