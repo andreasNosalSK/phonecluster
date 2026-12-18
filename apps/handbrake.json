@@ -1,0 +1,78 @@
+{
+  "name": "handbrake",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "handbrake",
+    "video",
+    "transcode",
+    "encoder",
+    "media"
+  ],
+  "hardware_notes": "Browser HandBrake behind a generated login (pc apps credentials handbrake). amd64 image: PC workers; uses all the CPU it gets. Videos go in and out of ~/phonecluster/docker-data/handbrake/config.",
+  "description": "HandBrake video transcoder in the browser: shrink and convert videos for Jellyfin, phones or archives (PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 8192,
+  "max_cpus": 8.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "handbrake",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3060
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3061
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "HandBrake",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:handbrake}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/handbrake:1.11.2-ls57",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

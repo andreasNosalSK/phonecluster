@@ -1,0 +1,78 @@
+{
+  "name": "flycast",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "flycast",
+    "dreamcast",
+    "naomi",
+    "emulator",
+    "emulation",
+    "gaming"
+  ],
+  "hardware_notes": "Browser Flycast behind a generated login (pc apps credentials flycast). amd64 image: PC workers. Optional Dreamcast BIOS; .gdi/.chd/.cdi games you own go in ~/phonecluster/docker-data/flycast/config.",
+  "description": "Flycast Sega Dreamcast and NAOMI arcade emulator in the browser (PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "flycast",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3054
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3055
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "Flycast (Dreamcast)",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:flycast}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/flycast:v2.7-ls88",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

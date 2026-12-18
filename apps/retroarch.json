@@ -1,0 +1,79 @@
+{
+  "name": "retroarch",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "retroarch",
+    "libretro",
+    "retro",
+    "emulator",
+    "emulation",
+    "gaming"
+  ],
+  "hardware_notes": "Browser RetroArch behind a generated login (pc apps credentials retroarch). Light consoles run well on phones. Download cores from its Online Updater; games you own go in ~/phonecluster/docker-data/retroarch/config.",
+  "description": "RetroArch in the browser: one emulator front-end for NES, SNES, Mega Drive, N64, GBA, PS1 and many more (cores downloaded in-app)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "retroarch",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3045
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3046
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "RetroArch",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:retroarch}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/retroarch:1.22.2ppa1.1-1ubuntu24.04.1-ls102",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

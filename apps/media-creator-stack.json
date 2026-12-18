@@ -1,0 +1,34 @@
+{
+  "name": "media-creator-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "media",
+    "photo",
+    "video",
+    "creator",
+    "stack"
+  ],
+  "hardware_notes": "darktable (3064), Kdenlive (3066) and HandBrake (3060, PC only). Heavy: put it on a PC worker or two. Each has its own login (pc apps credentials media-creator-stack).",
+  "description": "Creator studio in the browser: darktable for photos, Kdenlive for video editing and HandBrake to transcode the results",
+  "services": [
+    {
+      "app": "darktable",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kdenlive",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "handbrake",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}
