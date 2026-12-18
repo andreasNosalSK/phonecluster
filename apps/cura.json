@@ -1,0 +1,80 @@
+{
+  "name": "cura",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "cura",
+    "ultimaker",
+    "slicer",
+    "3dprinting",
+    "printfarm",
+    "marlin",
+    "creality"
+  ],
+  "hardware_notes": "Browser Cura (3027 HTTP / 3028 HTTPS) behind a generated login (pc apps credentials cura). The image is amd64-only, so it runs on a PC or laptop worker, not on phones. ~1.5 GB RAM.",
+  "description": "UltiMaker Cura in the browser: the popular slicer for Creality, Anycubic, Marlin and UltiMaker printers (3027/3028 tcp, PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 1536,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "cura",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3027
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3028
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "UltiMaker Cura",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:cura}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/cura:5.14.1-ls169",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

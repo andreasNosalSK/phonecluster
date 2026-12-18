@@ -38,6 +38,9 @@ PRINTFARM_NEW_APPS: dict[str, tuple[str, ...]] = {
     "printfarm-ai-node": ("APP_API_TOKEN",),
     "orcaslicer": ("PASSWORD",),
     "freecad-web": ("PASSWORD",),
+    "cura": ("PASSWORD",),
+    "inkscape": ("PASSWORD",),
+    "blender": ("PASSWORD",),
     "bambustudio": ("PASSWORD",),
     "fluidd": (),
     "mainsail": (),
@@ -75,6 +78,9 @@ ALL_CAPS = {
 PRINTFARM_KEEPS_CAPS: dict[str, set[str]] = {
     "orcaslicer": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
     "freecad-web": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
+    "cura": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
+    "inkscape": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
+    "blender": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
     "bambustudio": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
     "octoprint": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"},
     "manyfold": {"DAC_OVERRIDE", "CHOWN", "FOWNER", "SETUID", "SETGID", "KILL"},
@@ -159,7 +165,7 @@ class TestPrintFarmCatalogProfiles(unittest.TestCase):
                         continue
                     if any(w in key for w in ("PASS", "SECRET", "TOKEN", "API_KEY", "APIKEY", "_KEY")):
                         self.assertTrue(SECRET_REF_RE.fullmatch(value), f"{name}.{key} looks like a secret")
-                if name == "bambustudio":
+                if name in {"bambustudio", "cura"}:  # upstream images are amd64-only: PC workers
                     self.assertEqual(prof["arches"], ["amd64"])
                 else:
                     self.assertIn("arm64", prof["arches"])
@@ -847,6 +853,7 @@ class TestPrintFarmChoices(unittest.TestCase):
         "fdm-monster": "ALTERNATIVE",
         "printfarm-slicer-studio-stack": "ADD-ON",
         "printlab-smart-home-stack": "ADD-ON",
+        "printfarm-cad-addon-stack": "ADD-ON",
         "printfarm-ai-stack": "STANDALONE",
     }
 
@@ -860,7 +867,7 @@ class TestPrintFarmChoices(unittest.TestCase):
         cat = AppCatalog()
         farms = ("unified-printfarm-stack", "printfarm-starter-stack", "klipper-fleet-stack", "bambu-local-farm-stack")
         farm_apps = {s["app"] for f in farms for s in cat.get_profile(f)["services"]}
-        for addon in ("printfarm-slicer-studio-stack", "printlab-smart-home-stack"):
+        for addon in ("printfarm-slicer-studio-stack", "printlab-smart-home-stack", "printfarm-cad-addon-stack"):
             with self.subTest(addon):
                 overlap = {s["app"] for s in cat.get_profile(addon)["services"]} & farm_apps
                 self.assertEqual(overlap, set(), "deploying an add-on must not redeploy (or move) a farm app")

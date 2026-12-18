@@ -6,6 +6,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **Console emulators in the browser:** `rpcs3` (PS3, arm64/amd64), `pcsx2` (PS2), `dolphin` (GameCube/Wii), `ppsspp` (PSP) and `duckstation` (PS1, arm64/amd64). They use linuxserver.io images with the same hardening and generated Basic-auth login as OrcaSlicer. The amd64-only ones go to PC workers. They pause when a phone gets too hot, and each has a container check.
+  - The notes are honest: no GPU in the container, so PS2/Wii/PS3 need a fast PC; you bring a BIOS/firmware and games you own.
+  - New guide: `docs/EMULATORS.md`.
+- **More 3D printing profiles:**
+  - **`cura`:** UltiMaker Cura in the browser (`lscr.io/linuxserver/cura:5.14.1-ls169`, `:3027/3028`). The image is amd64-only, so it runs on PC workers.
+  - **`blender`:** Blender in the browser for modelling, sculpting and STL repair (`lscr.io/linuxserver/blender:5.3.1-ls252`, arm64/amd64, `:3029/3030`).
+  - **`printfarm-cad-addon-stack`:** an ADD-ON with FreeCAD and Blender that shares no apps with the farm stacks.
+
+  - **`inkscape`:** vector design for laser and vinyl cutters (`lscr.io/linuxserver/inkscape:1.4.2-r8-ls115`, `:3031/3032`).
+  - **`kicad`:** schematics and circuit boards (`lscr.io/linuxserver/kicad:10.0.8-r0-ls163`, `:3033/3034`, embedded category).
+
+  - **`homebox` upgraded from 0.17.1 to 0.27.1** (same port 7745, same container user and permissions). It now generates the API-key pepper that 0.27 requires, and analytics are off.
+    - **Upgrade tested on real data:** a 0.17.1 install with an account, an item and an attachment, then 0.27.1 on the same folder. The database migrates by itself, and the login, item and attachment are intact.
+    - **API change:** Homebox's own API moved items from `/api/v1/items` to `/api/v1/entities`, so update any scripts that call it.
+
+  All of them have container checks that passed under rootless Podman. The browser apps use the same hardening and generated Basic-auth login as OrcaSlicer.
 - **Clearer 3D printing choices.**
   - **Pick one farm, then add-ons:** `unified-printfarm-stack` is START HERE; the new `printfarm-starter-stack` is the same farm on ONE PHONE (no AI watcher); `klipper-fleet-stack` and `bambu-local-farm-stack` are ALTERNATIVES.
   - **`printfarm-slicer-studio-stack` is now an ADD-ON** (Manyfold + browser OrcaSlicer only). **`printlab-smart-home-stack` is now an ADD-ON** (MQTT + Air Quality Guardian + watcher). Add-ons share no apps with the farm stacks, so deploying one no longer redeploys, or moves, the farm's Hub or Spoolman.

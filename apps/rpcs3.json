@@ -1,0 +1,80 @@
+{
+  "name": "rpcs3",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "rpcs3",
+    "ps3",
+    "playstation",
+    "emulator",
+    "emulation",
+    "gaming"
+  ],
+  "hardware_notes": "Browser RPCS3 behind a generated login (pc apps credentials rpcs3). No GPU in the container, so most games run slowly. Install Sony's PS3 firmware and games you own via ~/phonecluster/docker-data/rpcs3/config.",
+  "description": "RPCS3 PlayStation 3 emulator in the browser (3035/3036 tcp). Very demanding: a strong PC worker; phones only for light homebrew",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 4096,
+  "max_ram_mb": 12288,
+  "max_cpus": 8.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "rpcs3",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3035
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3036
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "RPCS3 (PS3)",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:rpcs3}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/rpcs3:build-253dc1f6cf3abf9269ea14320e115e5a4e3a852f-ls17",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

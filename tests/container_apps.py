@@ -2073,6 +2073,8 @@ SPECS: dict[str, AppSpec] = {
     "orcaslicer": AppSpec(check=selkies_web_check("OrcaSlicer"), settle=240),
     "freecad-web": AppSpec(check=selkies_web_check("FreeCAD"), settle=240),
     "bambustudio": AppSpec(check=selkies_web_check("Bambu Studio"), settle=240),
+    "cura": AppSpec(check=selkies_web_check("UltiMaker Cura"), settle=240),
+    "blender": AppSpec(check=selkies_web_check("Blender"), settle=300),
     "fluidd": AppSpec(check=check_fluidd, settle=90),
     "mainsail": AppSpec(check=check_mainsail, settle=90),
     "octoprint": AppSpec(check=check_octoprint, settle=180),
@@ -2080,6 +2082,13 @@ SPECS: dict[str, AppSpec] = {
     "printguard": AppSpec(check=check_printguard, settle=180),
     "bambuddy": AppSpec(check=check_bambuddy, settle=180),
     "fdm-monster": AppSpec(check=check_fdm_monster, settle=240),
+    "inkscape": AppSpec(check=selkies_web_check("Inkscape"), settle=240),
+    "kicad": AppSpec(check=selkies_web_check("KiCad"), settle=300),
+    "rpcs3": AppSpec(check=selkies_web_check("RPCS3"), settle=300),
+    "pcsx2": AppSpec(check=selkies_web_check("PCSX2"), settle=300),
+    "dolphin": AppSpec(check=selkies_web_check("Dolphin"), settle=300),
+    "ppsspp": AppSpec(check=selkies_web_check("PPSSPP"), settle=240),
+    "duckstation": AppSpec(check=selkies_web_check("DuckStation"), settle=240),
 }
 
 

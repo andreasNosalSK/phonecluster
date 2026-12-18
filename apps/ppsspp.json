@@ -1,0 +1,79 @@
+{
+  "name": "ppsspp",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "ppsspp",
+    "psp",
+    "playstation",
+    "emulator",
+    "emulation",
+    "gaming"
+  ],
+  "hardware_notes": "Browser PPSSPP behind a generated login (pc apps credentials ppsspp). amd64 image: PC workers; light enough for most PSP games without a GPU. No BIOS needed; games you own go in ~/phonecluster/docker-data/ppsspp/config.",
+  "description": "PPSSPP PlayStation Portable emulator in the browser (3041/3042 tcp, PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "ppsspp",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3041
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3042
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "PPSSPP (PSP)",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:ppsspp}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/ppsspp:1.20.4-4-ls53",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

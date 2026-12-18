@@ -1,0 +1,81 @@
+{
+  "name": "inkscape",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "inkscape",
+    "vector",
+    "svg",
+    "laser",
+    "vinyl",
+    "design",
+    "printfarm"
+  ],
+  "hardware_notes": "Browser Inkscape (3031 HTTP / 3032 HTTPS) behind a generated login (pc apps credentials inkscape). SVG/DXF out for laser and vinyl cutters, or into FreeCAD/Blender to extrude. ~1 GB RAM.",
+  "description": "Inkscape in the browser: vector design for laser cutters, vinyl cutters and 2D outlines to extrude into 3D parts (3031/3032 tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "inkscape",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3031
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3032
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "Inkscape",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:inkscape}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/inkscape:1.4.2-r8-ls115",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}
