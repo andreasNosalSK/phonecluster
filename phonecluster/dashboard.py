@@ -7396,9 +7396,17 @@ function renderAppCatalog() {
     return;
   }
   const grouped = activeAppCategory === 'all' && !words.length && kindFilter === 'all';
+  // Within a category, profiles that say what role they play come first: START HERE, then the rest.
+  const ROLE_RANK = [['START HERE', 0], ['RECOMMENDED', 0], ['ONE PHONE', 1], ['ALTERNATIVE', 2], ['ADD-ON', 3], ['STANDALONE', 4]];
+  const roleRank = (p) => {
+    const d = String(p.description || '').toUpperCase();
+    const hit = ROLE_RANK.find(([label]) => d.startsWith(label));
+    return hit ? hit[1] : 9;
+  };
   let lastCat = null;
   for (const p of filtered.slice().sort((a, b) => grouped
-      ? (catOrder(a) - catOrder(b) || String(a.name).localeCompare(String(b.name))) : 0)) {
+      ? (catOrder(a) - catOrder(b) || roleRank(a) - roleRank(b) || String(a.name).localeCompare(String(b.name)))
+      : (words.length ? 0 : (roleRank(a) - roleRank(b) || String(a.name).localeCompare(String(b.name)))))) {
     const kind = appKind(p);
     const cat = p.source === 'custom' ? 'custom' : (p.category || 'it');
     if (grouped && cat !== lastCat) {

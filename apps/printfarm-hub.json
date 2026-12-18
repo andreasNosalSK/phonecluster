@@ -16,7 +16,7 @@
     "ai"
   ],
   "hardware_notes": "Start here if deploying a single controller app (no stack). Controls 40+ printer presets via 8 native drivers, OrcaSlicer upload gateway, cameras & offloaded AI phones (8185/tcp). AUTO_PAUSE=FALSE safe default.",
-  "description": "RECOMMENDED Controller (All Brands): One UI for 40+ FDM printers (Snapmaker U1, Prusa, Bambu, Elegoo, Sovol, Klipper) + OrcaSlicer gateway (8185)",
+  "description": "The farm controller inside every farm stack: one UI for 40+ FDM printers (Snapmaker U1, Prusa, Bambu, Elegoo, Sovol, Klipper) + OrcaSlicer gateway (8185)",
   "arch": "any",
   "arches": [
     "arm64",

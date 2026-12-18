@@ -2,14 +2,39 @@
   "name": "printlab-smart-home-stack",
   "type": "stack",
   "category": "printfarm",
-  "tags": ["3dprinting", "printfarm", "smart-home", "air-quality", "go2rtc", "spoolman", "mqtt", "home-assistant", "stack"],
-  "hardware_notes": "Workshop fume-safety & Home Assistant stack (not a multi-brand printer controller): Mosquitto MQTT + Air Quality Guardian (HA discovery ON, 8182) + go2rtc + Spoolman + printfarm-ai-watcher. For printer control use unified-printfarm-stack.",
-  "description": "Air Quality & Home Assistant Lab: Enclosure VOC/PM2.5 fume exhaust + HA MQTT discovery + go2rtc + Spoolman + watcher (not a full controller)",
+  "tags": [
+    "3dprinting",
+    "printfarm",
+    "smart-home",
+    "air-quality",
+    "go2rtc",
+    "spoolman",
+    "mqtt",
+    "home-assistant",
+    "stack"
+  ],
+  "hardware_notes": "Deploy next to a farm stack (it reuses its cameras): Mosquitto MQTT + Air Quality Guardian (HA discovery on, 8182) + the air-hub print watcher. Add usb-pm-sds011-bridge for a USB PM2.5 sensor. No farm controller? Use printfarm-ai-stack.",
+  "description": "ADD-ON: enclosure air safety with Home Assistant: VOC/PM2.5 fume sensing, exhaust fan control and HA discovery over MQTT, next to any farm stack",
   "services": [
-    { "app": "mosquitto", "env": {}, "node": null, "tier": null },
-    { "app": "go2rtc-camera-hub", "env": {}, "node": null, "tier": null },
-    { "app": "air-quality-ai-guardian", "env": { "HA_MQTT_DISCOVERY": "TRUE" }, "node": null, "tier": null },
-    { "app": "printfarm-ai-watcher", "env": {}, "node": null, "tier": null },
-    { "app": "spoolman", "env": {}, "node": null, "tier": null }
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "air-quality-ai-guardian",
+      "env": {
+        "HA_MQTT_DISCOVERY": "TRUE"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-ai-watcher",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
   ]
 }

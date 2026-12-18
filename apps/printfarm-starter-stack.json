@@ -1,0 +1,34 @@
+{
+  "name": "printfarm-starter-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "printfarm",
+    "3dprinting",
+    "starter",
+    "spoolman",
+    "stack"
+  ],
+  "hardware_notes": "Same farm as unified-printfarm-stack minus the AI watcher, so it fits one phone: go2rtc cameras (1984), Spoolman (7912) and printfarm-hub (8185). Add the AI later by deploying printfarm-ai-node on a second phone.",
+  "description": "ONE PHONE: 3D print farm for any brand mix on a single phone: PrintFarm Hub, cameras and Spoolman filament, without the AI watcher",
+  "services": [
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

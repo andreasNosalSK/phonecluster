@@ -1921,6 +1921,13 @@ def check_bambuddy(ctx: Ctx) -> None:
     ctx.expect("serves Bambuddy UI", code == 200 and "bambuddy" in body.lower(), f"HTTP {code}")
 
 
+def check_fdm_monster(ctx: Ctx) -> None:
+    base = ctx.base(4000)
+    ctx.expect("web UI answers", wait_http(base + "/", 180) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves the FDM Monster UI", code == 200 and "fdm" in body.lower(), f"HTTP {code}")
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -2072,6 +2079,7 @@ SPECS: dict[str, AppSpec] = {
     "manyfold": AppSpec(check=check_manyfold, settle=240),
     "printguard": AppSpec(check=check_printguard, settle=180),
     "bambuddy": AppSpec(check=check_bambuddy, settle=180),
+    "fdm-monster": AppSpec(check=check_fdm_monster, settle=240),
 }
 
 
