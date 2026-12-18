@@ -4,31 +4,43 @@
 
 ---
 
-## Start Here — The Universal Pick
+## Which one should I use?
 
-If you just want **one place to control all your 3D printers** (any mix of Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, or Duet), deploy **`unified-printfarm-stack`**:
+Pick **one farm**, then add **add-ons** if you want them. Add-ons share no apps with a farm, so deploying one never
+redeploys or moves your farm's controller.
+
+**1. Your farm (pick one):**
+
+| Your situation | Deploy | What you get |
+| :--- | :--- | :--- |
+| **Not sure, any mix of brands** (Prusa, Bambu, Elegoo, Snapmaker, Sovol, Creality, Voron, QIDI…) | **`unified-printfarm-stack`** ★ start here | PrintFarm Hub (one UI for 40+ models, `:8185`), cameras (go2rtc), Spoolman filament, and an AI failure-watch phone (`:8181`). Best on 2 phones. |
+| The same, but **only one phone** | `printfarm-starter-stack` | Hub + cameras + Spoolman, without the AI phone. Add `printfarm-ai-node` on a second phone later. |
+| **Every printer runs Klipper** and you like Fluidd/Mainsail | `klipper-fleet-stack` | Fluidd (`:7126`), Mainsail (`:7127`), cameras, Spoolman, PrintGuard AI (`:8187`). No Hub. |
+| **Mostly Bambu Lab** (X1/P1/A1/H2D in LAN mode) | `bambu-local-farm-stack` | Hub + Bambuddy (AMS, history, timelapses, `:8189`) + cameras, Spoolman, PrintGuard AI. |
+| Your printers **already run OctoPrint, Klipper or PrusaLink** and you just want one grid with batch uploads and a queue | `fdm-monster` (one app) | FDM Monster farm manager (`:8190`). |
+
+**2. Add-ons (deploy next to your farm):**
+
+| You also want | Deploy | What you get |
+| :--- | :--- | :--- |
+| To **browse models and slice in a browser** (tablet, Chromebook) | `printfarm-slicer-studio-stack` | Manyfold model library (`:3214`) + OrcaSlicer in the browser (`:3021`). About 1.8 GB RAM. Add `freecad-web` for CAD. |
+| **Enclosure air safety** (fumes, VOC/PM2.5, exhaust fan) with Home Assistant | `printlab-smart-home-stack` | Mosquitto MQTT + Air Quality Guardian (HA discovery, `:8182`) + a light print watcher. Add `usb-pm-sds011-bridge` for a USB PM2.5 sensor. |
+
+**No farm, just one printer in an enclosure?** `printfarm-ai-stack` is the standalone version of the air-safety add-on
+(it includes Spoolman, since there's no farm to provide it).
+
+**Typical setups:**
 
 ```bash
-pc apps deploy unified-printfarm-stack
-pc apps credentials unified-printfarm-stack
+pc apps deploy unified-printfarm-stack                 # mixed farm, 2 phones
+pc apps deploy printfarm-starter-stack                 # mixed farm, 1 phone
+pc apps deploy unified-printfarm-stack && pc apps deploy printfarm-slicer-studio-stack   # + slicing in the browser
+pc apps deploy klipper-fleet-stack && pc apps deploy printlab-smart-home-stack           # Klipper farm + air safety
+pc apps credentials unified-printfarm-stack            # the generated logins
 ```
 
-*(Want a single lightweight app with zero extras? Deploy just `pc apps deploy printfarm-hub` on port `:8185` — runs on Tier 1 Termux, Tier 2 Debian, or Tier 3 Docker.)*
-
----
-
-## Which 3D Printing Stack Should I Pick?
-
-Every stack in the `printfarm` category solves a different setup so you only deploy what you actually need:
-
-| Stack | Pick This If… | What's Inside |
-| :--- | :--- | :--- |
-| **`unified-printfarm-stack`** *(★ Recommended Default)* | You want **one universal controller for any/mixed printer brands** + OrcaSlicer upload + cameras + filament tracking + AI phone (lightweight — slice on desktop OrcaSlicer) | `printfarm-hub` (`:8185`) + `go2rtc-camera-hub` + `spoolman` + `printfarm-ai-node` (`:8181`) |
-| **`printfarm-slicer-studio-stack`** | You also want to **browse STLs and slice in a web browser** (e.g. from a tablet/Chromebook) — heavier (~1.8 GB+ RAM) | Everything in `unified-printfarm-stack` *(minus go2rtc)* **plus** `manyfold` (STL/3MF library `:3214`) & browser `orcaslicer` (`:3021/:3022`) |
-| **`klipper-fleet-stack`** | **Every printer you own runs Klipper/Moonraker** (Snapmaker U1, Sovol SV08/SV06 ACE/Zero, Elegoo N4, Creality K1/K2, Voron, QIDI) and you prefer native **Fluidd/Mainsail** instead of `printfarm-hub` | `fluidd` (`:7126`) + `mainsail` (`:7127`) + `go2rtc-camera-hub` + `spoolman` + `printguard` ONNX AI (`:8187`) |
-| **`bambu-local-farm-stack`** | **Bambu Lab X1/P1/A1/H2D** are your main printers and you want deep Bambu-specific **AMS history, archives & timelapses** alongside the unified hub | `bambuddy` (`:8189`) + `printguard` AI (`:8187`) + `go2rtc-camera-hub` + `spoolman` + `printfarm-hub` |
-| **`printlab-smart-home-stack`** | You want **enclosure VOC/PM2.5 fume exhaust automation & Home Assistant** MQTT auto-discovery *(air-safety stack, not a full multi-printer controller)* | `mosquitto` + `air-quality-ai-guardian` (HA discovery ON, `:8182`) + `go2rtc-camera-hub` + `spoolman` + `printfarm-ai-watcher` |
-| **`printfarm-ai-stack`** | You want the **minimal fume + failure alert starter** without cameras or Home Assistant *(lighter version of `printlab-smart-home-stack`)* | `mosquitto` + `spoolman` + `air-quality-ai-guardian` + `printfarm-ai-watcher` |
+In the dashboard: **Deploy → Print farm & AI**. Each stack's description starts with **START HERE**, **ONE PHONE**,
+**ALTERNATIVE**, **ADD-ON** or **STANDALONE**, so the same choice is visible there.
 
 ### Split AI Error Detection onto a Second Phone (Recommended)
 

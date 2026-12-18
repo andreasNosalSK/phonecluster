@@ -12,8 +12,8 @@
     "ai",
     "stack"
   ],
-  "hardware_notes": "Heavier studio edition (~1.8 GB+ RAM): adds Manyfold STL/3MF library (3214) & browser OrcaSlicer (3021/3022) to Spoolman, AI phone & printfarm-hub. Skip if you already slice on desktop OrcaSlicer (use unified-printfarm-stack).",
-  "description": "Browser Slicing Studio: Adds Manyfold 3D model library + in-browser OrcaSlicer onto PrintFarm Hub, Spoolman & AI phone (slice from any tablet)",
+  "hardware_notes": "Deploy next to a farm stack; it adds only Manyfold (3214) and browser OrcaSlicer (3021/3022), about 1.8 GB RAM, so a phone with 6 GB+ is best. Skip it if you slice on a PC. For CAD also add freecad-web.",
+  "description": "ADD-ON: design and slice in the browser: Manyfold 3D model library + OrcaSlicer, next to any farm stack (slice from a tablet, send to PrintFarm Hub)",
   "services": [
     {
       "app": "manyfold",
@@ -23,24 +23,6 @@
     },
     {
       "app": "orcaslicer",
-      "env": {},
-      "node": null,
-      "tier": null
-    },
-    {
-      "app": "spoolman",
-      "env": {},
-      "node": null,
-      "tier": null
-    },
-    {
-      "app": "printfarm-ai-node",
-      "env": {},
-      "node": null,
-      "tier": null
-    },
-    {
-      "app": "printfarm-hub",
       "env": {},
       "node": null,
       "tier": null

@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **Clearer 3D printing choices.**
+  - **Pick one farm, then add-ons:** `unified-printfarm-stack` is START HERE; the new `printfarm-starter-stack` is the same farm on ONE PHONE (no AI watcher); `klipper-fleet-stack` and `bambu-local-farm-stack` are ALTERNATIVES.
+  - **`printfarm-slicer-studio-stack` is now an ADD-ON** (Manyfold + browser OrcaSlicer only). **`printlab-smart-home-stack` is now an ADD-ON** (MQTT + Air Quality Guardian + watcher). Add-ons share no apps with the farm stacks, so deploying one no longer redeploys, or moves, the farm's Hub or Spoolman.
+  - **`printfarm-ai-stack`** is the STANDALONE air-safety setup for one printer without a farm.
+  - Every description says which role it has. The Print Farm Guide opens with a "Which one should I use?" table and typical setups.
+- **New `fdm-monster` profile:** the FDM Monster farm manager (`fdmmonster/fdm-monster:2.1.2`, arm64/amd64, `:8190`) for printers that already run OctoPrint, Klipper, PrusaLink or Bambu LAN. It runs as the phone user with all capabilities dropped, keeps pm2 state on tmpfs, and has a container check.
 - **Simpler Network and Phones screens in the dashboard.**
   - **Network:** Remote access comes first. Security profiles are plain choices: Home Wi-Fi, Keep old phones off the internet, Strictest. "What each phone exposes" is explained in a sentence. The six specialist tools are folded into one closed **Advanced network tools** section, with plain titles: internet filter, AdGuard Home, firewall rules, USB hub networking, USB + Wi-Fi failover, USB watchdog.
   - **Phones & alerts** (was "Phones, alerts & TLS"): it starts with **Add a phone**, the one command per phone type (click to copy) and a link to the guide. Wi-Fi pairing is explained in a sentence. Alerts point to Settings → Notify my phone. Certificates, power/UPS and secrets/scheduled jobs are folded under **Advanced**.

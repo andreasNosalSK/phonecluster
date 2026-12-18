@@ -49,7 +49,8 @@ PRINTFARM_NEW_APPS: dict[str, tuple[str, ...]] = {
 
 PRINTFARM_NEW_STACKS: dict[str, list[str]] = {
     "unified-printfarm-stack": ["go2rtc-camera-hub", "spoolman", "printfarm-ai-node", "printfarm-hub"],
-    "printfarm-slicer-studio-stack": ["manyfold", "orcaslicer", "spoolman", "printfarm-ai-node", "printfarm-hub"],
+    "printfarm-slicer-studio-stack": ["manyfold", "orcaslicer"],  # add-on: never redeploys the farm's apps
+    "printfarm-starter-stack": ["go2rtc-camera-hub", "spoolman", "printfarm-hub"],
     "klipper-fleet-stack": ["fluidd", "mainsail", "go2rtc-camera-hub", "spoolman", "printguard"],
     "bambu-local-farm-stack": ["go2rtc-camera-hub", "spoolman", "bambuddy", "printguard", "printfarm-hub"],
 }
@@ -833,3 +834,39 @@ class TestAuditHardeningRegressions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPrintFarmChoices(unittest.TestCase):
+    """One farm stack to start with, alternatives, and add-ons that never redeploy the farm's apps."""
+
+    ROLES = {
+        "unified-printfarm-stack": "START HERE",
+        "printfarm-starter-stack": "ONE PHONE",
+        "klipper-fleet-stack": "ALTERNATIVE",
+        "bambu-local-farm-stack": "ALTERNATIVE",
+        "fdm-monster": "ALTERNATIVE",
+        "printfarm-slicer-studio-stack": "ADD-ON",
+        "printlab-smart-home-stack": "ADD-ON",
+        "printfarm-ai-stack": "STANDALONE",
+    }
+
+    def test_every_choice_says_its_role(self) -> None:
+        cat = AppCatalog()
+        for name, role in self.ROLES.items():
+            with self.subTest(name):
+                self.assertTrue(cat.get_profile(name)["description"].startswith(role))
+
+    def test_add_ons_share_no_apps_with_any_farm(self) -> None:
+        cat = AppCatalog()
+        farms = ("unified-printfarm-stack", "printfarm-starter-stack", "klipper-fleet-stack", "bambu-local-farm-stack")
+        farm_apps = {s["app"] for f in farms for s in cat.get_profile(f)["services"]}
+        for addon in ("printfarm-slicer-studio-stack", "printlab-smart-home-stack"):
+            with self.subTest(addon):
+                overlap = {s["app"] for s in cat.get_profile(addon)["services"]} & farm_apps
+                self.assertEqual(overlap, set(), "deploying an add-on must not redeploy (or move) a farm app")
+
+    def test_catalog_lists_roles_first(self) -> None:
+        from phonecluster.dashboard import DASHBOARD_HTML
+
+        self.assertIn("['START HERE', 0]", DASHBOARD_HTML)
+        self.assertIn("roleRank(a) - roleRank(b)", DASHBOARD_HTML)

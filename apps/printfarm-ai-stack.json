@@ -2,13 +2,40 @@
   "name": "printfarm-ai-stack",
   "type": "stack",
   "category": "printfarm",
-  "tags": ["3dprinting", "printfarm", "ai", "mqtt", "spoolman", "stack"],
-  "hardware_notes": "Minimal enclosure/fume monitoring starter (lighter than printlab-smart-home-stack; no go2rtc or full printer controller): Mosquitto MQTT, Spoolman, Air Quality Guardian & printfarm-ai-watcher. For control use unified-printfarm-stack.",
-  "description": "Minimal Air-Safety & Print Watcher: Lightweight Mosquitto MQTT + Air Quality Guardian + Spoolman + failure watcher (no cameras or full hub)",
+  "tags": [
+    "3dprinting",
+    "printfarm",
+    "ai",
+    "mqtt",
+    "spoolman",
+    "stack"
+  ],
+  "hardware_notes": "For a single printer without a farm controller: Mosquitto MQTT, Spoolman, Air Quality Guardian and the air-hub print watcher. Running a farm stack? Use printlab-smart-home-stack instead (it skips what the farm already has).",
+  "description": "STANDALONE air safety for one printer, no farm: enclosure fume sensing + a light failure watcher + Spoolman (use the add-on if you run a farm stack)",
   "services": [
-    { "app": "mosquitto", "env": {}, "node": null, "tier": null },
-    { "app": "spoolman", "env": {}, "node": null, "tier": null },
-    { "app": "air-quality-ai-guardian", "env": {}, "node": null, "tier": null },
-    { "app": "printfarm-ai-watcher", "env": {}, "node": null, "tier": null }
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "air-quality-ai-guardian",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-ai-watcher",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
   ]
 }

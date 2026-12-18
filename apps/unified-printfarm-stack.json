@@ -13,8 +13,8 @@
     "spoolman",
     "stack"
   ],
-  "hardware_notes": "Start here for any mixed-brand FDM farm (Snapmaker U1, Prusa, Bambu LAN, Elegoo, Sovol, Klipper). Deploys go2rtc (1984), Spoolman (7912), AI phone (8181) & printfarm-hub (8185); use desktop OrcaSlicer or add orcaslicer.",
-  "description": "RECOMMENDED (All Brands): Universal 3D printer controller stack — PrintFarm Hub (40+ models), OrcaSlicer upload, cameras, Spoolman & AI phone",
+  "hardware_notes": "The default farm, best on 2 phones (the AI watcher gets its own): go2rtc (1984), Spoolman (7912), AI phone (8181), printfarm-hub (8185). One phone? printfarm-starter-stack. Add-ons: slicer-studio, printlab air.",
+  "description": "START HERE: 3D print farm for any brand mix: PrintFarm Hub (40+ printer models), cameras, Spoolman filament and an AI failure-watch phone",
   "services": [
     {
       "app": "go2rtc-camera-hub",

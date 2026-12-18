@@ -13,8 +13,8 @@
     "printguard",
     "stack"
   ],
-  "hardware_notes": "For all-Klipper/Moonraker fleets (Snapmaker U1, Sovol, Elegoo N4, Creality K1/K2, Voron, QIDI) that prefer native Fluidd (7126) & Mainsail (7127) + PrintGuard AI (8187) instead of printfarm-hub. Use --allow-from <LAN>.",
-  "description": "Klipper-Only Native UIs: Fluidd + Mainsail + go2rtc + Spoolman + PrintGuard ONNX AI (no unified hub; for pure Klipper/Moonraker printers)",
+  "hardware_notes": "Instead of unified-printfarm-stack when every printer runs Klipper and you prefer Fluidd (7126) / Mainsail (7127). Adds go2rtc, Spoolman, PrintGuard AI (8187). Use --allow-from <LAN>.",
+  "description": "ALTERNATIVE for all-Klipper farms: Fluidd and Mainsail (Klipper's own web UIs) + cameras, Spoolman and PrintGuard AI, instead of PrintFarm Hub",
   "services": [
     {
       "app": "fluidd",

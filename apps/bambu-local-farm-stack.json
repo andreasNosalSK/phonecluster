@@ -12,8 +12,8 @@
     "lan",
     "stack"
   ],
-  "hardware_notes": "Best if Bambu Lab X1/P1/A1/H2D are your primary printers: adds Bambuddy LAN archive/AMS manager (8189) & PrintGuard AI (8187) alongside go2rtc, Spoolman & printfarm-hub. Lock Bambuddy/PrintGuard or use --allow-from <LAN>.",
-  "description": "Bambu Lab LAN & Archive: Adds Bambuddy (deep AMS/history/timelapse) + PrintGuard AI + go2rtc + Spoolman + unified hub for Bambu-first farms",
+  "hardware_notes": "Pick this instead of unified-printfarm-stack when most printers are Bambu Lab X1/P1/A1/H2D in LAN mode: adds Bambuddy (8189) and PrintGuard AI (8187) to go2rtc, Spoolman and printfarm-hub. Lock Bambuddy/PrintGuard or use --allow-from <LAN>.",
+  "description": "ALTERNATIVE for mostly Bambu Lab farms: PrintFarm Hub + Bambuddy (AMS, history, timelapses over LAN) + cameras, Spoolman and PrintGuard AI",
   "services": [
     {
       "app": "go2rtc-camera-hub",

@@ -1,0 +1,96 @@
+{
+  "name": "fdm-monster",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "fdm-monster",
+    "printfarm",
+    "3dprinting",
+    "octoprint",
+    "klipper",
+    "moonraker",
+    "prusalink",
+    "bambu",
+    "queue"
+  ],
+  "hardware_notes": "Manages printers already running OctoPrint, Klipper (Moonraker), PrusaLink or Bambu LAN: one grid, batch uploads, a print queue (8190). Create the admin account right after deploying, or use --allow-from <LAN>.",
+  "description": "ALTERNATIVE controller: FDM Monster farm manager for many OctoPrint, Klipper, PrusaLink and Bambu printers, with batch uploads and a queue (8190/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "fdm-monster",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4000,
+      "expose": 8190
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "NODE_ENV": "production",
+    "SERVER_PORT": "4000",
+    "MEDIA_PATH": "/app/media",
+    "DATABASE_PATH": "/app/database",
+    "PM2_HOME": "/tmp/pm2",
+    "OVERRIDE_LOGIN_REQUIRED": "true",
+    "OVERRIDE_REGISTRATION_ENABLED": "false",
+    "ENABLE_COLORED_LOGS": "false"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "fdmmonster/fdm-monster:2.1.2",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "media",
+          "container": "/app/media"
+        },
+        {
+          "subpath": "logs",
+          "container": "/app/media/logs"
+        },
+        {
+          "subpath": "database",
+          "container": "/app/database"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETGID",
+        "SETPCAP",
+        "SETUID",
+        "SYS_CHROOT"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp"
+      ]
+    }
+  }
+}
