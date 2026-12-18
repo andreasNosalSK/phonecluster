@@ -28,22 +28,44 @@ never a phone.
 they draw everything on the CPU, so they need a fast PC and still won't run every game at full speed. PS1, PSP and the
 retro consoles are the comfortable choices.
 
-## Your games and BIOS files
+## Adding your games
 
 PhoneCluster ships no games and no console BIOS or firmware. Use only files from consoles and games you own.
 
-- **Where files go:** `~/phonecluster/docker-data/<profile>/config/` on the machine running the emulator, then open
-  them from the emulator's own file browser.
-- **BIOS and firmware:**
-  - **PS1 and PS2** need a BIOS dumped from your own console.
-  - **PS3** needs Sony's official PS3 system software (RPCS3: File → Install Firmware).
-  - **Dolphin and PPSSPP** need none.
-- **Saves:** they stay in the same folder, so the cluster's backups cover them if you turn backups on.
+**Drag and drop (easiest).** Open the emulator's page, sign in, and drag the file onto the window, or use **Upload** in
+the sidebar. It lands in the emulator's `Desktop` folder; open it from there with the emulator's **Open** or **Add game
+folder**. The same sidebar downloads files back, such as save files, or a whole folder as a zip.
+
+**Copy from the Master.** This is better for big files or many games:
+
+```bash
+pc copy "Crash Bandicoot.chd" "~/phonecluster/docker-data/duckstation/config/games/" --target <phone-or-pc>
+```
+
+Then point the emulator at that `games` folder once. It finds every game in it from then on.
+
+**Formats:**
+
+| Emulator | Game files | Also needs |
+| :--- | :--- | :--- |
+| DuckStation (PS1) | `.chd` (best: compressed, one file), `.cue` + `.bin`, `.iso`, `.img`, `.pbp`; `.m3u` for multi-disc games | A PS1 BIOS (`scph….bin`) from your own console |
+| PPSSPP (PSP) | `.iso`, `.cso` (compressed), `.pbp` | Nothing |
+| PCSX2 (PS2) | `.iso`, `.chd`, `.cso`, `.bin` + `.cue` | A PS2 BIOS from your own console |
+| Dolphin (GameCube/Wii) | `.rvz` (best: compressed), `.iso`, `.gcm`, `.wbfs`, `.ciso`; `.wad` for WiiWare | Nothing |
+| RPCS3 (PS3) | A disc dump as a folder (with `PS3_GAME` inside), or `.pkg` for digital games (File → Install Packages, plus its `.rap` licence) | Sony's official PS3 system software (File → Install Firmware) |
+
+**Saves** stay in `~/phonecluster/docker-data/<profile>/config/`, so the cluster's backups cover them if you turn
+backups on.
 
 ## Tips
 
-- **Controllers:** a gamepad connected to the computer or phone you're playing *from* works through the browser. Map it
-  in the emulator's controller settings.
+- **Controllers:**
+  - **Browser pads:** plug a PlayStation, Xbox or Switch controller into the computer or phone you're playing *from*; the
+    browser passes it through. The game sees a standard Xbox-style pad, so map it once in the emulator's controller
+    settings.
+  - **More players:** up to four players; the sidebar can share player 2–4 slots with friends.
+  - **Vibration** works.
+  - **Phones and tablets** get an on-screen touch gamepad.
 - **Heat:** emulators are heavy, so they pause when a phone gets too hot, like other heavy apps. Keep the PC emulators on
   PCs.
 - **One emulator per machine** at a time is plenty; each one can use most of a CPU.

@@ -50,8 +50,7 @@
     "TITLE": "DuckStation (PS1)",
     "CUSTOM_USER": "phonecluster",
     "PASSWORD": "{{secret:duckstation}}",
-    "SELKIES_ENABLE_BASIC_AUTH": "true",
-    "NO_GAMEPAD": "true"
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
   },
   "adapters": {
     "tier3_docker": {

@@ -49,8 +49,7 @@
     "TITLE": "Dolphin (GameCube/Wii)",
     "CUSTOM_USER": "phonecluster",
     "PASSWORD": "{{secret:dolphin}}",
-    "SELKIES_ENABLE_BASIC_AUTH": "true",
-    "NO_GAMEPAD": "true"
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
   },
   "adapters": {
     "tier3_docker": {

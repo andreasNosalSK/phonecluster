@@ -337,7 +337,10 @@ def minecraft_status(port: int) -> dict[str, Any]:
 
 
 _BENIGN_PERMISSION_LINE_RE = re.compile(
-    r"sudo:\s+unable to send audit message:\s+operation not permitted",
+    r"sudo:\s+unable to send audit message:\s+operation not permitted"
+    # Selkies tries a kernel joystick node first; without MKNOD it uses its userspace gamepads instead.
+    r"|mknod:\s+/dev/input/js\d+:\s+operation not permitted"
+    r"|^mknod:\s+operation not permitted \(os error 1\)$",
     re.IGNORECASE,
 )
 

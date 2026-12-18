@@ -121,3 +121,23 @@ class TestMindustryLauncher(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEmulators(unittest.TestCase):
+    EMULATORS = ("rpcs3", "pcsx2", "dolphin", "ppsspp", "duckstation")
+
+    def test_gamepads_are_on_and_logins_generated(self) -> None:
+        import json
+        from pathlib import Path
+
+        from phonecluster.apps import validate_profile
+
+        apps = Path(__file__).resolve().parent.parent / "apps"
+        for name in self.EMULATORS:
+            with self.subTest(name):
+                prof = validate_profile(json.loads((apps / f"{name}.json").read_text(encoding="utf-8")))
+                env = prof["env_defaults"]
+                self.assertNotIn("NO_GAMEPAD", env, "an emulator without controllers is no use")
+                self.assertEqual(env["PASSWORD"], "{{secret:%s}}" % name)
+                self.assertTrue(prof["thermal_pausable"])
+                self.assertEqual(prof["category"], "gaming")

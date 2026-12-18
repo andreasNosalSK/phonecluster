@@ -48,8 +48,7 @@
     "TITLE": "PPSSPP (PSP)",
     "CUSTOM_USER": "phonecluster",
     "PASSWORD": "{{secret:ppsspp}}",
-    "SELKIES_ENABLE_BASIC_AUTH": "true",
-    "NO_GAMEPAD": "true"
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
   },
   "adapters": {
     "tier3_docker": {
