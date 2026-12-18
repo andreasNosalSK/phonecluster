@@ -1,0 +1,29 @@
+{
+  "name": "printfarm-cad-addon-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "printfarm",
+    "3dprinting",
+    "cad",
+    "freecad",
+    "blender",
+    "stack"
+  ],
+  "hardware_notes": "Deploy next to a farm stack: FreeCAD (3023, parametric parts) and Blender (3029, sculpting and STL repair) in the browser. Heavy: about 3-4 GB RAM in total, so give it its own phone or a PC worker.",
+  "description": "ADD-ON: design parts in the browser: FreeCAD for precise parametric parts + Blender for sculpting and STL repair, next to any farm stack",
+  "services": [
+    {
+      "app": "freecad-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "blender",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

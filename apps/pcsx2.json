@@ -1,0 +1,79 @@
+{
+  "name": "pcsx2",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "pcsx2",
+    "ps2",
+    "playstation",
+    "emulator",
+    "emulation",
+    "gaming"
+  ],
+  "hardware_notes": "Browser PCSX2 behind a generated login (pc apps credentials pcsx2). amd64 image: PC workers. Needs a PS2 BIOS dumped from your own console, plus your games, in ~/phonecluster/docker-data/pcsx2/config.",
+  "description": "PCSX2 PlayStation 2 emulator in the browser (3037/3038 tcp, PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 2048,
+  "max_ram_mb": 8192,
+  "max_cpus": 6.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pcsx2",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3037
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3038
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "PCSX2 (PS2)",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:pcsx2}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/pcsx2:2.8.2-ls93",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

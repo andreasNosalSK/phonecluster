@@ -1,0 +1,80 @@
+{
+  "name": "kicad",
+  "type": "app",
+  "mode": "service",
+  "category": "embedded",
+  "tags": [
+    "kicad",
+    "pcb",
+    "electronics",
+    "schematic",
+    "embedded",
+    "design"
+  ],
+  "hardware_notes": "Browser KiCad (3033 HTTP / 3034 HTTPS) behind a generated login (pc apps credentials kicad). Export STEP to FreeCAD to design a printed enclosure around the board. ~1.5 GB RAM.",
+  "description": "KiCad in the browser: schematics and PCB design for the electronics inside your builds, with 3D export for enclosures (3033/3034 tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1536,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "kicad",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3033
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3034
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "KiCad",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:kicad}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/kicad:10.0.8-r0-ls163",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

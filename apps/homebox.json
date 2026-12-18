@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "homelab",
   "tags": ["homebox", "inventory", "organization", "sqlite", "homelab"],
-  "hardware_notes": "Lightweight Go + SQLite home & lab inventory manager (~40 MB RAM, 7745/tcp). After creating your initial account, set HBOX_OPTIONS_ALLOW_REGISTRATION=false to close signups.",
+  "hardware_notes": "Lightweight Go + SQLite home & lab inventory (~40 MB RAM, 7745/tcp): spare parts, tools, filament, QR labels. After creating your account, close sign-up: pc apps deploy homebox --env HBOX_OPTIONS_ALLOW_REGISTRATION=false",
   "description": "Homebox Self-Hosted Home & Lab Inventory Manager (7745/tcp, Go ARM64 + SQLite)",
   "arch": "arm64",
   "min_ram_mb": 96,
@@ -22,11 +22,13 @@
     "HBOX_LOG_LEVEL": "info",
     "HBOX_LOG_FORMAT": "text",
     "HBOX_WEB_MAX_UPLOAD_SIZE": "10",
-    "HBOX_OPTIONS_ALLOW_REGISTRATION": "true"
+    "HBOX_OPTIONS_ALLOW_REGISTRATION": "true",
+    "HBOX_OPTIONS_ALLOW_ANALYTICS": "false",
+    "HBOX_AUTH_API_KEY_PEPPER": "{{secret:homebox-pepper}}"
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/sysadminsmedia/homebox:0.17.1",
+      "image": "ghcr.io/sysadminsmedia/homebox:0.27.1",
       "network_mode": "bridge",
       "cap_drop": [
         "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",

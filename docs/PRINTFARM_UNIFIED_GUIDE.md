@@ -24,7 +24,14 @@ redeploys or moves your farm's controller.
 | You also want | Deploy | What you get |
 | :--- | :--- | :--- |
 | To **browse models and slice in a browser** (tablet, Chromebook) | `printfarm-slicer-studio-stack` | Manyfold model library (`:3214`) + OrcaSlicer in the browser (`:3021`). About 1.8 GB RAM. Add `freecad-web` for CAD. |
+| To **design parts in the browser** | `printfarm-cad-addon-stack` | FreeCAD (`:3023`, precise parametric parts) + Blender (`:3029`, sculpting and STL repair). About 3–4 GB RAM in total. |
 | **Enclosure air safety** (fumes, VOC/PM2.5, exhaust fan) with Home Assistant | `printlab-smart-home-stack` | Mosquitto MQTT + Air Quality Guardian (HA discovery, `:8182`) + a light print watcher. Add `usb-pm-sds011-bridge` for a USB PM2.5 sensor. |
+
+**Single apps you can add any time:** `cura` (UltiMaker Cura in the browser, `:3027`; the image is PC-only, so it runs
+on a PC or laptop worker), `blender` (`:3029`), `freecad-web` (`:3023`), `bambustudio` (`:3025`, PC-only), `orcaslicer`
+(`:3021`), `manyfold` (`:3214`), `octoprint` (`:5001`, for a USB Marlin printer), `inkscape` (`:3031`, vector design
+for laser and vinyl cutters), `kicad` (`:3033`, circuit boards for the electronics in your builds), `homebox` (`:7745`,
+an inventory for spare nozzles, parts, tools and where they are).
 
 **No farm, just one printer in an enclosure?** `printfarm-ai-stack` is the standalone version of the air-safety add-on
 (it includes Spoolman, since there's no farm to provide it).

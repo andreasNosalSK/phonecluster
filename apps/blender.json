@@ -1,0 +1,81 @@
+{
+  "name": "blender",
+  "type": "app",
+  "mode": "service",
+  "category": "printfarm",
+  "tags": [
+    "blender",
+    "3d-modeling",
+    "sculpting",
+    "cad",
+    "3dprinting",
+    "printfarm",
+    "stl"
+  ],
+  "hardware_notes": "Browser Blender (3029 HTTP / 3030 HTTPS) behind a generated login (pc apps credentials blender). Heavy: best on a phone with 8 GB RAM or a PC worker; no GPU, so keep scenes simple.",
+  "description": "Blender in the browser: model, sculpt and repair STL/3MF files before printing (3029/3030 tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 2048,
+  "max_ram_mb": 6144,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "blender",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3029
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3030
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "Blender",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:blender}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/blender:5.3.1-ls252",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

@@ -95,7 +95,7 @@ NEW_SINGLE_APPS: dict[str, dict] = {
         "tier2": True,
     },
     "homebox": {
-        "image": "ghcr.io/sysadminsmedia/homebox:0.17.1",
+        "image": "ghcr.io/sysadminsmedia/homebox:0.27.1",
         "ports": [("tcp", 7745, 7745)],
         "thermal_pausable": False,
         "tier2": False,
