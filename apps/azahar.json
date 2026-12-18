@@ -1,0 +1,78 @@
+{
+  "name": "azahar",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "azahar",
+    "3ds",
+    "nintendo-3ds",
+    "emulator",
+    "emulation",
+    "gaming"
+  ],
+  "hardware_notes": "Browser Azahar (the Citra successor) behind a generated login (pc apps credentials azahar). amd64 image: PC workers. Decrypted .3ds/.cci/.cxi games you own go in ~/phonecluster/docker-data/azahar/config.",
+  "description": "Azahar Nintendo 3DS emulator in the browser (PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 2048,
+  "max_ram_mb": 6144,
+  "max_cpus": 6.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "azahar",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3051
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3052
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "Azahar (3DS)",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:azahar}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/azahar:2127.1-ls54",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "name": "scummvm",
+  "type": "app",
+  "mode": "service",
+  "category": "gaming",
+  "tags": [
+    "scummvm",
+    "adventure",
+    "point-and-click",
+    "gaming"
+  ],
+  "hardware_notes": "Browser ScummVM behind a generated login (pc apps credentials scummvm). amd64 image: PC workers. Very light. Game data files you own go in ~/phonecluster/docker-data/scummvm/config; some freeware games are free online.",
+  "description": "ScummVM in the browser: classic point-and-click adventure games (Monkey Island, Broken Sword\u2026) (PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "scummvm",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3058
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3059
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "ScummVM",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:scummvm}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/scummvm:v2026.4.0-ls46",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

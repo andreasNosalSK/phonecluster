@@ -2092,6 +2092,19 @@ SPECS: dict[str, AppSpec] = {
     "dolphin": AppSpec(check=selkies_web_check("Dolphin"), settle=300),
     "ppsspp": AppSpec(check=selkies_web_check("PPSSPP"), settle=240),
     "duckstation": AppSpec(check=selkies_web_check("DuckStation"), settle=240),
+    "retroarch": AppSpec(check=selkies_web_check("RetroArch"), settle=240),
+    "xemu": AppSpec(check=selkies_web_check("xemu"), settle=300),
+    "melonds": AppSpec(check=selkies_web_check("melonDS"), settle=240),
+    "azahar": AppSpec(check=selkies_web_check("Azahar"), settle=300),
+    "flycast": AppSpec(check=selkies_web_check("Flycast"), settle=240),
+    "mame": AppSpec(check=selkies_web_check("MAME"), settle=240),
+    "scummvm": AppSpec(check=selkies_web_check("ScummVM"), settle=240),
+    "handbrake": AppSpec(check=selkies_web_check("HandBrake"), settle=240),
+    "libreoffice": AppSpec(check=selkies_web_check("LibreOffice"), settle=300),
+    "darktable": AppSpec(check=selkies_web_check("darktable"), settle=300),
+    "kdenlive": AppSpec(check=selkies_web_check("Kdenlive"), settle=300),
+    "obsidian": AppSpec(check=selkies_web_check("Obsidian"), settle=240),
+    "firefox": AppSpec(check=selkies_web_check("Firefox"), settle=240),
 }
 
 

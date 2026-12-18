@@ -20,6 +20,13 @@ Then open `http://<that machine>:<port>/` and sign in. In the dashboard: **Deplo
 | GameCube and Wii | `dolphin` | 3039 | PCs only | Lighter games are playable on a fast PC |
 | PlayStation 3 | `rpcs3` | 3035 | PCs (phones only for homebrew) | Slow; needs a strong PC |
 | Retro consoles (NES, SNES, Mega Drive, GBA…) | `emulatorjs` | 8125 | phones and PCs | Great |
+| Many consoles in one app (NES to N64, PS1, GBA…) | `retroarch` | 3045 | phones and PCs | Light consoles run well; download cores in its Online Updater |
+| Nintendo DS | `melonds` | 3049 | phones and PCs | Well, even on a phone |
+| Arcade machines | `mame` | 3056 | phones and PCs | Classic boards run well; ROM sets go in its `roms` folder |
+| Point-and-click adventures | `scummvm` | 3058 | PCs only | Very light |
+| Dreamcast and NAOMI arcade | `flycast` | 3054 | PCs only | Most games are fine on a PC |
+| Nintendo 3DS | `azahar` | 3051 | PCs only | Playable on a fast PC |
+| Original Xbox | `xemu` | 3047 | PCs (phones too slow) | Needs a fast PC |
 
 **"PCs only"** means the emulator's image exists only for x86 PCs, so PhoneCluster places it on a PC or laptop worker,
 never a phone.
@@ -52,6 +59,13 @@ Then point the emulator at that `games` folder once. It finds every game in it f
 | PPSSPP (PSP) | `.iso`, `.cso` (compressed), `.pbp` | Nothing |
 | PCSX2 (PS2) | `.iso`, `.chd`, `.cso`, `.bin` + `.cue` | A PS2 BIOS from your own console |
 | Dolphin (GameCube/Wii) | `.rvz` (best: compressed), `.iso`, `.gcm`, `.wbfs`, `.ciso`; `.wad` for WiiWare | Nothing |
+| RetroArch | Depends on the core: the same formats as the matching standalone emulator, `.zip` for most cartridge consoles | Some cores need a BIOS (PS1, GBA optional) |
+| melonDS (DS) | `.nds` | Nothing (built-in BIOS works for most games) |
+| MAME (arcade) | ROM sets as `.zip`, unextracted, in the `roms` folder | Matching ROM set version for MAME 0.289 |
+| ScummVM | The game's original data files, in a folder | Nothing |
+| Flycast (Dreamcast) | `.gdi`, `.chd`, `.cdi` | Optional Dreamcast BIOS |
+| Azahar (3DS) | Decrypted `.3ds`, `.cci`, `.cxi` | Nothing |
+| xemu (Xbox) | `.xiso` | Xbox BIOS, MCPX boot ROM and HDD image from your own console |
 | RPCS3 (PS3) | A disc dump as a folder (with `PS3_GAME` inside), or `.pkg` for digital games (File → Install Packages, plus its `.rap` licence) | Sony's official PS3 system software (File → Install Firmware) |
 
 **Saves** stay in `~/phonecluster/docker-data/<profile>/config/`, so the cluster's backups cover them if you turn

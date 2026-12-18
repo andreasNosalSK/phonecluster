@@ -1,0 +1,78 @@
+{
+  "name": "firefox",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "firefox",
+    "browser",
+    "isolation",
+    "remote-browser"
+  ],
+  "hardware_notes": "Browser-in-a-browser Firefox behind a generated login (pc apps credentials firefox). Its profile lives in ~/phonecluster/docker-data/firefox/config; delete that folder for a fresh browser. ~1 GB RAM.",
+  "description": "Firefox in the browser: a separate, disposable web browser running on the cluster (for testing or isolating risky sites)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "firefox",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3070
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3071
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "Firefox",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:firefox}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/firefox:1162.0.1build1-1xtradeb1.2404.1-ls145",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

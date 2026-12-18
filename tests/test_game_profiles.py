@@ -124,7 +124,8 @@ if __name__ == "__main__":
 
 
 class TestEmulators(unittest.TestCase):
-    EMULATORS = ("rpcs3", "pcsx2", "dolphin", "ppsspp", "duckstation")
+    EMULATORS = ("rpcs3", "pcsx2", "dolphin", "ppsspp", "duckstation", "retroarch", "xemu", "melonds", "azahar",
+                 "flycast", "mame", "scummvm")
 
     def test_gamepads_are_on_and_logins_generated(self) -> None:
         import json

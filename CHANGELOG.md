@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **13 more browser apps** (linuxserver.io images, the same hardening and generated login as the other browser apps), each with a container check:
+  - **Emulators** (gamepads on): `retroarch` (many consoles), `xemu` (Xbox), `melonds` (DS), `mame` (arcade, with a `roms` folder), plus `azahar` (3DS), `flycast` (Dreamcast) and `scummvm`, which are PC-only.
+  - **Desktop apps:** `libreoffice`, `obsidian`, `darktable` (RAW photos), `kdenlive` (video editing), `handbrake` (video transcoding, PC-only) and `firefox` (a disposable remote browser).
+  - **Two templates:** `office-desk-stack` (LibreOffice + Obsidian + Stirling-PDF) and `media-creator-stack` (darktable + Kdenlive + HandBrake).
+  - `docs/EMULATORS.md` lists the new consoles, their formats and what each needs.
 - **Console emulators in the browser:** `rpcs3` (PS3, arm64/amd64), `pcsx2` (PS2), `dolphin` (GameCube/Wii), `ppsspp` (PSP) and `duckstation` (PS1, arm64/amd64). They use linuxserver.io images with the same hardening and generated Basic-auth login as OrcaSlicer. The amd64-only ones go to PC workers. They pause when a phone gets too hot, and each has a container check.
   - The notes are honest: no GPU in the container, so PS2/Wii/PS3 need a fast PC; you bring a BIOS/firmware and games you own.
   - New guide: `docs/EMULATORS.md`.

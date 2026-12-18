@@ -1,0 +1,34 @@
+{
+  "name": "office-desk-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "office",
+    "documents",
+    "notes",
+    "pdf",
+    "stack"
+  ],
+  "hardware_notes": "LibreOffice (3062), Obsidian (3068) and Stirling-PDF, each with its own login (pc apps credentials office-desk-stack). About 3 GB RAM in total; spreads across phones.",
+  "description": "Private home office in the browser: LibreOffice documents, Obsidian notes and Stirling-PDF tools on your own cluster",
+  "services": [
+    {
+      "app": "libreoffice",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "obsidian",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

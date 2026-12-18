@@ -1,0 +1,78 @@
+{
+  "name": "obsidian",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "obsidian",
+    "notes",
+    "markdown",
+    "knowledge-base"
+  ],
+  "hardware_notes": "Browser Obsidian behind a generated login (pc apps credentials obsidian). The vault lives in ~/phonecluster/docker-data/obsidian/config. Pairs with obsidian-livesync for syncing your own Obsidian apps.",
+  "description": "Obsidian in the browser: Markdown notes and a knowledge base, reachable from any device",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 768,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "obsidian",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3068
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3069
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "Obsidian",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:obsidian}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/obsidian:v1.15.1-ls157",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

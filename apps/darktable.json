@@ -1,0 +1,79 @@
+{
+  "name": "darktable",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "darktable",
+    "photo",
+    "raw",
+    "lightroom-alternative",
+    "media"
+  ],
+  "hardware_notes": "Browser darktable behind a generated login (pc apps credentials darktable). Works on phones but a PC is faster for big RAW files. Photos go in ~/phonecluster/docker-data/darktable/config.",
+  "description": "darktable in the browser: RAW photo editing and a photo library (an open alternative to Lightroom)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1536,
+  "max_ram_mb": 6144,
+  "max_cpus": 6.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "darktable",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3064
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3065
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "darktable",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:darktable}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/darktable:25.6.2-2-ls235",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}
