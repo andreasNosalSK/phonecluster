@@ -48,8 +48,7 @@
     "TITLE": "PCSX2 (PS2)",
     "CUSTOM_USER": "phonecluster",
     "PASSWORD": "{{secret:pcsx2}}",
-    "SELKIES_ENABLE_BASIC_AUTH": "true",
-    "NO_GAMEPAD": "true"
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
   },
   "adapters": {
     "tier3_docker": {
