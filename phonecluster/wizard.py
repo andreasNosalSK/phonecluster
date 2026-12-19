@@ -423,7 +423,6 @@ def run_interactive_menu(
     """Friendly numbered terminal menu so users never need to memorize flags."""
     from .cli import _cmd_jobs, _cmd_status
     from .dashboard import serve_dashboard
-    from .pairing import DEFAULT_PAIR_PORT, run_cli_pairing_host
     from .tui import run_top_tui
     import argparse
 
@@ -437,7 +436,7 @@ def run_interactive_menu(
         print("  2) Cluster Status (Quick Summary Table)")
         print("  3) Run a Command (Best Phone or All Phones)")
         print("  4) Run Parallel Jobs (Ship & Run a Script / File)")
-        print("  5) Pair a New Phone (Secure 6-Digit PIN Window)")
+        print("  5) Add a Phone (USB, Wireless debugging, or Wi-Fi pairing)")
         print("  6) Cluster Doctor (Health, Security & Battery Check)")
         print("  7) Start Web Control Center (Browser btop + Terminal)")
         print("  8) Workloads Helper (distcc / llama.cpp / OpenMPI)")
@@ -487,8 +486,10 @@ def run_interactive_menu(
                 continue
 
             if choice == "5":
-                cfg = load_config(cfg_path)
-                run_cli_pairing_host(cfg, cfg_path, port=DEFAULT_PAIR_PORT, ttl_sec=120, max_devices=1)
+                from .cli import _cmd_add
+
+                # Same as `pc add`: sets up phones on adb, otherwise opens the Wi-Fi pairing window.
+                _cmd_add(argparse.Namespace(target="", no_pair=False, config=str(cfg_path)))
             elif choice == "1":
                 cfg = load_config(cfg_path)
                 run_top_tui(MasterController(cfg))

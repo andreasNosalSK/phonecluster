@@ -7021,6 +7021,97 @@ class _SkippedParser:
         raise _NeedFullParser()
 
 
+_CHOICE_ERROR_RE = re.compile(
+    r"^(?P<prefix>.*?)invalid choice: '(?P<bad>[^']*)'.*?\(choose from (?P<choices>.*)\)\s*$", re.S
+)
+
+
+class _PcArgumentParser(argparse.ArgumentParser):
+    """argparse with a short "did you mean" line instead of a wall of every possible choice."""
+
+    def error(self, message: str) -> Any:  # type: ignore[override]
+        m = _CHOICE_ERROR_RE.match(message)
+        if m:
+            import difflib
+
+            choices = [c.strip().strip("'\"") for c in m.group("choices").split(",") if c.strip()]
+            bad = m.group("bad")
+            close = difflib.get_close_matches(bad, choices, n=3, cutoff=0.6)
+            if close:
+                hint = " Did you mean " + " or ".join(repr(c) for c in close) + "?"
+            elif len(choices) <= 12:
+                hint = " Choose from: " + ", ".join(choices) + "."
+            else:
+                hint = " Run 'pc help' to see the common commands, or 'pc help all' for every one."
+            # The usage line would repeat every choice; the suggestion is what helps.
+            self.exit(2, f"{self.prog}: error: {m.group('prefix')}invalid choice: {bad!r}.{hint}\n")
+        super().error(message)
+
+
+QUICK_HELP = """PhoneCluster: spare phones working together as one cluster.
+
+Start here
+  pc add                   Add a phone: USB, Wireless debugging, SSH or Wi-Fi pairing
+  pc doctor                Check the Master and every phone, with a fix for each problem
+  pc dashboard             Web dashboard and phone app on port 8080 (unlock code: pc token)
+
+Every day
+  pc status                Phones, temperatures and jobs (live view: pc top)
+  pc run "<command>"       Run a command on the best phone
+  pc apps search <word>    Find an app, then install it with: pc apps deploy <app>
+  pc logs --all --follow   Live logs from every app
+
+Keep it safe
+  pc backup status         Backups and their last check
+  pc failover status       What happens to apps if a phone dies
+  pc update --sync         Update the Master and every phone
+
+More
+  pc                       A menu with all of this
+  pc help all              Every command
+  pc help <command>        Help for one command, for example: pc help apps
+"""
+
+
+def _cmd_help(args: argparse.Namespace) -> int:
+    topic = [t for t in (getattr(args, "topic", None) or []) if t]
+    if not topic:
+        print(QUICK_HELP, end="")
+        return 0
+    if topic == ["all"]:
+        build_parser().print_help()
+        return 0
+    return main([*topic, "-h"])
+
+
+def _cmd_add(args: argparse.Namespace) -> int:
+    """Add a phone the simplest way that fits what is connected."""
+    base = ["-c", args.config] if getattr(args, "config", None) else []
+    target = str(getattr(args, "target", "") or "").strip()
+    if target:
+        print(f"Setting up {target} over SSH...")
+        return main([*base, "ssh-setup", target])
+    try:
+        from .usbhub import list_adb_devices
+
+        devices = list_adb_devices()
+    except Exception:  # adb missing or broken: fall through to the other ways
+        devices = []
+    seen = [d for d in devices if d.get("state") in ("device", "unauthorized")]
+    if seen:
+        print(f"Found {len(seen)} phone(s) on USB or Wireless debugging. Setting them up (safe to repeat)...")
+        return main([*base, "adb", "setup"])
+    print("No phone is connected with USB debugging or Wireless debugging. Ways to add one:")
+    print("  - Android or Ubuntu Touch: turn on USB debugging, plug it in, then run: pc add")
+    print("  - A Linux phone with SSH (postmarketOS, Mobian...): pc add <user>@<phone-ip>")
+    print("  - Over Wi-Fi with no cable: pair now, then run the line it prints on the phone")
+    if getattr(args, "no_pair", False) or not sys.stdin.isatty():
+        print("Start Wi-Fi pairing with: pc pair")
+        return 1
+    print()
+    return main([*base, "pair"])
+
+
 class _LazySubParsersAction(argparse._SubParsersAction):
     """Builds only the parser of the subcommand being run.
 
@@ -7065,9 +7156,10 @@ def _subcommand_from_argv(argv: list[str]) -> str:
 
 def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     """Build the CLI parser; with `only_subcommand`, the other subcommands get cheap stand-ins."""
-    parser = argparse.ArgumentParser(
+    parser = _PcArgumentParser(
         prog="phonecluster",
         description="Unified Master-Worker toolkit for Android (Termux / Debian 13) phone clusters.",
+        epilog="Most used commands, grouped: pc help",
     )
     parser.add_argument("--version", action="version", version=f"phonecluster {__version__}")
     parser.add_argument(
@@ -7083,6 +7175,18 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
         sub._pc_wanted = only_subcommand  # type: ignore[attr-defined]
     else:
         sub = parser.add_subparsers(dest="subcommand", required=False)
+
+    p_add = sub.add_parser(
+        "add",
+        help="Add a phone: sets up phones on USB/Wireless debugging, or SSH (pc add user@host), or opens Wi-Fi pairing",
+    )
+    p_add.add_argument("target", nargs="?", default="", help="user@host of a Linux phone with SSH (optional)")
+    p_add.add_argument("--no-pair", action="store_true", help="Only explain the ways to add a phone; don't open pairing")
+    p_add.set_defaults(func=_cmd_add)
+
+    p_help = sub.add_parser("help", help="The most used commands, grouped (pc help all: every command)")
+    p_help.add_argument("topic", nargs="*", help="all, or a command such as apps")
+    p_help.set_defaults(func=_cmd_help)
 
     # pair & join (security-first zero-config phone onboarding)
     p_pair = sub.add_parser(
@@ -8490,6 +8594,9 @@ def main(argv: list[str] | None = None) -> int:
     if arg_list == ["--version"]:
         # Same output and exit code as argparse's version action, without building all ~200 subcommands.
         print(f"phonecluster {__version__}")
+        raise SystemExit(0)
+    if arg_list in (["-h"], ["--help"]):
+        print(QUICK_HELP, end="")  # the grouped overview; `pc help all` prints every command
         raise SystemExit(0)
     wanted = _subcommand_from_argv(arg_list)
     parser = build_parser(only_subcommand=wanted)

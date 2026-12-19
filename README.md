@@ -14,13 +14,22 @@
 **1. The Master (once).** On a Raspberry Pi or Linux PC that stays on:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive
-pc doctor
+curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive --service
 ```
 
-<sub>Raspberry Pi OS: `sudo apt install -y adb git python3` first. Windows: install the tools (`winget install Google.PlatformTools`, `winget install Git.Git`, `winget install Python.Python.3.12`), run `git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster"` and use `py -3 "$HOME\phonecluster\phonecluster_cli.py"` wherever this README says `pc`. To keep the Master running as a service: `pc dashboard install-service --apply`.</sub>
+It ends by showing the dashboard address and the next steps. `--service` keeps the dashboard running 24/7, also after a
+reboot (it asks for your sudo password once); leave it out to start it yourself with `pc dashboard`.
 
-**2. Each phone.** One command from the Master, whatever the phone runs:
+<sub>Raspberry Pi OS: `sudo apt install -y adb git python3` first. Windows: install the tools (`winget install Google.PlatformTools`, `winget install Git.Git`, `winget install Python.Python.3.12`), run `git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster"` and use `py -3 "$HOME\phonecluster\phonecluster_cli.py"` wherever this README says `pc`. To add the 24/7 service later on Linux: `sudo pc dashboard install-service --apply`.</sub>
+
+**2. Each phone.** On the Master, run:
+
+```bash
+pc add
+```
+
+It sets up every phone plugged in with USB debugging (or on Wireless debugging); with none, it opens Wi-Fi pairing and
+prints the one line to run on the phone. For a Linux phone with SSH, use `pc add user@<phone-ip>`. The same steps by hand:
 
 | Your phone | On the Master |
 | :--- | :--- |
@@ -38,6 +47,7 @@ it worked, and the common problems. It covers unrooted Android, rooted Android, 
 ```bash
 pc adb list      # phones plugged in, and which are already in the cluster
 pc doctor        # every phone, with a fix for anything that is wrong
+pc help          # the most used commands, grouped
 ```
 
 ---
@@ -45,10 +55,12 @@ pc doctor        # every phone, with a fix for anything that is wrong
 ## Everyday Commands
 
 ```bash
+pc help                               # The most used commands, grouped (pc help all: every command)
 pc                                    # Interactive menu
+pc add                                # Add a phone: USB / Wireless debugging, SSH (pc add user@host) or Wi-Fi pairing
 pc dashboard                          # Web dashboard + mobile PWA on :8080
 pc dashboard-login on                 # Require a login for every dashboard page (see "Dashboard Login")
-pc dashboard install-service --apply  # Install persistent 24/7 Master Dashboard systemd service
+sudo pc dashboard install-service --apply  # Keep the dashboard running 24/7 (systemd service)
 pc gateway preset debian_apt          # Allowlist Debian APT for air-gapped USB workers (:8888)
 pc top                                # btop-style live view: per-core CPU, memory, disk, net, temps, processes
 pc apps search mqtt                   # Find an app or stack profile (see "Apps & Stacks")

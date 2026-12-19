@@ -7,11 +7,14 @@
 ### Master (once)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive
-pc doctor
+curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive --service
+pc add
 ```
 
-The installer creates `config/cluster.json` with this machine's LAN address and a fresh secret token. Reserve a fixed DHCP address for the Master and every phone in your router.
+The installer creates `config/cluster.json` with this machine's LAN address and a fresh secret token, keeps the
+dashboard running 24/7 (`--service`, asks for sudo once) and ends by showing the dashboard address. `pc add` then sets
+up the phones plugged in over USB or Wireless debugging, or opens Wi-Fi pairing; the options below are the same steps
+by hand. Reserve a fixed DHCP address for the Master and every phone in your router.
 
 ### Option A: one command over ADB (USB cable or Wireless debugging)
 

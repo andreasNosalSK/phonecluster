@@ -8,9 +8,12 @@ follow its section. Each one ends with how to check it worked.
 > **The Master first.** If you don't have one yet, run this on the Pi or PC that will be the Master:
 >
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive
-> pc doctor
+> curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive --service
 > ```
+>
+> **The quick way for any phone:** run `pc add` on the Master. It sets up every phone plugged in with USB debugging or
+> on Wireless debugging, or opens Wi-Fi pairing when none is connected (`pc add user@<phone-ip>` for SSH phones). The
+> sections below explain each phone type and what to switch on first.
 >
 > Give the Master and every phone a fixed address in your router (DHCP reservation). Phones on changing addresses are
 > the most common reason a phone "disappears".
