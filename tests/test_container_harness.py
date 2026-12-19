@@ -163,6 +163,22 @@ class TestHelpers(unittest.TestCase):
 
         calls.clear()
 
+        def fake_throttled(*args: str, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:2] == ("image", "inspect"):
+                return subprocess.CompletedProcess(list(args), 1, "", "")
+            if len(calls) == 2:
+                return subprocess.CompletedProcess(
+                    list(args), 1, "", "error from registry: retry-after: 1.204609ms, allowed: 44000/minute")
+            return subprocess.CompletedProcess(list(args), 0, "Pulled", "")
+
+        with mock.patch.object(eng, "cli", side_effect=fake_throttled), mock.patch.object(ca.time, "sleep") as sleep_mock:
+            eng.ensure_image("lscr.io/linuxserver/azahar:2127.1-ls54")
+        self.assertEqual(len(calls), 3)
+        sleep_mock.assert_called_once()
+
+        calls.clear()
+
         def fake_missing_manifest(*args: str, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
             calls.append(args)
             if args[:2] == ("image", "inspect"):
