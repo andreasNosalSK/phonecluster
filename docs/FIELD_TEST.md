@@ -52,6 +52,7 @@ Commands run on the Master unless the step says otherwise.
 | D2 | Get set up → **Turn on backups** | The step ticks off. `pc backup status` lists the app. |
 | D3 | `pc backup run uptime-kuma`, then `pc backup verify uptime-kuma` | A backup is made and the check passes. |
 | D4 | Next morning: `pc backup status` | Last backup is from last night and verified. Nothing about it in Needs attention. |
+| D5 | Open the app's phone page and look at **If this phone fails** | The app shows the backup a restore would use (from D3 or last night), the last check, and "needs you" with the reason (an app with data is restored by hand unless you set `auto_restore` and `"fencing": "operator"`). |
 
 ## E. Failover (15 min, needs two worker phones)
 
@@ -63,6 +64,7 @@ Use the test app from D, not something you care about.
 | E2 | Wait for the failover grace time (`pc failover status` shows it) | Needs attention shows "uptime-kuma is down and waiting for a restore", with a **Copy fix** command. |
 | E3 | Run the copied `pc failover restore …` command | The app comes back on the other phone with its data. |
 | E4 | Turn the first phone back on | It returns to Ready; the old copy is stopped, not running twice. |
+| E5 | On a phone plugged in by USB with Wi-Fi as well: unplug the USB cable for a minute, then plug it back in | Its phone page's **Connection** shows "Using Wi-Fi only" with the reason while unplugged, then the recovery time; the timeline lists the switch, any USB watchdog step and the recovery once each. No app restarted. |
 
 ## F. Notifications (5 min)
 

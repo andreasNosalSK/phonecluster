@@ -1,0 +1,66 @@
+name: Dashboard browser checks
+
+# Clicks through the dashboard in a real Chromium with fixture data (tests/check_dashboard_controls.py)
+# and runs the Node checks of its JavaScript actions. Playwright and its Chromium build are pinned
+# here and never become runtime dependencies. When a check fails, the Playwright traces are uploaded:
+# they only contain the fixture page, fixture responses and the synthetic "fixture" token.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "phonecluster/dashboard.py"
+      - "tests/check_dashboard_controls.py"
+      - "tests/check_dashboard_actions.mjs"
+      - ".github/workflows/dashboard-browser.yml"
+  push:
+    branches: [main]
+    paths:
+      - "phonecluster/dashboard.py"
+      - "tests/check_dashboard_controls.py"
+      - "tests/check_dashboard_actions.mjs"
+      - ".github/workflows/dashboard-browser.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-browser-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_VERSION: "1.66.1"
+      PC_PLAYWRIGHT_BUNDLED: "1"  # use the pinned Chromium, not one preinstalled on the runner
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install pinned Playwright and Chromium (test tools only)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pw-venv"
+          "$RUNNER_TEMP/pw-venv/bin/pip" install "playwright==$PLAYWRIGHT_VERSION"
+          "$RUNNER_TEMP/pw-venv/bin/python" -m playwright install --with-deps chromium
+      - name: Node checks of dashboard actions
+        run: |
+          node --version
+          node tests/check_dashboard_actions.mjs
+      - name: Browser controls
+        env:
+          PC_PLAYWRIGHT_TRACE_DIR: ${{ runner.temp }}/playwright-traces
+        run: PYTHONPATH=. "$RUNNER_TEMP/pw-venv/bin/python" tests/check_dashboard_controls.py -v
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces
+          path: ${{ runner.temp }}/playwright-traces
+          retention-days: 7
+          if-no-files-found: ignore

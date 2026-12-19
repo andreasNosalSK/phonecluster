@@ -519,7 +519,7 @@ The dashboard shows the same per-app table, including last backup and last verif
   "return_action": "remove",
   "auto_restore_max_age_hours": 48,
   "apps": {
-    "homeassistant": {"mode": "auto_restore"},
+    "homeassistant": {"mode": "auto_restore", "fencing": "operator"},
     "zigbee2mqtt": {"mode": "pinned"}
   }
 }
@@ -531,14 +531,25 @@ does nothing. If more than half of the workers (`max_down_fraction`, default `0.
 assumes its own network is down, moves nothing and sends one "Failover on hold" alert. Phones switched off on
 purpose by the charge loop are left alone. A Master restart starts every timer again.
 
+Moves and restores wait in a queue. Right before one runs, the Master checks again and skips it if the phone answers
+again, the app was redeployed or its settings changed, its mode changed (for example to `pinned`), or failover was
+turned off. If more phones went offline in the meantime, the move waits and runs once fewer are offline.
+
 When a phone is down, each app on it is handled by its mode:
 
 | Mode | Default for | What happens |
 |---|---|---|
 | `auto` | apps without persistent data | Redeployed on the best other phone with the normal placement rules (cordoned, quarantined, overheated or too-full phones are skipped). Its saved settings, environment, ingress ports and friendly `.home.arpa` hostnames go with it. |
 | `manual` | apps with data | Not moved. A critical alert names the newest verified backup and the exact command to restore it elsewhere. |
-| `auto_restore` | opt-in | Restored automatically on another phone from the newest **verified** backup, if it is younger than `auto_restore_max_age_hours`. Otherwise it falls back to `manual` and the alert says why. |
+| `auto_restore` | opt-in | Restored automatically on another phone from the newest **verified** backup, if it is younger than `auto_restore_max_age_hours`. Apps that keep data also need `"fencing": "operator"` (see below). Otherwise it falls back to `manual` and the alert says why. |
 | `pinned` | opt-in | Never moved (for example an app wired to a USB stick on that phone). It comes back with the phone. |
+
+**Fencing.** A phone that only *looks* offline (its Wi-Fi dropped, but it still runs) keeps its copy of the app
+running until it comes back. Then two copies run at once, and the old one's changes since the backup are kept
+aside on that phone. For an app that keeps data, automatic restore therefore runs only when you add
+`"fencing": "operator"` to its settings. That means you have made sure an unreachable copy can't keep working: for
+example, the phone has no battery and you cut its power, or the app copes with a second copy for a while. Without it,
+you get the alert with the restore command instead.
 
 ```text
 $ pc failover status

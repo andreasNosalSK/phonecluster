@@ -70,6 +70,12 @@ LOG = logging.getLogger("phonecluster.master")
 # Master -> Worker opener: pinned TLS (plain HTTP only for explicit legacy/same-host nodes), no proxies, no redirects
 _DIRECT_OPENER = build_worker_opener()
 _MAX_HEALTH_RESP_BYTES = 256 * 1024
+# A phone that did not answer its last health poll first gets only a short TCP connect. A phone that
+# is off never accepts it, so the poll ends quickly instead of waiting the whole health timeout; a
+# slow but running phone still accepts at once and then gets the normal timeout. A full-length poll
+# still runs at least every UNREACHABLE_FULL_RECHECK_SEC.
+QUICK_CONNECT_SEC = 0.75
+UNREACHABLE_FULL_RECHECK_SEC = 30.0
 _MAX_JOBS_RESP_BYTES = 512 * 1024
 _MAX_HEALTH_JOBS_RESP_BYTES = _MAX_HEALTH_RESP_BYTES + _MAX_JOBS_RESP_BYTES + (16 * 1024)
 _MAX_CTRL_RESP_BYTES = 64 * 1024
@@ -453,6 +459,9 @@ class MasterController:
         self._node_overheated_state: dict[str, bool] = {}
         self._caps_lock = threading.Lock()
         self._combined_caps: dict[str, tuple[str, int, bool]] = {}
+        # node id -> monotonic time of the last full-length poll that found it unreachable
+        self._unreachable_lock = threading.Lock()
+        self._unreachable: dict[str, float] = {}
 
     def _headers_for(
         self, node: NodeConfig, method: str = "GET", path: str = "/", body: bytes = b""
@@ -522,16 +531,53 @@ class MasterController:
             health = {**health, "has_battery": False, "no_battery": True}
         return NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=health)
 
+    def _quick_unreachable(self, node: NodeConfig, host: str, port: int) -> str:
+        """For a phone that did not answer its last poll, try a short TCP connect first.
+
+        Returns why it is still unreachable, or "" to go on with the normal request.
+        """
+        with self._unreachable_lock:
+            last_full = self._unreachable.get(node.id)
+        if last_full is None or time.monotonic() - last_full >= UNREACHABLE_FULL_RECHECK_SEC:
+            return ""
+        try:
+            with socket.create_connection((host, int(port)), timeout=QUICK_CONNECT_SEC):
+                return ""
+        except OSError as exc:
+            return str(exc) or "unreachable"
+
+    def quick_unreachable(self, node: NodeConfig) -> str:
+        """Why a phone that missed its last poll still can't be reached (short TCP check), or ""."""
+        host, port, _plane = self.transport.control_endpoint(node)
+        return self._quick_unreachable(node, host, port)
+
+    def _note_reachability(self, node_id: str, reachable: bool, *, full: bool = True) -> None:
+        with self._unreachable_lock:
+            if reachable:
+                self._unreachable.pop(node_id, None)
+            elif full or node_id not in self._unreachable:
+                self._unreachable[node_id] = time.monotonic()
+
     def check_node_health(self, node: NodeConfig) -> NodeSnapshot:
         """Query GET /health on a single worker node via its active control plane."""
         health_to = max(0.5, float(self.config.health_timeout_sec))
         tried: set[tuple[str, int]] = set()
         last_err = ""
+        ran_full = False
         for _attempt in range(2):
             ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
+            quick = self._quick_unreachable(node, ctl_host, ctl_port)
+            if quick:
+                last_err = quick
+                self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                next_h, next_p, _ = self.transport.control_endpoint(node)
+                if (next_h, next_p) in tried:
+                    break
+                continue
+            ran_full = True
             req = worker_request(
                 node, ctl_host, ctl_port, "/health", headers=self._headers_for(node, "GET", "/health"), method="GET"
             )
@@ -541,11 +587,13 @@ class MasterController:
                     data = read_json_object_bounded(resp, _MAX_HEALTH_RESP_BYTES, deadline_sec=health_to)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
+                    self._note_reachability(node.id, True)
                     return self._online_snapshot(node, ctl_host, ctl_port, latency_ms, data)
             except urllib.error.HTTPError as exc:
                 err_body = _read_http_error_body(exc, 4096)[:200]
                 last_err = f"HTTP {exc.code}: {err_body}"
                 self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                self._note_reachability(node.id, True)  # it answered, so it is not down
                 return NodeSnapshot(
                     node=node,
                     online=False,
@@ -558,6 +606,7 @@ class MasterController:
                 next_h, next_p, _ = self.transport.control_endpoint(node)
                 if (next_h, next_p) in tried:
                     break
+        self._note_reachability(node.id, False, full=ran_full)
         return NodeSnapshot(node=node, online=False, error=last_err or "unreachable")
 
     def check_node_health_and_jobs(self, node: NodeConfig) -> tuple[NodeSnapshot, dict[str, Any]]:
@@ -578,11 +627,21 @@ class MasterController:
         health_to = max(0.5, float(self.config.health_timeout_sec))
         tried: set[tuple[str, int]] = set()
         last_err = ""
+        ran_full = False
         for _attempt in range(2):
             ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
+            quick = self._quick_unreachable(node, ctl_host, ctl_port)
+            if quick:
+                last_err = quick
+                self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                next_h, next_p, _ = self.transport.control_endpoint(node)
+                if (next_h, next_p) in tried:
+                    break
+                continue
+            ran_full = True
             req = worker_request(
                 node,
                 ctl_host,
@@ -602,6 +661,7 @@ class MasterController:
                     if len(safe_json_dumps(health_obj).encode("utf-8")) > _MAX_HEALTH_RESP_BYTES:
                         raise ValueError("combined health payload exceeded 256 KiB limit")
                     self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
+                    self._note_reachability(node.id, True)
                     snap = self._online_snapshot(node, ctl_host, ctl_port, latency_ms, health_obj)
 
                     jobs_ok = data.get("jobs_ok", True)
@@ -640,6 +700,7 @@ class MasterController:
                 # Auth / permission / server errors must NOT silently fall back or count twice
                 last_err = f"HTTP {exc.code}: {err_body}"
                 self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                self._note_reachability(node.id, True)  # it answered, so it is not down
                 return NodeSnapshot(node=node, online=False, error=last_err), {
                     "node_id": node.id,
                     "online": False,
@@ -653,6 +714,7 @@ class MasterController:
                 next_h, next_p, _ = self.transport.control_endpoint(node)
                 if (next_h, next_p) in tried:
                     break
+        self._note_reachability(node.id, False, full=ran_full)
         err_msg = last_err or "unreachable"
         return NodeSnapshot(node=node, online=False, error=err_msg), {
             "node_id": node.id,

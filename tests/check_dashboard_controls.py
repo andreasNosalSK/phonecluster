@@ -1,8 +1,13 @@
-"""Optional browser checks. Run with PYTHONPATH=. python3 tests/check_dashboard_controls.py."""
+"""Optional browser checks. Run with PYTHONPATH=. python3 tests/check_dashboard_controls.py.
 
+PC_PLAYWRIGHT_BUNDLED=1 uses Playwright's own pinned Chromium instead of a `chromium` on PATH.
+PC_PLAYWRIGHT_TRACE_DIR=<dir> records a Playwright trace per test there (CI uploads them on failure).
+"""
+
+import os
 import shutil
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -14,11 +19,18 @@ class DashboardControls(unittest.TestCase):
     def setUpClass(cls):
         cls.driver = sync_playwright().start()
         cls.addClassCleanup(cls.driver.stop)
-        cls.browser = cls.driver.chromium.launch(executable_path=shutil.which("chromium"))
+        bundled = bool(os.environ.get("PC_PLAYWRIGHT_BUNDLED"))
+        cls.browser = cls.driver.chromium.launch(executable_path=None if bundled else shutil.which("chromium"))
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
-        self.page = self.browser.new_page()
+        self.context = self.browser.new_context()
+        self.addCleanup(self.context.close)
+        trace_dir = os.environ.get("PC_PLAYWRIGHT_TRACE_DIR", "")
+        if trace_dir:
+            self.context.tracing.start(screenshots=True, snapshots=True)
+            self.addCleanup(self.save_trace, trace_dir)
+        self.page = self.context.new_page()
         self.addCleanup(self.page.close)
         self.page.set_default_timeout(2500)
         self.page_errors = []
@@ -28,6 +40,7 @@ class DashboardControls(unittest.TestCase):
         self.calls = []
         self.held = []
         self.hold_paths = set()
+        self.details = {}
         self.responses = {
             "/api/terminal/exec": {"results": []},
             "/api/map": {"ok_count": 0, "fail_count": 1, "wall_sec": 1,
@@ -47,6 +60,10 @@ class DashboardControls(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(self.page_errors, [])
 
+    def save_trace(self, trace_dir):
+        os.makedirs(trace_dir, exist_ok=True)
+        self.context.tracing.stop(path=os.path.join(trace_dir, self.id().rsplit(".", 1)[-1] + ".zip"))
+
     def handle(self, route):
         path = urlsplit(route.request.url).path
         if path == "/":
@@ -55,6 +72,10 @@ class DashboardControls(unittest.TestCase):
             route.fulfill(json={"summary": {"cluster_name": "fixture", "timestamp": 1,
                                             "nodes": self.nodes, "nodes_total": len(self.nodes)},
                                 "jobs": self.jobs})
+        elif path == "/api/phone/details":
+            node = parse_qs(urlsplit(route.request.url).query).get("node_id", [""])[0]
+            route.fulfill(json=self.details.get(node) or {
+                "node_id": node, "now": 1, "recovery": {"apps": []}, "connection": {"available": False}})
         elif route.request.method == "POST":
             self.calls.append((path, route.request.post_data_json))
             if path in self.hold_paths:
@@ -102,6 +123,85 @@ class DashboardControls(unittest.TestCase):
         self.page.locator("[data-action='page']").click()
         expect(body).to_contain_text("Unlock")
         self.assertEqual(len(requests), 3)
+
+    def phone_details_fixture(self):
+        return {
+            "node_id": "phone-a", "now": 100000,
+            "recovery": {"failover_enabled": True, "apps": [{
+                "app": "db", "mode": "manual", "keeps_data": True, "automatic": "blocked", "held": False,
+                "why": "Keeps data, so it is not moved automatically. The alert gives the restore command",
+                "waiting": {"since": 99400, "note": "", "command": "pc failover restore db --to phone-b"},
+                "backup": {
+                    "enabled": True, "health": "retrying", "last_success_at": 96400, "last_attempt_at": 99900,
+                    "last_attempt_failed": True, "last_error": "worker unreachable", "last_verify_at": 96500,
+                    "last_verify_ok": True, "last_verify_error": "",
+                    "usable": {"snapshot_id": "snap-1", "created_at": 96400, "source_node": "phone-a",
+                               "from_this_phone": True},
+                    "note": "The last backup attempt failed 2 min ago (worker unreachable). "
+                            "A restore would use the older verified backup from 60 min ago"}}]},
+            "connection": {
+                "available": True, "has_dual_plane": True, "state": "failover_wifi_only", "control_plane": "wifi",
+                "data_plane": "wifi", "manual_override": "",
+                "fallback": {"active": True, "since": 99000, "cause": "usb plane failed (2/2 consecutive failures)"},
+                "usb": {"configured": True, "status": "down", "last_ok_ts": 98980, "last_checked_ts": 99990,
+                        "latency_ms": None, "last_error": "timed out"},
+                "wifi": {"configured": True, "status": "up", "last_ok_ts": 99995, "last_checked_ts": 99995,
+                         "latency_ms": 40, "last_error": ""},
+                "last_recovery": None, "failovers": 1, "recoveries": 0,
+                "timeline": [
+                    {"ts": 99500, "source": "usb_watchdog", "kind": "stage1_link_bounce", "tone": "bad",
+                     "text": "USB watchdog restarted the USB network link (it did not help)", "detail": "still down"},
+                    {"ts": 99000, "source": "transport", "kind": "failover", "tone": "warn",
+                     "text": "Switched to Wi-Fi only", "detail": "usb plane failed"}]}}
+
+    def test_phone_page_shows_recovery_and_connection_and_lock_clears_them(self):
+        self.details["phone-a"] = self.phone_details_fixture()
+        self.page.route("**/api/apps/deployed*", lambda route: route.fulfill(
+            json={"services": [{"node_id": "phone-a", "name": "db", "status": "running"}]}))
+        self.page.locator("[data-action='page']").click()
+        body = self.page.locator("#phone-body")
+        expect(body).to_contain_text("If this phone fails")
+        expect(body).to_contain_text("needs you")
+        expect(body).to_contain_text("Backup a restore would use: 60 min ago")
+        expect(body).to_contain_text("Last attempt failed 2 min ago: worker unreachable")
+        expect(body).to_contain_text("A restore would use the older verified backup from 60 min ago")
+        expect(body).to_contain_text("pc failover restore db --to phone-b")
+        expect(body.locator(".pill", has_text="backup 60 min ago")).to_have_count(1)
+        expect(body).to_contain_text("Using Wi-Fi only since 17 min ago")
+        expect(body).to_contain_text("Why: usb plane failed")
+        expect(body).to_contain_text("Last good probe: USB down, last good 17 min ago · Wi-Fi, last good 5s ago (40 ms)")
+        expect(body.locator(".phone-timeline li")).to_have_count(2)
+        self.page.evaluate("clearToken(true)")
+        expect(self.page.locator("#phone-modal")).to_be_hidden()
+        expect(body).to_be_empty()
+        self.assertIsNone(self.page.evaluate("_phoneDetails"))
+
+    def test_phone_details_failure_offers_retry_and_late_details_stay_out_after_lock(self):
+        replies = []
+
+        def details(route):
+            replies.append(route)
+            if len(replies) == 1:
+                route.fulfill(status=503, json={"error": "unavailable"})
+            elif len(replies) == 2:
+                route.fulfill(json=self.phone_details_fixture())
+            else:
+                self.held.append(route)
+
+        self.page.route("**/api/phone/details*", details)
+        self.page.route("**/api/apps/deployed*", lambda route: route.fulfill(json={"services": []}))
+        self.page.locator("[data-action='page']").click()
+        body = self.page.locator("#phone-body")
+        expect(body).to_contain_text("Could not load backup and connection details")
+        body.get_by_role("button", name="Retry", exact=True).click()
+        expect(body).to_contain_text("If this phone fails")
+        with self.page.expect_request("**/api/phone/details*"):
+            self.page.evaluate("loadPhoneApps()")
+        self.page.evaluate("clearToken(true); sessionStorage.setItem('pc_token', 'fixture')")
+        self.held[0].fulfill(json=self.phone_details_fixture())
+        self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        self.assertIsNone(self.page.evaluate("_phoneDetails"))
+        expect(body).to_be_empty()
 
     def test_reopening_phone_ignores_late_auth_failure(self):
         def inventory(route):

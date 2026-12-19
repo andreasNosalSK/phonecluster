@@ -287,6 +287,8 @@ class PolicyTests(unittest.TestCase):
             FailoverPolicy.from_dict({"grace_sec": 5})
         with self.assertRaisesRegex(ValueError, "mode must be one of"):
             FailoverPolicy.from_dict({"apps": {"db": {"mode": "yolo"}}})
+        with self.assertRaisesRegex(ValueError, "fencing must be 'operator' or 'none'"):
+            FailoverPolicy.from_dict({"apps": {"db": {"mode": "auto_restore", "fencing": "maybe"}}})
         with self.assertRaisesRegex(ValueError, "backups.at must be a time between 00:00 and 23:59"):
             BackupPolicy.from_dict({"at": "25:00"})
         with self.assertRaisesRegex(ValueError, "relative paths"):
@@ -696,7 +698,8 @@ class FailoverTests(ClusterFixture):
         self.assertFalse(fence[3]["purge_data"])
 
     def queue_restore(self):
-        self.ctrl.config.failover.update(apps={"db": {"mode": "auto_restore"}}, auto_restore_max_age_hours=1)
+        self.ctrl.config.failover.update(apps={"db": {"mode": "auto_restore", "fencing": "operator"}},
+                                         auto_restore_max_age_hours=1)
         self.place("db", "w1", {"docker-data/item": b"data"})
         self.assertTrue(self.backups.run_backup("db")["ok"])
         self.assertTrue(self.backups.run_verify("db")["ok"])
@@ -742,7 +745,7 @@ class FailoverTests(ClusterFixture):
         self.assertIn("limit", self.fo_state()["pending"]["db"]["note"])
 
     def test_auto_restore_uses_fresh_backup_only(self):
-        self.ctrl.config.failover["apps"] = {"db": {"mode": "auto_restore"}}
+        self.ctrl.config.failover["apps"] = {"db": {"mode": "auto_restore", "fencing": "operator"}}
         self.ctrl.config.failover["auto_restore_max_age_hours"] = 6
         self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes()})
         self.backups.run_backup("db")
@@ -766,6 +769,89 @@ class FailoverTests(ClusterFixture):
         self.go_down("w1")
         self.assertEqual(self.record("db")["node_id"], "w2")
         self.assertIn("appdata/db/docker-data/new.txt", self.cluster.restored["w2"])
+
+    def test_auto_restore_of_a_data_app_needs_operator_fencing(self):
+        self.ctrl.config.failover.update(apps={"db": {"mode": "auto_restore"}})
+        self.place("db", "w1", {"docker-data/item": b"data"})
+        self.assertTrue(self.backups.run_backup("db")["ok"])
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        self.poll()
+        self.assertNotIn(("restore", "db"), self.go_down("w1"))
+        self.assertEqual(self.record("db")["node_id"], "w1")
+        self.assertFalse(self.cluster.restored)
+        self.assertIn('"fencing": "operator"', self.fo_state()["pending"]["db"]["note"])
+        self.assertIn("pc failover restore db --to w2",
+                      next(a for a in self.alerts.sent if a["key"] == "failover:db:down")["message"])
+
+    def test_auto_restore_skips_when_fencing_is_removed(self):
+        self.queue_restore()
+        self.ctrl.config.failover["apps"]["db"].pop("fencing")
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertEqual(self.fo_state()["pending"], {})
+
+    def test_queued_restore_waits_while_a_second_phone_is_offline(self):
+        self.queue_restore()
+        self.cluster.online["w2"] = False
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertEqual(self.fo.status()["held_moves"], [{"app": "db", "from_node": "w1", "action": "restore"}])
+        self.cluster.online["w2"] = True
+        self.poll(2)
+        self.assertEqual(self.record("db")["node_id"], "w2")
+        self.assertIn("appdata/db/docker-data/item", self.cluster.restored["w2"])
+        self.assertEqual(self.fo.status()["held_moves"], [])
+
+    def queue_redeploy(self):
+        self.place("web", "w1")
+        self.poll()
+        with mock.patch.object(self.fo, "_drain", side_effect=lambda jobs: jobs):
+            self.assertIn(("redeploy", "web"), self.go_down("w1"))
+        self.cluster.calls.clear()
+
+    def test_queued_move_waits_while_a_second_phone_is_offline(self):
+        self.queue_redeploy()
+        self.cluster.online["w2"] = False
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertEqual(self.record("web")["node_id"], "w1")
+        held = [e for e in self.fo_state()["events"] if e["kind"] == "held" and e.get("app") == "web"]
+        self.assertEqual(len(held), 1)
+        self.assertIn("2 of 3 worker phones are offline", held[0]["message"])
+        # Still held on the next run: no second event, still no deploy.
+        self.poll(1)
+        self.fo.run_queued()
+        self.assert_no_restore()
+        # w2 is back: the held move runs on the next poll, exactly once.
+        self.cluster.online["w2"] = True
+        self.poll(3)
+        self.assertEqual(self.record("web")["node_id"], "w2")
+        self.assertEqual(sum(1 for c in self.cluster.calls if c[2] == "/services/deploy"), 1)
+        self.assertEqual(len([e for e in self.fo_state()["events"] if e["kind"] == "held" and e.get("app")]), 1)
+
+    def test_queued_move_skips_a_newly_pinned_app(self):
+        self.queue_redeploy()
+        self.ctrl.config.failover["apps"] = {"web": {"mode": "pinned"}}
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertEqual(self.record("web")["node_id"], "w1")
+
+    def test_queued_move_skips_an_app_changed_after_queueing(self):
+        self.queue_redeploy()
+        self.ctrl.apps._record_app_state("web", node_id="w1", adapter="tier3_docker", tier=3,
+                                         env_overrides={"TZ": "Europe/Bratislava"}, expose=False, ports=[],
+                                         config_path=self.cfg_path)
+        self.fo.run_queued()
+        self.assert_no_restore()
+        skipped = [e for e in self.fo_state()["events"] if e["kind"] == "skipped"]
+        self.assertIn("changed after the move was queued", skipped[-1]["message"])
+
+    def test_queued_move_skips_a_phone_that_answers_again(self):
+        self.queue_redeploy()
+        self.cluster.online["w1"] = True
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertEqual(self.record("web")["node_id"], "w1")
 
     def test_failed_redeploy_leaves_app_and_offers_retry(self):
         self.ctrl.config.get_node("w2").cordoned = True  # nowhere to go
