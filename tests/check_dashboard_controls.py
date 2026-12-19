@@ -5,6 +5,7 @@ PC_PLAYWRIGHT_TRACE_DIR=<dir> records a Playwright trace per test there (CI uplo
 """
 
 import os
+import re
 import shutil
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -41,6 +42,7 @@ class DashboardControls(unittest.TestCase):
         self.held = []
         self.hold_paths = set()
         self.details = {}
+        self.get_json = {}
         self.responses = {
             "/api/terminal/exec": {"results": []},
             "/api/map": {"ok_count": 0, "fail_count": 1, "wall_sec": 1,
@@ -76,6 +78,8 @@ class DashboardControls(unittest.TestCase):
             node = parse_qs(urlsplit(route.request.url).query).get("node_id", [""])[0]
             route.fulfill(json=self.details.get(node) or {
                 "node_id": node, "now": 1, "recovery": {"apps": []}, "connection": {"available": False}})
+        elif route.request.method == "GET" and path in self.get_json:
+            route.fulfill(json=self.get_json[path])
         elif route.request.method == "POST":
             self.calls.append((path, route.request.post_data_json))
             if path in self.hold_paths:
@@ -202,6 +206,111 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         self.assertIsNone(self.page.evaluate("_phoneDetails"))
         expect(body).to_be_empty()
+
+    def test_tab_title_counts_what_needs_attention_and_lock_clears_it(self):
+        expect(self.page).to_have_title("fixture · PhoneCluster")
+        self.get_json["/api/attention"] = {"checked_at": 1, "items": [
+            {"id": "node-offline:phone-a", "severity": "bad", "title": "phone-a is offline"},
+            {"id": "backups-off", "severity": "warn", "title": "Backups are off", "tab": "apps"}]}
+        self.page.evaluate("loadAttentionPanel(true)")
+        expect(self.page).to_have_title("(2) fixture · PhoneCluster")
+        self.page.evaluate("clearToken(true)")
+        expect(self.page).to_have_title("fixture · PhoneCluster")
+
+    def test_lost_connection_shows_a_banner_and_recovers(self):
+        banner = self.page.locator("#conn-banner")
+        self.page.route("**/api/live*", lambda route: route.abort())
+        self.page.evaluate("refreshLive()")
+        expect(banner).to_be_hidden()  # one missed update is just a blip
+        self.page.evaluate("refreshLive()")
+        expect(banner).to_be_visible()
+        expect(banner).to_contain_text("Can't reach the Master since")
+        expect(self.page).to_have_title(re.compile(r"^⚠ fixture"))
+        self.assertTrue(self.page.evaluate("document.body.classList.contains('conn-lost')"))
+        self.page.unroute("**/api/live*")
+        banner.get_by_role("button", name="Retry now").click()
+        expect(banner).to_be_hidden()
+        expect(self.page.locator("#toast-msg")).to_have_text("Connected to the Master again")
+        expect(self.page).to_have_title("fixture · PhoneCluster")
+
+    def test_going_offline_says_so_and_coming_back_refreshes(self):
+        banner = self.page.locator("#conn-banner")
+        self.context.set_offline(True)
+        expect(banner).to_contain_text("You're offline.")
+        self.context.set_offline(False)
+        expect(banner).to_be_hidden()
+
+    def test_back_returns_to_the_previous_tab_and_closes_the_phone_page(self):
+        self.page.locator("#tab-apps").click()
+        expect(self.page).to_have_url(re.compile(r"#apps$"))
+        self.page.go_back()
+        expect(self.page.locator("#tab-overview")).to_have_attribute("aria-selected", "true")
+        self.page.locator("[data-action='page']").click()
+        expect(self.page).to_have_url(re.compile(r"#phone/phone-a$"))
+        expect(self.page.locator("#phone-modal")).to_be_visible()
+        self.page.go_back()
+        expect(self.page.locator("#phone-modal")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("_phonePageId"), "")
+        self.page.go_forward()
+        expect(self.page.locator("#phone-modal")).to_be_visible()
+        self.page.locator("#phone-modal button").first.click()  # the close button
+        expect(self.page.locator("#phone-modal")).to_be_hidden()
+        expect(self.page).to_have_url(re.compile(r"#overview$"))
+
+    def test_links_open_a_tab_or_a_phone_page(self):
+        # Leave the page first so each link is a fresh load, not an in-page jump.
+        self.page.goto("http://dashboard.test/elsewhere")
+        self.page.goto("http://dashboard.test/#apps")
+        expect(self.page.locator("#tab-apps")).to_have_attribute("aria-selected", "true")
+        self.page.goto("http://dashboard.test/elsewhere")
+        self.page.goto("http://dashboard.test/#phone/phone-a")
+        expect(self.page.locator("#phone-modal")).to_be_visible()
+        expect(self.page.locator("#phone-title")).to_have_text("phone-a")
+
+    def test_header_says_how_fresh_the_numbers_are(self):
+        updated = self.page.locator("#last-updated")
+        expect(updated).to_have_text(re.compile(r"^Updated just now · \d+/1 phones connected$"))
+        self.page.evaluate("_lastSampleRecvMs = Date.now() - 125000; renderLastUpdated()")
+        expect(updated).to_have_text(re.compile(r"^Updated 2 min ago"))
+        self.assertTrue(updated.get_attribute("title").startswith("Sampled "))
+        self.page.route("**/api/live*", lambda route: route.abort())
+        self.page.evaluate("refreshLive()")
+        expect(updated).to_contain_text("Connection error")
+        self.page.evaluate("renderLastUpdated()")  # the ticking clock leaves the error in place
+        expect(updated).to_contain_text("Connection error")
+
+    def test_refresh_rate_filter_and_sort_are_remembered_but_not_paused(self):
+        self.page.locator("#poll-select").select_option("10000")
+        # With one phone the filter bar is folded away, so set its controls the way a change event would.
+        self.page.evaluate("""() => {
+            for (const [id, value] of [['node-status-filter', 'ready'], ['node-sort', 'name']]) {
+                const el = document.getElementById(id);
+                el.value = value;
+                el.dispatchEvent(new Event('change'));
+            }
+        }""")
+        self.page.reload()
+        expect(self.page.locator("#node-filter-count")).to_have_text("Showing 0/1")  # phone-a is not ready
+        expect(self.page.locator("#fleet-filter-bar")).to_be_visible()  # an active filter is never hidden
+        self.assertEqual(self.page.locator("#poll-select").input_value(), "10000")
+        self.assertEqual(self.page.locator("#node-status-filter").input_value(), "ready")
+        self.assertEqual(self.page.locator("#node-sort").input_value(), "name")
+        self.page.locator("#poll-select").select_option("0")
+        self.page.reload()
+        self.assertEqual(self.page.locator("#poll-select").input_value(), "3000")  # a reload never stays paused
+
+    def test_phone_address_copies_with_a_click(self):
+        self.page.evaluate("""() => {
+            window.__copied = [];
+            window.copyText = (text, msg) => { window.__copied.push(text); showToast(msg, 'ok'); };
+        }""")
+        self.page.locator("[data-action='page']").click()
+        pill = self.page.locator("#phone-body .pill.copyable")
+        expect(pill).to_have_text("phone-a.test")
+        pill.click()
+        pill.press("Enter")
+        self.assertEqual(self.page.evaluate("window.__copied"), ["phone-a.test", "phone-a.test"])
+        expect(self.page.locator("#toast-msg")).to_have_text("Copied: phone-a.test")
 
     def test_reopening_phone_ignores_late_auth_failure(self):
         def inventory(route):

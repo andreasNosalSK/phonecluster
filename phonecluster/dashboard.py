@@ -587,6 +587,10 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
   .banner.warn { background: var(--warn-bg); border-color: var(--warn); }
   .banner.hidden { display: none; }
+  /* The Master stopped answering: what is on screen may be out of date. */
+  body.conn-lost .kpi-grid, body.conn-lost #nodes-grid { opacity: 0.55; transition: opacity 0.2s; }
+  .pill.copyable { cursor: pointer; }
+  .pill.copyable:hover, .pill.copyable:focus-visible { border-color: var(--accent, currentColor); }
 
   /* Hero KPI + Sparklines */
   .kpi-grid {
@@ -1179,6 +1183,11 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
     <div class="hint" id="auth-tip-line" style="margin:0;">No token? On the Master run <code class="mono">pc dashboard-login show</code>.</div>
   </section>
+
+  <div id="conn-banner" class="banner warn hidden" role="alert" aria-live="assertive">
+    <div><strong id="conn-banner-title">Can't reach the Master.</strong> <span id="conn-banner-text"></span></div>
+    <button class="small" onclick="refreshLive({ fresh: true })">Retry now</button>
+  </div>
 
   <div id="battery-banner" class="banner warn hidden" role="status" aria-live="polite">
     <div><strong>Battery care:</strong> <span id="battery-banner-text"></span></div>
@@ -2897,7 +2906,38 @@ function setPoolFilter(filterKey) {
 }
 
 function onNodeFilterChange() {
+  try {
+    localStorage.setItem('pc_node_view', JSON.stringify({
+      status: document.getElementById('node-status-filter')?.value || 'all',
+      sort: document.getElementById('node-sort')?.value || 'default',
+    }));
+  } catch (_e) { /* private mode */ }
   if (lastLive) renderNodesGrid(lastLive);
+}
+
+function _restoreSelect(id, value) {
+  const sel = document.getElementById(id);
+  if (sel && value && Array.from(sel.options).some(o => o.value === String(value))) sel.value = String(value);
+  return sel ? sel.value : '';
+}
+
+// ---- "Updated 5 s ago": how fresh the numbers on screen are ----
+let _lastSampleRecvMs = 0;  // browser time at which the shown sample was taken
+let _lastSampleNote = '';
+
+function _fmtAge(sec) {
+  if (sec < 5) return 'just now';
+  if (sec < 90) return Math.round(sec) + ' s ago';
+  if (sec < 5400) return Math.round(sec / 60) + ' min ago';
+  return Math.round(sec / 3600) + ' h ago';
+}
+
+function renderLastUpdated() {
+  const el = document.getElementById('last-updated');
+  // Leave error and status messages alone until the next good sample replaces them.
+  if (!el || !_lastSampleRecvMs || !(el.textContent === '' || el.textContent.startsWith('Updated '))) return;
+  const age = Math.max(0, (Date.now() - _lastSampleRecvMs) / 1000);
+  el.textContent = 'Updated ' + _fmtAge(age) + (_lastSampleNote ? ' · ' + _lastSampleNote : '');
 }
 
 function renderPoolStrip(summary) {
@@ -3471,6 +3511,8 @@ function appRequestGuard() {
 function scrubSensitiveDom(scrubFleet) {
   appSession++;
   if (_phonePageId) closePhonePage();
+  _attentionCount = 0;
+  updateDocTitle();
   closeSearch(false);
   _searchItems = [];
   _searchReturnFocus = null;
@@ -3724,8 +3766,20 @@ function initPreferences() {
   });
   document.getElementById('poll-select').addEventListener('change', e => {
     pollMs = Number(e.target.value);
+    try {
+      if (pollMs > 0) localStorage.setItem('pc_poll_ms', String(pollMs));
+      else localStorage.removeItem('pc_poll_ms');
+    } catch (_e) { /* private mode */ }
     scheduleRefresh();
   });
+  try {
+    const savedPoll = localStorage.getItem('pc_poll_ms');
+    if (savedPoll && savedPoll !== '0') pollMs = Number(_restoreSelect('poll-select', savedPoll)) || pollMs;
+    const view = JSON.parse(localStorage.getItem('pc_node_view') || '{}');
+    _restoreSelect('node-status-filter', view.status);
+    _restoreSelect('node-sort', view.sort);
+  } catch (_e) { /* private mode or an old saved value */ }
+  setInterval(renderLastUpdated, 1000);
 
   // Pause background polling when browser tab is hidden to save battery & Master CPU
   document.addEventListener('visibilitychange', () => {
@@ -3929,6 +3983,87 @@ function initPreferences() {
   updateMapJobCount();
 }
 
+// ---- Connection state and the browser tab title ----
+let _liveFailures = 0;
+let _liveFailSince = 0;
+let _attentionCount = 0;
+
+function updateDocTitle() {
+  const name = (lastLive && lastLive.summary && lastLive.summary.cluster_name) || '';
+  const base = name && name !== 'PhoneCluster' ? name + ' · PhoneCluster' : 'PhoneCluster';
+  let prefix = '';
+  if (document.body.classList.contains('conn-lost')) prefix = '⚠ ';
+  else if (_attentionCount > 0) prefix = '(' + _attentionCount + ') ';
+  if (document.title !== prefix + base) document.title = prefix + base;
+}
+
+function setConnectionLost(lost) {
+  const was = document.body.classList.contains('conn-lost');
+  document.body.classList.toggle('conn-lost', !!lost);
+  document.getElementById('conn-banner')?.classList.toggle('hidden', !lost);
+  if (lost) {
+    const offline = navigator.onLine === false;
+    const since = _liveFailSince ? new Date(_liveFailSince).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    const title = document.getElementById('conn-banner-title');
+    const text = document.getElementById('conn-banner-text');
+    if (title) title.textContent = offline ? "You're offline." : "Can't reach the Master" + (since ? ' since ' + since : '') + '.';
+    if (text) text.textContent = offline
+      ? 'What you see is from before; it updates when the connection is back.'
+      : 'Retrying by itself. What you see may be out of date.';
+  }
+  if (was && !lost) showToast('Connected to the Master again', 'ok');
+  updateDocTitle();
+}
+
+function noteLiveResult(ok) {
+  if (ok) {
+    _liveFailures = 0;
+    _liveFailSince = 0;
+    if (document.body.classList.contains('conn-lost')) setConnectionLost(false);
+    return;
+  }
+  _liveFailures += 1;
+  if (_liveFailures === 1) _liveFailSince = Date.now();
+  if (_liveFailures >= 2 || navigator.onLine === false) setConnectionLost(true);  // one miss is just a blip
+}
+
+window.addEventListener('offline', () => {
+  if (!_liveFailSince) _liveFailSince = Date.now();
+  setConnectionLost(true);
+});
+window.addEventListener('online', () => refreshLive({ fresh: true }));
+
+// ---- Links and the Back button: #<tab> and #phone/<id> ----
+var _applyingRoute = false;  // var, not let: selectTab may run before this line during startup
+
+function _hashRoute() {
+  let h = String(location.hash || '').replace(/^#/, '');
+  try { h = decodeURIComponent(h); } catch (_e) { return {}; }
+  if (h.startsWith('phone/') && h.length > 6) return { phone: h.slice(6) };
+  return MAIN_TABS.concat(ADVANCED_TABS).includes(h) ? { tab: h } : {};
+}
+
+function _currentTab() {
+  return MAIN_TABS.concat(ADVANCED_TABS).find(t => document.getElementById('panel-' + t)?.classList.contains('active')) || 'overview';
+}
+
+window.addEventListener('popstate', (ev) => {
+  const route = _hashRoute();
+  const stateTab = ev.state && ev.state.pcTab;
+  _applyingRoute = true;
+  try {
+    if (route.phone) {
+      if (_phonePageId !== route.phone) openPhonePage(route.phone);
+    } else {
+      if (_phonePageId) closePhonePage({ fromHistory: true });
+      const tab = route.tab || stateTab || 'overview';
+      if (tab !== _currentTab()) selectTab(tab, { fromUser: true });
+    }
+  } finally {
+    _applyingRoute = false;
+  }
+});
+
 function selectTab(name, opts) {
   const tabs = MAIN_TABS.concat(ADVANCED_TABS);
   if (!tabs.includes(name)) name = 'overview';
@@ -3945,6 +4080,10 @@ function selectTab(name, opts) {
   if (ADVANCED_TABS.includes(name)) toggleAdvancedTabs(true);
   else if (opts && opts.fromUser) toggleAdvancedTabs(false);
   try { sessionStorage.setItem('pc_tab', name); } catch (_e) { /* private mode */ }
+  if (opts && opts.fromUser && !_applyingRoute && location.hash !== '#' + name) {
+    // Each tab the user opens gets a history entry: Back returns to the previous one, links can name it.
+    try { history.pushState({ pcTab: name }, '', '#' + name); } catch (_e) { /* sandboxed page */ }
+  }
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
@@ -4158,6 +4297,7 @@ async function refreshLive(opts) {
     }
     if (!r.ok) {
       document.getElementById('last-updated').textContent = 'Dashboard error (HTTP ' + r.status + ')';
+      if (r.status >= 500) noteLiveResult(false);
       return;
     }
     const live = await readJsonSafe(r);
@@ -4171,6 +4311,8 @@ async function refreshLive(opts) {
     }
     document.body.classList.remove('locked');
     lastLive = live;
+    noteLiveResult(true);
+    updateDocTitle();
     if (_phonePageId && !_phoneBusy && !document.getElementById('phone-modal')?.hidden) renderPhonePage();
     if (document.getElementById('panel-overview')?.classList.contains('active')) { loadAttentionPanel(false); loadSetupChecklist(false); }
     const d = live.summary;
@@ -4182,7 +4324,15 @@ async function refreshLive(opts) {
     const batHigh = safety.battery_high_pct ?? 60;
 
     document.getElementById('cluster-title').textContent = d.cluster_name || 'PhoneCluster';
-    document.getElementById('last-updated').textContent = 'Sampled ' + new Date((d.timestamp || Date.now() / 1000) * 1000).toLocaleTimeString() + ' · ' + (d.nodes_online ?? 0) + '/' + (d.nodes_total ?? nodesArr.length) + ' phones connected';
+    const serverNow = Date.parse(r.headers.get('Date') || '') / 1000;
+    let ageAtReceipt = Number.isFinite(serverNow) && d.timestamp ? serverNow - Number(d.timestamp) : 0;
+    if (!(ageAtReceipt >= 0 && ageAtReceipt < 3600)) ageAtReceipt = 0;  // missing header or a clock far off
+    _lastSampleRecvMs = Date.now() - ageAtReceipt * 1000;
+    _lastSampleNote = (d.nodes_online ?? 0) + '/' + (d.nodes_total ?? nodesArr.length) + ' phones connected';
+    const luEl = document.getElementById('last-updated');
+    luEl.textContent = '';
+    luEl.title = 'Sampled ' + new Date((d.timestamp || Date.now() / 1000) * 1000).toLocaleString();
+    renderLastUpdated();
 
     // Hero KPIs + Sparklines
     const cHist = Array.isArray(hist.cluster) ? hist.cluster : [];
@@ -4372,6 +4522,7 @@ async function refreshLive(opts) {
     document.getElementById('last-updated').textContent = isAbort
       ? 'Master timed out (retrying on next tick)...'
       : ('Connection error: ' + (e && e.message ? e.message : String(e)));
+    noteLiveResult(false);
   } finally {
     liveInFlight = false;
     if (liveFreshQueued) {
@@ -8236,6 +8387,8 @@ function renderAttentionPanel(items) {
   card.style.display = '';
   card.style.borderColor = items.some(i => i.severity === 'bad') ? 'var(--bad)' : (items.length ? 'var(--warn)' : '');
   setAppBadgeCount(items.filter(i => i.severity === 'bad').length);
+  _attentionCount = items.length;
+  updateDocTitle();
   if (!items.length) {
     title.textContent = 'All good';
     list.appendChild(_usbhEl('div', 'hint', 'Nothing needs your attention: phones, backups, radios and remote access all look fine.'));
@@ -10431,6 +10584,10 @@ function openPhonePage(nodeId) {
   _phonePageId = String(nodeId || '');
   _phoneReturnFocus = document.activeElement;
   modal.hidden = false;
+  if (!_applyingRoute && location.hash !== '#phone/' + encodeURIComponent(_phonePageId)) {
+    // Back (or the phone's back button) closes the page again instead of leaving the dashboard.
+    try { history.pushState({ pcTab: _currentTab(), pcPhone: _phonePageId }, '', '#phone/' + encodeURIComponent(_phonePageId)); } catch (_e) { /* sandboxed page */ }
+  }
   loadPhoneApps();
   modal.querySelector('button')?.focus();
 }
@@ -10482,9 +10639,12 @@ async function loadPhoneApps() {
   await details;
 }
 
-function closePhonePage() {
+function closePhonePage(opts) {
   const modal = document.getElementById('phone-modal');
   if (modal) modal.hidden = true;
+  if (!(opts && opts.fromHistory) && location.hash.startsWith('#phone/')) {
+    try { history.replaceState({ pcTab: _currentTab() }, '', '#' + _currentTab()); } catch (_e) { /* sandboxed page */ }
+  }
   _phoneAppsRequest++;
   _phoneApps = null;
   _phoneDetails = null;
@@ -10610,7 +10770,17 @@ function renderPhonePage() {
   chips.appendChild(_usbhPill(state[0], state[1]));
   if (n.cordoned) chips.appendChild(_usbhPill('warn', 'No new work' + (n.cordon_reason ? ': ' + n.cordon_reason : '')));
   chips.appendChild(_usbhPill('neutral', (n.role === 'master' ? 'Master' : 'Worker') + ' · tier ' + (n.tier ?? '?') + ' · ' + (n.pool || 'compute')));
-  if (n.host) chips.appendChild(_usbhPill('neutral', String(n.host)));
+  if (n.host) {
+    const hostPill = _usbhPill('neutral', String(n.host));
+    hostPill.classList.add('copyable');
+    hostPill.title = 'Click to copy the address';
+    hostPill.setAttribute('role', 'button');
+    hostPill.tabIndex = 0;
+    const copyHost = () => copyText(String(n.host), 'Copied: ' + n.host);
+    hostPill.onclick = copyHost;
+    hostPill.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); copyHost(); } };
+    chips.appendChild(hostPill);
+  }
   if (h.os_env) chips.appendChild(_usbhPill('neutral', String(h.os_env)));
   body.appendChild(chips);
   if (n.notes) body.appendChild(_usbhEl('p', 'hint', n.notes));
@@ -11097,7 +11267,14 @@ setInterval(loadLoginStatus, 60000);
       history.replaceState(null, '', location.pathname + location.hash);
     }
   } catch (_e) { /* old browser */ }
+  const route = _hashRoute();
+  if (route.tab) saved = route.tab;  // a link to #apps wins over the remembered tab
   if (saved && saved !== 'overview' && MAIN_TABS.concat(ADVANCED_TABS).includes(saved)) selectTab(saved);
+  try { history.replaceState({ pcTab: _currentTab() }, '', location.href); } catch (_e) { /* sandboxed page */ }
+  if (route.phone) {
+    _applyingRoute = true;
+    try { openPhonePage(route.phone); } finally { _applyingRoute = false; }
+  }
 })();
 refreshLive({ fresh: false });
 scheduleRefresh();
