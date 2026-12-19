@@ -20,6 +20,7 @@ ROLE=""
 NODE_ID=""
 JOIN_CODE=""
 WITH_COMPUTE=0
+WITH_SERVICE=0
 NON_INTERACTIVE=0
 DIR_EXPLICIT=0
 INSTALL_DIR="${PHONECLUSTER_DIR:-${HOME}/phonecluster}"
@@ -43,6 +44,8 @@ Options:
   --join <code>       Worker: install, then pair with the Master using the code `pc pair` prints
                       (host:port/FINGERPRINT); you type the 6-digit PIN when asked
   --with-compute      Also install clang, cmake, distcc, openmpi, htop
+  --service           Master on a Linux PC or Pi: keep the dashboard running 24/7 as a system service
+                      (asks for your sudo password once; interactive installs offer it anyway)
   --dir <path>        Install directory (default: ~/phonecluster)
   --ref <ref>         Release tag, commit or origin branch to install (default: $PHONECLUSTER_REF,
                       else the newest vX.Y.Z release tag, or main with a warning while none exists)
@@ -353,6 +356,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "Error: --node-id requires a value" >&2; usage; exit 2; }
       NODE_ID="$2"; shift 2 ;;
     --with-compute) WITH_COMPUTE=1; shift ;;
+    --service) WITH_SERVICE=1; shift ;;
     --dir)
       [[ $# -ge 2 ]] || { echo "Error: --dir requires a path" >&2; usage; exit 2; }
       INSTALL_DIR="$2"; DIR_EXPLICIT=1; shift 2 ;;
@@ -636,8 +640,22 @@ EOF
 chmod +x "${BIN_DIR}/phonecluster"
 ln -sf "${BIN_DIR}/phonecluster" "${BIN_DIR}/pc"
 
+PC_PATH_ADDED=0
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
-  echo "  Note: Add ${BIN_DIR} to your PATH (e.g. export PATH=\"${BIN_DIR}:\$PATH\")."
+  # New terminals find `pc` without any manual step (PHONECLUSTER_NO_MODIFY_PATH=1 opts out).
+  if [[ -z "${PHONECLUSTER_NO_MODIFY_PATH:-}" ]]; then
+    PC_PATH_LINE="export PATH=\"${BIN_DIR}:\$PATH\"  # added by the PhoneCluster installer"
+    for rc in "${HOME}/.profile" "${HOME}/.bashrc" "${HOME}/.zshrc"; do
+      [[ -e "${rc}" || "${rc}" == "${HOME}/.profile" ]] || continue
+      if ! grep -qsF "added by the PhoneCluster installer" "${rc}"; then
+        printf '\n%s\n' "${PC_PATH_LINE}" >> "${rc}"
+      fi
+    done
+    PC_PATH_ADDED=1
+    echo "  Added ${BIN_DIR} to your PATH for new terminals (~/.profile, plus ~/.bashrc / ~/.zshrc if you have them)."
+  else
+    echo "  Note: Add ${BIN_DIR} to your PATH (e.g. export PATH=\"${BIN_DIR}:\$PATH\")."
+  fi
 fi
 
 # 3. Interactive role selection if not provided via flags
@@ -715,6 +733,32 @@ print(f"  Config ready at {res['path']}")
 PYMASTER
 fi
 
+# A Master on a Linux PC or Pi: keep the dashboard running 24/7 (systemd service, needs sudo once).
+DASHBOARD_SERVICE=0
+PC_CAN_SERVICE=0
+if [[ "${ROLE}" == "master" && "${IS_TERMUX}" -eq 0 && "${IS_UBUNTU_TOUCH}" -eq 0 ]] \
+    && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  PC_CAN_SERVICE=1
+  WANT_SERVICE="${WITH_SERVICE}"
+  if [[ "${WANT_SERVICE}" -eq 0 && "${NON_INTERACTIVE}" -eq 0 ]] && has_tty; then
+    REPLY_SVC="$(ask "Keep the dashboard running all the time, also after a reboot? (asks for sudo once) [Y/n]: " "y")"
+    case "$(printf '%s' "${REPLY_SVC}" | tr '[:upper:]' '[:lower:]')" in
+      y|yes) WANT_SERVICE=1 ;;
+    esac
+  fi
+  if [[ "${WANT_SERVICE}" -eq 1 ]]; then
+    echo "Installing the dashboard as a system service (phonecluster-dashboard)..."
+    if [[ "$(id -u)" -eq 0 ]]; then
+      "${BIN_DIR}/phonecluster" dashboard install-service --apply && DASHBOARD_SERVICE=1
+    elif command -v sudo >/dev/null 2>&1; then
+      sudo "${BIN_DIR}/phonecluster" dashboard install-service --apply && DASHBOARD_SERVICE=1
+    fi
+    if [[ "${DASHBOARD_SERVICE}" -ne 1 ]]; then
+      echo "Warning: the dashboard service was not installed. Later, run: sudo pc dashboard install-service --apply" >&2
+    fi
+  fi
+fi
+
 # 4. OS boot & persistence setup (Termux:Boot on Android, systemd --user + Snap Docker on Ubuntu Touch)
 if [[ "${IS_TERMUX}" -eq 1 && -n "${JOIN_CODE}" ]]; then
   echo "[4/4] Termux:Boot auto-start is configured by 'pc join' below (packages are already installed)."
@@ -749,27 +793,39 @@ echo
 echo "============================================================"
 echo "  PhoneCluster Installed!"
 echo "============================================================"
-echo "Commands ready anywhere:"
-echo "  pc                  -> Open friendly interactive menu (Wireless & USB Hub)"
-echo "  pc onboard          -> One-command Android/Linux worker setup (Unrooted, Rooted, or Tier 2 Debian)"
-echo "  pc wizard           -> Guided setup: choose Wireless (Wi-Fi/LAN) or USB 3.0 Hub"
-echo "  pc usb-hub scan     -> Zero-Wi-Fi USB 3.0 hub setup (2-6 phones on one hub)"
-echo "  pc top              -> Pretty multi-device shared btop Terminal UI"
-echo "  pc dashboard        -> Accessible Web Control Center + Web Terminal (:8080)"
-echo "  pc pair             -> (Master) Open temporary 2-min encrypted Wi-Fi Pairing Window"
-echo "  pc join             -> (New phone) Auto-find Master on Wi-Fi & join with 6-digit PIN"
-echo "  pc doctor           -> Health, security & 24/7 battery safety check"
-echo "  pc token            -> Print unlock token for the Web UI"
-echo "  pc sync             -> Push code & scoped configs to all worker phones"
-echo
-
 if [[ "${ROLE}" == "master" ]]; then
-  echo "Next: add worker phones."
-  echo "  Phones on USB or Wireless debugging : pc adb setup      (one command for all of them)"
-  echo "  Any phone over Wi-Fi                : pc pair            (prints a join code + PIN)"
-  echo "  Check everything                    : pc doctor"
-  echo
+  PC_IP="$(python3 - <<'PYIP' 2>/dev/null || echo localhost
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.connect(("192.0.2.1", 9))  # sends nothing; only picks the network interface other devices reach
+    print(s.getsockname()[0])
+finally:
+    s.close()
+PYIP
+)"
+  echo "Next steps:"
+  if [[ "${DASHBOARD_SERVICE}" -eq 1 ]]; then
+    echo "  1. Open the dashboard:   http://${PC_IP}:8080   (unlock code: pc token)"
+  else
+    echo "  1. Start the dashboard:  pc dashboard   then open http://${PC_IP}:8080   (unlock code: pc token)"
+    if [[ "${PC_CAN_SERVICE}" -eq 1 ]]; then
+      echo "     To keep it running after reboots: sudo pc dashboard install-service --apply"
+    fi
+  fi
+  echo "  2. Add a phone:          pc add"
+  echo "  3. Check everything:     pc doctor"
+elif [[ "${ROLE}" == "worker" && -z "${JOIN_CODE}" ]]; then
+  echo "Next step: join the cluster with  pc join  (open pairing on the Master first: pc pair)."
+  echo "  Easier: set phones up from the Master with  pc add"
+elif [[ -z "${JOIN_CODE}" ]]; then
+  echo "Next step: run  pc  for a menu."
 fi
+echo "Most used commands: pc help     (pc on its own opens a menu)"
+if [[ "${PC_PATH_ADDED}" -eq 1 ]]; then
+  echo "Open a new terminal first so the pc command is found (or run: export PATH=\"${BIN_DIR}:\$PATH\")."
+fi
+echo
 
 if [[ -n "${JOIN_CODE}" ]]; then
   echo "Joining the cluster with code ${JOIN_CODE} (type the 6-digit PIN shown on the Master)..."
