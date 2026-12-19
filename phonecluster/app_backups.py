@@ -43,6 +43,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import tempfile
 import threading
 import time
@@ -290,6 +291,33 @@ def content_fingerprint(manifest_files: dict[str, str], app: str) -> str:
     return hashlib.sha256(json.dumps(mine, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _archive_intact(arc: dict[str, Any]) -> bool:
+    """Check the stored bytes before reusing a matching source fingerprint."""
+    path = Path(str(arc.get("path") or ""))
+    try:
+        return (not path.is_symlink() and path.is_file() and path.stat().st_size == arc.get("size_bytes")
+                and sha256_file(path) == arc.get("sha256"))
+    except OSError:
+        return False
+
+
+def _usable_id(entry: dict[str, Any], snapshot_id: str | None) -> bool:
+    """Older status files can retain a failed ID or reuse an ID within a second."""
+    if not snapshot_id:
+        return False
+    if entry.get("last_verify_ok") is False and snapshot_id == entry.get("last_verified_snapshot_id"):
+        return False
+    return sum(a.get("snapshot_id") == snapshot_id for a in entry.get("archives") or []) == 1
+
+
+def _discard_invalid_verification(entry: dict[str, Any], damaged: str | None = None) -> None:
+    # Clear stale references before pruning or recording another verification.
+    good = entry.get("last_verified_ok_snapshot_id")
+    if good == damaged or not _usable_id(entry, good):
+        for key in ("last_verified_ok_snapshot_id", "last_verified_ok_at", "last_verified_files"):
+            entry.pop(key, None)
+
+
 def _fmt_age(seconds: float) -> str:
     seconds = max(0, int(seconds))
     if seconds < 90:
@@ -496,6 +524,7 @@ class AppBackupManager:
         rec = self.deployed_apps().get(app)
         node_id = str((rec or {}).get("node_id") or "")
         result: dict[str, Any] = {"ok": False, "app": app, "node_id": node_id, "reason": reason, "at": int(now)}
+        damaged = None
         try:
             if rec is None:
                 raise ValueError(f"'{app}' is not deployed (no record in apps_state.json)")
@@ -503,7 +532,10 @@ class AppBackupManager:
                 node = self.controller.config.get_node(node_id)
             vault = self._vault()
             au = vault._au_cfg()
+            # The timestamp alone can collide between a CLI run and the scheduler,
+            # or two quick manual runs. Use the same unique ID in the manifest and on disk.
             snap_id = generate_snapshot_id("scheduled" if reason == "scheduled" else "manual", app)
+            snap_id += "-" + secrets.token_hex(8)
             code, resp = self._call(node, "/backup/snapshot", {
                 "snapshot_id": snap_id, "from_ref": "app-backup", "to_ref": app,
                 "backup_app_data": True, "max_app_backup_mb": int(au.max_app_backup_mb),
@@ -528,14 +560,19 @@ class AppBackupManager:
             prev = store.load()["apps"].get(app, {})
             prev_archives = list(prev.get("archives") or [])
             newest = prev_archives[-1] if prev_archives else None
-            if (newest and newest.get("fingerprint") == fingerprint and Path(str(newest.get("path"))).is_file()
-                    and newest.get("node_id") == node_id):
+            key = vault._load_encryption_key_bytes()
+            reusable = (newest is not None and _usable_id(prev, newest.get("snapshot_id"))
+                        and newest.get("fingerprint") == fingerprint
+                        and newest.get("node_id") == node_id and bool(newest.get("encrypted")) == (key is not None))
+            if reusable and not _archive_intact(newest):
+                damaged = newest.get("snapshot_id")
+                reusable = False
+            if reusable:
                 # Nothing changed: record a successful check without writing another archive.
                 result.update(ok=True, unchanged=True, snapshot_id=newest["snapshot_id"],
                               size_bytes=int(newest.get("size_bytes") or 0), path=newest.get("path"),
                               warnings=warnings, data_files=data_files)
             else:
-                key = vault._load_encryption_key_bytes()
                 ext = ".tar.gz.pcenc" if key is not None else ".tar.gz"
                 stored = encrypt_vault_bytes(raw, key) if key is not None else raw
                 dest_dir = self.target_dir(pol) / app
@@ -558,6 +595,7 @@ class AppBackupManager:
             result["error"] = str(exc)
 
         def _apply(entry: dict[str, Any]) -> None:
+            _discard_invalid_verification(entry, damaged)
             entry["last_attempt_at"] = int(now)
             entry["node_id"] = node_id
             entry.setdefault("first_seen_at", int(now))
@@ -600,6 +638,8 @@ class AppBackupManager:
             if victim_idx is None or victim_idx == len(keep) - 1:
                 break
             victim = keep.pop(victim_idx)
+            if any(a.get("path") == victim.get("path") for a in keep):
+                continue  # Older records may share a file.
             try:
                 p = Path(str(victim.get("path") or ""))
                 if p.is_file() and not p.is_symlink():
@@ -615,6 +655,8 @@ class AppBackupManager:
         archives = list(entry.get("archives") or [])
         if verified_only:
             good = entry.get("last_verified_ok_snapshot_id")
+            if not _usable_id(entry, good):
+                return None
             archives = [a for a in archives if a.get("snapshot_id") == good]
         return dict(archives[-1]) if archives else None
 
@@ -663,6 +705,7 @@ class AppBackupManager:
                 res["container_test"] = {"result": "failed", "detail": str(exc)[len("Container test: "):]}
 
         def _apply(entry: dict[str, Any]) -> None:
+            _discard_invalid_verification(entry, None if res["ok"] else arc.get("snapshot_id"))
             if res.get("container_test"):
                 entry["last_container_test"] = {"at": int(now), "result": res["container_test"].get("result"),
                                                 "detail": str(res["container_test"].get("detail") or "")[:500]}
@@ -717,6 +760,9 @@ class AppBackupManager:
                 pol_err = pol_err or str(exc)
                 continue
             last_ok = int(entry.get("last_success_at") or 0)
+            verified_id = entry.get("last_verified_ok_snapshot_id")
+            if not _usable_id(entry, verified_id):
+                verified_id = None
             stale = bool(apol.enabled and apol.stale_after_sec and app in deployed
                          and (now - (last_ok or int(entry.get("first_seen_at") or now))) > apol.stale_after_sec)
             if not apol.enabled:
@@ -727,7 +773,7 @@ class AppBackupManager:
                 health = "stale" if stale else "retrying"
             elif not last_ok:
                 health = "pending"
-            elif entry.get("last_verified_snapshot_id") != entry.get("last_snapshot_id"):
+            elif not verified_id or verified_id != entry.get("last_snapshot_id"):
                 health = "unverified"
             else:
                 health = "ok"
@@ -747,7 +793,7 @@ class AppBackupManager:
                 "last_error": entry.get("last_error") or "",
                 "last_verify_at": entry.get("last_verify_at"),
                 "last_verify_ok": entry.get("last_verify_ok"),
-                "last_verified_ok_at": entry.get("last_verified_ok_at"),
+                "last_verified_ok_at": entry.get("last_verified_ok_at") if verified_id else None,
                 "last_verify_error": entry.get("last_verify_error") or "",
                 "container_test": apol.container_test,
                 "last_container_test": entry.get("last_container_test"),

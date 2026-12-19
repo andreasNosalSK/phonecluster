@@ -512,6 +512,16 @@ class MasterController:
         recent = [j for j in raw_recent if isinstance(j, dict)][:50] if isinstance(raw_recent, list) else []
         return {"node_id": node_id, "online": True, "active": active, "recent": recent}
 
+    def _online_snapshot(
+        self, node: NodeConfig, host: str, port: int, latency_ms: float, health: dict[str, Any],
+    ) -> NodeSnapshot:
+        """Apply the same master-side policy to both worker health endpoints."""
+        self._record_worker_capabilities(node.id, host, port, health)
+        if node.no_battery:
+            # A config push can lag behind polling. Keep CPU/thermal telemetry intact.
+            health = {**health, "has_battery": False, "no_battery": True}
+        return NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=health)
+
     def check_node_health(self, node: NodeConfig) -> NodeSnapshot:
         """Query GET /health on a single worker node via its active control plane."""
         health_to = max(0.5, float(self.config.health_timeout_sec))
@@ -531,12 +541,7 @@ class MasterController:
                     data = read_json_object_bounded(resp, _MAX_HEALTH_RESP_BYTES, deadline_sec=health_to)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
-                    self._record_worker_capabilities(node.id, ctl_host, ctl_port, data)
-                    if node.no_battery and isinstance(data, dict):
-                        # Also for workers that haven't been told yet: a dummy battery is not a battery.
-                        data["has_battery"] = False
-                        data["no_battery"] = True
-                    return NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=data)
+                    return self._online_snapshot(node, ctl_host, ctl_port, latency_ms, data)
             except urllib.error.HTTPError as exc:
                 err_body = _read_http_error_body(exc, 4096)[:200]
                 last_err = f"HTTP {exc.code}: {err_body}"
@@ -597,8 +602,7 @@ class MasterController:
                     if len(safe_json_dumps(health_obj).encode("utf-8")) > _MAX_HEALTH_RESP_BYTES:
                         raise ValueError("combined health payload exceeded 256 KiB limit")
                     self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
-                    self._record_worker_capabilities(node.id, ctl_host, ctl_port, health_obj)
-                    snap = NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=health_obj)
+                    snap = self._online_snapshot(node, ctl_host, ctl_port, latency_ms, health_obj)
 
                     jobs_ok = data.get("jobs_ok", True)
                     jobs_obj = data.get("jobs")

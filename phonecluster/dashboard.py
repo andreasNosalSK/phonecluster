@@ -3460,7 +3460,23 @@ function toggleAdvancedTabs(force) {
   try { localStorage.setItem('pc_advanced_open', open ? '1' : '0'); } catch (_e) { /* private mode */ }
 }
 
+// A lock followed by an unlock with the same token is still a new session.
+let appSession = 0;
+function appRequestGuard() {
+  const session = appSession;
+  const token = getToken();
+  return () => !!token && session === appSession && token === getToken();
+}
+
 function scrubSensitiveDom(scrubFleet) {
+  appSession++;
+  if (_phonePageId) closePhonePage();
+  closeSearch(false);
+  _searchItems = [];
+  _searchReturnFocus = null;
+  const search = document.getElementById('search-input');
+  if (search) search.value = '';
+  document.getElementById('search-results')?.replaceChildren();
   if (pairPollTimer) { clearInterval(pairPollTimer); pairPollTimer = null; }
   lastPairedKey = null;
   const pairBox = document.getElementById('pair-active-box');
@@ -3522,6 +3538,8 @@ function scrubSensitiveDom(scrubFleet) {
   const appDep = document.getElementById('apps-deployed-table');
   if (appDep) appDep.innerHTML = '<p class="hint">Log in (top of the page) to manage supervised services.</p>';
   appCatalogCache = [];
+  deployedServicesCache = [];
+  populateLogsPicker();
   pendingCustomProfileObj = null;
   const appGrid = document.getElementById('apps-catalog-grid');
   if (appGrid) appGrid.replaceChildren();
@@ -3531,8 +3549,8 @@ function scrubSensitiveDom(scrubFleet) {
   if (appImpBox) { appImpBox.innerHTML = ''; appImpBox.style.display = 'none'; }
   const btnImp2 = document.getElementById('btn-confirm-import');
   if (btnImp2) btnImp2.disabled = true;
-  const appLogsV = document.getElementById('app-logs-viewer');
-  if (appLogsV) appLogsV.textContent = '';
+  closeAppLogs();
+  document.querySelectorAll('.login-box').forEach(box => box.remove());
   const appLogsB = document.getElementById('app-logs-box');
   if (appLogsB) appLogsB.style.display = 'none';
   const ingTbl = document.getElementById('ingress-routes-table');
@@ -7762,12 +7780,15 @@ function showDeployResult(data, name) {
 }
 
 async function showDeployLogins(name, box, opts) {
+  if (!getToken()) return;
+  const current = appRequestGuard();
   const wrap = document.createElement('div');
   wrap.className = 'login-box';
   wrap.textContent = 'Loading the generated logins...';
   box.appendChild(wrap);
   try {
     const d = await authPost('/api/apps/credentials', { name });
+    if (!current() || !wrap.isConnected) return;
     wrap.replaceChildren();
     const apps = (d && Array.isArray(d.apps)) ? d.apps : [];
     if (!apps.length) { wrap.textContent = String((d && (d.error || d.note)) || 'No generated logins.'); return; }
@@ -7813,20 +7834,22 @@ async function loadAppCatalog() {
     grid.appendChild(hint);
     return;
   }
+  const current = appRequestGuard();
   try {
     const r = await apiFetch('/api/apps/catalog', { timeoutMs: 12000 });
+    const d = await readJsonSafe(r);
+    if (!current()) return;
     if (r.status === 401 || r.status === 429) {
-      const body = await readJsonSafe(r);
-      handleAuthFailure(r.status, body && body.retry_after_sec);
+      handleAuthFailure(r.status, d && d.retry_after_sec);
       return;
     }
-    const d = await readJsonSafe(r);
     if (!r.ok || !d) {
       throw new Error((d && d.error) || ('HTTP ' + r.status));
     }
     appCatalogCache = Array.isArray(d.profiles) ? d.profiles : [];
     renderAppCatalog();
   } catch (e) {
+    if (!current()) return;
     grid.replaceChildren();
     const errDiv = document.createElement('div');
     errDiv.className = 'card';
@@ -8664,14 +8687,15 @@ async function loadReliabilityPanel() {
 async function loadDeployedServices() {
   const tbl = document.getElementById('apps-deployed-table');
   if (!tbl || !getToken()) return;
+  const current = appRequestGuard();
   try {
     const r = await apiFetch('/api/apps/deployed', { timeoutMs: 12000 });
+    const d = await readJsonSafe(r);
+    if (!current()) return;
     if (r.status === 401 || r.status === 429) {
-      const body = await readJsonSafe(r);
-      handleAuthFailure(r.status, body && body.retry_after_sec);
+      handleAuthFailure(r.status, d && d.retry_after_sec);
       return;
     }
-    const d = await readJsonSafe(r);
     if (!r.ok || !d) {
       tbl.innerHTML = '<p class="hint">Services error: ' + esc((d && d.error) || ('HTTP ' + r.status)) + '</p>';
       return;
@@ -8719,6 +8743,7 @@ async function loadDeployedServices() {
         }).join('')
       + '</tbody></table></div>';
   } catch (e) {
+    if (!current()) return;
     tbl.innerHTML = '<p class="hint">Services error: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
   }
 }
@@ -8729,12 +8754,18 @@ async function serviceActionUi(name, nodeId, action) {
     const data = await authPost('/api/apps/action', { name, node_id: nodeId, action });
     if (data.error || !data.ok) { showToast('Action failed: ' + (data.error || 'unknown error'), 'bad'); return; }
     showToast('Service "' + name + '" ' + action + ' complete.', 'ok');
-    loadDeployedServices();
+    if (_phonePageId === String(nodeId)) loadPhoneApps();
+    else loadDeployedServices();
     if (action === 'remove') loadIngressRoutes();
   });
 }
 
+let appLogRequest = 0;
 async function viewAppLogs(name, nodeId) {
+  if (!getToken()) return;
+  const sessionCurrent = appRequestGuard();
+  const seq = ++appLogRequest;
+  const current = () => seq === appLogRequest && sessionCurrent();
   const box = document.getElementById('app-logs-box');
   const title = document.getElementById('app-logs-title');
   const viewer = document.getElementById('app-logs-viewer');
@@ -8748,17 +8779,21 @@ async function viewAppLogs(name, nodeId) {
   try {
     const r = await apiFetch('/api/apps/logs?name=' + encodeURIComponent(name) + '&node_id=' + encodeURIComponent(nodeId) + '&tail=' + encodeURIComponent(tail), { timeoutMs: 12000 });
     const d = await readJsonSafe(r);
+    if (!current()) return;
     if (!r.ok || !d || !d.ok) {
       viewer.textContent = 'Error loading logs: ' + ((d && d.error) || ('HTTP ' + r.status));
       return;
     }
     viewer.textContent = d.logs || '(no log output yet)';
   } catch (e) {
+    if (!current()) return;
     viewer.textContent = 'Error loading logs: ' + (e && e.message ? e.message : String(e));
   }
 }
 
 async function viewAppCredentials(name) {
+  if (!getToken()) return;
+  appLogRequest++;
   const box = document.getElementById('app-logs-box');
   const title = document.getElementById('app-logs-title');
   const viewer = document.getElementById('app-logs-viewer');
@@ -8774,6 +8809,7 @@ async function viewAppCredentials(name) {
 }
 
 function closeAppLogs() {
+  appLogRequest++;
   const title = document.getElementById('app-logs-title');
   const viewer = document.getElementById('app-logs-viewer');
   if (title) title.textContent = 'Pick an app above';
@@ -10342,14 +10378,17 @@ function openSearch() {
   _searchSel = 0;
   renderSearchResults();
   input.focus();
+  const current = appRequestGuard();
   if (getToken() && !(appCatalogCache || []).length) {
     apiFetch('/api/apps/catalog', { timeoutMs: 12000 }).then(r => readJsonSafe(r)).then(d => {
+      if (!current()) return;
       const list = d && (Array.isArray(d.profiles) ? d.profiles : (Array.isArray(d.apps) ? d.apps : null));
       if (list && !(appCatalogCache || []).length) { appCatalogCache = list; if (!modal.hidden) renderSearchResults(); }
     }).catch(() => {});
   }
   if (getToken() && !(deployedServicesCache || []).length) {
     apiFetch('/api/apps/deployed', { timeoutMs: 12000 }).then(r => readJsonSafe(r)).then(d => {
+      if (!current()) return;
       if (d && Array.isArray(d.services)) { deployedServicesCache = d.services; if (!modal.hidden) renderSearchResults(); }
     }).catch(() => {});
   }
@@ -10376,7 +10415,9 @@ function closeSearch(restoreFocus) {
 // ---- Phone page ----
 let _phonePageId = '';
 let _phoneReturnFocus = null;
-let _phoneAppsLoaded = false;
+let _phoneApps = null;
+let _phoneAppsError = false;
+let _phoneAppsRequest = 0;
 let _phoneBusy = false;  // a change is being saved: don't rebuild the page under the user's hands
 
 function openPhonePage(nodeId) {
@@ -10385,22 +10426,48 @@ function openPhonePage(nodeId) {
   _phonePageId = String(nodeId || '');
   _phoneReturnFocus = document.activeElement;
   modal.hidden = false;
-  renderPhonePage();
+  loadPhoneApps();
   modal.querySelector('button')?.focus();
-  if (getToken()) {
-    apiFetch('/api/apps/deployed', { timeoutMs: 12000 }).then(r => readJsonSafe(r)).then(d => {
-      if (d && Array.isArray(d.services)) deployedServicesCache = d.services;
-      _phoneAppsLoaded = true;
-      if (!modal.hidden) renderPhonePage();
-    }).catch(() => { _phoneAppsLoaded = true; if (!modal.hidden) renderPhonePage(); });
+}
+
+async function loadPhoneApps() {
+  // Keep the search and logs inventory fleet-wide. A late reply may even be for
+  // a previous visit to the same phone, so the node id alone is insufficient.
+  const seq = ++_phoneAppsRequest;
+  const nodeId = _phonePageId;
+  const token = getToken();
+  const current = () => seq === _phoneAppsRequest && token === getToken() && nodeId === _phonePageId;
+  _phoneApps = null;
+  _phoneAppsError = false;
+  if (!_phoneBusy) renderPhonePage();
+  if (!token || !nodeId) return;
+  try {
+    const r = await apiFetch('/api/apps/deployed?node_id=' + encodeURIComponent(nodeId), { timeoutMs: 12000 });
+    const d = await readJsonSafe(r);
+    if (!current()) return;
+    if (r.status === 401 || r.status === 429) handleAuthFailure(r.status, d && d.retry_after_sec);
+    if (!current()) return;
+    if (r.ok && d && Array.isArray(d.services)) {
+      _phoneApps = d.services.filter(sv => sv && String(sv.node_id) === nodeId);
+    } else {
+      _phoneAppsError = true;
+    }
+  } catch (_e) {
+    if (!current()) return;
+    _phoneAppsError = true;
   }
+  if (!_phoneBusy) renderPhonePage();
 }
 
 function closePhonePage() {
   const modal = document.getElementById('phone-modal');
   if (modal) modal.hidden = true;
+  _phoneAppsRequest++;
+  _phoneApps = null;
+  document.getElementById('phone-body')?.replaceChildren();
   _phonePageId = '';
   if (_phoneReturnFocus && _phoneReturnFocus.focus) _phoneReturnFocus.focus();
+  _phoneReturnFocus = null;
 }
 
 function _phoneStat(label, value, sub, tone) {
@@ -10570,12 +10637,18 @@ function renderPhonePage() {
 
   if (n.role !== 'master' || n.no_battery || (n.health || {}).has_battery !== false) body.appendChild(_phonePowerSection(n));
 
-  const apps = (deployedServicesCache || []).filter(sv => String(sv.node_id) === String(n.id));
   body.appendChild(_usbhEl('h3', '', 'Apps on this phone'));
-  if (!apps.length) {
-    body.appendChild(_usbhEl('p', 'hint', (_phoneAppsLoaded || (deployedServicesCache || []).length) ? 'None.' : 'Loading…'));
+  if (!getToken()) {
+    body.appendChild(_usbhEl('p', 'hint', 'Unlock the dashboard to see apps on this phone.'));
+  } else if (_phoneAppsError) {
+    body.appendChild(_usbhEl('p', 'hint', 'Could not load apps for this phone.'));
+    const retry = _usbhEl('button', 'small', 'Retry');
+    retry.onclick = loadPhoneApps;
+    body.appendChild(retry);
+  } else if (!_phoneApps || !_phoneApps.length) {
+    body.appendChild(_usbhEl('p', 'hint', _phoneApps ? 'No apps on this phone.' : 'Loading…'));
   } else {
-    apps.forEach(sv => {
+    _phoneApps.forEach(sv => {
       const row = _usbhEl('div', 'row');
       row.style.cssText = 'justify-content:space-between; gap:8px; flex-wrap:wrap; margin:4px 0; padding:6px 8px; border:1px solid var(--border); border-radius:8px;';
       const left = _usbhEl('div');
@@ -12238,7 +12311,26 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK, build_app_info(profile, get_profile=catalog.get_profile, placement=placement)
                 )
             elif path == "/api/apps/deployed":
-                self._send_json(HTTPStatus.OK, {"services": self.server.controller.apps.list_deployed()})
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                apps = self.server.controller.apps
+                if "node_id" not in qs:
+                    services = apps.list_deployed()
+                else:
+                    try:
+                        raw_node, = qs["node_id"]
+                        node_id = validate_node_id(raw_node)
+                    except ValueError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected one valid node_id"})
+                        return
+                    try:
+                        services = apps.list_deployed(node_ids=[node_id], require_complete=True)
+                    except KeyError:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown node"})
+                        return
+                    except OSError:
+                        self._send_json(HTTPStatus.BAD_GATEWAY, {"error": "Service inventory unavailable"})
+                        return
+                self._send_json(HTTPStatus.OK, {"services": services})
             elif path == "/api/apps/logs":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 raw_name = (qs.get("name") or [""])[0].strip()

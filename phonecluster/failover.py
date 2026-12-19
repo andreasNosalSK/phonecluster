@@ -248,6 +248,10 @@ class FailoverStateStore:
 # Manager
 # ---------------------------------------------------------------------------
 
+class _StaleAutoRestore(Exception):
+    """The queued decision is obsolete. Do not offer a restore for its old source."""
+
+
 class FailoverManager:
     """Watches worker health and moves, restores or fences apps. See module docstring."""
 
@@ -593,7 +597,10 @@ class FailoverManager:
         if not self._still_down(from_node):
             return {"ok": False, "skipped": True}
         try:
-            res = self.restore(app, to_node=None, confirmed=True, reason="auto restore", require_offline_poll=False)
+            res = self.restore(app, to_node=None, confirmed=True, reason="auto restore", _auto_from=from_node)
+        except _StaleAutoRestore as exc:
+            self._event("skipped", f"Skipped automatic restore of '{app}': {exc}", app=app, node_id=from_node)
+            return {"ok": False, "skipped": True}
         except (ValueError, KeyError, RuntimeError, OSError) as exc:
             res = {"ok": False, "error": str(exc)}
         if not res.get("ok"):
@@ -678,10 +685,13 @@ class FailoverManager:
                         app=app, node_id=from_node, to_node=to_node)
         return moved
 
-    def _plan(self, app: str, to_node: str | None, snapshot_id: str, require_offline_poll: bool) -> dict[str, Any]:
+    def _plan(self, app: str, to_node: str | None, snapshot_id: str, require_offline_poll: bool,
+              *, auto_from: str | None = None) -> dict[str, Any]:
         from .apps import select_node_for_app
 
         rec = self.controller.apps.load_apps_state(config_path=self.config_path()).get(app)
+        if auto_from and (rec or {}).get("node_id") != auto_from:
+            raise _StaleAutoRestore("the recorded source changed")
         if not rec or not rec.get("node_id"):
             raise KeyError(f"'{app}' is not deployed (no record in apps_state.json)")
         src = str(rec["node_id"])
@@ -691,6 +701,8 @@ class FailoverManager:
             raise ValueError(f"'{app}' has an unfinished move. Check `pc apps ps` first")
         snaps = self.controller.poll_health()
         src_snap = next((s for s in snaps if s.node.id == src), None)
+        if auto_from and (src_snap is None or src_snap.online):
+            raise _StaleAutoRestore(f"{src} is no longer confirmed offline")
         if require_offline_poll and src_snap is not None and src_snap.online:
             raise ValueError(f"{src} is online. Use `pc apps move {app} --to <node>` to move a running app")
         stateful = self._is_stateful(app)
@@ -711,6 +723,18 @@ class FailoverManager:
                 raise ValueError(f"No verified backup of '{app}' exists, so it cannot be restored elsewhere. "
                                  f"It will come back when {src} returns")
             tier = int(arc["tier"]) if isinstance(arc.get("tier"), int) and not isinstance(arc.get("tier"), bool) else None
+        if auto_from:
+            # Recheck the decision under the app lock after the potentially slow poll.
+            current = self.controller.apps.load_apps_state(config_path=self.config_path()).get(app)
+            pol = self.policy()
+            if current != rec or not self._still_down(src) or self._intentionally_off(src):
+                raise _StaleAutoRestore("the app or source status changed")
+            if not pol.enabled or pol.mode_for(app, stateful=stateful) != "auto_restore":
+                raise _StaleAutoRestore("automatic restore is no longer enabled for this app")
+            if arc is not None:
+                age = float(self._now()) - float(arc.get("created_at") or 0)
+                if not 0 <= age <= pol.auto_restore_max_age_hours * 3600:
+                    raise ValueError(f"backup age outside automatic restore limit ({pol.auto_restore_max_age_hours:g} h)")
         with self.controller.config_lock:
             snap, _adapter, placement = select_node_for_app(
                 profile, snaps, self.controller.config, target_node=to_node, target_tier=tier, exclude_nodes={src},
@@ -733,6 +757,7 @@ class FailoverManager:
         snapshot_id: str = "",
         reason: str = "manual restore",
         require_offline_poll: bool = True,
+        _auto_from: str | None = None,
     ) -> dict[str, Any]:
         """Bring `app` back on another phone. Stateful apps get the newest verified backup first.
 
@@ -742,7 +767,7 @@ class FailoverManager:
         clean = validate_app_name(app)
         target = validate_node_id(to_node) if to_node else None
         with self._app_lock(clean):
-            plan = self._plan(clean, target, snapshot_id, require_offline_poll)
+            plan = self._plan(clean, target, snapshot_id, require_offline_poll, auto_from=_auto_from)
             src, dest, arc, rec = plan["from_node"], plan["dest"], plan["backup"], plan["rec"]
             if arc is not None and not confirmed:
                 raise PermissionError(
