@@ -301,6 +301,15 @@ def _archive_intact(arc: dict[str, Any]) -> bool:
         return False
 
 
+def usable_verified_archive(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """The archive a restore may use: the last verified one, if its ID is still usable."""
+    good = entry.get("last_verified_ok_snapshot_id")
+    if not _usable_id(entry, good):
+        return None
+    archives = [a for a in entry.get("archives") or [] if a.get("snapshot_id") == good]
+    return dict(archives[-1]) if archives else None
+
+
 def _usable_id(entry: dict[str, Any], snapshot_id: str | None) -> bool:
     """Older status files can retain a failed ID or reuse an ID within a second."""
     if not snapshot_id:
@@ -652,12 +661,9 @@ class AppBackupManager:
 
     def latest_archive(self, app: str, *, verified_only: bool = False) -> dict[str, Any] | None:
         entry = self.store().load()["apps"].get(app) or {}
-        archives = list(entry.get("archives") or [])
         if verified_only:
-            good = entry.get("last_verified_ok_snapshot_id")
-            if not _usable_id(entry, good):
-                return None
-            archives = [a for a in archives if a.get("snapshot_id") == good]
+            return usable_verified_archive(entry)
+        archives = list(entry.get("archives") or [])
         return dict(archives[-1]) if archives else None
 
     def _key_bytes(self) -> bytes | None:

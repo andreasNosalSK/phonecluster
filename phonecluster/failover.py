@@ -7,7 +7,8 @@ the apps that phone was running:
   on another suitable phone with the normal placement rules.
 - **Stateful apps** are NOT moved by default. The Master raises an alert and offers
   `pc failover restore <app> --to <node>`, which restores the newest verified backup on another
-  phone. Apps marked `"auto_restore"` do that automatically when a fresh verified backup exists.
+  phone. Apps marked `"auto_restore"` do that automatically when a fresh verified backup exists and the
+  operator set `"fencing": "operator"` (an unreachable copy can't keep writing).
 - **Pinned apps** (`"pinned"`) are never moved.
 
 When the dead phone comes back, the old copy of every app that moved away is stopped and
@@ -23,9 +24,12 @@ keep running. Everything is recorded in `config/failover_state.json` and sent as
   "max_down_fraction": 0.5,     // hold off when more than half the workers drop at once
   "auto_restore_max_age_hours": 48,
   "return_action": "remove",    // old copy on a returning phone: "remove" (keeps data) | "stop"
-  "apps": {"homeassistant": {"mode": "auto_restore"}, "zigbee2mqtt": {"mode": "pinned"}}
+  "apps": {"homeassistant": {"mode": "auto_restore", "fencing": "operator"}, "zigbee2mqtt": {"mode": "pinned"}}
 }
 ```
+
+Queued moves are rechecked right before their first side effect (deployment record, fresh poll, policy, fencing
+and the down fraction); a move held by a wider outage is retried once fewer phones are offline.
 
 Hysteresis: a phone must be unreachable for `grace_sec` AND `min_failed_polls` polls in a row
 (a reboot or a Wi-Fi blip clears the counter), and a Master restart starts the timers again. If
@@ -36,6 +40,8 @@ All timing uses an injectable clock; tests never sleep. Python 3.9+ standard lib
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import queue
 import threading
@@ -51,12 +57,24 @@ LOG = logging.getLogger(__name__)
 
 VALID_MODES = frozenset({"auto", "manual", "auto_restore", "pinned"})
 VALID_RETURN_ACTIONS = frozenset({"remove", "stop"})
+VALID_FENCING = frozenset({"operator", "none"})
 STATE_FILENAME = "failover_state.json"
 MAX_EVENTS = 200
 FENCE_RETRY_SEC = 60.0
 
 # Node watch states
 ONLINE, SUSPECT, DOWN, RECOVERING = "online", "suspect", "down", "recovering"
+
+
+def record_generation(rec: dict[str, Any] | None) -> str:
+    """Fingerprint an app's deployment record. A redeploy, move or settings change gives a new value."""
+    raw = json.dumps(rec or {}, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def too_many_down(total: int, down: int, max_fraction: float) -> bool:
+    """True when so many workers vanished together that the Master's own network is the likely fault."""
+    return total >= 2 and down > max(1, int(total * max_fraction))
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +124,13 @@ class FailoverPolicy:
             mode = str(over.get("mode", "")).strip().lower()
             if mode and mode not in VALID_MODES:
                 raise ValueError(f"failover.apps.{clean}.mode must be one of {', '.join(sorted(VALID_MODES))} (got {mode!r})")
-            apps[clean] = {**over, "mode": mode} if mode else dict(over)
+            fencing = str(over.get("fencing", "") or "").strip().lower()
+            if fencing and fencing not in VALID_FENCING:
+                raise ValueError(f"failover.apps.{clean}.fencing must be 'operator' or 'none' (got {fencing!r})")
+            entry = {**over, "mode": mode} if mode else dict(over)
+            if fencing:
+                entry["fencing"] = fencing
+            apps[clean] = entry
         return cls(
             enabled=bool(data.get("enabled", False)),
             grace_sec=_num(data, "grace_sec", 300, 30, 7 * 86400),
@@ -123,6 +147,10 @@ class FailoverPolicy:
         if mode:
             return mode
         return "manual" if stateful else "auto"
+
+    def fenced_by_operator(self, app: str) -> bool:
+        """The operator guarantees an unreachable copy of this app cannot keep writing (see SETUP_GUIDE)."""
+        return str(self.apps.get(app, {}).get("fencing") or "") == "operator"
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +280,15 @@ class _StaleAutoRestore(Exception):
     """The queued decision is obsolete. Do not offer a restore for its old source."""
 
 
+class _HeldForOutage(_StaleAutoRestore):
+    """Too many workers are offline right now. Keep the move and retry once fewer are."""
+
+
+NO_FENCING_REASON = ("nothing guarantees that the copy left on the offline phone has stopped writing. "
+                     "Add \"fencing\": \"operator\" to this app's failover settings once that is ensured, "
+                     "or restore it by hand")
+
+
 class FailoverManager:
     """Watches worker health and moves, restores or fences apps. See module docstring."""
 
@@ -280,6 +317,8 @@ class FailoverManager:
         self._fence_next: dict[str, float] = {}
         self._last_snapshots: list[Any] | None = None
         self._store: FailoverStateStore | None = None
+        # Queued moves held at run time because too many phones were offline: (app, from_node) -> job.
+        self._held_moves: dict[tuple[str, str], dict[str, Any]] = {}
 
     # -- plumbing ---------------------------------------------------------
 
@@ -412,8 +451,10 @@ class FailoverManager:
             return self._drain(planned)
         down = [n for n in workers if self.tracker.nodes.get(n, NodeWatch()).state in (DOWN, SUSPECT)]
         unhandled = [n for n in sorted(workers) if (w := self.tracker.nodes.get(n)) and w.state == DOWN and not w.handled]
-        if unhandled:
-            if len(workers) >= 2 and len(down) > max(1, int(len(workers) * pol.max_down_fraction)):
+        with self._queued_lock:
+            held = dict(self._held_moves)
+        if unhandled or held:
+            if too_many_down(len(workers), len(down), pol.max_down_fraction):
                 if not self._held_alerted:
                     self._held_alerted = True
                     msg = (f"{len(down)} of {len(workers)} worker phones are offline at once. That usually means the "
@@ -424,6 +465,12 @@ class FailoverManager:
             self._held_alerted = False
             for nid in unhandled:
                 planned += self._on_down(nid, pol, now)
+            for (app, nid), job in sorted(held.items()):
+                if self._still_down(nid):
+                    planned += self._enqueue(job["action"], app,
+                                             {"app": app, "from_node": nid, "generation": job["generation"]})
+                else:
+                    self._release_move(app, nid)  # the phone is back; its app returns with it
         return self._drain(planned)
 
     def _enqueue(self, action: str, key: str, payload: dict[str, Any]) -> list[tuple[str, str]]:
@@ -453,9 +500,9 @@ class FailoverManager:
                 return
             try:
                 if action == "redeploy":
-                    self._auto_redeploy(payload["app"], payload["from_node"])
+                    self._auto_redeploy(payload["app"], payload["from_node"], generation=payload.get("generation"))
                 elif action == "restore":
-                    self._auto_restore(payload["app"], payload["from_node"])
+                    self._auto_restore(payload["app"], payload["from_node"], generation=payload.get("generation"))
                 elif action == "fence":
                     self.fence_node(payload["node_id"])
             except Exception:
@@ -479,22 +526,28 @@ class FailoverManager:
             if rec.get("pending_move"):
                 self._event("skipped", f"'{app}' has a move in progress; left alone", app=app, node_id=nid)
                 continue
-            mode = pol.mode_for(app, stateful=self._is_stateful(app))
+            stateful = self._is_stateful(app)
+            mode = pol.mode_for(app, stateful=stateful)
             if mode == "pinned":
                 msg = f"'{app}' is pinned to {nid} and stays down until that phone returns"
                 self._event("pinned", msg, app=app, node_id=nid)
                 self._alert(f"failover:{app}:pinned", f"'{app}' is down (pinned)", msg, severity="critical", node_id=nid)
                 continue
+            job = {"app": app, "from_node": nid, "generation": record_generation(rec)}
             if mode == "auto":
-                planned += self._enqueue("redeploy", app, {"app": app, "from_node": nid})
+                planned += self._enqueue("redeploy", app, job)
                 continue
             arc = self.backups.latest_archive(app, verified_only=True) if self.backups is not None else None
             age_h = (now - float(arc.get("created_at") or 0)) / 3600 if arc else None
-            if mode == "auto_restore" and arc and age_h is not None and age_h <= pol.auto_restore_max_age_hours:
-                planned += self._enqueue("restore", app, {"app": app, "from_node": nid})
+            unfenced = mode == "auto_restore" and stateful and not pol.fenced_by_operator(app)
+            if (mode == "auto_restore" and not unfenced and arc and age_h is not None
+                    and age_h <= pol.auto_restore_max_age_hours):
+                planned += self._enqueue("restore", app, job)
                 continue
             reason = ""
-            if mode == "auto_restore":
+            if unfenced:
+                reason = NO_FENCING_REASON
+            elif mode == "auto_restore":
                 reason = ("no verified backup exists" if not arc else
                           f"the newest verified backup is {age_h:.0f} h old (limit {pol.auto_restore_max_age_hours:g} h)")
             self._offer_restore(app, nid, arc, now, reason=reason)
@@ -569,14 +622,71 @@ class FailoverManager:
         w = self.tracker.nodes.get(node_id)
         return w is not None and w.state == DOWN
 
-    def _auto_redeploy(self, app: str, from_node: str) -> dict[str, Any]:
+    def _outage_hold(self, pol: FailoverPolicy, snaps: list[Any]) -> str:
+        """Resample the down fraction from the tracker and a fresh poll. Returns why to hold, or ''."""
+        workers = set(self._worker_ids())
+        states = dict(self.tracker.nodes)
+        down = {n for n in workers if states.get(n, NodeWatch()).state in (DOWN, SUSPECT)}
+        down.update(s.node.id for s in snaps if s.node.id in workers and not s.online)
+        if too_many_down(len(workers), len(down), pol.max_down_fraction):
+            return f"{len(down)} of {len(workers)} worker phones are offline at once"
+        return ""
+
+    def _recheck_queued(self, app: str, rec: dict[str, Any], src: str, generation: str | None, *,
+                        want_mode: str, stateful: bool, snaps: list[Any] | None = None) -> FailoverPolicy:
+        """Re-validate a queued automatic move under the app lock, right before its first side effect."""
+        if generation is not None and record_generation(rec) != generation:
+            raise _StaleAutoRestore("the app was redeployed or its settings changed after the move was queued")
+        if snaps is None:
+            snaps = self.controller.poll_health()
+        src_snap = next((s for s in snaps if s.node.id == src), None)
+        if src_snap is None or src_snap.online or not self._still_down(src):
+            raise _StaleAutoRestore(f"{src} came back before the move ran")
+        if self._intentionally_off(src):
+            raise _StaleAutoRestore(f"{src} was switched off on purpose by the charge loop")
+        try:
+            pol = self.policy()
+        except ValueError as exc:
+            raise _StaleAutoRestore(f"the failover settings are invalid ({exc})") from exc
+        if not pol.enabled or pol.mode_for(app, stateful=stateful) != want_mode:
+            raise _StaleAutoRestore("automatic failover is no longer enabled for this app")
+        if want_mode == "auto_restore" and stateful and not pol.fenced_by_operator(app):
+            raise _StaleAutoRestore(NO_FENCING_REASON)
+        held = self._outage_hold(pol, snaps)
+        if held:
+            raise _HeldForOutage(held)
+        return pol
+
+    def _hold_move(self, action: str, app: str, from_node: str, generation: str | None, why: str) -> dict[str, Any]:
+        with self._queued_lock:
+            first = (app, from_node) not in self._held_moves
+            self._held_moves[(app, from_node)] = {"action": action, "generation": generation}
+        if first:
+            what = "restore" if action == "restore" else "move"
+            self._event("held", f"Held the queued {what} of '{app}' off {from_node}: {why}. "
+                                "It runs once fewer phones are offline", app=app, node_id=from_node)
+        return {"ok": False, "skipped": True, "held": True}
+
+    def _release_move(self, app: str, from_node: str) -> None:
+        with self._queued_lock:
+            self._held_moves.pop((app, from_node), None)
+
+    def _auto_redeploy(self, app: str, from_node: str, *, generation: str | None = None) -> dict[str, Any]:
         with self._app_lock(app):
             rec = self.controller.apps.load_apps_state(config_path=self.config_path()).get(app) or {}
             if rec.get("node_id") != from_node:
+                self._release_move(app, from_node)
                 return {"ok": False, "skipped": True}
-            if not self._still_down(from_node):
-                self._event("skipped", f"{from_node} came back before '{app}' was moved; left in place", app=app, node_id=from_node)
+            try:
+                self._recheck_queued(app, rec, from_node, generation, want_mode="auto", stateful=self._is_stateful(app))
+            except _HeldForOutage as exc:
+                return self._hold_move("redeploy", app, from_node, generation, str(exc))
+            except _StaleAutoRestore as exc:
+                self._release_move(app, from_node)
+                self._event("skipped", f"Did not move '{app}' off {from_node}: {exc}; left in place",
+                            app=app, node_id=from_node)
                 return {"ok": False, "skipped": True}
+            self._release_move(app, from_node)
             res = self._deploy_elsewhere(app, rec, from_node, target_node=None, target_tier=None, reason="auto failover")
         if res.get("ok"):
             msg = (f"'{app}' was moved from {from_node} (offline) to {res['node_id']}. "
@@ -593,16 +703,22 @@ class FailoverManager:
                                       "suggested_node": "", "note": str(res.get("error") or "")[:300], "stateless": True}
         return res
 
-    def _auto_restore(self, app: str, from_node: str) -> dict[str, Any]:
+    def _auto_restore(self, app: str, from_node: str, *, generation: str | None = None) -> dict[str, Any]:
         if not self._still_down(from_node):
+            self._release_move(app, from_node)
             return {"ok": False, "skipped": True}
         try:
-            res = self.restore(app, to_node=None, confirmed=True, reason="auto restore", _auto_from=from_node)
+            res = self.restore(app, to_node=None, confirmed=True, reason="auto restore", _auto_from=from_node,
+                               _generation=generation)
+        except _HeldForOutage as exc:
+            return self._hold_move("restore", app, from_node, generation, str(exc))
         except _StaleAutoRestore as exc:
+            self._release_move(app, from_node)
             self._event("skipped", f"Skipped automatic restore of '{app}': {exc}", app=app, node_id=from_node)
             return {"ok": False, "skipped": True}
         except (ValueError, KeyError, RuntimeError, OSError) as exc:
             res = {"ok": False, "error": str(exc)}
+        self._release_move(app, from_node)
         if not res.get("ok"):
             arc = self.backups.latest_archive(app, verified_only=True) if self.backups is not None else None
             self._offer_restore(app, from_node, arc, float(self._now()), reason=f"automatic restore failed: {res.get('error')}")
@@ -686,7 +802,7 @@ class FailoverManager:
         return moved
 
     def _plan(self, app: str, to_node: str | None, snapshot_id: str, require_offline_poll: bool,
-              *, auto_from: str | None = None) -> dict[str, Any]:
+              *, auto_from: str | None = None, generation: str | None = None) -> dict[str, Any]:
         from .apps import select_node_for_app
 
         rec = self.controller.apps.load_apps_state(config_path=self.config_path()).get(app)
@@ -726,11 +842,10 @@ class FailoverManager:
         if auto_from:
             # Recheck the decision under the app lock after the potentially slow poll.
             current = self.controller.apps.load_apps_state(config_path=self.config_path()).get(app)
-            pol = self.policy()
-            if current != rec or not self._still_down(src) or self._intentionally_off(src):
-                raise _StaleAutoRestore("the app or source status changed")
-            if not pol.enabled or pol.mode_for(app, stateful=stateful) != "auto_restore":
-                raise _StaleAutoRestore("automatic restore is no longer enabled for this app")
+            if current != rec:
+                raise _StaleAutoRestore("the app changed while the restore was being planned")
+            pol = self._recheck_queued(app, rec, src, generation, want_mode="auto_restore", stateful=stateful,
+                                       snaps=snaps)
             if arc is not None:
                 age = float(self._now()) - float(arc.get("created_at") or 0)
                 if not 0 <= age <= pol.auto_restore_max_age_hours * 3600:
@@ -758,6 +873,7 @@ class FailoverManager:
         reason: str = "manual restore",
         require_offline_poll: bool = True,
         _auto_from: str | None = None,
+        _generation: str | None = None,
     ) -> dict[str, Any]:
         """Bring `app` back on another phone. Stateful apps get the newest verified backup first.
 
@@ -767,7 +883,8 @@ class FailoverManager:
         clean = validate_app_name(app)
         target = validate_node_id(to_node) if to_node else None
         with self._app_lock(clean):
-            plan = self._plan(clean, target, snapshot_id, require_offline_poll, auto_from=_auto_from)
+            plan = self._plan(clean, target, snapshot_id, require_offline_poll, auto_from=_auto_from,
+                              generation=_generation)
             src, dest, arc, rec = plan["from_node"], plan["dest"], plan["backup"], plan["rec"]
             if arc is not None and not confirmed:
                 raise PermissionError(
@@ -864,6 +981,38 @@ class FailoverManager:
 
     # -- status -----------------------------------------------------------
 
+    def held_moves(self) -> list[dict[str, Any]]:
+        with self._queued_lock:
+            return [{"app": a, "from_node": n, "action": j["action"]} for (a, n), j in sorted(self._held_moves.items())]
+
+    def recovery_outlook(self, app: str, usable: dict[str, Any] | None, *, pol: FailoverPolicy,
+                         now: float) -> dict[str, Any]:
+        """What automatic failover would do for `app` if its phone failed now. Mirrors `_on_down`."""
+        stateful = self._is_stateful(app)
+        mode = pol.mode_for(app, stateful=stateful)
+        out: dict[str, Any] = {"mode": mode, "keeps_data": stateful, "automatic": "blocked", "why": ""}
+        if not pol.enabled:
+            out.update(automatic="off", why="Automatic failover is off")
+        elif mode == "pinned":
+            out["why"] = "Pinned: it stays down until this phone returns"
+        elif mode == "auto":
+            out.update(automatic="ready", why="Keeps no data, so it moves to another phone automatically")
+        elif mode == "manual":
+            out["why"] = ("Keeps data, so it is not moved automatically. The alert gives the restore command"
+                          if usable else "Keeps data and has no verified backup, so it stays down until this phone returns")
+        else:
+            age_h = (now - float(usable.get("created_at") or 0)) / 3600 if usable else 0.0
+            if stateful and not pol.fenced_by_operator(app):
+                out["why"] = 'Automatic restore needs "fencing": "operator" in this app\'s failover settings'
+            elif not usable:
+                out["why"] = "No verified backup yet"
+            elif age_h > pol.auto_restore_max_age_hours:
+                out["why"] = (f"The newest verified backup is {age_h:.0f} h old "
+                              f"(limit {pol.auto_restore_max_age_hours:g} h)")
+            else:
+                out.update(automatic="ready", why="Restores automatically on another phone from the newest verified backup")
+        return out
+
     def status(self, *, event_limit: int = 20) -> dict[str, Any]:
         now = float(self._now())
         try:
@@ -874,7 +1023,9 @@ class FailoverManager:
         st = self.store().load()
         nodes = {nid: self.tracker.describe(nid, now, pol) for nid in self._worker_ids()}
         apps_state = self.controller.apps.load_apps_state(config_path=self.config_path())
-        modes = {app: pol.mode_for(app, stateful=self._is_stateful(app)) for app in sorted(apps_state)}
+        stateful = {app: self._is_stateful(app) for app in sorted(apps_state)}
+        modes = {app: pol.mode_for(app, stateful=stateful[app]) for app in sorted(apps_state)}
+        held = self.held_moves()
         return {
             "enabled": pol.enabled,
             "policy_error": err,
@@ -885,6 +1036,10 @@ class FailoverManager:
             "return_action": pol.return_action,
             "nodes": nodes,
             "app_modes": modes,
+            "operator_fenced": sorted(a for a in apps_state if pol.fenced_by_operator(a)),
+            "needs_fencing": [a for a, m in modes.items()
+                              if m == "auto_restore" and stateful[a] and not pol.fenced_by_operator(a)],
+            "held_moves": held,
             "pending": list(st["pending"].values()),
             "stale_copies": [{"app": a, **c} for a, cs in sorted(st["stale_copies"].items()) for c in cs],
             "events": list(reversed(st["events"][-max(0, int(event_limit)):])),

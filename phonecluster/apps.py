@@ -919,6 +919,71 @@ def select_node_for_app(
     return best_snap, best_adapter, best_reason
 
 
+class _SharedCall:
+    __slots__ = ("done", "result", "error", "waiters")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.waiters = 0
+
+
+class SharedReads:
+    """Let concurrent callers share one in-flight read per key.
+
+    Nothing is kept once the read finishes: a later caller always reads again, and a failure is
+    passed to everyone who was waiting (never turned into an empty result). `invalidate()` makes
+    callers that arrive afterwards start a new read instead of joining an older one.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._calls: dict[tuple[Any, ...], _SharedCall] = {}
+        self._generation = 0
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._calls.clear()
+
+    def waiting(self) -> int:
+        """How many callers are waiting for someone else's read (for tests and diagnostics)."""
+        with self._lock:
+            return sum(c.waiters for c in self._calls.values())
+
+    def run(self, key: tuple[Any, ...], read: Any, *, wait_sec: float) -> Any:
+        with self._lock:
+            full = (self._generation, *key)
+            call = self._calls.get(full)
+            leader = call is None
+            if call is None:
+                call = self._calls[full] = _SharedCall()
+            else:
+                call.waiters += 1
+        if leader:
+            try:
+                call.result = read()
+            except BaseException as exc:
+                call.error = exc
+                raise
+            finally:
+                with self._lock:
+                    if self._calls.get(full) is call:
+                        del self._calls[full]
+                call.done.set()
+            return call.result
+        try:
+            if not call.done.wait(max(0.0, float(wait_sec))):
+                raise OSError("Timed out waiting for a shared read")
+        finally:
+            with self._lock:
+                call.waiters -= 1
+        if call.error is not None:
+            raise OSError(str(call.error) or "Shared read failed") from None
+        return call.result
+
+
 # ---------------------------------------------------------------------------
 # Master App Lifecycle Orchestrator
 # ---------------------------------------------------------------------------
@@ -936,6 +1001,12 @@ class AppManager:
         self.controller = controller
         self.catalog = catalog or AppCatalog()
         self.repo_root = (repo_root if repo_root is not None else Path(__file__).resolve().parent.parent).resolve()
+        # Concurrent views of one phone share a single in-flight /services read.
+        self.inventory_reads = SharedReads()
+
+    def invalidate_inventory(self) -> None:
+        """Called on deploy, action, move and config reload so new viewers never join an older read."""
+        self.inventory_reads.invalidate()
 
     @staticmethod
     def _apps_state_path(config_path: Path | str | None = None) -> Path:
@@ -987,13 +1058,17 @@ class AppManager:
     @contextmanager
     def _app_operation(self, name: str, config_path: Path | str | None) -> Iterator[None]:
         """Serialize competing CLI and dashboard changes for one app, including remote operations."""
-        if config_path is None:
-            yield
-            return
-        directory = self._apps_state_path(config_path).parent
-        directory.mkdir(parents=True, exist_ok=True)
-        with exclusive_file_lock(directory / f".move-{name}.lock"):
-            yield
+        self.invalidate_inventory()
+        try:
+            if config_path is None:
+                yield
+                return
+            directory = self._apps_state_path(config_path).parent
+            directory.mkdir(parents=True, exist_ok=True)
+            with exclusive_file_lock(directory / f".move-{name}.lock"):
+                yield
+        finally:
+            self.invalidate_inventory()
 
     def _record_app_state(
         self,
@@ -1096,8 +1171,9 @@ class AppManager:
     ) -> list[dict[str, Any]]:
         """List services best-effort. A phone view needs errors distinct from an empty list."""
         with self.controller.config_lock:
-            all_nodes = list(self.controller.config.nodes)
-            cfg_timeout = float(getattr(self.controller.config, "health_timeout_sec", 2.5) or 2.5)
+            cfg_obj = self.controller.config
+            all_nodes = list(cfg_obj.nodes)
+            cfg_timeout = float(getattr(cfg_obj, "health_timeout_sec", 2.5) or 2.5)
         if node_ids is not None:
             wanted = {str(n).strip() for n in node_ids if str(n).strip()}
             nodes = [n for n in all_nodes if n.id in wanted]
@@ -1110,12 +1186,28 @@ class AppManager:
 
         eff_timeout = float(timeout_sec) if timeout_sec is not None else min(2.0, max(0.5, cfg_timeout))
 
-        def _query(node: NodeConfig) -> list[dict[str, Any]]:
+        # A phone that missed its last health poll gets a short connect check first (MasterController only).
+        quick_check = getattr(type(self.controller), "quick_unreachable", None)
+
+        def _fetch(node: NodeConfig) -> list[Any]:
+            why = quick_check(self.controller, node) if quick_check is not None else ""
+            if isinstance(why, str) and why:
+                raise OSError("Service inventory unavailable")
             code, data = self._worker_request(node, "GET", "/services", timeout_sec=eff_timeout)
             services = data.get("services") if code == 200 and isinstance(data, dict) else None
             if not isinstance(services, list):
+                raise OSError("Service inventory unavailable")
+            return services
+
+        def _query(node: NodeConfig) -> list[dict[str, Any]]:
+            # Viewers of the same phone share one in-flight read (each was authorized on its own).
+            # The wait allows for one USB-to-Wi-Fi retry inside the worker request.
+            key = (id(cfg_obj), node.id, node.host, getattr(node, "port", None), eff_timeout)
+            try:
+                services = self.inventory_reads.run(key, lambda: _fetch(node), wait_sec=2 * eff_timeout + 1.0)
+            except OSError:
                 if require_complete:
-                    raise OSError("Service inventory unavailable")
+                    raise
                 return []
             if require_complete and any(not isinstance(s, dict) or not s.get("name") for s in services):
                 raise OSError("Invalid service inventory")

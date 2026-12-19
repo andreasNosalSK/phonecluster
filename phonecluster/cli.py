@@ -6660,10 +6660,12 @@ def _cmd_failover(args: argparse.Namespace) -> int:
             if rows:
                 print(_fmt_table(["NODE", "NOW"], rows))
             if st["app_modes"]:
+                unfenced = set(st.get("needs_fencing") or [])
                 print(_fmt_table(["APP", "IF ITS PHONE DIES"], [[a, {
                     "auto": "move automatically", "manual": "alert + offer restore from backup",
                     "auto_restore": "restore from verified backup automatically", "pinned": "stay down (pinned)",
-                }.get(m, m)] for a, m in st["app_modes"].items()]))
+                }.get(m, m) if a not in unfenced else 'alert + offer restore (auto restore needs "fencing": "operator")']
+                    for a, m in st["app_modes"].items()]))
             for p in st["pending"]:
                 when = describe_age(p.get("backup_created_at"), now) if p.get("backup_created_at") else ""
                 print(f"\nWAITING: '{p['app']}' is down with {p['from_node']} (since {describe_age(p.get('since'), now)}).")
@@ -8485,6 +8487,10 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     arg_list = list(sys.argv[1:] if argv is None else argv)
+    if arg_list == ["--version"]:
+        # Same output and exit code as argparse's version action, without building all ~200 subcommands.
+        print(f"phonecluster {__version__}")
+        raise SystemExit(0)
     wanted = _subcommand_from_argv(arg_list)
     parser = build_parser(only_subcommand=wanted)
     try:

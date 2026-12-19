@@ -7994,7 +7994,10 @@ function renderReliabilityPanel(data) {
           verTd.appendChild(ctPill);
         }
         tr.appendChild(verTd);
-        tr.appendChild(_usbhEl('td', '', _REL_MODE[modes[r.app]] || '-'));
+        const needsFence = Array.isArray(f.needs_fencing) && f.needs_fencing.includes(r.app);
+        const modeTd = _usbhEl('td', '', needsFence ? 'alert + restore offer' : (_REL_MODE[modes[r.app]] || '-'));
+        if (needsFence) modeTd.title = 'Automatic restore needs "fencing": "operator" in this app\'s failover settings';
+        tr.appendChild(modeTd);
         const act = _usbhEl('td');
         const job = jobs[r.app];
         if (job && job.state === 'running') {
@@ -10418,6 +10421,8 @@ let _phoneReturnFocus = null;
 let _phoneApps = null;
 let _phoneAppsError = false;
 let _phoneAppsRequest = 0;
+let _phoneDetails = null;  // Master-side recovery and connection details (no worker is asked)
+let _phoneDetailsError = false;
 let _phoneBusy = false;  // a change is being saved: don't rebuild the page under the user's hands
 
 function openPhonePage(nodeId) {
@@ -10439,8 +10444,25 @@ async function loadPhoneApps() {
   const current = () => seq === _phoneAppsRequest && token === getToken() && nodeId === _phonePageId;
   _phoneApps = null;
   _phoneAppsError = false;
+  _phoneDetails = null;
+  _phoneDetailsError = false;
   if (!_phoneBusy) renderPhonePage();
   if (!token || !nodeId) return;
+  const details = (async () => {
+    try {
+      const r = await apiFetch('/api/phone/details?node_id=' + encodeURIComponent(nodeId), { timeoutMs: 12000 });
+      const d = await readJsonSafe(r);
+      if (!current()) return;
+      if (r.status === 401 || r.status === 429) handleAuthFailure(r.status, d && d.retry_after_sec);
+      if (!current()) return;
+      if (r.ok && d && d.node_id === nodeId) _phoneDetails = d;
+      else _phoneDetailsError = true;
+    } catch (_e) {
+      if (!current()) return;
+      _phoneDetailsError = true;
+    }
+    if (!_phoneBusy) renderPhonePage();
+  })();
   try {
     const r = await apiFetch('/api/apps/deployed?node_id=' + encodeURIComponent(nodeId), { timeoutMs: 12000 });
     const d = await readJsonSafe(r);
@@ -10457,6 +10479,7 @@ async function loadPhoneApps() {
     _phoneAppsError = true;
   }
   if (!_phoneBusy) renderPhonePage();
+  await details;
 }
 
 function closePhonePage() {
@@ -10464,6 +10487,8 @@ function closePhonePage() {
   if (modal) modal.hidden = true;
   _phoneAppsRequest++;
   _phoneApps = null;
+  _phoneDetails = null;
+  _phoneDetailsError = false;
   document.getElementById('phone-body')?.replaceChildren();
   _phonePageId = '';
   if (_phoneReturnFocus && _phoneReturnFocus.focus) _phoneReturnFocus.focus();
@@ -10656,6 +10681,8 @@ function renderPhonePage() {
       left.appendChild(document.createTextNode(' '));
       const st = String(sv.status || 'stopped');
       left.appendChild(_usbhPill(st === 'running' ? 'ok' : (st === 'failed' ? 'bad' : 'neutral'), st.replace(/_/g, ' ')));
+      const backupPill = _phoneBackupPill(_phoneRecoveryFor(sv.name));
+      if (backupPill) { left.appendChild(document.createTextNode(' ')); left.appendChild(backupPill); }
       row.appendChild(left);
       const acts = _usbhEl('div', 'row');
       acts.style.cssText = 'margin:0; gap:6px;';
@@ -10667,6 +10694,20 @@ function renderPhonePage() {
       row.appendChild(acts);
       body.appendChild(row);
     });
+  }
+
+  if (getToken()) {
+    if (_phoneDetails) {
+      body.appendChild(_phoneRecoverySection(_phoneDetails));
+      const conn = _phoneConnectionSection(_phoneDetails);
+      if (conn) body.appendChild(conn);
+    } else if (_phoneDetailsError) {
+      body.appendChild(_usbhEl('h3', '', 'If this phone fails'));
+      body.appendChild(_usbhEl('p', 'hint', 'Could not load backup and connection details.'));
+      const again = _usbhEl('button', 'small', 'Retry');
+      again.onclick = loadPhoneApps;
+      body.appendChild(again);
+    }
   }
 
   const actions = _usbhEl('div', 'row');
@@ -10682,6 +10723,136 @@ function renderPhonePage() {
   btn('Copy SSH', '', () => copyNodeSsh(n.id));
   btn('Tier / pool', 'ghost', () => { closePhonePage(); openNodeTierEditor(n.id); });
   body.appendChild(actions);
+}
+
+function _phoneRecoveryFor(app) {
+  const apps = (_phoneDetails && _phoneDetails.recovery && _phoneDetails.recovery.apps) || [];
+  return apps.find(a => a && a.app === app) || null;
+}
+
+function _phoneBackupPill(rec) {
+  if (!rec || !rec.backup) return null;
+  const b = rec.backup;
+  const now = Number(_phoneDetails && _phoneDetails.now) || Date.now() / 1000;
+  if (b.usable) return _usbhPill(b.note ? 'warn' : 'ok', 'backup ' + _relAge(b.usable.created_at, now));
+  if (!b.enabled) return rec.keeps_data ? _usbhPill('neutral', 'no backups') : null;
+  return _usbhPill(b.last_attempt_failed || b.last_verify_ok === false ? 'bad' : 'neutral',
+    b.last_attempt_failed || b.last_verify_ok === false ? 'backup failing' : 'backup pending');
+}
+
+function _phoneRecoverySection(d) {
+  const now = Number(d.now) || Date.now() / 1000;
+  const rec = d.recovery || {};
+  const wrap = _usbhEl('div', 'phone-recovery');
+  wrap.appendChild(_usbhEl('h3', '', 'If this phone fails'));
+  if (rec.policy_error) wrap.appendChild(_usbhEl('p', 'hint', 'Failover settings problem: ' + rec.policy_error));
+  const apps = Array.isArray(rec.apps) ? rec.apps : [];
+  if (!apps.length) {
+    wrap.appendChild(_usbhEl('p', 'hint', 'No managed apps are recorded on this phone.'));
+    return wrap;
+  }
+  apps.forEach(a => {
+    const box = _usbhEl('div', 'phone-recovery-app');
+    box.style.cssText = 'margin:4px 0; padding:6px 8px; border:1px solid var(--border); border-radius:8px;';
+    const head = _usbhEl('div', 'row');
+    head.style.cssText = 'gap:6px; flex-wrap:wrap; margin:0 0 2px 0;';
+    head.appendChild(_usbhEl('strong', '', String(a.app)));
+    const ready = a.automatic === 'ready';
+    head.appendChild(_usbhPill(ready ? 'ok' : (a.automatic === 'off' ? 'neutral' : 'warn'),
+      ready ? 'comes back automatically' : (a.automatic === 'off' ? 'failover off' : 'needs you')));
+    if (a.held) head.appendChild(_usbhPill('warn', 'move held: many phones offline'));
+    box.appendChild(head);
+    box.appendChild(_usbhEl('div', 'hint', String(a.why || '')));
+    const b = a.backup || {};
+    const lines = [];
+    if (b.usable) {
+      lines.push('Backup a restore would use: ' + _relAge(b.usable.created_at, now)
+        + (b.usable.from_this_phone ? '' : ' (taken on ' + b.usable.source_node + ')'));
+    } else if (b.enabled) {
+      lines.push('Backup a restore would use: none yet');
+    } else if (a.keeps_data) {
+      lines.push('Scheduled backups are off for this app');
+    }
+    if (b.enabled) lines.push('Last successful backup: ' + _relAge(b.last_success_at, now));
+    if (b.last_attempt_failed) lines.push('Last attempt failed ' + _relAge(b.last_attempt_at, now) + ': ' + b.last_error);
+    if (b.last_verify_at) {
+      lines.push('Last check: ' + _relAge(b.last_verify_at, now)
+        + (b.last_verify_ok === false ? ' (failed: ' + (b.last_verify_error || 'unknown error') + ')' : (b.last_verify_ok ? ' (passed)' : '')));
+    }
+    lines.forEach(t => box.appendChild(_usbhEl('div', 'hint', t)));
+    if (b.note) {
+      const note = _usbhEl('div', 'hint', b.note);
+      note.style.color = 'var(--warn)';
+      box.appendChild(note);
+    }
+    if (a.waiting) {
+      box.appendChild(_usbhEl('div', 'hint', 'Down and waiting since ' + _relAge(a.waiting.since, now)
+        + (a.waiting.note ? '. ' + a.waiting.note : '')));
+      if (a.waiting.command) {
+        const cmd = _usbhEl('code', 'mono', a.waiting.command);
+        cmd.style.cursor = 'pointer';
+        cmd.title = 'Click to copy';
+        cmd.onclick = () => copyText(a.waiting.command, 'Copied: ' + a.waiting.command);
+        box.appendChild(cmd);
+      }
+    }
+    wrap.appendChild(box);
+  });
+  return wrap;
+}
+
+function _phoneConnectionSection(d) {
+  const c = d.connection || {};
+  const timeline = Array.isArray(c.timeline) ? c.timeline : [];
+  if (!c.available || (!c.has_dual_plane && !timeline.length)) return null;
+  const now = Number(d.now) || Date.now() / 1000;
+  const P = { usb: 'USB', wifi: 'Wi-Fi' };
+  const wrap = _usbhEl('div', 'phone-connection');
+  wrap.appendChild(_usbhEl('h3', '', 'Connection'));
+  let text;
+  let tone = 'ok';
+  if (c.state === 'offline') { text = 'Unreachable on every link'; tone = 'bad'; }
+  else if (c.fallback) { text = 'Using ' + (P[c.control_plane] || c.control_plane) + ' only since ' + _relAge(c.fallback.since, now); tone = 'warn'; }
+  else if (c.has_dual_plane) text = 'Control over ' + (P[c.control_plane] || c.control_plane) + ', data over ' + (P[c.data_plane] || c.data_plane);
+  else text = 'One link: ' + (P[c.control_plane] || c.control_plane);
+  if (c.manual_override) text += ' (chosen by hand)';
+  const chips = _usbhEl('div', 'row');
+  chips.style.cssText = 'gap:6px; flex-wrap:wrap; margin:0 0 4px 0;';
+  chips.appendChild(_usbhPill(tone, text));
+  wrap.appendChild(chips);
+  if (c.fallback && c.fallback.cause) wrap.appendChild(_usbhEl('div', 'hint', 'Why: ' + c.fallback.cause));
+  const probe = name => {
+    const p = c[name];
+    if (!p || !p.configured) return '';
+    return P[name] + (p.status === 'down' ? ' down' : '') + ', last good ' + _relAge(p.last_ok_ts, now)
+      + (p.latency_ms != null && p.status !== 'down' ? ' (' + Math.round(p.latency_ms) + ' ms)' : '');
+  };
+  const probes = [probe('usb'), probe('wifi')].filter(Boolean);
+  if (probes.length) wrap.appendChild(_usbhEl('div', 'hint', 'Last good probe: ' + probes.join(' · ')));
+  if (c.last_recovery) {
+    const r = c.last_recovery;
+    wrap.appendChild(_usbhEl('div', 'hint', 'Last recovery: ' + _relAge(r.at, now)
+      + (r.after_sec != null ? ', after ' + fmtUptime(r.after_sec) + ' on the fallback' : '')
+      + (r.cause ? ' (' + r.cause + ')' : '')));
+  }
+  if (timeline.length) {
+    const list = _usbhEl('ul', 'phone-timeline');
+    list.style.cssText = 'margin:6px 0 0 0; padding-left:18px;';
+    timeline.forEach(e => {
+      const li = _usbhEl('li', 'hint');
+      const when = e.ts ? new Date(e.ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+      li.appendChild(_usbhEl('span', 'mono', when + ' '));
+      const label = _usbhEl('span', '', String(e.text || ''));
+      if (e.tone === 'bad') label.style.color = 'var(--bad)';
+      else if (e.tone === 'warn') label.style.color = 'var(--warn)';
+      else if (e.tone === 'ok') label.style.color = 'var(--ok)';
+      li.appendChild(label);
+      if (e.detail) li.title = String(e.detail);
+      list.appendChild(li);
+    });
+    wrap.appendChild(list);
+  }
+  return wrap;
 }
 
 function openNotifyCard() {
@@ -11928,6 +12099,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/catalog",
             "/api/apps/info",
             "/api/apps/deployed",
+            "/api/phone/details",
             "/api/apps/logs",
             "/api/ingress",
             "/api/thermal",
@@ -12331,6 +12503,27 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.BAD_GATEWAY, {"error": "Service inventory unavailable"})
                         return
                 self._send_json(HTTPStatus.OK, {"services": services})
+            elif path == "/api/phone/details":
+                # Master-side records only: backups, failover readiness and the connection timeline.
+                from .phone_details import build as build_phone_details
+
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                try:
+                    raw_node, = qs.get("node_id", [])
+                    node_id = validate_node_id(raw_node)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected one valid node_id"})
+                    return
+                try:
+                    details = build_phone_details(self.server.controller, node_id,
+                                                  watchdog=getattr(self.server, "usb_freeze_watchdog", None))
+                except KeyError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown node"})
+                    return
+                except OSError:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Phone details unavailable"})
+                    return
+                self._send_json(HTTPStatus.OK, details)
             elif path == "/api/apps/logs":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 raw_name = (qs.get("name") or [""])[0].strip()
@@ -14256,6 +14449,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             with ctrl.config_lock:
                 ctrl.config = fresh_cfg
+                ctrl.apps.invalidate_inventory()
                 with self.server.pairing_manager._lock:
                     self.server.pairing_manager.config = fresh_cfg
                 self.server.gateway_manager.config = fresh_cfg
