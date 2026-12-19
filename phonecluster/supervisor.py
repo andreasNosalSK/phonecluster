@@ -999,6 +999,18 @@ def _free_loopback_port(proto: str, avoid: set[int]) -> int:
     raise OSError("could not find a free loopback port for the guarded container port")
 
 
+def host_cpu_cap(requested: float) -> float:
+    """Cap a CPU limit at this machine's CPU count.
+
+    Docker and Podman refuse `--cpus` above the host's CPUs ("range of CPUs is from 0.01 to 4.00"),
+    and `taskset` cannot pin to cores that don't exist. A profile's `max_cpus` is an upper bound, so
+    on a smaller machine it simply means "all of them".
+    """
+    value = float(requested)
+    host = os.cpu_count() or 0
+    return min(value, float(host)) if host > 0 else value
+
+
 class ServiceSupervisor:
     """Manages long-running Tier 1/2/3 services on a worker phone with auto-restart, logs & thermal pause."""
 
@@ -2397,7 +2409,7 @@ class ServiceSupervisor:
         if adapter_cfg.get("pids_limit"):
             cmd.extend(["--pids-limit", str(int(adapter_cfg["pids_limit"]))])
         if max_cpus is not None and max_cpus > 0:
-            cmd.extend(["--cpus", f"{max_cpus:g}"])
+            cmd.extend(["--cpus", f"{host_cpu_cap(max_cpus):g}"])
         if ram_mb > 0:
             cmd.extend(["--memory", f"{ram_mb}m"])
         if adapter_cfg["network_mode"] == "host":
@@ -2613,7 +2625,7 @@ class ServiceSupervisor:
     def _build_polite_cmd(self, start_cmd: str, max_cpus: float | None) -> str:
         """Wrap `start_cmd` with `nice -n 19` and optional `taskset` core pinning."""
         if max_cpus is not None and max_cpus > 0:
-            n_cores = max(1, int(math.ceil(max_cpus)))
+            n_cores = max(1, int(math.ceil(host_cpu_cap(max_cpus))))
             cpu_range = "0" if n_cores == 1 else f"0-{n_cores - 1}"
             return (
                 f"if command -v taskset >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then "

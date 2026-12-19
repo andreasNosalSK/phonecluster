@@ -80,6 +80,61 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
         th.start()
         return srv, state, stop, th
 
+    def test_phone_inventory_contacts_only_one_node_and_distinguishes_failure_from_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            token = "inventory-test-token-0123456789abcdef"
+            path = Path(td) / "cluster.json"
+            nodes = [NodeConfig(id=f"phone-{i}", host=f"192.0.2.{i}", role="worker") for i in range(1, 21)]
+            cfg = ClusterConfig("inventory", token, nodes)
+            save_config(cfg, path)
+            ctrl = master.MasterController(cfg)
+            query = mock.Mock(return_value=(200, {"services": [{"name": "web", "node_id": "wrong"}]}))
+            ctrl.apps._worker_request = query
+            dash = dashboard.DashboardHTTPServer(
+                ("127.0.0.1", 0), ctrl, config_path=path, enable_pairing_beacon=False,
+                enable_usb_watchdog=False, enable_transport_prober=False, enable_ingress=False, enable_alerts=False,
+            )
+            th = threading.Thread(target=dash.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            th.start()
+            opener = self._direct_opener()
+            url = f"http://127.0.0.1:{dash.server_address[1]}/api/apps/deployed"
+
+            def get(suffix: str, auth: bool = True) -> tuple[int, dict]:
+                headers = {"Authorization": f"Bearer {token}"} if auth else {}
+                try:
+                    resp = opener.open(urllib.request.Request(url + suffix, headers=headers), timeout=3)
+                except urllib.error.HTTPError as error:
+                    resp = error
+                with resp:
+                    return resp.code, json.load(resp)
+
+            try:
+                one = "?node_id=phone-4"
+                code, payload = get(one)
+                self.assertEqual(code, 200)
+                self.assertEqual([s["node_id"] for s in payload["services"]], ["phone-4"])
+                query.assert_called_once_with(nodes[3], "GET", "/services", timeout_sec=mock.ANY)
+                query.reset_mock()
+                self.assertEqual(get(one, auth=False)[0], 401)
+                for bad in ("?node_id=", "?node_id=bad/id", one + "&node_id=phone-2"):
+                    self.assertEqual(get(bad)[0], 400)
+                self.assertEqual(get("?node_id=unknown")[0], 404)
+                query.assert_not_called()
+                for reply in ((503, {"error": "private detail"}), (200, {"services": None})):
+                    query.return_value = reply
+                    status, payload = get(one)
+                    self.assertEqual(status, 502)
+                    self.assertNotIn("private detail", str(payload))
+                query.return_value = (200, {"services": []})
+                self.assertEqual(get(one), (200, {"services": []}))
+                query.reset_mock()
+                self.assertEqual(get(""), (200, {"services": []}))
+                self.assertEqual(query.call_count, len(nodes))
+            finally:
+                dash.shutdown()
+                dash.server_close()
+                th.join(timeout=2)
+
     def test_api_live_caches_strict_json_bytes_per_generation_and_access_level(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             token = "live-cache-test-token-0123456789abcdef"
@@ -287,6 +342,34 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
                     th.join(timeout=2.0)
+
+    def test_batteryless_override_survives_negotiation_and_partial_jobs_failure(self) -> None:
+        node = NodeConfig(id="pixel", host="127.0.0.1", no_battery=True)
+        ctrl = master.MasterController(ClusterConfig("fixture", "battery-test-0123456789", [node]))
+        health = {"has_battery": True, "battery_pct": 0, "battery_health": "DEAD",
+                  "worker_capabilities": ["combined_health_jobs"], "temp_c": 48, "overheated": True}
+        replies = [health, {"active": [], "recent": []}, {"health": health, "jobs": {}},
+                   {"health": health, "jobs_ok": False}, {"health": health, "jobs": {}}]
+        with mock.patch.object(master._DIRECT_OPENER, "open", side_effect=[
+            io.BytesIO(json.dumps(payload).encode()) for payload in replies
+        ]) as calls, mock.patch.object(ctrl.alerts, "dispatch") as alerts:
+            for online in (True, True, False):
+                snap, jobs = ctrl.check_node_health_and_jobs(node)
+                self.assertTrue(snap.online)
+                self.assertEqual(jobs["online"], online)
+                report = ctrl.battery_guard.process_snapshots([snap])[node.id]
+                self.assertEqual(report["risk_level"], "ok")
+                self.assertTrue(snap.health["no_battery"])
+                self.assertFalse(snap.health["has_battery"])
+                self.assertTrue(snap.health["overheated"])
+                self.assertFalse(node.cordoned)
+            alerts.assert_not_called()
+            node.no_battery = False
+            snap, _ = ctrl.check_node_health_and_jobs(node)
+            self.assertTrue(snap.health["has_battery"])
+            self.assertEqual(ctrl.battery_guard.evaluate_node_health(node.id, snap.health)["risk_level"], "critical")
+        self.assertEqual([c.args[0].selector for c in calls.call_args_list],
+                         ["/health", "/jobs", "/health-jobs", "/health-jobs", "/health-jobs"])
 
     def test_combined_endpoint_separates_auth_and_transport_errors_and_enforces_size_bounds(self) -> None:
         node = NodeConfig(id="w0", host="127.0.0.1", worker_port=18765)

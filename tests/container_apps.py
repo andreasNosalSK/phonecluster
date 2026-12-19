@@ -487,6 +487,7 @@ class Engine:
         "toomanyrequests",
         "too many requests",
         "rate limit",
+        "retry-after",  # registry throttling, e.g. "error from registry: retry-after: 1.2ms, allowed: 44000/minute"
         "timeout",
         "temporary failure",
         "connection reset",

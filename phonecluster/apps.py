@@ -1092,14 +1092,17 @@ class AppManager:
         *,
         node_ids: list[str] | None = None,
         timeout_sec: float | None = None,
+        require_complete: bool = False,
     ) -> list[dict[str, Any]]:
-        """Query `GET /services` across configured (or selected) nodes in parallel with bounded latency."""
+        """List services best-effort. A phone view needs errors distinct from an empty list."""
         with self.controller.config_lock:
             all_nodes = list(self.controller.config.nodes)
             cfg_timeout = float(getattr(self.controller.config, "health_timeout_sec", 2.5) or 2.5)
         if node_ids is not None:
             wanted = {str(n).strip() for n in node_ids if str(n).strip()}
             nodes = [n for n in all_nodes if n.id in wanted]
+            if require_complete and wanted.difference(n.id for n in nodes):
+                raise KeyError("Unknown node")
         else:
             nodes = all_nodes
         if not nodes:
@@ -1109,18 +1112,25 @@ class AppManager:
 
         def _query(node: NodeConfig) -> list[dict[str, Any]]:
             code, data = self._worker_request(node, "GET", "/services", timeout_sec=eff_timeout)
-            if code != 200 or not isinstance(data.get("services"), list):
+            services = data.get("services") if code == 200 and isinstance(data, dict) else None
+            if not isinstance(services, list):
+                if require_complete:
+                    raise OSError("Service inventory unavailable")
                 return []
-            rows: list[dict[str, Any]] = []
-            for s in data["services"]:
-                if isinstance(s, dict):
-                    rows.append({**s, "node_id": node.id, "node_host": self.controller.transport.data_host(node)})
-            return rows
+            if require_complete and any(not isinstance(s, dict) or not s.get("name") for s in services):
+                raise OSError("Invalid service inventory")
+            if not services:
+                return []
+            host = self.controller.transport.data_host(node)
+            return [{**s, "node_id": node.id, "node_host": host} for s in services if isinstance(s, dict)]
 
         out: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
-            for chunk in pool.map(_query, nodes):
-                out.extend(chunk)
+        if len(nodes) == 1:
+            out = _query(nodes[0])
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+                for chunk in pool.map(_query, nodes):
+                    out.extend(chunk)
         out.sort(key=lambda r: (str(r.get("name", "")), str(r.get("node_id", ""))))
         return out
 

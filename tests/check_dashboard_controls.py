@@ -72,6 +72,109 @@ class DashboardControls(unittest.TestCase):
         self.page.locator(f"#tab-{name}").click()
         expect(self.page.locator(f"#panel-{name}")).to_be_visible()
 
+    def test_phone_apps_retry_restart_and_lock(self):
+        requests = []
+
+        def inventory(route):
+            requests.append(urlsplit(route.request.url).query)
+            if len(requests) == 1:
+                route.fulfill(status=502, json={"error": "worker unavailable"})
+            elif len(requests) == 2:
+                route.fulfill(json={"services": [{"node_id": "phone-a", "name": "web", "status": "running"}]})
+            else:
+                route.fulfill(json={"services": []})
+
+        self.page.route("**/api/apps/deployed*", inventory)
+        self.responses["/api/apps/action"] = {"ok": True}
+        self.page.evaluate("deployedServicesCache = [{name: 'other', node_id: 'phone-b'}]")
+        self.page.locator("[data-action='page']").click()
+        body = self.page.locator("#phone-body")
+        expect(body).to_contain_text("Could not load apps")
+        body.get_by_role("button", name="Retry", exact=True).click()
+        expect(body).to_contain_text("web")
+        body.get_by_role("button", name="Restart", exact=True).click()
+        expect(body).to_contain_text("No apps on this phone")
+        self.assertEqual(requests, ["node_id=phone-a"] * 3)
+        self.assertEqual(self.page.evaluate("deployedServicesCache[0].name"), "other")
+        self.page.evaluate("clearToken(true)")
+        expect(self.page.locator("#phone-modal")).to_be_hidden()
+        expect(body).to_be_empty()
+        self.page.locator("[data-action='page']").click()
+        expect(body).to_contain_text("Unlock")
+        self.assertEqual(len(requests), 3)
+
+    def test_reopening_phone_ignores_late_auth_failure(self):
+        def inventory(route):
+            if not self.held:
+                self.held.append(route)
+            else:
+                route.fulfill(json={"services": [{"node_id": "phone-a", "name": "new-app"}]})
+
+        self.page.route("**/api/apps/deployed*", inventory)
+        with self.page.expect_request("**/api/apps/deployed*"):
+            self.page.locator("[data-action='page']").click()
+        self.page.evaluate("closePhonePage(); openPhonePage('phone-a')")
+        body = self.page.locator("#phone-body")
+        expect(body).to_contain_text("new-app")
+        with self.page.expect_request_finished(lambda req: req == self.held[0].request):
+            self.held[0].fulfill(status=401, json={"error": "old request"})
+        self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(body).to_be_visible()
+        expect(body).to_contain_text("new-app")
+        self.assertEqual(self.page.evaluate("getToken()"), "fixture")
+
+    def test_lock_clears_search_picker_and_generated_logins(self):
+        self.responses["/api/apps/credentials"] = {"apps": [{"name": "web", "credentials": {"user": "fixture-user"}}]}
+        self.page.route("**/api/apps/deployed", lambda r: r.fulfill(
+            json={"services": [{"name": "private-app", "node_id": "phone-a"}]}))
+        self.page.evaluate("viewAppCredentials('web')")
+        expect(self.page.locator("#app-logins-list")).to_contain_text("fixture-user")
+        expect(self.page.locator("#logs-service")).to_contain_text("private-app")
+        self.page.evaluate("openSearch()")
+        self.page.locator("#search-input").fill("private-app")
+        expect(self.page.locator("#search-results")).to_contain_text("private-app")
+        self.page.evaluate("clearToken(true)")
+        expect(self.page.locator("#app-logins-list")).to_be_empty()
+        expect(self.page.locator("#logs-service")).not_to_contain_text("private-app")
+        expect(self.page.locator("#search-results")).to_be_empty()
+        expect(self.page.locator("#search-modal")).to_be_hidden()
+        self.page.evaluate("openSearch()")
+        self.page.locator("#search-input").fill("private-app")
+        self.assertEqual(self.page.evaluate("deployedServicesCache.length"), 0)
+        self.assertFalse(self.page.evaluate("_searchItems.some(i => i.label === 'private-app')"))
+
+    def test_late_app_responses_cannot_refill_a_locked_dashboard(self):
+        self.page.route("**/api/apps/logs?*", lambda r: self.held.append(r))
+        self.page.route("**/api/apps/deployed", lambda r: self.held.append(r))
+        self.page.evaluate("""() => {
+            const load = loadDeployedServices;
+            loadDeployedServices = () => window.inventoryDone = load();
+        }""")
+        with self.page.expect_request("**/api/apps/logs?*"), self.page.expect_request("**/api/apps/deployed"):
+            self.page.evaluate("() => { window.logsDone = viewAppLogs('web', 'phone-a'); }")
+        self.page.evaluate("clearToken(true); sessionStorage.setItem('pc_token', 'fixture')")
+        for route in self.held:
+            route.fulfill(json={"ok": True, "logs": "old-logs", "services": [{"name": "old-app"}]})
+        self.assertEqual(len(self.held), 2)
+        self.page.evaluate("Promise.all([window.logsDone, window.inventoryDone])")
+        expect(self.page.locator("#app-logs-viewer")).to_be_empty()
+        self.assertEqual(self.page.evaluate("deployedServicesCache.length"), 0)
+
+    def test_slow_logs_do_not_replace_new_selection(self):
+        def logs(route):
+            if "name=first" in route.request.url:
+                self.held.append(route)
+            else:
+                route.fulfill(json={"ok": True, "logs": "second output"})
+
+        self.page.route("**/api/apps/logs?*", logs)
+        with self.page.expect_request("**/api/apps/logs?*"):
+            self.page.evaluate("() => { window.oldLogs = viewAppLogs('first', 'phone-a'); }")
+        self.page.evaluate("viewAppLogs('second', 'phone-a')")
+        self.held[0].fulfill(json={"ok": True, "logs": "first output"})
+        self.page.evaluate("window.oldLogs")
+        expect(self.page.locator("#app-logs-viewer")).to_have_text("second output")
+
     def test_removed_terminal_target_requires_operator_choice(self):
         self.page.locator("[data-action='terminal']").click()
         command = self.page.locator("#term-input")
@@ -196,6 +299,9 @@ class DashboardControls(unittest.TestCase):
 
     def test_pending_policy_and_empty_fleet(self):
         self.open_advanced_tab("network")
+        tools = self.page.locator("#net-advanced")
+        if tools.get_attribute("open") is None:
+            tools.locator(":scope > summary").click()
         push = self.page.get_by_role("button", name="Push Live Policy to All Workers")
         for total, live, disk, tone in [(1, 1, 0, "warn"), (0, 0, 0, "warn"), (2, 2, 2, "ok")]:
             self.responses["/api/network/push-config"] = {

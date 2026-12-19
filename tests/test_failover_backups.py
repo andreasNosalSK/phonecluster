@@ -339,6 +339,63 @@ class ScheduleTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class BackupTests(ClusterFixture):
+    def test_two_changed_backups_in_one_second_keep_distinct_restore_points(self):
+        self.place("db", "w1", {"docker-data/item": b"one"})
+        with mock.patch("phonecluster.app_backups.generate_snapshot_id", return_value="snap-fixed-manual-to-db"):
+            first = self.backups.run_backup("db")
+            self.assertTrue(self.backups.run_verify("db")["ok"])
+            original = Path(first["path"]).read_bytes()
+            self.cluster.data["w1"]["db"]["docker-data/item"] = b"two"
+            second = self.backups.run_backup("db")
+        self.assertTrue(second["ok"], second)
+        self.assertNotEqual(first["snapshot_id"], second["snapshot_id"])
+        self.assertEqual(Path(first["path"]).read_bytes(), original)
+        self.assertEqual(self.backups.latest_archive("db", verified_only=True)["snapshot_id"], first["snapshot_id"])
+        self.assertEqual(self.backups.status()["apps"][0]["health"], "unverified")
+
+    def test_unchanged_source_repairs_same_size_archive_damage(self):
+        self.place("db", "w1", {"docker-data/item": b"one"})
+        first = self.backups.run_backup("db")
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        path = Path(first["path"])
+        blob = path.read_bytes()
+        path.write_bytes(bytes([blob[0] ^ 1]) + blob[1:])
+        repaired = self.backups.run_backup("db")
+        self.assertTrue(repaired["ok"], repaired)
+        self.assertFalse(repaired["unchanged"])
+        self.assertIsNone(self.backups.latest_archive("db", verified_only=True))
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        self.assertEqual(self.backups.latest_archive("db", verified_only=True)["path"], repaired["path"])
+        self.assertTrue(self.backups.run_backup("db")["unchanged"])
+
+    def test_failed_recheck_revokes_only_the_failed_archive(self):
+        self.place("db", "w1", {"docker-data/item": b"one"})
+        first = self.backups.run_backup("db")
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        self.ctrl.config.backups["apps"] = {"db": {"expect_files": ["docker-data/missing"]}}
+        self.assertFalse(self.backups.run_verify("db")["ok"])
+        self.assertIsNone(self.backups.latest_archive("db", verified_only=True))
+        self.ctrl.config.backups["apps"] = {}
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        self.cluster.data["w1"]["db"]["docker-data/item"] = b"two"
+        second = self.backups.run_backup("db")
+        Path(second["path"]).unlink()
+        self.assertFalse(self.backups.run_verify("db")["ok"])
+        self.assertEqual(self.backups.latest_archive("db", verified_only=True)["path"], first["path"])
+
+    def test_legacy_failed_or_ambiguous_snapshot_is_not_offered(self):
+        self.place("db", "w1", {"docker-data/item": b"one"})
+        first = self.backups.run_backup("db")
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        store = self.backups.store()
+        store.update_app("db", lambda e: e.update(last_verify_ok=False))
+        self.assertIsNone(self.backups.latest_archive("db", verified_only=True))
+        store.update_app("db", lambda e: e.update(last_verify_ok=True, archives=e["archives"] * 2))
+        self.assertIsNone(self.backups.latest_archive("db", verified_only=True))
+        rows = store.load()["apps"]["db"]["archives"]
+        self.backups._prune(rows, 1, None)
+        self.assertTrue(Path(first["path"]).is_file())
+
     def test_run_records_size_skips_unchanged_and_prunes(self):
         self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes(), "docker-data/conf.yaml": b"a: 1\n"})
         first = self.backups.run_backup("db")
@@ -637,6 +694,52 @@ class FailoverTests(ClusterFixture):
         self.assertNotIn("db", self.cluster.services["w1"])
         fence = [c for c in self.cluster.calls if c[0] == "w1" and "action" in c[2]][0]
         self.assertFalse(fence[3]["purge_data"])
+
+    def queue_restore(self):
+        self.ctrl.config.failover.update(apps={"db": {"mode": "auto_restore"}}, auto_restore_max_age_hours=1)
+        self.place("db", "w1", {"docker-data/item": b"data"})
+        self.assertTrue(self.backups.run_backup("db")["ok"])
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        self.poll()
+        # Hold the queued work without sleeping or starting a thread.
+        with mock.patch.object(self.fo, "_drain", side_effect=lambda jobs: jobs):
+            self.assertIn(("restore", "db"), self.go_down("w1"))
+        self.cluster.calls.clear()
+
+    def assert_no_restore(self):
+        self.assertFalse([c for c in self.cluster.calls if c[1] == "POST"])
+        self.assertFalse(self.cluster.restored)
+        self.assertEqual(self.fo_state()["stale_copies"], {})
+
+    def test_auto_restore_skips_returned_source_before_tracker_updates(self):
+        self.queue_restore()
+        self.cluster.online["w1"] = True
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertEqual(self.record("db")["node_id"], "w1")
+        self.assertEqual(self.fo_state()["pending"], {})
+
+    def test_auto_restore_skips_a_changed_owner(self):
+        self.queue_restore()
+        self.place("db", "w2", {"docker-data/item": b"new data"})
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertEqual(self.record("db")["node_id"], "w2")
+        self.assertEqual(self.fo_state()["pending"], {})
+
+    def test_auto_restore_skips_a_newly_pinned_app(self):
+        self.queue_restore()
+        self.ctrl.config.failover["apps"]["db"]["mode"] = "pinned"
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertEqual(self.fo_state()["pending"], {})
+
+    def test_auto_restore_rechecks_age_after_queue_delay(self):
+        self.queue_restore()
+        self.clock.advance(3600)
+        self.fo.run_queued()
+        self.assert_no_restore()
+        self.assertIn("limit", self.fo_state()["pending"]["db"]["note"])
 
     def test_auto_restore_uses_fresh_backup_only(self):
         self.ctrl.config.failover["apps"] = {"db": {"mode": "auto_restore"}}

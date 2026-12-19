@@ -960,14 +960,13 @@ class TestNewAppProfiles(unittest.TestCase):
         self.assertIn("JELLYFIN_ADMIN_PASSWORD", {c["env"] for c in info["credentials"]})
 
     def test_container_checks_cover_the_new_apps(self) -> None:
-        import importlib.util
+        import runpy
 
-        spec = importlib.util.spec_from_file_location("container_apps", Path(__file__).resolve().parent / "container_apps.py")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        # Dataclasses need the module registered even when this test runs alone.
+        specs = runpy.run_path(str(Path(__file__).with_name("container_apps.py")))["SPECS"]
         for app in ("samba-share", "jellyfin", "freshrss", "librespeed", "esphome-builder", "restic-rest-server"):
-            self.assertIn(app, mod.SPECS)
-            self.assertIsNotNone(mod.SPECS[app].check)
+            self.assertIn(app, specs)
+            self.assertIsNotNone(specs[app].check)
 
 
 class TestDashboardRedesign(unittest.TestCase):

@@ -181,7 +181,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `GET /api/apps/catalog` | Bearer | List built-in (`apps/`) and user-imported (`apps/custom/`) app & stack profiles |
 | `GET /api/apps/info?name=<profile>[&node_id=<id>][&tier=1\|2\|3]` | Bearer | What `pc apps info` shows: ports, tiers, generated login names (never their values), the deploy steps, and where it would be placed right now (`placement`, one entry per app or stack service). `404` for an unknown profile |
 | `GET /api/auth/status` | None | `{"login_required", "forced_by_flag", "enable_command", ...}`: whether dashboard login is on. Never returns a token |
-| `GET /api/apps/deployed` | Bearer | Aggregate deployed supervised services across all online cluster nodes |
+| `GET /api/apps/deployed` | Bearer | List supervised services across reachable nodes. Use `?node_id=<id>` to query one phone. Invalid or repeated IDs return 400, an unknown node returns 404, and an unavailable or malformed inventory returns 502. An empty list with 200 means the selected phone reported no services. |
 | `GET /api/apps/logs` | Bearer | Fetch bounded rolling logs for a deployed service (`?name=<app>&node_id=<id>&tail=200`) |
 | `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure; optional `allow_from` (list of IPs/CIDRs) restricts every published port and is refused where it cannot be enforced |
 | `POST /api/apps/credentials` | Bearer | Show the generated logins (`{"name": "<app or stack>"}`) derived from the Master-only `app_secret_key`, e.g. the MQTT password; never included in the unauthenticated `GET` endpoints |
