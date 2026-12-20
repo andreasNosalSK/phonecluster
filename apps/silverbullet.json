@@ -1,0 +1,68 @@
+{
+  "name": "silverbullet",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "silverbullet",
+    "wiki",
+    "markdown",
+    "notes",
+    "lua",
+    "knowledge",
+    "homelab"
+  ],
+  "hardware_notes": "Local-first Markdown and Lua personal wiki on flat files (3076/tcp, Rust slim image). First visit opens the Setup Wizard to configure spaces and login accounts. ~64 MB RAM.",
+  "description": "SilverBullet Local-First Programmable Markdown & Lua Personal Wiki (3076/tcp, Rust slim)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "silverbullet",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3076
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "SB_FOLDER": "/data",
+    "SB_PORT": "3000",
+    "SB_HOSTNAME": "0.0.0.0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/silverbulletmd/silverbullet:3.0.1-slim",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

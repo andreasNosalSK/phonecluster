@@ -1,0 +1,77 @@
+{
+  "name": "copyparty",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "copyparty",
+    "files",
+    "webdav",
+    "gallery",
+    "nas",
+    "sharing",
+    "homelab"
+  ],
+  "hardware_notes": "All-in-one file server with resumable uploads, WebDAV, deduplication and media gallery (3923/tcp). Anonymous access is disabled; login with generated password (pc apps credentials copyparty). ~128 MB RAM.",
+  "description": "Copyparty Portable File Server, WebDAV, Resumable Uploads & Media Gallery (3923/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 768,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "copyparty",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3923,
+      "expose": 3923
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3923,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "COPYPARTY_ADMIN_USER": "admin",
+    "COPYPARTY_ADMIN_PASSWORD": "{{secret:copyparty-admin}}",
+    "PYTHONUNBUFFERED": "1",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/9001/copyparty-ac:1.20.29",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "cfg",
+          "container": "/cfg"
+        },
+        {
+          "subpath": "files",
+          "container": "/w"
+        }
+      ],
+      "env": {
+        "HOME": "/cfg"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/ash",
+      "command": [
+        "-c",
+        "case \"$COPYPARTY_ADMIN_PASSWORD\" in ''|'{{'*) echo 'COPYPARTY_ADMIN_PASSWORD is missing; refusing anonymous copyparty' >&2; exit 1;; esac; exec /bin/ash /z/cpp.sh -c /z/initcfg -a \"${COPYPARTY_ADMIN_USER:-admin}:$COPYPARTY_ADMIN_PASSWORD\" -v \"/w::rwmda,${COPYPARTY_ADMIN_USER:-admin}\""
+      ]
+    }
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "name": "grist",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "grist",
+    "spreadsheet",
+    "airtable",
+    "database",
+    "python",
+    "sqlite",
+    "homelab"
+  ],
+  "hardware_notes": "Relational spreadsheet with Python formulas on SQLite (8484/tcp). Protected by LAN allow_from + cluster login; session secret is generated (pc apps credentials grist). ~384 MB RAM.",
+  "description": "Grist Self-Hosted Relational Spreadsheet & Airtable Alternative (8484/tcp, Python formulas)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "grist",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8484,
+      "expose": 8484,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8484,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "GRIST_SESSION_SECRET": "{{secret:grist-session}}",
+    "GRIST_SINGLE_ORG": "homelab",
+    "GRIST_IN_SERVICE": "true",
+    "GRIST_DEFAULT_EMAIL": "admin@phonecluster.lan",
+    "GRIST_SANDBOX_FLAVOR": "unsandboxed",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "gristlabs/grist-oss:1.7.23",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "persist",
+          "container": "/persist"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "name": "owncast",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "owncast",
+    "streaming",
+    "live",
+    "rtmp",
+    "video",
+    "media",
+    "homelab"
+  ],
+  "hardware_notes": "Self-hosted Twitch-style live streaming server (8284/tcp web UI, 1935/tcp RTMP ingest). Admin login at /admin uses generated password (pc apps credentials owncast). Thermal-pausable; 256 MB+ RAM.",
+  "description": "Owncast Self-Hosted Live Video Streaming & Chat Server (8284/tcp Web, 1935/tcp RTMP)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1536,
+  "max_cpus": 3.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "owncast",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8284
+    },
+    {
+      "proto": "tcp",
+      "internal": 1935,
+      "expose": 1935
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "OWNCAST_ADMIN_PASSWORD": "{{secret:owncast-admin}}",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "owncast/owncast:0.3.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/app/data"
+        }
+      ],
+      "env": {
+        "HOME": "/app/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

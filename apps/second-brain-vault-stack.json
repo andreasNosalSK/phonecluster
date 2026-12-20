@@ -1,0 +1,38 @@
+{
+  "name": "second-brain-vault-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "karakeep",
+    "silverbullet",
+    "copyparty",
+    "knowledge",
+    "bookmarks",
+    "wiki",
+    "files",
+    "homelab",
+    "stack"
+  ],
+  "hardware_notes": "Personal knowledge & file vault (~450 MB total): Karakeep bookmark archive (3075), SilverBullet Markdown/Lua wiki (3076) and Copyparty file/WebDAV server (3923). Logins: pc apps credentials second-brain-vault-stack.",
+  "description": "Second Brain & File Vault Stack: Karakeep bookmarks + SilverBullet wiki + Copyparty file server",
+  "services": [
+    {
+      "app": "karakeep",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "silverbullet",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

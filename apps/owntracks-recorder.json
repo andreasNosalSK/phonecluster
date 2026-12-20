@@ -1,0 +1,72 @@
+{
+  "name": "owntracks-recorder",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "owntracks",
+    "gps",
+    "location",
+    "timeline",
+    "maps",
+    "mqtt",
+    "homelab"
+  ],
+  "hardware_notes": "Private GPS location timeline on embedded LMDB (8285/tcp, HTTP /pub standalone; set OTR_HOST+OTR_PORT=1883 for Mosquitto MQTT). Protected by LAN allow_from + cluster login. ~64 MB RAM.",
+  "description": "OwnTracks Recorder Private Self-Hosted GPS Location History & Map Timeline (8285/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "owntracks-recorder",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8083,
+      "expose": 8285,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8083,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "OTR_PORT": "0",
+    "OTR_HTTPHOST": "0.0.0.0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "owntracks/recorder:1.0.7",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "store",
+          "container": "/store"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

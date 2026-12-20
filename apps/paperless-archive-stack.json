@@ -1,0 +1,31 @@
+{
+  "name": "paperless-archive-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "paperless",
+    "valkey",
+    "ocr",
+    "documents",
+    "pdf",
+    "archive",
+    "homelab",
+    "stack"
+  ],
+  "hardware_notes": "Deploys Valkey (6380) followed by Paperless-ngx (8286) wired automatically with the shared Valkey password. Admin login: pc apps credentials paperless-archive-stack. Needs a 2 GB+ phone.",
+  "description": "Paperless Document & OCR Archive Stack: Valkey broker + Paperless-ngx PDF/paper scanner",
+  "services": [
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

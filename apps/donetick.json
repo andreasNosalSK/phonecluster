@@ -1,0 +1,70 @@
+{
+  "name": "donetick",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "donetick",
+    "chores",
+    "tasks",
+    "household",
+    "reminders",
+    "sqlite",
+    "homelab"
+  ],
+  "hardware_notes": "Recurring household chores, maintenance schedules and reminders on SQLite (2021/tcp). Create your account on first visit; JWT secret is generated (pc apps credentials donetick). ~96 MB RAM.",
+  "description": "Donetick Recurring Household Chores & Task Scheduler (2021/tcp, Go + SQLite)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "donetick",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 2021,
+      "expose": 2021
+    }
+  ],
+  "healthcheck": {
+    "tcp": 2021,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "DT_ENV": "selfhosted",
+    "DT_SQLITE_PATH": "/donetick-data/donetick.db",
+    "DT_JWT_SECRET": "{{secret:donetick-jwt}}",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "donetick/donetick:v0.1.91",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/donetick-data"
+        },
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "name": "karakeep",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "karakeep",
+    "hoarder",
+    "bookmarks",
+    "read-later",
+    "ai",
+    "archive",
+    "sqlite",
+    "homelab"
+  ],
+  "hardware_notes": "Bookmark, note, image and link archive on SQLite (3075/tcp). First visitor creates the admin account (then set DISABLE_SIGNUPS=true); auth secret generated (pc apps credentials karakeep). ~256 MB RAM.",
+  "description": "Karakeep Bookmark-Everything, Read-It-Later & AI Tagging Archive (3075/tcp, formerly Hoarder)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "karakeep",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3075
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "DATA_DIR": "/data",
+    "NEXTAUTH_SECRET": "{{secret:karakeep-auth}}",
+    "NEXTAUTH_URL": "http://localhost:3075",
+    "DB_WAL_MODE": "true",
+    "DISABLE_SIGNUPS": "false",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/karakeep-app/karakeep:0.36.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "name": "yamtrack",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "yamtrack",
+    "movies",
+    "tv",
+    "books",
+    "games",
+    "anime",
+    "tracker",
+    "homelab"
+  ],
+  "hardware_notes": "Track movies, TV shows, anime, books and video games on SQLite (8287/tcp). Needs valkey running on the cluster; create your account on first visit, secret generated (pc apps credentials yamtrack). ~256 MB RAM.",
+  "description": "Yamtrack Self-Hosted Movies, TV, Books, Anime & Video Games Tracker (8287/tcp, needs Valkey)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "yamtrack",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8287
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "SECRET": "{{secret:yamtrack-secret}}",
+    "VALKEY_PASSWORD": "{{secret:valkey}}",
+    "VALKEY_HOST": "valkey.cluster",
+    "VALKEY_PORT": "6380",
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/fuzzygrim/yamtrack:0.26.3",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "db",
+          "container": "/yamtrack/db"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "case \"$VALKEY_PASSWORD\" in ''|'{{'*) echo 'VALKEY_PASSWORD is missing; deploy valkey first' >&2; exit 1;; esac; export REDIS_URL=\"${REDIS_URL:-redis://:${VALKEY_PASSWORD}@${VALKEY_HOST:-valkey.cluster}:${VALKEY_PORT:-6380}/0}\"; exec /entrypoint.sh"
+      ]
+    }
+  }
+}
