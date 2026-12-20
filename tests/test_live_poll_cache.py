@@ -184,6 +184,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx503:
                     opener.open(url, timeout=3.0)
                 self.assertEqual(ctx503.exception.code, 503)
+                self.assertIsNone(ctx503.exception.headers.get("X-PhoneCluster-Sample-Age"))
 
                 # 2. Populate one sample (history & battery guard run ONCE per sample)
                 with mock.patch.object(ctrl.battery_guard, "process_snapshots", wraps=ctrl.battery_guard.process_snapshots) as guard_spy:
@@ -196,6 +197,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                 #    <= 2 JSON encodes total (1 authed + 1 redacted), 0 extra guard/history ticks!
                 with mock.patch.object(dashboard, "safe_json_dumps", wraps=safe_json_dumps) as dumps_spy, \
                         mock.patch.object(ctrl.battery_guard, "process_snapshots", wraps=ctrl.battery_guard.process_snapshots) as guard_spy:
+                    age = 0.0
                     for i in range(10):
                         headers = {"Authorization": f"Bearer {token}"} if i % 2 == 0 else {}
                         req = urllib.request.Request(url, headers=headers)
@@ -204,6 +206,9 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                             self.assertEqual(resp.headers.get("Content-Type"), "application/json")
                             self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
                             self.assertEqual(resp.headers.get("Cross-Origin-Resource-Policy"), "same-origin")
+                            current_age = float(resp.headers["X-PhoneCluster-Sample-Age"])
+                            self.assertGreaterEqual(current_age, age)
+                            age = current_age
                             self.assertIn("no-store", str(resp.headers.get("Cache-Control") or ""))
                             body = json.loads(resp.read().decode("utf-8"))
                         raw_text = json.dumps(body)
@@ -217,6 +222,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                             self.assertNotIn("docker_volume_root", raw_text)
                         self.assertIn("worker_tls", body["summary"])
                     self.assertEqual(dumps_spy.call_count, 2)
+                    self.assertGreater(age, 0)
                     self.assertEqual(guard_spy.call_count, 0)
                     self.assertEqual(len(ctrl.metrics_history.snapshot().get("cluster", [])), 1)
 

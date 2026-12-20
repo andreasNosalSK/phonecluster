@@ -44,9 +44,11 @@ import json
 import logging
 import os
 import secrets
+import tarfile
 import tempfile
 import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
@@ -291,6 +293,36 @@ def content_fingerprint(manifest_files: dict[str, str], app: str) -> str:
     return hashlib.sha256(json.dumps(mine, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _require_complete(manifest: dict[str, Any], app: str, warnings: Any = None) -> None:
+    """Only positive evidence from the collector can qualify a single-app backup."""
+    issues = manifest.get("warnings") or warnings
+    if issues:
+        detail = str(issues[0])[:240] if isinstance(issues, list) else "invalid worker warnings"
+        raise ValueError(f"Incomplete backup of '{app}'. {detail}")
+    reports = manifest.get("app_collection")
+    report = reports.get(app) if isinstance(reports, dict) else None
+    if not isinstance(report, dict):
+        raise ValueError(f"No collection report for '{app}'. Update the worker and make a fresh backup")
+    if (report.get("complete") is not True or report.get("reasons") != {}
+            or any(type(report.get(k)) is not int or report[k] != 0
+                   for k in ("omitted_files", "skipped_directories"))):
+        raise ValueError(f"Incomplete backup of '{app}'. Check file access and the app backup size limit")
+
+
+def _read_complete_archive(raw: bytes, app: str) -> tuple[dict[str, Any], dict[str, bytes]]:
+    try:
+        manifest, entries, _ = read_and_verify_snapshot_bytes(raw, archive_name=f"{app}.tar.gz")
+    except (tarfile.TarError, EOFError, zlib.error) as exc:
+        raise ValueError(f"Cannot read the backup archive for '{app}'") from exc
+    _require_complete(manifest, app)
+    return manifest, entries
+
+
+def _collection_confirmed(arc: dict[str, Any]) -> bool:
+    # Legacy workers silently skipped unreadable files, even without warnings.
+    return arc.get("complete") is True and not arc.get("warnings")
+
+
 def _archive_intact(arc: dict[str, Any]) -> bool:
     """Check the stored bytes before reusing a matching source fingerprint."""
     path = Path(str(arc.get("path") or ""))
@@ -301,13 +333,38 @@ def _archive_intact(arc: dict[str, Any]) -> bool:
         return False
 
 
-def usable_verified_archive(entry: dict[str, Any]) -> dict[str, Any] | None:
+def same_installation(arc: dict[str, Any], record: dict[str, Any]) -> bool:
+    identity = record.get("installation_id")
+    return bool(isinstance(identity, str) and identity and arc.get("installation_id") == identity)
+
+
+def _schedule_entry(entry: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    """An old installation cannot satisfy today's backup slot or delay the first attempt."""
+    archives = entry.get("archives") or []
+    if not archives or same_installation(archives[-1], record):
+        return entry
+    active = {"first_seen_at": record.get("updated_at"), "node_id": record.get("node_id")}
+    if record.get("installation_id") and entry.get("attempt_installation_id") == record["installation_id"]:
+        for key in ("last_attempt_at", "last_error", "consecutive_failures"):
+            active[key] = entry.get(key)
+    return active
+
+
+def usable_verified_archive(entry: dict[str, Any], record: dict[str, Any]) -> dict[str, Any] | None:
     """The archive a restore may use: the last verified one, if its ID is still usable."""
-    good = entry.get("last_verified_ok_snapshot_id")
-    if not _usable_id(entry, good):
+    return verified_snapshot(entry, record, entry.get("last_verified_ok_snapshot_id"))
+
+
+def verified_snapshot(entry: dict[str, Any], record: dict[str, Any], snapshot_id: str | None) -> dict[str, Any] | None:
+    """An explicit selection needs its own successful check, even after a later backup passes."""
+    if not _usable_id(entry, snapshot_id):
         return None
-    archives = [a for a in entry.get("archives") or [] if a.get("snapshot_id") == good]
-    return dict(archives[-1]) if archives else None
+    arc = next(a for a in entry["archives"] if a.get("snapshot_id") == snapshot_id)
+    if not same_installation(arc, record):
+        return None
+    # First-kit archives only carried the ID of the most recent successful verification.
+    checked = arc.get("verified_ok", snapshot_id == entry.get("last_verified_ok_snapshot_id"))
+    return dict(arc) if checked is True else None
 
 
 def _usable_id(entry: dict[str, Any], snapshot_id: str | None) -> bool:
@@ -316,7 +373,9 @@ def _usable_id(entry: dict[str, Any], snapshot_id: str | None) -> bool:
         return False
     if entry.get("last_verify_ok") is False and snapshot_id == entry.get("last_verified_snapshot_id"):
         return False
-    return sum(a.get("snapshot_id") == snapshot_id for a in entry.get("archives") or []) == 1
+    matches = [a for a in entry.get("archives") or [] if a.get("snapshot_id") == snapshot_id]
+    return (len(matches) == 1 and _collection_confirmed(matches[0])
+            and matches[0].get("verified_ok") is not False)
 
 
 def _discard_invalid_verification(entry: dict[str, Any], damaged: str | None = None) -> None:
@@ -355,43 +414,44 @@ class BackupStatusStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
-        self._last_written: bytes | None = None
 
-    def load(self) -> dict[str, Any]:
+    def load(self, *, strict: bool = False) -> dict[str, Any]:
         with self._lock:
             try:
                 if self.path.is_symlink():
                     raise ValueError(f"Refusing symlink at {self.path}")
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if (not isinstance(raw, dict) or raw.get("schema_version", 1) != 1
+                        or not isinstance(raw.get("apps"), dict)):
+                    raise ValueError("Invalid backup index")
+                for entry in raw["apps"].values():
+                    if (not isinstance(entry, dict) or not isinstance(entry.get("archives", []), list)
+                            or any(not isinstance(arc, dict) for arc in entry.get("archives", []))):
+                        raise ValueError("Invalid archive list in backup index")
             except FileNotFoundError:
                 return {"schema_version": 1, "apps": {}}
             except (OSError, ValueError) as exc:
-                LOG.warning("Ignoring unreadable backup status file %s: %s", self.path, exc)
-                return {"schema_version": 1, "apps": {}}
-            if not isinstance(raw, dict) or not isinstance(raw.get("apps"), dict):
-                return {"schema_version": 1, "apps": {}}
+                if strict:
+                    raise ValueError(f"Cannot update unreadable backup index {self.path}: {exc}") from exc
+                return {"schema_version": 1, "apps": {}, "state_error": f"Unreadable backup index {self.path}: {exc}"}
             return raw
 
     def save(self, data: dict[str, Any]) -> bool:
         payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
         with self._lock:
-            if payload == self._last_written:
-                return False
             try:
                 if self.path.read_bytes() == payload:
-                    self._last_written = payload
                     return False
             except OSError:
                 pass
             _atomic_write_bytes(self.path, payload, mode=0o600)
-            self._last_written = payload
             return True
 
     def update_app(self, app: str, fn: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
         lock_path = self.path.with_name(f".{self.path.name}.lock")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock, exclusive_file_lock(lock_path):
-            data = self.load()
+            data = self.load(strict=True)
             entry = data["apps"].setdefault(app, {})
             fn(entry)
             self.save(data)
@@ -467,7 +527,7 @@ class AppBackupManager:
 
         return self.controller.apps._worker_request(
             node, "POST", path, payload=payload, timeout_sec=timeout_sec,
-            max_response_bytes=BACKUP_REPLY_MAX_BYTES,
+            max_response_bytes=BACKUP_REPLY_MAX_BYTES, max_attempts=1 if path == "/backup/restore-app-new" else 2,
         )
 
     def _alert(self, key: str, title: str, message: str, severity: str = "warning", node_id: str = "") -> None:
@@ -522,7 +582,8 @@ class AppBackupManager:
     def run_backup(self, app: str, *, reason: str = "manual") -> dict[str, Any]:
         """Back up one app's persistent data from its worker to the Master. Records the outcome."""
         clean = validate_app_name(app)
-        with self._job_lock:
+        with self._job_lock, self.controller.apps._app_operation(clean, self.config_path()):
+            self.store().load(strict=True)  # Do not start a collection with a damaged index.
             return self._run_backup_locked(clean, reason=reason)
 
     def _run_backup_locked(self, app: str, *, reason: str) -> dict[str, Any]:
@@ -534,9 +595,12 @@ class AppBackupManager:
         node_id = str((rec or {}).get("node_id") or "")
         result: dict[str, Any] = {"ok": False, "app": app, "node_id": node_id, "reason": reason, "at": int(now)}
         damaged = None
+        retired: list[dict[str, Any]] = []
+        installation_id = (rec or {}).get("installation_id")
         try:
             if rec is None:
                 raise ValueError(f"'{app}' is not deployed (no record in apps_state.json)")
+            installation_id = self.controller.apps._ensure_installation_id(app, self.config_path(), rec)
             with self.controller.config_lock:
                 node = self.controller.config.get_node(node_id)
             vault = self._vault()
@@ -558,19 +622,33 @@ class AppBackupManager:
             files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
             if f"appdata/{app}/meta.json" not in files:
                 raise RuntimeError(f"{node_id} returned no data for '{app}'. Is it still registered there? Check `pc apps ps`")
+            _require_complete(manifest, app, resp.get("warnings"))
             raw = base64.b64decode(str(resp.get("archive_b64") or ""), validate=True)
             sent_sha = str(resp.get("archive_sha256") or "")
             if sent_sha and sha256_bytes(raw) != sent_sha.lower():
                 raise RuntimeError("The archive was damaged in transit (checksum mismatch). It was not saved")
+            # Check the embedded report and file hashes before deduplication or retention.
+            embedded, entries = _read_complete_archive(raw, app)
+            if embedded != manifest:
+                raise ValueError("The worker's reported manifest differs from the archived manifest")
+            if manifest.get("node_id") != node_id or manifest.get("snapshot_id") != snap_id:
+                raise ValueError("The archive does not match the requested worker and snapshot")
+            if rec.get("deployment_id"):
+                meta = json.loads(entries[f"appdata/{app}/meta.json"])
+                service = meta.get("manifest") if isinstance(meta, dict) else None
+                if not isinstance(service, dict) or service.get("_deployment_id") != rec["deployment_id"]:
+                    raise ValueError(f"The deployment of '{app}' on {node_id} differs from the Master record")
+            del entries
             warnings = [str(w) for w in resp.get("warnings") or []]
             fingerprint = content_fingerprint(files, app)
             data_files = sum(1 for k in files if k.startswith(f"appdata/{app}/") and k.split("/", 2)[2].startswith(_DATA_BUCKETS))
 
-            prev = store.load()["apps"].get(app, {})
+            prev = store.load(strict=True)["apps"].get(app, {})
             prev_archives = list(prev.get("archives") or [])
             newest = prev_archives[-1] if prev_archives else None
             key = vault._load_encryption_key_bytes()
             reusable = (newest is not None and _usable_id(prev, newest.get("snapshot_id"))
+                        and newest.get("installation_id") == installation_id
                         and newest.get("fingerprint") == fingerprint
                         and newest.get("node_id") == node_id and bool(newest.get("encrypted")) == (key is not None))
             if reusable and not _archive_intact(newest):
@@ -591,9 +669,10 @@ class AppBackupManager:
                 arc = {
                     "snapshot_id": snap_id, "path": str(dest), "sha256": sha256_bytes(stored),
                     "size_bytes": len(stored), "created_at": int(now), "node_id": node_id,
+                    "installation_id": installation_id,
                     "adapter": str(rec.get("adapter") or ""), "tier": rec.get("tier"),
                     "encrypted": key is not None, "file_count": len(files), "data_files": data_files,
-                    "fingerprint": fingerprint, "warnings": warnings[:5],
+                    "fingerprint": fingerprint, "warnings": warnings[:5], "complete": True,
                 }
                 result.update(ok=True, unchanged=False, snapshot_id=snap_id, size_bytes=len(stored),
                               path=str(dest), warnings=warnings, data_files=data_files, archive=arc)
@@ -605,6 +684,7 @@ class AppBackupManager:
 
         def _apply(entry: dict[str, Any]) -> None:
             _discard_invalid_verification(entry, damaged)
+            entry["attempt_installation_id"] = installation_id
             entry["last_attempt_at"] = int(now)
             entry["node_id"] = node_id
             entry.setdefault("first_seen_at", int(now))
@@ -623,11 +703,22 @@ class AppBackupManager:
                     archives = list(entry.get("archives") or [])
                     archives.append(result["archive"])
                     entry["archives"] = self._prune(archives, apol.retention, entry.get("last_verified_ok_snapshot_id"))
+                    kept = {row.get("path") for row in entry["archives"]}
+                    retired.extend(row for row in archives if row.get("path") not in kept)
             else:
                 entry["last_error"] = str(result.get("error") or "unknown error")
                 entry["consecutive_failures"] = int(entry.get("consecutive_failures") or 0) + 1
 
         entry = store.update_app(app, _apply)
+        # A failed index replacement must leave every previously indexed file intact.
+        # The per-app lock is still held here. An interruption can only leave extra files.
+        for victim in retired:
+            path = Path(str(victim.get("path") or ""))
+            try:
+                if path.is_file() and not path.is_symlink() and path.parent == self.target_dir(pol) / app:
+                    path.unlink()
+            except OSError as exc:
+                LOG.warning("Could not delete old backup %s: %s", path, exc)
         if result["ok"]:
             self._stale_alerted.discard(app)
         else:
@@ -646,15 +737,7 @@ class AppBackupManager:
             victim_idx = next((i for i, a in enumerate(keep) if a.get("snapshot_id") != keep_snapshot), None)
             if victim_idx is None or victim_idx == len(keep) - 1:
                 break
-            victim = keep.pop(victim_idx)
-            if any(a.get("path") == victim.get("path") for a in keep):
-                continue  # Older records may share a file.
-            try:
-                p = Path(str(victim.get("path") or ""))
-                if p.is_file() and not p.is_symlink():
-                    p.unlink()
-            except OSError as exc:
-                LOG.warning("Could not delete old backup %s: %s", victim.get("path"), exc)
+            keep.pop(victim_idx)
         return keep
 
     # -- verification -----------------------------------------------------
@@ -662,7 +745,7 @@ class AppBackupManager:
     def latest_archive(self, app: str, *, verified_only: bool = False) -> dict[str, Any] | None:
         entry = self.store().load()["apps"].get(app) or {}
         if verified_only:
-            return usable_verified_archive(entry)
+            return usable_verified_archive(entry, self.deployed_apps().get(app) or {})
         archives = list(entry.get("archives") or [])
         return dict(archives[-1]) if archives else None
 
@@ -686,7 +769,7 @@ class AppBackupManager:
 
     def run_verify(self, app: str, *, reason: str = "manual") -> dict[str, Any]:
         clean = validate_app_name(app)
-        with self._job_lock:
+        with self._job_lock, self.controller.apps._app_operation(clean, self.config_path()):
             return self._run_verify_locked(clean, reason=reason)
 
     def _run_verify_locked(self, app: str, *, reason: str) -> dict[str, Any]:
@@ -699,6 +782,10 @@ class AppBackupManager:
             return res
         res["snapshot_id"] = arc.get("snapshot_id")
         try:
+            if not _collection_confirmed(arc):
+                raise ValueError(f"Backup completeness unconfirmed for '{app}'. Make a fresh backup")
+            if not same_installation(arc, self.deployed_apps().get(app) or {}):
+                raise ValueError(f"Backup does not match the current installation of '{app}'. Make a fresh backup")
             res.update(verify_archive_by_restore(
                 self.read_archive_plain(arc), app, stateful=self._is_stateful(app),
                 expect_files=apol.expect_files, container_check=self._container_check(app, apol),
@@ -711,6 +798,9 @@ class AppBackupManager:
                 res["container_test"] = {"result": "failed", "detail": str(exc)[len("Container test: "):]}
 
         def _apply(entry: dict[str, Any]) -> None:
+            for candidate in entry.get("archives") or []:
+                if candidate.get("snapshot_id") == arc.get("snapshot_id"):
+                    candidate["verified_ok"] = bool(res["ok"])
             _discard_invalid_verification(entry, None if res["ok"] else arc.get("snapshot_id"))
             if res.get("container_test"):
                 entry["last_container_test"] = {"at": int(now), "result": res["container_test"].get("result"),
@@ -755,20 +845,24 @@ class AppBackupManager:
             pol_err = ""
         except ValueError as exc:
             pol, pol_err = BackupPolicy(), str(exc)
-        data = self.store().load()["apps"]
+        index = self.store().load()
+        pol_err = pol_err or index.get("state_error", "")
+        data = index["apps"]
         rows: list[dict[str, Any]] = []
         deployed = self.deployed_apps()
         for app in sorted(set(deployed) | set(data)):
             entry = data.get(app, {})
+            archive_count = len(entry.get("archives") or [])
+            if app in deployed:
+                entry = _schedule_entry(entry, deployed[app])
             try:
                 apol = self.app_policy(app, pol)
             except ValueError as exc:
                 pol_err = pol_err or str(exc)
                 continue
             last_ok = int(entry.get("last_success_at") or 0)
-            verified_id = entry.get("last_verified_ok_snapshot_id")
-            if not _usable_id(entry, verified_id):
-                verified_id = None
+            usable = usable_verified_archive(entry, deployed.get(app) or {})
+            verified_id = usable.get("snapshot_id") if usable else None
             stale = bool(apol.enabled and apol.stale_after_sec and app in deployed
                          and (now - (last_ok or int(entry.get("first_seen_at") or now))) > apol.stale_after_sec)
             if not apol.enabled:
@@ -800,10 +894,11 @@ class AppBackupManager:
                 "last_verify_at": entry.get("last_verify_at"),
                 "last_verify_ok": entry.get("last_verify_ok"),
                 "last_verified_ok_at": entry.get("last_verified_ok_at") if verified_id else None,
+                "usable_verified_at": usable.get("created_at") if usable else None,
                 "last_verify_error": entry.get("last_verify_error") or "",
                 "container_test": apol.container_test,
                 "last_container_test": entry.get("last_container_test"),
-                "archives": len(entry.get("archives") or []),
+                "archives": archive_count,
                 "next_due_at": int(slot + interval) if (apol.enabled and slot) else None,
                 "stale": stale,
             })
@@ -833,14 +928,18 @@ class AppBackupManager:
             return []
         self._next_eval = now + self.eval_interval_sec
         online = {s.node.id for s in (snapshots or []) if getattr(s, "online", False)} if snapshots is not None else None
-        data = self.store().load()["apps"]
+        index = self.store().load()
+        if index.get("state_error"):
+            self._alert("backup:index", "Scheduled backups paused", index["state_error"], severity="critical")
+            return []
+        data = index["apps"]
         jobs: list[tuple[str, str]] = []
         for app, rec in sorted(self.deployed_apps().items()):
             try:
                 apol = self.app_policy(app, pol)
             except ValueError:
                 continue
-            entry = data.get(app, {})
+            entry = _schedule_entry(data.get(app, {}), rec)
             if not apol.enabled:
                 continue
             if not entry:
@@ -893,18 +992,50 @@ class AppBackupManager:
 
     # -- restore onto another node (used by failover) ---------------------
 
-    def restore_to_node(self, app: str, node: Any, arc: dict[str, Any]) -> dict[str, Any]:
+    def restore_to_node(self, app: str, node: Any, arc: dict[str, Any], *,
+                        adapter: str = "", persistent_dir: str = "",
+                        before_send: Callable[[], None] | None = None) -> dict[str, Any]:
         """Write the app's data from `arc` onto `node` (before the app is deployed there)."""
+        if not _collection_confirmed(arc):
+            raise ValueError(f"Backup completeness unconfirmed for '{app}'. Make a fresh backup")
+        entry = self.store().load(strict=True)["apps"].get(app) or {}
+        current = verified_snapshot(entry, self.deployed_apps().get(app) or {}, arc.get("snapshot_id"))
+        if current != arc:
+            raise ValueError(f"Backup is no longer verified for this installation of '{app}'. Check the backup again")
         plain = self.read_archive_plain(arc)
-        code, resp = self._call(node, "/backup/restore-app", {
+        manifest, entries = _read_complete_archive(plain, app)
+        if manifest.get("snapshot_id") != arc["snapshot_id"] or manifest.get("node_id") != arc["node_id"]:
+            raise ValueError("The archived snapshot does not match the backup record")
+        prefix = f"appdata/{app}/"
+        meta = json.loads(entries.get(prefix + "meta.json", b"{}"))
+        if not isinstance(meta, dict) or meta.get("name") != app:
+            raise ValueError("Invalid app metadata")
+        if adapter and (adapter != meta.get("adapter") or
+                        (adapter == "tier3_docker" and (persistent_dir or app) != (meta.get("persistent_dir") or app))):
+            raise ValueError("The deployment adapter or persistent directory differs from the verified backup")
+        paths = [k[len(prefix):] for k in entries if k.startswith(prefix)]
+        expected = sum(1 for path in paths if path.startswith(_DATA_BUCKETS))
+        if expected == 0 or any(not any(fnmatch.fnmatchcase(p, pat) for p in paths)
+                                for pat in self.app_policy(app).expect_files):
+            raise ValueError("The backup lacks required data files. Verify it against the current policy")
+        del entries
+        checksum = sha256_bytes(plain)
+        payload = {
             "app": app,
             "archive_b64": base64.b64encode(plain).decode("ascii"),
-            "archive_sha256": sha256_bytes(plain),
-        }, 180.0)
-        if code == 404 and "not found" in str(resp.get("error") or "").lower():
-            raise RuntimeError(f"{node.id} runs an older PhoneCluster without app restore. Update it first (`pc update`)")
-        if code != 200 or not resp.get("restored"):
+            "archive_sha256": checksum,
+        }
+        if before_send is not None:
+            before_send()
+        code, resp = self._call(node, "/backup/restore-app-new", payload, 180.0)
+        if code == 404:
+            raise RuntimeError(f"{node.id} cannot stage a new app restore. Update the worker first")
+        if code != 200 or resp.get("restored") is not True:
             raise RuntimeError(f"{node.id} could not restore the data: {resp.get('error') or f'HTTP {code}'}")
+        if (resp.get("app") != app or resp.get("node_id") != node.id or resp.get("snapshot_id") != arc["snapshot_id"]
+                or resp.get("archive_sha256") != checksum or type(resp.get("files_restored")) is not int
+                or resp["files_restored"] != expected):
+            raise RuntimeError(f"{node.id} did not confirm the entire restore. Inspect the destination before retrying")
         return resp
 
 
@@ -927,7 +1058,8 @@ def verify_archive_by_restore(
     from .backup_verify import _check_sqlite_integrity
 
     checks: list[str] = []
-    manifest, entries, _plain = read_and_verify_snapshot_bytes(plain_tar_gz, archive_name=f"{app}.tar.gz")
+    manifest, entries = _read_complete_archive(plain_tar_gz, app)
+    checks.append("worker confirmed complete collection without omissions")
     checks.append(f"archive opens and all {len(entries)} files match the manifest")
     prefix = f"appdata/{app}/"
     mine = {k[len(prefix):]: v for k, v in entries.items() if k.startswith(prefix)}

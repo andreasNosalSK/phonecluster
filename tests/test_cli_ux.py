@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -98,6 +99,19 @@ class AddPhoneTests(unittest.TestCase):
         _code, main_mock, _out = self.add([], target="user@10.0.0.5", config="/tmp/c.json")
         main_mock.assert_called_once_with(["-c", "/tmp/c.json", "ssh-setup", "user@10.0.0.5"])
 
+    def test_no_pair_is_a_preview_even_with_an_ssh_target_or_connected_phone(self):
+        for target in ("", "user@10.0.0.5"):
+            args = argparse.Namespace(target=target, no_pair=True, config=None)
+            with self.subTest(target=target), \
+                    mock.patch("phonecluster.usbhub.list_adb_devices", return_value=[{"state": "device"}]) as scan, \
+                    mock.patch.object(cli, "main") as dispatch, contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli._cmd_add(args), 0)
+                scan.assert_not_called()
+                dispatch.assert_not_called()
+                self.assertIn("USB debugging", out.getvalue())
+                self.assertIn("pc add <user>@<phone-ip>", out.getvalue())
+                self.assertIn("pc pair", out.getvalue())
+
     def test_without_a_connected_phone_it_opens_pairing_or_explains(self):
         code, main_mock, out = self.add([], tty=True)
         main_mock.assert_called_once_with(["pair"])
@@ -109,13 +123,42 @@ class AddPhoneTests(unittest.TestCase):
 
 
 class InstallerNextStepsTests(unittest.TestCase):
-    def run_installer(self, root: Path, home: Path, *extra_env: tuple[str, str]) -> subprocess.CompletedProcess:
+    def run_installer(
+        self, root: Path, home: Path, *extra_env: tuple[str, str], node_id: str = ""
+    ) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items()
                if k not in {"PHONECLUSTER_CONFIRM_OVERWRITE_MASTER", "TERMUX_VERSION", "PREFIX", "UBUNTU_TOUCH",
                             "LOMIRI_SESSION", "PHONECLUSTER_NO_MODIFY_PATH", "PHONECLUSTER_CONFIG"}}
-        env.update(HOME=str(home), **dict(extra_env))
-        return subprocess.run(["bash", str(root / "phonecluster" / "install.sh"), "--master", "--non-interactive"],
-                              env=env, capture_output=True, text=True, start_new_session=True, timeout=60)
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), **dict(extra_env))
+        cmd = ["bash", str(root / "phonecluster" / "install.sh"), "--master", "--non-interactive"]
+        if node_id:
+            cmd.extend(["--node-id", node_id])
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, start_new_session=True, timeout=60)
+
+    def test_custom_master_id_and_token_survive_reinstall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            checkout = root / "phonecluster"
+            checkout.mkdir()
+            for name in ("install.sh", "phonecluster_cli.py"):
+                shutil.copyfile(REPO_ROOT / name, checkout / name)
+            for name in ("scripts", "phonecluster"):
+                shutil.copytree(REPO_ROOT / name, checkout / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            first = self.run_installer(root, home, node_id="pi-main")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            path = checkout / "config" / "cluster.json"
+            saved = path.read_bytes()
+            cfg = json.loads(saved)
+            self.assertEqual([n["id"] for n in cfg["nodes"] if n["role"] == "master"], ["pi-main"])
+            self.assertTrue(cfg["auth_token"])
+            again = self.run_installer(root, home, node_id="pi-main")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertTrue(path.read_bytes() == saved, "reinstall changed cluster config")
+            mismatch = self.run_installer(root, home, node_id="other")
+            self.assertEqual(mismatch.returncode, 2, mismatch.stderr)
+            self.assertTrue(path.read_bytes() == saved, "mismatched ID changed cluster config")
 
     def test_master_install_ends_with_next_steps_and_puts_pc_on_the_path_once(self):
         with tempfile.TemporaryDirectory() as tmp:

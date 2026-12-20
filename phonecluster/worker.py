@@ -2603,7 +2603,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_post(self) -> None:
         path = self.path.split("?", 1)[0]
-        is_large_transfer = path in {"/update/apply", "/backup/receive", "/backup/restore", "/backup/restore-app"}
+        is_large_transfer = path in {"/update/apply", "/backup/receive", "/backup/restore",
+                                     "/backup/restore-app", "/backup/restore-app-new"}
         ok, raw_body = self._authenticate(
             "POST",
             path,
@@ -2629,11 +2630,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"job_id": job_id, "cancelled": True})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"job '{job_id}' not active"})
-        elif path in ("/services/deploy", "/services/deploy-new"):
+        elif path in ("/services/deploy", "/services/deploy-new", "/services/deploy-if-absent"):
             if self.server.state._shutting_down:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "node_shutting_down"})
                 return
-            status, body = self.server.state.supervisor.deploy_service(payload, create_only=path.endswith("/deploy-new"))
+            status, body = self.server.state.supervisor.deploy_service(
+                payload, create_only=path.endswith("/deploy-new"), require_absent=path.endswith("/deploy-if-absent"))
             self._send_json(status, body)
         elif path.startswith("/services/") and path.endswith(("/action", "/action-if-current")):
             svc_name, _, action_route = path[len("/services/"):].rpartition("/")
@@ -2911,7 +2913,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"restored": False, "error": str(exc)})
             except OSError as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"restored": False, "error": str(exc)})
-        elif path == "/backup/restore-app":
+        elif path in ("/backup/restore-app", "/backup/restore-app-new"):
             # Failover restore: write ONE app's data from a verified archive onto this phone before
             # the app is deployed here. Never touches services.json or other apps' data.
             try:
@@ -2922,27 +2924,24 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 want_sha = str(payload.get("archive_sha256") or "").strip().lower()
                 if not want_sha or not hmac.compare_digest(sha256_bytes(raw), want_sha):
                     raise ValueError("Restore archive checksum mismatch (damaged in transit)")
-                supervisor = self.server.state.supervisor
-                if any(isinstance(s, dict) and s.get("name") == app for s in supervisor.list_services()):
-                    self._send_json(HTTPStatus.CONFLICT, {
-                        "restored": False,
-                        "error": f"'{app}' is already registered on this phone; remove it before restoring data",
-                    })
-                    return
-                _manifest, entries, _plain = read_and_verify_snapshot_bytes(raw, archive_name=f"{app}.tar.gz")
-                prefix = f"appdata/{app}/"
-                app_files = {k: v for k, v in entries.items() if k.startswith(prefix)}
-                if f"{prefix}meta.json" not in app_files:
-                    raise ValueError(f"The archive holds no data for '{app}'")
-                restored = supervisor.restore_app_backup_entries(app_files)
+                from .app_backups import _read_complete_archive
+
+                manifest, entries = _read_complete_archive(raw, app)
+                if not manifest.get("snapshot_id"):
+                    raise ValueError("Missing restore snapshot ID")
+                restored = self.server.state.supervisor.restore_new_app(app, entries)
                 self._send_json(HTTPStatus.OK, {
                     "restored": True,
                     "app": app,
-                    "files_restored": len(restored),
+                    "files_restored": restored,
+                    "snapshot_id": manifest["snapshot_id"],
+                    "archive_sha256": want_sha,
                     "node_id": self.server.state.node_id,
                 })
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"restored": False, "error": str(exc)})
+            except FileExistsError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"restored": False, "error": str(exc)})
             except OSError as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"restored": False, "error": str(exc)})
         elif path == "/usb/reconcile-ip":

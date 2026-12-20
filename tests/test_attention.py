@@ -40,6 +40,14 @@ class TestCollect(unittest.TestCase):
         self.assertEqual(ids(items), ["node-offline:pixel", "node-hot:redmi"])
         self.assertEqual(items[0]["severity"], "bad")
 
+    def test_unhealthy_worker_and_unconfirmed_placement_never_suggest_a_restore(self) -> None:
+        items = attention.collect(login_required=True, now=NOW,
+                                  nodes=[{"id": "w1", "online": False, "health_unhealthy": True}],
+                                  failover={"pending": [{"app": "db", "from_node": "w1", "uncertain_target": "w2"}]})
+        by_id = {i["id"]: i for i in items}
+        self.assertIn("still be running", by_id["node-health:w1"]["detail"])
+        self.assertEqual(by_id["failover:db"]["command"], "pc failover reconcile db")
+
     def test_failover_waiting_for_a_restore(self) -> None:
         items = attention.collect(login_required=True, now=NOW, failover={"pending": [
             {"app": "vaultwarden", "from_node": "pixel", "since": NOW - 7200, "suggested_node": "redmi",

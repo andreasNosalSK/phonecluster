@@ -27,7 +27,7 @@ import urllib.parse
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .allowfrom import format_allow_from, merge_allow_from, validate_allow_from
 from .appsecrets import (
@@ -1081,6 +1081,7 @@ class AppManager:
         expose: bool,
         ports: list[dict[str, Any]] | None = None,
         secret_refs: dict[str, str] | None = None,
+        deployment_id: str | None = None,
         config_path: Path | str | None = None,
     ) -> None:
         from .stack_sync import sanitize_env_for_export
@@ -1089,12 +1090,29 @@ class AppManager:
                 raise ValueError(f"Finish or cancel the prepared move of '{app_name}' first")
             entry: dict[str, Any] = {
                 "app": app_name, "node_id": node_id, "adapter": adapter, "tier": tier,
+                # Installation survives a move. A revision distinguishes even identical
+                # settings written twice in a second. Neither ID is a worker instance ID.
+                "installation_id": cur.get(app_name, {}).get("installation_id") or uuid.uuid4().hex,
+                "revision": uuid.uuid4().hex,
                 "env": sanitize_env_for_export(env_overrides), "expose": bool(expose),
                 "ports": list(ports or []), "updated_at": int(time.time()),
             }
+            if isinstance(deployment_id, str) and deployment_id:
+                entry["deployment_id"] = deployment_id
             if secret_refs:
                 entry["secret_refs"] = dict(secret_refs)
             cur[app_name] = entry
+
+    def _ensure_installation_id(self, name: str, config_path: Path, record: dict[str, Any]) -> str:
+        """Upgrade a legacy record on its first new backup, under the app operation lock."""
+        if record.get("installation_id"):
+            return record["installation_id"]
+        with self._edit_apps_state(config_path) as records:
+            if records.get(name) != record:
+                raise ValueError(f"Placement of '{name}' changed. Retry the backup")
+            installation_id = uuid.uuid4().hex
+            records[name]["installation_id"] = installation_id
+        return installation_id
 
     def _remove_app_state(self, app_name: str, *, node_id: str, config_path: Path | str | None = None) -> None:
         with self._edit_apps_state(config_path) as cur:
@@ -1408,6 +1426,7 @@ class AppManager:
         config_path: Path | str | None = None,
         _stack_services: dict[str, str] | None = None,
         _visited_stacks: frozenset[str] | None = None,
+        _failover_check: Callable[[list[Any], str, str, str], str] | None = None,
     ) -> dict[str, Any]:
         """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure.
 
@@ -1415,6 +1434,8 @@ class AppManager:
         of every service that publishes one). Placements that cannot enforce it are refused.
         """
         profile = self.catalog.get_profile(profile_name)
+        if _failover_check is not None and (profile["type"] != "app" or profile["name"] != profile_name):
+            raise ValueError("Failover requires a single matching app profile")
         if ports_override is not None and profile["type"] == "app":
             profile = {**profile, "ports": validate_ports_spec(ports_override)}
         clean_allow = validate_allow_from(allow_from)
@@ -1523,12 +1544,14 @@ class AppManager:
         if ports_need_guard(profile.get("ports")):
             check_allow_from_supported(profile, target_tier=target_tier)
 
-        with self._app_operation(profile["name"], config_path):
+        # Failover already holds this same non-reentrant lock across planning and data restore.
+        with (nullcontext() if _failover_check is not None else self._app_operation(profile["name"], config_path)):
             return self._deploy_one(
                 profile, clean_env_ov, target_node=target_node, target_tier=target_tier, exclude_nodes=exclude_nodes,
                 expose=expose, ingress_manager=ingress_manager, save_config_fn=save_config_fn,
                 start_ingress_listener=start_ingress_listener, config_path=config_path, stack_services=_stack_services,
                 create_only=create_only, move_id=_move_id, relay_ingress=_relay_ingress,
+                failover_check=_failover_check,
             )
 
     def _deploy_one(
@@ -1537,6 +1560,7 @@ class AppManager:
         ingress_manager: Any | None, save_config_fn: Any | None, start_ingress_listener: bool,
         config_path: Path | str | None, stack_services: dict[str, str] | None, create_only: bool, move_id: str | None,
         relay_ingress: bool | None = None,
+        failover_check: Callable[[list[Any], str, str, str], str] | None = None,
     ) -> dict[str, Any]:
         guarded = ports_need_guard(profile.get("ports"))
         if config_path is not None:
@@ -1646,7 +1670,15 @@ class AppManager:
         path = "/services/deploy-new" if create_only else "/services/deploy"
         if move_id is not None:
             deploy_payload["move_id"] = move_id
-        code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0)
+        if failover_check is not None:
+            operation = failover_check(snapshots, node.id, adapter, profile.get("persistent_dir") or profile["name"])
+            deploy_payload["move_id"] = operation
+            path = "/services/deploy-if-absent"
+            # A timeout may mean the worker already started the service. Never replay it.
+            code, resp = self._worker_request(node, "POST", path, payload=deploy_payload,
+                                              timeout_sec=320.0, max_attempts=1)
+        else:
+            code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0)
         if code != 200 or not resp.get("deployed"):
             return {
                 "ok": False,
@@ -1660,9 +1692,21 @@ class AppManager:
                           if create_only and code == 404 else resp.get("error") or f"HTTP {code}"),
             }
 
+        if failover_check is not None:
+            started = resp.get("service")
+            if (resp.get("deployed") is not True or resp.get("node_id") != node.id or not isinstance(started, dict)
+                    or started.get("deployment_id") != operation or started.get("name") != profile["name"]
+                    or started.get("adapter") != adapter or started.get("status") != "running"
+                    or started.get("bootstrap_pending") or started.get("inspection_ok") is False):
+                return {"ok": False, "name": profile["name"], "node_id": node.id,
+                        "error": f"{node.id} did not confirm the expected running deployment"}
         if guarded and not create_only:
             missing = unconfirmed_guards(profile, resp.get("service"))
             if missing:
+                if failover_check is not None:
+                    # The failover manager performs identity-conditional rollback and tracks uncertainty.
+                    return {"ok": False, "record_failed": True, "service": resp["service"], "node_id": node.id,
+                            "error": f"{node.id} did not confirm allow_from enforcement for {', '.join(missing)}"}
                 # Never leave a port running that should be restricted but is not confirmed to be.
                 remove: dict[str, Any] = {"action": "remove"}
                 started_id = (resp.get("service") or {}).get("deployment_id")
@@ -1690,6 +1734,36 @@ class AppManager:
                 }
 
         exposed_routes: list[dict[str, Any]] = []
+        eff_tier = 3 if adapter == "tier3_docker" else (2 if adapter == "tier2_debian" else 1)
+        result = {
+            "ok": True,
+            "type": "app",
+            "name": profile["name"],
+            "node_id": node.id,
+            "adapter": adapter,
+            "placement_reason": reason,
+            "service": resp.get("service"),
+            "ingress_routes": exposed_routes,
+            "warnings": expose_warnings,
+        }
+        if guarded:
+            svc_rec = resp.get("service") or {}
+            result["port_guards"] = list(svc_rec.get("port_guards") or [])
+            # Docker setups in which LAN hosts can bypass the guard (old Docker, iptables disabled).
+            result["warnings"].extend(str(w) for w in svc_rec.get("guard_warnings") or [])
+        # Only publish the new destination after the Master can find it on disk.
+        if config_path is not None:
+            try:
+                self._record_app_state(
+                    profile["name"], node_id=node.id, adapter=adapter, tier=eff_tier,
+                    env_overrides=clean_env_ov, expose=expose, ports=profile.get("ports"),
+                    secret_refs=secret_ref_map or None, config_path=config_path,
+                    deployment_id=(resp.get("service") or {}).get("deployment_id"),
+                )
+            except (OSError, ValueError) as exc:
+                return {**result, "ok": False, "record_failed": True,
+                        "error": f"Service deployed on {node.id}. Saving its master record failed: {exc}"}
+
         if expose and ingress_manager is not None:
             for p in profile.get("ports") or []:
                 ex_port = p.get("expose")
@@ -1726,32 +1800,6 @@ class AppManager:
                 self._secure_guarded_routes(profile["name"], node.id, guarded_targets, ingress_manager, save_config_fn)
             )
 
-        eff_tier = 3 if adapter == "tier3_docker" else (2 if adapter == "tier2_debian" else 1)
-        result = {
-            "ok": True,
-            "type": "app",
-            "name": profile["name"],
-            "node_id": node.id,
-            "adapter": adapter,
-            "placement_reason": reason,
-            "service": resp.get("service"),
-            "ingress_routes": exposed_routes,
-            "warnings": expose_warnings,
-        }
-        if guarded:
-            svc_rec = resp.get("service") or {}
-            result["port_guards"] = list(svc_rec.get("port_guards") or [])
-            # Docker setups in which LAN hosts can bypass the guard (old Docker, iptables disabled).
-            result["warnings"].extend(str(w) for w in svc_rec.get("guard_warnings") or [])
-        if config_path is not None:
-            try:
-                self._record_app_state(
-                    profile["name"], node_id=node.id, adapter=adapter, tier=eff_tier,
-                    env_overrides=clean_env_ov, expose=expose, ports=profile.get("ports"),
-                    secret_refs=secret_ref_map or None, config_path=config_path,
-                )
-            except (OSError, ValueError) as exc:
-                return {**result, "ok": False, "error": f"Service deployed on {node.id}. Saving its master record failed: {exc}"}
         if generated_secret_keys:
             result["generated_secrets"] = generated_secret_keys
             result["credentials_hint"] = (
@@ -2113,6 +2161,8 @@ class AppManager:
                     raise ValueError("The prepared deployment changed. Check both workers before continuing")
                 tier = next(t for t, key in _TIER_TO_ADAPTER.items() if key == adapter)
                 records[name] = {"app": name, "node_id": dest, "adapter": adapter, "tier": tier,
+                                 "installation_id": current.get("installation_id") or uuid.uuid4().hex,
+                                 "revision": uuid.uuid4().hex, "deployment_id": pending["deployment_id"],
                                  "env": pending["env"], "ports": ports, "expose": current.get("expose", True),
                                  "updated_at": int(time.time()),
                                  "previous_copy": {"node_id": src, "deployment_id": pending["source_deployment_id"]}}

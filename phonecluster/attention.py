@@ -54,11 +54,15 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
 
     for n in nodes or []:
         nid = str(n.get("id") or n.get("node_id") or "?")
-        if n.get("online") is False:
+        if n.get("health_unhealthy"):
+            items.append(_item(f"node-health:{nid}", "bad", f"Cannot verify health on {nid}",
+                               "Services may still be running. Check the worker and connectivity.",
+                               command="pc doctor", tab="overview"))
+        elif n.get("online") is False:
             since = n.get("offline_since")
             items.append(_item(f"node-offline:{nid}", "bad", f"Phone {nid} is offline",
                                (f"Not answering for {_ago(since, t)}. " if since else "")
-                               + "Check it is powered and on Wi-Fi; apps on it are not running.",
+                               + "Check power and connectivity. Apps may still be running.",
                                command="pc doctor", tab="overview"))
         elif n.get("overheated") or (n.get("health") or {}).get("overheated"):
             items.append(_item(f"node-hot:{nid}", "warn", f"Phone {nid} is too hot",
@@ -78,6 +82,12 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
                            tab="apps"))
     for p in fo.get("pending") or []:
         app = str(p.get("app") or "?")
+        if p.get("uncertain_target"):
+            detail = (f"Inspect {p.get('from_node') or '?'} and {p['uncertain_target']}. "
+                      "Automatic retries are paused until the placement is confirmed.")
+            items.append(_item(f"failover:{app}", "bad", f"Check both copies of {app}", detail,
+                               command=f"pc failover reconcile {shlex.quote(app)}", tab="apps"))
+            continue
         target = str(p.get("suggested_node") or "")
         cmd = f"pc failover restore {shlex.quote(app)}" + (f" --to {shlex.quote(target)}" if target else " --to <phone>")
         detail = f"Its phone ({p.get('from_node') or '?'}) went offline"

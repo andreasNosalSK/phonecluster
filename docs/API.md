@@ -98,6 +98,24 @@ The move command uses `deploy-new` to reserve a stopped destination with the sam
 
 The conditional action takes the same fields as a service action and requires the `if_deployment_id` string from the worker's service list. A changed instance returns HTTP 409. An updated worker reports an empty ID for a registration created before IDs were introduced. A fresh registration receives a new ID.
 
+### `POST /backup/restore-app-new` and `POST /services/deploy-if-absent` *(Auth required)*
+
+Failover requires matching worker support. An unsupported route stops recovery.
+The Master never falls back to a merge restore or a replacing deployment.
+
+- `restore-app-new` accepts `app`, `archive_b64` and `archive_sha256`. The worker validates the
+  archive and collection report, checks for conflicting registrations or volumes, stages all
+  data in a sibling directory, reads it back and publishes to an empty destination in one rename.
+  Success includes `restored`, `app`, `node_id`, `snapshot_id`, `archive_sha256` and
+  `files_restored`. The count excludes metadata. The older app-restore route uses the same
+  worker checks. Whole-vault recovery uses a separate path.
+- `deploy-if-absent` accepts the deployment manifest plus a required 32-character lowercase
+  hexadecimal `move_id`. The ID is the operation ID recorded by the Master before the request.
+  The worker refuses an existing service under the same lock used for registration.
+  The Master checks the worker, name, adapter, running state and deployment ID before saving ownership.
+- The dashboard sends `expected_source`, `expected_snapshot` and `expected_generation` when
+  confirming a restore offer. A mismatch returns HTTP 409. The background job checks the plan again.
+
 ### `GET /services/<name>/logs?tail=200` *(Auth required)*
 Returns bounded rolling service logs (hard-capped at 1000 lines / 256 KB).
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .app_backups import describe_age, usable_verified_archive
+from .app_backups import _collection_confirmed, describe_age, same_installation, usable_verified_archive
 
 TIMELINE_LIMIT = 12
 
@@ -59,7 +59,7 @@ def _backup_note(entry: dict[str, Any], usable: dict[str, Any] | None, attempt_f
             return "The newest backup is not checked yet, so a restore can't use it"
         return ""
     used = describe_age(usable.get("created_at"), now)
-    if attempt_failed and float(entry.get("last_attempt_at") or 0) > float(usable.get("created_at") or 0):
+    if attempt_failed and float(entry.get("last_attempt_at") or 0) >= float(usable.get("created_at") or 0):
         return (f"The last backup attempt failed {describe_age(entry.get('last_attempt_at'), now)} ({err}). "
                 f"A restore would use the older verified backup from {used}")
     if newest and newest != usable.get("snapshot_id"):
@@ -91,8 +91,15 @@ def recovery_details(controller: Any, node_id: str, *, now: float | None = None)
     for app in sorted(a for a, r in recs.items() if isinstance(r, dict) and r.get("node_id") == node_id):
         entry = entries.get(app) or {}
         row = rows.get(app) or {}
-        usable = usable_verified_archive(entry)
+        usable = usable_verified_archive(entry, recs[app])
         attempt_failed = bool(entry.get("last_error")) and int(entry.get("consecutive_failures") or 0) > 0
+        note = _backup_note(entry, usable, attempt_failed, now)
+        if not usable and not attempt_failed and entry.get("archives"):
+            newest = entry["archives"][-1]
+            if not _collection_confirmed(newest):
+                note = "The worker did not confirm a complete copy. Update the worker and take a fresh backup."
+            elif not same_installation(newest, recs[app]):
+                note = "This backup belongs to a different installation. Take and verify a fresh backup."
         item: dict[str, Any] = {
             "app": app,
             **fo.recovery_outlook(app, usable, pol=pol, now=now),
@@ -112,7 +119,7 @@ def recovery_details(controller: Any, node_id: str, *, now: float | None = None)
                     "source_node": usable.get("node_id") or "",
                     "from_this_phone": (usable.get("node_id") or node_id) == node_id,
                 },
-                "note": _backup_note(entry, usable, attempt_failed, now),
+                "note": note,
             },
             "held": app in held,
             "waiting": None,

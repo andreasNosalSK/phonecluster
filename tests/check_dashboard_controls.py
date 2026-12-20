@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import unittest
+from email.utils import formatdate
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -71,7 +72,8 @@ class DashboardControls(unittest.TestCase):
         if path == "/":
             route.fulfill(content_type="text/html", body=DASHBOARD_HTML)
         elif path == "/api/live":
-            route.fulfill(json={"summary": {"cluster_name": "fixture", "timestamp": 1,
+            route.fulfill(headers={"Date": formatdate(100000, usegmt=True)},
+                          json={"summary": {"cluster_name": "fixture", "timestamp": 100000.5,
                                             "nodes": self.nodes, "nodes_total": len(self.nodes)},
                                 "jobs": self.jobs})
         elif path == "/api/phone/details":
@@ -175,6 +177,12 @@ class DashboardControls(unittest.TestCase):
         expect(body).to_contain_text("Why: usb plane failed")
         expect(body).to_contain_text("Last good probe: USB down, last good 17 min ago · Wi-Fi, last good 5s ago (40 ms)")
         expect(body.locator(".phone-timeline li")).to_have_count(2)
+        expect(body).to_contain_text("Backup and connection details as of")
+        self.details["phone-a"]["recovery"]["apps"][0]["backup"].update(
+            last_error="partial archive", last_attempt_failed=False, usable=None, note="")
+        body.get_by_role("button", name="Refresh details").click()
+        expect(body).to_contain_text("partial archive")
+        expect(body).to_contain_text("backup failing")
         self.page.evaluate("clearToken(true)")
         expect(self.page.locator("#phone-modal")).to_be_hidden()
         expect(body).to_be_empty()
@@ -207,15 +215,154 @@ class DashboardControls(unittest.TestCase):
         self.assertIsNone(self.page.evaluate("_phoneDetails"))
         expect(body).to_be_empty()
 
+    def test_live_refresh_restores_focus_by_action_and_app_in_the_phone_dialog(self):
+        self.get_json["/api/apps/deployed"] = {"services": [
+            {"node_id": "phone-a", "name": name, "status": "running"} for name in ("web", "db")]}
+        self.page.locator("[data-action='page']").click()
+        self.page.wait_for_function("() => _phoneDetails !== null && _phoneApps !== null")
+        body = self.page.locator("#phone-body")
+        for control in (body.locator(".copyable"), body.get_by_role("checkbox"),
+                        body.get_by_role("button", name="Terminal")):
+            control.focus()
+            self.page.evaluate("refreshLive({fresh: false})")
+            expect(control).to_be_focused()
+        restart = body.get_by_role("button", name="Restart")
+        restart.first.focus()
+        self.page.evaluate("_phoneApps.reverse(); refreshLive({fresh: false})")
+        expect(restart.last).to_be_focused()
+        self.page.evaluate("_phoneApps.pop(); refreshLive({fresh: false})")
+        expect(self.page.get_by_role("button", name="Close phone page")).to_be_focused()
+
+    def test_unhealthy_phone_is_distinct_from_an_offline_phone(self):
+        self.nodes[0].update(online=False, health_unhealthy=True, error="HTTP 503")
+        self.page.evaluate("refreshLive({fresh: false})")
+        card = self.page.locator("article[data-node-id='phone-a']")
+        expect(card).to_contain_text("Health unavailable")
+        expect(card).to_contain_text("HTTP 503")
+        card.locator("[data-action='page']").click()
+        body = self.page.locator("#phone-body")
+        expect(body).to_contain_text("Apps may still be running")
+        expect(body).not_to_contain_text("Can't reach")
+
     def test_tab_title_counts_what_needs_attention_and_lock_clears_it(self):
         expect(self.page).to_have_title("fixture · PhoneCluster")
+        self.page.wait_for_function("() => !_attentionBusy")
+        self.page.evaluate("""() => {
+            navigator.setAppBadge = async n => { window.badge = n; };
+            navigator.clearAppBadge = async () => { window.badge = 0; };
+        }""")
         self.get_json["/api/attention"] = {"checked_at": 1, "items": [
             {"id": "node-offline:phone-a", "severity": "bad", "title": "phone-a is offline"},
             {"id": "backups-off", "severity": "warn", "title": "Backups are off", "tab": "apps"}]}
         self.page.evaluate("loadAttentionPanel(true)")
         expect(self.page).to_have_title("(2) fixture · PhoneCluster")
-        self.page.evaluate("clearToken(true)")
+        expect(self.page.locator("#attention-list")).to_contain_text("Backups are off")
+        self.assertEqual(self.page.evaluate("window.badge"), 1)
+        self.page.locator("#btn-auth-lock").click()
         expect(self.page).to_have_title("fixture · PhoneCluster")
+        expect(self.page.locator("#attention-list")).to_be_empty()
+        expect(self.page.locator("#attention-card")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("[window.badge, _attentionLoadedAt]"), [0, 0])
+
+    def test_late_attention_cannot_repopulate_locked_or_reopened_session(self):
+        self.page.wait_for_function("() => !_attentionBusy")
+        self.page.route("**/api/attention", lambda route: self.held.append(route))
+        with self.page.expect_request("**/api/attention"):
+            self.page.evaluate("() => { window.oldRequest = loadAttentionPanel(true); }")
+        self.page.evaluate("clearToken(true); sessionStorage.setItem('pc_token', 'fixture'); updateAuthBadge()")
+        with self.page.expect_request("**/api/attention"):
+            self.page.evaluate("() => { window.newRequest = loadAttentionPanel(false); }")
+        response = {"items": [{"title": "Old issue", "severity": "bad"}]}
+        self.held[0].fulfill(json=response)
+        self.page.evaluate("window.oldRequest")
+        expect(self.page.locator("#attention-list")).to_be_empty()
+        self.assertTrue(self.page.evaluate("!!_attentionBusy"))
+        self.page.locator("#btn-auth-lock").click()
+        self.held[1].fulfill(json=response)
+        self.page.evaluate("window.newRequest")
+        expect(self.page.locator("#attention-list")).to_be_empty()
+        expect(self.page).to_have_title("fixture · PhoneCluster")
+
+    def test_late_unauthorized_action_cannot_lock_a_new_session(self):
+        self.hold_paths.add("/api/backup/run")
+        with self.page.expect_request("**/api/backup/run"):
+            self.page.evaluate("""() => {
+                window.oldAction = startReliabilityAction('/api/backup/run', {app: 'db'}, 'Started db backup');
+            }""")
+        self.page.evaluate("clearToken(true); sessionStorage.setItem('pc_token', 'new-fixture'); updateAuthBadge()")
+        self.held[0].fulfill(status=401, json={"error": "Old action failed"})
+        self.page.evaluate("window.oldAction")
+        self.assertEqual(self.page.evaluate("getToken()"), "new-fixture")
+        self.assertFalse(self.page.evaluate("authLockedByServer"))
+        expect(self.page.locator("#toast-msg")).not_to_contain_text("Old action failed")
+
+    def test_lock_clears_an_action_toast_and_ignores_late_results(self):
+        self.hold_paths.add("/api/backup/run")
+        with self.page.expect_request("**/api/backup/run"):
+            self.page.evaluate("""() => {
+                showToast('Prior db message', 'warn');
+                window.oldAction = startReliabilityAction('/api/backup/run', {app: 'db'}, 'Started db backup');
+            }""")
+        self.page.evaluate("clearToken(true)")
+        self.held[0].fulfill(json={"ok": True})
+        self.page.evaluate("window.oldAction")
+        expect(self.page.locator("#toast-msg")).to_be_empty()
+
+    def test_restore_submits_the_source_snapshot_and_generation_that_were_confirmed(self):
+        self.page.evaluate("""async () => {
+            window.prompt = () => 'db';
+            await restoreFromDashboard({app:'db', from_node:'w1', backup_snapshot_id:'s1',
+                generation:'g1', backup_created_at:10000}, 'w2', 11000);
+        }""")
+        body = next(body for url, body in self.calls if url == "/api/failover/restore")
+        self.assertEqual([body.get(key) for key in ("expected_source", "expected_snapshot", "expected_generation")],
+                         ["w1", "s1", "g1"])
+
+    def test_uncertain_destination_gives_no_retry_button(self):
+        self.get_json["/api/reliability"] = {"can_restore": True, "failover": {"pending": [
+            {"app": "db", "from_node": "w1", "uncertain_target": "w2", "stateless": True}]}}
+        self.page.evaluate("loadReliabilityPanel()")
+        waiting = self.page.locator("#reliability-waiting")
+        expect(waiting).to_contain_text("CHECK BOTH COPIES")
+        expect(waiting).to_contain_text("db on w1 and w2")
+        expect(waiting.locator("button")).to_have_count(0)
+
+    def test_lock_clears_backup_reasons_and_discards_late_reliability_response(self):
+        self.get_json["/api/reliability"] = {"backups": {"now": 100000, "apps": [
+            {"app": "db", "last_error": "partial archive", "last_verified_ok_at": 99980,
+             "usable_verified_at": None, "health": "ok"}]}}
+        self.page.evaluate("loadReliabilityPanel()")
+        table = self.page.locator("#reliability-backups")
+        expect(table).to_contain_text("partial archive")
+        expect(table).to_contain_text("FAILING")
+        expect(table).not_to_contain_text("20s ago")
+        self.page.route("**/api/reliability", lambda route: self.held.append(route))
+        with self.page.expect_request("**/api/reliability"):
+            self.page.evaluate("() => { window.pending = loadReliabilityPanel(); }")
+        self.page.evaluate("clearToken(true)")
+        self.held[0].fulfill(json=self.get_json["/api/reliability"])
+        self.page.evaluate("window.pending")
+        expect(table).not_to_contain_text("partial archive")
+
+    def test_503_distinguishes_startup_from_stale_telemetry_and_recovers(self):
+        self.page.route("**/api/live*", lambda route: route.fulfill(status=503, json={"error": "unavailable"}))
+        banner = self.page.locator("#conn-banner")
+        self.page.evaluate("lastLive = null")
+        for _ in range(2):
+            self.page.evaluate("refreshLive({fresh: false})")
+        expect(self.page.locator("#last-updated")).to_contain_text("waiting for first health sample")
+        expect(banner).to_be_hidden()
+        self.page.unroute("**/api/live*")
+        self.page.evaluate("refreshLive()")
+        self.page.route("**/api/live*", lambda route: route.fulfill(status=503, json={"error": "unavailable"}))
+        self.page.evaluate("refreshLive({fresh: false})")
+        expect(banner).to_be_hidden()
+        self.page.evaluate("refreshLive({fresh: false})")
+        expect(banner).to_be_visible()
+        expect(banner).to_contain_text("Telemetry unavailable (HTTP 503)")
+        self.page.unroute("**/api/live*")
+        self.page.evaluate("refreshLive()")
+        expect(banner).to_be_hidden()
 
     def test_lost_connection_shows_a_banner_and_recovers(self):
         banner = self.page.locator("#conn-banner")
@@ -278,6 +425,32 @@ class DashboardControls(unittest.TestCase):
         expect(updated).to_contain_text("Connection error")
         self.page.evaluate("renderLastUpdated()")  # the ticking clock leaves the error in place
         expect(updated).to_contain_text("Connection error")
+
+    def test_header_preserves_old_sample_age_and_handles_untrusted_clocks(self):
+        headers = {"Date": formatdate(107200, usegmt=True)}
+        self.page.route("**/api/live*", lambda route: route.fulfill(
+            headers=headers, json={"summary": {"timestamp": 100000, "nodes": self.nodes}, "jobs": []}))
+        updated = self.page.locator("#last-updated")
+        self.page.evaluate("refreshLive({fresh: false})")
+        expect(updated).to_contain_text("Updated 2 h ago")
+        headers["Date"] = formatdate(95000, usegmt=True)
+        self.page.evaluate("refreshLive({fresh: false})")
+        expect(updated).to_contain_text("Sample age unknown")
+        headers["X-PhoneCluster-Sample-Age"] = "10800.4"
+        self.page.evaluate("refreshLive({fresh: false})")
+        expect(updated).to_contain_text("Updated 3 h ago")
+
+    def test_local_clock_correction_cannot_make_an_old_sample_fresh(self):
+        self.page.route("**/api/live*", lambda route: route.fulfill(
+            headers={"X-PhoneCluster-Sample-Age": "7200"},
+            json={"summary": {"timestamp": 100000, "nodes": self.nodes}, "jobs": []}))
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.page.evaluate("""() => {
+            const before = Date.now();
+            Date.now = () => before - 3 * 3600000;
+            renderLastUpdated();
+        }""")
+        expect(self.page.locator("#last-updated")).to_contain_text("Updated 2 h ago")
 
     def test_refresh_rate_filter_and_sort_are_remembered_but_not_paused(self):
         self.page.locator("#poll-select").select_option("10000")

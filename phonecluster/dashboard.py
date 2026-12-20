@@ -3149,6 +3149,7 @@ function _restoreSelect(id, value) {
 
 // ---- "Updated 5 s ago": how fresh the numbers on screen are ----
 let _lastSampleRecvMs = 0;  // browser time at which the shown sample was taken
+let _sampleMonotonicMs = 0;
 let _lastSampleNote = '';
 
 function _fmtAge(sec) {
@@ -3162,7 +3163,9 @@ function renderLastUpdated() {
   const el = document.getElementById('last-updated');
   // Leave error and status messages alone until the next good sample replaces them.
   if (!el || !_lastSampleRecvMs || !(el.textContent === '' || el.textContent.startsWith('Updated '))) return;
-  const age = Math.max(0, (Date.now() - _lastSampleRecvMs) / 1000);
+  // Wall time accounts for sleep on devices whose monotonic clock pauses. A
+  // backwards date correction must never make this same sample look younger.
+  const age = Math.max(0, Date.now() - _lastSampleRecvMs, performance.now() - _sampleMonotonicMs) / 1000;
   el.textContent = 'Updated ' + _fmtAge(age) + (_lastSampleNote ? ' · ' + _lastSampleNote : '');
 }
 
@@ -3762,14 +3765,18 @@ function toggleAdvancedTabs(force) {
 
 // A lock followed by an unlock with the same token is still a new session.
 let appSession = 0;
-function appRequestGuard() {
+function appRequestGuard(allowAnonymous = false) {
   const session = appSession;
   const token = getToken();
-  return () => !!token && session === appSession && token === getToken();
+  return () => (allowAnonymous || !!token) && session === appSession && token === getToken();
 }
 
 function scrubSensitiveDom(scrubFleet) {
   appSession++;
+  clearTimeout(toastTimer);
+  hideToast();
+  const toastMsg = document.getElementById('toast-msg');
+  if (toastMsg) toastMsg.textContent = '';
   if (_phonePageId) closePhonePage();
   closeAppDetail();
   closeNodeTlsEditor();
@@ -3794,6 +3801,7 @@ function scrubSensitiveDom(scrubFleet) {
   clearTimeout(_remotePollTimer); _remotePollTimer = null;
   _radioView = null;
   _notifyView = null;
+  _attentionBusy = null;
   _attentionLoadedAt = 0;
   _setupLoadedAt = 0;
   _attentionCount = 0;
@@ -3802,12 +3810,22 @@ function scrubSensitiveDom(scrubFleet) {
   _liveFailSince = 0;
   document.body.classList.remove('conn-lost');
   document.getElementById('conn-banner')?.classList.add('hidden');
-  updateDocTitle();
   const attCard = document.getElementById('attention-card');
-  if (attCard) attCard.style.display = 'none';
+  if (attCard) {
+    attCard.style.display = 'none';
+    attCard.style.borderColor = '';
+    const attTitle = document.getElementById('attention-title');
+    if (attTitle) attTitle.textContent = 'Needs attention';
+  }
   document.getElementById('attention-list')?.replaceChildren();
   const setupCard = document.getElementById('setup-card');
-  if (setupCard) setupCard.style.display = 'none';
+  if (setupCard) {
+    setupCard.style.display = 'none';
+    const setupTitle = document.getElementById('setup-title');
+    if (setupTitle) setupTitle.textContent = 'Get set up';
+    const setupBar = document.getElementById('setup-progress-bar');
+    if (setupBar) setupBar.style.width = '0%';
+  }
   document.getElementById('setup-steps')?.replaceChildren();
   const remNew = document.getElementById('remote-new-device');
   if (remNew) { remNew.replaceChildren(); remNew.style.display = 'none'; }
@@ -3967,6 +3985,7 @@ function scrubSensitiveDom(scrubFleet) {
     const logNodesList = document.getElementById('ops-log-nodes-list');
     if (logNodesList) { logNodesList.replaceChildren(); delete logNodesList.dataset.sig; }
   }
+  updateDocTitle();
 }
 
 function handleAuthFailure(status, retryAfterSec) {
@@ -4358,7 +4377,7 @@ function updateDocTitle() {
   if (document.title !== prefix + base) document.title = prefix + base;
 }
 
-function setConnectionLost(lost) {
+function setConnectionLost(lost, reason) {
   const was = document.body.classList.contains('conn-lost');
   document.body.classList.toggle('conn-lost', !!lost);
   document.getElementById('conn-banner')?.classList.toggle('hidden', !lost);
@@ -4367,7 +4386,7 @@ function setConnectionLost(lost) {
     const since = _liveFailSince ? new Date(_liveFailSince).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
     const title = document.getElementById('conn-banner-title');
     const text = document.getElementById('conn-banner-text');
-    if (title) title.textContent = offline ? "You're offline." : "Can't reach the Master" + (since ? ' since ' + since : '') + '.';
+    if (title) title.textContent = offline ? "You're offline." : (reason || "Can't reach the Master") + (since ? ' since ' + since : '') + '.';
     if (text) text.textContent = offline
       ? 'What you see is from before; it updates when the connection is back.'
       : 'Retrying by itself. What you see may be out of date.';
@@ -4376,7 +4395,7 @@ function setConnectionLost(lost) {
   updateDocTitle();
 }
 
-function noteLiveResult(ok) {
+function noteLiveResult(ok, reason) {
   if (ok) {
     _liveFailures = 0;
     _liveFailSince = 0;
@@ -4385,7 +4404,7 @@ function noteLiveResult(ok) {
   }
   _liveFailures += 1;
   if (_liveFailures === 1) _liveFailSince = Date.now();
-  if (_liveFailures >= 2 || navigator.onLine === false) setConnectionLost(true);  // one miss is just a blip
+  if (_liveFailures >= 2 || navigator.onLine === false) setConnectionLost(true, reason);  // one miss is just a blip
 }
 
 window.addEventListener('offline', () => {
@@ -4641,10 +4660,13 @@ async function refreshLive(opts) {
     return;
   }
   liveInFlight = true;
+  const current = appRequestGuard(true);  // live telemetry also supports read-only sessions
   try {
     const r = await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live', { timeoutMs: 15000 });
+    if (!current()) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
+      if (!current()) return;
       handleAuthFailure(r.status, body && body.retry_after_sec);
       const grid = document.getElementById('nodes-grid');
       const lockMsg = r.status === 429
@@ -4660,18 +4682,20 @@ async function refreshLive(opts) {
       document.body.classList.add('locked');
       return;
     }
-    if (r.status === 503) {
+    if (r.status === 503 && !lastLive) {
       document.getElementById('last-updated').textContent = 'Connecting to cluster (waiting for first health sample)...';
       return;
     }
     if (!r.ok) {
       document.getElementById('last-updated').textContent = 'Dashboard error (HTTP ' + r.status + ')';
-      if (r.status >= 500) noteLiveResult(false);
+      if (r.status >= 500) noteLiveResult(false, 'Telemetry unavailable (HTTP ' + r.status + ')');
       return;
     }
     const live = await readJsonSafe(r);
+    if (!current()) return;
     if (!live || typeof live !== 'object' || !live.summary) {
       document.getElementById('last-updated').textContent = 'Invalid telemetry payload from Master.';
+      noteLiveResult(false, 'Invalid telemetry from the Master');
       return;
     }
     if (authLockedByServer) {
@@ -4694,13 +4718,19 @@ async function refreshLive(opts) {
 
     document.getElementById('cluster-title').textContent = d.cluster_name || 'PhoneCluster';
     const serverNow = Date.parse(r.headers.get('Date') || '') / 1000;
-    let ageAtReceipt = Number.isFinite(serverNow) && d.timestamp ? serverNow - Number(d.timestamp) : 0;
-    if (!(ageAtReceipt >= 0 && ageAtReceipt < 3600)) ageAtReceipt = 0;  // missing header or a clock far off
-    _lastSampleRecvMs = Date.now() - ageAtReceipt * 1000;
+    const sampledAt = Number(d.timestamp);
+    // Both timestamps use the Master's clock. HTTP Date drops fractional seconds.
+    // The sample's monotonic age remains valid across clock changes and on a stalled sampler.
+    const elapsed = Number(r.headers.get('X-PhoneCluster-Sample-Age') || NaN);
+    const wallAge = serverNow - sampledAt;
+    const ageAtReceipt = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed
+      : (sampledAt > 0 && Number.isFinite(wallAge) && wallAge > -1 ? Math.max(0, wallAge) : null);
+    _lastSampleRecvMs = ageAtReceipt == null ? 0 : Date.now() - ageAtReceipt * 1000;
+    _sampleMonotonicMs = performance.now() - (ageAtReceipt || 0) * 1000;
     _lastSampleNote = (d.nodes_online ?? 0) + '/' + (d.nodes_total ?? nodesArr.length) + ' phones connected';
     const luEl = document.getElementById('last-updated');
-    luEl.textContent = '';
-    luEl.title = 'Sampled ' + new Date((d.timestamp || Date.now() / 1000) * 1000).toLocaleString();
+    luEl.textContent = ageAtReceipt == null ? 'Sample age unknown · ' + _lastSampleNote : '';
+    luEl.title = Number.isFinite(sampledAt) && sampledAt > 0 ? 'Sampled ' + new Date(sampledAt * 1000).toLocaleString() : '';
     renderLastUpdated();
 
     // Hero KPIs + Sparklines
@@ -4910,6 +4940,7 @@ async function refreshLive(opts) {
 
     renderTasksBoard(live);
   } catch (e) {
+    if (!current()) return;
     const isAbort = e && e.name === 'AbortError';
     document.getElementById('last-updated').textContent = isAbort
       ? 'Master timed out (retrying on next tick)...'
@@ -5058,7 +5089,9 @@ function renderNodesGrid(live) {
       const isUsbNode = _isUsbNode(n);
       let badge = '<span class="pill bad">✕ Offline</span>';
       let cardCls = 'node-card offline';
-      if (n.quarantined) {
+      if (n.health_unhealthy) {
+        badge = '<span class="pill bad">' + (n.quarantined ? 'Quarantined · ' : '') + 'Health unavailable</span>';
+      } else if (n.quarantined) {
         badge = n.online
           ? '<span class="pill bad">🔒 Quarantined</span>'
           : '<span class="pill bad">🔒 Quarantined · offline</span>';
@@ -5081,6 +5114,9 @@ function renderNodesGrid(live) {
       if (!n.online && wt && wt.mode === 'unpinned') {
         bodyHtml = '<p class="hint" style="color:var(--bad);">' + esc(wt.error || 'No pinned TLS certificate: the Master refuses it.') + '</p>'
           + '<p class="hint mono" style="font-size:0.78rem; margin-top:4px;">Pin it: <code>' + esc('pc sync --node-id ' + n.id) + '</code>, then Reload Config from Disk; or click TLS and type the fingerprint from <code>pc tls show</code> on the phone.</p>';
+      } else if (n.health_unhealthy) {
+        bodyHtml = '<p class="offline-why">Health check failed. Apps may still be running.</p>'
+          + (n.error ? '<p class="hint">' + esc(n.error) + '</p>' : '');
       } else if (!n.online) {
         const fixCmd = isUsbNode ? ('pc usb-hub verify && pc sync --node-id ' + n.id) : ('pc sync --node-id ' + n.id);
         bodyHtml = '<p class="offline-why"><strong>Can\'t reach this phone.</strong> ' + esc(friendlyNodeError(n.error)) + '</p>'
@@ -5334,7 +5370,7 @@ function updateTermStatusPill(target) {
     pill.textContent = '🔒 Quarantined';
   } else if (!n.online) {
     pill.className = 'pill bad';
-    pill.textContent = '✕ Offline';
+    pill.textContent = n.health_unhealthy ? 'Health unavailable' : '✕ Offline';
   } else {
     const h = n.health || {};
     const tStr = (h.temp_c != null && Number.isFinite(Number(h.temp_c))) ? (' · ' + Number(h.temp_c).toFixed(1) + '°C') : '';
@@ -5649,6 +5685,7 @@ function loadFileInto(input, targetId) {
 
 async function authPost(url, payload) {
   const token = getToken();
+  const current = appRequestGuard();
   if (!token) {
     return { error: 'Controls are locked. Paste your auth_token in the top bar and click Unlock.' };
   }
@@ -5659,6 +5696,7 @@ async function authPost(url, payload) {
       body: JSON.stringify(payload),
     });
     const text = await r.text();
+    if (!current()) return { error: 'Session changed. Check the current state before retrying.' };
     let parsed = null;
     try {
       parsed = text ? JSON.parse(text) : null;
@@ -8825,7 +8863,7 @@ function renderReliabilityPanel(data) {
     Object.entries(f.nodes || {}).forEach(([nid, info]) => {
       const st = String((info && info.state) || 'unknown');
       const tone = st === 'online' ? 'ok' : (st === 'down' ? 'bad' : (st === 'unknown' ? 'neutral' : 'warn'));
-      let label = nid + ': ' + ({ online: 'online', suspect: 'missing polls', down: 'DOWN', recovering: 'back, settling', unknown: 'not seen yet' }[st] || st);
+      let label = nid + ': ' + ({ online: 'online', suspect: 'missing polls', down: 'DOWN', unhealthy: 'health unavailable', recovering: 'back, settling', unknown: 'not seen yet' }[st] || st);
       if (st === 'suspect' && info.failover_in_sec !== undefined) label += ' (acts in ' + info.failover_in_sec + 's)';
       chips.appendChild(_usbhPill(tone, label));
     });
@@ -8843,7 +8881,7 @@ function renderReliabilityPanel(data) {
       const table = _usbhEl('table');
       const thead = _usbhEl('thead');
       const hr = _usbhEl('tr');
-      ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Last verified', 'If its phone dies', ''].forEach(h => hr.appendChild(_usbhEl('th', '', h)));
+      ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Verified copy', 'If its phone dies', ''].forEach(h => hr.appendChild(_usbhEl('th', '', h)));
       thead.appendChild(hr);
       table.appendChild(thead);
       const tb = _usbhEl('tbody');
@@ -8862,13 +8900,20 @@ function renderReliabilityPanel(data) {
         }
         tr.appendChild(nodeTd);
         const stTd = _usbhEl('td');
-        stTd.appendChild(_usbhPill(_REL_TONE[r.health] || 'neutral', String(r.health || '').toUpperCase()));
-        if (r.last_error && r.health !== 'ok') stTd.title = r.last_error;
-        if (r.last_verify_ok === false && r.last_verify_error) stTd.title = 'Check failed: ' + r.last_verify_error;
+        // An explicit null means that an older verification no longer qualifies for restore.
+        const verified = 'usable_verified_at' in r ? r.usable_verified_at : r.last_verified_ok_at;
+        let health = r.health;
+        if (health === 'ok' && (r.last_error || r.last_verify_ok === false)) health = 'failing';
+        if (health === 'ok' && !verified) health = 'unverified';
+        stTd.appendChild(_usbhPill(_REL_TONE[health] || 'neutral', String(health || '').toUpperCase()));
+        if (r.last_error) stTd.appendChild(_usbhEl('div', 'hint', String(r.last_error)));
+        if (r.last_verify_ok === false && r.last_verify_error) {
+          stTd.appendChild(_usbhEl('div', 'hint', 'Check failed: ' + r.last_verify_error));
+        }
         tr.appendChild(stTd);
         tr.appendChild(_usbhEl('td', '', _relAge(r.last_success_at, now)));
         tr.appendChild(_usbhEl('td', '', _relSize(r.last_size_bytes)));
-        const verTd = _usbhEl('td', '', _relAge(r.last_verified_ok_at, now));
+        const verTd = _usbhEl('td', '', verified ? _relAge(verified, now) : 'None');
         const ct = r.last_container_test || null;
         if (r.container_test && ct && ct.result) {
           verTd.appendChild(document.createTextNode(' '));
@@ -8920,6 +8965,13 @@ function renderReliabilityPanel(data) {
     waiting.replaceChildren();
     (f.pending || []).forEach(p => {
       const line = _usbhEl('p', 'hint');
+      if (p.uncertain_target) {
+        line.appendChild(_usbhPill('bad', 'CHECK BOTH COPIES'));
+        line.appendChild(document.createTextNode(' ' + p.app + ' on ' + p.from_node + ' and ' +
+          p.uncertain_target + '. The destination is unconfirmed. Automatic retries are paused.'));
+        waiting.appendChild(line);
+        return;
+      }
       line.appendChild(_usbhPill('bad', 'WAITING'));
       const cmd = p.backup_snapshot_id
         ? ' Restore on another phone: pc failover restore ' + p.app + ' --to ' + (p.suggested_node || '<node>') + ' (backup ' + _relAge(p.backup_created_at, now) + '; newer changes are lost)'
@@ -8968,7 +9020,9 @@ function renderReliabilityPanel(data) {
 let _relPollTimer = null;
 
 async function startReliabilityAction(url, payload, startedMsg) {
+  const current = appRequestGuard();
   const res = await authPost(url, payload);
+  if (!current()) return;
   if (res && res.error) { showToast(res.error, 'bad'); return; }
   showToast(startedMsg, 'ok');
   loadReliabilityPanel();
@@ -8984,7 +9038,10 @@ async function restoreFromDashboard(p, target, now) {
   const typed = (typeof prompt === 'function') ? prompt(msg, '') : null;
   if (typed === null) return;
   if (String(typed).trim() !== p.app) { showToast('Not restored: the name did not match.', 'warn'); return; }
-  await startReliabilityAction('/api/failover/restore', { app: p.app, to_node: target || undefined, confirm: p.app },
+  await startReliabilityAction('/api/failover/restore', {
+    app: p.app, to_node: target || undefined, confirm: p.app, expected_source: p.from_node,
+    expected_snapshot: p.backup_snapshot_id || '', expected_generation: p.generation || undefined
+  },
     'Restoring ' + p.app + (target ? ' on ' + target : '') + '…');
 }
 
@@ -9102,14 +9159,15 @@ function _tabLabel(tab) {
 async function loadSetupChecklist(force) {
   if (!getToken() || _setupHidden()) return;
   if (!force && Date.now() - _setupLoadedAt < 60000) return;
+  const current = appRequestGuard();
   _setupLoadedAt = Date.now();
   try {
     const r = await apiFetch('/api/setup-checklist', { timeoutMs: 10000 });
     const d = await readJsonSafe(r);
-    if (r.ok && d && Array.isArray(d.steps)) renderSetupChecklist(d.steps);
+    if (current() && r.ok && d && Array.isArray(d.steps)) renderSetupChecklist(d.steps);
   } catch (_e) { /* keep the last state */ }
 }
-let _attentionBusy = false;
+let _attentionBusy = null;
 
 function renderAttentionPanel(items) {
   const card = document.getElementById('attention-card');
@@ -9170,18 +9228,20 @@ function renderAttentionPanel(items) {
 async function loadAttentionPanel(force) {
   if (!getToken() || _attentionBusy) return;
   if (!force && Date.now() - _attentionLoadedAt < 30000) return;
-  _attentionBusy = true;
+  const current = appRequestGuard();
+  _attentionBusy = current;
   try {
     const r = await apiFetch('/api/attention', { timeoutMs: 10000 });
     const d = await readJsonSafe(r);
-    if (r.ok && d && Array.isArray(d.items)) {
+    if (current() && r.ok && d && Array.isArray(d.items)) {
       _attentionLoadedAt = Date.now();
       renderAttentionPanel(d.items);
     }
   } catch (_e) {
     /* keep the last list */
   } finally {
-    _attentionBusy = false;
+    // An unlock may have started a new request before this one finished.
+    if (_attentionBusy === current) _attentionBusy = null;
   }
 }
 
@@ -9550,9 +9610,11 @@ async function loadRadiosPanel() {
 
 async function loadReliabilityPanel() {
   if (!getToken()) return;
+  const current = appRequestGuard();
   try {
     const r = await apiFetch('/api/reliability', { timeoutMs: 10000 });
     const d = await readJsonSafe(r);
+    if (!current()) return;
     if (!r.ok || !d) {
       const wrap = document.getElementById('reliability-backups');
       if (wrap) wrap.textContent = 'Could not load backup status: ' + ((d && d.error) || ('HTTP ' + r.status));
@@ -11558,7 +11620,7 @@ function _buildSearchIndex() {
   nodes.forEach(n => {
     items.push({
       kind: 'Phone', label: String(n.id),
-      hint: (n.online ? 'online' : 'offline') + ' · ' + (n.host || '') + (n.role === 'master' ? ' · Master' : '') + (n.notes ? ' · ' + n.notes : ''),
+      hint: (n.online ? 'online' : (n.health_unhealthy ? 'health unavailable' : 'offline')) + ' · ' + (n.host || '') + (n.role === 'master' ? ' · Master' : '') + (n.notes ? ' · ' + n.notes : ''),
       words: [(n.tags || []).join(' '), n.pool || '', (n.health && n.health.os_env) || ''].join(' '),
       go: () => openPhonePage(String(n.id)),
     });
@@ -11890,6 +11952,7 @@ function _phonePowerSection(n) {
   row.style.cssText = 'display:flex; flex-wrap:nowrap; gap:10px; align-items:flex-start; margin:10px 0 0 0; cursor:pointer;';
   const box = document.createElement('input');
   box.type = 'checkbox';
+  box.dataset.phoneFocus = 'battery';
   box.checked = Boolean(n.no_battery);
   box.style.cssText = 'margin-top:3px; width:18px; height:18px; flex:0 0 auto;';
   const txt = _usbhEl('span');
@@ -11929,16 +11992,23 @@ function renderPhonePage() {
   const title = document.getElementById('phone-title');
   const body = document.getElementById('phone-body');
   if (!title || !body || !_phonePageId) return;
-  const focusedKey = (document.activeElement && body.contains(document.activeElement))
-    ? (document.activeElement.dataset.phoneFocus || '') : '';
   const summary = (lastLive && lastLive.summary) || {};
   const n = (summary.nodes || []).find(x => String(x.id) === _phonePageId);
+  // Match by action (including app name), never by position in a changing list.
+  const focusKey = title.textContent === _phonePageId && document.activeElement && body.contains(document.activeElement)
+    ? (document.activeElement.dataset.phoneFocus || null) : null;
+  const restoreFocus = () => {
+    if (!focusKey) return;
+    const target = Array.from(body.querySelectorAll('[data-phone-focus]')).find(el => el.dataset.phoneFocus === focusKey);
+    (target || document.querySelector('#phone-modal button'))?.focus({ preventScroll: true });
+  };
   title.textContent = _phonePageId;
   body.replaceChildren();
   if (!n) {
     body.appendChild(_usbhEl('p', 'hint', !lastLive
       ? 'Loading phone details…'
       : 'This phone is not in the cluster any more, or the dashboard has not heard about it yet.'));
+    restoreFocus();
     return;
   }
   const h = n.health || {};
@@ -11947,6 +12017,7 @@ function renderPhonePage() {
   chips.style.cssText = 'gap:6px; flex-wrap:wrap; margin:4px 0 8px 0;';
   let state = ['bad', 'Offline'];
   if (n.quarantined) state = ['bad', 'Quarantined'];
+  else if (n.health_unhealthy) state = ['bad', 'Health unavailable'];
   else if (n.online && n.ready_for_jobs) state = ['ok', 'Ready'];
   else if (n.online) state = ['warn', (Array.isArray(h.not_ready_reasons) && h.not_ready_reasons.length) ? h.not_ready_reasons.join(', ') : 'Paused'];
   chips.appendChild(_usbhPill(state[0], state[1]));
@@ -11967,6 +12038,7 @@ function renderPhonePage() {
     if (!addr) return;
     const hostPill = _usbhPill('neutral', (prefix ? (prefix + ' ') : '') + String(addr));
     hostPill.classList.add('copyable');
+    hostPill.dataset.phoneFocus = 'address:' + (prefix || 'host');
     hostPill.title = 'Click or press Enter to copy ' + addr;
     _makeCopyable(hostPill, String(addr), 'Copied: ' + addr);
     chips.appendChild(hostPill);
@@ -11981,7 +12053,10 @@ function renderPhonePage() {
   body.appendChild(chips);
   if (n.notes) body.appendChild(_usbhEl('p', 'hint', n.notes));
 
-  if (!n.online) {
+  if (n.health_unhealthy) {
+    body.appendChild(_usbhEl('p', '', 'Health check failed. Apps may still be running.'));
+    if (n.error) body.appendChild(_usbhEl('p', 'hint', String(n.error)));
+  } else if (!n.online) {
     const why = _usbhEl('p', '', '');
     why.appendChild(_usbhEl('strong', '', "Can't reach this phone. "));
     why.appendChild(document.createTextNode(friendlyNodeError(n.error)));
@@ -12071,6 +12146,9 @@ function renderPhonePage() {
 
   if (getToken()) {
     if (_phoneDetails) {
+      const stamp = Number(_phoneDetails.now);
+      const when = stamp > 0 ? new Date(stamp * 1000).toLocaleString() : 'unknown';
+      body.appendChild(_usbhEl('p', 'hint', 'Backup and connection details as of ' + when));
       body.appendChild(_phoneRecoverySection(_phoneDetails));
       const conn = _phoneConnectionSection(_phoneDetails);
       if (conn) body.appendChild(conn);
@@ -12089,16 +12167,17 @@ function renderPhonePage() {
   const btn = (label, cls, fn, tip, focusId) => {
     const b = _usbhEl('button', 'small' + (cls ? ' ' + cls : ''), label);
     if (tip) b.title = tip;
-    if (focusId) b.dataset.phoneFocus = focusId;
+    b.dataset.phoneFocus = focusId || label;
     b.onclick = fn;
     actions.appendChild(b);
   };
   btn('Terminal', 'primary', () => { closePhonePage(); openNodeTerminal(n.id); }, 'Run commands on this phone', 'act-term');
-  btn('Refresh phone', '', () => { loadPhoneApps(); refreshLive({ fresh: true }); }, 'Reload telemetry, apps, and backup details for this phone', 'act-refresh');
+  if (getToken()) btn('Refresh details', '', () => { loadPhoneApps(); refreshLive({ fresh: true }); }, 'Reload telemetry, apps, backups and connection details', 'act-refresh');
+  else btn('Refresh phone', '', () => refreshLive({ fresh: true }), 'Reload telemetry for this phone', 'act-refresh');
   if (n.role !== 'master') {
     if (n.quarantined) btn('Unblock', 'primary', () => toggleQuarantine(n.id, false), 'Lift quarantine so this phone can rejoin the cluster', 'act-unblock');
-    if (n.cordoned) btn('Allow new work', '', () => toggleNodeCordon(n.id, false), 'Jobs and apps may be placed here again', 'act-cordon');
-    else btn('Pause new work', '', () => toggleNodeCordon(n.id, true), 'Nothing new is placed here; running apps keep running', 'act-cordon');
+    if (n.cordoned) btn('Allow new work', '', () => toggleNodeCordon(n.id, false), 'Jobs and apps may be placed here again', 'act-allow-work');
+    else btn('Pause new work', '', () => toggleNodeCordon(n.id, true), 'Nothing new is placed here; running apps keep running', 'act-pause-work');
     btn('Move apps away', '', () => drainNodeApps(n.id), 'Pause new work and move its apps to other phones (e.g. before a repair)', 'act-drain');
   }
   btn('TLS', '', () => {
@@ -12116,11 +12195,7 @@ function renderPhonePage() {
     smoothScrollIntoView(document.getElementById('node-tier-editor'), 'start');
   }, 'Edit tier, pool, concurrency, or dual-plane hosts', 'act-tier');
   body.appendChild(actions);
-
-  if (focusedKey) {
-    const restore = Array.from(body.querySelectorAll('[data-phone-focus]')).find(el => el.dataset.phoneFocus === focusedKey);
-    if (restore) restore.focus({ preventScroll: true });
-  }
+  restoreFocus();
 }
 
 function _phoneRecoveryFor(app) {
@@ -12132,10 +12207,10 @@ function _phoneBackupPill(rec) {
   if (!rec || !rec.backup) return null;
   const b = rec.backup;
   const now = Number(_phoneDetails && _phoneDetails.now) || Date.now() / 1000;
-  if (b.usable) return _usbhPill(b.note ? 'warn' : 'ok', 'backup ' + _relAge(b.usable.created_at, now));
+  const failed = b.last_attempt_failed || b.last_error || b.last_verify_ok === false;
+  if (b.usable) return _usbhPill(b.note || failed ? 'warn' : 'ok', 'backup ' + _relAge(b.usable.created_at, now));
   if (!b.enabled) return rec.keeps_data ? _usbhPill('neutral', 'no backups') : null;
-  return _usbhPill(b.last_attempt_failed || b.last_verify_ok === false ? 'bad' : 'neutral',
-    b.last_attempt_failed || b.last_verify_ok === false ? 'backup failing' : 'backup pending');
+  return _usbhPill(failed ? 'bad' : 'neutral', failed ? 'backup failing' : 'backup pending');
 }
 
 function _phoneRecoverySection(d) {
@@ -12172,7 +12247,10 @@ function _phoneRecoverySection(d) {
       lines.push('Scheduled backups are off for this app');
     }
     if (b.enabled) lines.push('Last successful backup: ' + _relAge(b.last_success_at, now));
-    if (b.last_attempt_failed) lines.push('Last attempt failed ' + _relAge(b.last_attempt_at, now) + ': ' + b.last_error);
+    if (b.last_attempt_failed || b.last_error) {
+      const when = b.last_attempt_at ? ' ' + _relAge(b.last_attempt_at, now) : '';
+      lines.push('Last attempt failed' + when + ': ' + (b.last_error || 'unknown error'));
+    }
     if (b.last_verify_at) {
       lines.push('Last check: ' + _relAge(b.last_verify_at, now)
         + (b.last_verify_ok === false ? ' (failed: ' + (b.last_verify_error || 'unknown error') + ')' : (b.last_verify_ok ? ' (passed)' : '')));
@@ -12184,7 +12262,7 @@ function _phoneRecoverySection(d) {
       box.appendChild(note);
     }
     if (a.waiting) {
-      box.appendChild(_usbhEl('div', 'hint', 'Down and waiting since ' + _relAge(a.waiting.since, now)
+      box.appendChild(_usbhEl('div', 'hint', 'Awaiting recovery since ' + _relAge(a.waiting.since, now)
         + (a.waiting.note ? '. ' + a.waiting.note : '')));
       if (a.waiting.command) {
         const cmd = _usbhEl('code', 'mono', a.waiting.command);
@@ -12872,6 +12950,11 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
     def get_live_json_bytes(self, *, is_authed: bool, fresh: bool = False) -> bytes | None:
         """Return strict UTF-8 JSON bytes for `/api/live`, cached by immutable sample generation and access level."""
+        response = self.get_live_json_response(is_authed=is_authed, fresh=fresh)
+        return response[0] if response is not None else None
+
+    def get_live_json_response(self, *, is_authed: bool, fresh: bool = False) -> tuple[bytes, float] | None:
+        """Pair the cached payload with the same generation's monotonic sample time."""
         reloaded = self.maybe_reload_config()
         if reloaded:
             fresh = True
@@ -12901,13 +12984,15 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             # Handle tests or callers that assign `server.latest_live` directly without `_commit_live_sample`
             if id(live) != self._live_cached_obj_id:
                 self._live_sample_gen += 1
+                self._live_sampled_mono = 0.0
                 self._live_cached_obj_id = id(live)
                 self._live_cached_cfg_sig = cfg_sig
                 self._live_json_cache.clear()
             sample_gen = self._live_sample_gen
+            sampled_mono = self._live_sampled_mono
             cached = self._live_json_cache.get((sample_gen, access_key))
             if cached is not None:
-                return cached
+                return cached, sampled_mono
 
         payload = live
         if not access_key and isinstance(live, dict) and isinstance(live.get("summary"), dict):
@@ -12919,7 +13004,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 if len(self._live_json_cache) >= 2 and (sample_gen, access_key) not in self._live_json_cache:
                     self._live_json_cache.clear()
                 self._live_json_cache[(sample_gen, access_key)] = encoded
-        return encoded
+        return encoded, sampled_mono
 
     def usb_watchdog_status(self) -> dict[str, Any]:
         with self._usb_watchdog_lock:
@@ -13126,10 +13211,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def _send(self, status: int, content_type: str, raw: bytes) -> None:
+    def _send(self, status: int, content_type: str, raw: bytes, *, sampled_mono: float = 0.0) -> None:
         self.send_response(int(status))
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
+        if sampled_mono > 0:
+            self.send_header("X-PhoneCluster-Sample-Age", f"{max(0.0, time.monotonic() - sampled_mono):.3f}")
         self._write_security_headers(content_type)
         self.end_headers()
         try:
@@ -13365,6 +13452,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 plan = ctrl.failover.plan_restore(app, to_node=to_node)
+                expected = {"expected_source": plan["from_node"], "expected_generation": plan["generation"],
+                            "expected_snapshot": (plan.get("backup") or {}).get("snapshot_id", "")}
+                if any(key in body and body[key] != value for key, value in expected.items()):
+                    raise ValueError("The restore offer changed. Refresh the dashboard and review it again")
             except (KeyError, ValueError, RuntimeError, OSError) as exc:
                 msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
                 self._send_json(HTTPStatus.CONFLICT, {"error": msg})
@@ -13373,7 +13464,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             kind = "restore"
 
             def work() -> dict[str, Any]:
-                return ctrl.failover.restore(app, to_node=target, confirmed=True, reason="dashboard restore")
+                return ctrl.failover.restore(app, to_node=target, confirmed=True, reason="dashboard restore",
+                                             expected_plan=plan)
         elif path == "/api/backup/run":
             kind = "backup"
 
@@ -14105,11 +14197,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/live":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 want_fresh = str((qs.get("fresh") or [""])[0]).strip().lower() in {"1", "true", "yes"}
-                live_bytes = self.server.get_live_json_bytes(is_authed=is_authed, fresh=want_fresh)
-                if live_bytes is None:
+                response = self.server.get_live_json_response(is_authed=is_authed, fresh=want_fresh)
+                if response is None:
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Waiting for first health sample"})
                 else:
-                    self._send(HTTPStatus.OK, "application/json", live_bytes)
+                    live_bytes, sampled_mono = response
+                    self._send(HTTPStatus.OK, "application/json", live_bytes, sampled_mono=sampled_mono)
             elif path == "/api/jobs":
                 self._send_json(HTTPStatus.OK, {"nodes": self.server.controller.get_all_jobs()})
             elif path == "/api/services":

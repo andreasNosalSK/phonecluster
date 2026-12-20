@@ -268,6 +268,11 @@ Turn the opt-in watchdog on in **Advanced tools → Network, gateway & USB → U
 "usb_watchdog": {"enabled": true, "usb_fail_threshold": 4, "cooldown_sec": 300, "max_resets_per_hour": 3, "allow_uhubctl": false}
 ```
 **Safety & Privilege-Separation Guarantees:**
+- **Batteryless phones.** Set `no_battery` on every phone powered by its USB port alone.
+  The watchdog and privileged helper independently refuse a power cycle and explicit
+  power-off for that serial, even if forced. Non-power recovery and power-on remain
+  available. Update the root-owned helper and its package as well as the Master.
+  Keep `allow_uhubctl` disabled while versions differ.
 - **Update Lock Deferral:** Automatically pauses all recovery while `.phonecluster/update.lock` is held by `pc auto-update`, rollback, or Profile Vault backup/restore.
 - **Unplugged Detection (`device_absent`):** Checks `/sys/bus/usb/devices/` first; if a phone's USB serial is physically absent, logs `device_absent` and never attempts blind resets.
 - **Root helper runs only root-owned code:** The service starts `python3 -I` on the helper with `--package-root /opt/phonecluster`, and the helper refuses to start as root if that tree (or any parent directory, or `__pycache__`) is owned or writable by a non-root user. The PhoneCluster account therefore cannot turn its own checkout into root code execution.

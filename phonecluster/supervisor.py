@@ -1002,13 +1002,26 @@ def _free_loopback_port(proto: str, avoid: set[int]) -> int:
 def host_cpu_cap(requested: float) -> float:
     """Cap a CPU limit at this machine's CPU count.
 
-    Docker and Podman refuse `--cpus` above the host's CPUs ("range of CPUs is from 0.01 to 4.00"),
-    and `taskset` cannot pin to cores that don't exist. A profile's `max_cpus` is an upper bound, so
-    on a smaller machine it simply means "all of them".
+    Docker and Podman refuse `--cpus` above the host's CPUs ("range of CPUs is from 0.01 to 4.00").
+    A profile's `max_cpus` is an upper bound, so on a smaller machine it simply means "all of them".
     """
     value = float(requested)
     host = os.cpu_count() or 0
     return min(value, float(host)) if host > 0 else value
+
+
+def _taskset_cpus(max_cpus: float | None) -> str:
+    """Choose logical CPUs from the launching thread's mask, or inherit it when unknown."""
+    if max_cpus is None or not math.isfinite(max_cpus) or max_cpus <= 0:
+        return ""
+    try:
+        allowed = sorted(os.sched_getaffinity(0))
+    except (AttributeError, NotImplementedError, OSError):
+        return ""
+    cpus = allowed[:math.ceil(max_cpus)]
+    if len(cpus) > 1 and cpus[-1] - cpus[0] + 1 == len(cpus):
+        return f"{cpus[0]}-{cpus[-1]}"
+    return ",".join(str(cpu) for cpu in cpus)
 
 
 class ServiceSupervisor:
@@ -1455,6 +1468,7 @@ class ServiceSupervisor:
                 )
                 # Failed container inspection must not imply a stopped container or force secret redeploy.
                 if svc.adapter == "tier3_docker" and self._last_inspect_ok.get(svc.name) is False:
+                    summaries[-1]["inspection_ok"] = False
                     continue
                 hydration_rows.append(svc.to_status_dict())
             count = len(self._services)
@@ -1550,6 +1564,8 @@ class ServiceSupervisor:
     def _status_with_guards(self, svc: ManagedService) -> dict[str, Any]:
         """`svc.to_status_dict()` plus the live state of its allow_from guards; caller holds `_lock`."""
         rec = svc.to_status_dict()
+        if svc.adapter == "tier3_docker" and self._last_inspect_ok.get(svc.name) is False:
+            rec["inspection_ok"] = False
         guards = self._guards.get(svc.name)
         if guards:
             rows: list[dict[str, Any]] = []
@@ -1567,7 +1583,8 @@ class ServiceSupervisor:
                 rec["guard_warnings"] = list(self._guard_caveats[svc.name])
         return rec
 
-    def deploy_service(self, payload: dict[str, Any], *, create_only: bool = False) -> tuple[int, dict[str, Any]]:
+    def deploy_service(self, payload: dict[str, Any], *, create_only: bool = False,
+                       require_absent: bool = False) -> tuple[int, dict[str, Any]]:
         """Validate manifest payload, bootstrap dependencies, persist, and start a supervised service."""
         if not isinstance(payload, dict):
             return 400, {"error": "Deploy payload must be a JSON object"}
@@ -1659,7 +1676,9 @@ class ServiceSupervisor:
         except (ValueError, TypeError, OverflowError) as exc:
             return 400, {"error": str(exc)}
 
-        move_id = payload.get("move_id") if create_only else None
+        move_id = payload.get("move_id") if create_only or require_absent else None
+        if require_absent and not move_id:
+            return 400, {"error": "A failover operation ID is required"}
         if move_id is not None and (not isinstance(move_id, str) or not re.fullmatch(r"[a-f0-9]{32}", move_id)):
             return 400, {"error": "Invalid move ID"}
         raw_sec_refs = payload.get("secret_refs")
@@ -1691,7 +1710,7 @@ class ServiceSupervisor:
             with self._lock:
                 existing = self._services.get(name)
             if existing is not None:
-                if create_only:
+                if create_only or require_absent:
                     return 409, {"error": f"Service '{name}' already exists on {self.worker_state.node_id}"}
                 self._stop_service_internal(name)
 
@@ -1708,7 +1727,7 @@ class ServiceSupervisor:
                 self._services[name] = svc
                 self._mark_service_mutated_locked(name)
                 try:
-                    self._save_services_locked(strict=create_only)
+                    self._save_services_locked(strict=create_only or require_absent)
                 except OSError as exc:
                     self._services.pop(name, None)
                     self._mark_service_mutated_locked(name)
@@ -2624,9 +2643,8 @@ class ServiceSupervisor:
     # ------------------------------------------------------------------
     def _build_polite_cmd(self, start_cmd: str, max_cpus: float | None) -> str:
         """Wrap `start_cmd` with `nice -n 19` and optional `taskset` core pinning."""
-        if max_cpus is not None and max_cpus > 0:
-            n_cores = max(1, int(math.ceil(host_cpu_cap(max_cpus))))
-            cpu_range = "0" if n_cores == 1 else f"0-{n_cores - 1}"
+        cpu_range = _taskset_cpus(max_cpus)
+        if cpu_range:
             return (
                 f"if command -v taskset >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then "
                 f"exec taskset -c {cpu_range} nice -n 19 sh -c {shlex.quote(start_cmd)}; "
@@ -2999,16 +3017,34 @@ class ServiceSupervisor:
         name: str,
         *,
         max_bytes: int = 256 * 1024 * 1024,
+        report: dict[str, Any] | None = None,
     ) -> tuple[dict[str, bytes], bool, str]:
         """Collect bounded persistent config/data for a registered service without stopping it.
 
         Returns `(entries_dict, truncated, warning_str)`. Keys are under `appdata/<name>/...`.
+        An optional report distinguishes intentional exclusions from missing required data.
         """
+        import stat
+
         clean = validate_app_name(name)
+        reasons: dict[str, int] = {}
+        omitted = skipped = excluded = 0
+
+        def _issue(reason: str, *, directory: bool = False) -> None:
+            nonlocal skipped, omitted
+            reasons[reason] = reasons.get(reason, 0) + 1
+            if directory:
+                skipped += 1
+            else:
+                omitted += 1
+
         with self._lock:
             svc = self._services.get(clean)
             if svc is None:
-                return {}, False, ""
+                if report is not None:
+                    report.update(complete=False, omitted_files=1, skipped_directories=0,
+                                  reasons={"missing_service": 1})
+                return {}, False, f"App '{clean}' disappeared during collection."
             meta_dict = svc.to_persisted_dict()
             mf = meta_dict.get("manifest")
             if not svc.bootstrap_pending and isinstance(mf, dict) and "_install_script_content" in mf:
@@ -3023,49 +3059,138 @@ class ServiceSupervisor:
         meta_bytes = (json.dumps(meta_dict, indent=2) + "\n").encode("utf-8")
         entries[f"appdata/{clean}/meta.json"] = meta_bytes
         used = len(meta_bytes)
-        truncated = False
-        warning = ""
+        if used > cap:
+            # Keep metadata for diagnostics in general worker snapshots.
+            reasons["metadata_over_limit"] = 1
 
-        def _scan_dir(src_dir: Path, prefix: str) -> None:
-            nonlocal used, truncated
-            if not src_dir.is_dir() or src_dir.is_symlink():
-                return
-            root_real = src_dir.resolve()
-            for p in sorted(src_dir.rglob("*")):
-                if p.is_symlink() or not p.is_file():
-                    continue
+        def _scan_dir(src_dir: Path, prefix: str, *, required: bool) -> None:
+            nonlocal used, excluded
+            # glob/rglob can suppress permission errors on an entire subtree.
+            pending = [src_dir]
+            while pending:
+                current = pending.pop()
                 try:
-                    rel = p.resolve().relative_to(root_real).as_posix()
-                except ValueError:
+                    if not stat.S_ISDIR(current.lstat().st_mode):
+                        _issue("invalid_directory", directory=True)
+                        continue
+                    children = sorted(current.iterdir())
+                except FileNotFoundError:
+                    if current != src_dir or required:
+                        _issue("missing_directory", directory=True)
                     continue
-                # Skip transient caches/sockets/large temporary swap files
-                if rel.endswith((".tmp", ".lock", ".sock")) or "/__pycache__/" in f"/{rel}/":
-                    continue
-                try:
-                    sz = p.stat().st_size
                 except OSError:
+                    _issue("unreadable_directory", directory=True)
                     continue
-                if used + sz > cap:
-                    truncated = True
-                    continue
-                try:
-                    data = p.read_bytes()
-                except OSError:
-                    continue
-                entries[f"{prefix}/{rel}"] = data
-                used += len(data)
+                for p in children:
+                    try:
+                        before = p.lstat()
+                        if stat.S_ISDIR(before.st_mode) and p.name != "__pycache__":
+                            pending.append(p)
+                            continue
+                        if not stat.S_ISREG(before.st_mode) or p.name.endswith((".tmp", ".lock", ".sock")):
+                            excluded += 1
+                            continue
+                        if used + before.st_size > cap:
+                            _issue("size_limit")
+                            continue
+                        data = p.read_bytes()
+                        after = p.lstat()
+                    except OSError:
+                        _issue("unreadable_file")
+                        continue
+                    if (len(data) != before.st_size or before.st_size != after.st_size
+                            or before.st_mtime_ns != after.st_mtime_ns or not os.path.samestat(before, after)):
+                        _issue("changed_during_read")
+                        continue
+                    rel = p.relative_to(src_dir).as_posix()
+                    entries[f"{prefix}/{rel}"] = data
+                    used += len(data)
 
         if adapter == "tier3_docker" and persistent_dir:
             try:
                 data_dir = resolve_snap_safe_data_dir(persistent_dir, base_root=self.docker_data_root, create=False)
-                _scan_dir(data_dir, f"appdata/{clean}/docker-data")
-            except ValueError as exc:
-                warning = f"Skipped docker-data backup for '{clean}': {exc}"
+                _scan_dir(data_dir, f"appdata/{clean}/docker-data", required=True)
+            except (ValueError, OSError, RuntimeError):
+                _issue("invalid_directory", directory=True)
         else:
             svc_home = self.state_dir / "services" / clean
-            _scan_dir(svc_home, f"appdata/{clean}/service-home")
+            _scan_dir(svc_home, f"appdata/{clean}/service-home", required=False)
 
+        if report is not None:
+            report.update(complete=not reasons, omitted_files=omitted, skipped_directories=skipped,
+                          excluded_entries=excluded, reasons=reasons)
+        truncated = bool({"size_limit", "metadata_over_limit"} & reasons.keys())
+        warning = ""
+        if reasons.keys() - {"size_limit", "metadata_over_limit"}:
+            details = ", ".join(f"{n} {reason.replace('_', ' ')}" for reason, n in sorted(reasons.items()))
+            warning = f"App '{clean}' collection failed ({details})."
         return entries, truncated, warning
+
+    def restore_new_app(self, app: str, entries: dict[str, bytes]) -> int:
+        """Publish one complete, unregistered volume. Never merge with a previous installation."""
+        name = validate_app_name(app)
+        prefix = f"appdata/{name}/"
+        meta = json.loads(entries.get(prefix + "meta.json", b"{}"))
+        if not isinstance(meta, dict) or meta.get("name") != name:
+            raise ValueError(f"Missing or mismatched metadata for '{name}'")
+        docker = meta.get("adapter") == "tier3_docker"
+        if docker:
+            dest = resolve_snap_safe_data_dir(str(meta.get("persistent_dir") or name), base_root=self.docker_data_root)
+        else:
+            dest = self.state_dir / "services" / name
+            if dest.parent.is_symlink() or dest.is_symlink():
+                raise ValueError(f"Invalid service home for '{name}'")
+        bucket = prefix + ("docker-data/" if docker else "service-home/")
+        files = {key: value for key, value in entries.items() if key.startswith(prefix) and key != prefix + "meta.json"}
+        if not files or any(not key.startswith(bucket) for key in files):
+            raise ValueError(f"Missing or unexpected data for '{name}'")
+
+        def check_destination() -> None:
+            if name in self._services:
+                raise FileExistsError(f"'{name}' is already registered on this phone")
+            if docker:
+                for svc in self._services.values():
+                    if svc.adapter != "tier3_docker":
+                        continue
+                    other = resolve_snap_safe_data_dir(svc.persistent_dir or svc.name, base_root=self.docker_data_root)
+                    if dest.is_relative_to(other) or other.is_relative_to(dest):
+                        raise FileExistsError(f"Restore would overlap an existing volume of '{svc.name}'")
+            if dest.is_symlink() or (dest.exists() and (not dest.is_dir() or any(dest.iterdir()))):
+                raise FileExistsError(f"Destination for '{name}' is not empty. Preserve and inspect it before restoring")
+
+        with self._service_op_lock(name):
+            with self._lock:
+                check_destination()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # A sibling directory gives us a single same-filesystem publication point.
+            with tempfile.TemporaryDirectory(prefix=f".restore-{name}-", dir=dest.parent) as tmp:
+                staged = Path(tmp) / "volume"
+                staged.mkdir(mode=0o700)
+                for key, raw in files.items():
+                    parts = key[len(bucket):].split("/")
+                    if any(part in ("", ".", "..") for part in parts):
+                        raise ValueError("Invalid relative file name in app backup")
+                    target = staged.joinpath(*parts)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("xb") as fh:
+                        os.fchmod(fh.fileno(), 0o600)
+                        fh.write(raw)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    # Keep read-back memory bounded on phones with large single-file volumes.
+                    with target.open("rb") as check:
+                        view = memoryview(raw)
+                        while view:
+                            chunk = check.read(min(len(view), 128 * 1024))
+                            if not chunk or chunk != view[:len(chunk)]:
+                                raise OSError("Restored file failed its read-back check")
+                            view = view[len(chunk):]
+                        if check.read(1):
+                            raise OSError("Unexpected trailing content in restored file")
+                with self._lock:
+                    check_destination()
+                    os.replace(staged, dest)
+        return len(files)
 
     def restore_app_backup_entries(self, app_files: dict[str, bytes]) -> list[str]:
         """Atomically restore `appdata/<name>/(docker-data|service-home)/...` files within confined dirs."""

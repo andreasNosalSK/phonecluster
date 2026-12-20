@@ -23,10 +23,28 @@ class HostCpuCapTests(unittest.TestCase):
             self.assertEqual(host_cpu_cap(6.0), 6.0)  # unknown CPU count: leave the limit alone
 
     def test_taskset_only_names_existing_cores(self):
-        with mock.patch.object(supervisor.os, "cpu_count", return_value=4):
+        with mock.patch.object(supervisor.os, "cpu_count", return_value=4), \
+                mock.patch.object(supervisor.os, "sched_getaffinity", create=True, return_value={0, 1, 2, 3}):
             cmd = ServiceSupervisor._build_polite_cmd(None, "run-app", 6.0)  # type: ignore[arg-type]
             self.assertIn("taskset -c 0-3 ", cmd)
             self.assertIn("taskset -c 0-1 ", ServiceSupervisor._build_polite_cmd(None, "run-app", 1.5))  # type: ignore[arg-type]
+
+    def test_taskset_uses_sparse_allowed_cpus_and_rounds_fractional_caps_up(self):
+        with mock.patch.object(supervisor.os, "cpu_count", return_value=8), \
+                mock.patch.object(supervisor.os, "sched_getaffinity", create=True, return_value={4, 6}):
+            for limit, cpus in ((0.5, "4"), (1.5, "4,6"), (8.0, "4,6")):
+                with self.subTest(limit=limit):
+                    cmd = ServiceSupervisor._build_polite_cmd(None, "run-app", limit)  # type: ignore[arg-type]
+                    self.assertIn(f"taskset -c {cpus} ", cmd)
+
+    def test_taskset_skipped_without_a_usable_mask(self):
+        for error in (None, OSError(), AttributeError(), NotImplementedError()):
+            with self.subTest(error=error), mock.patch.object(
+                supervisor.os, "sched_getaffinity", create=True, return_value=set(), side_effect=error
+            ):
+                cmd = ServiceSupervisor._build_polite_cmd(None, "run-app", 2.0)  # type: ignore[arg-type]
+                self.assertNotIn("taskset", cmd)
+                self.assertIn("nice -n 19", cmd)
 
     def test_docker_run_gets_the_capped_value(self):
         called: list[list[str]] = []

@@ -723,12 +723,12 @@ fi
 # A Master installed without the wizard still gets a working config (LAN IP, fresh secret token).
 if [[ "${ROLE}" == "master" && ! -f "${INSTALL_DIR}/config/cluster.json" ]]; then
   echo "Creating ${INSTALL_DIR}/config/cluster.json for Master '${NODE_ID}'..."
-  python3 - "${INSTALL_DIR}" <<'PYMASTER' || echo "Warning: could not create the cluster config; run 'pc wizard' later." >&2
+  python3 - "${INSTALL_DIR}" "${NODE_ID}" <<'PYMASTER' || echo "Warning: could not create the cluster config; run 'pc wizard' later." >&2
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from phonecluster.onboard import ensure_master_cluster_config
-res = ensure_master_cluster_config(Path(sys.argv[1]) / "config" / "cluster.json")
+res = ensure_master_cluster_config(Path(sys.argv[1]) / "config" / "cluster.json", master_id=sys.argv[2])
 print(f"  Config ready at {res['path']}")
 PYMASTER
 fi

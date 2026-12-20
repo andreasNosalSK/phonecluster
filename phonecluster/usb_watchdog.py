@@ -11,7 +11,8 @@ Zero external dependencies (Python 3.9+ stdlib only). Integrates cleanly with
   `0660` Unix domain socket (`/run/phonecluster/usb-recover.sock`) authenticated
   via `SO_PEERCRED` to the root-owned `phonecluster-usb-recover.py` helper.
 - Mode-aware 3-stage escalation (`adb` vs Layer-3 `/30`) with Pi-safe `uhubctl`
-  checks that hard-refuse ganged hubs or hubs sharing Ethernet/mounted disks.
+  checks that refuse power cuts to batteryless phones, ganged hubs or hubs
+  sharing Ethernet/mounted disks.
 """
 
 from __future__ import annotations
@@ -82,6 +83,16 @@ def _shares_hub_prefix(dev_bus_port: str, hub_loc: str) -> bool:
     if "-" in hub_loc:
         return dev_bus_port == hub_loc or dev_bus_port.startswith(f"{hub_loc}.")
     return dev_bus_port.startswith(f"{hub_loc}-")
+
+
+def usb_power_cut_refusal(cfg: ClusterConfig, node: NodeConfig) -> str:
+    """Keep the supply on even if another node ID points to the same USB device."""
+    serial = node_usb_serial(node)
+    if node.no_battery or any(
+        other.no_battery and node_usb_serial(other) == serial for other in cfg.nodes
+    ):
+        return "USB power must stay on for a phone configured without a battery (no_battery=true)."
+    return ""
 
 
 def verify_uhubctl_safety(
@@ -650,13 +661,19 @@ class UsbFreezeWatchdog:
                     "detail": "Stage 3 uhubctl is disabled (usb_watchdog.allow_uhubctl=false).",
                 }
             else:
-                safety = verify_uhubctl_safety(
-                    serial,
-                    sys_bus_usb=self.sys_bus_usb,
-                    proc_mounts=self.proc_mounts,
-                    sys_block_dir=self.sys_block_dir,
-                    cmd_runner=self._cmd_runner,
-                )
+                # Forced recovery bypasses cooldown, never the phone's power policy.
+                with self.controller.config_lock:
+                    refusal = usb_power_cut_refusal(self.controller.config, node)
+                if refusal:
+                    safety = {"safe": False, "reason": refusal}
+                else:
+                    safety = verify_uhubctl_safety(
+                        serial,
+                        sys_bus_usb=self.sys_bus_usb,
+                        proc_mounts=self.proc_mounts,
+                        sys_block_dir=self.sys_block_dir,
+                        cmd_runner=self._cmd_runner,
+                    )
                 if not safety.get("safe"):
                     result = {
                         "node_id": node.id,
@@ -685,7 +702,8 @@ class UsbFreezeWatchdog:
                         "mode": mode,
                         "serial": serial,
                         "stage": 3,
-                        "action": "stage3_uhubctl_cycle",
+                        # The helper may see a newer cluster.json than the watchdog.
+                        "action": "stage3_uhubctl_refused" if resp.get("power_cut_refused") else "stage3_uhubctl_cycle",
                         "hub_location": safety["hub_location"],
                         "port": safety["port"],
                         "ok": bool(resp.get("ok")),

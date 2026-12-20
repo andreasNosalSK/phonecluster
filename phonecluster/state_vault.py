@@ -1110,12 +1110,17 @@ def create_worker_state_snapshot(
         if isinstance(s, dict) and s.get("name") and (not app_filter or s.get("name") == app_filter)
     )
 
+    app_collection: dict[str, dict[str, Any]] = {}
     if backup_app_data and hasattr(supervisor, "collect_app_backup_entries"):
         per_app_cap = max(1, int(max_app_backup_mb)) * 1024 * 1024
         for svc_name in running_profiles:
+            report: dict[str, Any] = {}
             app_entries, truncated, app_warn = supervisor.collect_app_backup_entries(
-                svc_name, max_bytes=per_app_cap
+                svc_name, max_bytes=per_app_cap, report=report
             )
+            if truncated or app_warn or f"appdata/{svc_name}/meta.json" not in app_entries:
+                report["complete"] = False
+            app_collection[svc_name] = report
             entries.update(app_entries)
             if truncated:
                 warnings.append(f"App '{svc_name}' persistent data exceeded {max_app_backup_mb} MB cap (partially archived).")
@@ -1131,6 +1136,7 @@ def create_worker_state_snapshot(
         "to_ref": to_ref,
         "running_profiles": running_profiles,
         "backup_app_data": bool(backup_app_data),
+        "app_collection": app_collection,
         "warnings": warnings,
     }
 

@@ -108,7 +108,7 @@ from phonecluster.usb_hardening import (
     node_usb_subnet_info,
     validate_usb_pin_serial,
 )
-from phonecluster.usb_watchdog import verify_uhubctl_safety
+from phonecluster.usb_watchdog import usb_power_cut_refusal, verify_uhubctl_safety
 
 MAX_REQUEST_BYTES = 4096
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
@@ -181,6 +181,11 @@ _VALID_HUB_LOC_RE = re.compile(r"^[0-9]+(?:-[0-9]+(?:\.[0-9]+)*)?$")
 _VALID_RECOVERY_ACTIONS = frozenset({"uhubctl_off", "uhubctl_on", "wan_route_enable", "wan_route_disable"})
 
 
+def _power_cut_refused(reason: str) -> dict[str, Any]:
+    """Tell the watchdog that no power command was issued."""
+    return {"ok": False, "error": reason, "power_cut_refused": True}
+
+
 def execute_recovery_request(
     req: dict[str, Any],
     *,
@@ -232,11 +237,17 @@ def execute_recovery_request(
 
     runner = cmd_runner or subprocess.run
 
-    # Opt-in Action: Per-port uhubctl power off/on for ChargeLoop (re-checked server-side!)
-    if raw_action in {"uhubctl_off", "uhubctl_on"}:
+    # Stage 3 and ChargeLoop must enforce the same policy for any power cut.
+    if stage == 3 or raw_action in {"uhubctl_off", "uhubctl_on"}:
         if not cfg.usb_watchdog.allow_uhubctl:
-            return {"ok": False, "error": "uhubctl is disabled in cluster.json (usb_watchdog.allow_uhubctl=false)"}
-        if raw_action == "uhubctl_off":
+            reason = "uhubctl is disabled in cluster.json (usb_watchdog.allow_uhubctl=false)"
+            if stage == 3:
+                return _power_cut_refused(f"Stage 3 {reason}")
+            return {"ok": False, "error": reason}
+        if stage == 3 or raw_action == "uhubctl_off":
+            refusal = usb_power_cut_refusal(cfg, node)
+            if refusal:
+                return _power_cut_refused(refusal)
             safety = verify_uhubctl_safety(
                 enrolled_serial,
                 sys_bus_usb=sys_bus_usb,
@@ -245,10 +256,29 @@ def execute_recovery_request(
                 cmd_runner=cmd_runner,
             )
             if not safety.get("safe"):
-                return {"ok": False, "error": str(safety.get("reason") or "uhubctl safety verification failed")}
+                return _power_cut_refused(str(safety.get("reason") or "uhubctl safety verification failed"))
             hub_loc = str(safety["hub_location"])
             port_num = int(safety["port"])
-            power_arg = "off"
+            # The hub probe can take several seconds. Check for configuration
+            # changes and hot swaps before acting on the earlier port mapping.
+            try:
+                current = load_config(config_path)
+                target = current.get_node(node_id)
+            except (OSError, KeyError, ValueError):
+                return _power_cut_refused("Cannot revalidate the USB power policy")
+            if (
+                not current.usb_watchdog.allow_uhubctl
+                or node_usb_mode(target) != mode
+                or node_usb_serial(target) != enrolled_serial
+            ):
+                return _power_cut_refused("USB configuration changed during hub probe")
+            refusal = usb_power_cut_refusal(current, target)
+            if refusal:
+                return _power_cut_refused(refusal)
+            live = find_usb_device_by_serial(enrolled_serial, sys_bus_usb=sys_bus_usb)
+            if not live or not safety.get("bus_port") or live.get("bus_port") != safety["bus_port"]:
+                return _power_cut_refused("USB device changed during hub probe")
+            power_arg = "cycle" if stage == 3 else "off"
         else:
             hub_loc = str(req.get("hub_location") or "").strip()
             raw_port = req.get("port")
@@ -270,8 +300,9 @@ def execute_recovery_request(
             if probe.returncode != 0 or "ganged" in probe_out or not any(k in probe_out for k in ("per-port", "individual", "ppps")):
                 return {"ok": False, "error": f"Hub '{hub_loc}' did not confirm per-port power switching"}
             power_arg = "on"
+        delay = ["-d", "2"] if stage == 3 else []
         r = runner(
-            ["uhubctl", "-a", power_arg, "-l", hub_loc, "-p", str(port_num)],
+            ["uhubctl", "-a", power_arg, *delay, "-l", hub_loc, "-p", str(port_num)],
             shell=False,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -280,6 +311,14 @@ def execute_recovery_request(
         )
         if r.returncode != 0:
             return {"ok": False, "error": f"uhubctl {power_arg} failed: {(r.stderr or r.stdout).strip()[:200]}"}
+        if stage == 3:
+            return {
+                "ok": True,
+                "stage": 3,
+                "hub_location": hub_loc,
+                "port": port_num,
+                "detail": f"Power-cycled hub {hub_loc} port {port_num} for '{node_id}' ({enrolled_serial})",
+            }
         return {
             "ok": True,
             "action": raw_action,
@@ -400,37 +439,7 @@ def execute_recovery_request(
             "detail": f"Re-enumerated {dev['bus_port']} (serial={enrolled_serial}) via sysfs authorized toggle",
         }
 
-    # Stage 3: Opt-in per-port uhubctl power cycle (re-checked server-side!)
-    if not cfg.usb_watchdog.allow_uhubctl:
-        return {"ok": False, "error": "Stage 3 uhubctl is disabled in cluster.json (usb_watchdog.allow_uhubctl=false)"}
-    safety = verify_uhubctl_safety(
-        enrolled_serial,
-        sys_bus_usb=sys_bus_usb,
-        proc_mounts=proc_mounts,
-        sys_block_dir=sys_block_dir,
-        cmd_runner=cmd_runner,
-    )
-    if not safety.get("safe"):
-        return {"ok": False, "error": str(safety.get("reason") or "uhubctl safety verification failed")}
-    hub_loc = str(safety["hub_location"])
-    port_num = int(safety["port"])
-    r = runner(
-        ["uhubctl", "-a", "cycle", "-d", "2", "-l", hub_loc, "-p", str(port_num)],
-        shell=False,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=20.0,
-    )
-    if r.returncode != 0:
-        return {"ok": False, "error": f"uhubctl cycle failed: {(r.stderr or r.stdout).strip()[:200]}"}
-    return {
-        "ok": True,
-        "stage": 3,
-        "hub_location": hub_loc,
-        "port": port_num,
-        "detail": f"Power-cycled hub {hub_loc} port {port_num} for '{node_id}' ({enrolled_serial})",
-    }
+    return {"ok": False, "error": "Unsupported recovery request"}
 
 
 def handle_client_connection(

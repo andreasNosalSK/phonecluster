@@ -87,11 +87,14 @@ class _FakeSupervisor:
     def list_services(self):
         return [{"name": n} for n in self._services]
 
-    def collect_app_backup_entries(self, name, *, max_bytes):
-        meta = json.dumps({"name": name, "persistent_dir": name}).encode()
+    def collect_app_backup_entries(self, name, *, max_bytes, report=None):
+        meta = json.dumps({"name": name, "persistent_dir": name, "adapter": "tier3_docker",
+                           "manifest": {"_deployment_id": self._services[name]["deployment_id"]}}).encode()
         entries = {f"appdata/{name}/meta.json": meta}
         for rel, blob in self._data.get(name, {}).items():
             entries[f"appdata/{name}/{rel}"] = blob
+        if report is not None:
+            report.update(complete=True, omitted_files=0, skipped_directories=0, reasons={})
         return entries, False, ""
 
 
@@ -135,6 +138,13 @@ class FakeCluster:
         svcs = self.services[node.id]
         if method == "GET" and path == "/services":
             return 200, {"services": list(svcs.values())}
+        if path == "/services/deploy-if-absent":
+            name = payload["name"]
+            if name in svcs:
+                return 409, {"error": "already registered"}
+            self.add_service(node.id, name)
+            svcs[name]["deployment_id"] = payload["move_id"]
+            return 200, {"deployed": True, "node_id": node.id, "service": dict(svcs[name])}
         if path in ("/services/deploy", "/services/deploy-new"):
             dep = self.add_service(node.id, payload["name"])
             return 200, {"deployed": True, "service": svcs[payload["name"]]}
@@ -157,7 +167,7 @@ class FakeCluster:
                 store_local=False, return_archive_b64=True, app_filter=payload.get("app_filter", ""),
             )
             return 200, {**res, "ok": True}
-        if path == "/backup/restore-app":
+        if path == "/backup/restore-app-new":
             from phonecluster.state_vault import read_and_verify_snapshot_bytes
 
             if payload["app"] in svcs:
@@ -166,7 +176,8 @@ class FakeCluster:
             _m, entries, _p = read_and_verify_snapshot_bytes(raw)
             mine = {k: v for k, v in entries.items() if k.startswith(f"appdata/{payload['app']}/")}
             self.restored[node.id] = mine
-            return 200, {"restored": True, "files_restored": len(mine)}
+            return 200, {"restored": True, "files_restored": len(mine) - 1, "app": payload["app"],
+                         "node_id": node.id, "snapshot_id": _m["snapshot_id"], "archive_sha256": payload["archive_sha256"]}
         return 404, {"error": "Not found"}
 
 
@@ -526,7 +537,7 @@ class FailoverTests(ClusterFixture):
         self.cluster.online["w1"] = True
         self.poll(1)
         self.assertEqual(self.record("web")["node_id"], "w1")
-        self.assertFalse([c for c in self.cluster.calls if c[2] == "/services/deploy"])
+        self.assertFalse([c for c in self.cluster.calls if c[2].startswith("/services/deploy")])
 
         planned = self.go_down("w1")
         self.assertIn(("redeploy", "web"), planned)
@@ -534,11 +545,12 @@ class FailoverTests(ClusterFixture):
         self.assertEqual(self.record("web")["env"], {"TZ": "UTC"})
         st = self.fo_state()
         self.assertEqual(st["stale_copies"]["web"], [
-            {"node_id": "w1", "deployment_id": old_dep, "since": mock.ANY, "reason": "auto failover"}])
+            {"node_id": "w1", "deployment_id": old_dep, "installation_id": self.record("web")["installation_id"],
+             "since": mock.ANY, "reason": "auto failover"}])
         self.assertIn("failover:web:moved", self.alerts.keys())
-        self.assertEqual(sum(1 for c in self.cluster.calls if c[2] == "/services/deploy"), 1)
+        self.assertEqual(sum(1 for c in self.cluster.calls if c[2] == "/services/deploy-if-absent"), 1)
         self.poll(5)
-        self.assertEqual(sum(1 for c in self.cluster.calls if c[2] == "/services/deploy"), 1)  # acts once
+        self.assertEqual(sum(1 for c in self.cluster.calls if c[2] == "/services/deploy-if-absent"), 1)  # acts once
 
     def test_stateful_app_is_not_moved_and_gets_a_restore_offer(self):
         self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes()})
@@ -826,7 +838,7 @@ class FailoverTests(ClusterFixture):
         self.cluster.online["w2"] = True
         self.poll(3)
         self.assertEqual(self.record("web")["node_id"], "w2")
-        self.assertEqual(sum(1 for c in self.cluster.calls if c[2] == "/services/deploy"), 1)
+        self.assertEqual(sum(1 for c in self.cluster.calls if c[2] == "/services/deploy-if-absent"), 1)
         self.assertEqual(len([e for e in self.fo_state()["events"] if e["kind"] == "held" and e.get("app")]), 1)
 
     def test_queued_move_skips_a_newly_pinned_app(self):
@@ -908,8 +920,17 @@ class CliTests(ClusterFixture):
             rc = cli.main(["--config", str(self.cfg_path), *argv])
         return rc, buf.getvalue()
 
+    def test_uncertain_target_does_not_offer_a_blind_retry(self):
+        with self.fo.store().edit() as st:
+            st["pending"]["db"] = {"app": "db", "from_node": "w1", "uncertain_target": "w2"}
+        rc, text = self.run_cli("failover", "status")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("CHECK BOTH COPIES: 'db' on w1 and w2", text)
+        self.assertNotIn("No verified backup exists", text)
+
     def test_backup_and_failover_commands(self):
-        self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes()})
+        # Count two volume files. The archive's meta.json is never installed.
+        self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes(), "docker-data/app.ini": b"enabled=1"})
         rc, out = self.run_cli("backup", "run")
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"db: OK - saved [\d.]+ K?B from w1")
@@ -1187,6 +1208,11 @@ class DashboardActionTests(ClusterFixture):
         self.assertIn("pc dashboard-login on", out["error"])
 
         self.ctrl.config.dashboard_require_auth = True
+        for field in ("expected_source", "expected_generation", "expected_snapshot"):
+            code, out = self.req("/api/failover/restore", {**body, field: "previous"})
+            self.assertEqual(code, 409, out)
+            self.assertIn("offer changed", out["error"])
+            self.assertFalse(self.cluster.restored)
         code, out = self.req("/api/failover/restore", {**body, "confirm": "nope"})
         self.assertEqual(code, 400)
         self.assertIn("Type the app name (db) to confirm", out["error"])

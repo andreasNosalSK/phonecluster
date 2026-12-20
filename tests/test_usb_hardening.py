@@ -16,6 +16,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+from phonecluster import phone_details
 from phonecluster.cli import main as cli_main
 from phonecluster.config import (
     AdbNodeConfig,
@@ -721,6 +722,126 @@ class TestUsbWatchdogAndSocketHelper(unittest.TestCase):
             self.assertEqual(ev_cap["action"], "rate_limited_hourly")
             self.assertFalse(ev_cap["ok"])
 
+    def test_batteryless_watchdog_keeps_power_on_and_records_refusal(self) -> None:
+        cfg = _make_usb_cluster_config(watchdog_enabled=True, allow_uhubctl=True, dual_plane=True)
+        node = cfg.get_node("usb1")
+        node.no_battery = True
+        ctrl = MasterController(cfg)
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "phonecluster.usb_watchdog.verify_uhubctl_safety",
+            return_value={"safe": True, "hub_location": "1-1", "port": 1},
+        ) as probe:
+            root = Path(td)
+            _create_fake_usb_device(root / "sys", "1-1.1", vid="18d1", pid="4ee1", serial=node.usb_serial)
+            clock = [1000.0]
+            sent: list[int] = []
+            wd = UsbFreezeWatchdog(
+                ctrl, state_dir=root / "state", sys_bus_usb=root / "sys",
+                socket_call_fn=lambda sp, payload, to: sent.append(payload["stage"]) or {"ok": True},
+                wifi_reconcile_fn=lambda n: {"ok": True}, now_fn=lambda: clock[0],
+            )
+            wd._manual_fail_counts[node.id] = 4
+            for stage in (1, 2):
+                self.assertEqual(wd.evaluate_node(node)["stage"], stage)
+                clock[0] += 350
+            auto = wd.evaluate_node(node)
+            forced = wd.evaluate_node(node, force=True, stage_override=3)
+            for event in (auto, forced):
+                self.assertFalse(event["ok"])
+                self.assertEqual(event["action"], "stage3_uhubctl_refused")
+                self.assertIn("no_battery", event["detail"])
+            self.assertEqual(sent, [1, 2])
+            self.assertEqual(len(wd._reset_history[node.id]), 2)
+            probe.assert_not_called()
+            timeline = phone_details.connection_details(ctrl, node.id, watchdog=wd)["timeline"]
+            self.assertIn("refused", timeline[0]["text"])
+            self.assertIn("without a battery", timeline[0]["detail"])
+
+    def test_batteryless_helper_reloads_policy_and_allows_power_restoration(self) -> None:
+        helper = _load_recover_helper()
+        cfg = _make_usb_cluster_config(watchdog_enabled=True, allow_uhubctl=True)
+        node = cfg.get_node("usb1")
+        node.no_battery = True
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cluster.json"
+            save_config(cfg, cfg_path)
+            dev = _create_fake_usb_device(root / "sys", "1-4.2", vid="18d1", pid="4ee1", serial=node.usb_serial)
+            runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "Hub 1-4 [ppps]", ""))
+
+            def request(**fields):
+                return helper.execute_recovery_request(
+                    {"node_id": node.id, "serial": node.usb_serial, **fields},
+                    config_path=cfg_path, sys_bus_usb=root / "sys", cmd_runner=runner,
+                    proc_mounts=root / "no_mounts", sys_block_dir=root / "no_block", sleep_fn=lambda s: None,
+                )
+
+            # A caller cannot override cluster.json or select a second ID for the same serial.
+            for fields in ({"stage": 3}, {"action": "uhubctl_off"}):
+                denied = request(no_battery=False, **fields)
+                self.assertFalse(denied["ok"])
+                self.assertTrue(denied["power_cut_refused"])
+                self.assertIn("no_battery", denied["error"])
+            alias = cfg.get_node("usb2")
+            alias.usb_serial = node.usb_serial
+            save_config(cfg, cfg_path)
+            self.assertTrue(request(node_id=alias.id, stage=3)["power_cut_refused"])
+            runner.assert_not_called()
+
+            self.assertTrue(request(stage=1)["ok"])
+            self.assertTrue(request(stage=2)["ok"])
+            self.assertEqual((dev / "authorized").read_text(encoding="utf-8").strip(), "1")
+            self.assertTrue(request(action="uhubctl_on", hub_location="1-4", port=2)["ok"])
+            self.assertEqual(runner.call_args.args[0], ["uhubctl", "-a", "on", "-l", "1-4", "-p", "2"])
+
+    def test_helper_rechecks_policy_and_device_after_hub_probe(self) -> None:
+        helper = _load_recover_helper()
+        cfg = _make_usb_cluster_config(allow_uhubctl=True)
+        node = cfg.get_node("usb1")
+        for change, fields in (("policy", {"stage": 3}), ("device", {"action": "uhubctl_off"})):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg_path = root / "cluster.json"
+                node.no_battery = False
+                save_config(cfg, cfg_path)
+                dev = _create_fake_usb_device(root / "sys", "1-4.2", vid="18d1", pid="4ee1", serial=node.usb_serial)
+
+                def probe(argv, **kwargs):
+                    self.assertEqual(argv, ["uhubctl", "-l", "1-4"])
+                    if change == "policy":
+                        node.no_battery = True
+                        save_config(cfg, cfg_path)
+                    else:
+                        (dev / "serial").write_text("OTHER001\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, "Hub 1-4 [ppps]", "")
+
+                result = helper.execute_recovery_request(
+                    {"node_id": node.id, "serial": node.usb_serial, **fields},
+                    config_path=cfg_path, sys_bus_usb=root / "sys", cmd_runner=probe,
+                    proc_mounts=root / "no_mounts", sys_block_dir=root / "no_block",
+                )
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["power_cut_refused"])
+                self.assertIn("no_battery" if change == "policy" else "device changed", result["error"])
+
+    def test_watchdog_reports_newer_helper_power_policy_as_refusal(self) -> None:
+        cfg = _make_usb_cluster_config(watchdog_enabled=True, allow_uhubctl=True)
+        node = cfg.get_node("usb1")
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "phonecluster.usb_watchdog.verify_uhubctl_safety",
+            return_value={"safe": True, "hub_location": "1-1", "port": 1},
+        ):
+            root = Path(td)
+            _create_fake_usb_device(root / "sys", "1-1.1", vid="18d1", pid="4ee1", serial=node.usb_serial)
+            wd = UsbFreezeWatchdog(
+                MasterController(cfg), state_dir=root / "state", sys_bus_usb=root / "sys",
+                socket_call_fn=lambda *args: {"ok": False, "power_cut_refused": True, "error": "no_battery=true"},
+            )
+            event = wd.evaluate_node(node, force=True, stage_override=3)
+            self.assertEqual(event["action"], "stage3_uhubctl_refused")
+            self.assertEqual(event["detail"], "no_battery=true")
+            self.assertEqual(wd._reset_history[node.id], [])
+
     def test_uhubctl_safety_refuses_ganged_pi_ethernet_and_mounted_disks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -884,6 +1005,14 @@ class TestUsbWatchdogAndSocketHelper(unittest.TestCase):
             )
             self.assertTrue(res_s3["ok"])
             self.assertIn(["uhubctl", "-a", "cycle", "-d", "2", "-l", "1-4", "-p", "2"], uh_cmds)
+
+            res_off = helper.execute_recovery_request(
+                {"node_id": "usb1", "serial": "SERL3001", "action": "uhubctl_off"},
+                config_path=cfg_path, sys_bus_usb=sys_usb, cmd_runner=fake_uhub,
+                proc_mounts=root / "no_mounts", sys_block_dir=root / "no_block",
+            )
+            self.assertTrue(res_off["ok"])
+            self.assertEqual(uh_cmds[-1], ["uhubctl", "-a", "off", "-l", "1-4", "-p", "2"])
 
 
 class TestDoctorCliAndDashboardTab5(unittest.TestCase):

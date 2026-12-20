@@ -6478,7 +6478,7 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
     for app in apps:
         try:
             res = mgr.run_backup(app) if action == "run" else mgr.run_verify(app)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             res = {"ok": False, "app": app, "error": str(exc)}
         results.append(res)
         if not as_json:
@@ -6637,11 +6637,27 @@ def _app_backups_recorded(args: argparse.Namespace) -> bool:
 @_needs("master")
 def _cmd_failover(args: argparse.Namespace) -> int:
     from .app_backups import describe_age
+    from .failover import source_unreachable
 
     ctrl, _cfg_path = _reliability_ctrl(args)
     mgr = ctrl.failover
     action = getattr(args, "failover_action", None) or "status"
     as_json = bool(getattr(args, "json", False))
+    if action == "reconcile":
+        try:
+            result = mgr.reconcile(args.app, confirmed=bool(args.yes))
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            print(f"Cannot reconcile '{args.app}': {exc}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(result, indent=2))
+        elif result["cleared"]:
+            print(f"Cleared the interrupted recovery record for '{args.app}'. Worker services and data are unchanged.")
+        else:
+            print(f"Recorded owner for '{args.app}' is {result['owner']}. Check {result['from_node']} and {result['target']}.")
+            print("Confirm no operation is in flight, one authoritative copy and safe routing. Inspect any staged data.")
+            print(f"Only then run pc failover reconcile {args.app} --yes to clear the incident.")
+        return 0
     if action in {"status", "events"}:
         live = {snap.node.id: snap for snap in ctrl.poll_health() if snap.node.role == "worker"} if action == "status" else {}
         st = mgr.status(event_limit=int(getattr(args, "limit", 20) or 20))
@@ -6655,7 +6671,9 @@ def _cmd_failover(args: argparse.Namespace) -> int:
             print(f"Automatic failover: {'ON' if st['enabled'] else 'OFF'} "
                   f"(acts after {st['grace_sec']}s and {st['min_failed_polls']} missed polls; "
                   f"old copies on returning phones: {st['return_action']})")
-            rows = [[nid, "reachable" if snap.online else f"UNREACHABLE ({(snap.error or 'no reply')[:60]})"]
+            rows = [[nid, "reachable" if snap.online else
+                     ("UNREACHABLE" if source_unreachable(snap) else "HEALTH UNKNOWN") +
+                     f" ({(snap.error or 'no reply')[:60]})"]
                     for nid, snap in sorted(live.items())]
             if rows:
                 print(_fmt_table(["NODE", "NOW"], rows))
@@ -6667,6 +6685,11 @@ def _cmd_failover(args: argparse.Namespace) -> int:
                 }.get(m, m) if a not in unfenced else 'alert + offer restore (auto restore needs "fencing": "operator")']
                     for a, m in st["app_modes"].items()]))
             for p in st["pending"]:
+                if p.get("uncertain_target"):
+                    print(f"\nCHECK BOTH COPIES: '{p['app']}' on {p['from_node']} and {p['uncertain_target']}.")
+                    print("  The destination is unconfirmed. Automatic retries are paused. Inspect with pc apps ps.")
+                    print(f"  Check the placement with pc failover reconcile {p['app']}")
+                    continue
                 when = describe_age(p.get("backup_created_at"), now) if p.get("backup_created_at") else ""
                 print(f"\nWAITING: '{p['app']}' is down with {p['from_node']} (since {describe_age(p.get('since'), now)}).")
                 if p.get("backup_snapshot_id"):
@@ -6720,7 +6743,7 @@ def _cmd_failover(args: argparse.Namespace) -> int:
         else:
             print("  This app keeps no data; it is simply redeployed.")
         try:
-            res = mgr.restore(app, to_node=plan["to_node"], confirmed=True, snapshot_id=snap_id)
+            res = mgr.restore(app, to_node=plan["to_node"], confirmed=True, snapshot_id=snap_id, expected_plan=plan)
         except (KeyError, ValueError, RuntimeError, OSError) as exc:
             print(f"Error: {exc.args[0] if isinstance(exc, KeyError) and exc.args else exc}", file=sys.stderr)
             return 1
@@ -7084,8 +7107,18 @@ def _cmd_help(args: argparse.Namespace) -> int:
     return main([*topic, "-h"])
 
 
+def _print_add_methods() -> None:
+    print("  - Android or Ubuntu Touch: turn on USB debugging, plug it in, then run: pc add")
+    print("  - A Linux phone with SSH (postmarketOS, Mobian...): pc add <user>@<phone-ip>")
+    print("  - Over Wi-Fi without a cable, run pc pair and follow the instructions it prints")
+
+
 def _cmd_add(args: argparse.Namespace) -> int:
     """Add a phone the simplest way that fits what is connected."""
+    if getattr(args, "no_pair", False):
+        print("Ways to add a phone (preview only):")
+        _print_add_methods()
+        return 0
     base = ["-c", args.config] if getattr(args, "config", None) else []
     target = str(getattr(args, "target", "") or "").strip()
     if target:
@@ -7102,10 +7135,8 @@ def _cmd_add(args: argparse.Namespace) -> int:
         print(f"Found {len(seen)} phone(s) on USB or Wireless debugging. Setting them up (safe to repeat)...")
         return main([*base, "adb", "setup"])
     print("No phone is connected with USB debugging or Wireless debugging. Ways to add one:")
-    print("  - Android or Ubuntu Touch: turn on USB debugging, plug it in, then run: pc add")
-    print("  - A Linux phone with SSH (postmarketOS, Mobian...): pc add <user>@<phone-ip>")
-    print("  - Over Wi-Fi with no cable: pair now, then run the line it prints on the phone")
-    if getattr(args, "no_pair", False) or not sys.stdin.isatty():
+    _print_add_methods()
+    if not sys.stdin.isatty():
         print("Start Wi-Fi pairing with: pc pair")
         return 1
     print()
@@ -7181,7 +7212,7 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
         help="Add a phone: sets up phones on USB/Wireless debugging, or SSH (pc add user@host), or opens Wi-Fi pairing",
     )
     p_add.add_argument("target", nargs="?", default="", help="user@host of a Linux phone with SSH (optional)")
-    p_add.add_argument("--no-pair", action="store_true", help="Only explain the ways to add a phone; don't open pairing")
+    p_add.add_argument("--no-pair", action="store_true", help="Show instructions only, without scanning or setting up phones")
     p_add.set_defaults(func=_cmd_add)
 
     p_help = sub.add_parser("help", help="The most used commands, grouped (pc help all: every command)")
@@ -8449,6 +8480,11 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_fo_rs.add_argument("--snapshot", default="", help="Use this backup instead of the newest verified one")
     p_fo_rs.add_argument("--yes", action="store_true", help="Skip the data-loss confirmation")
     p_fo_rs.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_fo_rc = fo_sub.add_parser("reconcile", help="Check an interrupted failover without modifying worker data")
+    p_fo_rc.add_argument("app", help="App name")
+    p_fo_rc.add_argument("--yes", action="store_true",
+                         help="Confirm no outstanding request and safe placement, then clear the incident if checks pass")
+    p_fo_rc.add_argument("--json", action="store_true", help="Output raw JSON")
     p_fo.set_defaults(func=_cmd_failover)
 
     p_ups = sub.add_parser("ups", help="Configure or inspect built-in battery blackout detection & load shedding")

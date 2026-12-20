@@ -32,7 +32,7 @@ from .secrets_store import EncryptedSecretsStore, reconcile_secret_hydration
 from .ups_guard import ClusterUpsGuard
 from .wan_failover import WanFailoverController
 from .app_backups import AppBackupManager
-from .failover import FailoverManager
+from .failover import FailoverManager, source_unreachable
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
     build_auth_headers,
@@ -63,7 +63,7 @@ from .routing import (
 )
 from .transport import TransportManager
 from .usbhub import USB_MESH_DEFAULT_PORTS
-from .workertls import build_worker_opener, worker_request
+from .workertls import WorkerTLSError, build_worker_opener, worker_request
 
 LOG = logging.getLogger("phonecluster.master")
 
@@ -80,6 +80,11 @@ _MAX_JOBS_RESP_BYTES = 512 * 1024
 _MAX_HEALTH_JOBS_RESP_BYTES = _MAX_HEALTH_RESP_BYTES + _MAX_JOBS_RESP_BYTES + (16 * 1024)
 _MAX_CTRL_RESP_BYTES = 64 * 1024
 _MAX_JOB_TIMEOUT_SEC = 86400.0
+
+
+def _inconclusive_health_error(exc: Exception) -> bool:
+    """A TLS refusal or malformed reply cannot establish that the worker is down."""
+    return isinstance(getattr(exc, "reason", exc), (WorkerTLSError, ValueError, OverflowError, http.client.HTTPException))
 
 
 def _read_http_error_body(exc: urllib.error.HTTPError, limit: int) -> str:
@@ -105,6 +110,9 @@ class NodeSnapshot:
     latency_ms: float = 0.0
     health: dict[str, Any] = field(default_factory=dict)
     error: str = ""
+    # A rejected, untrusted or unreadable response is not evidence that the worker is down.
+    # None preserves compatibility with snapshots constructed before this distinction.
+    unreachable: bool | None = None
 
     @property
     def ready_for_jobs(self) -> bool:
@@ -455,7 +463,7 @@ class MasterController:
         )
         self._battery_save_config_fn: Callable[[], None] | None = None
         self._battery_ingress_manager: Any | None = None
-        self._node_online_state: dict[str, bool] = {}
+        self._node_online_state: dict[str, str] = {}
         self._node_overheated_state: dict[str, bool] = {}
         self._caps_lock = threading.Lock()
         self._combined_caps: dict[str, tuple[str, int, bool]] = {}
@@ -529,7 +537,7 @@ class MasterController:
         if node.no_battery:
             # A config push can lag behind polling. Keep CPU/thermal telemetry intact.
             health = {**health, "has_battery": False, "no_battery": True}
-        return NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=health)
+        return NodeSnapshot(node=node, online=True, latency_ms=latency_ms, health=health, unreachable=False)
 
     def _quick_unreachable(self, node: NodeConfig, host: str, port: int) -> str:
         """For a phone that did not answer its last poll, try a short TCP connect first.
@@ -564,6 +572,7 @@ class MasterController:
         tried: set[tuple[str, int]] = set()
         last_err = ""
         ran_full = False
+        inconclusive = False
         for _attempt in range(2):
             ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
             if (ctl_host, ctl_port) in tried:
@@ -584,6 +593,7 @@ class MasterController:
             t0 = time.monotonic()
             try:
                 with _DIRECT_OPENER.open(req, timeout=health_to) as resp:
+                    inconclusive = True  # even a truncated response establishes contact
                     data = read_json_object_bounded(resp, _MAX_HEALTH_RESP_BYTES, deadline_sec=health_to)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
@@ -598,16 +608,18 @@ class MasterController:
                     node=node,
                     online=False,
                     error=last_err,
+                    unreachable=False,
                 )
             except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError, ValueError, OverflowError) as exc:
+                inconclusive |= _inconclusive_health_error(exc)
                 last_err = str(exc)
                 self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
                 # If hysteresis failover just switched control plane, retry immediately on the new active plane
                 next_h, next_p, _ = self.transport.control_endpoint(node)
                 if (next_h, next_p) in tried:
                     break
-        self._note_reachability(node.id, False, full=ran_full)
-        return NodeSnapshot(node=node, online=False, error=last_err or "unreachable")
+        self._note_reachability(node.id, inconclusive, full=ran_full)
+        return NodeSnapshot(node=node, online=False, error=last_err or "unreachable", unreachable=not inconclusive)
 
     def check_node_health_and_jobs(self, node: NodeConfig) -> tuple[NodeSnapshot, dict[str, Any]]:
         """Query health + jobs for one worker, using authenticated GET /health-jobs once negotiated."""
@@ -628,6 +640,7 @@ class MasterController:
         tried: set[tuple[str, int]] = set()
         last_err = ""
         ran_full = False
+        inconclusive = False
         for _attempt in range(2):
             ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
             if (ctl_host, ctl_port) in tried:
@@ -653,6 +666,7 @@ class MasterController:
             t0 = time.monotonic()
             try:
                 with _DIRECT_OPENER.open(req, timeout=health_to) as resp:
+                    inconclusive = True
                     data = read_json_object_bounded(resp, _MAX_HEALTH_JOBS_RESP_BYTES, deadline_sec=health_to)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     health_obj = data.get("health")
@@ -689,6 +703,9 @@ class MasterController:
                         self._combined_caps[node.id] = (ctl_host, ctl_port, False)
                     snap = self.check_node_health(node)
                     if not snap.online:
+                        # The combined endpoint answered in this poll, even if the fallback timed out.
+                        snap.unreachable = False
+                        self._note_reachability(node.id, True)
                         return snap, {
                             "node_id": node.id,
                             "online": False,
@@ -701,7 +718,7 @@ class MasterController:
                 last_err = f"HTTP {exc.code}: {err_body}"
                 self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
                 self._note_reachability(node.id, True)  # it answered, so it is not down
-                return NodeSnapshot(node=node, online=False, error=last_err), {
+                return NodeSnapshot(node=node, online=False, error=last_err, unreachable=False), {
                     "node_id": node.id,
                     "online": False,
                     "error": last_err,
@@ -709,14 +726,15 @@ class MasterController:
                     "recent": [],
                 }
             except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError, ValueError, OverflowError) as exc:
+                inconclusive |= _inconclusive_health_error(exc)
                 last_err = str(exc)
                 self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
                 next_h, next_p, _ = self.transport.control_endpoint(node)
                 if (next_h, next_p) in tried:
                     break
-        self._note_reachability(node.id, False, full=ran_full)
+        self._note_reachability(node.id, inconclusive, full=ran_full)
         err_msg = last_err or "unreachable"
-        return NodeSnapshot(node=node, online=False, error=err_msg), {
+        return NodeSnapshot(node=node, online=False, error=err_msg, unreachable=not inconclusive), {
             "node_id": node.id,
             "online": False,
             "error": err_msg,
@@ -2142,9 +2160,18 @@ class MasterController:
             LOG.warning("Cluster cron tick error: %s", exc)
         for snap in snapshots:
             nid = snap.node.id
-            prev_on = self._node_online_state.get(nid)
-            self._node_online_state[nid] = bool(snap.online)
-            if prev_on is True and not snap.online:
+            previous = self._node_online_state.get(nid)
+            current = "online" if snap.online else ("offline" if source_unreachable(snap) else "unhealthy")
+            self._node_online_state[nid] = current
+            if current == "unhealthy" and previous != current:
+                self.alerts.dispatch(
+                    f"node:{nid}:unhealthy",
+                    f"Health unavailable for '{nid}'",
+                    f"Check '{nid}' and its control connection. New jobs are on hold. Existing services may still be running.",
+                    severity="warning",
+                    node_id=nid,
+                )
+            elif previous in ("online", "unhealthy") and current == "offline":
                 self.alerts.dispatch(
                     f"node:{nid}:offline",
                     f"Node '{nid}' Offline",
@@ -2152,7 +2179,7 @@ class MasterController:
                     severity="critical",
                     node_id=nid,
                 )
-            elif prev_on is False and snap.online:
+            elif previous in ("offline", "unhealthy") and snap.online:
                 self.alerts.dispatch(
                     f"node:{nid}:recovered",
                     f"Node '{nid}' Recovered",
@@ -2239,6 +2266,7 @@ class MasterController:
                     "tags": snap.node.tags,
                     "notes": snap.node.notes,
                     "online": snap.online,
+                    "health_unhealthy": not snap.online and not source_unreachable(snap),
                     "quarantined": is_q,
                     "cordoned": is_c,
                     "cordon_reason": getattr(snap.node, "cordon_reason", "") or "",

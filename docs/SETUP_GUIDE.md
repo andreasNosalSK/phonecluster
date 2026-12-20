@@ -16,6 +16,12 @@ dashboard running 24/7 (`--service`, asks for sudo once) and ends by showing the
 up the phones plugged in over USB or Wireless debugging, or opens Wi-Fi pairing; the options below are the same steps
 by hand. Reserve a fixed DHCP address for the Master and every phone in your router.
 
+On a new unattended installation, add `--node-id pi-main` to choose a custom Master ID.
+Reinstalling keeps the existing config and token. Run `pc add --no-pair` for instructions
+only. This preview skips discovery, device setup and pairing, even with an explicit target.
+Native workers choose CPUs from their allowed affinity mask. When the OS cannot report
+the mask they inherit the current affinity. Pinning limits placement, not CPU time.
+
 ### Option A: one command over ADB (USB cable or Wireless debugging)
 
 ```bash
@@ -511,6 +517,25 @@ pc backup verify /path/to/snap-....tar.gz   # check one archive file (the older 
 The dashboard shows the same per-app table, including last backup and last verified time, under
 **Apps → Backups & failover**, with **Back up now** and **Check** buttons per app (these need the dashboard token).
 
+**Upgrading an existing cluster.** Preserve an independent tested copy first. Upgrade the
+workers and Master together, then run `pc backup run <app>` and `pc backup verify <app>`
+for each data-bearing app. A worker must confirm collection in the embedded manifest.
+An unreadable, changing or oversized file fails that backup attempt. Fix file access,
+quiesce writes or review `auto_update.max_app_backup_mb` before retrying. Collection
+checks cannot guarantee a transactionally consistent database snapshot.
+
+Old archives lack proof of complete collection and installation identity. Keep them for
+offline recovery. They cannot qualify for failover, even by snapshot ID. A new backup
+assigns an ID to an existing installation. Normal moves and updates preserve it. Removing
+and installing the same app again starts a separate backup history for restore selection.
+The retention limit still applies to the whole app name.
+
+Even a manually selected snapshot needs its own successful verification. A legacy
+record with only one verified ID can vouch for that ID alone. Verification checks
+and snapshot metadata must match the current installation. Preserve old volumes
+before restoring. A restore refuses to merge files with a nonempty directory or a
+volume used by another app. Allow enough space for a complete staged copy.
+
 #### Automatic failover
 
 ```json
@@ -534,6 +559,25 @@ does nothing. If more than half of the workers (`max_down_fraction`, default `0.
 assumes its own network is down, moves nothing and sends one "Failover on hold" alert. Phones switched off on
 purpose by the charge loop are left alone. A Master restart starts every timer again.
 
+A worker that replies with an HTTP error, fails TLS validation or returns an unreadable
+health response is unavailable for new work. These responses cannot authorize a move.
+An incident stays open until the expected deployment reports that it is running.
+If the Master cannot confirm a deployment or undo a failed placement, check
+`pc failover status` and `pc apps ps` on both sides. A pending destination blocks
+automatic retries. Verify which copy owns the data before any manual recovery.
+
+Use `pc failover reconcile <app>` to check an interrupted operation. For an unchanged
+source placement, the destination inventory must be complete and contain no such
+service. This check cannot prove the original worker has stopped. If placement was
+already committed, the command requires both inventories and exactly the expected
+running destination instance. It refuses to guess when evidence is missing.
+
+Pause automation and verify independently that the earlier request has finished,
+the data and routes are correct, and there is a single authoritative copy. Inspect
+any staged files. Only then use `pc failover reconcile <app> --yes` to repeat the
+checks and clear the interrupted operation. Neither command starts, stops or removes
+worker services or data. Reconciliation does not replay the failed move.
+
 Moves and restores wait in a queue. Right before one runs, the Master checks again and skips it if the phone answers
 again, the app was redeployed or its settings changed, its mode changed (for example to `pinned`), or failover was
 turned off. If more phones went offline in the meantime, the move waits and runs once fewer are offline.
@@ -547,12 +591,16 @@ When a phone is down, each app on it is handled by its mode:
 | `auto_restore` | opt-in | Restored automatically on another phone from the newest **verified** backup, if it is younger than `auto_restore_max_age_hours`. Apps that keep data also need `"fencing": "operator"` (see below). Otherwise it falls back to `manual` and the alert says why. |
 | `pinned` | opt-in | Never moved (for example an app wired to a USB stick on that phone). It comes back with the phone. |
 
+For a profile with `move_requires_restore`, a plain `auto` override resolves to `manual`.
+Use `auto_restore` only after testing a fresh backup and the fencing procedure.
+
 **Fencing.** A phone that only *looks* offline (its Wi-Fi dropped, but it still runs) keeps its copy of the app
 running until it comes back. Then two copies run at once, and the old one's changes since the backup are kept
 aside on that phone. For an app that keeps data, automatic restore therefore runs only when you add
-`"fencing": "operator"` to its settings. That means you have made sure an unreachable copy can't keep working: for
-example, the phone has no battery and you cut its power, or the app copes with a second copy for a while. Without it,
-you get the alert with the restore command instead.
+`"fencing": "operator"` to its settings. This is a promise that an independent control
+prevents the original instance from writing, such as a storage system that revokes its
+write lease. A failed health check alone cannot provide fencing. Leave the app in
+manual mode if you cannot guarantee a single writer.
 
 ```text
 $ pc failover status

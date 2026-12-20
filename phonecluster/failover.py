@@ -46,6 +46,7 @@ import logging
 import queue
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +65,21 @@ FENCE_RETRY_SEC = 60.0
 
 # Node watch states
 ONLINE, SUSPECT, DOWN, RECOVERING = "online", "suspect", "down", "recovering"
+UNHEALTHY = "unhealthy"
+
+
+def source_unreachable(snap: Any) -> bool:
+    """Only a missed transport probe counts. A missing sample or an HTTP error cannot authorize a move."""
+    if getattr(snap, "online", None) is not False:
+        return False
+    missed = getattr(snap, "unreachable", None)
+    if missed is not None:
+        return missed is True
+    # Older pollers only supplied an error string. Require evidence of a connection failure.
+    error = str(getattr(snap, "error", "")).lower()
+    return not error.startswith("http ") and any(
+        reason in error for reason in ("timed out", "timeout", "connection refused", "unreachable", "no route to host")
+    )
 
 
 def record_generation(rec: dict[str, Any] | None) -> str:
@@ -144,6 +160,8 @@ class FailoverPolicy:
 
     def mode_for(self, app: str, *, stateful: bool) -> str:
         mode = str(self.apps.get(app, {}).get("mode") or "")
+        if stateful and mode == "auto":
+            return "manual"  # Never deploy an empty instance of a data-bearing profile.
         if mode:
             return mode
         return "manual" if stateful else "auto"
@@ -174,15 +192,22 @@ class NodeHealthTracker:
     def __init__(self) -> None:
         self.nodes: dict[str, NodeWatch] = {}
 
-    def observe(self, node_id: str, online: bool, now: float, pol: FailoverPolicy, error: str = "") -> str | None:
+    def observe(self, node_id: str, online: bool, now: float, pol: FailoverPolicy, error: str = "",
+                *, unreachable: bool = True) -> str | None:
         w = self.nodes.setdefault(node_id, NodeWatch())
+        if not online and not unreachable:
+            # Break both streaks. Neither a relocation nor a recovery is justified.
+            changed = w.state != UNHEALTHY
+            w.state, w.last_error = UNHEALTHY, error
+            w.fail_count, w.first_fail_at, w.ok_since = 0, 0.0, 0.0
+            return UNHEALTHY if changed else None
         if online:
             w.fail_count = 0
             w.first_fail_at = 0.0
             if w.state == SUSPECT:
                 w.state = ONLINE  # a blip: never reached the grace period
                 return "blip"
-            if w.state == DOWN:
+            if w.state in (DOWN, UNHEALTHY):
                 w.state = RECOVERING
                 w.ok_since = now
                 if pol.recovery_sec <= 0:
@@ -194,7 +219,7 @@ class NodeHealthTracker:
                 return "recovered"
             return None
         w.last_error = error
-        if w.state == ONLINE:
+        if w.state in (ONLINE, UNHEALTHY):
             w.state, w.first_fail_at, w.fail_count = SUSPECT, now, 1
         elif w.state == RECOVERING:
             w.state = DOWN  # flapped again before it proved stable; apps were already handled
@@ -235,20 +260,30 @@ class FailoverStateStore:
         self.path = Path(path)
         self._lock = threading.RLock()
 
-    def load(self) -> dict[str, Any]:
+    def load(self, *, strict: bool = False) -> dict[str, Any]:
         import json
 
         try:
             if self.path.is_symlink():
                 raise ValueError(f"Refusing symlink at {self.path}")
             raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("schema_version", 1) != 1:
+                raise ValueError("Invalid failover journal")
+            for key, typ in (("events", list), ("pending", dict), ("stale_copies", dict)):
+                if key in raw and not isinstance(raw[key], typ):
+                    raise ValueError(f"Invalid {key} in failover journal")
+            if any(not isinstance(p, dict) or not p.get("from_node") for p in raw.get("pending", {}).values()):
+                raise ValueError("Invalid pending incident")
+            if any(not isinstance(copies, list) or any(not isinstance(c, dict) or not c.get("node_id") for c in copies)
+                   for copies in raw.get("stale_copies", {}).values()):
+                raise ValueError("Invalid stale copy record")
         except FileNotFoundError:
             raw = {}
         except (OSError, ValueError) as exc:
-            LOG.warning("Ignoring unreadable failover state %s: %s", self.path, exc)
-            raw = {}
-        if not isinstance(raw, dict):
-            raw = {}
+            msg = f"Failover paused. Cannot read {self.path}: {exc}"
+            if strict:
+                raise ValueError(msg) from exc
+            raw = {"state_error": msg}
         raw.setdefault("schema_version", 1)
         for key, typ in (("events", list), ("pending", dict), ("stale_copies", dict)):
             if not isinstance(raw.get(key), typ):
@@ -263,7 +298,7 @@ class FailoverStateStore:
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock, exclusive_file_lock(self.path.with_name(f".{self.path.name}.lock")):
-            data = self.load()
+            data = self.load(strict=True)
             before = json.dumps(data, sort_keys=True)
             yield data
             data["events"] = data["events"][-MAX_EVENTS:]
@@ -365,10 +400,8 @@ class FailoverManager:
 
     @contextmanager
     def _app_lock(self, app: str) -> Iterator[None]:
-        """Serialize failover work on one app between the daemon and `pc failover restore`."""
-        d = self.config_path().parent
-        d.mkdir(parents=True, exist_ok=True)
-        with exclusive_file_lock(d / f".failover-{app}.lock"):
+        """Serialize with deployment, backup, move, remove and other recovery actions."""
+        with self.controller.apps._app_operation(validate_app_name(app), self.config_path()):
             yield
 
     def _is_stateful(self, app: str) -> bool:
@@ -415,37 +448,50 @@ class FailoverManager:
         now = float(self._now())
         try:
             pol = self.policy()
+            st = self.store().load(strict=True)
         except ValueError as exc:
             if str(exc) != self._last_policy_error:
                 self._last_policy_error = str(exc)
                 LOG.warning("Automatic failover is paused: %s", exc)
+                self._alert("failover:paused", "Automatic failover paused", str(exc), severity="critical")
             return []
         self._last_policy_error = ""
         workers = set(self._worker_ids())
         self._last_snapshots = list(snapshots)
         planned: list[tuple[str, str]] = []
-        st = self.store().load()
         stale_nodes = {c.get("node_id") for copies in st["stale_copies"].values() for c in copies if not c.get("stopped")}
 
         for snap in snapshots:
             nid = snap.node.id
             if nid not in workers:
                 continue
+            pending = {app: row for app, row in st["pending"].items()
+                       if isinstance(row, dict) and row.get("from_node") == nid and not row.get("uncertain_target")}
+            if pending and snap.online:
+                # Restarting the daemon must not bypass the recovery window for a persisted incident.
+                self.tracker.nodes.setdefault(nid, NodeWatch(state=DOWN, handled=True))
             if snap.online and isinstance(snap.health, dict):
-                for svc in snap.health.get("managed_services") or []:
-                    if isinstance(svc, dict) and svc.get("name") and svc.get("deployment_id"):
+                services = snap.health.get("managed_services")
+                for svc in (services if isinstance(services, list) else []):
+                    if (isinstance(svc, dict) and isinstance(svc.get("name"), str)
+                            and svc["name"] not in pending and svc.get("deployment_id")):
                         self._known_deployments[(nid, str(svc["name"]))] = str(svc["deployment_id"])
-            change = self.tracker.observe(nid, bool(snap.online), now, pol, error=getattr(snap, "error", "") or "")
+            change = self.tracker.observe(nid, bool(snap.online), now, pol, error=getattr(snap, "error", "") or "",
+                                          unreachable=source_unreachable(snap))
             if pol.enabled and change == "down":
                 self._event("node_down", f"{nid} has been unreachable for {pol.grace_sec}s or more", node_id=nid)
+            elif pol.enabled and change == UNHEALTHY:
+                self._event("node_unhealthy", f"Cannot verify {nid}'s health. Its services may still be running.",
+                            node_id=nid)
             elif pol.enabled and change in ("returned", "returned+recovered"):
                 self._event("node_returned", f"{nid} is reachable again", node_id=nid)
-            if change in ("recovered", "returned+recovered") and st["pending"]:
-                planned += self._on_recovered(nid)
             # Fence first, on the very first successful contact: before both copies can serve.
             if snap.online and nid in stale_nodes and now >= self._fence_next.get(nid, 0.0):
                 self._fence_next[nid] = now + FENCE_RETRY_SEC
                 planned += self._enqueue("fence", nid, {"node_id": nid})
+            # A service can start later than its phone. Retry while the incident remains open.
+            if pending and snap.online and self.tracker.nodes[nid].state == ONLINE:
+                planned += self._enqueue("recover", nid, {"node_id": nid, "pending": pending})
 
         if not pol.enabled:
             return self._drain(planned)
@@ -505,6 +551,8 @@ class FailoverManager:
                     self._auto_restore(payload["app"], payload["from_node"], generation=payload.get("generation"))
                 elif action == "fence":
                     self.fence_node(payload["node_id"])
+                elif action == "recover":
+                    self._on_recovered(payload["node_id"], payload["pending"])
             except Exception:
                 LOG.exception("Failover %s crashed for %s", action, payload)
             finally:
@@ -555,9 +603,14 @@ class FailoverManager:
 
     def _offer_restore(self, app: str, nid: str, arc: dict[str, Any] | None, now: float, *, reason: str = "") -> None:
         suggestion = self._suggest_node(app, nid)
+        rec = self._apps_on(nid).get(app, {})
         with self.store().edit() as st:
+            if st["pending"].get(app, {}).get("uncertain_target"):
+                return  # Keep the more urgent possible duplicate visible.
             st["pending"][app] = {
                 "app": app, "from_node": nid, "since": int(now), "suggested_node": suggestion or "",
+                "expected_deployment_id": rec.get("deployment_id") or self._known_deployments.get((nid, app), ""),
+                "generation": record_generation(rec),
                 "backup_snapshot_id": (arc or {}).get("snapshot_id") or "",
                 "backup_created_at": (arc or {}).get("created_at"),
                 "note": reason,
@@ -590,24 +643,60 @@ class FailoverManager:
         except Exception:
             return ""
 
-    def _on_recovered(self, nid: str) -> list[tuple[str, str]]:
-        with self.store().edit() as st:
-            back = [a for a, p in st["pending"].items() if p.get("from_node") == nid]
-            for a in back:
-                st["pending"].pop(a, None)
-        for app in back:
-            msg = f"{nid} is back and '{app}' is running there again; no restore needed"
+    def _on_recovered(self, nid: str, pending: dict[str, Any]) -> None:
+        """Resolve only the expected running copy. This runs on the action queue, off the sampler."""
+        pending = {app: row for app, row in pending.items() if not row.get("uncertain_target")}
+        if not pending:
+            return
+        snapshots = self._last_snapshots
+        snap = next((s for s in snapshots or [] if s.node.id == nid), None)
+        if not snap or not snap.online or self.tracker.nodes[nid].state != ONLINE:
+            return
+        services = snap.health.get("managed_services") if isinstance(snap.health, dict) else None
+        rows = [s for s in services if isinstance(s, dict)] if isinstance(services, list) else []
+        # Health deliberately truncates the inventory. Query only this worker, once per batch.
+        missing = {app for app in pending if not any(s.get("name") == app for s in rows)}
+        if missing:
+            try:
+                full = self.controller.apps.list_deployed(node_ids=[nid], require_complete=True)
+            except (OSError, KeyError, ValueError):
+                full = []
+            rows.extend(s for s in full if s.get("node_id") == nid and isinstance(s.get("name"), str)
+                        and s["name"] in missing)
+        for app, incident in pending.items():
+            matches = [s for s in rows if s.get("name") == app]
+            if len(matches) != 1:
+                continue
+            service = matches[0]
+            if (service.get("status") != "running" or service.get("bootstrap_pending")
+                    or service.get("inspection_ok") is False or service.get("ready") is False
+                    or service.get("desired_state", "running") != "running"):
+                continue
+            with self.controller.apps._app_operation(validate_app_name(app), self.config_path()):
+                rec = self._apps_on(nid).get(app)
+                if not rec or rec.get("pending_move") or rec.get("previous_copy"):
+                    continue
+                expected = incident.get("expected_deployment_id") or rec.get("deployment_id")
+                if (not expected or service.get("deployment_id") != expected
+                        or (rec.get("deployment_id") and rec["deployment_id"] != expected)):
+                    continue
+                with self.store().edit() as st:
+                    # The inventory read or operation lock can span a newer poll or incident.
+                    if self._last_snapshots is not snapshots or st["pending"].get(app) != incident:
+                        continue
+                    del st["pending"][app]
+            msg = f"{nid} reports '{app}' running again. No restore needed."
             self._event("resolved", msg, app=app, node_id=nid)
             self._alert(f"failover:{app}:resolved", f"'{app}' is back", msg, severity="info", node_id=nid)
-        return []
 
     # -- actions ----------------------------------------------------------
 
-    def _record_stale_copy(self, app: str, node_id: str, reason: str) -> None:
-        dep = self._known_deployments.get((node_id, app), "")
+    def _record_stale_copy(self, app: str, node_id: str, reason: str, rec: dict[str, Any]) -> None:
+        dep = rec.get("deployment_id") or self._known_deployments.get((node_id, app), "")
         with self.store().edit() as st:
             copies = [c for c in st["stale_copies"].get(app, []) if c.get("node_id") != node_id]
-            copies.append({"node_id": node_id, "deployment_id": dep, "since": int(self._now()), "reason": reason})
+            copies.append({"node_id": node_id, "deployment_id": dep, "installation_id": rec.get("installation_id"),
+                           "since": int(self._now()), "reason": reason})
             st["stale_copies"][app] = copies
 
     def _drop_stale_copy(self, app: str, node_id: str) -> None:
@@ -627,21 +716,28 @@ class FailoverManager:
         workers = set(self._worker_ids())
         states = dict(self.tracker.nodes)
         down = {n for n in workers if states.get(n, NodeWatch()).state in (DOWN, SUSPECT)}
-        down.update(s.node.id for s in snaps if s.node.id in workers and not s.online)
+        down.update(s.node.id for s in snaps if s.node.id in workers and source_unreachable(s))
         if too_many_down(len(workers), len(down), pol.max_down_fraction):
             return f"{len(down)} of {len(workers)} worker phones are offline at once"
         return ""
 
     def _recheck_queued(self, app: str, rec: dict[str, Any], src: str, generation: str | None, *,
-                        want_mode: str, stateful: bool, snaps: list[Any] | None = None) -> FailoverPolicy:
+                        want_mode: str, stateful: bool, snaps: list[Any] | None = None,
+                        operation_id: str = "") -> FailoverPolicy:
         """Re-validate a queued automatic move under the app lock, right before its first side effect."""
         if generation is not None and record_generation(rec) != generation:
             raise _StaleAutoRestore("the app was redeployed or its settings changed after the move was queued")
+        incident = self.store().load(strict=True)["pending"].get(app, {})
+        if incident.get("uncertain_target") and (not operation_id or incident.get("operation_id") != operation_id):
+            raise _StaleAutoRestore("a previous destination needs manual reconciliation")
         if snaps is None:
             snaps = self.controller.poll_health()
+        current = self.controller.apps.load_apps_state(config_path=self.config_path(), strict=True).get(app)
+        if current != rec or rec.get("node_id") != src or rec.get("pending_move") or rec.get("previous_copy"):
+            raise _StaleAutoRestore("the app or its placement changed during the health check")
         src_snap = next((s for s in snaps if s.node.id == src), None)
-        if src_snap is None or src_snap.online or not self._still_down(src):
-            raise _StaleAutoRestore(f"{src} came back before the move ran")
+        if not source_unreachable(src_snap) or not self._still_down(src):
+            raise _StaleAutoRestore(f"{src} is no longer confirmed offline")
         if self._intentionally_off(src):
             raise _StaleAutoRestore(f"{src} was switched off on purpose by the charge loop")
         try:
@@ -679,6 +775,8 @@ class FailoverManager:
                 return {"ok": False, "skipped": True}
             try:
                 self._recheck_queued(app, rec, from_node, generation, want_mode="auto", stateful=self._is_stateful(app))
+                res = self._deploy_elsewhere(app, rec, from_node, target_node=None, target_tier=None,
+                                             reason="auto failover", auto_mode="auto", generation=generation)
             except _HeldForOutage as exc:
                 return self._hold_move("redeploy", app, from_node, generation, str(exc))
             except _StaleAutoRestore as exc:
@@ -687,19 +785,22 @@ class FailoverManager:
                             app=app, node_id=from_node)
                 return {"ok": False, "skipped": True}
             self._release_move(app, from_node)
-            res = self._deploy_elsewhere(app, rec, from_node, target_node=None, target_tier=None, reason="auto failover")
         if res.get("ok"):
             msg = (f"'{app}' was moved from {from_node} (offline) to {res['node_id']}. "
                    f"The old copy will be removed from {from_node} when it returns.")
             self._event("moved", msg, app=app, node_id=from_node, to_node=res["node_id"])
             self._alert(f"failover:{app}:moved", f"'{app}' moved to {res['node_id']}", msg, severity="warning", node_id=from_node)
         else:
-            msg = (f"Could not move '{app}' off {from_node}: {res.get('error')}. "
-                   f"It stays down. Retry with: pc failover restore {app} --to <node>")
+            msg = f"Could not move '{app}' off {from_node}: {res.get('error')}"
+            if not res.get("uncertain_target"):
+                msg += f". Retry with: pc failover restore {app} --to <node>"
             self._event("move_failed", msg, app=app, node_id=from_node)
             self._alert(f"failover:{app}:failed", f"Failover of '{app}' failed", msg, severity="critical", node_id=from_node)
             with self.store().edit() as st:
+                if st["pending"].get(app, {}).get("uncertain_target"):
+                    return res
                 st["pending"][app] = {"app": app, "from_node": from_node, "since": int(self._now()),
+                                      "expected_deployment_id": rec.get("deployment_id") or self._known_deployments.get((from_node, app), ""),
                                       "suggested_node": "", "note": str(res.get("error") or "")[:300], "stateless": True}
         return res
 
@@ -724,10 +825,137 @@ class FailoverManager:
             self._offer_restore(app, from_node, arc, float(self._now()), reason=f"automatic restore failed: {res.get('error')}")
         return res
 
+    def _undo_unrecorded(self, app: str, rec: dict[str, Any], res: dict[str, Any]) -> None:
+        """Undo only the new instance whose ID the worker actually returned. Keep all data."""
+        target = res["node_id"]
+        service = res.get("service")
+        dep = service.get("deployment_id") if isinstance(service, dict) else None
+        apps = self.controller.apps
+        try:
+            current = apps.load_apps_state(config_path=self.config_path(), strict=True).get(app)
+            if current == rec and isinstance(dep, str) and dep:
+                with self.controller.config_lock:
+                    node = self.controller.config.get_node(target)
+                code, reply = apps._worker_request(
+                    node, "POST", f"/services/{app}/action-if-current",
+                    payload={"action": "remove", "if_deployment_id": dep, "purge_data": False}, timeout_sec=60.0,
+                )
+                if code == 200 and reply.get("ok"):
+                    res["error"] += ". Removed the unrecorded service and kept its data"
+                    return
+        except (OSError, KeyError, ValueError, RuntimeError) as exc:
+            LOG.warning("Cannot confirm cleanup of %s on %s: %s", app, target, exc)
+        self._mark_uncertain(app, rec, res, target, dep)
+
+    def _mark_uncertain(self, app: str, rec: dict[str, Any], res: dict[str, Any], target: str,
+                        dep: str | None = None) -> None:
+        src = rec["node_id"]
+        msg = f"Two copies of '{app}' may be running. Inspect {src} and {target} before retrying."
+        res.update(uncertain_target=target, error=f"{msg} {res['error']}")
+        self._alert(f"failover:{app}:cleanup", "Check both copies", msg, severity="critical", node_id=target)
+        with self.store().edit() as st:
+            incident = st["pending"][app]
+            incident.update(phase="check_destination", target_deployment_id=dep or incident["operation_id"], note=msg)
+        self._event("cleanup_failed", msg, app=app, node_id=target)
+
+    def reconcile(self, app: str, *, confirmed: bool = False) -> dict[str, Any]:
+        """Check interrupted placement. Clear only the journal, never a service or its data."""
+        app = validate_app_name(app)
+        with self._app_lock(app):
+            incident = self.store().load(strict=True)["pending"].get(app, {})
+            target = incident.get("uncertain_target")
+            src = incident.get("from_node")
+            if not target or not src or src == target or not incident.get("operation_id"):
+                raise ValueError(f"No identifiable interrupted recovery of '{app}'")
+            apps = self.controller.apps
+            rec = apps.load_apps_state(config_path=self.config_path(), strict=True).get(app, {})
+            owner = rec.get("node_id")
+            if owner not in (src, target) or rec.get("pending_move") or rec.get("previous_copy"):
+                raise ValueError("Placement changed. Inspect the Master record and both workers")
+            if owner == src:
+                # The original phone may have failed permanently. Only the operator can
+                # attest that a timed-out request is no longer in flight on the destination.
+                if record_generation(rec) != incident.get("generation"):
+                    raise ValueError("The original placement changed. Inspect both workers")
+                rows = apps.list_deployed(node_ids=[target], require_complete=True)
+                if any(row.get("name") == app for row in rows):
+                    raise ValueError(f"An instance is still registered on {target}. Inspect both copies")
+            else:
+                # A crash can also occur just after the Master committed the new owner.
+                rows = [r for r in apps.list_deployed(node_ids=[src, target], require_complete=True)
+                        if r.get("name") == app]
+                if (len(rows) != 1 or rows[0].get("node_id") != target or rows[0].get("status") != "running"
+                        or rows[0].get("bootstrap_pending") or rows[0].get("inspection_ok") is False
+                        or rows[0].get("deployment_id") != incident["operation_id"]
+                        or rec.get("deployment_id") != incident["operation_id"]
+                        or (incident.get("installation_id") and rec.get("installation_id") != incident["installation_id"])):
+                    raise ValueError("Cannot confirm one expected running instance on the committed destination")
+            result = {"app": app, "owner": owner, "from_node": src, "target": target,
+                      "operation_id": incident["operation_id"], "cleared": False}
+            if not confirmed:
+                return result
+            if apps.load_apps_state(config_path=self.config_path(), strict=True).get(app) != rec:
+                raise ValueError("Placement changed while checking the workers")
+            with self.store().edit() as st:
+                if st["pending"].get(app) != incident:
+                    raise ValueError("The incident changed while checking the workers")
+                del st["pending"][app]
+                remaining = [c for c in st["stale_copies"].get(app, []) if c.get("node_id") != src]
+                if remaining:
+                    st["stale_copies"][app] = remaining
+                else:
+                    st["stale_copies"].pop(app, None)
+            self._event("reconciled", f"Operator confirmed '{app}' placement on {owner}", app=app, node_id=owner)
+            return {**result, "cleared": True}
+
+    def _journal(self, app: str, rec: dict[str, Any], target: str, operation_id: str, phase: str) -> None:
+        src = rec["node_id"]
+        with self.store().edit() as st:
+            previous = st["pending"].get(app, {})
+            if previous.get("uncertain_target") and previous.get("operation_id") != operation_id:
+                raise ValueError(f"Check the existing copy of '{app}' and reconcile the earlier incident first")
+            st["pending"][app] = {
+                "app": app, "from_node": src, "since": int(self._now()), "suggested_node": "",
+                "uncertain_target": target, "operation_id": operation_id, "phase": phase,
+                "generation": record_generation(rec), "installation_id": rec.get("installation_id"),
+                "expected_deployment_id": rec.get("deployment_id") or self._known_deployments.get((src, app), ""),
+                "note": f"Recovery on {target} started. Check {src} and {target} before retrying.",
+            }
+
     def _deploy_elsewhere(self, app: str, rec: dict[str, Any], from_node: str, *, target_node: str | None,
-                          target_tier: int | None, reason: str) -> dict[str, Any]:
+                          target_tier: int | None, reason: str, auto_mode: str = "", generation: str | None = None,
+                          require_offline_poll: bool = True, plan: dict[str, Any] | None = None,
+                          operation_id: str = "") -> dict[str, Any]:
         """Register the old copy as stale, then deploy the app on another phone using its saved settings."""
-        self._record_stale_copy(app, from_node, reason)
+        dispatched = ""
+        operation_id = operation_id or uuid.uuid4().hex
+
+        def recheck(snaps: list[Any], target: str, adapter: str, persistent_dir: str) -> str:
+            nonlocal dispatched
+            stateful = self._is_stateful(app)
+            arc = (plan or {}).get("backup")
+            if stateful != bool(arc):
+                raise ValueError("The app's data requirements changed. Review the recovery plan again")
+            if arc and (adapter, persistent_dir) != (plan["adapter"], plan["persistent_dir"]):
+                raise ValueError("The destination adapter or data directory changed after the restore")
+            if auto_mode:
+                policy = self._recheck_queued(app, rec, from_node, generation, want_mode=auto_mode,
+                                              stateful=stateful, snaps=snaps, operation_id=operation_id)
+                if arc:
+                    self._check_age(arc, policy)
+            else:
+                src = next((s for s in snaps if s.node.id == from_node), None)
+                if require_offline_poll and not source_unreachable(src):
+                    raise ValueError(f"{from_node} is no longer confirmed offline. Check both phones before retrying")
+                if self.controller.apps.load_apps_state(config_path=self.config_path(), strict=True).get(app) != rec:
+                    raise ValueError("The app changed during placement. Check both phones before retrying")
+            # Write ahead of the start request. A crash or full disk after dispatch must
+            # leave a visible incident and suppress further automatic moves on restart.
+            self._journal(app, rec, target, operation_id, "deploying")
+            dispatched = target
+            return operation_id
+
+        self._record_stale_copy(app, from_node, reason, rec)
         ingress, save = self._ingress_and_save()
         ports = rec.get("ports") if isinstance(rec.get("ports"), list) and rec.get("ports") else None
         try:
@@ -737,10 +965,24 @@ class FailoverManager:
                 ports_override=ports, exclude_nodes={from_node},
                 expose=bool(rec.get("expose", True)), ingress_manager=ingress, save_config_fn=save,
                 start_ingress_listener=getattr(self.controller, "_battery_ingress_manager", None) is not None,
-                config_path=self.config_path(),
+                config_path=self.config_path(), _failover_check=recheck,
             )
+        except _StaleAutoRestore:
+            self._drop_stale_copy(app, from_node)
+            raise
         except (ValueError, KeyError, OSError, RuntimeError) as exc:
             res = {"ok": False, "error": str(exc)}
+        if res.get("record_failed"):
+            self._undo_unrecorded(app, rec, res)
+            if not res.get("uncertain_target"):
+                with self.store().edit() as st:
+                    st["pending"].pop(app, None)
+        elif dispatched and not res.get("ok"):
+            self._mark_uncertain(app, rec, res, dispatched)
+        elif plan and plan.get("backup") and not res.get("ok"):
+            self._alert(f"failover:{app}:staged", f"Check the staged data for '{app}'",
+                        f"Data was staged on {target_node} but deployment did not complete. {res.get('error')}",
+                        severity="critical", node_id=target_node or "")
         cur = self.controller.apps.load_apps_state(config_path=self.config_path()).get(app) or {}
         if cur.get("node_id") == from_node:
             self._drop_stale_copy(app, from_node)  # nothing moved, so the old copy is still the real one
@@ -801,6 +1043,11 @@ class FailoverManager:
                         app=app, node_id=from_node, to_node=to_node)
         return moved
 
+    def _check_age(self, arc: dict[str, Any], pol: FailoverPolicy) -> None:
+        age = float(self._now()) - float(arc.get("created_at") or 0)
+        if not 0 <= age <= pol.auto_restore_max_age_hours * 3600:
+            raise ValueError(f"backup age outside automatic restore limit ({pol.auto_restore_max_age_hours:g} h)")
+
     def _plan(self, app: str, to_node: str | None, snapshot_id: str, require_offline_poll: bool,
               *, auto_from: str | None = None, generation: str | None = None) -> dict[str, Any]:
         from .apps import select_node_for_app
@@ -817,10 +1064,19 @@ class FailoverManager:
             raise ValueError(f"'{app}' has an unfinished move. Check `pc apps ps` first")
         snaps = self.controller.poll_health()
         src_snap = next((s for s in snaps if s.node.id == src), None)
-        if auto_from and (src_snap is None or src_snap.online):
+        if auto_from and not source_unreachable(src_snap):
             raise _StaleAutoRestore(f"{src} is no longer confirmed offline")
         if require_offline_poll and src_snap is not None and src_snap.online:
             raise ValueError(f"{src} is online. Use `pc apps move {app} --to <node>` to move a running app")
+        if require_offline_poll and not source_unreachable(src_snap):
+            raise ValueError(f"{src} is not confirmed offline. Check its health before restoring")
+        uncertain = self.store().load(strict=True)["pending"].get(app, {}).get("uncertain_target")
+        if uncertain:
+            if auto_from:
+                raise _StaleAutoRestore(f"Check the previous destination {uncertain} first")
+            raise ValueError(f"Check the existing copy of '{app}' on {uncertain} first. Run pc failover reconcile {app}")
+        if not auto_from and self.controller.apps.load_apps_state(config_path=self.config_path(), strict=True).get(app) != rec:
+            raise ValueError("The placement changed while planning the restore. Retry")
         stateful = self._is_stateful(app)
         profile = self.controller.apps.catalog.get_profile(app)
         arc: dict[str, Any] | None = None
@@ -829,10 +1085,12 @@ class FailoverManager:
             if self.backups is None:
                 raise RuntimeError("Scheduled backups are not available on this Master")
             if snapshot_id:
-                entry = self.backups.store().load()["apps"].get(app) or {}
-                arc = next((dict(a) for a in entry.get("archives") or [] if a.get("snapshot_id") == snapshot_id), None)
+                from .app_backups import verified_snapshot
+
+                entry = self.backups.store().load(strict=True)["apps"].get(app) or {}
+                arc = verified_snapshot(entry, rec, snapshot_id)
                 if arc is None:
-                    raise ValueError(f"No backup '{snapshot_id}' of '{app}' is recorded. See `pc backup status`")
+                    raise ValueError(f"Backup '{snapshot_id}' has no valid verification for this installation")
             else:
                 arc = self.backups.latest_archive(app, verified_only=True)
             if arc is None:
@@ -847,14 +1105,14 @@ class FailoverManager:
             pol = self._recheck_queued(app, rec, src, generation, want_mode="auto_restore", stateful=stateful,
                                        snaps=snaps)
             if arc is not None:
-                age = float(self._now()) - float(arc.get("created_at") or 0)
-                if not 0 <= age <= pol.auto_restore_max_age_hours * 3600:
-                    raise ValueError(f"backup age outside automatic restore limit ({pol.auto_restore_max_age_hours:g} h)")
+                self._check_age(arc, pol)
         with self.controller.config_lock:
             snap, _adapter, placement = select_node_for_app(
                 profile, snaps, self.controller.config, target_node=to_node, target_tier=tier, exclude_nodes={src},
             )
         return {"rec": rec, "from_node": src, "stateful": stateful, "backup": arc, "tier": tier,
+                "generation": record_generation(rec), "adapter": _adapter,
+                "persistent_dir": profile.get("persistent_dir") or app,
                 "dest": snap.node, "to_node": snap.node.id, "placement_reason": placement}
 
     def plan_restore(self, app: str, *, to_node: str | None = None, snapshot_id: str = "") -> dict[str, Any]:
@@ -870,6 +1128,7 @@ class FailoverManager:
         to_node: str | None,
         confirmed: bool = False,
         snapshot_id: str = "",
+        expected_plan: dict[str, Any] | None = None,
         reason: str = "manual restore",
         require_offline_poll: bool = True,
         _auto_from: str | None = None,
@@ -877,8 +1136,8 @@ class FailoverManager:
     ) -> dict[str, Any]:
         """Bring `app` back on another phone. Stateful apps get the newest verified backup first.
 
-        Refuses when the app's current phone is reachable (use `pc apps move` then), so a restore
-        can never create a second live copy. Stateful restores need `confirmed=True`.
+        An offline poll cannot prove a partitioned writer stopped. Stateful restores need
+        operator fencing and explicit confirmation.
         """
         clean = validate_app_name(app)
         target = validate_node_id(to_node) if to_node else None
@@ -886,19 +1145,33 @@ class FailoverManager:
             plan = self._plan(clean, target, snapshot_id, require_offline_poll, auto_from=_auto_from,
                               generation=_generation)
             src, dest, arc, rec = plan["from_node"], plan["dest"], plan["backup"], plan["rec"]
+            if expected_plan and any(expected_plan.get(key) != plan[key] for key in
+                                     ("from_node", "to_node", "generation", "adapter", "persistent_dir", "backup")):
+                raise ValueError("The restore plan changed after confirmation. Review the current plan and retry")
             if arc is not None and not confirmed:
                 raise PermissionError(
                     f"Restoring '{clean}' loses changes made after its backup. Re-run with --yes to confirm")
             restored_files = 0
+            operation_id = uuid.uuid4().hex
             if arc is not None:
-                self._record_stale_copy(clean, src, reason)
+                def before_send() -> None:
+                    self._journal(clean, rec, dest.id, operation_id, "restoring")
+
                 try:
-                    resp = self.backups.restore_to_node(clean, dest, arc)
-                except Exception:
-                    self._drop_stale_copy(clean, src)
+                    resp = self.backups.restore_to_node(
+                        clean, dest, arc, adapter=plan["adapter"], persistent_dir=plan["persistent_dir"],
+                        before_send=before_send,
+                    )
+                except (ValueError, RuntimeError, OSError) as exc:
+                    if self.store().load()["pending"].get(clean, {}).get("operation_id") == operation_id:
+                        self._alert(f"failover:{clean}:copy", f"Restore of '{clean}' interrupted",
+                                    f"Inspect the data on {dest.id} before retrying. {exc}",
+                                    severity="critical", node_id=dest.id)
                     raise
                 restored_files = int(resp.get("files_restored") or 0)
-            res = self._deploy_elsewhere(clean, rec, src, target_node=dest.id, target_tier=plan["tier"], reason=reason)
+            res = self._deploy_elsewhere(clean, rec, src, target_node=dest.id, target_tier=plan["tier"], reason=reason,
+                                         auto_mode="auto_restore" if _auto_from else "", generation=_generation,
+                                         require_offline_poll=require_offline_poll, plan=plan, operation_id=operation_id)
         out = {**res, "app": clean, "from_node": src, "to_node": dest.id, "placement_reason": plan["placement_reason"],
                "restored_files": restored_files, "backup": arc}
         now = float(self._now())
@@ -928,12 +1201,18 @@ class FailoverManager:
             for copy in copies:
                 if copy.get("node_id") != node_id or copy.get("stopped"):
                     continue
-                results.append(self._fence_one(app, node, copy, pol))
+                with self._app_lock(app):
+                    if copy in self.store().load()["stale_copies"].get(app, []):
+                        results.append(self._fence_one(app, node, copy, pol))
         return results
 
     def _fence_one(self, app: str, node: Any, copy: dict[str, Any], pol: FailoverPolicy) -> dict[str, Any]:
         apps = self.controller.apps
-        rec = apps.load_apps_state(config_path=self.config_path()).get(app) or {}
+        rec = apps.load_apps_state(config_path=self.config_path(), strict=True).get(app) or {}
+        if (not rec.get("node_id") or
+                (copy.get("installation_id") and copy["installation_id"] != rec.get("installation_id")) or
+                self.store().load(strict=True)["pending"].get(app, {}).get("uncertain_target")):
+            return {"app": app, "node_id": node.id, "action": "retry", "error": "Unconfirmed placement or installation"}
         if rec.get("node_id") == node.id:
             self._drop_stale_copy(app, node.id)  # the app was deliberately placed back here
             return {"app": app, "node_id": node.id, "action": "none", "reason": "app now lives here"}
@@ -948,13 +1227,13 @@ class FailoverManager:
             return {"app": app, "node_id": node.id, "action": "none", "reason": "already gone"}
         expected = str(copy.get("deployment_id") or "")
         actual = str(live.get("deployment_id") or "")
+        if not actual:
+            return {"app": app, "node_id": node.id, "action": "retry", "error": "Missing worker deployment ID"}
         mismatch = bool(expected and actual and expected != actual)
         action = "stop" if (pol.return_action == "stop" or mismatch) else "remove"
         payload: dict[str, Any] = {"action": action, "purge_data": False}
-        dep = actual or expected
-        if dep:
-            payload["if_deployment_id"] = dep
-        path = f"/services/{app}/" + ("action-if-current" if dep else "action")
+        payload["if_deployment_id"] = actual
+        path = f"/services/{app}/action-if-current"
         rc, resp = apps._worker_request(node, "POST", path, payload=payload, timeout_sec=60.0)
         if rc != 200 or not resp.get("ok"):
             err = resp.get("error") or f"HTTP {rc}"
@@ -1028,7 +1307,7 @@ class FailoverManager:
         held = self.held_moves()
         return {
             "enabled": pol.enabled,
-            "policy_error": err,
+            "policy_error": err or st.get("state_error", ""),
             "now": int(now),
             "grace_sec": pol.grace_sec,
             "min_failed_polls": pol.min_failed_polls,

@@ -664,6 +664,7 @@ def check_master_preflight(
 def ensure_master_cluster_config(
     config_path: Optional[Union[str, Path]],
     *,
+    master_id: str = "node0",
     master_host: str = "",
     ssh_user: str = "",
     dry_run: bool = False,
@@ -715,7 +716,7 @@ def ensure_master_cluster_config(
         notes = f"Battery-less Linux/SBC Master ({detected_os})"
 
     master_node = NodeConfig(
-        id="node0",
+        id=validate_node_id(master_id),
         host=clean_master_host,
         role="master",
         worker_port=DEFAULT_WORKER_PORT,
