@@ -289,14 +289,11 @@ MOBILE_PWA_CSS: str = """/* PhoneCluster offline-first responsive mobile PWA sty
 
   nav.tabs button[role="tab"],
   button,
-  input,
+  input:not([type="checkbox"]):not([type="radio"]),
   select {
     min-height: 44px;
   }
 
-  .cards,
-  .grid,
-  .node-grid,
   .pwa-mobile-stack {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -339,6 +336,16 @@ MOBILE_PWA_CSS: str = """/* PhoneCluster offline-first responsive mobile PWA sty
     white-space: nowrap;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border);
+  }
+
+  #shortcuts-modal table {
+    display: table;
+    overflow-x: visible;
+  }
+
+  #shortcuts-modal th,
+  #shortcuts-modal td {
+    white-space: normal;
   }
 }
 """
@@ -464,7 +471,7 @@ OFFLINE_HTML: bytes = """<!doctype html>
 <meta name="theme-color" content="#0f1012" />
 <title>PhoneCluster: can't reach the Master</title>
 <style>
-  :root { color-scheme: dark light; --bg: #0f1012; --panel: #18191c; --text: #ececef; --muted: #a3a3ad; --accent: #e2574c; }
+  :root { color-scheme: dark light; --bg: #0f1012; --panel: #18191c; --text: #ececef; --muted: #a3a3ad; --accent-fill: #c53d34; }
   @media (prefers-color-scheme: light) { :root { --bg: #f6f6f7; --panel: #ffffff; --text: #17181b; --muted: #5c5d66; } }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text);
          font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -475,7 +482,7 @@ OFFLINE_HTML: bytes = """<!doctype html>
   p, li { color: var(--muted); }
   ul { padding-left: 1.2em; }
   code { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--text); }
-  a.btn { display: inline-block; margin-top: 8px; background: var(--accent); color: #fff; text-decoration: none;
+  a.btn { display: inline-block; margin-top: 8px; background: var(--accent-fill); color: #fff; text-decoration: none;
           padding: 10px 18px; border-radius: 10px; font-weight: 600; }
 </style>
 </head>

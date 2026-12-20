@@ -434,6 +434,15 @@ DASHBOARD_HTML = r"""<!doctype html>
     --term-err: #ff6666;
     --term-muted: #d4d4d4;
     --shadow: none;
+    --c-cpu-lo: #00ff66;
+    --c-cpu-mid: #ffea00;
+    --c-cpu-hi: #ff4d4d;
+    --c-mem: #ff66cc;
+    --c-net-down: #00ffff;
+    --c-net-up: #ffea00;
+    --c-temp: #ffaa00;
+    --c-disk: #66d9ff;
+    --c-grid: rgba(255, 255, 255, 0.25);
   }
   [data-scale="large"] { --font-size: 18px; }
   [data-scale="xl"] { --font-size: 20px; }
@@ -450,6 +459,8 @@ DASHBOARD_HTML = r"""<!doctype html>
     color: var(--fg);
     line-height: 1.48;
   }
+  a { color: var(--accent); text-underline-offset: 2px; }
+  a:hover { color: var(--fg); }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
   .skip-link {
     position: absolute; left: -9999px; top: 8px;
@@ -506,6 +517,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .toast.ok { border-color: var(--ok); }
   .toast.warn { border-color: var(--warn); }
   .toast.bad { border-color: var(--bad); }
+  .toast.neutral { border-color: var(--border-hi); }
   .toast.hidden { display: none; }
 
   .auth-bar {
@@ -588,7 +600,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .banner.warn { background: var(--warn-bg); border-color: var(--warn); }
   .banner.hidden { display: none; }
   /* The Master stopped answering: what is on screen may be out of date. */
-  body.conn-lost .kpi-grid, body.conn-lost #nodes-grid { opacity: 0.55; transition: opacity 0.2s; }
+  body.conn-lost .kpi-grid, body.conn-lost #nodes-grid, body.conn-lost #cluster-graphs, body.conn-lost #tasks-board-wrap { opacity: 0.55; transition: opacity 0.2s; }
   .pill.copyable { cursor: pointer; }
   .pill.copyable:hover, .pill.copyable:focus-visible { border-color: var(--accent, currentColor); }
 
@@ -672,8 +684,10 @@ DASHBOARD_HTML = r"""<!doctype html>
   .pill.ok { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok); }
   .pill.warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn); }
   .pill.bad { background: var(--bad-bg); color: var(--bad); border: 1px solid var(--bad); }
-  .pill.accent { background: rgba(88, 166, 255, 0.16); color: var(--accent); border: 1px solid var(--accent); }
-  .pill.purple { background: rgba(163, 113, 247, 0.16); color: var(--accent-2); border: 1px solid var(--accent-2); }
+  .pill.accent { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border: 1px solid var(--accent); }
+  .pill.purple { background: color-mix(in srgb, var(--accent-2) 16%, transparent); color: var(--accent-2); border: 1px solid var(--accent-2); }
+  [data-theme="light"] .pill.accent { background: #fceae8; color: #9c2a20; border-color: #b5352a; }
+  [data-theme="light"] .pill.purple { background: #efecfc; color: #4c3bc7; border-color: #6c5ce7; }
   .pill.neutral { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
 
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
@@ -688,7 +702,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .pool-chip:hover { border-color: var(--border-hi); }
   .pool-chip.active {
     border-color: var(--accent);
-    background: linear-gradient(135deg, rgba(88, 166, 255, 0.16), rgba(163, 113, 247, 0.12));
+    background: color-mix(in srgb, var(--accent) 14%, var(--surface));
   }
   .pool-chip-title { font-weight: 800; font-size: 0.88rem; display: flex; align-items: center; gap: 6px; }
   .pool-chip-sub { font-size: 0.77rem; color: var(--muted); }
@@ -735,7 +749,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     padding: 3px 9px; font-size: 0.76rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     color: var(--accent); font-weight: 600; cursor: pointer;
   }
-  .var-chip:hover { border-color: var(--accent); background: rgba(88, 166, 255, 0.14); }
+  .var-chip:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
   .pipe-res-card {
     background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
     padding: 10px 12px; margin-top: 8px;
@@ -759,7 +773,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     padding: 12px 14px; text-align: left; display: flex; flex-direction: column; gap: 4px;
     color: var(--fg); font-weight: 400;
   }
-  .profile-btn:hover { border-color: var(--accent); background: rgba(88, 166, 255, 0.08); }
+  .profile-btn:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
   .profile-btn.active-profile {
     border-color: var(--ok);
     background: var(--ok-bg);
@@ -867,7 +881,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .add-phone-list li span { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
   .add-phone-list li code { overflow-wrap: anywhere; }
   .search-flash { outline: 3px solid var(--accent); outline-offset: 3px; transition: outline-color 1.2s; }
-  .phone-card { max-width: 760px; max-height: calc(100vh - 32px); overflow-y: auto; }
+  .phone-card { max-width: 760px; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto; }
   .phone-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 10px 0; }
   .phone-stat { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
   .phone-stat .v { font-size: 1.15rem; font-weight: 700; }
@@ -982,7 +996,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .detail-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); z-index: 890; }
   .app-detail:not([hidden]) {
     position: fixed; z-index: 900; left: 50%; top: 50%; transform: translate(-50%, -50%);
-    width: min(720px, calc(100vw - 24px)); max-height: calc(100vh - 32px); overflow-y: auto;
+    width: min(720px, calc(100vw - 24px)); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto;
     background: var(--surface); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); margin: 0;
   }
   body.modal-open { overflow: hidden; }
@@ -992,7 +1006,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     display: inline-block; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--accent);
     color: var(--accent); font-weight: 700; font-size: 0.85rem; text-decoration: none;
   }
-  .open-link:hover { background: var(--accent); color: var(--accent-fg); }
+  .open-link:hover { background: var(--accent-fill, var(--accent)); color: var(--accent-fg); }
   .login-box { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); display: grid; gap: 6px; }
   .login-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .login-row code { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; user-select: all; }
@@ -1085,9 +1099,44 @@ DASHBOARD_HTML = r"""<!doctype html>
     #battery-banner { font-size: 0.86rem; padding: 10px 12px; }
   }
   @media (pointer: coarse) {
-    button, input, select { min-height: 40px; }
+    button, input:not([type="checkbox"]):not([type="radio"]), select { min-height: 40px; }
     button.small { min-height: 36px; padding: 6px 11px; }
   }
+  .node-name-btn {
+    background: none; border: none; padding: 0; color: inherit; font: inherit; font-weight: 800;
+    text-align: left; cursor: pointer;
+  }
+  .node-name-btn:hover { color: var(--accent); text-decoration: underline; }
+  .app-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .app-callout {
+    margin: 8px 0; padding: 8px 10px; border-radius: 9px;
+    border: 1px solid var(--border-hi); background: var(--surface-3); font-size: 0.84rem;
+  }
+  .cat-pills.sub-pills { margin-top: -4px; }
+  .file-btn {
+    display: inline-flex; align-items: center; gap: 6px; position: relative; cursor: pointer;
+    border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 0.83rem;
+    font-weight: 600; background: var(--surface-2);
+  }
+  .file-btn:focus-within { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .log-box { max-height: 400px; min-height: 120px; }
+  .log-box.nowrap { white-space: pre; overflow-x: auto; }
+  .log-line { display: block; }
+  .log-line.warn { color: var(--warn); }
+  .log-line.error { color: var(--bad); }
+  .log-line.debug { color: var(--term-muted); }
+  .log-ts { color: var(--term-muted); }
+  .log-src { color: var(--accent-2); }
+  .copy-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border-hi); background: var(--surface-2); color: var(--fg);
+    font-size: 0.8rem; font-weight: 600; cursor: pointer;
+  }
+  .copy-chip:hover { border-color: var(--accent); color: var(--accent); }
+  .svc-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .import-mode-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  details.node-tech-details { margin-top: 6px; }
+  details.node-tech-details > summary { cursor: pointer; color: var(--muted); font-size: 0.82rem; font-weight: 600; }
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; animation: none !important; }
   }
@@ -1102,9 +1151,9 @@ DASHBOARD_HTML = r"""<!doctype html>
 <div id="search-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Search the dashboard" hidden onclick="if(event.target===this)closeSearch()">
   <div class="modal-card search-card">
     <label class="sr-only" for="search-input">Search apps, phones, settings and tabs</label>
-    <input id="search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Search apps, phones, settings…" aria-controls="search-results" aria-autocomplete="list" />
+    <input id="search-input" type="search" role="combobox" aria-expanded="false" aria-haspopup="listbox" autocomplete="off" spellcheck="false" placeholder="Search apps, phones, settings, actions…" aria-controls="search-results" aria-autocomplete="list" />
     <ul id="search-results" class="search-results" role="listbox" aria-label="Results"></ul>
-    <p class="hint" style="margin:8px 2px 0; font-size:0.8rem;">↑ ↓ to choose · Enter to open · Esc to close · <span class="kbd">Ctrl</span>+<span class="kbd">K</span> anywhere</p>
+    <p class="hint" style="margin:8px 2px 0; font-size:0.8rem;">↑ ↓ to choose · Enter to open · Esc to close · <span class="kbd">Ctrl</span>/<span class="kbd">Cmd</span>+<span class="kbd">K</span> anywhere</p>
   </div>
 </div>
 
@@ -1124,18 +1173,22 @@ DASHBOARD_HTML = r"""<!doctype html>
       <h2 id="shortcuts-title" style="margin:0;">Keyboard Shortcuts</h2>
       <button class="small ghost" onclick="toggleShortcutsModal(false)" aria-label="Close shortcuts">✕</button>
     </div>
+    <div style="overflow-x:auto;">
     <table>
       <tbody>
         <tr><td><span class="kbd">1</span> – <span class="kbd">5</span></td><td>Health, Apps, Deploy, Logs &amp; logins, Settings</td></tr>
-        <tr><td><span class="kbd">/</span></td><td>Search phones (Health) or focus the terminal input</td></tr>
+        <tr><td><span class="kbd">←</span> / <span class="kbd">→</span></td><td>Move between tabs (when a tab is focused)</td></tr>
+        <tr><td><span class="kbd">/</span></td><td>Focus search on the current screen (Health, Apps, Deploy, Logs, Terminal)</td></tr>
         <tr><td><span class="kbd">r</span></td><td>Refresh cluster telemetry</td></tr>
         <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">Enter</span></td><td>Run Parallel Batch or Pipeline step command</td></tr>
+        <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">L</span></td><td>Clear terminal screen (when focused in terminal)</td></tr>
         <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">C</span></td><td>Cancel running terminal command (when focused in terminal)</td></tr>
         <tr><td><span class="kbd">Esc</span></td><td>Close overlays, editors, or toast notifications</td></tr>
-        <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">K</span></td><td>Search apps, phones, settings and tabs</td></tr>
+        <tr><td><span class="kbd">Ctrl</span>/<span class="kbd">Cmd</span>+<span class="kbd">K</span></td><td>Search apps, phones, settings and tabs</td></tr>
         <tr><td><span class="kbd">?</span></td><td>Toggle this shortcuts dialog</td></tr>
       </tbody>
     </table>
+    </div>
     <p class="hint" style="margin:10px 0 0;">Single-key shortcuts are ignored while typing inside inputs, textareas, or dropdowns.</p>
   </div>
 </div>
@@ -1149,7 +1202,7 @@ DASHBOARD_HTML = r"""<!doctype html>
           <span id="live-dot" class="live-dot" aria-hidden="true"></span>
           <span id="cluster-title">PhoneCluster</span>
         </h1>
-        <div class="sub" id="last-updated" aria-live="polite">Connecting to cluster...</div>
+        <div class="sub" id="last-updated">Connecting to cluster...</div>
       </div>
     </div>
     <div class="controls" aria-label="Login and refresh controls">
@@ -1212,12 +1265,12 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
     <div id="tabs-advanced" class="tabs-advanced" role="tablist" aria-label="Advanced tools" hidden>
       <span class="adv-label" aria-hidden="true">Advanced</span>
-      <button role="tab" id="tab-terminal" aria-selected="false" tabindex="-1" aria-controls="panel-terminal" onclick="selectTab('terminal')">Terminal</button>
-      <button role="tab" id="tab-jobs" aria-selected="false" tabindex="-1" aria-controls="panel-jobs" onclick="selectTab('jobs')">Batch &amp; pipelines</button>
-      <button role="tab" id="tab-workloads" aria-selected="false" tabindex="-1" aria-controls="panel-workloads" onclick="selectTab('workloads')">Services &amp; mesh</button>
-      <button role="tab" id="tab-network" aria-selected="false" tabindex="-1" aria-controls="panel-network" onclick="selectTab('network')">Network, gateway &amp; USB</button>
-      <button role="tab" id="tab-setup" aria-selected="false" tabindex="-1" aria-controls="panel-setup" onclick="selectTab('setup')">Phones &amp; alerts</button>
-      <button role="tab" id="tab-ingress" aria-selected="false" tabindex="-1" aria-controls="panel-ingress" onclick="selectTab('ingress')">Ingress ports</button>
+      <button role="tab" id="tab-terminal" aria-selected="false" tabindex="-1" aria-controls="panel-terminal" onclick="selectTab('terminal', { pushHistory: true })">Terminal</button>
+      <button role="tab" id="tab-jobs" aria-selected="false" tabindex="-1" aria-controls="panel-jobs" onclick="selectTab('jobs', { pushHistory: true })">Batch &amp; pipelines</button>
+      <button role="tab" id="tab-workloads" aria-selected="false" tabindex="-1" aria-controls="panel-workloads" onclick="selectTab('workloads', { pushHistory: true })">Services &amp; mesh</button>
+      <button role="tab" id="tab-network" aria-selected="false" tabindex="-1" aria-controls="panel-network" onclick="selectTab('network', { pushHistory: true })">Network, gateway &amp; USB</button>
+      <button role="tab" id="tab-setup" aria-selected="false" tabindex="-1" aria-controls="panel-setup" onclick="selectTab('setup', { pushHistory: true })">Phones &amp; alerts</button>
+      <button role="tab" id="tab-ingress" aria-selected="false" tabindex="-1" aria-controls="panel-ingress" onclick="selectTab('ingress', { pushHistory: true })">Ingress ports</button>
     </div>
   </nav>
 
@@ -1366,6 +1419,22 @@ DASHBOARD_HTML = r"""<!doctype html>
           </div>
         </div>
         <p class="hint" style="margin-top:0;">Every app restarts by itself if it crashes, survives reboots, and heavy apps pause while a phone is too hot. Logs and generated logins: <strong>Logs &amp; logins</strong>. Terminal: <code class="mono">pc apps ps</code>.</p>
+        <div id="apps-deployed-summary" class="svc-summary" hidden></div>
+        <div id="apps-deployed-filter-bar" class="filter-bar" style="margin-bottom:10px;" hidden aria-label="Filter deployed apps">
+          <label class="sr-only" for="apps-deployed-search">Search deployed apps</label>
+          <input id="apps-deployed-search" type="search" placeholder="Filter deployed apps by name, phone or port... (press /)" aria-label="Filter deployed apps" oninput="renderDeployedServices()" />
+          <label class="sr-only" for="apps-deployed-node-filter">Filter by phone</label>
+          <select id="apps-deployed-node-filter" aria-label="Filter by phone" onchange="renderDeployedServices()">
+            <option value="all">All phones</option>
+          </select>
+          <label class="sr-only" for="apps-deployed-status-filter">Filter by status</label>
+          <select id="apps-deployed-status-filter" aria-label="Filter by status" onchange="renderDeployedServices()">
+            <option value="all">All status</option>
+            <option value="running">Running</option>
+            <option value="stopped">Stopped / Failed</option>
+            <option value="thermal_paused">Thermal paused</option>
+          </select>
+        </div>
         <div id="apps-deployed-table" class="hint" style="margin-bottom:10px;">Log in (top of the page) to inspect and manage supervised services.</div>
       </div>
       <div class="card" id="reliability-card">
@@ -1396,12 +1465,15 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
           <h2 style="margin:0;">Deploy an app or stack</h2>
-          <button class="small" onclick="loadAppCatalog()">Refresh catalog</button>
+          <div class="row" style="margin:0;">
+            <button class="small" onclick="openImportCard('compose')">+ Import Compose / Custom</button>
+            <button class="small" onclick="loadAppCatalog()">Refresh catalog</button>
+          </div>
         </div>
         <p class="hint" style="margin-top:0;">Pick a profile to see its ports, where it can run, the logins it creates and exactly what will happen — then deploy. Same as <code class="mono">pc apps info &lt;name&gt;</code> and <code class="mono">pc apps deploy &lt;name&gt;</code> in a terminal.</p>
         <div class="filter-bar" style="margin-bottom:8px;">
           <label class="sr-only" for="apps-catalog-search">Search app catalog</label>
-          <input id="apps-catalog-search" type="search" placeholder="Search by name, tag or purpose (mqtt, minecraft, ai...)" aria-label="Search app catalog" oninput="onAppCatalogFilterChange()" />
+          <input id="apps-catalog-search" type="search" placeholder="Search by name, tag or purpose (mqtt, minecraft, ps2, office, ai...)" aria-label="Search app catalog" oninput="onAppCatalogFilterChange()" />
           <label class="sr-only" for="apps-kind-filter">Profile type</label>
           <select id="apps-kind-filter" aria-label="Profile type" onchange="onAppCatalogFilterChange()">
             <option value="all">Apps, stacks &amp; toolchains</option>
@@ -1409,21 +1481,44 @@ DASHBOARD_HTML = r"""<!doctype html>
             <option value="stack">Stacks only</option>
             <option value="toolchain">Toolchains only</option>
           </select>
+          <label class="sr-only" for="apps-arch-filter">Hardware compatibility</label>
+          <select id="apps-arch-filter" aria-label="Hardware compatibility" onchange="onAppCatalogFilterChange()">
+            <option value="all">All hardware</option>
+            <option value="fits">Fits my cluster</option>
+            <option value="arm64">Phones (ARM64)</option>
+            <option value="amd64">PC only (amd64)</option>
+          </select>
+          <label class="sr-only" for="apps-ram-filter">Memory requirement</label>
+          <select id="apps-ram-filter" aria-label="Memory requirement" onchange="onAppCatalogFilterChange()">
+            <option value="all">Any RAM</option>
+            <option value="512">≤ 512 MB</option>
+            <option value="1024">≤ 1 GB</option>
+            <option value="2048">≤ 2 GB</option>
+            <option value="2049">&gt; 2 GB</option>
+          </select>
           <span id="apps-catalog-count" class="hint mono" style="margin:0;" aria-live="polite"></span>
         </div>
-        <div id="apps-category-pills" class="chips cat-pills" style="margin-bottom:10px;" role="group" aria-label="Filter apps by category">
+        <div id="apps-category-pills" class="chips cat-pills" style="margin-bottom:8px;" role="group" aria-label="Filter apps by category">
           <button type="button" class="small primary" data-cat="all" aria-pressed="true" onclick="setAppCategory('all')">All</button>
-          <button type="button" class="small" data-cat="embedded" aria-pressed="false" onclick="setAppCategory('embedded')">Computer Eng / Embedded</button>
-          <button type="button" class="small" data-cat="printfarm" aria-pressed="false" onclick="setAppCategory('printfarm')">Print Farm &amp; AI</button>
-          <button type="button" class="small" data-cat="mechatronics" aria-pressed="false" onclick="setAppCategory('mechatronics')">Mechatronics</button>
-          <button type="button" class="small" data-cat="materials" aria-pressed="false" onclick="setAppCategory('materials')">Materials</button>
-          <button type="button" class="small" data-cat="electrical" aria-pressed="false" onclick="setAppCategory('electrical')">Electrical</button>
+          <button type="button" class="small" data-cat="homelab" aria-pressed="false" onclick="setAppCategory('homelab')">Homelab</button>
           <button type="button" class="small" data-cat="ai" aria-pressed="false" onclick="setAppCategory('ai')">Local AI</button>
           <button type="button" class="small" data-cat="it" aria-pressed="false" onclick="setAppCategory('it')">IT &amp; DevOps</button>
-          <button type="button" class="small" data-cat="homelab" aria-pressed="false" onclick="setAppCategory('homelab')">Homelab</button>
-          <button type="button" class="small" data-cat="gaming" aria-pressed="false" onclick="setAppCategory('gaming')">Gaming</button>
+          <button type="button" class="small" data-cat="gaming" aria-pressed="false" onclick="setAppCategory('gaming')">Gaming &amp; Emulators</button>
+          <button type="button" class="small" data-cat="printfarm" aria-pressed="false" onclick="setAppCategory('printfarm')">Print Farm &amp; AI</button>
+          <button type="button" class="small" data-cat="embedded" aria-pressed="false" onclick="setAppCategory('embedded')">Computer Eng / Embedded</button>
+          <button type="button" class="small" data-cat="mechatronics" aria-pressed="false" onclick="setAppCategory('mechatronics')">Mechatronics</button>
+          <button type="button" class="small" data-cat="electrical" aria-pressed="false" onclick="setAppCategory('electrical')">Electrical</button>
+          <button type="button" class="small" data-cat="materials" aria-pressed="false" onclick="setAppCategory('materials')">Materials</button>
           <button type="button" class="small" data-cat="compute" aria-pressed="false" onclick="setAppCategory('compute')">Compute</button>
           <button type="button" class="small" data-cat="custom" aria-pressed="false" onclick="setAppCategory('custom')">Custom</button>
+        </div>
+        <div id="apps-collection-pills" class="chips cat-pills sub-pills" style="margin-bottom:10px;" role="group" aria-label="Quick collections">
+          <button type="button" class="small primary" data-col="all" aria-pressed="true" onclick="setAppCollection('all')">All collections</button>
+          <button type="button" class="small" data-col="starters" aria-pressed="false" onclick="setAppCollection('starters')">★ Starter Stacks</button>
+          <button type="button" class="small" data-col="emulators" aria-pressed="false" onclick="setAppCollection('emulators')">🕹️ Emulators</button>
+          <button type="button" class="small" data-col="browser_gui" aria-pressed="false" onclick="setAppCollection('browser_gui')">🖥️ Browser Desktop &amp; Office</button>
+          <button type="button" class="small" data-col="media" aria-pressed="false" onclick="setAppCollection('media')">🎨 Media &amp; Creative</button>
+          <button type="button" class="small" data-col="cad" aria-pressed="false" onclick="setAppCollection('cad')">📐 3D Slicers &amp; CAD</button>
         </div>
         <div id="app-detail-backdrop" class="detail-backdrop" hidden onclick="closeAppDetail()"></div>
         <div id="app-detail" class="app-detail" hidden aria-live="polite" role="dialog" aria-modal="true" aria-labelledby="app-detail-title">
@@ -1436,13 +1531,17 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div class="form-grid" style="margin-bottom:10px;">
           <div class="field">
             <label for="app-deploy-node">Phone (optional)</label>
-            <select id="app-deploy-node">
+            <select id="app-deploy-node" onchange="onAppDeployNodeChange()">
               <option value="">⚡ Auto-Place (Smart RAM/Thermal/Tier)</option>
             </select>
           </div>
           <div class="field">
             <label for="app-deploy-env">Settings (optional <code class="mono">KEY=VAL</code>, comma-separated)</label>
             <input id="app-deploy-env" placeholder="EULA=TRUE, MEMORY=2G" />
+          </div>
+          <div class="field">
+            <label for="app-deploy-allow-from">Allow from CIDRs (optional, comma-separated)</label>
+            <input id="app-deploy-allow-from" placeholder="e.g. 192.168.1.0/24, 100.64.0.0/10" />
           </div>
           <div id="app-deploy-radio" class="field" style="display:none;"></div>
           <div class="field" style="justify-content:flex-end;">
@@ -1461,19 +1560,45 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
 
         <details id="app-import-card" class="card">
-          <summary><strong>Import your own profile</strong> <span class="hint">(advanced: paste a JSON app or stack, reviewed before saving)</span></summary>
-          <p class="hint" style="margin-top:0;">Upload or paste a custom app/stack JSON manifest (max <strong>64 KB</strong>). Step 1 audits Snap-path confinement, blocks <code class="mono">--privileged</code> / <code class="mono">docker.sock</code>, and lists every shell command &amp; port before saving into <code class="mono">apps/custom/</code>.</p>
+          <summary><strong>Import your own app or Docker Compose</strong> <span class="hint">(paste a docker-compose.yml or JSON profile, reviewed before saving)</span></summary>
+          <p class="hint" style="margin-top:0;">Paste a <code class="mono">docker-compose.yml</code> or PhoneCluster JSON manifest (max <strong>64 KB</strong>). Compose files convert automatically into hardened profiles (capabilities dropped, secrets turned into placeholders, Snap-safe mounts) and then run through Step 1 Security Review before saving to <code class="mono">apps/custom/</code>.</p>
+          <div class="import-mode-bar" role="group" aria-label="Import format">
+            <button id="btn-import-mode-compose" type="button" class="small" aria-pressed="false" onclick="setImportMode('compose')">Docker Compose YAML</button>
+            <button id="btn-import-mode-json" type="button" class="small primary" aria-pressed="true" onclick="setImportMode('json')">PhoneCluster Profile JSON</button>
+          </div>
+          <div id="compose-import-opts" class="form-grid" style="display:none; margin-bottom:8px;">
+            <div class="field">
+              <label for="compose-service-name">Service name (only needed if file has multiple services)</label>
+              <input id="compose-service-name" placeholder="Leave blank for single-service files" />
+            </div>
+            <div class="field">
+              <label for="compose-app-name">Profile name (optional)</label>
+              <input id="compose-app-name" placeholder="Defaults to service name" />
+            </div>
+            <div class="field">
+              <label for="compose-category">Category</label>
+              <select id="compose-category">
+                <option value="homelab" selected>Homelab</option>
+                <option value="it">IT &amp; DevOps</option>
+                <option value="ai">Local AI</option>
+                <option value="gaming">Gaming &amp; Emulators</option>
+                <option value="printfarm">Print Farm &amp; AI</option>
+                <option value="compute">Compute</option>
+              </select>
+            </div>
+          </div>
           <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-            <label class="small" style="cursor:pointer; border:1px solid var(--border); border-radius:6px; padding:4px 9px;">
-              Load .json File <input id="app-import-file" type="file" accept=".json" style="display:none" onchange="loadCustomProfileFile(this)" />
+            <label class="file-btn">
+              Load .json / .yml File <input id="app-import-file" class="sr-only" type="file" accept=".json,.yml,.yaml" onchange="loadCustomProfileFile(this)" />
             </label>
             <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
               <input id="app-import-overwrite" type="checkbox" style="width:auto; padding:0;" /> Allow overwriting existing custom profile
             </label>
           </div>
-          <label for="app-import-json" class="sr-only">Custom app profile JSON</label>
+          <label for="app-import-json" class="sr-only">Custom app profile JSON or Docker Compose YAML</label>
           <textarea id="app-import-json" style="min-height:130px;" oninput="onCustomProfileJsonInput()" placeholder='{"name": "my-service", "type": "app", "description": "Custom HTTP service", "preferred_tiers": [3, 2, 1], "min_ram_mb": 256, "ports": [{"internal": 8000, "expose": 8000, "proto": "tcp"}], "adapters": {"tier1_termux": {"start_cmd": "python3 -m http.server 8000"}}}'></textarea>
           <div class="row" style="margin-top:8px;">
+            <button id="btn-convert-compose" type="button" class="small primary" style="display:none;" onclick="convertComposeInput()">Convert Compose → Profile JSON</button>
             <button id="btn-review-import" class="small primary" onclick="reviewCustomProfile()">Step 1: Security Review</button>
             <button id="btn-confirm-import" class="small" onclick="confirmImportProfile()" disabled>Step 2: Confirm &amp; Save Profile</button>
           </div>
@@ -1509,31 +1634,39 @@ DASHBOARD_HTML = r"""<!doctype html>
           <button class="small" onclick="showSelectedAppLogins()">Show logins</button>
         </div>
       <div id="app-logs-box" style="margin-top:10px;">
-        <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:4px; gap:8px;">
           <strong id="app-logs-title">Pick an app above</strong>
-          <div class="row" style="margin:0;">
+          <div class="row" style="margin:0; gap:6px;">
+            <label class="sr-only" for="app-logs-search">Filter app log lines</label>
+            <input id="app-logs-search" type="search" placeholder="Filter lines..." style="padding:4px 8px; font-size:0.82rem; min-width:130px;" oninput="renderAppLogView()" />
+            <button id="btn-app-logs-refresh" class="small" onclick="refreshCurrentAppLogs()" hidden>Refresh</button>
+            <button id="btn-app-logs-wrap" class="small" aria-pressed="true" onclick="toggleLogWrap('app-logs-viewer', this)">Wrap</button>
             <button id="btn-copy-app-logs" class="small" onclick="copyEl('app-logs-viewer')">Copy</button>
+            <button id="btn-app-logs-dl" class="small" onclick="downloadAppLogs()" hidden>Download</button>
             <button class="small ghost" onclick="closeAppLogs()">Close</button>
           </div>
         </div>
         <div id="app-logins-list"></div>
-        <pre id="app-logs-viewer" class="code" style="max-height:280px;"></pre>
+        <pre id="app-logs-viewer" class="code log-box"></pre>
       </div>
       </div>
 
       <div id="cluster-logs-card" class="card">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px; gap:8px;">
           <h2 style="margin:0;">Cluster log stream</h2>
+          <span id="ops-log-status" class="pill neutral">Idle</span>
         </div>
         <p class="hint" style="margin-top:0;">Merged, time-sorted logs from every phone and app (<code class="mono">pc logs</code>).</p>
+        <datalist id="ops-log-nodes-list"></datalist>
+        <datalist id="ops-log-apps-list"></datalist>
         <div class="form-grid" style="margin-bottom:10px;">
           <div class="field">
             <label for="ops-log-node">Log Filter: Node ID (optional)</label>
-            <input id="ops-log-node" type="text" placeholder="All nodes" />
+            <input id="ops-log-node" type="text" list="ops-log-nodes-list" placeholder="All nodes" onkeydown="if(event.key==='Enter'){event.preventDefault();loadRecentClusterLogs();}" />
           </div>
           <div class="field">
             <label for="ops-log-app">Log Filter: App or Stack (optional)</label>
-            <input id="ops-log-app" type="text" placeholder="All apps" />
+            <input id="ops-log-app" type="text" list="ops-log-apps-list" placeholder="All apps" onkeydown="if(event.key==='Enter'){event.preventDefault();loadRecentClusterLogs();}" />
           </div>
           <div class="field">
             <label for="ops-log-level">Minimum Log Level</label>
@@ -1544,12 +1677,21 @@ DASHBOARD_HTML = r"""<!doctype html>
               <option value="error">error</option>
             </select>
           </div>
+          <div class="field">
+            <label for="ops-log-search">Search output (press /)</label>
+            <input id="ops-log-search" type="search" placeholder="Filter shown lines..." oninput="renderClusterLogLines()" />
+          </div>
         </div>
         <div class="row" style="margin-bottom:10px;">
           <button id="btn-logs-recent" class="small" onclick="loadRecentClusterLogs()">Fetch Recent Logs</button>
           <button id="btn-logs-stream" class="primary small" onclick="toggleClusterLogStream()">Start Live Stream</button>
+          <button id="btn-ops-log-pause" class="small" aria-pressed="false" onclick="toggleClusterLogPause()" hidden>Pause</button>
+          <button id="btn-ops-log-wrap" class="small" aria-pressed="true" onclick="toggleLogWrap('ops-live-logs-box', this)">Wrap</button>
+          <button id="btn-ops-log-copy" class="small" onclick="copyClusterLogs()">Copy</button>
+          <button id="btn-ops-log-dl" class="small" onclick="downloadClusterLogs()">Download .log</button>
+          <button id="btn-ops-log-clear" class="small ghost" onclick="clearClusterLogs()">Clear</button>
         </div>
-        <pre id="ops-live-logs-box" class="code" style="max-height:240px; min-height:60px;">Click "Fetch Recent Logs" or "Start Live Stream" to view merged cluster logs.</pre>
+        <pre id="ops-live-logs-box" class="code log-box">Click "Fetch Recent Logs" or "Start Live Stream" to view merged cluster logs.</pre>
       </div>
     </section>
 
@@ -2460,9 +2602,10 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
           </div>
         </div>
         <ul class="add-phone-list">
-          <li><span>Android (rooted or not), Ubuntu Touch, on USB or Wireless debugging</span><code class="mono add-cmd" title="Click to copy">pc adb setup</code></li>
-          <li><span>postmarketOS, Mobian, Droidian, any Linux phone or board with SSH</span><code class="mono add-cmd" title="Click to copy">pc ssh-setup user@&lt;phone-ip&gt;</code></li>
-          <li><span>Android with a full Debian (rooted)</span><code class="mono add-cmd" title="Click to copy">pc onboard usb --mode tier2-debian</code></li>
+          <li><span>Quickest: guided setup for any Android, Ubuntu Touch, or Linux phone</span><code class="mono add-cmd" role="button" tabindex="0" title="Click or press Enter to copy">pc add</code></li>
+          <li><span>Android (rooted or not), Ubuntu Touch, on USB or Wireless debugging</span><code class="mono add-cmd" role="button" tabindex="0" title="Click or press Enter to copy">pc adb setup</code></li>
+          <li><span>postmarketOS, Mobian, Droidian, any Linux phone or board with SSH</span><code class="mono add-cmd" role="button" tabindex="0" title="Click or press Enter to copy">pc ssh-setup user@&lt;phone-ip&gt;</code></li>
+          <li><span>Android with a full Debian (rooted)</span><code class="mono add-cmd" role="button" tabindex="0" title="Click or press Enter to copy">pc onboard usb --mode tier2-debian</code></li>
         </ul>
         <p class="hint" style="margin:6px 0 0;">Click a command to copy it. Step-by-step for every phone type: <a href="https://github.com/andreasNosalSK/phonecluster/blob/main/docs/PHONES.md" target="_blank" rel="noopener noreferrer">Set Up a Phone</a>.</p>
       </div>
@@ -2875,17 +3018,100 @@ async function withBusyAction(key, btnOrId, busyText, fn) {
   }
 }
 
+function safeStoreGet(storeName, key, fallback) {
+  try {
+    const s = storeName === 'session' ? sessionStorage : localStorage;
+    const v = s.getItem(key);
+    return v == null ? (fallback ?? '') : v;
+  } catch (_e) {
+    return fallback ?? '';
+  }
+}
+
+function safeStoreSet(storeName, key, val) {
+  try {
+    const s = storeName === 'session' ? sessionStorage : localStorage;
+    s.setItem(key, String(val));
+  } catch (_e) { /* private or restricted storage */ }
+}
+
+function safeStoreRemove(storeName, key) {
+  try {
+    const s = storeName === 'session' ? sessionStorage : localStorage;
+    s.removeItem(key);
+  } catch (_e) { /* private or restricted storage */ }
+}
+
+function prefersReducedMotion() {
+  try {
+    return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  } catch (_e) {
+    return false;
+  }
+}
+
+function smoothScrollIntoView(el, block) {
+  if (!el || typeof el.scrollIntoView !== 'function') return;
+  el.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: block || 'start' });
+}
+
+function syncThemeColorMeta(theme) {
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (!meta) return;
+  const map = { dark: '#0f1012', light: '#f4f1ed', contrast: '#000000' };
+  meta.setAttribute('content', map[theme] || '#0f1012');
+}
+
+function _makeCopyable(el, text, okMsg) {
+  if (!el) return el;
+  el.style.cursor = 'pointer';
+  el.setAttribute('role', 'button');
+  el.tabIndex = 0;
+  const run = () => copyText(text, okMsg || ('Copied: ' + text));
+  el.onclick = run;
+  el.onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      run();
+    }
+  };
+  return el;
+}
+
+function _syncModalBodyLock() {
+  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'app-detail'];
+  const anyOpen = modalIds.some(id => {
+    const el = document.getElementById(id);
+    return Boolean(el && !el.hidden);
+  });
+  document.body.classList.toggle('modal-open', anyOpen);
+}
+
+function _activeTopModal() {
+  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'app-detail']) {
+    const el = document.getElementById(id);
+    if (el && !el.hidden) return el;
+  }
+  return null;
+}
+
+let _shortcutsReturnFocus = null;
 function toggleShortcutsModal(force) {
   const modal = document.getElementById('shortcuts-modal');
   if (!modal) return;
   const nextOpen = typeof force === 'boolean' ? force : modal.hidden;
+  if (nextOpen && modal.hidden) _shortcutsReturnFocus = document.activeElement;
   modal.hidden = !nextOpen;
+  _syncModalBodyLock();
   if (nextOpen) {
     const closeBtn = modal.querySelector('button');
     if (closeBtn) closeBtn.focus();
   } else {
-    const trigger = document.getElementById('btn-shortcuts');
-    if (trigger) trigger.focus();
+    const ret = (_shortcutsReturnFocus && _shortcutsReturnFocus.isConnected && _shortcutsReturnFocus.focus)
+      ? _shortcutsReturnFocus
+      : document.getElementById('btn-shortcuts');
+    _shortcutsReturnFocus = null;
+    if (ret) ret.focus();
   }
 }
 
@@ -2944,14 +3170,14 @@ function renderPoolStrip(summary) {
   const strip = document.getElementById('pool-strip');
   if (!strip) return;
   const pools = Array.isArray(summary.pools) ? summary.pools : [];
-  let html = '<button class="pool-chip' + (activePoolFilter === 'all' ? ' active' : '') + '" onclick="setPoolFilter(\'all\')">'
+  let html = '<button class="pool-chip' + (activePoolFilter === 'all' ? ' active' : '') + '" aria-pressed="' + (activePoolFilter === 'all' ? 'true' : 'false') + '" onclick="setPoolFilter(\'all\')">'
     + '<span class="pool-chip-title">All Phones <span class="pill ok">' + esc(summary.nodes_ready) + '/' + esc(summary.nodes_total) + '</span></span>'
     + '<span class="pool-chip-sub mono">' + esc(summary.total_cores) + ' cores · ' + ((Number(summary.mem_total_mb) || 0) / 1024).toFixed(1) + ' GB RAM</span>'
     + '</button>';
   for (const p of pools) {
     const key = 'pool:' + p.pool;
     const isAct = activePoolFilter === key;
-    html += '<button class="pool-chip' + (isAct ? ' active' : '') + '" onclick="setPoolFilter(' + jsArg(key) + ')">'
+    html += '<button class="pool-chip' + (isAct ? ' active' : '') + '" aria-pressed="' + (isAct ? 'true' : 'false') + '" onclick="setPoolFilter(' + jsArg(key) + ')">'
       + '<span class="pool-chip-title">' + tierPillHtml(p.tier, p.pool)
       + ' <span class="mono">' + esc(p.nodes_ready) + '/' + esc(p.nodes_total) + '</span></span>'
       + '<span class="pool-chip-sub mono">' + esc(p.total_cores) + 'c · ' + ((Number(p.mem_total_mb) || 0) / 1024).toFixed(1) + ' GB · ' + esc((p.node_ids || []).join(', ')) + '</span>'
@@ -3241,36 +3467,52 @@ function chartSvg(series, opts) {
     }
   }
   series.forEach((s, si) => {
-    const vals = (Array.isArray(s.values) ? s.values : []).slice(-cap).map(v => (Number.isFinite(Number(v)) ? Number(v) : 0));
-    if (!vals.length) return;
-    const off = cap - vals.length;
-    const pts = vals.map((v, i) => [(off + i) * step, h - pad - Math.max(0, Math.min(1, v / max)) * (h - 2 * pad)]);
-    if (pts.length === 1) pts.unshift([Math.max(0, pts[0][0] - step), pts[0][1]]);
-    const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ');
-    const area = line + ' L' + pts[pts.length - 1][0].toFixed(1) + ',' + h + ' L' + pts[0][0].toFixed(1) + ',' + h + ' Z';
+    const rawVals = (Array.isArray(s.values) ? s.values : []).slice(-cap);
+    if (!rawVals.length) return;
+    const off = cap - rawVals.length;
+    const segments = [];
+    let cur = [];
+    rawVals.forEach((v, i) => {
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) {
+        if (cur.length) { segments.push(cur); cur = []; }
+        return;
+      }
+      cur.push([(off + i) * step, h - pad - Math.max(0, Math.min(1, Number(v) / max)) * (h - 2 * pad)]);
+    });
+    if (cur.length) segments.push(cur);
+    if (!segments.length) return;
     const gid = id + 's' + si;
     let stroke;
+    let areaFill;
+    let areaOpacity = '';
     if (s.heat) {
       const lo = cssVar('--c-cpu-lo', '#50e08f'), mid = cssVar('--c-cpu-mid', '#f2c14e'), hi = cssVar('--c-cpu-hi', '#ff4d4d');
       defs += '<linearGradient id="' + gid + '" x1="0" y1="' + h + '" x2="0" y2="0" gradientUnits="userSpaceOnUse">'
         + '<stop offset="0" stop-color="' + esc(lo) + '" /><stop offset="0.6" stop-color="' + esc(mid) + '" />'
         + '<stop offset="1" stop-color="' + esc(hi) + '" /></linearGradient>';
-      body += '<path d="' + area + '" fill="url(#' + gid + ')" fill-opacity="0.32" />';
+      areaFill = 'url(#' + gid + ')';
+      areaOpacity = ' fill-opacity="0.32"';
       stroke = 'url(#' + gid + ')';
     } else {
       const c = esc(s.color || '#888');
       defs += '<linearGradient id="' + gid + '" x1="0" y1="0" x2="0" y2="1">'
         + '<stop offset="0" stop-color="' + c + '" stop-opacity="0.5" /><stop offset="1" stop-color="' + c + '" stop-opacity="0.03" /></linearGradient>';
-      body += '<path d="' + area + '" fill="url(#' + gid + ')" />';
+      areaFill = 'url(#' + gid + ')';
       stroke = c;
     }
-    body += '<path d="' + line + '" fill="none" stroke="' + stroke + '" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />';
+    for (const seg of segments) {
+      const pts = seg.length === 1 ? [[Math.max(0, seg[0][0] - step), seg[0][1]], seg[0]] : seg;
+      const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ');
+      const area = line + ' L' + pts[pts.length - 1][0].toFixed(1) + ',' + h + ' L' + pts[0][0].toFixed(1) + ',' + h + ' Z';
+      body += '<path d="' + area + '" fill="' + areaFill + '"' + areaOpacity + ' />';
+      body += '<path d="' + line + '" fill="none" stroke="' + stroke + '" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />';
+    }
   });
   if (Number(o.limit) > 0 && Number(o.limit) <= max) {
     const y = (h - pad - (Number(o.limit) / max) * (h - 2 * pad)).toFixed(1);
     body += '<line x1="0" x2="' + w + '" y1="' + y + '" y2="' + y + '" stroke="' + esc(cssVar('--bad', '#ff5d5d')) + '" stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />';
   }
-  return '<svg class="chart-svg" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none" role="img">' + '<defs>' + defs + '</defs>' + body + '</svg>';
+  return '<svg class="chart-svg" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none" aria-hidden="true">' + '<defs>' + defs + '</defs>' + body + '</svg>';
 }
 
 function chartHtml(series, opts, scaleLabel) {
@@ -3361,16 +3603,35 @@ function nodeDiskBars(h) {
   }).join('');
 }
 
+let _toastDurationMs = 4500;
 function showToast(msg, tone) {
   const el = document.getElementById('toast');
+  if (!el) return;
   document.getElementById('toast-msg').textContent = msg;
-  el.className = 'toast ' + (tone || 'ok');
+  const cleanTone = tone || 'ok';
+  el.className = 'toast ' + cleanTone;
+  _toastDurationMs = (cleanTone === 'bad' || cleanTone === 'warn') ? 7000 : 4500;
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(hideToast, 4500);
+  toastTimer = setTimeout(hideToast, _toastDurationMs);
 }
 function hideToast() {
-  document.getElementById('toast').classList.add('hidden');
+  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+  document.getElementById('toast')?.classList.add('hidden');
 }
+(function wireToastPause() {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  const pause = () => { if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; } };
+  const resume = () => {
+    if (el.classList.contains('hidden')) return;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(hideToast, 2500);
+  };
+  el.addEventListener('mouseenter', pause);
+  el.addEventListener('focusin', pause);
+  el.addEventListener('mouseleave', resume);
+  el.addEventListener('focusout', resume);
+})();
 
 function showPolicyResult(message, push) {
   if (!push || !Number.isInteger(push.total)) {
@@ -3388,13 +3649,13 @@ function showPolicyResult(message, push) {
 }
 
 function getToken() {
-  return sessionStorage.getItem('pc_token') || localStorage.getItem('pc_token') || '';
+  return safeStoreGet('session', 'pc_token', '') || safeStoreGet('local', 'pc_token', '') || '';
 }
 function updateAuthBadge() {
   const pill = document.getElementById('auth-pill');
   const inp = document.getElementById('auth-token');
   const rem = document.getElementById('remember-token');
-  if (rem) rem.checked = Boolean(localStorage.getItem('pc_token'));
+  if (rem) rem.checked = Boolean(safeStoreGet('local', 'pc_token', ''));
   const bar = document.getElementById('auth-bar');
   const lockBtn = document.getElementById('btn-auth-lock');
   if (getToken()) {
@@ -3452,9 +3713,8 @@ async function loadLoginStatus() {
 }
 
 function openLoginSettings() {
-  selectTab('settings');
-  const card = document.getElementById('login-card');
-  if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  selectTab('settings', { fromUser: true });
+  smoothScrollIntoView(document.getElementById('login-card'), 'start');
 }
 
 async function setDashboardLogin(enable) {
@@ -3477,7 +3737,7 @@ async function setDashboardLogin(enable) {
 function openBatterySettings() {
   selectTab('settings', { fromUser: true });
   const h = [...document.querySelectorAll('#panel-settings h2')].find(e => /battery/i.test(e.textContent));
-  if (h) h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  smoothScrollIntoView(h, 'start');
 }
 
 function dismissBatteryBanner() {
@@ -3511,8 +3771,66 @@ function appRequestGuard() {
 function scrubSensitiveDom(scrubFleet) {
   appSession++;
   if (_phonePageId) closePhonePage();
+  closeAppDetail();
+  closeNodeTlsEditor();
+  if (_wave1LogAbort) {
+    try { _wave1LogAbort.abort(); } catch (_e) { /* already aborted */ }
+    _wave1LogAbort = null;
+  }
+  _clusterLogEntries = [];
+  _clusterLogPaused = false;
+  _clusterLogQueue = [];
+  const logBtn = document.getElementById('btn-logs-stream');
+  if (logBtn) logBtn.textContent = 'Start Live Stream';
+  const logPauseBtn = document.getElementById('btn-ops-log-pause');
+  if (logPauseBtn) { logPauseBtn.hidden = true; logPauseBtn.textContent = 'Pause'; logPauseBtn.setAttribute('aria-pressed', 'false'); }
+  const logStatus = document.getElementById('ops-log-status');
+  if (logStatus) { logStatus.textContent = 'Locked'; logStatus.className = 'pill neutral'; }
+  const logBox = document.getElementById('ops-live-logs-box');
+  if (logBox) { logBox.replaceChildren(); logBox.textContent = 'Log in to view merged cluster logs.'; }
+  document.getElementById('ops-log-apps-list')?.replaceChildren();
+  clearTimeout(_relPollTimer); _relPollTimer = null;
+  clearTimeout(_radioPollTimer); _radioPollTimer = null;
+  clearTimeout(_remotePollTimer); _remotePollTimer = null;
+  _radioView = null;
+  _notifyView = null;
+  _attentionLoadedAt = 0;
+  _setupLoadedAt = 0;
   _attentionCount = 0;
+  setAppBadgeCount(0);
+  _liveFailures = 0;
+  _liveFailSince = 0;
+  document.body.classList.remove('conn-lost');
+  document.getElementById('conn-banner')?.classList.add('hidden');
   updateDocTitle();
+  const attCard = document.getElementById('attention-card');
+  if (attCard) attCard.style.display = 'none';
+  document.getElementById('attention-list')?.replaceChildren();
+  const setupCard = document.getElementById('setup-card');
+  if (setupCard) setupCard.style.display = 'none';
+  document.getElementById('setup-steps')?.replaceChildren();
+  const remNew = document.getElementById('remote-new-device');
+  if (remNew) { remNew.replaceChildren(); remNew.style.display = 'none'; }
+  document.getElementById('remote-chips')?.replaceChildren();
+  const remBody = document.getElementById('remote-body');
+  if (remBody) { remBody.replaceChildren(); remBody.textContent = 'Log in to see remote access.'; }
+  const notifyPill = document.getElementById('notify-pill');
+  if (notifyPill) { notifyPill.textContent = 'Locked'; notifyPill.className = 'pill neutral'; }
+  const notifyBody = document.getElementById('notify-body');
+  if (notifyBody) { notifyBody.replaceChildren(); notifyBody.textContent = 'Log in to set up notifications.'; }
+  document.getElementById('reliability-chips')?.replaceChildren();
+  const relBak = document.getElementById('reliability-backups');
+  if (relBak) { relBak.replaceChildren(); relBak.textContent = 'Log in to see backup and failover status.'; }
+  document.getElementById('reliability-waiting')?.replaceChildren();
+  document.getElementById('reliability-events')?.replaceChildren();
+  document.getElementById('radios-chips')?.replaceChildren();
+  const radBr = document.getElementById('radios-bridges');
+  if (radBr) { radBr.replaceChildren(); radBr.textContent = 'Log in to see the shared radios.'; }
+  document.getElementById('radios-adapters')?.replaceChildren();
+  const depSum = document.getElementById('apps-deployed-summary');
+  if (depSum) { depSum.replaceChildren(); depSum.hidden = true; }
+  const depBar = document.getElementById('apps-deployed-filter-bar');
+  if (depBar) depBar.hidden = true;
   closeSearch(false);
   _searchItems = [];
   _searchReturnFocus = null;
@@ -3646,6 +3964,8 @@ function scrubSensitiveDom(scrubFleet) {
     }
     const strip = document.getElementById('pool-strip');
     if (strip) strip.innerHTML = '';
+    const logNodesList = document.getElementById('ops-log-nodes-list');
+    if (logNodesList) { logNodesList.replaceChildren(); delete logNodesList.dataset.sig; }
   }
 }
 
@@ -3667,8 +3987,8 @@ function handleAuthFailure(status, retryAfterSec) {
   }
   const hadToken = Boolean(getToken());
   if (hadToken) {
-    sessionStorage.removeItem('pc_token');
-    localStorage.removeItem('pc_token');
+    safeStoreRemove('session', 'pc_token');
+    safeStoreRemove('local', 'pc_token');
   }
   scrubSensitiveDom(true);
   updateAuthBadge();
@@ -3705,11 +4025,11 @@ async function verifyAndSaveToken() {
         return;
       }
       if (document.getElementById('remember-token').checked) {
-        localStorage.setItem('pc_token', candidate);
-        sessionStorage.removeItem('pc_token');
+        safeStoreSet('local', 'pc_token', candidate);
+        safeStoreRemove('session', 'pc_token');
       } else {
-        sessionStorage.setItem('pc_token', candidate);
-        localStorage.removeItem('pc_token');
+        safeStoreSet('session', 'pc_token', candidate);
+        safeStoreRemove('local', 'pc_token');
       }
       authLockedByServer = false;
       authRateLimitUntil = 0;
@@ -3725,8 +4045,8 @@ async function verifyAndSaveToken() {
 }
 
 function clearToken(silent) {
-  sessionStorage.removeItem('pc_token');
-  localStorage.removeItem('pc_token');
+  safeStoreRemove('session', 'pc_token');
+  safeStoreRemove('local', 'pc_token');
   scrubSensitiveDom(false);
   updateAuthBadge();
   if (!silent) {
@@ -3748,34 +4068,41 @@ function scheduleRefresh() {
 }
 
 function initPreferences() {
-  const savedTheme = localStorage.getItem('pc_theme') ||
+  const savedTheme = safeStoreGet('local', 'pc_theme', '') ||
     (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
-  const savedScale = localStorage.getItem('pc_scale') || 'normal';
+  const savedScale = safeStoreGet('local', 'pc_scale', '') || 'normal';
   document.documentElement.dataset.theme = savedTheme;
   document.documentElement.dataset.scale = savedScale;
+  syncThemeColorMeta(savedTheme);
   document.getElementById('theme-select').value = savedTheme;
   document.getElementById('scale-select').value = savedScale;
 
   document.getElementById('theme-select').addEventListener('change', e => {
     document.documentElement.dataset.theme = e.target.value;
-    localStorage.setItem('pc_theme', e.target.value);
+    safeStoreSet('local', 'pc_theme', e.target.value);
+    syncThemeColorMeta(e.target.value);
+    if (lastLive && lastLive.summary) {
+      const cHist = (lastLive.history && Array.isArray(lastLive.history.cluster)) ? lastLive.history.cluster : [];
+      const maxT = (lastLive.summary.safety && lastLive.summary.safety.max_temp_c) ?? 40;
+      renderClusterGraphs(cHist, lastLive.summary, maxT);
+      renderNodesGrid(lastLive);
+    }
+    if (_phonePageId && !_phoneBusy && !document.getElementById('phone-modal')?.hidden) renderPhonePage();
   });
   document.getElementById('scale-select').addEventListener('change', e => {
     document.documentElement.dataset.scale = e.target.value;
-    localStorage.setItem('pc_scale', e.target.value);
+    safeStoreSet('local', 'pc_scale', e.target.value);
   });
   document.getElementById('poll-select').addEventListener('change', e => {
     pollMs = Number(e.target.value);
-    try {
-      if (pollMs > 0) localStorage.setItem('pc_poll_ms', String(pollMs));
-      else localStorage.removeItem('pc_poll_ms');
-    } catch (_e) { /* private mode */ }
+    if (pollMs > 0) safeStoreSet('local', 'pc_poll_ms', String(pollMs));
+    else safeStoreRemove('local', 'pc_poll_ms');
     scheduleRefresh();
   });
   try {
-    const savedPoll = localStorage.getItem('pc_poll_ms');
+    const savedPoll = safeStoreGet('local', 'pc_poll_ms', '');
     if (savedPoll && savedPoll !== '0') pollMs = Number(_restoreSelect('poll-select', savedPoll)) || pollMs;
-    const view = JSON.parse(localStorage.getItem('pc_node_view') || '{}');
+    const view = JSON.parse(safeStoreGet('local', 'pc_node_view', '{}') || '{}');
     _restoreSelect('node-status-filter', view.status);
     _restoreSelect('node-sort', view.sort);
   } catch (_e) { /* private mode or an old saved value */ }
@@ -3931,20 +4258,44 @@ function initPreferences() {
     });
   }
 
-  // Global keyboard shortcuts (1-5 main sections, / search or terminal, r refresh, Esc close, ? help)
+  // Global keyboard shortcuts (1-5 main sections, / search or terminal, r refresh, Esc close, Tab trap, ? help)
   document.addEventListener('keydown', e => {
+    if (e.key === 'Tab') {
+      const topModal = _activeTopModal();
+      if (topModal) {
+        const focusables = Array.from(topModal.querySelectorAll(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )).filter(el => !el.hidden && el.offsetParent !== null);
+        if (focusables.length) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !topModal.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && (document.activeElement === last || !topModal.contains(document.activeElement))) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      }
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
       openSearch();
       return;
     }
     if (e.key === 'Escape') {
-      const phone = document.getElementById('phone-modal');
-      if (phone && !phone.hidden) { closePhonePage(); return; }
+      const searchModal = document.getElementById('search-modal');
+      if (searchModal && !searchModal.hidden) { closeSearch(); return; }
       const modal = document.getElementById('shortcuts-modal');
       if (modal && !modal.hidden) { toggleShortcutsModal(false); return; }
+      const phone = document.getElementById('phone-modal');
+      if (phone && !phone.hidden) { closePhonePage(); return; }
       const detail = document.getElementById('app-detail');
       if (detail && !detail.hidden) { closeAppDetail(); return; }
+      const tlsEd = document.getElementById('node-tls-editor');
+      if (tlsEd && tlsEd.style.display !== 'none') { closeNodeTlsEditor(); return; }
       const ed = document.getElementById('node-tier-editor');
       if (ed && ed.style.display !== 'none') { closeNodeTierEditor(); return; }
       hideToast();
@@ -3956,16 +4307,26 @@ function initPreferences() {
     const tabMap = { '1': 'overview', '2': 'apps', '3': 'deploy', '4': 'logs', '5': 'settings' };
     if (hasOwn(tabMap, e.key)) {
       e.preventDefault();
-      selectTab(tabMap[e.key]);
+      selectTab(tabMap[e.key], { fromUser: true });
     } else if (e.key === '?') {
       e.preventDefault();
       toggleShortcutsModal();
     } else if (e.key === '/') {
       e.preventDefault();
-      if (document.getElementById('panel-terminal').classList.contains('active')) {
-        document.getElementById('term-input').focus();
+      if (document.getElementById('panel-terminal')?.classList.contains('active')) {
+        document.getElementById('term-input')?.focus();
+      } else if (document.getElementById('panel-deploy')?.classList.contains('active')) {
+        document.getElementById('apps-catalog-search')?.focus();
+      } else if (document.getElementById('panel-apps')?.classList.contains('active')) {
+        const dfb = document.getElementById('apps-deployed-filter-bar');
+        if (dfb && deployedServicesCache.length) dfb.hidden = false;
+        document.getElementById('apps-deployed-search')?.focus();
+      } else if (document.getElementById('panel-logs')?.classList.contains('active')) {
+        document.getElementById('ops-log-search')?.focus();
       } else {
-        selectTab('overview');
+        selectTab('overview', { fromUser: true });
+        const fb = document.getElementById('fleet-filter-bar');
+        if (fb) fb.hidden = false;
         const srch = document.getElementById('node-search');
         if (srch) srch.focus();
       }
@@ -3976,7 +4337,7 @@ function initPreferences() {
   });
 
   // Restore saved setup mode (wifi / usb)
-  const savedSetupMode = localStorage.getItem('pc_setup_mode');
+  const savedSetupMode = safeStoreGet('local', 'pc_setup_mode', '');
   if (savedSetupMode === 'usb' || savedSetupMode === 'wifi') {
     setSetupConnectionMode(savedSetupMode, { skipScan: true, skipSave: true });
   }
@@ -4077,10 +4438,18 @@ function selectTab(name, opts) {
     }
     if (panel) panel.classList.toggle('active', active);
   }
+  // Keep both primary and advanced tablists keyboard-reachable even when the active tab lives in the other group.
+  if (ADVANCED_TABS.includes(name)) {
+    const ov = document.getElementById('tab-overview');
+    if (ov) ov.tabIndex = 0;
+  } else {
+    const advFirst = document.getElementById('tab-terminal');
+    if (advFirst) advFirst.tabIndex = 0;
+  }
   if (ADVANCED_TABS.includes(name)) toggleAdvancedTabs(true);
   else if (opts && opts.fromUser) toggleAdvancedTabs(false);
-  try { sessionStorage.setItem('pc_tab', name); } catch (_e) { /* private mode */ }
-  if (opts && opts.fromUser && !_applyingRoute && location.hash !== '#' + name) {
+  safeStoreSet('session', 'pc_tab', name);
+  if (opts && (opts.fromUser || opts.pushHistory) && !_applyingRoute && location.hash !== '#' + name) {
     // Each tab the user opens gets a history entry: Back returns to the previous one, links can name it.
     try { history.pushState({ pcTab: name }, '', '#' + name); } catch (_e) { /* sandboxed page */ }
   }
@@ -4103,7 +4472,7 @@ function selectTab(name, opts) {
     }
   }
   if (name === 'setup') {
-    const savedMode = localStorage.getItem('pc_setup_mode');
+    const savedMode = safeStoreGet('local', 'pc_setup_mode', '');
     if (!savedMode && lastLive && Array.isArray(lastLive.summary && lastLive.summary.nodes)) {
       const hasUsb = lastLive.summary.nodes.some(n => Array.isArray(n.tags) && (n.tags.includes('usb-hub') || n.tags.includes('usb-mode:adb') || n.tags.includes('usb-mode:rndis')));
       if (hasUsb) setSetupConnectionMode('usb', { skipSave: true });
@@ -4184,7 +4553,7 @@ function renderTasksBoard(live) {
     }
     wrap.innerHTML = '<div style="overflow-x:auto;"><table><thead><tr><th>Phone</th><th>PID</th><th>CPU %</th><th>RAM %</th><th>Process</th></tr></thead><tbody>'
       + procs.slice(0, 18).map(p =>
-        '<tr><td><b>' + esc(p.node_id) + '</b></td><td class="mono">' + esc(p.pid) + '</td>'
+        '<tr><td><a href="#phone/' + esc(encodeURIComponent(String(p.node_id))) + '" class="mono" style="font-weight:700;" onclick="event.preventDefault(); openPhonePage(' + jsArg(p.node_id) + ')" title="Open phone page">' + esc(p.node_id) + '</a></td><td class="mono">' + esc(p.pid) + '</td>'
         + '<td class="mono">' + esc(p.cpu_pct) + '%</td><td class="mono">' + esc(p.mem_pct) + '%</td>'
         + '<td class="mono">' + esc(p.name) + '</td></tr>'
       ).join('')
@@ -4227,7 +4596,7 @@ function renderTasksBoard(live) {
           + '" aria-label="Cancel ' + esc(r.job_id) + ' on ' + esc(r.node_id)
           + '" onclick="cancelJob(' + jsArg(r.node_id) + ',' + jsArg(r.job_id) + ')">Cancel</button>'
         : '';
-      return '<tr><td><b>' + esc(r.node_id) + '</b></td><td class="mono">' + esc(r.job_id) + '</td>'
+      return '<tr><td><a href="#phone/' + esc(encodeURIComponent(String(r.node_id))) + '" class="mono" style="font-weight:700;" onclick="event.preventDefault(); openPhonePage(' + jsArg(r.node_id) + ')" title="Open phone page">' + esc(r.node_id) + '</a></td><td class="mono">' + esc(r.job_id) + '</td>'
         + '<td><span class="pill ' + tone + '">' + esc(r.state) + '</span></td>'
         + '<td class="mono">' + esc(r.duration) + '</td><td class="mono">' + esc(r.command) + '</td><td>' + btn + '</td></tr>';
     }).join('')
@@ -4449,17 +4818,40 @@ async function refreshLive(opts) {
 
     // Keep the Deploy target node & Ingress target node dropdowns synced with fleet
     const appNodeSel = document.getElementById('app-deploy-node');
-    if (appNodeSel && appNodeSel.dataset.sig !== termSig && document.activeElement !== appNodeSel) {
+    const appNodeSig = JSON.stringify(nodesArr.map(n => {
+      const hh = n.health || {};
+      return [n.id, n.tier || 1, n.pool || 'compute', n.host, hh.arch || hh.machine || '', Math.round(Number(hh.mem_available_mb || 0) / 128), Boolean(n.online)];
+    }));
+    if (appNodeSel && appNodeSel.dataset.sig !== appNodeSig && document.activeElement !== appNodeSel) {
       const prevA = appNodeSel.value || '';
       appNodeSel.innerHTML = '<option value="">⚡ Auto-Place (Smart RAM/Thermal/Tier)</option>';
       for (const n of nodesArr) {
+        const hh = n.health || {};
         const opt = document.createElement('option');
         opt.value = n.id;
-        opt.textContent = n.id + ' (T' + (n.tier || 1) + ':' + (n.pool || 'compute') + ' · ' + n.host + ')';
+        const archRaw = String(hh.arch || hh.machine || '').toLowerCase();
+        const archTag = archRaw.includes('x86_64') || archRaw.includes('amd64') ? 'amd64'
+          : ((archRaw.includes('aarch64') || archRaw.includes('arm64')) ? 'arm64' : (archRaw || ''));
+        const freeMb = Number(hh.mem_available_mb);
+        const freeTag = n.online && Number.isFinite(freeMb) && freeMb > 0
+          ? (freeMb >= 1024 ? (freeMb / 1024).toFixed(1) + ' GB free' : Math.round(freeMb) + ' MB free')
+          : (n.online ? '' : 'offline');
+        const meta = ['T' + (n.tier || 1) + ':' + (n.pool || 'compute'), archTag, freeTag].filter(Boolean).join(' · ');
+        opt.textContent = n.id + ' (' + meta + ')';
         appNodeSel.appendChild(opt);
       }
-      appNodeSel.dataset.sig = termSig;
+      appNodeSel.dataset.sig = appNodeSig;
       if (Array.from(appNodeSel.options).some(o => o.value === prevA)) appNodeSel.value = prevA;
+    }
+    const logNodesList = document.getElementById('ops-log-nodes-list');
+    if (logNodesList && logNodesList.dataset.sig !== termSig) {
+      logNodesList.replaceChildren();
+      for (const n of nodesArr) {
+        const o = document.createElement('option');
+        o.value = String(n.id || '');
+        logNodesList.appendChild(o);
+      }
+      logNodesList.dataset.sig = termSig;
     }
     const ingNodeSel = document.getElementById('ing-target-node');
     if (ingNodeSel && ingNodeSel.dataset.sig !== termSig && document.activeElement !== ingNodeSel) {
@@ -4574,6 +4966,18 @@ async function pushSingleNodePolicy(nodeId) {
 
 const openNodeDetails = new Set();  // phone cards whose Details section stays open across live refreshes
 
+function clearNodeFilters() {
+  activePoolFilter = 'all';
+  const s = document.getElementById('node-search');
+  if (s) s.value = '';
+  const st = document.getElementById('node-status-filter');
+  if (st) st.value = 'all';
+  const so = document.getElementById('node-sort');
+  if (so) so.value = 'default';
+  onNodeFilterChange();
+  if (lastLive) renderPoolStrip(lastLive.summary);
+}
+
 function renderNodesGrid(live) {
     const d = live.summary;
     const hist = live.history || { cluster: [], nodes: {} };
@@ -4634,14 +5038,17 @@ function renderNodesGrid(live) {
 
     if (!allNodes.length) {
       grid.innerHTML = '<div class="card" style="grid-column:1/-1">' + emptyStateHtml('📱', 'Welcome to PhoneCluster',
-        'No phones yet. Add one over Wi-Fi with a PIN, or connect several through a powered USB hub.',
-        '<button class="small primary" onclick="selectTab(\'setup\'); setSetupConnectionMode(\'wifi\')">📶 Pair over Wi-Fi</button>'
+        'No phones yet. Run `pc add` on the Master for guided setup, pair over Wi-Fi with a PIN, or connect several through a powered USB hub.',
+        '<button class="small primary" onclick="copyText(\'pc add\', \'Copied: pc add\')">📋 Copy pc add</button>'
+        + '<button class="small" onclick="selectTab(\'setup\', { pushHistory: true }); setSetupConnectionMode(\'wifi\')">📶 Pair over Wi-Fi</button>'
         + '<button class="small" onclick="openUsbHubSetupTab()">🔌 Set up a USB hub</button>') + '</div>';
       return;
     }
 
     if (!visibleNodes.length) {
-      grid.innerHTML = '<div class="card"><p class="hint">No phones match your current filter. Click "All Phones" or clear the search box above.</p></div>';
+      grid.innerHTML = '<div class="card" style="grid-column:1/-1">' + emptyStateHtml('🔎', 'No phones match this filter',
+        'Try clearing the search box or switching back to All Phones.',
+        '<button class="small primary" onclick="clearNodeFilters()">Clear filters</button>') + '</div>';
       return;
     }
 
@@ -4677,8 +5084,8 @@ function renderNodesGrid(live) {
       } else if (!n.online) {
         const fixCmd = isUsbNode ? ('pc usb-hub verify && pc sync --node-id ' + n.id) : ('pc sync --node-id ' + n.id);
         bodyHtml = '<p class="offline-why"><strong>Can\'t reach this phone.</strong> ' + esc(friendlyNodeError(n.error)) + '</p>'
-          + '<p class="hint" style="font-size:0.8rem; margin-top:4px;">To start its worker again, run on the Master: <code class="mono">' + esc(fixCmd) + '</code></p>'
-          + (n.error ? '<details class="node-more"><summary>Technical details</summary><pre class="code" style="white-space:pre-wrap;">' + esc(n.error) + '</pre></details>' : '');
+          + '<p class="hint" style="font-size:0.8rem; margin-top:4px;">To start its worker again, run on the Master: <code class="mono add-cmd" role="button" tabindex="0" title="Click or press Enter to copy">' + esc(fixCmd) + '</code></p>'
+          + (n.error ? '<details class="node-tech-details"><summary>Technical details</summary><pre class="code" style="white-space:pre-wrap;">' + esc(n.error) + '</pre></details>' : '');
       } else {
         const rawCores = Number(h.cpu_cores);
         const cores = (Number.isFinite(rawCores) && rawCores > 0) ? Math.floor(rawCores) : 1;
@@ -4829,7 +5236,7 @@ function renderNodesGrid(live) {
       }
       moreActions += '</div>';
       // Unchecked quarantine/cordon state is always visible as a badge, so its buttons can live under Details.
-      const detailsOpen = openNodeDetails.has(String(n.id)) || (focusedNode === n.id && !['terminal', 'edit', 'ssh'].includes(focusedAction));
+      const detailsOpen = openNodeDetails.has(String(n.id)) || (focusedNode === n.id && !['title', 'page', 'terminal', 'edit', 'ssh'].includes(focusedAction));
       const detailsHtml = '<details class="node-more"' + (detailsOpen ? ' open' : '') + '>'
         + '<summary>Details &amp; more actions</summary>' + moreHtml + moreActions + '</details>';
 
@@ -4837,7 +5244,7 @@ function renderNodesGrid(live) {
       card.className = cardCls;
       card.dataset.nodeId = n.id;
       card.innerHTML = '<div><div class="node-head">'
-        + '<div><div class="node-title">' + esc(n.id) + ' ' + rolePill + ' ' + tierPillHtml(n.tier, n.pool) + usbPill + cordonPill + trPill + tlsTitlePill + '</div>'
+        + '<div><div class="node-title"><button type="button" class="node-name-btn" data-action="title" onclick="openPhonePage(' + jsArg(n.id) + ')" title="Open phone page">' + esc(n.id) + '</button> ' + rolePill + ' ' + tierPillHtml(n.tier, n.pool) + usbPill + cordonPill + trPill + tlsTitlePill + '</div>'
         + '<div class="node-meta mono">' + esc(hostDisp) + '</div>' + tlsMetaHtml + noteHtml + '</div>'
         + badge + '</div>' + bodyHtml + '</div>' + '<div>' + actionsHtml + detailsHtml + '</div>';
       grid.appendChild(card);
@@ -4973,6 +5380,7 @@ function runTermPreset(cmd) {
   submitTerminalCommand();
 }
 
+let termTranscriptNextId = 1;
 function clearTerminal() {
   document.getElementById('term-screen').innerHTML = '';
   termTranscript = [];
@@ -4983,17 +5391,18 @@ function copyTermLog() {
     showToast('Terminal log is empty.', 'warn');
     return;
   }
-  copyText(termTranscript.join('\n\n'), 'Copied terminal transcript!');
+  copyText(termTranscript.map(e => (typeof e === 'string' ? e : e.text)).join('\n\n'), 'Copied terminal transcript!');
 }
 
-function copyTermEntry(idx) {
-  const txt = termTranscript[idx];
+function copyTermEntry(entryId) {
+  const hit = termTranscript.find(e => (typeof e === 'object' && e && e.id === entryId));
+  const txt = hit ? hit.text : (typeof termTranscript[entryId] === 'string' ? termTranscript[entryId] : null);
   if (txt == null) return;
   copyText(txt, 'Copied command output!');
 }
 
 function downloadTermLog() {
-  const blob = new Blob([termTranscript.join('\n\n')], { type: 'text/plain' });
+  const blob = new Blob([termTranscript.map(e => (typeof e === 'string' ? e : e.text)).join('\n\n')], { type: 'text/plain' });
   const a = document.createElement('a');
   const blobUrl = URL.createObjectURL(blob);
   a.href = blobUrl;
@@ -5077,10 +5486,10 @@ async function submitTerminalCommand() {
       }
     }
     if (termTranscript.length >= MAX_TERM_TRANSCRIPT_ENTRIES) termTranscript.shift();
-    const trIdx = termTranscript.length;
-    termTranscript.push(plainOut.trim());
+    const trId = termTranscriptNextId++;
+    termTranscript.push({ id: trId, text: plainOut.trim() });
     entry.innerHTML = '<div class="term-entry-head"><div class="term-cmd-line">' + esc(promptText) + '</div>'
-      + '<button type="button" class="term-copy-btn" onclick="event.stopPropagation(); copyTermEntry(' + trIdx + ')">Copy</button></div>'
+      + '<button type="button" class="term-copy-btn" onclick="event.stopPropagation(); copyTermEntry(' + trId + ')">Copy</button></div>'
       + bodyHtml;
     screen.scrollTop = screen.scrollHeight;
     refreshLive();
@@ -5286,6 +5695,14 @@ async function reloadConfigFromDisk() {
     if (cb) cb.classList.add('hidden');
     gwFormDirty = false;
     hardFormDirty = false;
+    trFormDirty = false;
+    auFormDirty = false;
+    usbhFormDirty = false;
+    alFormDirty = false;
+    for (const pillId of ['gw-unsaved-pill', 'hard-unsaved-pill', 'tr-unsaved-pill', 'au-unsaved-pill', 'usbh-unsaved-pill', 'al-unsaved-pill']) {
+      const p = document.getElementById(pillId);
+      if (p) p.style.display = 'none';
+    }
     showToast('Reloaded cluster.json (' + (data.node_count ?? '?') + ' node(s)) from disk!', 'ok');
     refreshAll();
   });
@@ -7436,19 +7853,29 @@ function copyText(txt, okMsg) {
   const s = String(txt ?? '');
   const doneMsg = okMsg || 'Copied to clipboard!';
   const fallbackCopy = () => {
+    const prevFocus = document.activeElement;
     try {
       const ta = document.createElement('textarea');
       ta.value = s;
       ta.setAttribute('readonly', '');
       ta.style.position = 'fixed';
       ta.style.left = '-9999px';
+      ta.style.top = '0';
       document.body.appendChild(ta);
+      ta.focus({ preventScroll: true });
       ta.select();
+      if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(0, s.length);
       const ok = document.execCommand && document.execCommand('copy');
       document.body.removeChild(ta);
+      if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+        prevFocus.focus({ preventScroll: true });
+      }
       if (ok) showToast(doneMsg, 'ok');
       else showToast('Copy blocked by browser — select text manually.', 'warn');
     } catch (_e) {
+      if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus({ preventScroll: true }); } catch (_f) { /* ignore */ }
+      }
       showToast('Copy failed — select text manually.', 'warn');
     }
   };
@@ -7496,6 +7923,125 @@ async function loadAppsTab() {
 
 let appCatalogCache = [];
 let activeAppCategory = 'all';
+let activeAppCollection = 'all';
+let _appDetailReqSeq = 0;
+let _appDetailReturnFocus = null;
+
+const _APP_CAT_BASE_LABELS = {
+  all: 'All', homelab: 'Homelab', ai: 'Local AI', it: 'IT & DevOps', gaming: 'Gaming & Emulators',
+  printfarm: 'Print Farm & AI', embedded: 'Computer Eng / Embedded', mechatronics: 'Mechatronics',
+  electrical: 'Electrical', materials: 'Materials', compute: 'Compute', custom: 'Custom',
+};
+
+const _NON_HTTP_TCP_PORTS = new Set([
+  22, 53, 139, 445, 1883, 2049, 2222, 2456, 2457, 3306, 5432, 6379,
+  7777, 7778, 8211, 8883, 11211, 25565, 25575, 27015, 27016, 27017, 34197, 42420,
+]);
+const _HTTPS_APP_PORTS = new Set([443, 3001, 6901, 8443, 8444, 9443]);
+
+function _portLinkInfo(portObj) {
+  const proto = String((portObj && portObj.proto) || 'tcp').toLowerCase();
+  const expose = safePort(portObj && (portObj.listen_port || portObj.expose || portObj.internal));
+  const internal = safePort(portObj && (portObj.target_port || portObj.internal || portObj.expose));
+  const host = (location && location.hostname) ? location.hostname : 'localhost';
+  if (!expose) return { clickable: false, proto, port: 0, label: proto.toUpperCase() + ':?', copyVal: '' };
+  if (proto !== 'tcp' || _NON_HTTP_TCP_PORTS.has(internal) || _NON_HTTP_TCP_PORTS.has(expose)) {
+    return {
+      clickable: false, proto, port: expose,
+      label: proto.toUpperCase() + ':' + expose,
+      copyVal: host + ':' + expose,
+    };
+  }
+  const isHttps = internal === 3001 || _HTTPS_APP_PORTS.has(internal) || _HTTPS_APP_PORTS.has(expose);
+  const scheme = isHttps ? 'https:' : (internal === 3000 ? 'http:' : 'http:');
+  const tag = isHttps ? 'HTTPS' : 'HTTP';
+  return {
+    clickable: true, proto, port: expose,
+    href: scheme + '//' + host + ':' + expose + '/',
+    label: tag + ' :' + expose,
+    copyVal: host + ':' + expose,
+  };
+}
+
+function _profileArches(p) {
+  if (p && Array.isArray(p.arches) && p.arches.length) return p.arches.map(x => String(x).toLowerCase());
+  const raw = String((p && p.arch) || '').toLowerCase().trim();
+  if (raw === 'amd64' || raw === 'x86_64') return ['amd64'];
+  if (raw === 'arm64' || raw === 'aarch64') return ['arm64'];
+  if (raw === 'any' || raw === 'noarch') return ['any'];
+  return ['arm64', 'amd64'];
+}
+
+function _isBrowserGuiProfile(p) {
+  if (!p) return false;
+  if (p.browser_gui) return true;
+  const tags = Array.isArray(p.tags) ? p.tags.map(t => String(t).toLowerCase()) : [];
+  if (tags.some(t => ['selkies', 'browser-gui', 'webtop', 'desktop', 'office'].includes(t))) return true;
+  const ports = Array.isArray(p.ports) ? p.ports : [];
+  return ports.some(pt => Number(pt.internal) === 3000) && ports.some(pt => Number(pt.internal) === 3001);
+}
+
+function _isGamepadProfile(p) {
+  if (!p) return false;
+  if (p.gamepad) return true;
+  const tags = Array.isArray(p.tags) ? p.tags.map(t => String(t).toLowerCase()) : [];
+  return tags.some(t => ['gamepad', 'emulator', 'retro', 'console'].includes(t));
+}
+
+function _clusterCapabilities() {
+  const nodes = (lastLive && lastLive.summary && Array.isArray(lastLive.summary.nodes)) ? lastLive.summary.nodes : [];
+  const online = nodes.filter(n => n && n.online);
+  let hasArm64 = false;
+  let hasAmd64 = false;
+  let maxRamMb = 0;
+  for (const n of online) {
+    const h = n.health || {};
+    const arch = String(h.arch || h.machine || '').toLowerCase();
+    if (arch.includes('x86_64') || arch.includes('amd64')) hasAmd64 = true;
+    else if (arch.includes('aarch64') || arch.includes('arm64') || arch.includes('armv7') || !arch) hasArm64 = true;
+    const tot = Number(h.mem_total_mb || 0);
+    if (tot > maxRamMb) maxRamMb = tot;
+  }
+  return { known: online.length > 0, hasArm64, hasAmd64, maxRamMb };
+}
+
+function _profileFitsCluster(p, caps) {
+  const arches = _profileArches(p);
+  const minRam = Number((p.type === 'stack' ? (p.total_min_ram_mb || p.min_ram_mb) : p.min_ram_mb) || 0);
+  if (p && p.requires_amd64) {
+    if (!caps.known || !caps.hasAmd64) return false;
+  }
+  if (!caps.known) return arches.includes('any') || arches.includes('arm64');
+  const archOk = arches.includes('any') || (caps.hasArm64 && arches.includes('arm64')) || (caps.hasAmd64 && arches.includes('amd64'));
+  if (!archOk) return false;
+  if (caps.maxRamMb > 0 && minRam > 0 && p.type !== 'stack' && minRam > caps.maxRamMb) return false;
+  return true;
+}
+
+function _matchesAppCollection(p, col) {
+  if (!col || col === 'all') return true;
+  const tags = Array.isArray(p.tags) ? p.tags.map(t => String(t).toLowerCase()) : [];
+  const desc = String(p.description || '').toLowerCase();
+  const name = String(p.name || '').toLowerCase();
+  if (col === 'starters') {
+    return p.type === 'stack' && (/^(start here|recommended|one phone)/i.test(String(p.description || '')) || tags.includes('starter'));
+  }
+  if (col === 'emulators') {
+    return _isGamepadProfile(p) || tags.some(t => ['emulator', 'retro', 'gamepad', 'console', 'ps2', 'ps1', 'psp', 'n64', 'gba', 'snes', 'nes', 'dreamcast', 'gamecube', 'wii', 'ds', '3ds', 'arcade'].includes(t));
+  }
+  if (col === 'browser_gui') {
+    return _isBrowserGuiProfile(p) && !_isGamepadProfile(p);
+  }
+  if (col === 'media') {
+    return tags.some(t => ['creative', 'photo', 'video', 'audio', 'music', 'drawing', 'blender', 'gimp', 'inkscape', 'kdenlive', 'obs', 'audacity', 'darktable', 'krita', 'jellyfin', 'immich', 'navidrome', 'media'].includes(t))
+      || /gimp|inkscape|blender|kdenlive|krita|audacity|darktable|jellyfin|immich|navidrome/.test(name);
+  }
+  if (col === 'cad') {
+    return p.category === 'printfarm' || tags.some(t => ['3d-printing', 'slicer', 'cad', 'openscad', 'freecad', 'kicad', 'prusa', 'orca', 'cura', 'bambu', 'klipper', 'octoprint'].includes(t))
+      || /freecad|openscad|kicad|bambu|cura|orca|prusa|klipper|octoprint/.test(name + ' ' + desc);
+  }
+  return true;
+}
 
 function setAppCategory(cat) {
   activeAppCategory = String(cat || 'all');
@@ -7508,6 +8054,40 @@ function setAppCategory(cat) {
     }
   }
   renderAppCatalog();
+}
+
+function setAppCollection(col) {
+  activeAppCollection = String(col || 'all');
+  const box = document.getElementById('apps-collection-pills');
+  if (box) {
+    for (const btn of box.querySelectorAll('button[data-col]')) {
+      const active = btn.dataset.col === activeAppCollection;
+      btn.className = 'small' + (active ? ' primary' : '');
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+  renderAppCatalog();
+}
+
+function clearAppCatalogFilters() {
+  const s = document.getElementById('apps-catalog-search');
+  if (s) s.value = '';
+  const k = document.getElementById('apps-kind-filter');
+  if (k) k.value = 'all';
+  const a = document.getElementById('apps-arch-filter');
+  if (a) a.value = 'all';
+  const r = document.getElementById('apps-ram-filter');
+  if (r) r.value = 'all';
+  activeAppCollection = 'all';
+  const colBox = document.getElementById('apps-collection-pills');
+  if (colBox) {
+    for (const btn of colBox.querySelectorAll('button[data-col]')) {
+      const act = btn.dataset.col === 'all';
+      btn.className = 'small' + (act ? ' primary' : '');
+      btn.setAttribute('aria-pressed', act ? 'true' : 'false');
+    }
+  }
+  setAppCategory('all');
 }
 
 function onAppCatalogFilterChange() {
@@ -7533,21 +8113,57 @@ function renderAppCatalog() {
   const q = (document.getElementById('apps-catalog-search')?.value || '').trim().toLowerCase();
   const words = q.split(/\s+/).filter(Boolean);
   const kindFilter = document.getElementById('apps-kind-filter')?.value || 'all';
-  const filtered = appCatalogCache.filter(p => {
-    if (activeAppCategory === 'custom') {
-      if (p.source !== 'custom') return false;
-    } else if (activeAppCategory !== 'all') {
-      if ((p.category || 'it') !== activeAppCategory) return false;
-    }
+  const archFilter = document.getElementById('apps-arch-filter')?.value || 'all';
+  const ramFilter = document.getElementById('apps-ram-filter')?.value || 'all';
+  const caps = _clusterCapabilities();
+  const deployedNames = new Set((deployedServicesCache || []).map(s => String(s && s.name || '')));
+
+  const matchesNonCat = p => {
     if (kindFilter !== 'all' && appKind(p) !== kindFilter) return false;
+    if (!_matchesAppCollection(p, activeAppCollection)) return false;
+    const arches = _profileArches(p);
+    const needsAmd64 = Boolean(p && p.requires_amd64) || (arches.length === 1 && arches[0] === 'amd64');
+    if (archFilter === 'fits' && !_profileFitsCluster(p, caps)) return false;
+    if (archFilter === 'arm64' && (needsAmd64 || !(arches.includes('arm64') || arches.includes('any')))) return false;
+    if (archFilter === 'amd64' && !needsAmd64) return false;
+    if (ramFilter !== 'all') {
+      const minRam = Number(p.min_ram_mb || p.total_min_ram_mb || 0);
+      const lim = Number(ramFilter);
+      if (lim === 2049) { if (minRam <= 2048) return false; }
+      else if (minRam > lim) return false;
+    }
     if (words.length) {
       const hay = [
         p.name, p.description, p.category, p.mode, p.hardware_notes,
+        arches.join(' '),
         Array.isArray(p.tags) ? p.tags.join(' ') : '',
         Array.isArray(p.services) ? p.services.map(s => s.app).join(' ') : '',
       ].join(' ').toLowerCase();
       if (!words.every(w => hay.includes(w))) return false;
     }
+    return true;
+  };
+
+  const baseMatches = appCatalogCache.filter(matchesNonCat);
+  const catCounts = { all: baseMatches.length, custom: 0 };
+  for (const p of baseMatches) {
+    if (p.source === 'custom') catCounts.custom = (catCounts.custom || 0) + 1;
+    const c = p.category || 'it';
+    catCounts[c] = (catCounts[c] || 0) + 1;
+  }
+  const catBox = document.getElementById('apps-category-pills');
+  if (catBox) {
+    for (const btn of catBox.querySelectorAll('button[data-cat]')) {
+      const c = btn.dataset.cat;
+      const base = _APP_CAT_BASE_LABELS[c] || c;
+      const n = catCounts[c] || 0;
+      btn.textContent = appCatalogCache.length ? (base + ' (' + n + ')') : base;
+    }
+  }
+
+  const filtered = baseMatches.filter(p => {
+    if (activeAppCategory === 'custom') return p.source === 'custom';
+    if (activeAppCategory !== 'all') return (p.category || 'it') === activeAppCategory;
     return true;
   });
   if (words.length) {
@@ -7561,15 +8177,20 @@ function renderAppCatalog() {
   grid.replaceChildren();
   if (!filtered.length) {
     grid.appendChild(emptyStateEl('🔎', 'No profiles match',
-      'Try another word or category, or clear the search box. In a terminal: pc apps search <words>'));
+      'Try another word, category, or compatibility filter. In a terminal: pc apps search <words>',
+      [['Clear filters', clearAppCatalogFilters, true]]));
     return;
   }
-  const grouped = activeAppCategory === 'all' && !words.length && kindFilter === 'all';
+  const grouped = activeAppCategory === 'all' && activeAppCollection === 'all' && !words.length && kindFilter === 'all' && archFilter === 'all' && ramFilter === 'all';
   // Within a category, profiles that say what role they play come first: START HERE, then the rest.
   const ROLE_RANK = [['START HERE', 0], ['RECOMMENDED', 0], ['ONE PHONE', 1], ['ALTERNATIVE', 2], ['ADD-ON', 3], ['STANDALONE', 4]];
+  const roleMatch = (p) => {
+    const d = String(p.description || '');
+    const up = d.toUpperCase();
+    return ROLE_RANK.find(([label]) => up.startsWith(label)) || null;
+  };
   const roleRank = (p) => {
-    const d = String(p.description || '').toUpperCase();
-    const hit = ROLE_RANK.find(([label]) => d.startsWith(label));
+    const hit = roleMatch(p);
     return hit ? hit[1] : 9;
   };
   let lastCat = null;
@@ -7594,6 +8215,9 @@ function renderAppCatalog() {
       grid.appendChild(head);
     }
     const isCustom = p.source === 'custom';
+    const arches = _profileArches(p);
+    const isPcOnly = Boolean(p && p.requires_amd64) || (arches.length === 1 && arches[0] === 'amd64');
+    const isInstalled = deployedNames.has(String(p.name || ''));
     const card = document.createElement('div');
     card.className = 'app-card' + (p.name === activeAppDetail ? ' selected' : '');
     card.dataset.app = p.name || '';
@@ -7612,10 +8236,31 @@ function renderAppCatalog() {
     const badges = document.createElement('span');
     badges.style.display = 'inline-flex';
     badges.style.gap = '4px';
+    badges.style.flexWrap = 'wrap';
+    badges.style.justifyContent = 'flex-end';
+    if (isInstalled) badges.appendChild(_mkPill('Installed', 'ok'));
     if (kind !== 'app') badges.appendChild(_mkPill(kind === 'stack' ? 'Stack' : 'Toolchain', 'accent'));
     if (isCustom) badges.appendChild(_mkPill('Custom', 'ok'));
     head.appendChild(badges);
     card.appendChild(head);
+
+    const metaBadges = document.createElement('div');
+    metaBadges.className = 'app-badges';
+    const rHit = roleMatch(p);
+    if (rHit) {
+      const rTone = rHit[1] === 0 ? 'ok' : (rHit[1] === 1 ? 'accent' : 'neutral');
+      metaBadges.appendChild(_mkPill(rHit[0], rTone));
+    }
+    if (isPcOnly) {
+      const pcP = _mkPill('PC only (amd64)', 'warn');
+      pcP.title = 'Requires an x86_64 / amd64 Linux worker (will not run on ARM64 phones)';
+      metaBadges.appendChild(pcP);
+    } else if (arches.length === 1 && arches[0] === 'arm64') {
+      metaBadges.appendChild(_mkPill('ARM64', 'neutral'));
+    }
+    if (_isBrowserGuiProfile(p)) metaBadges.appendChild(_mkPill('Browser GUI', 'purple'));
+    if (_isGamepadProfile(p)) metaBadges.appendChild(_mkPill('Gamepad', 'ok'));
+    if (metaBadges.childNodes.length) card.appendChild(metaBadges);
 
     const desc = document.createElement('p');
     desc.className = 'desc';
@@ -7625,7 +8270,9 @@ function renderAppCatalog() {
     const facts = document.createElement('div');
     facts.className = 'facts mono';
     if (kind === 'stack') {
-      facts.textContent = (Array.isArray(p.services) ? p.services.map(s => s.app).join(' → ') : '');
+      const svcStr = Array.isArray(p.services) ? p.services.map(s => s.app).join(' → ') : '';
+      const ramStr = p.total_min_ram_mb ? (p.total_min_ram_mb + ' MB') : '';
+      facts.textContent = [svcStr, ramStr].filter(Boolean).join(' · ');
     } else {
       const tiers = (p.preferred_tiers || []).map(t => 'T' + t).join('/');
       const ports = (Array.isArray(p.ports) ? p.ports : []).map(pt => String(pt.proto || 'tcp').toUpperCase() + ' ' + (pt.expose || pt.internal)).join(', ');
@@ -7664,7 +8311,7 @@ const APP_CAT_ICONS = {
 const APP_CAT_LABELS = {
   printfarm: 'Print farm & AI', embedded: 'Computer eng / embedded', mechatronics: 'Mechatronics & robotics',
   materials: 'Materials & physics', electrical: 'Electrical', ai: 'Local AI', it: 'IT & DevOps',
-  homelab: 'Homelab & smart home', gaming: 'Gaming', compute: 'Compute', custom: 'Your profiles',
+  homelab: 'Homelab & smart home', gaming: 'Gaming & Emulators', compute: 'Compute', custom: 'Your profiles',
 };
 const APP_CAT_ORDER = ['homelab', 'ai', 'it', 'gaming', 'printfarm', 'embedded', 'mechatronics', 'electrical', 'materials', 'compute', 'custom'];
 
@@ -7741,6 +8388,17 @@ function renderAppDetail(info) {
   }
   const dl = document.createElement('dl');
   _detailRow(dl, 'Type', info.kind + ' · ' + info.category_label);
+  const needsAmd64 = Boolean(info.requires_amd64 || p.requires_amd64);
+  const rawArches = Array.isArray(info.arches) ? info.arches : (Array.isArray(p.arches) ? p.arches : null);
+  const arches = _profileArches(info.arches ? info : p);
+  const archDesc = (rawArches && rawArches.length === 0 && needsAmd64)
+    ? 'Mixed architectures (needs at least one amd64 PC worker)'
+    : ((needsAmd64 || (arches.length === 1 && arches[0] === 'amd64'))
+      ? 'PC only (amd64 / x86_64 — needs a PC/mini-PC worker, not ARM phones)'
+      : (arches.includes('arm64') && arches.includes('amd64')
+        ? 'Phones (ARM64) & PC (amd64)'
+        : (arches.includes('any') ? 'Any architecture' : arches.map(a => a.toUpperCase()).join(', '))));
+  _detailRow(dl, 'Architecture', archDesc);
   if (info.kind === 'stack') {
     const ul = document.createElement('ul');
     ul.className = 'plain-list';
@@ -7760,6 +8418,14 @@ function renderAppDetail(info) {
     if (info.thermal_pausable) needs += '; pauses when the phone is too hot';
     _detailRow(dl, 'Needs', needs);
     _detailRow(dl, 'Ports', (info.ports || []).map(pt => String(pt.proto || 'tcp').toUpperCase() + ' ' + pt.expose + (pt.allow_from && pt.allow_from.length ? ' (only from ' + pt.allow_from.join(', ') + ')' : '')).join(', ') || 'none');
+    if (info.persistent_dir) _detailRow(dl, 'Data folder', '~/phonecluster/docker-data/' + info.persistent_dir + '/');
+  }
+  const tags = Array.isArray(info.tags) && info.tags.length ? info.tags : (Array.isArray(p.tags) ? p.tags : []);
+  if (tags.length) {
+    const tagBox = document.createElement('div');
+    tagBox.className = 'app-badges';
+    tags.slice(0, 10).forEach(t => tagBox.appendChild(_mkPill(t, 'neutral')));
+    _detailRow(dl, 'Tags', tagBox);
   }
   const creds = Array.isArray(info.credentials) ? info.credentials : [];
   _detailRow(dl, 'Logins', creds.length
@@ -7794,8 +8460,17 @@ function renderAppDetail(info) {
     }
     _detailRow(dl, 'Would run on', placement.length ? ul : 'no phones checked');
   }
-  for (const dd of dl.querySelectorAll('dd')) if (!dd.querySelector('ul')) dd.style.whiteSpace = 'pre-line';
+  for (const dd of dl.querySelectorAll('dd')) if (!dd.querySelector('ul') && !dd.querySelector('.app-badges')) dd.style.whiteSpace = 'pre-line';
   body.appendChild(dl);
+  if (_isBrowserGuiProfile(info.browser_gui ? info : p) || _isGamepadProfile(info.gamepad ? info : p)) {
+    const callout = document.createElement('div');
+    callout.className = 'app-callout';
+    const isGp = _isGamepadProfile(info.gamepad ? info : p);
+    callout.textContent = isGp
+      ? '🎮 Browser Emulator (Selkies): Open the HTTP link on your LAN, or the HTTPS link for USB/Bluetooth gamepad & audio support (browsers require HTTPS for the Gamepad API).'
+      : '🖥️ Browser Desktop (Selkies): Streams a full desktop app directly in your browser. Use the HTTP link on your LAN, or the HTTPS link for clipboard/audio features.';
+    body.appendChild(callout);
+  }
   if (unplaced) {
     const warn = document.createElement('div');
     warn.className = 'banner warn place-warn';
@@ -7817,57 +8492,94 @@ function renderAppDetail(info) {
   body.appendChild(ol);
 }
 
-async function openAppDetail(name) {
-  const box = document.getElementById('app-detail');
-  const title = document.getElementById('app-detail-title');
+async function _fetchAppDetailInfo(name, nodeId) {
   const body = document.getElementById('app-detail-body');
-  const cli = document.getElementById('app-detail-cli');
-  const result = document.getElementById('app-detail-result');
   const btn = document.getElementById('btn-app-detail-deploy');
-  if (!box || !body) return;
-  const p = appCatalogCache.find(x => x.name === name) || {};
-  activeAppDetail = String(name || '');
-  activeAppDetailOptIn = Boolean(p.opt_in);
-  if (title) title.textContent = activeAppDetail;
-  if (cli) cli.textContent = 'pc apps deploy ' + activeAppDetail;
-  showRadioDeployHint(activeAppDetail);
-  if (btn) btn.textContent = appKind(p) === 'stack' ? 'Deploy stack now' : (appKind(p) === 'toolchain' ? 'Install toolchain now' : 'Deploy now');
-  if (result) { result.style.display = 'none'; result.replaceChildren(); }
+  const cli = document.getElementById('app-detail-cli');
+  if (!body || !name) return;
+  const seq = ++_appDetailReqSeq;
+  const current = appRequestGuard();
+  if (cli) cli.textContent = 'pc apps deploy ' + name + (nodeId ? (' --node ' + nodeId) : '');
   body.className = 'hint';
   body.textContent = 'Checking ports, logins and which phone it would run on...';
-  box.hidden = false;
-  const backdrop = document.getElementById('app-detail-backdrop');
-  if (backdrop) backdrop.hidden = false;
-  document.body.classList.add('modal-open');
-  for (const c of document.querySelectorAll('#apps-catalog-grid .app-card')) c.classList.toggle('selected', c.dataset.app === activeAppDetail);
-  if (typeof box.scrollIntoView === 'function') box.scrollIntoView({ behavior: 'smooth', block: 'start' });
   try {
-    const nodeSel = document.getElementById('app-deploy-node')?.value || '';
-    const r = await apiFetch('/api/apps/info?name=' + encodeURIComponent(activeAppDetail) + (nodeSel ? '&node_id=' + encodeURIComponent(nodeSel) : ''), { timeoutMs: 15000 });
+    const r = await apiFetch('/api/apps/info?name=' + encodeURIComponent(name) + (nodeId ? '&node_id=' + encodeURIComponent(nodeId) : ''), { timeoutMs: 15000 });
+    if (seq !== _appDetailReqSeq || !current()) return;
     if (r.status === 401 || r.status === 429) {
       const b = await readJsonSafe(r);
       handleAuthFailure(r.status, b && b.retry_after_sec);
       return;
     }
     const d = await readJsonSafe(r);
+    if (seq !== _appDetailReqSeq) return;
     if (!r.ok || !d || d.error) throw new Error((d && d.error) || ('HTTP ' + r.status));
     if (d.name !== activeAppDetail) return;
     if (btn) btn.textContent = d.kind === 'stack' ? 'Deploy stack now' : (d.kind === 'toolchain' ? 'Install toolchain now' : 'Deploy now');
     renderAppDetail(d);
   } catch (e) {
+    if (seq !== _appDetailReqSeq) return;
     body.className = 'hint';
     body.textContent = 'Could not load details: ' + (e && e.message ? e.message : String(e));
   }
 }
 
+function onAppDeployNodeChange() {
+  if (!activeAppDetail) return;
+  const nodeSel = document.getElementById('app-deploy-node')?.value || '';
+  _fetchAppDetailInfo(activeAppDetail, nodeSel);
+}
+
+async function openAppDetail(name) {
+  const box = document.getElementById('app-detail');
+  const title = document.getElementById('app-detail-title');
+  const body = document.getElementById('app-detail-body');
+  const result = document.getElementById('app-detail-result');
+  const btn = document.getElementById('btn-app-detail-deploy');
+  if (!box || !body) return;
+  const wasClosed = box.hidden;
+  const nextName = String(name || '');
+  const switched = nextName !== activeAppDetail;
+  if (wasClosed) _appDetailReturnFocus = document.activeElement;
+  const p = appCatalogCache.find(x => x.name === nextName) || {};
+  activeAppDetail = nextName;
+  activeAppDetailOptIn = Boolean(p.opt_in);
+  if (switched || wasClosed) {
+    const nSel = document.getElementById('app-deploy-node');
+    if (nSel) nSel.value = '';
+    const envInp = document.getElementById('app-deploy-env');
+    if (envInp) envInp.value = '';
+    const allowInp = document.getElementById('app-deploy-allow-from');
+    if (allowInp) allowInp.value = '';
+    const expChk = document.getElementById('app-deploy-expose');
+    if (expChk) expChk.checked = true;
+  }
+  if (title) title.textContent = activeAppDetail;
+  showRadioDeployHint(activeAppDetail);
+  if (btn) btn.textContent = appKind(p) === 'stack' ? 'Deploy stack now' : (appKind(p) === 'toolchain' ? 'Install toolchain now' : 'Deploy now');
+  if (result) { result.style.display = 'none'; result.replaceChildren(); }
+  box.hidden = false;
+  const backdrop = document.getElementById('app-detail-backdrop');
+  if (backdrop) backdrop.hidden = false;
+  _syncModalBodyLock();
+  for (const c of document.querySelectorAll('#apps-catalog-grid .app-card')) c.classList.toggle('selected', c.dataset.app === activeAppDetail);
+  box.querySelector('button')?.focus();
+  const nodeSel = document.getElementById('app-deploy-node')?.value || '';
+  await _fetchAppDetailInfo(activeAppDetail, nodeSel);
+}
+
 function closeAppDetail() {
+  _appDetailReqSeq++;
   const box = document.getElementById('app-detail');
   if (box) box.hidden = true;
   const backdrop = document.getElementById('app-detail-backdrop');
   if (backdrop) backdrop.hidden = true;
-  document.body.classList.remove('modal-open');
   activeAppDetail = '';
+  _syncModalBodyLock();
   for (const c of document.querySelectorAll('#apps-catalog-grid .app-card')) c.classList.remove('selected');
+  if (_appDetailReturnFocus && _appDetailReturnFocus.isConnected && typeof _appDetailReturnFocus.focus === 'function') {
+    _appDetailReturnFocus.focus();
+  }
+  _appDetailReturnFocus = null;
 }
 
 function deployFromDetail(btnEl) {
@@ -7911,19 +8623,30 @@ function showDeployResult(data, name) {
   // Clickable links for the ports the Master now publishes (most catalog apps are web apps)
   const allRoutes = [].concat(Array.isArray(data.ingress_routes) ? data.ingress_routes : [],
     ...(Array.isArray(data.services) ? data.services.map(s => (s && Array.isArray(s.ingress_routes)) ? s.ingress_routes : []) : []));
-  const tcp = allRoutes.filter(rt => rt && String(rt.proto || 'tcp') === 'tcp' && safePort(rt.listen_port));
-  if (ok && tcp.length) {
+  const pubRoutes = allRoutes.filter(rt => rt && safePort(rt.listen_port));
+  if (ok && pubRoutes.length) {
     const links = document.createElement('div');
     links.className = 'row';
     links.style.margin = '8px 0 0';
-    for (const rt of tcp.slice(0, 6)) {
-      const a = document.createElement('a');
-      a.className = 'open-link';
-      a.href = location.protocol + '//' + location.hostname + ':' + safePort(rt.listen_port) + '/';
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.textContent = 'Open :' + safePort(rt.listen_port) + ' ↗';
-      links.appendChild(a);
+    for (const rt of pubRoutes.slice(0, 6)) {
+      const li = _portLinkInfo(rt);
+      if (li.clickable) {
+        const a = document.createElement('a');
+        a.className = 'open-link';
+        a.href = li.href;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = 'Open ' + li.label + ' ↗';
+        links.appendChild(a);
+      } else if (li.copyVal) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'copy-chip mono';
+        chip.textContent = 'Copy ' + li.label + ' (' + li.copyVal + ')';
+        chip.title = 'Click to copy connection address';
+        chip.addEventListener('click', () => copyText(li.copyVal, 'Copied ' + li.copyVal));
+        links.appendChild(chip);
+      }
     }
     box.appendChild(links);
   }
@@ -7961,10 +8684,7 @@ async function showDeployLogins(name, box, opts) {
         const copy = document.createElement('button');
         copy.className = 'small ghost';
         copy.textContent = 'Copy';
-        copy.addEventListener('click', () => {
-          try { navigator.clipboard.writeText(String(v)); showToast('Copied ' + k + '.', 'ok'); }
-          catch (_e) { showToast('Copy is not available here; select the value instead.', 'warn'); }
-        });
+        copy.addEventListener('click', () => copyText(String(v), 'Copied ' + k + '.'));
         row.append(key, val, copy);
         wrap.appendChild(row);
       }
@@ -8023,12 +8743,16 @@ async function deployCatalogApp(name, isOptIn, btnEl) {
   }
   const nodeId = document.getElementById('app-deploy-node')?.value || '';
   const expose = Boolean(document.getElementById('app-deploy-expose')?.checked);
+  const rawAllow = (document.getElementById('app-deploy-allow-from')?.value || '').trim();
+  const allowFrom = rawAllow ? rawAllow.split(',').map(s => s.trim()).filter(Boolean) : undefined;
   const origLabel = btnEl ? btnEl.textContent : '';
   await withBusyAction('deploy-app:' + name, null, '', async () => {
     if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Deploying...'; }
     try {
       showToast('Deploying "' + name + '"...', 'neutral');
-      const data = await authPost('/api/apps/deploy', { name, node_id: nodeId, env: envObj, expose });
+      const payload = { name, node_id: nodeId, env: envObj, expose };
+      if (allowFrom && allowFrom.length) payload.allow_from = allowFrom;
+      const data = await authPost('/api/apps/deploy', payload);
       if (activeAppDetail === name && data && typeof data === 'object') showDeployResult(data, name);
       if (data.error || !data.ok) {
         let detail = data.error || '';
@@ -8127,7 +8851,16 @@ function renderReliabilityPanel(data) {
       rows.forEach(r => {
         const tr = _usbhEl('tr');
         tr.appendChild(_usbhEl('td', 'mono', r.app));
-        tr.appendChild(_usbhEl('td', '', r.node_id || '-'));
+        const nodeTd = _usbhEl('td');
+        if (r.node_id) {
+          const nb = _usbhEl('button', 'linklike mono', r.node_id);
+          nb.type = 'button';
+          nb.onclick = () => openPhonePage(r.node_id);
+          nodeTd.appendChild(nb);
+        } else {
+          nodeTd.textContent = '-';
+        }
+        tr.appendChild(nodeTd);
         const stTd = _usbhEl('td');
         stTd.appendChild(_usbhPill(_REL_TONE[r.health] || 'neutral', String(r.health || '').toUpperCase()));
         if (r.last_error && r.health !== 'ok') stTd.title = r.last_error;
@@ -8468,11 +9201,9 @@ function renderRemotePanel(v) {
   const wg = v.wireguard, ts = v.tailscale, svc = v.service || {};
   const copyPill = (tone, text, cmd) => {
     const pill = _usbhPill(tone, text);
-    pill.style.cursor = 'pointer';
     pill.style.whiteSpace = 'normal';
-    pill.title = 'Click to copy: ' + cmd;
-    pill.onclick = () => copyText(cmd, 'Command copied');
-    return pill;
+    pill.title = 'Click or press Enter to copy: ' + cmd;
+    return _makeCopyable(pill, cmd, 'Command copied');
   };
   if (!v.login_required) chips.appendChild(copyPill('bad', 'Dashboard login is off: turn it on before using remote access', 'pc dashboard-login on'));
   if (!wg && !ts) {
@@ -8484,9 +9215,9 @@ function renderRemotePanel(v) {
         line.style.cssText = 'margin:4px 0; gap:8px; align-items:center; flex-wrap:wrap;';
         line.appendChild(_usbhEl('span', '', label));
         const c = _usbhEl('code', 'mono', cmd);
-        c.style.cssText = 'cursor:pointer; overflow-wrap:anywhere;';
-        c.title = 'Click to copy';
-        c.onclick = () => copyText(cmd, 'Command copied');
+        c.style.overflowWrap = 'anywhere';
+        c.title = 'Click or press Enter to copy';
+        _makeCopyable(c, cmd, 'Command copied');
         line.appendChild(c);
         body.appendChild(line);
       });
@@ -8499,8 +9230,8 @@ function renderRemotePanel(v) {
       chips.appendChild(_usbhPill('ok', 'Tailscale: ' + (ts.dns_name || (ts.ips || []).join(', '))));
       (ts.serve || []).forEach(srv => {
         const pill = _usbhPill('ok', 'Tailnet URL: ' + srv.url);
-        pill.style.cursor = 'pointer';
-        pill.onclick = () => copyText(srv.url, 'Copied ' + srv.url);
+        pill.title = 'Click or press Enter to copy';
+        _makeCopyable(pill, srv.url, 'Copied ' + srv.url);
         chips.appendChild(pill);
       });
       if (!(ts.serve || []).length) chips.appendChild(copyPill('warn', 'Dashboard not published in the tailnet yet', 'sudo pc remote setup tailscale --apply'));
@@ -8634,9 +9365,8 @@ function renderRadiosPanel(v) {
       'Bridge service: ' + (svc.running ? 'running' : 'not running')));
     if (!svc.running && bridges.length) {
       const pill = _usbhPill('warn', 'Start it once on the Master: sudo pc serial-bridge service --apply');
-      pill.style.cursor = 'pointer';
-      pill.title = 'Click to copy';
-      pill.onclick = () => copyText('sudo pc serial-bridge service --apply', 'Command copied');
+      pill.title = 'Click or press Enter to copy';
+      _makeCopyable(pill, 'sudo pc serial-bridge service --apply', 'Command copied');
       chips.appendChild(pill);
     }
     if ((v.master_hosts || []).length) chips.appendChild(_usbhPill('neutral', 'Phones reach the Master at ' + v.master_hosts.join(', ')));
@@ -8840,6 +9570,126 @@ async function loadReliabilityPanel() {
   }
 }
 
+function clearDeployedFilters() {
+  const s = document.getElementById('apps-deployed-search');
+  if (s) s.value = '';
+  const n = document.getElementById('apps-deployed-node-filter');
+  if (n) n.value = 'all';
+  const st = document.getElementById('apps-deployed-status-filter');
+  if (st) st.value = 'all';
+  renderDeployedServices();
+}
+
+function renderDeployedServices() {
+  const tbl = document.getElementById('apps-deployed-table');
+  const sumEl = document.getElementById('apps-deployed-summary');
+  const fbar = document.getElementById('apps-deployed-filter-bar');
+  if (!tbl) return;
+  const svcs = Array.isArray(deployedServicesCache) ? deployedServicesCache : [];
+  if (!svcs.length) {
+    if (sumEl) { sumEl.replaceChildren(); sumEl.hidden = true; }
+    if (fbar) fbar.hidden = true;
+    tbl.innerHTML = emptyStateHtml('📦', 'Nothing deployed yet',
+      'Pick an app or a ready-made stack from the catalog. It is placed on the best phone automatically.',
+      '<button class="small primary" onclick="selectTab(\'deploy\', { fromUser: true })">Browse apps</button>');
+    return;
+  }
+  const runningN = svcs.filter(s => s && (s.status === 'running' || s.status === 'starting' || s.status === 'restarting')).length;
+  const pausedN = svcs.filter(s => s && s.status === 'thermal_paused').length;
+  const stoppedN = svcs.length - runningN - pausedN;
+  if (sumEl) {
+    sumEl.replaceChildren();
+    sumEl.appendChild(_mkPill(svcs.length + ' total', 'neutral'));
+    if (runningN) sumEl.appendChild(_mkPill(runningN + ' running', 'ok'));
+    if (pausedN) sumEl.appendChild(_mkPill(pausedN + ' thermal paused', 'warn'));
+    if (stoppedN) sumEl.appendChild(_mkPill(stoppedN + ' stopped/failed', 'bad'));
+    sumEl.hidden = false;
+  }
+  const nodeSel = document.getElementById('apps-deployed-node-filter');
+  if (nodeSel) {
+    const prev = nodeSel.value || 'all';
+    const uniqNodes = Array.from(new Set(svcs.map(s => String(s && s.node_id || '')).filter(Boolean))).sort();
+    nodeSel.replaceChildren();
+    const allOpt = document.createElement('option');
+    allOpt.value = 'all';
+    allOpt.textContent = 'All phones (' + uniqNodes.length + ')';
+    nodeSel.appendChild(allOpt);
+    uniqNodes.forEach(nid => {
+      const o = document.createElement('option');
+      o.value = nid;
+      o.textContent = nid;
+      nodeSel.appendChild(o);
+    });
+    if (prev === 'all' || uniqNodes.includes(prev)) nodeSel.value = prev;
+  }
+  if (fbar) fbar.hidden = false;
+
+  const q = (document.getElementById('apps-deployed-search')?.value || '').trim().toLowerCase();
+  const nodeF = document.getElementById('apps-deployed-node-filter')?.value || 'all';
+  const statF = document.getElementById('apps-deployed-status-filter')?.value || 'all';
+  const filtered = svcs.filter(s => {
+    if (!s) return false;
+    const st = String(s.status || 'stopped');
+    if (nodeF !== 'all' && String(s.node_id || '') !== nodeF) return false;
+    if (statF === 'running' && !(st === 'running' || st === 'starting' || st === 'restarting')) return false;
+    if (statF === 'thermal_paused' && st !== 'thermal_paused') return false;
+    if (statF === 'stopped' && (st === 'running' || st === 'starting' || st === 'restarting' || st === 'thermal_paused')) return false;
+    if (q) {
+      const pTxt = (s.ports || []).map(p => String(p.expose || p.internal || '')).join(' ');
+      const hay = [s.name, s.node_id, st, s.adapter, pTxt].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  if (!filtered.length) {
+    tbl.innerHTML = emptyStateHtml('🔎', 'No deployed apps match this filter',
+      'Try clearing the search box or switching status/phone filters.',
+      '<button class="small primary" onclick="clearDeployedFilters()">Clear filters</button>');
+    return;
+  }
+  tbl.innerHTML = '<div style="overflow-x:auto;"><table class="svc-table"><thead><tr>'
+    + '<th>App</th><th>Phone</th><th>Status</th><th>Ports</th><th>Actions</th>'
+    + '</tr></thead><tbody>'
+    + filtered.map(s => {
+        const st = String(s.status || 'stopped');
+        const stCls = st === 'running' ? 'ok' : (st === 'thermal_paused' || st === 'restarting' ? 'warn' : (st === 'failed' ? 'bad' : 'neutral'));
+        const portsHtml = (s.ports || []).map(p => {
+          const li = _portLinkInfo(p);
+          if (li.clickable) {
+            return '<a class="open-link" href="' + esc(li.href) + '" target="_blank" rel="noopener noreferrer" title="Open in a new tab">' + esc(li.label) + ' ↗</a>';
+          }
+          if (li.copyVal) {
+            return '<button type="button" class="copy-chip mono" onclick="copyText(' + jsArg(li.copyVal) + ',' + jsArg('Copied ' + li.copyVal) + ')" title="Click to copy ' + esc(li.copyVal) + '">' + esc(li.label) + '</button>';
+          }
+          return esc(li.label);
+        }).join(' ') || '-';
+        const sub = [String(s.adapter || ''), 'up ' + fmtUptime(s.uptime_sec), (s.restarts ?? 0) + ' restarts'].filter(Boolean).join(' · ');
+        const running = st === 'running' || st === 'restarting' || st === 'starting';
+        return '<tr>'
+          + '<td><strong>' + esc(s.name) + '</strong>' + (s.thermal_pausable ? ' <span class="pill warn" title="Pauses while the phone is too hot">TH</span>' : '')
+          + '<div class="svc-sub mono">' + esc(sub) + '</div></td>'
+          + '<td class="mono" data-label="Phone"><button type="button" class="linklike mono" onclick="openPhonePage(' + jsArg(s.node_id) + ')">' + esc(s.node_id) + '</button></td>'
+          + '<td data-label="Status"><span class="pill ' + stCls + '">' + esc(st.replace(/_/g, ' ').toUpperCase()) + '</span></td>'
+          + '<td class="mono" data-label="Ports">' + portsHtml + '</td>'
+          + '<td class="svc-actions" style="white-space:nowrap;">'
+          + '<button class="small" onclick="openAppFromRunning(' + jsArg(s.name) + ')" title="Show profile details &amp; ports">Info</button> '
+          + '<button class="small" onclick="viewAppLogs(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ')">Logs</button> '
+          + '<button class="small" title="Show generated logins (MQTT, Redis, passwords)" onclick="viewAppCredentials(' + jsArg(s.name) + ')">Login</button> '
+          + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'restart\')">Restart</button> '
+          + (running
+            ? '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'stop\')">Stop</button> '
+            : '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'start\')">Start</button> ')
+          + '<button class="small danger" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'remove\')">Remove</button>'
+          + '</td></tr>';
+      }).join('')
+    + '</tbody></table></div>';
+}
+
+function openAppFromRunning(name) {
+  selectTab('deploy', { fromUser: true });
+  setTimeout(() => openAppDetail(String(name)), 60);
+}
+
 async function loadDeployedServices() {
   const tbl = document.getElementById('apps-deployed-table');
   if (!tbl || !getToken()) return;
@@ -8859,45 +9709,17 @@ async function loadDeployedServices() {
     const svcs = Array.isArray(d.services) ? d.services : [];
     deployedServicesCache = svcs;
     populateLogsPicker();
-    if (!svcs.length) {
-      tbl.innerHTML = emptyStateHtml('📦', 'Nothing deployed yet',
-        'Pick an app or a ready-made stack from the catalog. It is placed on the best phone automatically.',
-        '<button class="small primary" onclick="selectTab(\'deploy\')">Browse apps</button>');
-      return;
+    const logAppsList = document.getElementById('ops-log-apps-list');
+    if (logAppsList) {
+      logAppsList.replaceChildren();
+      Array.from(new Set(svcs.map(s => String(s && s.name || '')).filter(Boolean))).sort().forEach(nm => {
+        const o = document.createElement('option');
+        o.value = nm;
+        logAppsList.appendChild(o);
+      });
     }
-    tbl.innerHTML = '<div style="overflow-x:auto;"><table class="svc-table"><thead><tr>'
-      + '<th>App</th><th>Phone</th><th>Status</th><th>Ports</th><th>Actions</th>'
-      + '</tr></thead><tbody>'
-      + svcs.map(s => {
-          const st = String(s.status || 'stopped');
-          const stCls = st === 'running' ? 'ok' : (st === 'thermal_paused' || st === 'restarting' ? 'warn' : (st === 'failed' ? 'bad' : 'neutral'));
-          const portsHtml = (s.ports || []).map(p => {
-            const proto = String(p.proto || 'tcp').toLowerCase();
-            const port = Number(p.expose || p.internal);
-            const label = esc(proto.toUpperCase() + ':' + (p.expose || p.internal));
-            return (proto === 'tcp' && Number.isInteger(port) && port > 0 && port < 65536)
-              ? '<a class="open-link" href="' + esc(location.protocol + '//' + location.hostname + ':' + port + '/') + '" target="_blank" rel="noopener noreferrer" title="Open in a new tab">' + label + ' ↗</a>'
-              : label;
-          }).join(' ') || '-';
-          const sub = [String(s.adapter || ''), 'up ' + fmtUptime(s.uptime_sec), (s.restarts ?? 0) + ' restarts'].filter(Boolean).join(' · ');
-          const running = st === 'running' || st === 'restarting' || st === 'starting';
-          return '<tr>'
-            + '<td><strong>' + esc(s.name) + '</strong>' + (s.thermal_pausable ? ' <span class="pill warn" title="Pauses while the phone is too hot">TH</span>' : '')
-            + '<div class="svc-sub mono">' + esc(sub) + '</div></td>'
-            + '<td class="mono" data-label="Phone">' + esc(s.node_id) + '</td>'
-            + '<td data-label="Status"><span class="pill ' + stCls + '">' + esc(st.replace(/_/g, ' ').toUpperCase()) + '</span></td>'
-            + '<td class="mono" data-label="Ports">' + portsHtml + '</td>'
-            + '<td class="svc-actions" style="white-space:nowrap;">'
-            + '<button class="small" onclick="viewAppLogs(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ')">Logs</button> '
-            + '<button class="small" title="Show generated logins (MQTT, Redis, passwords)" onclick="viewAppCredentials(' + jsArg(s.name) + ')">Login</button> '
-            + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'restart\')">Restart</button> '
-            + (running
-              ? '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'stop\')">Stop</button> '
-              : '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'start\')">Start</button> ')
-            + '<button class="small danger" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'remove\')">Remove</button>'
-            + '</td></tr>';
-        }).join('')
-      + '</tbody></table></div>';
+    renderDeployedServices();
+    if (appCatalogCache.length) renderAppCatalog();
   } catch (e) {
     if (!current()) return;
     tbl.innerHTML = '<p class="hint">Services error: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
@@ -8917,6 +9739,46 @@ async function serviceActionUi(name, nodeId, action) {
 }
 
 let appLogRequest = 0;
+let _currentAppLog = { name: '', nodeId: '', raw: '' };
+
+function toggleLogWrap(boxId, btn) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  const nowNoWrap = box.classList.toggle('nowrap');
+  if (btn) btn.setAttribute('aria-pressed', nowNoWrap ? 'false' : 'true');
+}
+
+function renderAppLogView() {
+  const viewer = document.getElementById('app-logs-viewer');
+  if (!viewer) return;
+  const raw = String(_currentAppLog.raw || '');
+  if (!raw) { viewer.textContent = ''; return; }
+  const q = (document.getElementById('app-logs-search')?.value || '').trim().toLowerCase();
+  if (!q) {
+    viewer.textContent = raw;
+  } else {
+    const matched = raw.split('\n').filter(line => line.toLowerCase().includes(q));
+    viewer.textContent = matched.length ? matched.join('\n') : '(no lines match "' + q + '")';
+  }
+  viewer.scrollTop = viewer.scrollHeight;
+}
+
+function refreshCurrentAppLogs() {
+  if (_currentAppLog.name && _currentAppLog.nodeId) viewAppLogs(_currentAppLog.name, _currentAppLog.nodeId);
+}
+
+function downloadAppLogs() {
+  const txt = document.getElementById('app-logs-viewer')?.textContent || _currentAppLog.raw || '';
+  if (!txt) { showToast('No app logs to download.', 'warn'); return; }
+  const blob = new Blob([txt], { type: 'text/plain' });
+  const a = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  a.href = url;
+  a.download = 'phonecluster-' + (_currentAppLog.name || 'app') + '-' + Date.now() + '.log';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function viewAppLogs(name, nodeId) {
   if (!getToken()) return;
   const sessionCurrent = appRequestGuard();
@@ -8928,19 +9790,34 @@ async function viewAppLogs(name, nodeId) {
   if (!box || !viewer) return;
   showLogsPanelFor(name, nodeId);
   const tail = Number(document.getElementById('logs-tail')?.value || 200) || 200;
+  _currentAppLog = { name: String(name), nodeId: String(nodeId), raw: '' };
   title.textContent = 'Logs: ' + name + ' (' + nodeId + ')';
   document.getElementById('app-logins-list')?.replaceChildren();
+  const rBtn = document.getElementById('btn-app-logs-refresh');
+  if (rBtn) rBtn.hidden = false;
+  const dlBtn = document.getElementById('btn-app-logs-dl');
+  if (dlBtn) dlBtn.hidden = false;
   viewer.textContent = 'Loading logs...';
   box.style.display = 'block';
   try {
     const r = await apiFetch('/api/apps/logs?name=' + encodeURIComponent(name) + '&node_id=' + encodeURIComponent(nodeId) + '&tail=' + encodeURIComponent(tail), { timeoutMs: 12000 });
     const d = await readJsonSafe(r);
     if (!current()) return;
+    if (r.status === 401 || r.status === 429) {
+      handleAuthFailure(r.status, d && d.retry_after_sec);
+      return;
+    }
     if (!r.ok || !d || !d.ok) {
       viewer.textContent = 'Error loading logs: ' + ((d && d.error) || ('HTTP ' + r.status));
       return;
     }
+    _currentAppLog.raw = d.logs || '(no log output yet)';
     viewer.textContent = d.logs || '(no log output yet)';
+    if ((document.getElementById('app-logs-search')?.value || '').trim()) {
+      renderAppLogView();
+    } else {
+      viewer.scrollTop = viewer.scrollHeight;
+    }
   } catch (e) {
     if (!current()) return;
     viewer.textContent = 'Error loading logs: ' + (e && e.message ? e.message : String(e));
@@ -8950,6 +9827,7 @@ async function viewAppLogs(name, nodeId) {
 async function viewAppCredentials(name) {
   if (!getToken()) return;
   appLogRequest++;
+  _currentAppLog = { name: '', nodeId: '', raw: '' };
   const box = document.getElementById('app-logs-box');
   const title = document.getElementById('app-logs-title');
   const viewer = document.getElementById('app-logs-viewer');
@@ -8957,6 +9835,10 @@ async function viewAppCredentials(name) {
   showLogsPanelFor(name, null);
   title.textContent = 'Logins: ' + name;
   viewer.textContent = '';
+  const rBtn = document.getElementById('btn-app-logs-refresh');
+  if (rBtn) rBtn.hidden = true;
+  const dlBtn = document.getElementById('btn-app-logs-dl');
+  if (dlBtn) dlBtn.hidden = true;
   box.style.display = 'block';
   const list = document.getElementById('app-logins-list');
   if (!list) return;
@@ -8966,10 +9848,17 @@ async function viewAppCredentials(name) {
 
 function closeAppLogs() {
   appLogRequest++;
+  _currentAppLog = { name: '', nodeId: '', raw: '' };
   const title = document.getElementById('app-logs-title');
   const viewer = document.getElementById('app-logs-viewer');
   if (title) title.textContent = 'Pick an app above';
   if (viewer) viewer.textContent = '';
+  const srch = document.getElementById('app-logs-search');
+  if (srch) srch.value = '';
+  const rBtn = document.getElementById('btn-app-logs-refresh');
+  if (rBtn) rBtn.hidden = true;
+  const dlBtn = document.getElementById('btn-app-logs-dl');
+  if (dlBtn) dlBtn.hidden = true;
   document.getElementById('app-logins-list')?.replaceChildren();
 }
 
@@ -9026,6 +9915,83 @@ async function loadLogsTab() {
   await loadDeployedServices();
 }
 
+let _importMode = 'json';
+
+function setImportMode(mode) {
+  _importMode = mode === 'compose' ? 'compose' : 'json';
+  const isCompose = _importMode === 'compose';
+  const bC = document.getElementById('btn-import-mode-compose');
+  const bJ = document.getElementById('btn-import-mode-json');
+  if (bC) { bC.className = 'small' + (isCompose ? ' primary' : ''); bC.setAttribute('aria-pressed', isCompose ? 'true' : 'false'); }
+  if (bJ) { bJ.className = 'small' + (!isCompose ? ' primary' : ''); bJ.setAttribute('aria-pressed', !isCompose ? 'true' : 'false'); }
+  const opts = document.getElementById('compose-import-opts');
+  if (opts) opts.style.display = isCompose ? '' : 'none';
+  const convBtn = document.getElementById('btn-convert-compose');
+  if (convBtn) convBtn.style.display = isCompose ? '' : 'none';
+  const revBtn = document.getElementById('btn-review-import');
+  if (revBtn) revBtn.style.display = isCompose ? 'none' : '';
+  const ta = document.getElementById('app-import-json');
+  if (ta) {
+    ta.placeholder = isCompose
+      ? 'services:\n  myapp:\n    image: nginx:1.27-alpine\n    ports:\n      - "8088:80"\n    volumes:\n      - ./data:/usr/share/nginx/html'
+      : '{"name": "my-service", "type": "app", "description": "Custom HTTP service", "preferred_tiers": [3, 2, 1], "min_ram_mb": 256, "ports": [{"internal": 8000, "expose": 8000, "proto": "tcp"}], "adapters": {"tier1_termux": {"start_cmd": "python3 -m http.server 8000"}}}';
+  }
+}
+
+function openImportCard(mode) {
+  const card = document.getElementById('app-import-card');
+  if (!card) return;
+  card.open = true;
+  setImportMode(mode || 'compose');
+  smoothScrollIntoView(card, 'start');
+  setTimeout(() => document.getElementById('app-import-json')?.focus(), 80);
+}
+
+async function convertComposeInput() {
+  const rawTxt = (document.getElementById('app-import-json')?.value || '').trim();
+  const box = document.getElementById('app-import-review-box');
+  if (!rawTxt) { showToast('Paste or load a docker-compose.yml first.', 'warn'); return; }
+  if (new Blob([rawTxt]).size > MAX_PROFILE_UPLOAD_BYTES) {
+    showToast('Compose file exceeds 64 KB limit.', 'bad');
+    return;
+  }
+  await withBusyAction('convert-compose', 'btn-convert-compose', 'Converting...', async () => {
+    const payload = {
+      compose: rawTxt,
+      service: (document.getElementById('compose-service-name')?.value || '').trim(),
+      name: (document.getElementById('compose-app-name')?.value || '').trim(),
+      category: (document.getElementById('compose-category')?.value || 'homelab').trim(),
+    };
+    const data = await authPost('/api/apps/import-compose', payload);
+    if (!data || !data.ok || !data.profile) {
+      if (box) {
+        box.style.display = 'block';
+        box.replaceChildren();
+        box.appendChild(_mkPill('ERROR', 'bad'));
+        const msg = document.createElement('div');
+        msg.style.marginTop = '4px';
+        msg.style.whiteSpace = 'pre-line';
+        msg.textContent = String((data && data.error) || 'Could not convert compose file.');
+        box.appendChild(msg);
+        if (data && Array.isArray(data.services) && data.services.length) {
+          const hint = document.createElement('div');
+          hint.className = 'hint';
+          hint.textContent = 'Services in this file: ' + data.services.join(', ') + ' — enter one in "Service name" above and convert again.';
+          box.appendChild(hint);
+        }
+      }
+      showToast((data && data.error) || 'Compose conversion failed.', 'bad');
+      return;
+    }
+    const ta = document.getElementById('app-import-json');
+    if (ta) ta.value = JSON.stringify(data.profile, null, 2);
+    setImportMode('json');
+    const noteCount = (Array.isArray(data.warnings) ? data.warnings.length : 0) + (Array.isArray(data.notes) ? data.notes.length : 0);
+    showToast('Converted "' + data.service + '" → hardened profile "' + data.name + '"' + (noteCount ? (' (' + noteCount + ' note(s))') : '') + ' — running Security Review…', 'ok');
+    await reviewCustomProfile();
+  });
+}
+
 function onCustomProfileJsonInput() {
   pendingCustomProfileObj = null;
   const btn2 = document.getElementById('btn-confirm-import');
@@ -9036,18 +10002,26 @@ function loadCustomProfileFile(input) {
   const file = input && input.files && input.files[0];
   if (!file) return;
   if (file.size > MAX_PROFILE_UPLOAD_BYTES) {
-    showToast('Profile JSON exceeds 64 KB safety limit.', 'bad');
+    showToast('Profile file exceeds 64 KB safety limit.', 'bad');
     input.value = '';
     return;
   }
   const reader = new FileReader();
   reader.onload = () => {
+    const content = String(reader.result || '');
     const ta = document.getElementById('app-import-json');
-    if (ta) ta.value = String(reader.result || '');
+    if (ta) ta.value = content;
     pendingCustomProfileObj = null;
     const btn2 = document.getElementById('btn-confirm-import');
     if (btn2) btn2.disabled = true;
-    showToast('Loaded "' + file.name + '" — click Step 1: Security Review.', 'ok');
+    const lower = String(file.name || '').toLowerCase();
+    if (lower.endsWith('.yml') || lower.endsWith('.yaml') || /^\s*services\s*:/m.test(content)) {
+      setImportMode('compose');
+      showToast('Loaded "' + file.name + '" — click Convert Compose → Profile JSON.', 'ok');
+    } else {
+      setImportMode('json');
+      showToast('Loaded "' + file.name + '" — click Step 1: Security Review.', 'ok');
+    }
   };
   reader.readAsText(file);
   input.value = '';
@@ -10182,6 +11156,122 @@ async function loadWave1OpsSection() {
   }
 }
 
+let _clusterLogEntries = [];
+let _clusterLogPaused = false;
+let _clusterLogQueue = [];
+
+function _fmtLogTime(e) {
+  const rawTs = e && (e.timestamp || e.ts);
+  if (!rawTs) return '';
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+    const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
+    return new Date(ms).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  const parsed = Date.parse(String(rawTs));
+  if (Number.isFinite(parsed)) {
+    return new Date(parsed).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  return String(rawTs).slice(11, 19) || String(rawTs);
+}
+
+function _normLogEntry(e) {
+  const obj = (e && typeof e === 'object') ? e : {};
+  const msg = obj.message != null ? String(obj.message) : String(obj.line || '');
+  const lvl = String(obj.level || 'info').toLowerCase();
+  const node = String(obj.node_id || '?');
+  const app = String(obj.app || '?');
+  const time = _fmtLogTime(obj);
+  const plain = (time ? ('[' + time + '] ') : '') + '[' + lvl.toUpperCase() + '] [' + node + '/' + app + '] ' + msg;
+  return { time, lvl, node, app, msg, plain };
+}
+
+function _updateClusterLogStatus(label, tone) {
+  const pill = document.getElementById('ops-log-status');
+  if (!pill) return;
+  pill.textContent = label;
+  pill.className = 'pill ' + (tone || 'neutral');
+}
+
+function _filteredClusterLogs() {
+  const q = (document.getElementById('ops-log-search')?.value || '').trim().toLowerCase();
+  if (!q) return _clusterLogEntries;
+  return _clusterLogEntries.filter(it => it.plain.toLowerCase().includes(q));
+}
+
+function renderClusterLogLines(forceScroll) {
+  const box = document.getElementById('ops-live-logs-box');
+  if (!box) return;
+  const nearBottom = forceScroll || (box.scrollHeight - box.scrollTop - box.clientHeight < 48);
+  const shown = _filteredClusterLogs();
+  box.replaceChildren();
+  if (!shown.length) {
+    box.textContent = _clusterLogEntries.length
+      ? 'No log lines match your search filter.'
+      : (_wave1LogAbort ? 'Connected — waiting for new cluster log events…' : 'No matching log entries found.');
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const it of shown) {
+    const cls = it.lvl === 'error' || it.lvl === 'critical' ? 'error' : (it.lvl === 'warn' || it.lvl === 'warning' ? 'warn' : (it.lvl === 'debug' ? 'debug' : ''));
+    const lineEl = _usbhEl('span', 'log-line' + (cls ? (' ' + cls) : ''));
+    if (it.time) lineEl.appendChild(_usbhEl('span', 'log-ts', '[' + it.time + '] '));
+    lineEl.appendChild(_usbhEl('span', '', '[' + it.lvl.toUpperCase() + '] '));
+    lineEl.appendChild(_usbhEl('span', 'log-src', '[' + it.node + '/' + it.app + '] '));
+    lineEl.appendChild(document.createTextNode(it.msg + '\n'));
+    frag.appendChild(lineEl);
+  }
+  box.appendChild(frag);
+  if (nearBottom && !_clusterLogPaused) box.scrollTop = box.scrollHeight;
+}
+
+function toggleClusterLogPause() {
+  _clusterLogPaused = !_clusterLogPaused;
+  const btn = document.getElementById('btn-ops-log-pause');
+  if (btn) {
+    btn.textContent = _clusterLogPaused ? 'Resume' : 'Pause';
+    btn.setAttribute('aria-pressed', _clusterLogPaused ? 'true' : 'false');
+  }
+  if (!_clusterLogPaused && _clusterLogQueue.length) {
+    for (const qItem of _clusterLogQueue) {
+      _clusterLogEntries.push(qItem);
+      while (_clusterLogEntries.length > 500) _clusterLogEntries.shift();
+    }
+    _clusterLogQueue = [];
+    renderClusterLogLines(true);
+  }
+  if (_wave1LogAbort) {
+    _updateClusterLogStatus(
+      _clusterLogPaused ? ('Paused (+' + _clusterLogQueue.length + ' queued)') : ('Streaming · ' + _clusterLogEntries.length + ' lines'),
+      _clusterLogPaused ? 'warn' : 'ok'
+    );
+  }
+}
+
+function copyClusterLogs() {
+  const shown = _filteredClusterLogs();
+  if (!shown.length) { showToast('No cluster logs to copy.', 'warn'); return; }
+  copyText(shown.map(it => it.plain).join('\n'), 'Copied ' + shown.length + ' log line(s)!');
+}
+
+function downloadClusterLogs() {
+  const shown = _filteredClusterLogs();
+  if (!shown.length) { showToast('No cluster logs to download.', 'warn'); return; }
+  const blob = new Blob([shown.map(it => it.plain).join('\n') + '\n'], { type: 'text/plain' });
+  const a = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  a.href = url;
+  a.download = 'phonecluster-logs-' + Date.now() + '.log';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function clearClusterLogs() {
+  _clusterLogEntries = [];
+  _clusterLogQueue = [];
+  renderClusterLogLines(false);
+  _updateClusterLogStatus(_wave1LogAbort ? 'Streaming · 0 lines' : 'Cleared', _wave1LogAbort ? 'ok' : 'neutral');
+}
+
 function _buildWave1LogQuery() {
   const params = new URLSearchParams();
   const node = (document.getElementById('ops-log-node')?.value || '').trim();
@@ -10195,52 +11285,80 @@ function _buildWave1LogQuery() {
 
 async function loadRecentClusterLogs() {
   if (!getToken()) { showToast('Unlock dashboard first.', 'warn'); return; }
+  const current = appRequestGuard();
   const q = _buildWave1LogQuery();
-  const r = await apiFetch('/api/logs/recent' + (q ? ('?' + q) : ''), { timeoutMs: 12000 });
-  const data = await readJsonSafe(r);
-  const box = document.getElementById('ops-live-logs-box');
-  if (!r.ok || !data || data.error) {
-    showToast('Log fetch failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
-    return;
-  }
-  const entries = Array.isArray(data.entries) ? data.entries : [];
-  if (box) {
-    box.textContent = entries.length
-      ? entries.map(e => '[' + String(e.node_id || '?') + '/' + String(e.app || '?') + '] ' + String(e.line || '')).join('\n')
-      : 'No matching log entries found.';
+  _updateClusterLogStatus('Fetching…', 'neutral');
+  try {
+    const r = await apiFetch('/api/logs/recent' + (q ? ('?' + q) : ''), { timeoutMs: 12000 });
+    const data = await readJsonSafe(r);
+    if (!current()) return;
+    if (r.status === 401 || r.status === 429) {
+      handleAuthFailure(r.status, data && data.retry_after_sec);
+      return;
+    }
+    if (!r.ok || !data || data.error) {
+      _updateClusterLogStatus('Error', 'bad');
+      showToast('Log fetch failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
+      return;
+    }
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    _clusterLogEntries = entries.slice(-500).map(_normLogEntry);
+    _clusterLogQueue = [];
+    _updateClusterLogStatus('Loaded · ' + _clusterLogEntries.length + ' lines', 'neutral');
+    renderClusterLogLines(true);
+  } catch (err) {
+    if (!current()) return;
+    _updateClusterLogStatus('Error', 'bad');
+    showToast('Log fetch failed: ' + (err && err.message ? err.message : String(err)), 'bad');
   }
 }
 
 async function toggleClusterLogStream() {
   const btn = document.getElementById('btn-logs-stream');
+  const pauseBtn = document.getElementById('btn-ops-log-pause');
   const box = document.getElementById('ops-live-logs-box');
   if (_wave1LogAbort) {
     _wave1LogAbort.abort();
     _wave1LogAbort = null;
+    _clusterLogPaused = false;
+    _clusterLogQueue = [];
     if (btn) btn.textContent = 'Start Live Stream';
+    if (pauseBtn) { pauseBtn.hidden = true; pauseBtn.textContent = 'Pause'; pauseBtn.setAttribute('aria-pressed', 'false'); }
+    _updateClusterLogStatus('Stopped · ' + _clusterLogEntries.length + ' lines', 'neutral');
     return;
   }
   const tok = getToken();
   if (!tok) { showToast('Unlock dashboard first.', 'warn'); return; }
   const ctrl = new AbortController();
   _wave1LogAbort = ctrl;
+  _clusterLogEntries = [];
+  _clusterLogPaused = false;
+  _clusterLogQueue = [];
   if (btn) btn.textContent = 'Stop Live Stream';
-  if (box) box.textContent = 'Connecting to merged cluster log stream...\n';
+  if (pauseBtn) { pauseBtn.hidden = false; pauseBtn.textContent = 'Pause'; pauseBtn.setAttribute('aria-pressed', 'false'); }
+  _updateClusterLogStatus('Connecting…', 'warn');
+  if (box) box.textContent = 'Connecting to merged cluster log stream…';
   const q = _buildWave1LogQuery();
   try {
     const resp = await fetch('/api/logs/stream' + (q ? ('?' + q) : ''), {
       headers: { 'Authorization': 'Bearer ' + tok, 'Accept': 'text/event-stream' },
       signal: ctrl.signal,
     });
-    if (!resp.ok || !resp.body) {
-      showToast('Log stream refused: HTTP ' + resp.status, 'bad');
-      _wave1LogAbort = null;
-      if (btn) btn.textContent = 'Start Live Stream';
+    if (ctrl.signal.aborted) return;
+    if (resp.status === 401 || resp.status === 429) {
+      const b = await readJsonSafe(resp);
+      handleAuthFailure(resp.status, b && b.retry_after_sec);
       return;
     }
+    if (!resp.ok || !resp.body) {
+      showToast('Log stream refused: HTTP ' + resp.status, 'bad');
+      _updateClusterLogStatus('Refused (HTTP ' + resp.status + ')', 'bad');
+      return;
+    }
+    _updateClusterLogStatus('Streaming · 0 lines', 'ok');
+    renderClusterLogLines(false);
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
-    const lines = [];
     let buf = '';
     while (true) {
       const { value, done } = await reader.read();
@@ -10252,17 +11370,28 @@ async function toggleClusterLogStream() {
         if (!rawLine.startsWith('data: ')) continue;
         try {
           const item = JSON.parse(rawLine.slice(6));
-          lines.push('[' + String(item.node_id || '?') + '/' + String(item.app || '?') + '] ' + String(item.line || ''));
-          while (lines.length > 200) lines.shift();
-          if (box) box.textContent = lines.join('\n');
+          const norm = _normLogEntry(item);
+          if (_clusterLogPaused) {
+            _clusterLogQueue.push(norm);
+            while (_clusterLogQueue.length > 500) _clusterLogQueue.shift();
+            _updateClusterLogStatus('Paused (+' + _clusterLogQueue.length + ' queued)', 'warn');
+          } else {
+            _clusterLogEntries.push(norm);
+            while (_clusterLogEntries.length > 500) _clusterLogEntries.shift();
+            _updateClusterLogStatus('Streaming · ' + _clusterLogEntries.length + ' lines', 'ok');
+            renderClusterLogLines(false);
+          }
         } catch (_parseErr) { /* ignore keepalive */ }
       }
     }
+    if (!ctrl.signal.aborted) _updateClusterLogStatus('Disconnected', 'warn');
   } catch (_err) {
-    /* aborted or disconnected */
+    if (!ctrl.signal.aborted) _updateClusterLogStatus('Disconnected', 'warn');
   } finally {
     if (_wave1LogAbort === ctrl) _wave1LogAbort = null;
+    _clusterLogPaused = false;
     if (btn) btn.textContent = 'Start Live Stream';
+    if (pauseBtn) { pauseBtn.hidden = true; pauseBtn.textContent = 'Pause'; pauseBtn.setAttribute('aria-pressed', 'false'); }
   }
 }
 
@@ -10398,7 +11527,7 @@ function _panelTabOf(el) {
 function _flashElement(el) {
   if (!el) return;
   for (let d = el.parentElement; d; d = d.parentElement) if (d.tagName === 'DETAILS') d.open = true;
-  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  smoothScrollIntoView(el, 'start');
   el.classList.add('search-flash');
   setTimeout(() => el.classList.remove('search-flash'), 1600);
 }
@@ -10408,7 +11537,7 @@ function _buildSearchIndex() {
   document.querySelectorAll('[role="tab"][id^="tab-"]').forEach(btn => {
     const tab = btn.id.slice(4);
     const label = (btn.textContent || '').trim();
-    if (label) items.push({ kind: 'Tab', label, hint: 'Open the ' + label + ' tab', go: () => selectTab(tab, { fromUser: true }) });
+    if (label) items.push({ kind: 'Tab', label, hint: 'Open the ' + label + ' tab', go: () => selectTab(tab, ADVANCED_TABS.includes(tab) ? { pushHistory: true } : { fromUser: true }) });
   });
   const seen = new Set();
   document.querySelectorAll('section.panel .card').forEach(card => {
@@ -10422,7 +11551,7 @@ function _buildSearchIndex() {
     items.push({
       kind: 'Section', label, hint: tabLabel + (hintEl ? ' · ' + (hintEl.textContent || '').trim().slice(0, 110) : ''),
       words: hintEl ? (hintEl.textContent || '') : '',
-      go: () => { selectTab(tab, { fromUser: true }); setTimeout(() => _flashElement(card), 60); },
+      go: () => { selectTab(tab, ADVANCED_TABS.includes(tab) ? { pushHistory: true } : { fromUser: true }); setTimeout(() => _flashElement(card), 60); },
     });
   });
   const nodes = (lastLive && lastLive.summary && Array.isArray(lastLive.summary.nodes)) ? lastLive.summary.nodes : [];
@@ -10445,10 +11574,28 @@ function _buildSearchIndex() {
     if (!p || !p.name || deployed.has(String(p.name))) return;
     items.push({
       kind: 'Install', label: String(p.name), hint: String(p.description || p.category || 'App from the catalog').slice(0, 120),
-      words: [p.category || '', (p.tags || []).join(' ')].join(' '),
+      words: [p.category || '', (p.tags || []).join(' '), _profileArches(p).join(' ')].join(' '),
       go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openAppDetail(String(p.name)), 60); },
     });
   });
+  const quickActions = [
+    { label: 'Refresh cluster now', hint: 'Fetch fresh telemetry and update the current tab', words: 'reload sync live', go: () => refreshAll() },
+    { label: 'Switch color theme', hint: 'Cycle between Ember (dark), Paper (light), and High Contrast', words: 'dark light contrast appearance', go: () => {
+      const sel = document.getElementById('theme-select');
+      if (!sel) return;
+      const order = ['dark', 'light', 'contrast'];
+      sel.value = order[(order.indexOf(sel.value) + 1) % order.length];
+      sel.dispatchEvent(new Event('change'));
+    } },
+    { label: 'Run Health Check (Doctor)', hint: 'Inspect SSH, Termux:API, thermal, TLS and battery safety', words: 'doctor check diagnose', go: () => { selectTab('overview', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('doctor-card')); runDoctorUi(); }, 60); } },
+    { label: 'Import Docker Compose', hint: 'Convert a docker-compose.yml into a hardened PhoneCluster profile', words: 'yaml compose custom profile', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openImportCard('compose'), 60); } },
+    { label: 'Start Live Cluster Log Stream', hint: 'Open Logs & logins and stream real-time cluster logs', words: 'logs tail stream sse', go: () => { selectTab('logs', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('cluster-logs-card')); if (!_wave1LogAbort) toggleClusterLogStream(); }, 60); } },
+    { label: 'Keyboard shortcuts', hint: 'Show all dashboard hotkeys (?)', words: 'keys help hotkeys', go: () => toggleShortcutsModal(true) },
+  ];
+  if (getToken()) {
+    quickActions.push({ label: 'Lock dashboard', hint: 'Clear token and switch to read-only mode', words: 'logout sign out lock', go: () => clearToken() });
+  }
+  quickActions.forEach(a => items.push(Object.assign({ kind: 'Action' }, a)));
   return items;
 }
 
@@ -10464,7 +11611,7 @@ function _scoreSearch(item, words) {
     else if (hay.includes(w)) score += 8;
     else return 0;
   }
-  const kindBoost = { Phone: 6, App: 5, Section: 3, Tab: 2, Install: 0 };
+  const kindBoost = { Phone: 6, App: 5, Action: 4, Section: 3, Tab: 2, Install: 0 };
   return score + (kindBoost[item.kind] || 0);
 }
 
@@ -10476,18 +11623,19 @@ function renderSearchResults() {
   const all = _buildSearchIndex();
   let shown;
   if (!words.length) {
-    shown = all.filter(i => i.kind === 'Phone' || i.kind === 'App' || i.kind === 'Tab').slice(0, 20);
+    shown = all.filter(i => i.kind === 'Phone' || i.kind === 'App' || i.kind === 'Tab' || i.kind === 'Action').slice(0, 20);
   } else {
     shown = all.map(i => [i, _scoreSearch(i, words)]).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]).slice(0, 30).map(x => x[0]);
   }
   _searchItems = shown;
-  _searchSel = Math.min(_searchSel, Math.max(0, shown.length - 1));
+  _searchSel = shown.length ? Math.min(_searchSel, shown.length - 1) : 0;
   list.replaceChildren();
   if (!shown.length) {
+    input.removeAttribute('aria-activedescendant');
     const li = document.createElement('li');
     li.setAttribute('role', 'option');
     li.setAttribute('aria-disabled', 'true');
-    li.appendChild(_usbhEl('span', 'search-hint', 'Nothing matches. Try an app name, a phone name or a word like backup, login or radio.'));
+    li.appendChild(_usbhEl('span', 'search-hint', 'Nothing matches. Try an app name, a phone name or a word like backup, login, compose, or radio.'));
     list.appendChild(li);
     return;
   }
@@ -10510,17 +11658,24 @@ function renderSearchResults() {
 
 function _markSearchSel() {
   const list = document.getElementById('search-results');
-  if (!list) return;
+  const input = document.getElementById('search-input');
+  if (!list || !_searchItems.length) {
+    if (input) input.removeAttribute('aria-activedescendant');
+    return;
+  }
   [...list.children].forEach((li, idx) => li.setAttribute('aria-selected', idx === _searchSel ? 'true' : 'false'));
   const cur = document.getElementById('search-opt-' + _searchSel);
   if (cur) cur.scrollIntoView({ block: 'nearest' });
-  document.getElementById('search-input')?.setAttribute('aria-activedescendant', 'search-opt-' + _searchSel);
+  if (input) input.setAttribute('aria-activedescendant', 'search-opt-' + _searchSel);
 }
 
 function chooseSearchResult(idx) {
   const it = _searchItems[idx];
   if (!it) return;
   closeSearch(false);
+  if (_phonePageId) closePhonePage();
+  const detail = document.getElementById('app-detail');
+  if (detail && !detail.hidden) closeAppDetail();
   try { it.go(); } catch (_e) { /* the target went away */ }
 }
 
@@ -10530,6 +11685,8 @@ function openSearch() {
   if (!modal || !input) return;
   _searchReturnFocus = document.activeElement;
   modal.hidden = false;
+  input.setAttribute('aria-expanded', 'true');
+  _syncModalBodyLock();
   input.value = '';
   _searchSel = 0;
   renderSearchResults();
@@ -10552,8 +11709,11 @@ function openSearch() {
 
 function closeSearch(restoreFocus) {
   const modal = document.getElementById('search-modal');
+  const input = document.getElementById('search-input');
   if (modal) modal.hidden = true;
-  if (restoreFocus !== false && _searchReturnFocus && _searchReturnFocus.focus) _searchReturnFocus.focus();
+  if (input) input.setAttribute('aria-expanded', 'false');
+  _syncModalBodyLock();
+  if (restoreFocus !== false && _searchReturnFocus && _searchReturnFocus.isConnected && _searchReturnFocus.focus) _searchReturnFocus.focus();
 }
 
 (function wireSearch() {
@@ -10561,9 +11721,17 @@ function closeSearch(restoreFocus) {
   if (!input) return;
   input.addEventListener('input', () => { _searchSel = 0; renderSearchResults(); });
   input.addEventListener('keydown', e => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); _searchSel = Math.min(_searchItems.length - 1, _searchSel + 1); _markSearchSel(); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); _searchSel = Math.max(0, _searchSel - 1); _markSearchSel(); }
-    else if (e.key === 'Enter') { e.preventDefault(); chooseSearchResult(_searchSel); }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!_searchItems.length) return;
+      _searchSel = Math.min(_searchItems.length - 1, _searchSel + 1);
+      _markSearchSel();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!_searchItems.length) return;
+      _searchSel = Math.max(0, _searchSel - 1);
+      _markSearchSel();
+    } else if (e.key === 'Enter') { e.preventDefault(); chooseSearchResult(_searchSel); }
     else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); }
   });
 })();
@@ -10584,6 +11752,7 @@ function openPhonePage(nodeId) {
   _phonePageId = String(nodeId || '');
   _phoneReturnFocus = document.activeElement;
   modal.hidden = false;
+  _syncModalBodyLock();
   if (!_applyingRoute && location.hash !== '#phone/' + encodeURIComponent(_phonePageId)) {
     // Back (or the phone's back button) closes the page again instead of leaving the dashboard.
     try { history.pushState({ pcTab: _currentTab(), pcPhone: _phonePageId }, '', '#phone/' + encodeURIComponent(_phonePageId)); } catch (_e) { /* sandboxed page */ }
@@ -10641,6 +11810,7 @@ async function loadPhoneApps() {
 
 function closePhonePage(opts) {
   const modal = document.getElementById('phone-modal');
+  const prevId = _phonePageId;
   if (modal) modal.hidden = true;
   if (!(opts && opts.fromHistory) && location.hash.startsWith('#phone/')) {
     try { history.replaceState({ pcTab: _currentTab() }, '', '#' + _currentTab()); } catch (_e) { /* sandboxed page */ }
@@ -10651,7 +11821,15 @@ function closePhonePage(opts) {
   _phoneDetailsError = false;
   document.getElementById('phone-body')?.replaceChildren();
   _phonePageId = '';
-  if (_phoneReturnFocus && _phoneReturnFocus.focus) _phoneReturnFocus.focus();
+  _syncModalBodyLock();
+  if (_phoneReturnFocus && _phoneReturnFocus.isConnected && _phoneReturnFocus.focus) {
+    _phoneReturnFocus.focus();
+  } else if (prevId) {
+    const cards = document.querySelectorAll('#nodes-grid [data-node-id]');
+    const card = Array.from(cards).find(el => el.dataset.nodeId === prevId);
+    const fallbackBtn = card ? card.querySelector('button[data-action="page"]') : null;
+    if (fallbackBtn) fallbackBtn.focus({ preventScroll: true });
+  }
   _phoneReturnFocus = null;
 }
 
@@ -10678,7 +11856,7 @@ function _phoneChart(title, values, color, max, unit) {
   wrap.appendChild(head);
   const chart = _usbhEl('div', 'spark-wrap');
   chart.style.height = '64px';
-  const svgText = chartSvg([{ values: values.map(v => (v === null || v === undefined) ? 0 : Number(v)), color }], { max, height: 64, grid: true });
+  const svgText = chartSvg([{ values: values.map(v => (v === null || v === undefined ? null : Number(v))), color }], { max, height: 64, grid: true });
   const svgDoc = new DOMParser().parseFromString(svgText.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" '), 'image/svg+xml');
   if (svgDoc.documentElement && svgDoc.documentElement.nodeName.toLowerCase() === 'svg') chart.appendChild(document.importNode(svgDoc.documentElement, true));
   wrap.appendChild(chart);
@@ -10751,12 +11929,16 @@ function renderPhonePage() {
   const title = document.getElementById('phone-title');
   const body = document.getElementById('phone-body');
   if (!title || !body || !_phonePageId) return;
+  const focusedKey = (document.activeElement && body.contains(document.activeElement))
+    ? (document.activeElement.dataset.phoneFocus || '') : '';
   const summary = (lastLive && lastLive.summary) || {};
   const n = (summary.nodes || []).find(x => String(x.id) === _phonePageId);
   title.textContent = _phonePageId;
   body.replaceChildren();
   if (!n) {
-    body.appendChild(_usbhEl('p', 'hint', 'This phone is not in the cluster any more, or the dashboard has not heard about it yet.'));
+    body.appendChild(_usbhEl('p', 'hint', !lastLive
+      ? 'Loading phone details…'
+      : 'This phone is not in the cluster any more, or the dashboard has not heard about it yet.'));
     return;
   }
   const h = n.health || {};
@@ -10770,16 +11952,30 @@ function renderPhonePage() {
   chips.appendChild(_usbhPill(state[0], state[1]));
   if (n.cordoned) chips.appendChild(_usbhPill('warn', 'No new work' + (n.cordon_reason ? ': ' + n.cordon_reason : '')));
   chips.appendChild(_usbhPill('neutral', (n.role === 'master' ? 'Master' : 'Worker') + ' · tier ' + (n.tier ?? '?') + ' · ' + (n.pool || 'compute')));
-  if (n.host) {
-    const hostPill = _usbhPill('neutral', String(n.host));
+  const wt = (n.worker_tls && typeof n.worker_tls === 'object') ? n.worker_tls : null;
+  if (wt) {
+    const mode = String(wt.mode || 'unpinned');
+    const tlsInfo = mode === 'tls'
+      ? ['ok', '🔒 TLS' + (wt.fingerprint_short ? (' · ' + wt.fingerprint_short + '…') : '')]
+      : (mode === 'legacy-http' ? ['warn', '⚠ Plain HTTP']
+        : (mode === 'local-http' ? ['neutral', '⌂ Same host'] : ['bad', '✕ TLS not pinned']));
+    const tlsPill = _usbhPill(tlsInfo[0], tlsInfo[1]);
+    if (wt.fingerprint_display) tlsPill.title = 'SHA-256 ' + wt.fingerprint_display;
+    chips.appendChild(tlsPill);
+  }
+  const addHostChip = (prefix, addr) => {
+    if (!addr) return;
+    const hostPill = _usbhPill('neutral', (prefix ? (prefix + ' ') : '') + String(addr));
     hostPill.classList.add('copyable');
-    hostPill.title = 'Click to copy the address';
-    hostPill.setAttribute('role', 'button');
-    hostPill.tabIndex = 0;
-    const copyHost = () => copyText(String(n.host), 'Copied: ' + n.host);
-    hostPill.onclick = copyHost;
-    hostPill.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); copyHost(); } };
+    hostPill.title = 'Click or press Enter to copy ' + addr;
+    _makeCopyable(hostPill, String(addr), 'Copied: ' + addr);
     chips.appendChild(hostPill);
+  };
+  if (n.usb_host && n.wifi_host && n.usb_host !== n.wifi_host) {
+    addHostChip('USB:', n.usb_host);
+    addHostChip('Wi-Fi:', n.wifi_host);
+  } else if (n.host) {
+    addHostChip('', n.host);
   }
   if (h.os_env) chips.appendChild(_usbhPill('neutral', String(h.os_env)));
   body.appendChild(chips);
@@ -10790,11 +11986,11 @@ function renderPhonePage() {
     why.appendChild(_usbhEl('strong', '', "Can't reach this phone. "));
     why.appendChild(document.createTextNode(friendlyNodeError(n.error)));
     body.appendChild(why);
-    const fix = 'pc sync --node-id ' + n.id;
+    const fix = _isUsbNode(n) ? ('pc usb-hub verify && pc sync --node-id ' + n.id) : ('pc sync --node-id ' + n.id);
     const p = _usbhEl('p', 'hint', 'To start its worker again, run on the Master: ');
     const c = _usbhEl('code', 'mono', fix);
-    c.style.cursor = 'pointer'; c.title = 'Click to copy';
-    c.onclick = () => copyText(fix, 'Copied: ' + fix);
+    c.title = 'Click or press Enter to copy';
+    _makeCopyable(c, fix, 'Copied: ' + fix);
     p.appendChild(c);
     body.appendChild(p);
   } else {
@@ -10825,7 +12021,7 @@ function renderPhonePage() {
   if (hasHistory) {
     const span = hist.length > 1 ? Math.round(((hist[hist.length - 1].ts || 0) - (hist[0].ts || 0)) / 60) : 0;
     body.appendChild(_usbhEl('h3', '', 'History' + (span > 0 ? ' (last ' + span + ' min)' : '')));
-    body.appendChild(_phoneChart('CPU', hist.map(p => p.online ? p.cpu_pct : null), cssVar('--c-cpu', '#5ec8ff'), 100, '%'));
+    body.appendChild(_phoneChart('CPU', hist.map(p => p.online ? p.cpu_pct : null), cssVar('--c-cpu-lo', '#50e08f'), 100, '%'));
     body.appendChild(_phoneChart('Temperature', hist.map(p => p.temp_c), cssVar('--c-temp', '#ff9b54'), Math.max(55, ...hist.map(p => Number(p.temp_c) || 0)), '°C'));
     if (!n.no_battery && hist.some(p => p.battery_pct != null)) body.appendChild(_phoneChart('Battery', hist.map(p => p.battery_pct), cssVar('--ok', '#50e08f'), 100, '%'));
   }
@@ -10838,6 +12034,7 @@ function renderPhonePage() {
   } else if (_phoneAppsError) {
     body.appendChild(_usbhEl('p', 'hint', 'Could not load apps for this phone.'));
     const retry = _usbhEl('button', 'small', 'Retry');
+    retry.dataset.phoneFocus = 'apps-retry';
     retry.onclick = loadPhoneApps;
     body.appendChild(retry);
   } else if (!_phoneApps || !_phoneApps.length) {
@@ -10850,6 +12047,7 @@ function renderPhonePage() {
       left.appendChild(_usbhEl('strong', '', String(sv.name)));
       left.appendChild(document.createTextNode(' '));
       const st = String(sv.status || 'stopped');
+      const isRun = st === 'running' || st === 'starting' || st === 'restarting';
       left.appendChild(_usbhPill(st === 'running' ? 'ok' : (st === 'failed' ? 'bad' : 'neutral'), st.replace(/_/g, ' ')));
       const backupPill = _phoneBackupPill(_phoneRecoveryFor(sv.name));
       if (backupPill) { left.appendChild(document.createTextNode(' ')); left.appendChild(backupPill); }
@@ -10857,10 +12055,15 @@ function renderPhonePage() {
       const acts = _usbhEl('div', 'row');
       acts.style.cssText = 'margin:0; gap:6px;';
       const logs = _usbhEl('button', 'small', 'Logs');
+      logs.dataset.phoneFocus = 'app-logs:' + sv.name;
       logs.onclick = () => { closePhonePage(); viewAppLogs(sv.name, sv.node_id); };
       const rs = _usbhEl('button', 'small', 'Restart');
+      rs.dataset.phoneFocus = 'app-rs:' + sv.name;
       rs.onclick = () => serviceActionUi(sv.name, sv.node_id, 'restart');
-      acts.appendChild(logs); acts.appendChild(rs);
+      const tog = _usbhEl('button', 'small', isRun ? 'Stop' : 'Start');
+      tog.dataset.phoneFocus = 'app-tog:' + sv.name;
+      tog.onclick = () => serviceActionUi(sv.name, sv.node_id, isRun ? 'stop' : 'start');
+      acts.appendChild(logs); acts.appendChild(rs); acts.appendChild(tog);
       row.appendChild(acts);
       body.appendChild(row);
     });
@@ -10875,6 +12078,7 @@ function renderPhonePage() {
       body.appendChild(_usbhEl('h3', '', 'If this phone fails'));
       body.appendChild(_usbhEl('p', 'hint', 'Could not load backup and connection details.'));
       const again = _usbhEl('button', 'small', 'Retry');
+      again.dataset.phoneFocus = 'details-retry';
       again.onclick = loadPhoneApps;
       body.appendChild(again);
     }
@@ -10882,17 +12086,41 @@ function renderPhonePage() {
 
   const actions = _usbhEl('div', 'row');
   actions.style.cssText = 'gap:6px; flex-wrap:wrap; margin:14px 0 0 0;';
-  const btn = (label, cls, fn, tip) => { const b = _usbhEl('button', 'small' + (cls ? ' ' + cls : ''), label); if (tip) b.title = tip; b.onclick = fn; actions.appendChild(b); };
-  btn('Terminal', 'primary', () => { closePhonePage(); openNodeTerminal(n.id); }, 'Run commands on this phone');
+  const btn = (label, cls, fn, tip, focusId) => {
+    const b = _usbhEl('button', 'small' + (cls ? ' ' + cls : ''), label);
+    if (tip) b.title = tip;
+    if (focusId) b.dataset.phoneFocus = focusId;
+    b.onclick = fn;
+    actions.appendChild(b);
+  };
+  btn('Terminal', 'primary', () => { closePhonePage(); openNodeTerminal(n.id); }, 'Run commands on this phone', 'act-term');
+  btn('Refresh phone', '', () => { loadPhoneApps(); refreshLive({ fresh: true }); }, 'Reload telemetry, apps, and backup details for this phone', 'act-refresh');
   if (n.role !== 'master') {
-    if (n.cordoned) btn('Allow new work', '', () => toggleNodeCordon(n.id, false), 'Jobs and apps may be placed here again');
-    else btn('Pause new work', '', () => toggleNodeCordon(n.id, true), 'Nothing new is placed here; running apps keep running');
-    btn('Move apps away', '', () => drainNodeApps(n.id), 'Pause new work and move its apps to other phones (e.g. before a repair)');
+    if (n.quarantined) btn('Unblock', 'primary', () => toggleQuarantine(n.id, false), 'Lift quarantine so this phone can rejoin the cluster', 'act-unblock');
+    if (n.cordoned) btn('Allow new work', '', () => toggleNodeCordon(n.id, false), 'Jobs and apps may be placed here again', 'act-cordon');
+    else btn('Pause new work', '', () => toggleNodeCordon(n.id, true), 'Nothing new is placed here; running apps keep running', 'act-cordon');
+    btn('Move apps away', '', () => drainNodeApps(n.id), 'Pause new work and move its apps to other phones (e.g. before a repair)', 'act-drain');
   }
-  btn('Sync settings', '', () => pushSingleNodePolicy(n.id), 'Push the current cluster settings to this phone');
-  btn('Copy SSH', '', () => copyNodeSsh(n.id));
-  btn('Tier / pool', 'ghost', () => { closePhonePage(); openNodeTierEditor(n.id); });
+  btn('TLS', '', () => {
+    closePhonePage();
+    selectTab('overview', { fromUser: true });
+    openNodeTlsEditor(n.id);
+    smoothScrollIntoView(document.getElementById('node-tls-editor'), 'start');
+  }, 'Pinned TLS certificate & plain-HTTP fallback', 'act-tls');
+  btn('Sync settings', '', () => pushSingleNodePolicy(n.id), 'Push the current cluster settings to this phone', 'act-sync');
+  btn('Copy SSH', '', () => copyNodeSsh(n.id), 'Copy SSH command for this phone', 'act-ssh');
+  btn('Tier / pool', 'ghost', () => {
+    closePhonePage();
+    selectTab('overview', { fromUser: true });
+    openNodeTierEditor(n.id);
+    smoothScrollIntoView(document.getElementById('node-tier-editor'), 'start');
+  }, 'Edit tier, pool, concurrency, or dual-plane hosts', 'act-tier');
   body.appendChild(actions);
+
+  if (focusedKey) {
+    const restore = Array.from(body.querySelectorAll('[data-phone-focus]')).find(el => el.dataset.phoneFocus === focusedKey);
+    if (restore) restore.focus({ preventScroll: true });
+  }
 }
 
 function _phoneRecoveryFor(app) {
@@ -11017,7 +12245,10 @@ function _phoneConnectionSection(d) {
       else if (e.tone === 'warn') label.style.color = 'var(--warn)';
       else if (e.tone === 'ok') label.style.color = 'var(--ok)';
       li.appendChild(label);
-      if (e.detail) li.title = String(e.detail);
+      if (e.detail) {
+        li.title = String(e.detail);
+        li.appendChild(_usbhEl('span', 'hint', ' — ' + String(e.detail)));
+      }
       list.appendChild(li);
     });
     wrap.appendChild(list);
@@ -11032,6 +12263,13 @@ function openNotifyCard() {
 document.addEventListener('click', (e) => {
   const c = e.target && e.target.closest ? e.target.closest('code.add-cmd') : null;
   if (c) copyText(c.textContent || '', 'Copied: ' + (c.textContent || ''));
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const c = e.target && e.target.closest ? e.target.closest('code.add-cmd') : null;
+  if (!c) return;
+  e.preventDefault();
+  copyText(c.textContent || '', 'Copied: ' + (c.textContent || ''));
 });
 
 // ---- Notify my phone (ntfy) ----
@@ -11160,8 +12398,8 @@ function renderAppInstallCard() {
     } else {
       const l = line('The easy way to HTTPS is Tailscale: on the Master run ');
       const c = _usbhEl('code', 'mono', 'pc remote setup tailscale');
-      c.style.cursor = 'pointer'; c.title = 'Click to copy';
-      c.onclick = () => copyText('pc remote setup tailscale', 'Command copied');
+      c.title = 'Click or press Enter to copy';
+      _makeCopyable(c, 'pc remote setup tailscale', 'Command copied');
       l.appendChild(c);
       l.appendChild(document.createTextNode(', then open the https://….ts.net address it prints on your phone and install from there.'));
     }
@@ -11221,14 +12459,28 @@ function setAppBadgeCount(n) {
 
 function refreshAll() {
   refreshLive({ fresh: true });
+  if (document.getElementById('panel-overview')?.classList.contains('active') && getToken()) {
+    loadAttentionPanel(true);
+    loadSetupChecklist(true);
+  }
   if (document.getElementById('panel-workloads').classList.contains('active')) loadWorkloads();
-  if (document.getElementById('panel-network').classList.contains('active')) loadNetworkCenter();
-  if (document.getElementById('panel-apps')?.classList.contains('active')) loadDeployedServices();
+  if (document.getElementById('panel-network').classList.contains('active')) {
+    loadNetworkCenter();
+    loadRemotePanel();
+  }
+  if (document.getElementById('panel-apps')?.classList.contains('active')) {
+    loadDeployedServices();
+    loadReliabilityPanel();
+    loadRadiosPanel();
+  }
   if (document.getElementById('panel-deploy')?.classList.contains('active')) loadAppCatalog();
   if (document.getElementById('panel-logs')?.classList.contains('active')) loadLogsTab();
   if (document.getElementById('panel-ingress')?.classList.contains('active')) loadIngressRoutes();
   if (document.getElementById('panel-settings')?.classList.contains('active')) {
     loadLoginStatus();
+    renderAppInstallCard();
+    loadAppInstallHttpsUrl();
+    loadNotifyCard();
     if (getToken()) {
       loadSafetySettings();
       loadThermalControls();
@@ -11518,6 +12770,27 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 ),
             )
 
+    @staticmethod
+    def _enrich_catalog_profiles(catalog: Any, profs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach normalized arches/browser_gui/gamepad/stack-RAM metadata from `app_browser.summarize_profile`."""
+        from .app_browser import summarize_profile
+
+        enriched: list[dict[str, Any]] = []
+        for p in profs:
+            if not isinstance(p, dict):
+                enriched.append(p)
+                continue
+            item = dict(p)
+            try:
+                summary = summarize_profile(p, get_profile=catalog.get_profile)
+                for key in ("arches", "requires_amd64", "browser_gui", "gamepad", "total_min_ram_mb", "member_arches"):
+                    if key in summary:
+                        item[key] = summary[key]
+            except Exception:
+                pass
+            enriched.append(item)
+        return enriched
+
     def full_catalog_bytes(self, catalog: Any) -> tuple[bytes, bytes]:
         """`/api/apps/catalog` body (JSON, gzip) for the unfiltered catalog, rebuilt only when a profile file changes."""
         token = catalog.listing_token()
@@ -11525,7 +12798,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             cached = self._catalog_cache
             if cached is not None and cached[0] == token:
                 return cached[1], cached[2]
-        profs = catalog.list_profiles()
+        profs = self._enrich_catalog_profiles(catalog, catalog.list_profiles())
         raw = safe_json_dumps({"profiles": profs, "count": len(profs)}).encode("utf-8")
         gz = gzip.compress(raw, compresslevel=6, mtime=0)
         with self._catalog_cache_lock:
@@ -12628,9 +13901,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     raw, gz = self.server.full_catalog_bytes(catalog)
                     self._send_maybe_gzip(HTTPStatus.OK, "application/json", raw, gz)
                     return
-                profs = catalog.list_profiles(
-                    category=cat_q,
-                    search=search_q,
+                profs = self.server._enrich_catalog_profiles(
+                    catalog,
+                    catalog.list_profiles(
+                        category=cat_q,
+                        search=search_q,
+                    ),
                 )
                 self._send_json(HTTPStatus.OK, {"profiles": profs, "count": len(profs)})
             elif path == "/api/apps/info":
@@ -12966,6 +14242,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/action",
             "/api/apps/credentials",
             "/api/apps/import",
+            "/api/apps/import-compose",
             "/api/apps/profile/delete",
             "/api/ingress/expose",
             "/api/ingress/unexpose",
@@ -13023,7 +14300,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._require_auth():
             return
-        body_cap = (MAX_PROFILE_BYTES + 4096) if path == "/api/apps/import" else MAX_DASHBOARD_BODY
+        body_cap = (
+            (MAX_PROFILE_BYTES + 4096)
+            if path in {"/api/apps/import", "/api/apps/import-compose"}
+            else MAX_DASHBOARD_BODY
+        )
         body = self._read_json(max_bytes=body_cap)
         if body is None:
             return
@@ -14928,6 +16209,62 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             res = ctrl.apps.catalog.import_profile(raw_profile, overwrite=overwrite, dry_run=dry_run)
             status_code = HTTPStatus.OK if res.get("valid") else HTTPStatus.BAD_REQUEST
             self._send_json(status_code, res)
+
+        elif path == "/api/apps/import-compose":
+            from .compose_import import ComposeError, convert_compose_service, parse_compose
+
+            raw_compose = body.get("compose")
+            if not isinstance(raw_compose, str) or not raw_compose.strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing non-empty 'compose' YAML/JSON string"})
+                return
+            if len(raw_compose.encode("utf-8")) > MAX_PROFILE_BYTES:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"ok": False, "error": f"Compose file exceeds maximum allowed size ({MAX_PROFILE_BYTES} bytes)"},
+                )
+                return
+            raw_service = body.get("service")
+            raw_name = body.get("name")
+            raw_cat = body.get("category")
+            raw_desc = body.get("description")
+            if any(v is not None and not isinstance(v, str) for v in (raw_service, raw_name, raw_cat, raw_desc)):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "service, name, category, and description must be strings"})
+                return
+            try:
+                compose_data = parse_compose(raw_compose)
+            except ComposeError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            service_names = sorted(str(k) for k in (compose_data.get("services") or {}).keys())
+            try:
+                res = convert_compose_service(
+                    compose_data,
+                    service=(raw_service or "").strip() or None,
+                    name=(raw_name or "").strip() or None,
+                    category=(raw_cat or "").strip() or "homelab",
+                    apps_dir=ctrl.apps.catalog.apps_dir,
+                    description=(raw_desc or "").strip(),
+                )
+            except (ComposeError, ValueError) as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": str(exc), "services": service_names},
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "name": res["name"],
+                    "service": res["service"],
+                    "services": service_names,
+                    "profile": res["profile"],
+                    "secrets": res["secrets"],
+                    "pinned": res["pinned"],
+                    "warnings": res["warnings"],
+                    "notes": res["notes"],
+                },
+            )
 
         elif path == "/api/apps/profile/delete":
             raw_name = body.get("name")

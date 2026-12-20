@@ -521,6 +521,77 @@ class DashboardControls(unittest.TestCase):
             expected = f"{disk}/{total} saved to disk" if total else "No workers targeted"
             expect(self.page.locator("#toast-msg")).to_contain_text(expected)
 
+    def test_cluster_logs_render_message_and_lock_scrubs_secrets(self):
+        self.get_json["/api/logs/recent"] = {
+            "entries": [
+                {"ts": 1700000000, "node_id": "phone-a", "app": "web", "level": "warn", "message": "disk 85%"},
+            ],
+        }
+        self.page.locator("#tab-logs").click()
+        self.page.locator("#btn-logs-recent").click()
+        logs_box = self.page.locator("#ops-live-logs-box")
+        expect(logs_box).to_contain_text("disk 85%")
+        expect(logs_box).to_contain_text("[WARN]")
+        self.page.evaluate("""() => {
+            const rem = document.getElementById('remote-new-device');
+            rem.style.display = 'block';
+            rem.textContent = 'wg-private-key-fixture';
+            const ntfy = document.getElementById('notify-body');
+            ntfy.textContent = 'ntfy-secret-topic-fixture';
+        }""")
+        self.page.evaluate("clearToken(true)")
+        expect(logs_box).not_to_contain_text("disk 85%")
+        expect(self.page.locator("#remote-new-device")).to_be_empty()
+        expect(self.page.locator("#notify-body")).not_to_contain_text("ntfy-secret-topic-fixture")
+
+    def test_search_empty_arrow_down_and_escape_closes_modal(self):
+        self.page.evaluate("openSearch()")
+        modal = self.page.locator("#search-modal")
+        search_input = self.page.locator("#search-input")
+        expect(modal).to_be_visible()
+        search_input.fill("zzz-no-such-match-xyz")
+        expect(self.page.locator("#search-results")).to_contain_text("Nothing matches")
+        search_input.press("ArrowDown")
+        self.assertIsNone(search_input.get_attribute("aria-activedescendant"))
+        search_input.press("Escape")
+        expect(modal).to_be_hidden()
+        expect(search_input).to_have_attribute("aria-expanded", "false")
+
+    def test_deployed_apps_selkies_and_tcp_port_links(self):
+        self.get_json["/api/apps/deployed"] = {
+            "services": [
+                {
+                    "name": "pcsx2",
+                    "node_id": "phone-a",
+                    "status": "running",
+                    "adapter": "tier3_docker",
+                    "uptime_sec": 120,
+                    "restarts": 0,
+                    "ports": [
+                        {"proto": "tcp", "internal": 3000, "expose": 3000},
+                        {"proto": "tcp", "internal": 3001, "expose": 3001},
+                    ],
+                },
+                {
+                    "name": "postgres",
+                    "node_id": "phone-a",
+                    "status": "running",
+                    "adapter": "tier3_docker",
+                    "uptime_sec": 120,
+                    "restarts": 0,
+                    "ports": [
+                        {"proto": "tcp", "internal": 5432, "expose": 5432},
+                    ],
+                },
+            ],
+        }
+        self.page.locator("#tab-apps").click()
+        table = self.page.locator("#apps-deployed-table")
+        expect(table.locator("a.open-link[href='http://dashboard.test:3000/']")).to_have_count(1)
+        expect(table.locator("a.open-link[href='https://dashboard.test:3001/']")).to_have_count(1)
+        expect(table.locator("a[href*=':5432']")).to_have_count(0)
+        expect(table.locator("button.copy-chip", has_text="TCP:5432")).to_have_count(1)
+
 
 if __name__ == "__main__":
     unittest.main()

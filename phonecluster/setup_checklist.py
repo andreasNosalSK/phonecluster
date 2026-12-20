@@ -74,7 +74,7 @@ def build(controller: Any, *, login_required: bool,
         _step("phone", "Add a phone", bool(phones),
               f"{len(phones)} phone{'s' if len(phones) != 1 else ''} in the cluster." if phones else
               "Plug a phone into the Master with USB debugging on, or pair one over Wi-Fi.",
-              command="pc adb setup", tab="setup"),
+              command="pc add", tab="setup"),
         _battery_step(cfg),
         _step("app", "Deploy an app", bool(deployed),
               f"{len(deployed)} app{'s' if len(deployed) != 1 else ''} running." if deployed else
