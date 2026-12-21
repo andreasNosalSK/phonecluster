@@ -1,0 +1,36 @@
+{
+  "name": "music-house-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "navidrome",
+    "lyrion",
+    "audiobookshelf",
+    "music",
+    "multiroom",
+    "audio",
+    "stack"
+  ],
+  "hardware_notes": "Music everywhere: Navidrome streams your library to phones and Subsonic apps (4533), Lyrion plays it in sync on Squeezebox-style speakers and old phones (8962), and Audiobookshelf keeps audiobooks and podcasts (13378).",
+  "description": "Music House Stack: Navidrome + Lyrion Music Server + Audiobookshelf",
+  "services": [
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lyrion-music-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

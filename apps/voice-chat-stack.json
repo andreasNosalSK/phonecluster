@@ -1,0 +1,40 @@
+{
+  "name": "voice-chat-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "llm",
+    "open-webui",
+    "kokoro",
+    "tts",
+    "voice",
+    "stack"
+  ],
+  "hardware_notes": "Local AI chat that talks back: llama-server runs the model (8081), Open WebUI is the chat (3008) and reads answers aloud with Kokoro TTS (8880). About 3.5 GB RAM in total; spread it over two phones if needed.",
+  "description": "Voice Chat Stack: llama-server + Open WebUI + Kokoro TTS",
+  "services": [
+    {
+      "app": "llama-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "open-webui",
+      "env": {
+        "AUDIO_TTS_ENGINE": "openai",
+        "AUDIO_TTS_OPENAI_API_BASE_URL": "http://kokoro-tts.cluster:8880/v1",
+        "AUDIO_TTS_MODEL": "kokoro",
+        "AUDIO_TTS_VOICE": "af_heart"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kokoro-tts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

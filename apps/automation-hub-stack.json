@@ -1,0 +1,42 @@
+{
+  "name": "automation-hub-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "n8n",
+    "mqtt",
+    "ntfy",
+    "changedetection",
+    "automation",
+    "alerts",
+    "stack"
+  ],
+  "hardware_notes": "Automate the house and the web: n8n workflows (5678) with an MQTT broker (1883), ntfy pushing alerts to your phone (8094) and changedetection watching websites for you (5005).",
+  "description": "Automation Hub Stack: n8n + Mosquitto + ntfy + changedetection",
+  "services": [
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

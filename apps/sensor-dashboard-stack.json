@@ -1,0 +1,42 @@
+{
+  "name": "sensor-dashboard-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mqtt",
+    "node-red",
+    "influxdb",
+    "grafana",
+    "sensors",
+    "iot",
+    "stack"
+  ],
+  "hardware_notes": "Sensors to dashboards: devices publish to Mosquitto (1883), Node-RED moves the readings into InfluxDB (1880, 8075) and Grafana graphs them (3002).",
+  "description": "Sensor Dashboard Stack: Mosquitto + Node-RED + InfluxDB + Grafana",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "name": "status-page-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "gatus",
+    "healthchecks",
+    "ntfy",
+    "status-page",
+    "cron",
+    "alerts",
+    "stack"
+  ],
+  "hardware_notes": "Know what is down before anyone asks: Gatus shows a status page for your services (8115), Healthchecks watches cron jobs and backups (8943) and ntfy sends the alerts to your phone (8094).",
+  "description": "Status Page Stack: Gatus + Healthchecks + ntfy",
+  "services": [
+    {
+      "app": "gatus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

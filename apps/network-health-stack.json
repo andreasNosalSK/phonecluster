@@ -1,0 +1,42 @@
+{
+  "name": "network-health-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "adguard",
+    "unbound",
+    "dns",
+    "smokeping",
+    "speedtest",
+    "network",
+    "stack"
+  ],
+  "hardware_notes": "A healthy home network: AdGuard Home blocks ads for every device (DNS 5354, web 3053) with Unbound as its private resolver (5335; set it as AdGuard's upstream), plus latency graphs (8950) and speed history (8972).",
+  "description": "Network Health Stack: AdGuard Home + Unbound + SmokePing + Speedtest Tracker",
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "unbound-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "smokeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "speedtest-tracker",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "name": "git-ci-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "forgejo",
+    "git",
+    "registry",
+    "devops",
+    "ci",
+    "uniza-fri",
+    "stack"
+  ],
+  "hardware_notes": "Your own GitHub: Forgejo for Git, issues and pull requests (3000), a private image registry (5013) and its web UI (8951). Add forgejo-runner for CI once Forgejo gives you a runner token.",
+  "description": "Git & Registry Stack: Forgejo + private image registry + Registry UI",
+  "services": [
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docker-registry",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "registry-ui",
+      "env": {
+        "NGINX_PROXY_PASS_URL": "http://docker-registry.cluster:5013"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

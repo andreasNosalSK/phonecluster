@@ -1,0 +1,73 @@
+{
+  "name": "cloudbeaver",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "cloudbeaver",
+    "dbeaver",
+    "sql",
+    "database",
+    "web-ui",
+    "uniza-fri"
+  ],
+  "hardware_notes": "DBeaver in the browser (8978): query and edit PostgreSQL, MariaDB, SQLite and more, with saved connections and an ER view. The admin is created on first start: pc apps credentials cloudbeaver. Needs ~600 MB RAM.",
+  "description": "CloudBeaver Web SQL Client & Database Manager (8978/tcp, generated admin login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "cloudbeaver",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8978,
+      "expose": 8978,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8978,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "CB_SERVER_NAME": "PhoneCluster",
+    "CB_ADMIN_NAME": "phonecluster",
+    "CB_ADMIN_PASSWORD": "{{secret:cloudbeaver}}",
+    "JAVA_OPTS": "-Xmx512m -Duser.home=/opt/cloudbeaver/workspace -Dosgi.configuration.area=/opt/cloudbeaver/workspace/.configuration"
+  },
+  "require_cluster_login": false,
+  "adapters": {
+    "tier3_docker": {
+      "image": "dbeaver/cloudbeaver:26.3.1",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "workspace",
+          "container": "/opt/cloudbeaver/workspace"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

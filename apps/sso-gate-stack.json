@@ -1,0 +1,36 @@
+{
+  "name": "sso-gate-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "lldap",
+    "pocket-id",
+    "tinyauth",
+    "sso",
+    "passkeys",
+    "identity",
+    "stack"
+  ],
+  "hardware_notes": "Sign-in for the cluster: LLDAP keeps users and groups (LDAP 3890, web 17170), Pocket ID signs them in with passkeys (1411) and Tinyauth puts a login in front of apps that have none (3012).",
+  "description": "Single Sign-On Stack: LLDAP + Pocket ID + Tinyauth",
+  "services": [
+    {
+      "app": "lldap",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pocket-id",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tinyauth",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

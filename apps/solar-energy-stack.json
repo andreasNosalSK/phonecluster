@@ -1,0 +1,36 @@
+{
+  "name": "solar-energy-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "evcc",
+    "solar",
+    "ev-charging",
+    "influxdb",
+    "grafana",
+    "energy",
+    "stack"
+  ],
+  "hardware_notes": "Solar and EV charging with history: evcc controls the charger (8963), InfluxDB keeps the readings (8075) and Grafana graphs them (3002). Turn on InfluxDB in evcc's settings.",
+  "description": "Solar Energy Stack: evcc + InfluxDB + Grafana",
+  "services": [
+    {
+      "app": "evcc",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

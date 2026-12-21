@@ -1,0 +1,81 @@
+{
+  "name": "memgraph",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "memgraph",
+    "graph",
+    "cypher",
+    "bolt",
+    "database",
+    "uniza-fri"
+  ],
+  "hardware_notes": "Graph database that speaks Cypher and the Bolt protocol, like Neo4j (7687). Generated login: pc apps credentials memgraph. Kept in memory with snapshots to disk; capped at 512 MB. Explore it with memgraph-lab.",
+  "description": "Memgraph Graph Database (Cypher over Bolt 7687/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "memgraph",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 7687,
+      "expose": 7687,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 7687,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "MEMGRAPH_USER": "phonecluster",
+    "MEMGRAPH_PASSWORD": "{{secret:memgraph}}",
+    "HOME": "/var/lib/memgraph"
+  },
+  "require_cluster_login": false,
+  "adapters": {
+    "tier3_docker": {
+      "image": "memgraph/memgraph:3.15.0",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/memgraph"
+        },
+        {
+          "subpath": "logs",
+          "container": "/var/log/memgraph"
+        }
+      ],
+      "command": [
+        "--memory-limit=512",
+        "--also-log-to-stderr=true",
+        "--log-level=WARNING"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

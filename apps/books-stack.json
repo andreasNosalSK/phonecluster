@@ -1,0 +1,30 @@
+{
+  "name": "books-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "calibre",
+    "kavita",
+    "ebooks",
+    "library",
+    "reading",
+    "manga",
+    "stack"
+  ],
+  "hardware_notes": "A home library: Calibre manages and converts your ebooks (3078) and Kavita lets everyone read books, comics and manga on any device (5000). Copy finished books into Kavita's library folder.",
+  "description": "Books Stack: Calibre library manager + Kavita reader",
+  "services": [
+    {
+      "app": "calibre",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kavita",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

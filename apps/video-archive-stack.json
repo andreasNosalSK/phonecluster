@@ -1,0 +1,36 @@
+{
+  "name": "video-archive-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "pinchflat",
+    "metube",
+    "jellyfin",
+    "youtube",
+    "archive",
+    "video",
+    "stack"
+  ],
+  "hardware_notes": "Keep the videos you care about: Pinchflat archives whole YouTube channels (8945), MeTube grabs single videos (8074) and Jellyfin plays them on every screen (8097). Copy finished videos into Jellyfin's media folder.",
+  "description": "Video Archive Stack: Pinchflat + MeTube + Jellyfin",
+  "services": [
+    {
+      "app": "pinchflat",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "metube",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

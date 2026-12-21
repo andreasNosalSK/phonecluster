@@ -1,0 +1,42 @@
+{
+  "name": "dev-toolbox-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "it-tools",
+    "cyberchef",
+    "omni-tools",
+    "kroki",
+    "developer",
+    "offline",
+    "stack"
+  ],
+  "hardware_notes": "Developer toolboxes that work offline: IT-Tools for everyday conversions (8083), CyberChef for encodings and data tricks (8090), Omni-Tools for files (8118) and Kroki for diagrams as code (8116).",
+  "description": "Developer Toolbox Stack: IT-Tools + CyberChef + Omni-Tools + Kroki",
+  "services": [
+    {
+      "app": "it-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "cyberchef-offline",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "omni-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kroki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

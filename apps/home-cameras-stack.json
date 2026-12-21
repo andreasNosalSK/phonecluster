@@ -1,0 +1,36 @@
+{
+  "name": "home-cameras-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mediamtx",
+    "cameras",
+    "rtsp",
+    "webrtc",
+    "homeassistant",
+    "alerts",
+    "stack"
+  ],
+  "hardware_notes": "Cameras at home: MediaMTX collects RTSP cameras and serves them to browsers (8555 RTSP, 8887 WebRTC), Home Assistant puts them on dashboards and automations (8123) and ntfy pushes the alerts (8094).",
+  "description": "Home Cameras Stack: MediaMTX + Home Assistant + ntfy",
+  "services": [
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

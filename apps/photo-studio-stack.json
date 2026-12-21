@@ -1,0 +1,36 @@
+{
+  "name": "photo-studio-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "photoprism",
+    "darktable",
+    "mazanoke",
+    "photos",
+    "raw",
+    "library",
+    "stack"
+  ],
+  "hardware_notes": "Photos at home: PhotoPrism organizes and searches your library (2342), darktable develops RAW files (3064) and Mazanoke shrinks photos for sharing (8973). Plan about 3 GB of RAM.",
+  "description": "Photo Studio Stack: PhotoPrism + darktable + Mazanoke",
+  "services": [
+    {
+      "app": "photoprism",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "darktable",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

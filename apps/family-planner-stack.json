@@ -1,0 +1,36 @@
+{
+  "name": "family-planner-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "kitchenowl",
+    "radicale",
+    "vikunja",
+    "family",
+    "calendar",
+    "tasks",
+    "stack"
+  ],
+  "hardware_notes": "Plan the household together: KitchenOwl for groceries and meals with phone apps (8952), Radicale for shared calendars and contacts (5232) and Vikunja for family tasks and projects (3456).",
+  "description": "Family Planner Stack: KitchenOwl + Radicale + Vikunja",
+  "services": [
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

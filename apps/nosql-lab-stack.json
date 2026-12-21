@@ -1,0 +1,42 @@
+{
+  "name": "nosql-lab-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "mongodb",
+    "arangodb",
+    "memgraph",
+    "nosql",
+    "graph",
+    "uniza-fri",
+    "stack"
+  ],
+  "hardware_notes": "NoSQL for classes and projects: MongoDB documents with its web admin (27018, 8955), ArangoDB for documents and graphs with its own web UI (8529) and Memgraph for Cypher graphs (7687).",
+  "description": "NoSQL Lab Stack: MongoDB + Mongo Express + ArangoDB + Memgraph",
+  "services": [
+    {
+      "app": "mongodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mongo-express",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "arangodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memgraph",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

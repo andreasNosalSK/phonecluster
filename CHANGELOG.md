@@ -6,6 +6,41 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **8 more templates and 2 apps**, each app with a container check:
+  - **Templates:**
+    - `sso-gate-stack`: LLDAP + Pocket ID + Tinyauth.
+    - `dev-toolbox-stack`: IT-Tools + CyberChef + Omni-Tools + Kroki.
+    - `study-desk-stack`: Kiwix + Trilium + LibreTranslate + LanguageTool, for studying offline.
+    - `video-archive-stack`: Pinchflat + MeTube + Jellyfin.
+    - `sensor-dashboard-stack`: Mosquitto + Node-RED + InfluxDB + Grafana.
+    - `status-page-stack`: Gatus + Healthchecks + ntfy.
+    - `home-cameras-stack`: MediaMTX + Home Assistant + ntfy.
+    - `nosql-lab-stack`: MongoDB + Mongo Express + ArangoDB + Memgraph.
+  - **`jotty`:** notes and checklists kept as plain Markdown files, shareable with other users (`:8974`). The first visit creates the admin, so it stays behind the cluster login.
+  - **`arangodb`:** a multi-model database for documents, graphs and key-value data, with AQL and a web UI (`:8529`, generated root login, tuned for 1 GB and 2 cores). It runs as the worker user: the image's own init step needs root, so it is skipped, and arangod sets root's password at every start instead.
+- **10 more templates and 3 browser apps:**
+  - **Templates:**
+    - `network-health-stack`: AdGuard Home + Unbound + SmokePing + Speedtest Tracker.
+    - `git-ci-stack`: Forgejo + image registry + Registry UI, with the UI pointed at the registry.
+    - `automation-hub-stack`: n8n + Mosquitto + ntfy + changedetection.
+    - `music-house-stack`: Navidrome + Lyrion + Audiobookshelf.
+    - `books-stack`: Calibre + Kavita.
+    - `photo-studio-stack`: PhotoPrism + darktable + Mazanoke.
+    - `home-start-stack`: Homepage + Uptime Kuma + ntfy.
+    - `family-planner-stack`: KitchenOwl + Radicale + Vikunja.
+    - `solar-energy-stack`: evcc + InfluxDB + Grafana.
+    - `creative-studio-stack`: Krita + Audacity + Kdenlive, for PC workers.
+  - **Browser apps** (linuxserver.io, the same hardening and generated login as the other browser apps), each with a container check: `calibre` (ebook library and converter, arm64/amd64), plus `krita` (painting) and `audacity` (audio editing), which are PC-only.
+  - **A catalog-wide test:** every port a template's notes mention must belong to one of its apps.
+- **7 more apps and 3 templates**, each with a container check:
+  - **`hollama`:** a light chat app for local models (Ollama, llama-server or any OpenAI-style API); chats stay in your browser (`:8970`).
+  - **`kokoro-tts`:** natural text-to-speech with an OpenAI-style API, so Open WebUI and other apps can read answers aloud (`:8880`). The model is in the image, so nothing downloads at start.
+  - **`memgraph`:** a graph database that speaks Cypher over Bolt, like Neo4j (`:7687`, generated login).
+  - **`memgraph-lab`:** a web IDE to query and see the graph, already pointed at `memgraph` (`:8971`).
+  - **`cloudbeaver`:** DBeaver in the browser for PostgreSQL, MariaDB, SQLite and more (`:8978`, generated admin).
+  - **`speedtest-tracker`:** an internet speed test every 6 hours, with history, charts and alerts (`:8972`, generated admin).
+  - **`mazanoke`:** shrinks and converts photos in your browser; images never leave your device (`:8973`, generated login).
+  - **Templates:** `voice-chat-stack` (llama-server + Open WebUI reading answers aloud with Kokoro), `graph-lab-stack` (Memgraph + Lab) and `sql-lab-stack` (PostgreSQL + MariaDB + CloudBeaver).
 - **7 more apps and 3 templates**, each with a container check:
   - **`mongo-express`:** a web admin for the `mongodb` app, signed in with its generated root login (`:8955`).
   - **`otterwiki`:** a Markdown wiki with Git history; nothing is readable until the admin approves an account (`:8960`).

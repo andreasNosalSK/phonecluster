@@ -1,0 +1,82 @@
+{
+  "name": "speedtest-tracker",
+  "type": "app",
+  "mode": "service",
+  "category": "network",
+  "tags": [
+    "speedtest",
+    "internet",
+    "bandwidth",
+    "isp",
+    "network",
+    "monitoring"
+  ],
+  "hardware_notes": "Runs an internet speed test every 6 hours and keeps the history with charts and alerts (8972). Generated admin login: pc apps credentials speedtest-tracker (admin@phonecluster.local). Data: docker-data/speedtest-tracker.",
+  "description": "Speedtest Tracker Internet Speed History & Alerts (8972/tcp, generated admin login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "speedtest-tracker",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 8972,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 80,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "APP_KEY": "{{secret:speedtest-tracker-key}}",
+    "DB_CONNECTION": "sqlite",
+    "ADMIN_NAME": "PhoneCluster",
+    "ADMIN_EMAIL": "admin@phonecluster.local",
+    "ADMIN_PASSWORD": "{{secret:speedtest-tracker}}",
+    "SPEEDTEST_SCHEDULE": "0 */6 * * *",
+    "DISPLAY_TIMEZONE": "UTC",
+    "PUBLIC_DASHBOARD": "false"
+  },
+  "require_cluster_login": false,
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/speedtest-tracker:v1.15.3-ls189",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ]
+    }
+  }
+}

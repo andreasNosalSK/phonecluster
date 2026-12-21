@@ -1,0 +1,36 @@
+{
+  "name": "creative-studio-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "krita",
+    "audacity",
+    "kdenlive",
+    "creative",
+    "painting",
+    "video",
+    "stack"
+  ],
+  "hardware_notes": "Creative desktop apps in the browser for PC workers: Krita for painting (3080), Audacity for audio (3082) and Kdenlive for video (3066). Each has its own generated login.",
+  "description": "Creative Studio Stack: Krita + Audacity + Kdenlive (PC workers)",
+  "services": [
+    {
+      "app": "krita",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "audacity",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kdenlive",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+{
+  "name": "hollama",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "hollama",
+    "llm",
+    "chat",
+    "ollama",
+    "openai",
+    "lightweight"
+  ],
+  "hardware_notes": "A light chat app for local models (8970): point it at Ollama, llama-server or any OpenAI-style API from its settings. Chats stay in your browser, so the server keeps no data and needs no login. About 64 MB RAM.",
+  "description": "Hollama Lightweight Chat UI for Ollama and OpenAI-style models (8970/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 48,
+  "max_ram_mb": 192,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "hollama",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4173,
+      "expose": 8970,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4173,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/fmaclen/hollama:0.39.0",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 64,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [],
+      "run_as_worker_user": true
+    }
+  }
+}

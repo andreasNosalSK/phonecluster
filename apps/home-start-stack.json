@@ -1,0 +1,36 @@
+{
+  "name": "home-start-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "homepage",
+    "uptime-kuma",
+    "ntfy",
+    "dashboard",
+    "status",
+    "alerts",
+    "stack"
+  ],
+  "hardware_notes": "A start page for the house: Homepage links your apps (3010), Uptime Kuma checks that they answer (3001) and ntfy pushes an alert to your phone when one stops (8094).",
+  "description": "Home Start Stack: Homepage + Uptime Kuma + ntfy",
+  "services": [
+    {
+      "app": "homepage-portal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -106,7 +106,7 @@ hostname settings. Details: [Security Architecture](docs/SECURITY.md#4-dashboard
 
 ## Apps & Stacks
 
-333 ready-made profiles (273 apps/toolchains and 60 multi-app stacks) in 15 categories deploy as Docker containers (Tier 3), Debian services
+366 ready-made profiles (285 apps/toolchains and 81 multi-app stacks) in 15 categories deploy as Docker containers (Tier 3), Debian services
 (Tier 2) or Termux processes (Tier 1) — including **`unified-printfarm-stack`** (`printfarm-hub`), the recommended all-brand 3D printer controller (Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, Duet) with OrcaSlicer upload and offloaded AI phone failure detection ([Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md)).
 
 | Category | `--category` | What's in it |
@@ -241,7 +241,7 @@ extras: **Tab** focuses one phone in every box, `v` switches the proc box to ser
 | :--- | :---: | :--- |
 | **Tier 1: Termux** *(default)* | No | Parallel Python/Bash, `distcc`, `llama.cpp` RPC, Web Dashboard |
 | **Tier 2: Debian 13 chroot / Android 16 AVF** | Yes (chroot) / No (AVF) | Full `apt`/glibc services (MQTT, AdGuard Home, Home Assistant Core, Tailscale), kernel `vr-25/acc`; optionally container apps with Podman when no Tier 3 phone fits ([how](docs/DEBIAN13_AND_DOCKER.md#step-5-optional-container-apps-with-podman-on-tier-2)) |
-| **Tier 3: Ubuntu Touch / postmarketOS / Linux Docker** | No (UT/Linux) | Snap Docker / Docker Engine containers, Docker Swarm, 258 catalog apps & stacks |
+| **Tier 3: Ubuntu Touch / postmarketOS / Linux Docker** | No (UT/Linux) | Snap Docker / Docker Engine containers, Docker Swarm, 366 catalog apps & stacks |
 
 Install Tier 2 Debian 13 directly with `pc onboard usb --mode tier2-debian --verify-reboot`, or migrate a rooted Termux worker anytime with `pc onboard --upgrade-tier2 <node_id> --uninstall-termux`.
 

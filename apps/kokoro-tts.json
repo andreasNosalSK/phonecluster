@@ -1,0 +1,66 @@
+{
+  "name": "kokoro-tts",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "kokoro",
+    "tts",
+    "text-to-speech",
+    "voice",
+    "openai",
+    "open-webui"
+  ],
+  "hardware_notes": "Natural text-to-speech with an OpenAI-style API (8880); Open WebUI and other apps read answers aloud with it. The model and its voices are in the ~3 GB image, so nothing downloads at start. LAN only, no login.",
+  "description": "Kokoro TTS Local Text-to-Speech with an OpenAI-style API (8880/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "kokoro-tts",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8880,
+      "expose": 8880,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8880,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "DOWNLOAD_MODEL": "false",
+    "TEMP_FILE_DIR": "/tmp/kokoro"
+  },
+  "require_cluster_login": false,
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/remsky/kokoro-fastapi-cpu:v0.10.0",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [],
+      "run_as_worker_user": true
+    }
+  }
+}

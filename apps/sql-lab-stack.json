@@ -1,0 +1,35 @@
+{
+  "name": "sql-lab-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "postgres",
+    "mariadb",
+    "cloudbeaver",
+    "sql",
+    "uniza-fri",
+    "stack"
+  ],
+  "hardware_notes": "An SQL lab for classes and projects: PostgreSQL (5432) and MariaDB (3306) with CloudBeaver (8978) to query both from the browser. Add them as connections at postgres-db.cluster and mariadb-db.cluster.",
+  "description": "SQL Lab Stack: PostgreSQL + MariaDB + CloudBeaver web client",
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "cloudbeaver",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

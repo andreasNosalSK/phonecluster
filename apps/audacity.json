@@ -1,0 +1,79 @@
+{
+  "name": "audacity",
+  "type": "app",
+  "mode": "service",
+  "category": "media",
+  "tags": [
+    "audacity",
+    "audio",
+    "editor",
+    "podcast",
+    "recording",
+    "media"
+  ],
+  "hardware_notes": "Browser Audacity behind a generated login (pc apps credentials audacity). amd64 image: PC workers. Cut, clean and mix recordings and podcasts. Files in docker-data/audacity/config.",
+  "description": "Audacity in the browser: audio editing for recordings and podcasts (3082/tcp, PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 768,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "audacity",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3082
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3083
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "Audacity",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:audacity}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/audacity:4.0.2-ls295",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

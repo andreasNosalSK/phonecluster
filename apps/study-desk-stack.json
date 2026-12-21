@@ -1,0 +1,42 @@
+{
+  "name": "study-desk-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "kiwix",
+    "trilium",
+    "libretranslate",
+    "languagetool",
+    "study",
+    "offline",
+    "stack"
+  ],
+  "hardware_notes": "Study without the internet: offline Wikipedia with Kiwix (8087; add a .zim file first), notes in Trilium (8076), translation with LibreTranslate (5012) and grammar checks with LanguageTool (8010).",
+  "description": "Study Desk Stack: Kiwix + Trilium + LibreTranslate + LanguageTool",
+  "services": [
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "libretranslate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

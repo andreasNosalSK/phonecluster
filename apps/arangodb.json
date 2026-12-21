@@ -1,0 +1,77 @@
+{
+  "name": "arangodb",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "arangodb",
+    "nosql",
+    "graph",
+    "document-db",
+    "database",
+    "uniza-fri"
+  ],
+  "hardware_notes": "Multi-model database for documents, graphs and key-value data with AQL and a web UI (8529). Root login: pc apps credentials arangodb (set again at every start). Tuned for 1 GB and 2 cores; raise the ARANGODB_OVERRIDE_* values.",
+  "description": "ArangoDB Multi-Model Database with web UI (8529/tcp, generated root login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "arangodb",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8529,
+      "expose": 8529,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8529,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SKIP_DATABASE_INIT": "1",
+    "ARANGODB_DEFAULT_ROOT_PASSWORD": "{{secret:arangodb}}",
+    "ARANGODB_OVERRIDE_DETECTED_TOTAL_MEMORY": "1G",
+    "ARANGODB_OVERRIDE_DETECTED_NUMBER_OF_CORES": "2"
+  },
+  "require_cluster_login": false,
+  "adapters": {
+    "tier3_docker": {
+      "image": "arangodb/arangodb:3.12.4.3",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/arangodb3"
+        },
+        {
+          "subpath": "apps",
+          "container": "/var/lib/arangodb3-apps"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

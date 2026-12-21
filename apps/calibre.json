@@ -1,0 +1,82 @@
+{
+  "name": "calibre",
+  "type": "app",
+  "mode": "service",
+  "category": "media",
+  "tags": [
+    "calibre",
+    "ebooks",
+    "library",
+    "convert",
+    "epub",
+    "reader"
+  ],
+  "hardware_notes": "Calibre in the browser (3078) behind a generated login (pc apps credentials calibre): manage, convert and edit ebooks, then hand them to Kavita or a reader. Library in docker-data/calibre/config. PCs convert faster.",
+  "description": "Calibre in the browser: ebook library manager and converter (3078/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "calibre",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3078
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3079
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "TITLE": "Calibre",
+    "CUSTOM_PORT": "3000",
+    "CUSTOM_HTTPS_PORT": "3001",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:calibre}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/calibre:v9.21.0-ls439",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

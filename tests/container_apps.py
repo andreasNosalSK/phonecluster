@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -2350,6 +2351,147 @@ def check_kavita(ctx: Ctx) -> None:
     ctx.expect("its config folder is writable", res.stdout.strip() == "ok", (res.stdout + res.stderr)[-200:])
 
 
+def check_hollama(ctx: Ctx) -> None:
+    base = ctx.base(4173)
+    ctx.expect("app answers", wait_http(base + "/", 120) == 200)
+    code, body, _ = http("GET", base + "/")
+    # The registry also holds unrelated images tagged 1.0.x: make sure this really is Hollama
+    ctx.expect("serves Hollama", code == 200 and "hollama" in body.lower(), f"HTTP {code}")
+
+
+def check_memgraph(ctx: Ctx) -> None:
+    def cypher(user: str, password: str) -> subprocess.CompletedProcess[str]:
+        login = ["--username", user, "--password", password] if user else []
+        # test-only: the throwaway password is in mgconsole's argv inside the container
+        return ctx.exec(["sh", "-c", 'echo "RETURN 40 + 2 AS answer;" | mgconsole --host 127.0.0.1 --port 7687 '
+                         '--no_history --output_format=csv "$@"', "sh", *login], timeout=60)
+
+    user, password = ctx.env["MEMGRAPH_USER"], ctx.env["MEMGRAPH_PASSWORD"]
+    res = poll(lambda: cypher(user, password), lambda r: r.returncode == 0 and "42" in r.stdout, 120, 3)
+    ctx.expect("generated login runs a Cypher query", res.returncode == 0 and "42" in res.stdout, (res.stdout + res.stderr)[-200:])
+    res = cypher(user, "wrong-password")
+    ctx.expect("wrong password is refused", res.returncode != 0 or "42" not in res.stdout, (res.stdout + res.stderr)[-200:])
+    res = cypher("", "")
+    ctx.expect("anonymous access is refused", res.returncode != 0 or "42" not in res.stdout, (res.stdout + res.stderr)[-200:])
+
+
+def check_memgraph_lab(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    ctx.expect("web IDE answers", wait_http(base + "/", 120) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves Memgraph Lab", code == 200 and "memgraph" in body.lower(), f"HTTP {code}")
+
+
+def check_cloudbeaver(ctx: Ctx) -> None:
+    base = ctx.base(8978)
+    gql = base + "/api/gql"
+    query = {"query": "query { serverConfig { configurationMode } }"}
+    code, body = poll(lambda: http("POST", gql, query)[:2], lambda r: r[0] == 200 and "configurationMode" in r[1], 300, 5)
+    ctx.expect("GraphQL API answers", code == 200, f"HTTP {code} {body[:120]}")
+    ctx.expect("the admin was created on first start (setup is done)", '"configurationMode":false' in body.replace(" ", ""),
+               body[:160])
+
+    def login(password: str) -> str:
+        mutation = 'query($c: Object!) { authLogin(provider: "local", credentials: $c) { authStatus } }'  # a query here
+        variables = {"c": {"user": ctx.env["CB_ADMIN_NAME"], "password": hashlib.md5(password.encode()).hexdigest().upper()}}
+        return http("POST", gql, {"query": mutation, "variables": variables})[1]
+
+    # The right password first: CloudBeaver briefly refuses any login right after a failed one (brute-force guard)
+    body = login(ctx.env["CB_ADMIN_PASSWORD"])
+    ctx.expect("generated admin login is accepted", "SUCCESS" in body, body[:200])
+    body = login("wrong-password")
+    ctx.expect("wrong password is refused", "SUCCESS" not in body and "fail" in body.lower(), body[:200])
+
+
+def check_speedtest_tracker(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    ctx.expect("login page answers", wait_http(base + "/admin/login", 300) == 200)
+    code = http("GET", base + "/admin", follow=False)[0]
+    ctx.expect("the dashboard needs a login", code in (301, 302), f"HTTP {code}")
+    php = ("$db = new PDO('sqlite:/config/database.sqlite');"
+           "$hash = $db->query(\"SELECT password FROM users WHERE email = 'admin@phonecluster.local'\")->fetchColumn();"
+           "echo $hash && password_verify(getenv('ADMIN_PASSWORD'), $hash) ? 'generated-ok' : 'generated-bad', ' ',"
+           " $hash && password_verify('password', $hash) ? 'default-ok' : 'default-bad';")
+    res = ctx.exec(["php", "-r", php], timeout=60)
+    ctx.expect("the admin has the generated password", "generated-ok" in res.stdout, (res.stdout + res.stderr)[-200:])
+    ctx.expect("the default password does not work", "default-bad" in res.stdout, (res.stdout + res.stderr)[-200:])
+
+
+def check_mazanoke(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    ctx.expect("page answers", wait_http(base + "/", 60) in (200, 401))
+    _login_checks(ctx, base + "/", (200,), ctx.env["USERNAME"], ctx.env["PASSWORD"])
+
+
+def check_kokoro(ctx: Ctx) -> None:
+    base = ctx.base(8880)
+    code = poll(lambda: http("GET", base + "/health")[0], lambda c: c == 200, 600, 5)
+    ctx.expect("server answers /health", code == 200, f"HTTP {code}")
+    speech = {"model": "kokoro", "input": "Hello from PhoneCluster.", "voice": "af_heart", "response_format": "wav"}
+    code, body, _ = http("POST", base + "/v1/audio/speech", speech, timeout=180)
+    ctx.expect("speaks (returns WAV audio)", code == 200 and body.startswith("RIFF"), f"HTTP {code} {body[:40]!r}")
+
+
+def check_jotty(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    code = poll(lambda: http("GET", base + "/api/health")[0], lambda c: c == 200, 120, 3)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/", follow=False)[0]
+    ctx.expect("notes need a login", code in (302, 303, 307, 308), f"HTTP {code}")
+    # No account yet: the login page sends the first visitor to the setup page that creates the admin
+    code, _, headers = http("GET", base + "/auth/login", follow=False)
+    location = next((v for k, v in headers if k.lower() == "location"), "")
+    ctx.expect("first visit leads to the admin setup", code in (302, 303, 307, 308) and location.endswith("/auth/setup"),
+               f"HTTP {code} -> {location}")
+    code, body, _ = http("GET", base + "/auth/setup")
+    ctx.expect("serves the setup page", code == 200 and "jotty" in body.lower(), f"HTTP {code}")
+    res = ctx.exec(["sh", "-c", "test -d /app/data/users && test -d /app/data/notes && "
+                    "touch /app/data/.w /app/config/.w /app/.next/cache/.w && echo ok"])
+    ctx.expect("created its folders; data, config and cache are writable", res.stdout.strip() == "ok",
+               (res.stdout + res.stderr)[-200:])
+    errors = permission_errors(ctx.logs())  # rendering a page writes data/site.webmanifest
+    ctx.expect("no permission errors after serving pages", not errors, ", ".join(errors))
+
+
+def check_arangodb(ctx: Ctx) -> None:
+    base = ctx.base(8529)
+    root = basic("root", ctx.env["ARANGODB_DEFAULT_ROOT_PASSWORD"])
+
+    def call(method: str, path: str, body: Any = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+        code, text, _ = http(method, base + path, body, headers=root if headers is None else headers)
+        try:
+            return code, json.loads(text)
+        except ValueError:
+            return code, {"raw": text[:120]}
+
+    code, body = poll(lambda: call("GET", "/_api/version"), lambda r: r[0] == 200, 120, 3)
+    ctx.expect("generated root login is accepted", code == 200 and body.get("server") == "arango", f"HTTP {code} {body}")
+    for label, headers in (("anonymous access", {}), ("an empty root password", basic("root", "")),
+                           ("a wrong root password", basic("root", "wrong-password"))):
+        code = call("GET", "/_api/version", headers=headers)[0]
+        ctx.expect(f"{label} is refused", code == 401, f"HTTP {code}")
+    # Writes land in the mounted data folder as the worker user
+    code, body = call("POST", "/_api/collection", {"name": "pc_probe"})
+    ctx.expect("creates a collection", code in (200, 201), f"HTTP {code} {body}")
+    code, body = call("POST", "/_api/document/pc_probe", {"answer": 40})
+    ctx.expect("stores a document", code in (201, 202), f"HTTP {code} {body}")
+    code, body = call("POST", "/_api/cursor", {"query": "FOR d IN pc_probe RETURN d.answer + 2"})
+    ctx.expect("runs an AQL query", code == 201 and body.get("result") == [42], f"HTTP {code} {body}")
+    # Sized for the phone, not the host: arangod reads these instead of /proc
+    want_mem = int(ctx.env["ARANGODB_OVERRIDE_DETECTED_TOTAL_MEMORY"].rstrip("G")) * 10**9
+    code, body = call("GET", "/_admin/statistics")
+    got_mem = (body.get("server") or {}).get("physicalMemory")
+    ctx.expect("uses the profile's memory size", got_mem == want_mem, f"HTTP {code} physicalMemory={got_mem}")
+    cores = ctx.env["ARANGODB_OVERRIDE_DETECTED_NUMBER_OF_CORES"]
+    line = next((ln for ln in ctx.logs().splitlines() if "available cores:" in ln), "no 'available cores' line in the log")
+    ctx.expect("uses the profile's core count", f"available cores: {cores} (overrid" in line, line[-90:])
+    code, _, headers = http("GET", base + "/", follow=False)
+    location = next((v for k, v in headers if k.lower() == "location"), "")
+    ctx.expect("web UI is served", code in (301, 302, 307) and "aardvark" in location
+               and http("GET", base + location if location.startswith("/") else location)[0] == 200,
+               f"HTTP {code} -> {location}")
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -2551,6 +2693,18 @@ SPECS: dict[str, AppSpec] = {
     "romm": AppSpec(check=check_romm, needs="mariadb-db", prepare=prepare_romm, settle=300),
     "bentopdf": AppSpec(check=check_bentopdf),
     "kavita": AppSpec(check=check_kavita, settle=240),
+    "hollama": AppSpec(check=check_hollama),
+    "memgraph": AppSpec(check=check_memgraph),
+    "memgraph-lab": AppSpec(check=check_memgraph_lab),
+    "cloudbeaver": AppSpec(check=check_cloudbeaver, settle=300),
+    "speedtest-tracker": AppSpec(check=check_speedtest_tracker, settle=300),
+    "mazanoke": AppSpec(check=check_mazanoke),
+    "kokoro-tts": AppSpec(check=check_kokoro, settle=600),
+    "calibre": AppSpec(check=selkies_web_check("Calibre"), settle=300),
+    "krita": AppSpec(check=selkies_web_check("Krita"), settle=300),
+    "audacity": AppSpec(check=selkies_web_check("Audacity"), settle=300),
+    "jotty": AppSpec(check=check_jotty),
+    "arangodb": AppSpec(check=check_arangodb),
 }
 
 
