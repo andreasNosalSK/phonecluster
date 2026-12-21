@@ -1,0 +1,45 @@
+{
+  "name": "homelab-essentials-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "certificates",
+    "latency",
+    "monitoring",
+    "backup",
+    "step-ca",
+    "smokeping",
+    "healthchecks",
+    "duplicati",
+    "homelab",
+    "stack"
+  ],
+  "hardware_notes": "Homelab basics on your phones: a certificate authority for local HTTPS (step-ca, 8947), internet latency graphs (SmokePing, 8950), alerts for missed cron jobs and backups (Healthchecks, 8943) and encrypted backups (Duplicati, 8949). About 1.5 GB RAM in total.",
+  "description": "Homelab Essentials Stack: private CA + latency graphs + job monitoring + encrypted backups",
+  "services": [
+    {
+      "app": "step-ca",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "smokeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "duplicati",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "name": "etherpad",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "etherpad",
+    "collaborative",
+    "notes",
+    "documents",
+    "realtime",
+    "family",
+    "homelab"
+  ],
+  "hardware_notes": "Write together in real time (8944): shopping lists, trip plans or homework, everyone typing in the same pad from their own phone. Every pad needs the login from pc apps credentials etherpad; the admin login manages plugins at /admin.",
+  "description": "Etherpad Real-time Collaborative Editor (8944/tcp, logins created on first start)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "etherpad",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9001,
+      "expose": 8944,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9001,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "TITLE": "PhoneCluster Pads",
+    "REQUIRE_AUTHENTICATION": "true",
+    "ADMIN_PASSWORD": "{{secret:etherpad-admin}}",
+    "USER_PASSWORD": "{{secret:etherpad}}",
+    "TRUST_PROXY": "true",
+    "DEFAULT_PAD_TEXT": "Welcome! Write here together."
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "etherpad/etherpad:3.3.30",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "var",
+          "container": "/opt/etherpad-lite/var"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

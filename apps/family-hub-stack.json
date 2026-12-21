@@ -1,0 +1,37 @@
+{
+  "name": "family-hub-stack",
+  "type": "stack",
+  "category": "homelab",
+  "tags": [
+    "family",
+    "wall-display",
+    "notes",
+    "party",
+    "magicmirror",
+    "etherpad",
+    "scribble",
+    "stack"
+  ],
+  "hardware_notes": "Old phones for the whole family: a wall display (MagicMirror², 8942), shared pads for lists and plans (Etherpad, 8944) and a draw-and-guess party game (Scribble.rs, 8941). Light enough for 2 GB phones. Pad logins: pc apps credentials etherpad.",
+  "description": "Family Hub Stack: wall display + shared pads + party drawing game on your old phones",
+  "services": [
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -681,11 +681,17 @@ def check_pin_updates(
     timeout: float = DEFAULT_TIMEOUT,
     max_workers: int = DEFAULT_WORKERS,
     strict: bool = False,
+    kinds: Optional[Iterable[str]] = None,
+    apps: Optional[Iterable[str]] = None,
+    exclude: Iterable[str] = (),
+    tag_cache: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Compare every catalog image pin and installer default with upstream; report only.
 
     ``github_token`` is sent to api.github.com only.  The exit code is 0 unless
-    ``strict`` is set and a pin is outdated or a source failed.
+    ``strict`` is set and a pin is outdated or a source failed.  ``kinds`` ("image",
+    "installer"), ``apps`` and ``exclude`` narrow the pins before anything is fetched.  ``tag_cache``
+    (a dict-like object) answers sources it already holds and keeps every list fetched successfully.
     """
     if apps_dir is None:
         from .apps import default_apps_dir
@@ -695,16 +701,33 @@ def check_pin_updates(
         apps_path = Path(apps_dir).expanduser()
     root = apps_path.parent
     scripts_path = Path(scripts_dir).expanduser() if scripts_dir is not None else root / "scripts" / "apps"
-    pins = discover_image_pins(apps_path, root) + discover_installer_pins(scripts_path, root, apps_path)
+    want_kinds = set(kinds) if kinds is not None else {"image", "installer"}
+    pins = (discover_image_pins(apps_path, root) if "image" in want_kinds else []) + (
+        discover_installer_pins(scripts_path, root, apps_path) if "installer" in want_kinds else [])
+    wanted = {a for a in (apps or []) if a} or None
+    skipped = set(exclude or ())
+    if wanted is not None or skipped:
+        pins = [p for p in pins if (wanted is None or p.app in wanted) and p.app not in skipped]
 
     keys = sorted({pin.source_key for pin in pins if pin.source_kind and not pin.skip_reason and not pin.error})
     client = http if http is not None else HttpClient(timeout=timeout)
     fetched: dict[tuple[str, str, str], Union[list[str], SourceError]] = {}
+    if tag_cache is not None:
+        for key in keys:
+            hit = tag_cache.get("|".join(key))
+            if isinstance(hit, list):
+                fetched[key] = [str(t) for t in hit]
+            elif isinstance(hit, dict) and isinstance(hit.get("error"), str):
+                fetched[key] = SourceError(hit["error"])  # a source that just failed is not asked again
+        keys = [key for key in keys if key not in fetched]
     if keys:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), len(keys)))) as pool:
             futures = {pool.submit(_fetch, client, key, github_token): key for key in keys}
             for future in concurrent.futures.as_completed(futures):
                 fetched[futures[future]] = future.result()
+                if tag_cache is not None:
+                    got = fetched[futures[future]]
+                    tag_cache["|".join(futures[future])] = got if isinstance(got, list) else {"error": str(got)[:300]}
 
     results = sorted((_evaluate(pin, fetched.get(pin.source_key)) for pin in pins), key=_sort_key)
     summary = {"total": len(results), **{status: 0 for status in STATUSES}}

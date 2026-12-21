@@ -1,0 +1,80 @@
+{
+  "name": "smokeping",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "smokeping",
+    "latency",
+    "ping",
+    "network",
+    "isp",
+    "monitoring",
+    "homelab"
+  ],
+  "hardware_notes": "Graphs your internet and Wi-Fi latency and packet loss over days and weeks (8950): see when the connection gets bad. Open http://<phone>:8950/smokeping/ (behind the cluster login). Edit what it pings in ~/phonecluster/docker-data/smokeping/config/Targets.",
+  "description": "SmokePing Network Latency Graphs (8950/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "smokeping",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 8950,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 80,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "1000",
+    "PGID": "1000",
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/smokeping:2.9.0-r0-ls195",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ]
+    }
+  }
+}

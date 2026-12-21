@@ -1,0 +1,77 @@
+{
+  "name": "registry-ui",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "registry",
+    "docker",
+    "oci",
+    "images",
+    "browser",
+    "developer",
+    "it"
+  ],
+  "hardware_notes": "Browse and clean up the images in your private registry from the browser (8951): repositories, tags, sizes and digests. Point it at the docker-registry app with NGINX_PROXY_PASS_URL=http://<phone>:5013. Behind the cluster login.",
+  "description": "Docker Registry UI for the private registry (8951/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 24,
+  "max_ram_mb": 96,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "registry-ui",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8951,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "NGINX_LISTEN_PORT": "8080",
+    "REGISTRY_TITLE": "PhoneCluster Registry",
+    "SINGLE_REGISTRY": "true",
+    "DELETE_IMAGES": "true",
+    "SHOW_CONTENT_DIGEST": "true",
+    "NGINX_PROXY_PASS_URL": "http://127.0.0.1:5013"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "joxit/docker-registry-ui:2.6.0",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 64,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "mounts": []
+    }
+  }
+}

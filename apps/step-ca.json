@@ -1,0 +1,77 @@
+{
+  "name": "step-ca",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "step-ca",
+    "certificates",
+    "tls",
+    "https",
+    "acme",
+    "pki",
+    "homelab"
+  ],
+  "hardware_notes": "Your own certificate authority (8947, HTTPS): Caddy, Traefik or certbot get local certificates over ACME. Trust home/certs/root_ca.crt once. Set DOCKER_STEPCA_INIT_DNS_NAMES to the phone's address before the first start. Key password: pc apps credentials step-ca.",
+  "description": "Smallstep step-ca Private Certificate Authority with ACME (8947/tcp, HTTPS)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 48,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "step-ca",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9000,
+      "expose": 8947,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "DOCKER_STEPCA_INIT_NAME": "PhoneCluster CA",
+    "DOCKER_STEPCA_INIT_DNS_NAMES": "localhost,step-ca.home.arpa",
+    "DOCKER_STEPCA_INIT_PROVISIONER_NAME": "admin",
+    "DOCKER_STEPCA_INIT_ACME": "true",
+    "DOCKER_STEPCA_INIT_PASSWORD": "{{secret:step-ca}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "smallstep/step-ca:0.31.0",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "home",
+          "container": "/home/step"
+        }
+      ],
+      "run_as_worker_user": true,
+      "cap_add": [
+        "NET_BIND_SERVICE"
+      ]
+    }
+  }
+}

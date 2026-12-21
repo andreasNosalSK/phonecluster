@@ -1,0 +1,238 @@
+name: Profile updates
+
+# Once a week: bump app profile images to their newest stable version (patch and minor only, unless
+# allow_major is chosen) on the branch auto/profile-updates, re-test every bumped app in real
+# containers (ARM64 for the phones, AMD64 for PC-only apps) in parallel shards, one app at a time,
+# put back the old version of every app that did not pass, and open or refresh a pull request with
+# the rest. Nothing reaches main without that pull request. Only the image text in each profile
+# changes (pc apps update-pins); hardening settings stay as they are.
+# Opening the pull request needs "Allow GitHub Actions to create and approve pull requests" in the
+# repository settings; without it the tested branch is still pushed.
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      allow_major:
+        description: "Also bump major versions (read their release notes first)"
+        type: boolean
+        default: false
+      exclude:
+        description: "Comma-separated apps never to bump"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profile-updates
+  cancel-in-progress: false
+
+env:
+  SHARD_SIZE: "8"
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      apps: ${{ steps.bump.outputs.apps }}
+      arm64: ${{ steps.shards.outputs.arm64 }}
+      amd64: ${{ steps.shards.outputs.amd64 }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Bump image pins
+        id: bump
+        env:
+          ALLOW_MAJOR: ${{ inputs.allow_major }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          args=(--apply --json --refresh)
+          [ "${ALLOW_MAJOR:-false}" = "true" ] && args+=(--allow-major)
+          IFS=, read -ra skip <<< "${EXCLUDE:-}"
+          for app in "${skip[@]}"; do
+            app="$(printf '%s' "$app" | tr -d ' ')"
+            [ -z "$app" ] && continue
+            case "$app" in *[!a-z0-9_-]*) echo "::error::exclude may only list app names"; exit 1 ;; esac
+            args+=(--exclude "$app")
+          done
+          python3 phonecluster_cli.py apps update-pins "${args[@]}" > "$RUNNER_TEMP/bumps.json" || true
+          apps="$(python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["applied"]))' "$RUNNER_TEMP/bumps.json")"
+          case "$apps" in *[!a-z0-9_,-]*) echo "::error::unexpected app names"; exit 1 ;; esac
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+          python3 - "$RUNNER_TEMP/bumps.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          print("## Profile image updates\n")
+          print("| App | From | To | Kind | Result |\n| --- | --- | --- | --- | --- |")
+          for u in r["updates"]:
+              result = "bumped, to be tested" if u.get("applied") else ("held back" if u.get("skipped") else u.get("error", "-"))
+              print(f"| {u['app']} | `{u['from']}` | `{u['to']}` | {u['kind']} | {result} |")
+          if not r["updates"]:
+              print("| - | - | - | - | every pin is current |")
+          PY
+      - name: Split the bumped apps into test shards
+        id: shards
+        env:
+          APPS: ${{ steps.bump.outputs.apps }}
+        run: |
+          python3 - "$APPS" "$SHARD_SIZE" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          sys.path.insert(0, "tests")
+          import container_apps as ca
+          apps = [a for a in sys.argv[1].split(",") if a]
+          size = max(1, int(sys.argv[2]))
+          def shards(names):
+              return [",".join(names[i:i + size]) for i in range(0, len(names), size)]
+          print("arm64=" + json.dumps(shards(ca.filter_apps_for_arch(apps, arch="arm64"))))
+          print("amd64=" + json.dumps(shards(ca.filter_apps_for_arch(apps, arch="amd64", exclusive=True))))
+          PY
+      - name: Push the branch to test
+        if: steps.bump.outputs.apps != ''
+        env:
+          APPS: ${{ steps.bump.outputs.apps }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git switch -c auto/profile-updates
+          git add apps/
+          git commit -m "Bump app images: ${APPS//,/, }" -m "Patch/minor updates from pc apps update-pins; only image tags changed."
+          git push --force origin auto/profile-updates
+
+  test-arm64:
+    needs: bump
+    if: needs.bump.outputs.apps != '' && needs.bump.outputs.arm64 != '[]'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.bump.outputs.arm64) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: auto/profile-updates
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Real-container checks, one app at a time (ARM64)
+        env:
+          SHARD: ${{ matrix.shard }}
+          PHONECLUSTER_CONTAINER_TESTS: "1"
+          PHONECLUSTER_CONTAINER_ENGINE: docker
+          PHONECLUSTER_CONTAINER_PRUNE: "1"
+          PHONECLUSTER_CONTAINER_TIERS: "3"
+        run: |
+          mkdir -p results
+          IFS=, read -ra apps <<< "$SHARD"
+          for app in "${apps[@]}"; do
+            if PHONECLUSTER_CONTAINER_APPS="$app" python3 -m unittest discover -s tests -p test_container_apps.py -v; then
+              echo "$app" >> results/passed.txt
+            else
+              echo "$app" >> results/failed.txt
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-arm64-${{ strategy.job-index }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  test-amd64:
+    needs: bump
+    if: needs.bump.outputs.apps != '' && needs.bump.outputs.amd64 != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.bump.outputs.amd64) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: auto/profile-updates
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Real-container checks, one app at a time (AMD64-only apps)
+        env:
+          SHARD: ${{ matrix.shard }}
+          PHONECLUSTER_CONTAINER_TESTS: "1"
+          PHONECLUSTER_CONTAINER_ENGINE: docker
+          PHONECLUSTER_CONTAINER_PRUNE: "1"
+          PHONECLUSTER_CONTAINER_TIERS: "3"
+        run: |
+          mkdir -p results
+          IFS=, read -ra apps <<< "$SHARD"
+          for app in "${apps[@]}"; do
+            if PHONECLUSTER_CONTAINER_APPS="$app" python3 -m unittest discover -s tests -p test_container_apps.py -v; then
+              echo "$app" >> results/passed.txt
+            else
+              echo "$app" >> results/failed.txt
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-amd64-${{ strategy.job-index }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  pull-request:
+    needs: [bump, test-arm64, test-amd64]
+    # Runs even when a shard failed or was skipped: apps without a "passed" result are held back.
+    if: always() && needs.bump.result == 'success' && needs.bump.outputs.apps != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: auto/profile-updates
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results
+      - name: Put back what did not pass, then open or refresh the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APPS: ${{ needs.bump.outputs.apps }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cat results/*/passed.txt 2>/dev/null | grep -E '^[a-z0-9][a-z0-9_-]*$' | sort -u > "$RUNNER_TEMP/passed.txt" || true
+          tr , '\n' <<< "$APPS" | grep -E '^[a-z0-9][a-z0-9_-]*$' | sort -u > "$RUNNER_TEMP/all.txt"
+          comm -23 "$RUNNER_TEMP/all.txt" "$RUNNER_TEMP/passed.txt" > "$RUNNER_TEMP/held.txt"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          if [ -s "$RUNNER_TEMP/held.txt" ]; then
+            git fetch --quiet origin main
+            while read -r app; do git checkout origin/main -- "apps/$app.json"; done < "$RUNNER_TEMP/held.txt"
+            git commit -am "Keep the old image for apps that did not pass: $(paste -sd, "$RUNNER_TEMP/held.txt" | sed 's/,/, /g')"
+            git push origin auto/profile-updates
+          fi
+          if [ ! -s "$RUNNER_TEMP/passed.txt" ]; then
+            echo "No bumped app passed its container check, so no pull request: $RUN_URL" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          passed="$(paste -sd, "$RUNNER_TEMP/passed.txt" | sed 's/,/, /g')"
+          held="$(paste -sd, "$RUNNER_TEMP/held.txt" | sed 's/,/, /g')"
+          body="$(printf 'Weekly image updates. Only the image tag in each profile changed (`pc apps update-pins`, patch and minor updates).\n\n**Passed their real-container check (kept):** %s\n\n**Did not pass (old image kept):** %s\n\nTest run: %s\n\nRunning apps keep their current image until they are deployed again.' "$passed" "${held:-none}" "$RUN_URL")"
+          if gh pr view auto/profile-updates --json state -q .state 2>/dev/null | grep -qx OPEN; then
+            gh pr edit auto/profile-updates --body "$body"
+          else
+            gh pr create --base main --head auto/profile-updates --title "Weekly app image updates" --body "$body"
+          fi

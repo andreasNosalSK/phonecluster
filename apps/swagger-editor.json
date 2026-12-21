@@ -1,0 +1,69 @@
+{
+  "name": "swagger-editor",
+  "type": "app",
+  "mode": "service",
+  "category": "it",
+  "tags": [
+    "swagger",
+    "openapi",
+    "api",
+    "editor",
+    "developer",
+    "it"
+  ],
+  "hardware_notes": "Write and try out OpenAPI (Swagger) API descriptions in the browser (8946), with a live preview. Everything runs in your browser; nothing is stored on the phone. Behind the cluster login.",
+  "description": "Swagger Editor for OpenAPI documents (8946/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 128,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "require_cluster_login": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "swagger-editor",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 80,
+      "expose": 8946,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 80,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "swaggerapi/swagger-editor:v5.11.3",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 64,
+      "cap_drop": [
+        "ALL"
+      ],
+      "cap_add": [
+        "NET_BIND_SERVICE",
+        "CHOWN",
+        "SETUID",
+        "SETGID"
+      ],
+      "mounts": []
+    }
+  }
+}

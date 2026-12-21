@@ -1,0 +1,87 @@
+{
+  "name": "duplicati",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "duplicati",
+    "backup",
+    "encrypted",
+    "cloud",
+    "s3",
+    "b2",
+    "homelab"
+  ],
+  "hardware_notes": "Encrypted, scheduled backups to the cloud (S3, B2, Google Drive...), a NAS or a disk (8949). Put what to back up in ~/phonecluster/docker-data/duplicati/source; local backups land in .../backups. Login: pc apps credentials duplicati. Needs free storage.",
+  "description": "Duplicati Encrypted Backups to cloud and NAS (8949/tcp, login created on first start)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "duplicati",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8200,
+      "expose": 8949,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8200,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "SETTINGS_ENCRYPTION_KEY": "{{secret:duplicati-key}}",
+    "DUPLICATI__WEBSERVICE_PASSWORD": "{{secret:duplicati}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/duplicati:v2.4.1.2_stable_2026-11-30-ls324",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "backups",
+          "container": "/backups"
+        },
+        {
+          "subpath": "source",
+          "container": "/source"
+        }
+      ]
+    }
+  }
+}

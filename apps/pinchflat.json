@@ -1,0 +1,80 @@
+{
+  "name": "pinchflat",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "pinchflat",
+    "youtube",
+    "archive",
+    "yt-dlp",
+    "offline",
+    "media",
+    "homelab"
+  ],
+  "hardware_notes": "Downloads new videos from the YouTube channels and playlists you pick (8945), to watch offline or in Jellyfin. Videos land in ~/phonecluster/docker-data/pinchflat/downloads. Log in with pc apps credentials pinchflat. Needs storage: use a phone or PC with a big SD card or disk.",
+  "description": "Pinchflat YouTube Channel Archiver (8945/tcp, login created on first start)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pinchflat",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8945,
+      "expose": 8945,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8945,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "BASIC_AUTH_USERNAME": "phonecluster",
+    "BASIC_AUTH_PASSWORD": "{{secret:pinchflat}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/kieraneglin/pinchflat:v2025.6.6",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "downloads",
+          "container": "/downloads"
+        }
+      ]
+    }
+  }
+}

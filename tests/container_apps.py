@@ -1932,6 +1932,140 @@ def check_fdm_monster(ctx: Ctx) -> None:
     ctx.expect("serves the FDM Monster UI", code == 200 and "fdm" in body.lower(), f"HTTP {code}")
 
 
+def check_scribble(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("game page answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves the Scribble.rs lobby page", code == 200 and "scribble" in body.lower(), f"HTTP {code}")
+
+
+def check_magicmirror(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("display page answers", wait_http(base + "/", 240) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves the MagicMirror page", code == 200 and "magicmirror" in body.lower(), f"HTTP {code}")
+    # Other screens on the home network must be let in: every address, and the private ranges allowed.
+    cfg = ctx.exec(["cat", "/opt/magic_mirror/config/config.js"]).stdout
+    allow = re.search(r"ipWhitelist:\s*\[([^\]]*)\]", cfg)
+    lan_ok = allow is not None and (not allow.group(1).strip()
+                                    or all(net in allow.group(1) for net in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")))
+    ctx.expect("config lets other devices on the network view it",
+               re.search(r"address:\s*[\"']0\.0\.0\.0[\"']", cfg) is not None and lan_ok, cfg[:300])
+
+
+def check_healthchecks(ctx: Ctx) -> None:
+    from http.cookiejar import CookieJar  # `import http.cookiejar` would hide this module's http() helper
+
+    base = ctx.base(8000)
+    ctx.expect("login page answers", wait_http(base + "/accounts/login/", 240) == 200)
+    code, page, _ = http("GET", base + "/accounts/login/")
+    ctx.expect("no sign-up offered", code == 200 and "sign up" not in page.lower(), f"HTTP {code}")
+
+    def form_login(password: str) -> int:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()),
+                                             _NoRedirect())
+        with opener.open(base + "/accounts/login/", timeout=15) as resp:
+            html = resp.read().decode("utf-8", "replace")
+        token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', html)
+        data = urllib.parse.urlencode({"csrfmiddlewaretoken": token.group(1) if token else "", "action": "login",
+                                       "email": ctx.env["SUPERUSER_EMAIL"], "password": password}).encode()
+        req = urllib.request.Request(base + "/accounts/login/", data=data,
+                                     headers={"Referer": base + "/accounts/login/", "Origin": base})
+        try:
+            with opener.open(req, timeout=15) as resp:
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    code = form_login("wrong-password")
+    ctx.expect("wrong password is refused", code == 200, f"HTTP {code} (the login page again)")
+    code = form_login(ctx.env["SUPERUSER_PASSWORD"])
+    ctx.expect("generated login is accepted", code in (301, 302), f"HTTP {code}")
+
+
+def check_etherpad(ctx: Ctx) -> None:
+    base = ctx.base(9001)
+    code = wait_http(base + "/", 240)
+    ctx.expect("server answers", code in (200, 401), f"HTTP {code}")
+    _login_checks(ctx, base + "/p/phonecluster-check", (200,), "user", ctx.env["USER_PASSWORD"])
+
+
+def check_pinchflat(ctx: Ctx) -> None:
+    base = ctx.base(8945)
+    code = wait_http(base + "/", 300)
+    ctx.expect("server answers", code in (200, 401), f"HTTP {code}")
+    _login_checks(ctx, base + "/", (200,), ctx.env["BASIC_AUTH_USERNAME"], ctx.env["BASIC_AUTH_PASSWORD"])
+
+
+def check_swagger_editor(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    ctx.expect("editor page answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves Swagger Editor", code == 200 and "swagger" in body.lower(), f"HTTP {code}")
+
+
+def check_step_ca(ctx: Ctx) -> None:
+    import ssl
+
+    base = ctx.base(9000, scheme="https")
+    # The CA's own certificate is signed by the root it just created: trust nothing, check the answers.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+
+    def get(path: str) -> tuple[int, str]:
+        try:
+            with opener.open(base + path, timeout=15) as resp:
+                return resp.status, resp.read(65536).decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, ""
+        except (urllib.error.URLError, OSError) as exc:
+            return 0, str(exc)
+
+    code, body = poll(lambda: get("/health"), lambda r: r[0] == 200, 180)
+    ctx.expect("CA answers /health over HTTPS", code == 200 and '"ok"' in body, f"HTTP {code} {body[:120]}")
+    code, body = get("/acme/acme/directory")
+    ctx.expect("ACME directory is offered", code == 200 and "newNonce" in body, f"HTTP {code}")
+    code, body = get("/roots.pem")
+    ctx.expect("serves its root certificate", code == 200 and "BEGIN CERTIFICATE" in body, f"HTTP {code}")
+
+
+def check_duplicati(ctx: Ctx) -> None:
+    base = ctx.base(8200)
+    code = wait_http(base + "/", 240)
+    ctx.expect("web UI answers", code in (200, 301, 302), f"HTTP {code}")
+    code = http("GET", base + "/api/v1/backups")[0]
+    ctx.expect("API refuses anonymous requests", code in (401, 403), f"HTTP {code}")
+    for label, password, ok in (("wrong password is refused", "wrong-password", (400, 401, 403)),
+                                ("generated login is accepted", ctx.env["DUPLICATI__WEBSERVICE_PASSWORD"], (200,))):
+        code, body, _ = http("POST", base + "/api/v1/auth/login", {"Password": password, "RememberMe": False})
+        ctx.expect(label, code in ok and (code != 200 or "AccessToken" in body), f"HTTP {code} {body[:120]}")
+
+
+def check_smokeping(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    ctx.expect("graph page answers", wait_http(base + "/smokeping/", 180) == 200)
+    code, body, _ = http("GET", base + "/smokeping/")
+    ctx.expect("serves SmokePing", code == 200 and "smokeping" in body.lower(), f"HTTP {code}")
+
+
+def check_picoshare(ctx: Ctx) -> None:
+    base = ctx.base(4001)
+    ctx.expect("web UI answers", wait_http(base + "/", 120) == 200)
+    code = http("GET", base + "/files")[0]
+    ctx.expect("file list needs the passphrase", code in (401, 403), f"HTTP {code}")
+    code = http("POST", base + "/api/auth", {"sharedSecretKey": "wrong-passphrase"})[0]
+    ctx.expect("wrong passphrase is refused", code in (400, 401, 403), f"HTTP {code}")
+    code = http("POST", base + "/api/auth", {"sharedSecretKey": ctx.env["PS_SHARED_SECRET"]})[0]
+    ctx.expect("generated passphrase is accepted", code == 200, f"HTTP {code}")
+
+
+def check_registry_ui(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("registry page answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves Docker Registry UI", code == 200 and "registry" in body.lower(), f"HTTP {code}")
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -2106,6 +2240,17 @@ SPECS: dict[str, AppSpec] = {
     "kdenlive": AppSpec(check=selkies_web_check("Kdenlive"), settle=300),
     "obsidian": AppSpec(check=selkies_web_check("Obsidian"), settle=240),
     "firefox": AppSpec(check=selkies_web_check("Firefox"), settle=240),
+    "scribble-rs": AppSpec(check=check_scribble),
+    "magicmirror": AppSpec(check=check_magicmirror, settle=240),
+    "healthchecks": AppSpec(check=check_healthchecks, settle=300),
+    "etherpad": AppSpec(check=check_etherpad, settle=240),
+    "pinchflat": AppSpec(check=check_pinchflat, settle=300),
+    "swagger-editor": AppSpec(check=check_swagger_editor),
+    "step-ca": AppSpec(check=check_step_ca, settle=180),
+    "duplicati": AppSpec(check=check_duplicati, settle=300),
+    "smokeping": AppSpec(check=check_smokeping, settle=240),
+    "picoshare": AppSpec(check=check_picoshare),
+    "registry-ui": AppSpec(check=check_registry_ui),
 }
 
 

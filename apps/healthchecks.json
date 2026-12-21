@@ -1,0 +1,85 @@
+{
+  "name": "healthchecks",
+  "type": "app",
+  "mode": "service",
+  "category": "homelab",
+  "tags": [
+    "healthchecks",
+    "cron",
+    "heartbeat",
+    "monitoring",
+    "backups",
+    "alerts",
+    "homelab"
+  ],
+  "hardware_notes": "Watches your cron jobs, backups and scripts (8943): each job pings its own URL, and you get an alert when a ping is late. Log in with pc apps credentials healthchecks; sign-ups are closed. Set SITE_ROOT to http://<phone>:8943 so the ping URLs it shows use the phone's address.",
+  "description": "Healthchecks Cron & Backup Monitoring with alerts (8943/tcp, admin created on first start)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "healthchecks",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 8943,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "PUID": "0",
+    "PGID": "0",
+    "TZ": "UTC",
+    "SITE_ROOT": "http://localhost:8943",
+    "SITE_NAME": "PhoneCluster Healthchecks",
+    "SUPERUSER_EMAIL": "admin@phonecluster.local",
+    "SUPERUSER_PASSWORD": "{{secret:healthchecks}}",
+    "SECRET_KEY": "{{secret:healthchecks-key}}",
+    "REGISTRATION_OPEN": "False",
+    "ALLOWED_HOSTS": "*",
+    "DEBUG": "False"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/healthchecks:v5.1-ls376",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ]
+    }
+  }
+}

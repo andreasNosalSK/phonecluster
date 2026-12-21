@@ -6,6 +6,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **Automatic profile updates:**
+  - **`pc apps update-pins`** finds newer stable image versions for every profile and, with `--apply`, changes only the image tag text. Formatting and every other setting (capabilities, env, mounts) stay byte for byte; the rewrite must parse back to the same profile and still validate, or it isn't written.
+  - **Major versions are held back:** that includes minor versions below 1.0, unless `--allow-major`. Installer pins are never changed, because their checksums move with them.
+  - **It is fast:**
+    - It looks up only the image pins of the apps being updated: `--app x` takes about 1.6 s instead of about 70 s.
+    - It asks 16 registries at a time.
+    - It keeps their tag lists for 6 hours (failed sources included, `--refresh` to ask again), so a dry run followed by `--apply` looks up once. The second run takes 1.1 s instead of 56 s.
+  - **The weekly `profile-updates` workflow** bumps the pins on `auto/profile-updates`, then:
+    - re-tests the bumped apps in real containers in parallel shards of 8 (ARM64 for the phones, AMD64 for PC-only apps), one app at a time;
+    - puts back the old version of every app that didn't pass;
+    - opens or refreshes a pull request with the rest, listing what was held back. One failing app no longer blocks the other updates.
+- **6 more apps and a family template**, each with a container check:
+  - **`scribble-rs`:** a draw-and-guess party game in the browser; everyone plays from their own phone (`:8941`, no accounts, arm64/amd64, about 20 MB RAM).
+  - **`magicmirror`:** turns an old phone or tablet into a wall display with clock, calendar, news and weather (`:8942`); modules are edited in its `config` folder.
+  - **`healthchecks`:** alerts you when a cron job, backup or script stops checking in (`:8943`, admin created on first start, sign-ups closed).
+  - **`etherpad`:** real-time shared pads for lists and plans (`:8944`, every pad needs the generated login).
+  - **`pinchflat`:** downloads new videos from the YouTube channels you pick, to watch offline or in Jellyfin (`:8945`, generated login).
+  - **`swagger-editor`:** an OpenAPI editor with live preview (`:8946`, behind the cluster login).
+  - **`family-hub-stack`:** MagicMirror², Etherpad and Scribble.rs together on the family's old phones.
+- **5 more homelab apps and an essentials template**, each with a container check:
+  - **`step-ca`:** your own certificate authority with ACME (`:8947`, HTTPS), so Caddy, Traefik or certbot get real certificates for local services. The key password is generated.
+  - **`duplicati`:** encrypted, scheduled backups to the cloud, a NAS or another disk (`:8949`, generated login).
+  - **`smokeping`:** latency and packet-loss graphs for your internet connection (`:8950`, behind the cluster login).
+  - **`picoshare`:** share a file by link; only uploading needs the generated passphrase (`:8948`).
+  - **`registry-ui`:** browse and clean up the images in the `docker-registry` app (`:8951`, behind the cluster login).
+  - **`homelab-essentials-stack`:** step-ca + SmokePing + Healthchecks + Duplicati.
 - **13 more browser apps** (linuxserver.io images, the same hardening and generated login as the other browser apps), each with a container check:
   - **Emulators** (gamepads on): `retroarch` (many consoles), `xemu` (Xbox), `melonds` (DS), `mame` (arcade, with a `roms` folder), plus `azahar` (3DS), `flycast` (Dreamcast) and `scummvm`, which are PC-only.
   - **Desktop apps:** `libreoffice`, `obsidian`, `darktable` (RAW photos), `kdenlive` (video editing), `handbrake` (video transcoding, PC-only) and `firefox` (a disposable remote browser).

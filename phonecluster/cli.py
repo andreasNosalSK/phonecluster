@@ -4078,6 +4078,28 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print(render_text(rep))
         return int(rep.get("exit_code", 0))
 
+    if action == "update-pins":
+        from .profile_updates import render_text as render_updates
+        from .profile_updates import update_pins
+
+        timeout = float(getattr(args, "timeout", 20.0))
+        if not 1.0 <= timeout <= 300.0:
+            print("Error: --timeout must be between 1 and 300 seconds.", file=sys.stderr)
+            return 2
+        from .profile_updates import TagCache, default_cache_path
+
+        cache = TagCache(default_cache_path(), ttl_sec=0 if args.refresh else 6 * 3600)
+        res = update_pins(apply=bool(args.apply), allow_major=bool(args.allow_major),
+                          apps=args.app or None, exclude=args.exclude or (), timeout=timeout, cache=cache)
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(render_updates(res))
+            if res["applied"]:
+                print("Note: if this is your Master's install folder, `pc update` waits until these edits are "
+                      "committed or reset. For everyday use, let the weekly profile-updates workflow do this.")
+        return 1 if any(u.get("error") for u in res["updates"]) else 0
+
     if action == "info" and getattr(args, "no_placement", False):
         return _apps_info(None, args.name, as_json=bool(getattr(args, "json", False)))
 
@@ -7873,6 +7895,23 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_apps_upd_fmt.add_argument("--markdown", action="store_true", help="Output a Markdown report (CI step summary)")
     p_apps_upd.add_argument("--strict", action="store_true", help="Exit 1 if a pin is outdated or a source could not be checked")
     p_apps_upd.add_argument("--timeout", type=float, default=20.0, help="Per-request timeout in seconds (default: 20)")
+    p_apps_pin = apps_sub.add_parser(
+        "update-pins",
+        help="Bump profile images to their newest stable version (patch/minor; --apply writes)",
+        description=(
+            "Find newer stable image tags for every apps/*.json profile (the check-updates report) and, with "
+            "--apply, change only the image text in each profile: formatting and every other setting stay as "
+            "they are. Major updates are held back unless --allow-major. Re-test bumped apps in real containers "
+            "before deploying them."
+        ),
+    )
+    p_apps_pin.add_argument("--apply", action="store_true", help="Write the updates (default: only show them)")
+    p_apps_pin.add_argument("--allow-major", action="store_true", help="Also propose major updates (read their release notes)")
+    p_apps_pin.add_argument("--app", action="append", default=[], metavar="NAME", help="Only this app (repeatable)")
+    p_apps_pin.add_argument("--exclude", action="append", default=[], metavar="NAME", help="Never this app (repeatable)")
+    p_apps_pin.add_argument("--refresh", action="store_true", help="Ask the registries again instead of using tag lists from the last 6 hours")
+    p_apps_pin.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_pin.add_argument("--timeout", type=float, default=20.0, help="Per-request timeout in seconds (default: 20)")
     p_apps_scf = apps_sub.add_parser("scaffold", help="Generate a Snap-confined, hardened custom app manifest in apps/custom/")
     p_apps_scf.add_argument("name", help="New custom app name (lowercase alphanumeric, '-' or '_')")
     p_apps_scf.add_argument("--image", required=True, help="Pinned Tier 3 Docker image (e.g. ghcr.io/org/app:1.2.3)")

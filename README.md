@@ -106,7 +106,7 @@ hostname settings. Details: [Security Architecture](docs/SECURITY.md#4-dashboard
 
 ## Apps & Stacks
 
-258 ready-made profiles (212 apps/toolchains and 46 multi-app stacks) deploy as Docker containers (Tier 3), Debian services
+313 ready-made profiles (258 apps/toolchains and 55 multi-app stacks) deploy as Docker containers (Tier 3), Debian services
 (Tier 2) or Termux processes (Tier 1) — including **`unified-printfarm-stack`** (`printfarm-hub`), the recommended all-brand 3D printer controller (Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, Duet) with OrcaSlicer upload and offloaded AI phone failure detection ([Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md)):
 
 ```bash
@@ -119,6 +119,7 @@ pc apps deploy mosquitto      # deploy (add --dry-run to only show the plan, --n
 pc apps ps                    # what is running where
 pc apps logs mosquitto        # its logs
 pc apps credentials mosquitto # the logins PhoneCluster generated for it
+pc apps update-pins           # newer stable image versions for the profiles (--apply writes; weekly in CI)
 ```
 
 The dashboard's Overview opens with a **Needs attention** list (offline phones, failing backups, unplugged radios, remote access problems), each with its fix. The dashboard also mirrors this: **Deploy** (pick a profile → details → Deploy), **Apps** (what is running) and
