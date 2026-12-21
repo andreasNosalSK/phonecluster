@@ -184,5 +184,47 @@ class FasterCheckTests(unittest.TestCase):
         self.assertEqual(dict(profile_updates.TagCache(cache_path, ttl_sec=0, now=1000)), {})  # --refresh
 
 
+class WaitingMajorTests(unittest.TestCase):
+    """A new major version must not block the patches and fixes of the release line an app is on."""
+
+    def test_newest_in_line(self):
+        tags = ["v0.107.55", "v0.107.80", "v0.108.0", "v1.0.3", "v0.107.81-b.1"]
+        pin = pin_updates.parse_version("v0.107.55")
+        self.assertEqual(pin_updates.newest_in_line(pin, tags, same_precision=True).tag, "v0.107.80")  # below 1.0: same minor
+        tags = ["11.8.10", "11.8.12", "11.9.1", "12.0.0", "13.1.2"]
+        pin = pin_updates.parse_version("11.8.10")
+        self.assertEqual(pin_updates.newest_in_line(pin, tags, same_precision=True).tag, "11.9.1")  # same major
+        self.assertIsNone(pin_updates.newest_in_line(pin_updates.parse_version("2.0.0"), ["3.0.0"], same_precision=True))
+
+    def test_plan_takes_the_line_and_names_the_major(self):
+        row = _row("adguard", "v0.107.55", "v1.0.3")
+        plan = plan_updates({"results": [{**row, "newest_in_line": "v0.107.80"}]})
+        self.assertEqual((plan[0]["to"], plan[0]["kind"], plan[0]["major_available"]), ("v0.107.80", "patch", "v1.0.3"))
+        self.assertNotIn("skipped", plan[0])
+        held = plan_updates({"results": [row]})  # nothing newer in its line: held back, major still named
+        self.assertEqual((held[0]["kind"], held[0]["major_available"]), ("major", "v1.0.3"))
+        self.assertIn("skipped", held[0])
+        self.assertEqual(plan_updates({"results": [row]}, allow_major=True)[0]["to"], "v1.0.3")
+
+    def test_end_to_end_with_a_waiting_major(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        (root / "apps").mkdir()
+        shutil.copy(REPO / "apps" / "step-ca.json", root / "apps" / "step-ca.json")
+        pinned = json.loads((root / "apps" / "step-ca.json").read_text())["adapters"]["tier3_docker"]["image"].rsplit(":", 1)[1]
+        major, minor = (int(x) for x in pinned.split(".")[:2])
+        newer_patch = f"{major}.{minor}.99"
+        next_line = f"{major}.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
+        with mock.patch.object(pin_updates, "_fetch", return_value=[pinned, newer_patch, next_line]):
+            res = update_pins(root / "apps", apply=True)
+        self.assertEqual(res["applied"], ["step-ca"])
+        self.assertEqual(res["majors_available"], [{"app": "step-ca", "version": next_line}])
+        self.assertIn(":" + newer_patch, (root / "apps" / "step-ca.json").read_text())
+        text = profile_updates.render_text(res)
+        self.assertIn(f"(major {next_line} held back)", text)
+        self.assertIn("1 major update(s) are held back", text)
+
+
 if __name__ == "__main__":
     unittest.main()

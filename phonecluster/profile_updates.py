@@ -65,7 +65,7 @@ class TagCache(dict):
             pass  # a cache that cannot be written only costs a slower next run
 
 
-MAJOR_NOTE ="major update: read its release notes, then add --allow-major"
+MAJOR_NOTE = "major update: read its release notes, then add --allow-major"
 
 
 def bump_kind(old: str, new: str) -> str:
@@ -82,7 +82,12 @@ def bump_kind(old: str, new: str) -> str:
 
 def plan_updates(report: Mapping[str, Any], *, allow_major: bool = False, apps: Optional[Iterable[str]] = None,
                  exclude: Iterable[str] = ()) -> list[dict[str, Any]]:
-    """The image bumps a ``check_pin_updates`` report suggests, with the ones held back marked ``skipped``."""
+    """The image bumps a ``check_pin_updates`` report suggests, with the ones held back marked ``skipped``.
+
+    When the newest release is a new major version and majors are not allowed, the app still moves to
+    the newest release of its own line (same major version; same minor one below 1.0), so patches and
+    security fixes keep coming. The waiting major is noted as ``major_available``.
+    """
     wanted = {a for a in (apps or []) if a} or None
     skip = set(exclude or ())
     plan: list[dict[str, Any]] = []
@@ -92,11 +97,18 @@ def plan_updates(report: Mapping[str, Any], *, allow_major: bool = False, apps: 
         app = str(row.get("app") or "")
         if (wanted is not None and app not in wanted) or app in skip:
             continue
-        kind = bump_kind(str(row["pinned"]), str(row["newest"]))
+        pinned, newest = str(row["pinned"]), str(row["newest"])
+        kind = bump_kind(pinned, newest)
         item: dict[str, Any] = {"app": app, "file": row["file"], "image": row["reference"],
-                                "from": row["pinned"], "to": row["newest"], "kind": kind}
+                                "from": pinned, "to": newest, "kind": kind}
         if kind in ("major", "unknown") and not allow_major:
-            item["skipped"] = MAJOR_NOTE
+            in_line = str(row.get("newest_in_line") or "")
+            if kind == "major":
+                item["major_available"] = newest
+            if kind == "major" and in_line and in_line != pinned and bump_kind(pinned, in_line) in KINDS[:3]:
+                item.update(to=in_line, kind=bump_kind(pinned, in_line))
+            else:
+                item["skipped"] = MAJOR_NOTE
         plan.append(item)
     plan.sort(key=lambda i: (KINDS.index(i["kind"]), i["app"]))
     return plan
@@ -176,6 +188,7 @@ def update_pins(apps_dir: Optional[Path] = None, *, apply: bool = False, allow_m
         "applied": applied,
         "planned": [i["app"] for i in plan if not i.get("skipped") and not i.get("error")],
         "held_back": [i["app"] for i in plan if i.get("skipped")],
+        "majors_available": [{"app": i["app"], "version": i["major_available"]} for i in plan if i.get("major_available")],
         "updates": plan,
         "check_errors": [{"app": r["app"], "note": r.get("note", "")} for r in report["results"]
                          if r.get("status") == "error" and r.get("kind") == "image"],
@@ -198,6 +211,8 @@ def render_text(result: Mapping[str, Any]) -> str:
             outcome = "updated"
         else:
             outcome = "would update"
+        if r.get("major_available") and not r.get("skipped"):
+            outcome += f" (major {r['major_available']} held back)"
         lines.append(f"{str(r['app']).ljust(width)}{str(r['from'])[:33]:<34}{str(r['to'])[:33]:<34}{r['kind']:<9}{outcome}")
     if result.get("apply") and result.get("applied"):
         lines += ["", "Updated " + str(len(result["applied"])) + " profile(s). Before deploying them, run their "
@@ -207,8 +222,9 @@ def render_text(result: Mapping[str, Any]) -> str:
                   "Running apps keep their current image until you deploy them again."]
     elif not result.get("apply") and result.get("planned"):
         lines += ["", "Nothing was changed. Add --apply to update these profiles."]
-    if result.get("held_back"):
-        lines.append("Major updates are held back: read their release notes, then add --allow-major.")
+    waiting = {str(m["app"]) for m in result.get("majors_available") or []} | set(result.get("held_back") or [])
+    if waiting:
+        lines.append(f"{len(waiting)} major update(s) are held back: read their release notes, then add --allow-major.")
     return "\n".join(lines)
 
 

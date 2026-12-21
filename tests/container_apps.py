@@ -2066,6 +2066,16 @@ def check_registry_ui(ctx: Ctx) -> None:
     ctx.expect("serves Docker Registry UI", code == 200 and "registry" in body.lower(), f"HTTP {code}")
 
 
+
+def check_kavita(ctx: Ctx) -> None:
+    base = ctx.base(5000)
+    ctx.expect("web app answers", wait_http(base + "/", 180) == 200)
+    code, body, _ = http("GET", base + "/api/health")
+    ctx.expect("API answers /api/health", code == 200, f"HTTP {code} {body[:80]}")
+    res = ctx.exec(["sh", "-c", "touch /kavita/config/.w && echo ok"])
+    ctx.expect("its config folder is writable", res.stdout.strip() == "ok", (res.stdout + res.stderr)[-200:])
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -2251,6 +2261,7 @@ SPECS: dict[str, AppSpec] = {
     "smokeping": AppSpec(check=check_smokeping, settle=240),
     "picoshare": AppSpec(check=check_picoshare),
     "registry-ui": AppSpec(check=check_registry_ui),
+    "kavita": AppSpec(check=check_kavita, settle=240),
 }
 
 

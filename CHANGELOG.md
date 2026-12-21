@@ -8,7 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ### Added
 - **Automatic profile updates:**
   - **`pc apps update-pins`** finds newer stable image versions for every profile and, with `--apply`, changes only the image tag text. Formatting and every other setting (capabilities, env, mounts) stay byte for byte; the rewrite must parse back to the same profile and still validate, or it isn't written.
-  - **Major versions are held back:** that includes minor versions below 1.0, unless `--allow-major`. Installer pins are never changed, because their checksums move with them.
+  - **Major versions are held back:** that includes minor versions below 1.0, unless `--allow-major`. The app still gets the newest release of the line it is on (AdGuard Home goes to `v0.107.80` while `v1.0.3` waits), and the waiting majors are listed. Installer pins are never changed, because their checksums move with them.
   - **It is fast:**
     - It looks up only the image pins of the apps being updated: `--app x` takes about 1.6 s instead of about 70 s.
     - It asks 16 registries at a time.
@@ -17,6 +17,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
     - re-tests the bumped apps in real containers in parallel shards of 8 (ARM64 for the phones, AMD64 for PC-only apps), one app at a time;
     - puts back the old version of every app that didn't pass;
     - opens or refreshes a pull request with the rest, listing what was held back. One failing app no longer blocks the other updates.
+    - Apps without a container check keep their old image and are listed as such, not as failures. The run summary and the pull request also list waiting majors and registry errors.
+    - If GitHub refuses to open the pull request, the run fails with the setting to turn on (Allow GitHub Actions to create and approve pull requests) and a link to open it by hand.
 - **6 more apps and a family template**, each with a container check:
   - **`scribble-rs`:** a draw-and-guess party game in the browser; everyone plays from their own phone (`:8941`, no accounts, arm64/amd64, about 20 MB RAM).
   - **`magicmirror`:** turns an old phone or tablet into a wall display with clock, calendar, news and weather (`:8942`); modules are edited in its `config` folder.
@@ -77,6 +79,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 - **New guide: [Set Up a Phone](docs/PHONES.md).** One page with every phone type, step by step: unrooted Android, rooted Android, Android with Debian, the Android 16 Linux Terminal, Ubuntu Touch, postmarketOS and other Linux phones. The README's three overlapping "get started" sections are now one, and the older setup pages point to the guide.
 
 ### Fixed
+- **`kavita` could not be installed:** its image pointed at a ghcr.io copy that refuses downloads, and as root without capabilities it could not write its config folder on a phone. It now uses the Docker Hub image, runs as the worker user and has a container check.
 - The five console emulators had gamepad support switched off (`NO_GAMEPAD=true`, copied from the slicer profiles), so controllers didn't work. Removed: PlayStation, Xbox and Switch pads now pass through the browser (up to four players, vibration, touch gamepad on phones). `docs/EMULATORS.md` now lists the game formats and how to upload games.
 - `install.sh --join <code>` rejected every join code: the pattern escaped `]` with a backslash inside a bracket expression, which POSIX regex doesn't support. IPv4 and `[IPv6]` codes are accepted again, and malformed ones are still refused.
 - **Phones without a battery (`pc node no-battery <phone> on|off`, or Runs without a battery on the phone page):** for phones whose battery was removed and that run from a regulator or dummy battery. The Master marks their health `has_battery: false` even if the board still reports a "battery". The phone is told on the next settings push and remembers it. Both battery guards (Master and phone) skip them, so a dummy battery showing DEAD or 0% raises no alerts or cordons. The charge loop never switches their power off, and a manual `pc charge-loop off` is refused.

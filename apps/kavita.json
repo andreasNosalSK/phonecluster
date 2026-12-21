@@ -23,11 +23,12 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/jvmilazz0/kavita:0.8.4",
+      "image": "jvmilazz0/kavita:0.8.4",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,
       "pids_limit": 256,
+      "run_as_worker_user": true,
       "mounts": [
         { "subpath": "config", "container": "/kavita/config" },
         { "subpath": "library", "container": "/library", "read_only": true }
