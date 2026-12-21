@@ -65,6 +65,12 @@
           "container": "/data"
         }
       ],
+      "command": [
+        "--ini",
+        "wsgi.ini:web",
+        "--gevent",
+        "200"
+      ],
       "run_as_worker_user": true
     }
   }

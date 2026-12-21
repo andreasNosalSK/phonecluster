@@ -496,7 +496,9 @@ class Engine:
         "503 service unavailable",
         "504 gateway timeout",
     )
-    _PULL_RETRY_DELAYS = (15.0, 45.0)
+    # A run that tests every app pulls 160+ images from shared CI addresses, so registries throttle it:
+    # keep retrying for about five minutes before calling a pull failed.
+    _PULL_RETRY_DELAYS = (15.0, 45.0, 90.0, 180.0)
 
     def ensure_image(self, image: str) -> None:
         ref = self.qualified(image)
