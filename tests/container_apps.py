@@ -2198,6 +2198,15 @@ def check_zwave_js_ui(ctx: Ctx) -> None:
     ctx.expect("no permission errors", not errors, "; ".join(errors)[:300])
 
 
+def check_kavita(ctx: Ctx) -> None:
+    base = ctx.base(5000)
+    ctx.expect("web app answers", wait_http(base + "/", 180) == 200)
+    code, body, _ = http("GET", base + "/api/health")
+    ctx.expect("API answers /api/health", code == 200, f"HTTP {code} {body[:80]}")
+    res = ctx.exec(["sh", "-c", "touch /kavita/config/.w && echo ok"])
+    ctx.expect("its config folder is writable", res.stdout.strip() == "ok", (res.stdout + res.stderr)[-200:])
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -2391,6 +2400,7 @@ SPECS: dict[str, AppSpec] = {
     "opengist": AppSpec(check=check_opengist),
     "zwave-js-ui": AppSpec(check=check_zwave_js_ui, ready=(8091,)),  # 3000 opens once the HA server is turned on
     "dosbox-staging": AppSpec(check=selkies_web_check("DOSBox Staging"), settle=300),
+    "kavita": AppSpec(check=check_kavita, settle=240),
 }
 
 

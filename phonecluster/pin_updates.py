@@ -287,6 +287,20 @@ def newest_version(
     return best, listed
 
 
+def newest_in_line(pin: Version, tags: Iterable[str], *, same_precision: bool) -> Optional[Version]:
+    """The newest stable tag in the pin's own release line: the same major version, or below 1.0 the
+    same minor one, so moving to it is never a major upgrade (``pc apps update-pins`` uses it when a
+    new major is out)."""
+    line = pin.nums[:2] if pin.nums[:1] == (0,) else pin.nums[:1]
+
+    def in_line(tag: str) -> bool:
+        cand = parse_version(tag)
+        return cand is not None and cand.nums[: len(line)] == line
+
+    best, _ = newest_version(pin, (t for t in tags if in_line(t)), same_precision=same_precision)
+    return best
+
+
 # --------------------------------------------------------------------------- pins
 
 
@@ -624,6 +638,7 @@ def _evaluate(pin: Pin, fetched: Union[list[str], SourceError, None]) -> dict[st
         "reference": pin.reference,
         "pinned": pin.pinned,
         "newest": None,
+        "newest_in_line": None,  # newest release with the pin's major version, when that is newer than the pin
         "status": "skipped",
         "source": pin.source,
         "pin_listed": None,
@@ -660,6 +675,9 @@ def _evaluate(pin: Pin, fetched: Union[list[str], SourceError, None]) -> dict[st
         result["newest"] = newest.tag
         if newest.key > version.key:
             result["status"] = "outdated"
+            in_line = newest_in_line(version, fetched, same_precision=is_registry)
+            if in_line is not None and in_line.key > version.key:
+                result["newest_in_line"] = in_line.tag
         else:
             result["status"] = "current"
             if newest.key < version.key:

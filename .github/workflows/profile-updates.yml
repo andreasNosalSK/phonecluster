@@ -41,6 +41,7 @@ jobs:
       apps: ${{ steps.bump.outputs.apps }}
       arm64: ${{ steps.shards.outputs.arm64 }}
       amd64: ${{ steps.shards.outputs.amd64 }}
+      unchecked: ${{ steps.shards.outputs.unchecked }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -71,11 +72,23 @@ jobs:
           print("## Profile image updates\n")
           print("| App | From | To | Kind | Result |\n| --- | --- | --- | --- | --- |")
           for u in r["updates"]:
-              result = "bumped, to be tested" if u.get("applied") else ("held back" if u.get("skipped") else u.get("error", "-"))
+              result = "bumped, to be tested" if u.get("applied") else ("held back (major)" if u.get("skipped") else u.get("error", "-"))
+              if u.get("major_available") and not u.get("skipped"):
+                  result += f"; major `{u['major_available']}` waits"
               print(f"| {u['app']} | `{u['from']}` | `{u['to']}` | {u['kind']} | {result} |")
           if not r["updates"]:
               print("| - | - | - | - | every pin is current |")
+          if r.get("check_errors"):
+              print("\n### Could not check\n")
+              for e in r["check_errors"]:
+                  print(f"- **{e['app']}**: {e['note']}")
           PY
+      - uses: actions/upload-artifact@v4
+        if: steps.bump.outputs.apps != ''
+        with:
+          name: profile-bumps
+          path: ${{ runner.temp }}/bumps.json
+          retention-days: 7
       - name: Split the bumped apps into test shards
         id: shards
         env:
@@ -87,10 +100,13 @@ jobs:
           import container_apps as ca
           apps = [a for a in sys.argv[1].split(",") if a]
           size = max(1, int(sys.argv[2]))
+          # Only apps with a real-container check can earn a bump; the others are put back and listed apart.
+          checked = [a for a in apps if a in ca.SPECS]
           def shards(names):
               return [",".join(names[i:i + size]) for i in range(0, len(names), size)]
-          print("arm64=" + json.dumps(shards(ca.filter_apps_for_arch(apps, arch="arm64"))))
-          print("amd64=" + json.dumps(shards(ca.filter_apps_for_arch(apps, arch="amd64", exclusive=True))))
+          print("arm64=" + json.dumps(shards(ca.filter_apps_for_arch(checked, arch="arm64"))))
+          print("amd64=" + json.dumps(shards(ca.filter_apps_for_arch(checked, arch="amd64", exclusive=True))))
+          print("unchecked=" + ",".join(a for a in apps if a not in ca.SPECS))
           PY
       - name: Push the branch to test
         if: steps.bump.outputs.apps != ''
@@ -205,34 +221,61 @@ jobs:
         with:
           pattern: results-*
           path: results
+      - uses: actions/download-artifact@v4
+        with:
+          name: profile-bumps
+          path: bumps
       - name: Put back what did not pass, then open or refresh the pull request
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           APPS: ${{ needs.bump.outputs.apps }}
+          UNCHECKED: ${{ needs.bump.outputs.unchecked }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMPARE_URL: ${{ github.server_url }}/${{ github.repository }}/compare/main...auto/profile-updates
         run: |
           set -euo pipefail
-          cat results/*/passed.txt 2>/dev/null | grep -E '^[a-z0-9][a-z0-9_-]*$' | sort -u > "$RUNNER_TEMP/passed.txt" || true
-          tr , '\n' <<< "$APPS" | grep -E '^[a-z0-9][a-z0-9_-]*$' | sort -u > "$RUNNER_TEMP/all.txt"
+          names() { grep -E '^[a-z0-9][a-z0-9_-]*$' | sort -u || true; }
+          cat results/*/passed.txt 2>/dev/null | names > "$RUNNER_TEMP/passed.txt" || true  # no shard passed anything
+          tr , '\n' <<< "$APPS" | names > "$RUNNER_TEMP/all.txt"
+          tr , '\n' <<< "$UNCHECKED" | names > "$RUNNER_TEMP/unchecked.txt"
           comm -23 "$RUNNER_TEMP/all.txt" "$RUNNER_TEMP/passed.txt" > "$RUNNER_TEMP/held.txt"
+          comm -23 "$RUNNER_TEMP/held.txt" "$RUNNER_TEMP/unchecked.txt" > "$RUNNER_TEMP/failed.txt"
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
           if [ -s "$RUNNER_TEMP/held.txt" ]; then
             git fetch --quiet origin main
             while read -r app; do git checkout origin/main -- "apps/$app.json"; done < "$RUNNER_TEMP/held.txt"
-            git commit -am "Keep the old image for apps that did not pass: $(paste -sd, "$RUNNER_TEMP/held.txt" | sed 's/,/, /g')"
+            git commit -am "Keep the old image where no container check passed: $(paste -sd, "$RUNNER_TEMP/held.txt" | sed 's/,/, /g')"
             git push origin auto/profile-updates
           fi
           if [ ! -s "$RUNNER_TEMP/passed.txt" ]; then
-            echo "No bumped app passed its container check, so no pull request: $RUN_URL" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "No bumped app passed a container check, so no pull request: $RUN_URL" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          passed="$(paste -sd, "$RUNNER_TEMP/passed.txt" | sed 's/,/, /g')"
-          held="$(paste -sd, "$RUNNER_TEMP/held.txt" | sed 's/,/, /g')"
-          body="$(printf 'Weekly image updates. Only the image tag in each profile changed (`pc apps update-pins`, patch and minor updates).\n\n**Passed their real-container check (kept):** %s\n\n**Did not pass (old image kept):** %s\n\nTest run: %s\n\nRunning apps keep their current image until they are deployed again.' "$passed" "${held:-none}" "$RUN_URL")"
+          python3 - "$RUNNER_TEMP" bumps/bumps.json "$RUN_URL" > "$RUNNER_TEMP/body.md" <<'PY'
+          import json, sys
+          from pathlib import Path
+          tmp, bumps, run_url = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text()), sys.argv[3]
+          def names(f):
+              return [n for n in (tmp / f).read_text().split() if n]
+          def listed(items):
+              return ", ".join(items) or "none"
+          print("Weekly image updates. Only the image tag in each profile changed (`pc apps update-pins`, patch and minor updates).\n")
+          print(f"**Passed their real-container check (kept):** {listed(names('passed.txt'))}\n")
+          print(f"**Did not pass (old image kept):** {listed(names('failed.txt'))}\n")
+          print(f"**No container check yet (old image kept; add one in tests/container_apps.py):** {listed(names('unchecked.txt'))}\n")
+          majors = [f"{m['app']} `{m['version']}`" for m in bumps.get("majors_available") or []]
+          print(f"**Major versions waiting (read their release notes, then run this workflow with allow_major):** {listed(majors)}\n")
+          errors = [f"{e['app']} ({e['note']})" for e in bumps.get("check_errors") or []]
+          print(f"**Could not check:** {listed(errors)}\n")
+          print(f"Test run: {run_url}\n\nRunning apps keep their current image until they are deployed again.")
+          PY
           if gh pr view auto/profile-updates --json state -q .state 2>/dev/null | grep -qx OPEN; then
-            gh pr edit auto/profile-updates --body "$body"
-          else
-            gh pr create --base main --head auto/profile-updates --title "Weekly app image updates" --body "$body"
+            gh pr edit auto/profile-updates --body-file "$RUNNER_TEMP/body.md"
+          elif ! gh pr create --base main --head auto/profile-updates --title "Weekly app image updates" --body-file "$RUNNER_TEMP/body.md"; then
+            msg="GitHub refused to open the pull request. Turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests, or open it yourself: $COMPARE_URL"
+            echo "::error::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
