@@ -2,7 +2,7 @@
   "name": "darktable",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "darktable",
     "photo",

@@ -13,23 +13,11 @@ import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .categories import DEFAULT_CATEGORY, category_label, normalize_category
 from .config import format_host_port
 from .state_vault import _atomic_write_bytes
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
-
-_CATEGORY_LABELS: dict[str, str] = {
-    "homelab": "Homelab",
-    "it": "IT & Infrastructure",
-    "ai": "AI & Compute",
-    "compute": "AI & Compute",
-    "printfarm": "Print Farm & CAD",
-    "embedded": "Embedded & IoT",
-    "mechatronics": "Mechatronics & Robotics",
-    "materials": "Materials & Lab",
-    "electrical": "Electrical & RF",
-    "gaming": "Gaming",
-}
 
 
 def _clean_text(value: Any, *, max_len: int = 160) -> str:
@@ -89,7 +77,7 @@ def _load_catalog_categories(apps_dir: Path | None = None) -> dict[str, dict[str
         if isinstance(data, dict) and data.get("name"):
             name = _clean_text(data["name"], max_len=64)
             profiles[name] = {
-                "category": _clean_text(data.get("category") or "it", max_len=32).lower(),
+                "category": normalize_category(_clean_text(data.get("category") or "", max_len=32)) or DEFAULT_CATEGORY,
                 "description": _clean_text(data.get("description") or "", max_len=160),
             }
     return profiles
@@ -198,8 +186,9 @@ def render_homepage_services_yaml(
     for app_name in sorted(apps_map.keys()):
         rec = apps_map[app_name]
         prof = profiles.get(app_name) or {}
-        cat_key = str(rec.get("category") or prof.get("category") or "it").strip().lower()
-        cat_label = _CATEGORY_LABELS.get(cat_key, "Services")
+        # The catalog's current category wins over the one saved at deploy time (it may be an old name).
+        cat_key = normalize_category(prof.get("category") or rec.get("category")) or DEFAULT_CATEGORY
+        cat_label = category_label(cat_key)
         tier_lbl = _tier_label(rec)
         group_name = f"{cat_label} ({tier_lbl})"
 

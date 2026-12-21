@@ -2,7 +2,7 @@
   "name": "code-server",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": ["vscode", "ide", "dev", "uniza-fri"],
   "hardware_notes": "Best on 4-6 GB Tier 3 Docker phones; login uses the generated PASSWORD (`pc apps credentials code-server`).",
   "description": "VS Code in the Browser (code-server ARM64) for mobile/LAN remote development",

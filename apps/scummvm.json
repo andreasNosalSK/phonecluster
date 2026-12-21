@@ -2,7 +2,7 @@
   "name": "scummvm",
   "type": "app",
   "mode": "service",
-  "category": "gaming",
+  "category": "retro",
   "tags": [
     "scummvm",
     "adventure",

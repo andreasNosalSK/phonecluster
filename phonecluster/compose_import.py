@@ -33,6 +33,7 @@ from typing import Any
 
 from .apps import VALID_APP_CATEGORIES, analyze_profile_security, validate_profile
 from .appsecrets import SECRET_REF_RE
+from .categories import DEFAULT_CATEGORY, normalize_category
 from .config import validate_app_name
 from .scaffold import (
     RESERVED_CORE_PORTS,
@@ -453,7 +454,7 @@ def convert_compose_service(
     *,
     service: str | None = None,
     name: str | None = None,
-    category: str = "homelab",
+    category: str = DEFAULT_CATEGORY,
     apps_dir: Path | str | None = None,
     description: str = "",
 ) -> dict[str, Any]:
@@ -472,9 +473,9 @@ def convert_compose_service(
         raise ComposeError(f"service {service!r} must be a map of settings")
 
     app = validate_app_name(re.sub(r"[^a-z0-9_-]+", "-", str(name or service).lower()).strip("-_")[:48] or "imported-app")
-    clean_category = str(category or "homelab").strip().lower()
-    if clean_category not in VALID_APP_CATEGORIES:
-        raise ComposeError(f"category must be one of {', '.join(VALID_APP_CATEGORIES)} (got {clean_category!r})")
+    clean_category = normalize_category(category)  # old names map to their new category
+    if clean_category is None:
+        raise ComposeError(f"category must be one of {', '.join(VALID_APP_CATEGORIES)} (got {category!r})")
 
     warnings: list[str] = []
     notes: list[str] = []

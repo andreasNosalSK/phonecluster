@@ -506,7 +506,7 @@ def build_test_profile(port: int) -> dict[str, Any]:
         "name": TEST_APP_NAME,
         "type": "app",
         "mode": "service",
-        "category": "it",
+        "category": "dev",
         "tags": ["selftest"],
         "description": "Temporary echo service deployed and removed by pc selftest",
         "arch": "any",

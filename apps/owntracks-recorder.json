@@ -2,15 +2,14 @@
   "name": "owntracks-recorder",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "owntracks",
     "gps",
     "location",
     "timeline",
     "maps",
-    "mqtt",
-    "homelab"
+    "mqtt"
   ],
   "hardware_notes": "Private GPS location timeline on embedded LMDB (8285/tcp, HTTP /pub standalone; set OTR_HOST+OTR_PORT=1883 for Mosquitto MQTT). Protected by LAN allow_from + cluster login. ~64 MB RAM.",
   "description": "OwnTracks Recorder Private Self-Hosted GPS Location History & Map Timeline (8285/tcp)",

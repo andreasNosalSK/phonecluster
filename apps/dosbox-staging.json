@@ -1,0 +1,90 @@
+{
+  "name": "dosbox-staging",
+  "type": "app",
+  "mode": "service",
+  "category": "retro",
+  "tags": [
+    "dosbox",
+    "dosbox-staging",
+    "dos",
+    "retro",
+    "emulator",
+    "gaming"
+  ],
+  "hardware_notes": "Browser DOSBox Staging behind a generated login (pc apps credentials dosbox-staging). amd64 image: PC workers. Light. DOS games you own go in ~/phonecluster/docker-data/dosbox-staging/config; many are freeware.",
+  "description": "DOSBox Staging in the browser: classic DOS games and programs (PC workers only)",
+  "arch": "amd64",
+  "arches": [
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "dosbox-staging",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 3072,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 3073,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PUID": "0",
+    "PGID": "0",
+    "TITLE": "DOSBox Staging",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:dosbox-staging}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/dosbox-staging:v0.83.1-ls55",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ]
+    }
+  }
+}

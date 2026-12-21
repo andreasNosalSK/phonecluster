@@ -2,15 +2,14 @@
   "name": "silverbullet",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "notes",
   "tags": [
     "silverbullet",
     "wiki",
     "markdown",
     "notes",
     "lua",
-    "knowledge",
-    "homelab"
+    "knowledge"
   ],
   "hardware_notes": "Local-first Markdown and Lua personal wiki on flat files (3076/tcp, Rust slim image). First visit opens the Setup Wizard to configure spaces and login accounts. ~64 MB RAM.",
   "description": "SilverBullet Local-First Programmable Markdown & Lua Personal Wiki (3076/tcp, Rust slim)",

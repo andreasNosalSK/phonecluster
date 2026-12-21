@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import gzip
+import html
 import http.client
 import ipaddress
 import json
@@ -41,6 +42,7 @@ from .auth import (
     verify_token,
 )
 from .bundled import bundled_script
+from .categories import CATEGORIES, DEFAULT_CATEGORY, categories_for_ui
 from .config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
@@ -1500,25 +1502,13 @@ DASHBOARD_HTML = r"""<!doctype html>
         </div>
         <div id="apps-category-pills" class="chips cat-pills" style="margin-bottom:8px;" role="group" aria-label="Filter apps by category">
           <button type="button" class="small primary" data-cat="all" aria-pressed="true" onclick="setAppCategory('all')">All</button>
-          <button type="button" class="small" data-cat="homelab" aria-pressed="false" onclick="setAppCategory('homelab')">Homelab</button>
-          <button type="button" class="small" data-cat="ai" aria-pressed="false" onclick="setAppCategory('ai')">Local AI</button>
-          <button type="button" class="small" data-cat="it" aria-pressed="false" onclick="setAppCategory('it')">IT &amp; DevOps</button>
-          <button type="button" class="small" data-cat="gaming" aria-pressed="false" onclick="setAppCategory('gaming')">Gaming &amp; Emulators</button>
-          <button type="button" class="small" data-cat="printfarm" aria-pressed="false" onclick="setAppCategory('printfarm')">Print Farm &amp; AI</button>
-          <button type="button" class="small" data-cat="embedded" aria-pressed="false" onclick="setAppCategory('embedded')">Computer Eng / Embedded</button>
-          <button type="button" class="small" data-cat="mechatronics" aria-pressed="false" onclick="setAppCategory('mechatronics')">Mechatronics</button>
-          <button type="button" class="small" data-cat="electrical" aria-pressed="false" onclick="setAppCategory('electrical')">Electrical</button>
-          <button type="button" class="small" data-cat="materials" aria-pressed="false" onclick="setAppCategory('materials')">Materials</button>
-          <button type="button" class="small" data-cat="compute" aria-pressed="false" onclick="setAppCategory('compute')">Compute</button>
+<!--APP_CATEGORY_PILLS-->
           <button type="button" class="small" data-cat="custom" aria-pressed="false" onclick="setAppCategory('custom')">Custom</button>
         </div>
         <div id="apps-collection-pills" class="chips cat-pills sub-pills" style="margin-bottom:10px;" role="group" aria-label="Quick collections">
           <button type="button" class="small primary" data-col="all" aria-pressed="true" onclick="setAppCollection('all')">All collections</button>
           <button type="button" class="small" data-col="starters" aria-pressed="false" onclick="setAppCollection('starters')">★ Starter Stacks</button>
-          <button type="button" class="small" data-col="emulators" aria-pressed="false" onclick="setAppCollection('emulators')">🕹️ Emulators</button>
           <button type="button" class="small" data-col="browser_gui" aria-pressed="false" onclick="setAppCollection('browser_gui')">🖥️ Browser Desktop &amp; Office</button>
-          <button type="button" class="small" data-col="media" aria-pressed="false" onclick="setAppCollection('media')">🎨 Media &amp; Creative</button>
-          <button type="button" class="small" data-col="cad" aria-pressed="false" onclick="setAppCollection('cad')">📐 3D Slicers &amp; CAD</button>
         </div>
         <div id="app-detail-backdrop" class="detail-backdrop" hidden onclick="closeAppDetail()"></div>
         <div id="app-detail" class="app-detail" hidden aria-live="polite" role="dialog" aria-modal="true" aria-labelledby="app-detail-title">
@@ -1578,12 +1568,7 @@ DASHBOARD_HTML = r"""<!doctype html>
             <div class="field">
               <label for="compose-category">Category</label>
               <select id="compose-category">
-                <option value="homelab" selected>Homelab</option>
-                <option value="it">IT &amp; DevOps</option>
-                <option value="ai">Local AI</option>
-                <option value="gaming">Gaming &amp; Emulators</option>
-                <option value="printfarm">Print Farm &amp; AI</option>
-                <option value="compute">Compute</option>
+<!--APP_CATEGORY_OPTIONS-->
               </select>
             </div>
           </div>
@@ -7965,11 +7950,9 @@ let activeAppCollection = 'all';
 let _appDetailReqSeq = 0;
 let _appDetailReturnFocus = null;
 
-const _APP_CAT_BASE_LABELS = {
-  all: 'All', homelab: 'Homelab', ai: 'Local AI', it: 'IT & DevOps', gaming: 'Gaming & Emulators',
-  printfarm: 'Print Farm & AI', embedded: 'Computer Eng / Embedded', mechatronics: 'Mechatronics',
-  electrical: 'Electrical', materials: 'Materials', compute: 'Compute', custom: 'Custom',
-};
+// App categories (id, label, short, icon, about) come from phonecluster/categories.py.
+const APP_CATEGORIES = /*APP_CATEGORIES_JSON*/[];
+const _APP_CAT_BASE_LABELS = Object.assign({ all: 'All' }, Object.fromEntries(APP_CATEGORIES.map(c => [c.id, c.short])), { custom: 'Custom' });
 
 const _NON_HTTP_TCP_PORTS = new Set([
   22, 53, 139, 445, 1883, 2049, 2222, 2456, 2457, 3306, 5432, 6379,
@@ -8058,25 +8041,13 @@ function _profileFitsCluster(p, caps) {
 
 function _matchesAppCollection(p, col) {
   if (!col || col === 'all') return true;
+  // Collections cut across categories (Emulators, Media and 3D Printing are categories now).
   const tags = Array.isArray(p.tags) ? p.tags.map(t => String(t).toLowerCase()) : [];
-  const desc = String(p.description || '').toLowerCase();
-  const name = String(p.name || '').toLowerCase();
   if (col === 'starters') {
     return p.type === 'stack' && (/^(start here|recommended|one phone)/i.test(String(p.description || '')) || tags.includes('starter'));
   }
-  if (col === 'emulators') {
-    return _isGamepadProfile(p) || tags.some(t => ['emulator', 'retro', 'gamepad', 'console', 'ps2', 'ps1', 'psp', 'n64', 'gba', 'snes', 'nes', 'dreamcast', 'gamecube', 'wii', 'ds', '3ds', 'arcade'].includes(t));
-  }
   if (col === 'browser_gui') {
     return _isBrowserGuiProfile(p) && !_isGamepadProfile(p);
-  }
-  if (col === 'media') {
-    return tags.some(t => ['creative', 'photo', 'video', 'audio', 'music', 'drawing', 'blender', 'gimp', 'inkscape', 'kdenlive', 'obs', 'audacity', 'darktable', 'krita', 'jellyfin', 'immich', 'navidrome', 'media'].includes(t))
-      || /gimp|inkscape|blender|kdenlive|krita|audacity|darktable|jellyfin|immich|navidrome/.test(name);
-  }
-  if (col === 'cad') {
-    return p.category === 'printfarm' || tags.some(t => ['3d-printing', 'slicer', 'cad', 'openscad', 'freecad', 'kicad', 'prusa', 'orca', 'cura', 'bambu', 'klipper', 'octoprint'].includes(t))
-      || /freecad|openscad|kicad|bambu|cura|orca|prusa|klipper|octoprint/.test(name + ' ' + desc);
   }
   return true;
 }
@@ -8186,22 +8157,26 @@ function renderAppCatalog() {
   const catCounts = { all: baseMatches.length, custom: 0 };
   for (const p of baseMatches) {
     if (p.source === 'custom') catCounts.custom = (catCounts.custom || 0) + 1;
-    const c = p.category || 'it';
+    const c = p.category || 'other';
     catCounts[c] = (catCounts[c] || 0) + 1;
   }
   const catBox = document.getElementById('apps-category-pills');
   if (catBox) {
+    const catTotals = {};
+    for (const p of appCatalogCache) catTotals[p.category || 'other'] = (catTotals[p.category || 'other'] || 0) + 1;
     for (const btn of catBox.querySelectorAll('button[data-cat]')) {
       const c = btn.dataset.cat;
       const base = _APP_CAT_BASE_LABELS[c] || c;
       const n = catCounts[c] || 0;
       btn.textContent = appCatalogCache.length ? (base + ' (' + n + ')') : base;
+      // A category with no profiles at all (only "Other" today) stays out of the way.
+      btn.hidden = Boolean(appCatalogCache.length) && c !== 'all' && c !== 'custom' && c !== activeAppCategory && !catTotals[c];
     }
   }
 
   const filtered = baseMatches.filter(p => {
     if (activeAppCategory === 'custom') return p.source === 'custom';
-    if (activeAppCategory !== 'all') return (p.category || 'it') === activeAppCategory;
+    if (activeAppCategory !== 'all') return (p.category || 'other') === activeAppCategory;
     return true;
   });
   if (words.length) {
@@ -8236,7 +8211,7 @@ function renderAppCatalog() {
       ? (catOrder(a) - catOrder(b) || roleRank(a) - roleRank(b) || String(a.name).localeCompare(String(b.name)))
       : (words.length ? 0 : (roleRank(a) - roleRank(b) || String(a.name).localeCompare(String(b.name)))))) {
     const kind = appKind(p);
-    const cat = p.source === 'custom' ? 'custom' : (p.category || 'it');
+    const cat = p.source === 'custom' ? 'custom' : (p.category || 'other');
     if (grouped && cat !== lastCat) {
       lastCat = cat;
       const head = document.createElement('div');
@@ -8248,7 +8223,7 @@ function renderAppCatalog() {
       label.textContent = APP_CAT_LABELS[cat] || cat;
       const count = document.createElement('span');
       count.className = 'hint mono';
-      count.textContent = String(filtered.filter(x => (x.source === 'custom' ? 'custom' : (x.category || 'it')) === cat).length);
+      count.textContent = String(filtered.filter(x => (x.source === 'custom' ? 'custom' : (x.category || 'other')) === cat).length);
       head.append(ic, label, count);
       grid.appendChild(head);
     }
@@ -8342,19 +8317,12 @@ function renderAppCatalog() {
 let activeAppDetail = '';
 let activeAppDetailOptIn = false;
 
-const APP_CAT_ICONS = {
-  printfarm: '🖨️', embedded: '🔌', mechatronics: '🤖', materials: '🧪', electrical: '⚡', ai: '🧠',
-  it: '🛠️', homelab: '🏠', gaming: '🎮', compute: '🧮', custom: '⭐',
-};
-const APP_CAT_LABELS = {
-  printfarm: 'Print farm & AI', embedded: 'Computer eng / embedded', mechatronics: 'Mechatronics & robotics',
-  materials: 'Materials & physics', electrical: 'Electrical', ai: 'Local AI', it: 'IT & DevOps',
-  homelab: 'Homelab & smart home', gaming: 'Gaming & Emulators', compute: 'Compute', custom: 'Your profiles',
-};
-const APP_CAT_ORDER = ['homelab', 'ai', 'it', 'gaming', 'printfarm', 'embedded', 'mechatronics', 'electrical', 'materials', 'compute', 'custom'];
+const APP_CAT_ICONS = Object.assign(Object.fromEntries(APP_CATEGORIES.map(c => [c.id, c.icon])), { custom: '⭐' });
+const APP_CAT_LABELS = Object.assign(Object.fromEntries(APP_CATEGORIES.map(c => [c.id, c.label])), { custom: 'Your profiles' });
+const APP_CAT_ORDER = APP_CATEGORIES.map(c => c.id).concat(['custom']);
 
 function catOrder(p) {
-  const c = p.source === 'custom' ? 'custom' : (p.category || 'it');
+  const c = p.source === 'custom' ? 'custom' : (p.category || 'other');
   const i = APP_CAT_ORDER.indexOf(c);
   return i < 0 ? 99 : i;
 }
@@ -10022,7 +9990,7 @@ async function convertComposeInput() {
       compose: rawTxt,
       service: (document.getElementById('compose-service-name')?.value || '').trim(),
       name: (document.getElementById('compose-app-name')?.value || '').trim(),
-      category: (document.getElementById('compose-category')?.value || 'homelab').trim(),
+      category: (document.getElementById('compose-category')?.value || 'other').trim(),
     };
     const data = await authPost('/api/apps/import-compose', payload);
     if (!data || !data.ok || !data.profile) {
@@ -12612,6 +12580,32 @@ scheduleRefresh();
 </body>
 </html>
 """
+
+
+def _with_app_categories(page: str) -> str:
+    """Fill in the category buttons, compose-import choices and JS list from categories.py."""
+    pills = "\n".join(
+        f'          <button type="button" class="small" data-cat="{c.id}" aria-pressed="false" '
+        f"title=\"{html.escape(c.about)}\" onclick=\"setAppCategory('{c.id}')\">{html.escape(c.short)}</button>"
+        for c in CATEGORIES
+    )
+    options = "\n".join(
+        f'                <option value="{c.id}"{" selected" if c.id == DEFAULT_CATEGORY else ""}>{html.escape(c.label)}</option>'
+        for c in CATEGORIES
+    )
+    data = json.dumps(categories_for_ui(), ensure_ascii=True).replace("</", "<\\/")
+    for marker, value in (
+        ("<!--APP_CATEGORY_PILLS-->", pills),
+        ("<!--APP_CATEGORY_OPTIONS-->", options),
+        ("/*APP_CATEGORIES_JSON*/[]", data),
+    ):
+        if page.count(marker) != 1:
+            raise RuntimeError(f"dashboard page lost its {marker} marker")
+        page = page.replace(marker, value)
+    return page
+
+
+DASHBOARD_HTML = _with_app_categories(DASHBOARD_HTML)
 
 
 _STATIC_GZIP_LOCK = threading.Lock()
@@ -16334,7 +16328,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     compose_data,
                     service=(raw_service or "").strip() or None,
                     name=(raw_name or "").strip() or None,
-                    category=(raw_cat or "").strip() or "homelab",
+                    category=(raw_cat or "").strip() or DEFAULT_CATEGORY,
                     apps_dir=ctrl.apps.catalog.apps_dir,
                     description=(raw_desc or "").strip(),
                 )

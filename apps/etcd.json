@@ -2,7 +2,7 @@
   "name": "etcd",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "databases",
   "tags": [
     "etcd",
     "kv",

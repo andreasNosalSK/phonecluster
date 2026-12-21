@@ -2,7 +2,7 @@
   "name": "matrix-conduit",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "matrix",
     "conduit",

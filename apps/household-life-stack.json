@@ -1,14 +1,13 @@
 {
   "name": "household-life-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "wallos",
     "donetick",
     "mealie",
     "homebox",
     "household",
-    "homelab",
     "stack"
   ],
   "hardware_notes": "Complete SQLite household suite (~700 MB total): Wallos subscriptions (8282), Donetick chores (2021), Mealie recipes (9925) and Homebox inventory (7745). Open each on first visit to create accounts.",

@@ -1,7 +1,7 @@
 {
   "name": "knowledge-stash-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "notes",
   "tags": ["memos", "linkding", "stirling-pdf", "knowledge", "notes", "stack"],
   "hardware_notes": "Self-hosted personal knowledge suite: Memos (5230) + Linkding (9092) + Stirling-PDF (8096).",
   "description": "Personal Knowledge Stash Stack: Memos Notes -> Linkding Bookmarks -> Stirling-PDF",

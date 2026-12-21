@@ -2,7 +2,7 @@
   "name": "languagetool",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "office",
   "tags": [
     "languagetool",
     "grammar",

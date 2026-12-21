@@ -2,15 +2,14 @@
   "name": "duplicati",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "duplicati",
     "backup",
     "encrypted",
     "cloud",
     "s3",
-    "b2",
-    "homelab"
+    "b2"
   ],
   "hardware_notes": "Encrypted, scheduled backups to the cloud (S3, B2, Google Drive...), a NAS or a disk (8949). Put what to back up in ~/phonecluster/docker-data/duplicati/source; local backups land in .../backups. Login: pc apps credentials duplicati. Needs free storage.",
   "description": "Duplicati Encrypted Backups to cloud and NAS (8949/tcp, login created on first start)",

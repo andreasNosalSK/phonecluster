@@ -2,7 +2,7 @@
   "name": "wyoming-whisper",
   "type": "app",
   "mode": "service",
-  "category": "ai",
+  "category": "smarthome",
   "tags": ["wyoming", "whisper", "stt", "voice", "homeassistant", "ai"],
   "hardware_notes": "Local ARM64 Whisper speech-to-text for Home Assistant Assist (10300/tcp). CPU-intensive inference; thermal_pausable=true auto-pauses on overheat.",
   "description": "Wyoming Faster-Whisper Offline Speech-to-Text Server for Home Assistant Assist (10300/tcp)",

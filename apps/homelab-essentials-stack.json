@@ -1,7 +1,7 @@
 {
   "name": "homelab-essentials-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "network",
   "tags": [
     "certificates",
     "latency",
@@ -11,7 +11,6 @@
     "smokeping",
     "healthchecks",
     "duplicati",
-    "homelab",
     "stack"
   ],
   "hardware_notes": "Homelab basics on your phones: a certificate authority for local HTTPS (step-ca, 8947), internet latency graphs (SmokePing, 8950), alerts for missed cron jobs and backups (Healthchecks, 8943) and encrypted backups (Duplicati, 8949). About 1.5 GB RAM in total.",

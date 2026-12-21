@@ -1,0 +1,35 @@
+{
+  "name": "victoria-observability-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "victoria-metrics",
+    "victorialogs",
+    "grafana",
+    "logs",
+    "metrics",
+    "stack"
+  ],
+  "hardware_notes": "Metrics and logs in about 700 MB RAM: VictoriaMetrics (8428) and VictoriaLogs (8954) store them and Grafana (3002) shows both. Point Prometheus scrapers and log shippers at them.",
+  "description": "Lightweight Observability Stack: VictoriaMetrics + VictoriaLogs + Grafana",
+  "services": [
+    {
+      "app": "victoria-metrics",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "victorialogs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

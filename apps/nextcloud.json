@@ -2,14 +2,13 @@
   "name": "nextcloud",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "nextcloud",
     "cloud",
     "files",
     "calendar",
-    "contacts",
-    "homelab"
+    "contacts"
   ],
   "hardware_notes": "Your own cloud (8073): files, calendar, contacts. The admin is created on first start with a generated password (pc apps credentials nextcloud); SQLite storage. Needs a 4 GB+ phone.",
   "description": "Nextcloud Files, Calendar and Contacts (8073/tcp, admin created on first start)",

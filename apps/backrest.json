@@ -1,0 +1,87 @@
+{
+  "name": "backrest",
+  "type": "app",
+  "mode": "service",
+  "category": "files",
+  "tags": [
+    "backrest",
+    "restic",
+    "backup",
+    "snapshots",
+    "encryption",
+    "web-ui"
+  ],
+  "hardware_notes": "Web UI for restic backups (8953): plans, schedules, browsing and restores, to restic-rest-server, S3 or cloud. Put what to back up in ~/phonecluster/docker-data/backrest/source. The first visit sets the login.",
+  "description": "Backrest Web UI for restic Backups & Restores (8953/tcp, login set on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "backrest",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9898,
+      "expose": 8953,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9898,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "BACKREST_PORT": "0.0.0.0:9898",
+    "BACKREST_DATA": "/data",
+    "BACKREST_CONFIG": "/config/config.json",
+    "BACKREST_RESTIC_COMMAND": "/bin/restic",
+    "XDG_CACHE_HOME": "/cache",
+    "TMPDIR": "/tmp"
+  },
+  "require_cluster_login": true,
+  "adapters": {
+    "tier3_docker": {
+      "image": "garethgeorge/backrest:v1.15.1",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        },
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "cache",
+          "container": "/cache"
+        },
+        {
+          "subpath": "source",
+          "container": "/source"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

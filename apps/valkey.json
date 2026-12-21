@@ -2,7 +2,7 @@
   "name": "valkey",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "databases",
   "tags": [
     "valkey",
     "redis",

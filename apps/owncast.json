@@ -2,15 +2,14 @@
   "name": "owncast",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "owncast",
     "streaming",
     "live",
     "rtmp",
     "video",
-    "media",
-    "homelab"
+    "media"
   ],
   "hardware_notes": "Self-hosted Twitch-style live streaming server (8284/tcp web UI, 1935/tcp RTMP ingest). Admin login at /admin uses generated password (pc apps credentials owncast). Thermal-pausable; 256 MB+ RAM.",
   "description": "Owncast Self-Hosted Live Video Streaming & Chat Server (8284/tcp Web, 1935/tcp RTMP)",

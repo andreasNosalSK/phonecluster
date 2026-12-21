@@ -2,7 +2,7 @@
   "name": "prometheus",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "monitoring",
   "tags": ["prometheus", "metrics", "tsdb", "observability"],
   "hardware_notes": "ARM64 Prometheus metrics scraper & TSDB on Tier 3 Snap Docker (9090/tcp) with Snap-safe data mount.",
   "description": "Prometheus Time-Series Metrics Collector & Alerting Engine (9090/tcp)",

@@ -1,7 +1,7 @@
 {
   "name": "electrical-embedded-lab-stack",
   "type": "stack",
-  "category": "electrical",
+  "category": "engineering",
   "tags": ["electrical", "embedded", "dsp", "canbus", "jupyter", "mqtt", "uniza-fri", "stack"],
   "hardware_notes": "1-Click Electrical, Automotive & Signal Lab: Mosquitto MQTT -> DSP Signal Workbench -> CAN-Bus ECU Analyzer -> Engineering JupyterLab. Retrieve generated tokens with `pc apps credentials electrical-embedded-lab-stack`.",
   "description": "1-Click Electrical & Embedded Lab Stack: Mosquitto MQTT -> DSP Workbench -> CAN-Bus Analyzer -> JupyterLab",

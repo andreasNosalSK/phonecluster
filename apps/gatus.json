@@ -2,7 +2,7 @@
   "name": "gatus",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "monitoring",
   "tags": [
     "gatus",
     "status",

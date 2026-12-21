@@ -446,13 +446,13 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
                 rc = cli_main(argv)
             return rc, out_b.getvalue(), err_b.getvalue()
 
-        # pc app catalog --category embedded --json
+        # pc app catalog --category embedded --json: the old name still lists its profiles, now under "engineering"
         rc, out, err = _run_cli(["app", "catalog", "--category", "embedded", "--json"])
         self.assertEqual(rc, 0, err)
         emb = json.loads(out)["profiles"]
         emb_names = {p["name"] for p in emb}
         self.assertTrue({"embedded-arm-ci-lab", "vhdl-fpga-lab", "canbus-automotive-lab", "dsp-signal-workbench", "fri-student-devkit-stack"}.issubset(emb_names))
-        self.assertTrue(all(p["category"] == "embedded" for p in emb))
+        self.assertTrue(all(p["category"] == "engineering" for p in emb))
 
         # pc app catalog --category printfarm --json
         rc, out, err = _run_cli(["app", "catalog", "--category", "printfarm", "--json"])
@@ -495,7 +495,7 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
                 self.assertEqual(code, 200)
                 data = json.loads(raw)
                 self.assertTrue(len(data["profiles"]) >= 7)
-                self.assertTrue(all(p["category"] == "embedded" for p in data["profiles"]))
+                self.assertTrue(all(p["category"] == "engineering" for p in data["profiles"]))  # old name, new home
 
                 code2, raw2 = _http_req(f"http://127.0.0.1:{port}/api/apps/catalog?category=embedded&search=vhdl", headers=hdrs)
                 self.assertEqual(code2, 200)

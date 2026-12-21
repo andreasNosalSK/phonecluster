@@ -2,7 +2,7 @@
   "name": "mailpit",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": [
     "mailpit",
     "smtp",

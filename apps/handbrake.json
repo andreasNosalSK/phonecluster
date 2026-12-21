@@ -2,7 +2,7 @@
   "name": "handbrake",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "handbrake",
     "video",

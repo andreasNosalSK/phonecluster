@@ -1,7 +1,7 @@
 {
   "name": "homelab-backup-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "kopia",
     "seaweedfs",

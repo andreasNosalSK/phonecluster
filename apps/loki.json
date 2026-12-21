@@ -2,7 +2,7 @@
   "name": "loki",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "monitoring",
   "tags": [
     "loki",
     "logs",

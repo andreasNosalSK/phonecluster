@@ -1,7 +1,7 @@
 {
   "name": "private-web-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "notes",
   "tags": [
     "whoogle",
     "rss-bridge",

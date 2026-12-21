@@ -68,12 +68,12 @@ class TestUpdatedAndNewUsageTemplates(unittest.TestCase):
         for stack_name, expected_cat, expected_apps in (
             (
                 "mechatronics-robotics-lab-stack",
-                "mechatronics",
+                "engineering",
                 ["mosquitto", "nodered-plc-lab", "vibration-fft-analyzer", "ros2-foxglove-edge"],
             ),
             (
                 "electrical-embedded-lab-stack",
-                "electrical",
+                "engineering",
                 ["mosquitto", "dsp-signal-workbench", "canbus-automotive-lab", "engineering-jupyter-lab"],
             ),
         ):

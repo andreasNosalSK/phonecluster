@@ -2,12 +2,11 @@
   "name": "gotify",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "monitoring",
   "tags": [
     "gotify",
     "notifications",
-    "push",
-    "homelab"
+    "push"
   ],
   "hardware_notes": "Push notifications to your phones (8070). The admin is created on first start (pc apps credentials gotify); sign-ups stay closed. Tiny: 64 MB RAM.",
   "description": "Gotify Push Notification Server with Android app (8070/tcp, admin created on first start)",

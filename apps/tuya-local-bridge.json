@@ -2,7 +2,7 @@
   "name": "tuya-local-bridge",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "smarthome",
   "tags": ["tuya", "tinytuya", "smart-home", "lan", "mqtt", "rest", "purifier", "smart-plug"],
   "hardware_notes": "LAN-only Tuya Wi-Fi DPS bridge (8196/tcp); Tier 2 venv installs tinytuya automatically; local_keys stored chmod 600 and redacted in GET.",
   "description": "Lightweight LAN-Only Tuya Wi-Fi Device Bridge (REST + MQTT DPS Control for Smart Plugs, Purifiers, Fans & Monitors)",

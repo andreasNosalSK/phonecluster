@@ -2,7 +2,7 @@
   "name": "postgres-db",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "databases",
   "tags": ["postgres", "postgresql", "sql", "database", "uniza-fri"],
   "hardware_notes": "PostgreSQL 16 on Tier 3 Docker (Snap-safe pgdata mount) or Tier 2 Debian native; change POSTGRES_PASSWORD before LAN use.",
   "description": "PostgreSQL 16 Relational Database Server (5432/tcp, Tier 3 Docker or Tier 2 Debian)",

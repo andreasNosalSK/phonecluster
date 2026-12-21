@@ -2,13 +2,12 @@
   "name": "privatebin",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "privatebin",
     "pastebin",
     "encryption",
-    "privacy",
-    "homelab"
+    "privacy"
   ],
   "hardware_notes": "Encrypted pastebin (8072): pastes are encrypted in the browser, so the server never sees them. No login by design; deploy with --allow-from to limit who can paste.",
   "description": "PrivateBin Zero-Knowledge Encrypted Pastebin (8072/tcp)",

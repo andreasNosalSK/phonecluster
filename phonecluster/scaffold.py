@@ -23,6 +23,7 @@ from .apps import (
     default_apps_dir,
     validate_profile,
 )
+from .categories import DEFAULT_CATEGORY, normalize_category
 from .config import validate_app_name
 
 LOG = logging.getLogger("phonecluster.scaffold")
@@ -161,7 +162,7 @@ def scaffold_custom_profile(
     internal_port: int = 8080,
     expose_port: int | None = None,
     proto: str = "tcp",
-    category: str = "homelab",
+    category: str = DEFAULT_CATEGORY,
     description: str = "",
     min_ram_mb: int = 128,
     max_ram_mb: int = 512,
@@ -188,10 +189,10 @@ def scaffold_custom_profile(
     if isinstance(internal_port, bool) or not isinstance(internal_port, int) or not (1 <= internal_port <= 65535):
         raise ValueError(f"Invalid internal_port: {internal_port!r} (must be 1..65535)")
 
-    clean_category = str(category or "homelab").strip().lower() or "homelab"
-    if clean_category not in VALID_APP_CATEGORIES:
+    clean_category = normalize_category(category)  # old names map to their new category
+    if clean_category is None:
         raise ValueError(
-            f"Profile category must be one of {', '.join(VALID_APP_CATEGORIES)} (got {clean_category!r})"
+            f"Profile category must be one of {', '.join(VALID_APP_CATEGORIES)} (got {category!r})"
         )
 
     chosen_port = select_free_port(

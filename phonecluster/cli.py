@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .categories import CATEGORY_IDS, DEFAULT_CATEGORY, legacy_hint, normalize_category
 from .config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
@@ -3746,7 +3747,7 @@ def _apps_browse(args: argparse.Namespace, action: str) -> int:
             tags = ", ".join(c["top_tags"][:4])
             print(f"  {c['category']:<13} {c['count']:>3}  {c['label']}" + (f"  ({tags})" if tags else ""))
         print()
-        print("Browse:  pc apps list --category homelab     pc apps search mqtt     pc apps tags")
+        print("Browse:  pc apps list --category media       pc apps search mqtt     pc apps tags")
         print("Inspect: pc apps info <name>                 (ports, tiers, logins, what deploy will do)")
         print("Deploy:  pc apps deploy <name>               pc apps ps    pc apps logs <name>")
         return 0
@@ -3780,6 +3781,9 @@ def _apps_browse(args: argparse.Namespace, action: str) -> int:
         return 0
 
     cat_filter = str(getattr(args, "category", "") or "").strip().lower()
+    if cat_filter and cat_filter not in {"all", "custom"} and legacy_hint(cat_filter):
+        print(f"Note: {legacy_hint(cat_filter)}", file=sys.stderr)
+        cat_filter = normalize_category(cat_filter) or cat_filter
     if cat_filter and cat_filter not in {"all", "custom"} and cat_filter not in VALID_APP_CATEGORIES:
         print(
             f"Error: unknown category '{cat_filter}' (valid: {', '.join(VALID_APP_CATEGORIES)}, custom, all)",
@@ -3806,7 +3810,7 @@ def _apps_browse(args: argparse.Namespace, action: str) -> int:
         return 0
     grouped: dict[str, list[dict[str, Any]]] = {}
     for p in matches:
-        grouped.setdefault(str(p.get("category") or "it"), []).append(p)
+        grouped.setdefault(str(p.get("category") or DEFAULT_CATEGORY), []).append(p)
     order = [c for c in VALID_APP_CATEGORIES if c in grouped] + sorted(c for c in grouped if c not in VALID_APP_CATEGORIES)
     for idx, cat in enumerate(order):
         if idx:
@@ -3878,7 +3882,7 @@ def _apps_import_compose(args: argparse.Namespace, src: Path) -> int | None:
             parse_compose(text),
             service=getattr(args, "service", None),
             name=getattr(args, "name", None),
-            category=getattr(args, "category", "homelab") or "homelab",
+            category=getattr(args, "category", DEFAULT_CATEGORY) or DEFAULT_CATEGORY,
         )
         path = None
         if getattr(args, "write", False) or getattr(args, "yes", False):
@@ -4421,7 +4425,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 internal_port=int(getattr(args, "internal_port", 8080)),
                 expose_port=getattr(args, "port", None),
                 proto=str(getattr(args, "proto", "tcp") or "tcp"),
-                category=str(getattr(args, "category", "homelab") or "homelab"),
+                category=str(getattr(args, "category", DEFAULT_CATEGORY) or DEFAULT_CATEGORY),
                 description=str(getattr(args, "description", "") or ""),
                 min_ram_mb=int(getattr(args, "min_ram", 128)),
                 max_ram_mb=int(getattr(args, "max_ram", 512)),
@@ -7759,7 +7763,7 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_apps_list.add_argument(
         "--category",
         default="",
-        help="Filter by category (embedded, printfarm, mechatronics, materials, electrical, ai, it, homelab, gaming, compute, custom)",
+        help=f"Filter by category ({', '.join(CATEGORY_IDS)}, custom); see `pc apps categories`",
     )
     p_apps_list.add_argument("--tag", default="", help="Only profiles with this tag (see `pc apps tags`)")
     p_apps_list.add_argument("--type", dest="kind", choices=["app", "stack", "toolchain"], default="", help="Only apps, stacks or toolchains")
@@ -7843,7 +7847,7 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_apps_imp.add_argument("--overwrite", action="store_true", help="Overwrite an existing custom profile")
     p_apps_imp.add_argument("--service", default=None, help="Compose: the service to convert (needed when there are several)")
     p_apps_imp.add_argument("--name", default=None, help="Compose: profile name (default: the service name)")
-    p_apps_imp.add_argument("--category", default="homelab", help="Compose: catalog category (default: homelab)")
+    p_apps_imp.add_argument("--category", default=DEFAULT_CATEGORY, help=f"Compose: catalog category (default: {DEFAULT_CATEGORY}; see `pc apps categories`)")
     p_apps_imp.add_argument("--write", action="store_true", help="Compose: save the converted profile to apps/custom/")
     p_apps_imp.add_argument("--allow-latest", action="store_true", help="Compose: save even if the image is :latest or untagged")
     p_apps_imp.add_argument("--json", action="store_true", help="Output raw JSON")
@@ -7918,7 +7922,7 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_apps_scf.add_argument("--internal-port", type=int, default=8080, help="Container internal port (default: 8080)")
     p_apps_scf.add_argument("--port", type=int, default=None, help="Host/Ingress expose port (auto-selects unused port if omitted)")
     p_apps_scf.add_argument("--proto", choices=["tcp", "udp"], default="tcp", help="Port protocol (default: tcp)")
-    p_apps_scf.add_argument("--category", default="homelab", help="Catalog category (default: homelab)")
+    p_apps_scf.add_argument("--category", default=DEFAULT_CATEGORY, help=f"Catalog category (default: {DEFAULT_CATEGORY}; see `pc apps categories`)")
     p_apps_scf.add_argument("--description", default="", help="Short description")
     p_apps_scf.add_argument("--min-ram", type=int, default=128, help="Minimum RAM MB (default: 128)")
     p_apps_scf.add_argument("--max-ram", type=int, default=512, help="Maximum RAM cap MB (default: 512)")

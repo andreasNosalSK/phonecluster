@@ -2,7 +2,7 @@
   "name": "surrealdb",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "databases",
   "tags": [
     "surrealdb",
     "database",

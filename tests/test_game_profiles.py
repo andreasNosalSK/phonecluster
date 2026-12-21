@@ -141,4 +141,4 @@ class TestEmulators(unittest.TestCase):
                 self.assertNotIn("NO_GAMEPAD", env, "an emulator without controllers is no use")
                 self.assertEqual(env["PASSWORD"], "{{secret:%s}}" % name)
                 self.assertTrue(prof["thermal_pausable"])
-                self.assertEqual(prof["category"], "gaming")
+                self.assertEqual(prof["category"], "retro")

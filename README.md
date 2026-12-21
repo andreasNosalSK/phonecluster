@@ -106,13 +106,33 @@ hostname settings. Details: [Security Architecture](docs/SECURITY.md#4-dashboard
 
 ## Apps & Stacks
 
-313 ready-made profiles (258 apps/toolchains and 55 multi-app stacks) deploy as Docker containers (Tier 3), Debian services
-(Tier 2) or Termux processes (Tier 1) — including **`unified-printfarm-stack`** (`printfarm-hub`), the recommended all-brand 3D printer controller (Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, Duet) with OrcaSlicer upload and offloaded AI phone failure detection ([Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md)):
+323 ready-made profiles (266 apps/toolchains and 57 multi-app stacks) in 15 categories deploy as Docker containers (Tier 3), Debian services
+(Tier 2) or Termux processes (Tier 1) — including **`unified-printfarm-stack`** (`printfarm-hub`), the recommended all-brand 3D printer controller (Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, Duet) with OrcaSlicer upload and offloaded AI phone failure detection ([Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md)).
+
+| Category | `--category` | What's in it |
+|---|---|---|
+| 🎬 Media & Creative | `media` | Movies, TV, music, books, photos, downloads, and photo and video editors |
+| 🗂️ Files, Sync & Backup | `files` | File servers and shares, sync, object storage and backups |
+| 📝 Notes, Wikis & Reading | `notes` | Notes, wikis, bookmarks, read-later apps and feed readers |
+| 📄 Office & Documents | `office` | Office suites, PDF tools, document archives, diagrams and desktops in the browser |
+| 🏡 Home & Family | `home` | Budgets, chores, recipes, inventory, calendars, tasks, family chat and wall displays |
+| 💡 Smart Home & IoT | `smarthome` | Home Assistant, MQTT, Zigbee, ESPHome, cameras and voice assistants |
+| 🛡️ Network & Security | `network` | DNS and ad blocking, HTTPS certificates, passwords, sign-in and network tests |
+| 📈 Monitoring & Alerts | `monitoring` | Uptime and status pages, metrics, logs, dashboards and push notifications |
+| 🛠️ Developer & Web Tools | `dev` | Code editors, Git and CI, package registries, API and test tools, web hosting |
+| 🗄️ Databases & Messaging | `databases` | SQL, key-value and time-series databases, admin UIs and message brokers |
+| 🧠 Local AI & Search | `ai` | Local LLMs and chat, vector databases, search engines and translation |
+| 🎮 Game Servers | `gaming` | Dedicated game servers, Minecraft, voice chat and LAN party packs |
+| 🕹️ Emulators & Retro | `retro` | Console and arcade emulators that run in the browser |
+| 🖨️ 3D Printing & Design | `printfarm` | Print farm control, slicers, CAD, model libraries and print-room safety |
+| 🔬 Engineering & Science | `engineering` | Embedded and FPGA work, electronics, robotics, simulation and compute workers |
+
+Custom and imported profiles you haven't filed yet show under **Other** (`other`). `pc apps` shows the live counts:
 
 ```bash
 pc apps                       # categories, counts and how to browse
 pc apps search minecraft      # search names, tags and descriptions (every word must match)
-pc apps list --category homelab --type stack
+pc apps list --category home --type stack   # categories: pc apps categories
 pc apps import docker-compose.yml --service app   # turn any compose app into a hardened profile (preview; --write saves)
 pc apps info mosquitto        # ports, tiers, generated logins, what deploy will do — and which phone it would use now
 pc apps deploy mosquitto      # deploy (add --dry-run to only show the plan, --node/--tier to choose)

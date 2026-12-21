@@ -2,7 +2,7 @@
   "name": "firefox",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "office",
   "tags": [
     "firefox",
     "browser",

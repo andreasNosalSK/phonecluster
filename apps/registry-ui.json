@@ -2,15 +2,14 @@
   "name": "registry-ui",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": [
     "registry",
     "docker",
     "oci",
     "images",
     "browser",
-    "developer",
-    "it"
+    "developer"
   ],
   "hardware_notes": "Browse and clean up the images in your private registry from the browser (8951): repositories, tags, sizes and digests. Point it at the docker-registry app with NGINX_PROXY_PASS_URL=http://<phone>:5013. Behind the cluster login.",
   "description": "Docker Registry UI for the private registry (8951/tcp)",

@@ -2,7 +2,7 @@
   "name": "n8n",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "dev",
   "tags": [
     "n8n",
     "automation",

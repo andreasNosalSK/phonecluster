@@ -1,7 +1,7 @@
 {
   "name": "dev-sandbox-stack",
   "type": "stack",
-  "category": "it",
+  "category": "dev",
   "tags": [
     "mailpit",
     "registry",

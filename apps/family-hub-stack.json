@@ -1,7 +1,7 @@
 {
   "name": "family-hub-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "family",
     "wall-display",

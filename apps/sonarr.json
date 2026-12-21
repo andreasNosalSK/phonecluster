@@ -2,7 +2,7 @@
   "name": "sonarr",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "sonarr",
     "arr",

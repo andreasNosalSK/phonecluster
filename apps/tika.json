@@ -2,7 +2,7 @@
   "name": "tika",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "office",
   "tags": [
     "tika",
     "text-extraction",

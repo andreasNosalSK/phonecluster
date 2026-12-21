@@ -1,10 +1,9 @@
 {
   "name": "reading-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "notes",
   "tags": [
     "stack",
-    "homelab",
     "reading"
   ],
   "hardware_notes": "FreshRSS (8093) and Kiwix (8087). Add a .zim file to Kiwix's data folder before it starts serving. FreshRSS logins: `pc apps credentials reading-stack`.",

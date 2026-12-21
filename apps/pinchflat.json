@@ -2,15 +2,14 @@
   "name": "pinchflat",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "pinchflat",
     "youtube",
     "archive",
     "yt-dlp",
     "offline",
-    "media",
-    "homelab"
+    "media"
   ],
   "hardware_notes": "Downloads new videos from the YouTube channels and playlists you pick (8945), to watch offline or in Jellyfin. Videos land in ~/phonecluster/docker-data/pinchflat/downloads. Log in with pc apps credentials pinchflat. Needs storage: use a phone or PC with a big SD card or disk.",
   "description": "Pinchflat YouTube Channel Archiver (8945/tcp, login created on first start)",

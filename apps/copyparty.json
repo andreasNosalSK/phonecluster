@@ -2,15 +2,14 @@
   "name": "copyparty",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "copyparty",
     "files",
     "webdav",
     "gallery",
     "nas",
-    "sharing",
-    "homelab"
+    "sharing"
   ],
   "hardware_notes": "All-in-one file server with resumable uploads, WebDAV, deduplication and media gallery (3923/tcp). Anonymous access is disabled; login with generated password (pc apps credentials copyparty). ~128 MB RAM.",
   "description": "Copyparty Portable File Server, WebDAV, Resumable Uploads & Media Gallery (3923/tcp, generated login)",

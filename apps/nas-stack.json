@@ -1,10 +1,9 @@
 {
   "name": "nas-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "stack",
-    "homelab",
     "nas"
   ],
   "hardware_notes": "Samba (445), File Browser (8086) and Syncthing (8384) on your phones. Each keeps its own data folder; logins: `pc apps credentials nas-stack`.",

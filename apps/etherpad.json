@@ -2,15 +2,14 @@
   "name": "etherpad",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "notes",
   "tags": [
     "etherpad",
     "collaborative",
     "notes",
     "documents",
     "realtime",
-    "family",
-    "homelab"
+    "family"
   ],
   "hardware_notes": "Write together in real time (8944): shopping lists, trip plans or homework, everyone typing in the same pad from their own phone. Every pad needs the login from pc apps credentials etherpad; the admin login manages plugins at /admin.",
   "description": "Etherpad Real-time Collaborative Editor (8944/tcp, logins created on first start)",

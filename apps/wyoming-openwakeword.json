@@ -2,7 +2,7 @@
   "name": "wyoming-openwakeword",
   "type": "app",
   "mode": "service",
-  "category": "ai",
+  "category": "smarthome",
   "tags": ["wyoming", "openwakeword", "wakeword", "voice", "homeassistant", "ai"],
   "hardware_notes": "Lightweight ARM64 local wake-word detector for Home Assistant Assist (10400/tcp). Custom .tflite wake models load from openwakeword/custom.",
   "description": "Wyoming openWakeWord Local Wake-Word Detection Server for Home Assistant Assist (10400/tcp)",

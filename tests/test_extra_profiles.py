@@ -225,7 +225,7 @@ class TestGamingFavoritesPack(unittest.TestCase):
         for name, secret_keys in GAMING_APPS.items():
             with self.subTest(name):
                 raw = _raw(name)
-                self.assertEqual(raw["category"], "gaming")
+                self.assertEqual(raw["category"], "retro" if name == "emulatorjs" else "gaming")
                 self.assertLessEqual(len(raw["hardware_notes"]), 240)
                 prof = validate_profile(raw)
                 self.assertTrue(analyze_profile_security(raw)["valid"])

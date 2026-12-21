@@ -2,15 +2,14 @@
   "name": "step-ca",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "network",
   "tags": [
     "step-ca",
     "certificates",
     "tls",
     "https",
     "acme",
-    "pki",
-    "homelab"
+    "pki"
   ],
   "hardware_notes": "Your own certificate authority (8947, HTTPS): Caddy, Traefik or certbot get local certificates over ACME. Trust home/certs/root_ca.crt once. Set DOCKER_STEPCA_INIT_DNS_NAMES to the phone's address before the first start. Key password: pc apps credentials step-ca.",
   "description": "Smallstep step-ca Private Certificate Authority with ACME (8947/tcp, HTTPS)",

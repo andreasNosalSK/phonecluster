@@ -2,15 +2,14 @@
   "name": "paperless-ngx",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "office",
   "tags": [
     "paperless",
     "ocr",
     "documents",
     "pdf",
     "archive",
-    "scanner",
-    "homelab"
+    "scanner"
   ],
   "hardware_notes": "PDF/paper document archive with full-text OCR on SQLite (8286/tcp). Requires valkey (deploy via paperless-archive-stack). Admin login generated: pc apps credentials paperless-ngx. Needs 512 MB+ RAM.",
   "description": "Paperless-ngx Self-Hosted Document Management & OCR Archive (8286/tcp, needs Valkey)",

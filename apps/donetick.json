@@ -2,15 +2,14 @@
   "name": "donetick",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "donetick",
     "chores",
     "tasks",
     "household",
     "reminders",
-    "sqlite",
-    "homelab"
+    "sqlite"
   ],
   "hardware_notes": "Recurring household chores, maintenance schedules and reminders on SQLite (2021/tcp). Create your account on first visit; JWT secret is generated (pc apps credentials donetick). ~96 MB RAM.",
   "description": "Donetick Recurring Household Chores & Task Scheduler (2021/tcp, Go + SQLite)",

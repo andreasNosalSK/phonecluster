@@ -2,7 +2,7 @@
   "name": "woodpecker-agent",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": ["woodpecker", "ci", "cd", "agent", "runner", "devops"],
   "hardware_notes": "Outbound-only CI worker agent (no open ports, no Docker socket, thermal-pausable). Connects to WOODPECKER_SERVER using WOODPECKER_AGENT_SECRET (`pc apps credentials woodpecker-agent`).",
   "description": "Woodpecker CI Outbound-Only ARM64/AMD64 Agent (no Docker socket, thermal-pausable)",

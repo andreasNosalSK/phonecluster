@@ -2,7 +2,7 @@
   "name": "kicad",
   "type": "app",
   "mode": "service",
-  "category": "embedded",
+  "category": "engineering",
   "tags": [
     "kicad",
     "pcb",

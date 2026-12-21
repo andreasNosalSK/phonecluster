@@ -2,7 +2,7 @@
   "name": "dolphin",
   "type": "app",
   "mode": "service",
-  "category": "gaming",
+  "category": "retro",
   "tags": [
     "dolphin",
     "wii",

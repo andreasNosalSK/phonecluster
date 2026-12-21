@@ -1,0 +1,83 @@
+{
+  "name": "zwave-js-ui",
+  "type": "app",
+  "mode": "service",
+  "category": "smarthome",
+  "tags": [
+    "zwave",
+    "z-wave",
+    "zwave-js",
+    "homeassistant",
+    "iot",
+    "smart-home"
+  ],
+  "hardware_notes": "Z-Wave panel (8958) and Home Assistant server (8959, turn on in Settings). Share the hub's stick: pc serial-bridge add zwave <dev> --port 6639, then set ZWAVE_PORT=tcp://<master-ip>:6639. LAN only; turn on its login in Settings.",
+  "description": "Z-Wave JS UI Z-Wave Control Panel & Home Assistant Server (8958/tcp UI, 8959/tcp websocket)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "zwave-js-ui",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8091,
+      "expose": 8958,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 8959,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8091,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SESSION_SECRET": "{{secret:zwave-js-ui}}",
+    "STORE_DIR": "/usr/src/app/store",
+    "ZWAVEJS_EXTERNAL_CONFIG": "/usr/src/app/store/.config-db"
+  },
+  "require_cluster_login": true,
+  "adapters": {
+    "tier3_docker": {
+      "image": "zwavejs/zwave-js-ui:11.28.1",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "store",
+          "container": "/usr/src/app/store"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

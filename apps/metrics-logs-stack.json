@@ -1,7 +1,7 @@
 {
   "name": "metrics-logs-stack",
   "type": "stack",
-  "category": "it",
+  "category": "monitoring",
   "tags": [
     "influxdb",
     "loki",

@@ -361,7 +361,7 @@ class TestAppBrowsing(unittest.TestCase):
     def test_categories_and_tags(self) -> None:
         cats = category_summary(self.profiles)
         self.assertEqual(sum(c["count"] for c in cats if c["category"] != "custom"), len(self.profiles))
-        self.assertEqual(cats[0]["category"], "printfarm")
+        self.assertEqual(cats[0]["category"], "media")  # display order from categories.py
         tags = dict(tag_counts(self.profiles))
         self.assertGreaterEqual(tags["mqtt"], 5)
 
@@ -439,7 +439,7 @@ class TestAppsCli(unittest.TestCase):
         rc, out, _ = self.cli()
         self.assertEqual(rc, 0)
         self.assertIn("pc apps info <name>", out)
-        self.assertIn("homelab", out)
+        self.assertIn("Media & Creative", out)
         rc, out, _ = self.cli("search", "mqtt", "broker")
         self.assertEqual(rc, 0)
         self.assertIn("mosquitto", out)

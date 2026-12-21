@@ -2,14 +2,13 @@
   "name": "jellyfin",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "jellyfin",
     "media",
     "video",
     "music",
-    "streaming",
-    "homelab"
+    "streaming"
   ],
   "hardware_notes": "Media server (8096/tcp, published on 8097). The admin is created on first start, so the setup wizard is never open (`pc apps credentials jellyfin`). Put media in the app's media folder. Transcoding is CPU-heavy on phones.",
   "description": "Jellyfin Media Server for Movies, Shows and Music (8097/tcp, admin created on first start)",

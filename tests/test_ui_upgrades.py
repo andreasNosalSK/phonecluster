@@ -368,7 +368,7 @@ class TestDashboardComposeAndCatalogApi(unittest.TestCase):
                 "compose": MULTI_SERVICE_COMPOSE,
                 "service": "cache",
                 "name": "my-fast-cache",
-                "category": "it",
+                "category": "databases",
             },
             token=self.token,
         )
@@ -378,7 +378,7 @@ class TestDashboardComposeAndCatalogApi(unittest.TestCase):
         self.assertEqual(multi.get("name"), "my-fast-cache")
         self.assertEqual(multi.get("services"), ["cache", "web"])
         self.assertEqual(multi["profile"]["name"], "my-fast-cache")
-        self.assertEqual(multi["profile"]["category"], "it")
+        self.assertEqual(multi["profile"]["category"], "databases")
         self._assert_custom_dirs_untouched()
 
     def test_catalog_api_full_cached_and_filtered_enrichment(self) -> None:
@@ -424,19 +424,20 @@ class TestDashboardComposeAndCatalogApi(unittest.TestCase):
         self.assertTrue(s_map["pcsx2"]["browser_gui"])
         self.assertTrue(s_map["pcsx2"]["gamepad"])
 
-        # Filtered ?category=gaming
-        code, gaming = self._request("/api/apps/catalog?category=gaming", token=self.token)
+        # Filtered ?category=retro (emulators)
+        code, retro = self._request("/api/apps/catalog?category=retro", token=self.token)
         self.assertEqual(code, 200)
-        self.assertGreater(gaming["count"], 0)
-        g_map = {p["name"]: p for p in gaming["profiles"]}
+        self.assertGreater(retro["count"], 0)
+        g_map = {p["name"]: p for p in retro["profiles"]}
         self.assertIn("pcsx2", g_map)
-        self.assertTrue(all(p.get("category") == "gaming" for p in gaming["profiles"]))
-        self.assertTrue(all("arches" in p and "browser_gui" in p and "gamepad" in p for p in gaming["profiles"]))
+        self.assertTrue(all(p.get("category") == "retro" for p in retro["profiles"]))
+        self.assertTrue(all("arches" in p and "browser_gui" in p and "gamepad" in p for p in retro["profiles"]))
 
 
 class TestAppBrowserSetupAndPwaUpgrades(unittest.TestCase):
     def test_app_browser_labels_summary_and_info(self) -> None:
-        self.assertEqual(app_browser.CATEGORY_LABELS["gaming"], "Gaming & Emulators")
+        self.assertEqual(app_browser.CATEGORY_LABELS["retro"], "Emulators & Retro")
+        self.assertEqual(app_browser.CATEGORY_LABELS["gaming"], "Game Servers")
         cat = AppCatalog()
 
         pcsx2_sum = app_browser.summarize_profile(cat.get_profile("pcsx2"), get_profile=cat.get_profile)

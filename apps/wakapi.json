@@ -2,15 +2,14 @@
   "name": "wakapi",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "dev",
   "tags": [
     "wakapi",
     "wakatime",
     "coding",
     "stats",
     "productivity",
-    "sqlite",
-    "homelab"
+    "sqlite"
   ],
   "hardware_notes": "Lightweight Go WakaTime-compatible coding time tracker on SQLite (3077/tcp). Register your account on first visit (then disable signups); password salt is generated (pc apps credentials wakapi). ~64 MB RAM.",
   "description": "Wakapi Self-Hosted Coding Time & Editor Activity Tracker (3077/tcp, WakaTime compatible)",

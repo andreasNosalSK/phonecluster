@@ -2,14 +2,13 @@
   "name": "wallos",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "wallos",
     "subscriptions",
     "finance",
     "bills",
-    "sqlite",
-    "homelab"
+    "sqlite"
   ],
   "hardware_notes": "Subscription and recurring bill tracker on SQLite (8282/tcp). The first visitor creates the admin account, so open it right after deploying. ~128 MB RAM.",
   "description": "Wallos Self-Hosted Subscription & Recurring Bill Tracker (8282/tcp, admin created on first visit)",

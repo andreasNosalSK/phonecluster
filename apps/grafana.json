@@ -2,7 +2,7 @@
   "name": "grafana",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "monitoring",
   "tags": ["grafana", "dashboards", "metrics", "observability"],
   "hardware_notes": "ARM64 Grafana visualization dashboard on Tier 3 Snap Docker (3002/tcp -> internal 3000) with Snap-safe storage.",
   "description": "Grafana OSS Telemetry & Lab Metrics Visualization Server (3002/tcp)",

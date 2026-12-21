@@ -36,6 +36,7 @@ from .appsecrets import (
     resolve_secret_refs,
 )
 from .auth import read_json_object_bounded, safe_json_dumps
+from .categories import CATEGORY_IDS, normalize_category
 from .config import (
     IngressRouteConfig,
     NodeConfig,
@@ -74,18 +75,7 @@ _GATEWAY_RESERVED_ENV_KEYS = frozenset(
         "PHONECLUSTER_GATEWAY_ENABLED",
     }
 )
-VALID_APP_CATEGORIES = (
-    "printfarm",
-    "embedded",
-    "mechatronics",
-    "materials",
-    "electrical",
-    "ai",
-    "it",
-    "homelab",
-    "gaming",
-    "compute",
-)
+VALID_APP_CATEGORIES = CATEGORY_IDS  # order, names and old aliases live in categories.py
 VALID_APP_MODES = ("service", "toolchain")
 _TIER_TO_ADAPTER = {
     3: "tier3_docker",
@@ -148,10 +138,10 @@ def validate_profile(raw: Any) -> dict[str, Any]:
         raise ValueError(f"Profile 'type' must be 'app' or 'stack' (got {ptype!r})")
     desc = str(raw.get("description") or "").strip()[:300]
 
-    category = str(raw.get("category") or "it").strip().lower() or "it"
-    if category not in VALID_APP_CATEGORIES:
+    category = normalize_category(raw.get("category"))  # old names map to their new category
+    if category is None:
         raise ValueError(
-            f"Profile 'category' must be one of {', '.join(VALID_APP_CATEGORIES)} (got {category!r})"
+            f"Profile 'category' must be one of {', '.join(VALID_APP_CATEGORIES)} (got {raw.get('category')!r})"
         )
 
     raw_tags = raw.get("tags")
@@ -580,6 +570,7 @@ class AppCatalog:
             if cat_f == "custom":
                 items = [p for p in items if p.get("source") == "custom"]
             else:
+                cat_f = normalize_category(cat_f) or cat_f  # an old name still finds its profiles
                 items = [p for p in items if p.get("category") == cat_f]
         q = str(search or "").strip().lower()
         if q:

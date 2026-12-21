@@ -1,0 +1,71 @@
+{
+  "name": "opengist",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "opengist",
+    "gist",
+    "snippets",
+    "pastebin",
+    "git",
+    "code"
+  ],
+  "hardware_notes": "Code snippets and notes with Git history (8957), cloneable over HTTP. The first account you register is the admin; then turn off sign-ups in Admin settings. Git over SSH stays off. Data: docker-data/opengist/data.",
+  "description": "Opengist Code Snippets & Pastes with Git History (8957/tcp, admin is the first account you register)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "opengist",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 6157,
+      "expose": 8957,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 6157,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "OG_SSH_GIT_ENABLED": "false",
+    "OG_HTTP_GIT_ENABLED": "true"
+  },
+  "require_cluster_login": true,
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/thomiceli/opengist:1.16.0",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/opengist"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

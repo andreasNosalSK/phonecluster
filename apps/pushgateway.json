@@ -2,7 +2,7 @@
   "name": "pushgateway",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "monitoring",
   "tags": [
     "pushgateway",
     "prometheus",

@@ -2,7 +2,7 @@
   "name": "xemu",
   "type": "app",
   "mode": "service",
-  "category": "gaming",
+  "category": "retro",
   "tags": [
     "xemu",
     "xbox",

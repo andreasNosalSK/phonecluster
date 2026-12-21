@@ -2,7 +2,7 @@
   "name": "lubelogger",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "lubelogger",
     "vehicles",

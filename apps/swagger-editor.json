@@ -2,14 +2,13 @@
   "name": "swagger-editor",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": [
     "swagger",
     "openapi",
     "api",
     "editor",
-    "developer",
-    "it"
+    "developer"
   ],
   "hardware_notes": "Write and try out OpenAPI (Swagger) API descriptions in the browser (8946), with a live preview. Everything runs in your browser; nothing is stored on the phone. Behind the cluster login.",
   "description": "Swagger Editor for OpenAPI documents (8946/tcp)",

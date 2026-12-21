@@ -2,7 +2,7 @@
   "name": "whoogle",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "ai",
   "tags": [
     "whoogle",
     "search",

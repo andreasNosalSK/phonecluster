@@ -2,12 +2,11 @@
   "name": "transmission",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "transmission",
     "torrent",
-    "downloads",
-    "homelab"
+    "downloads"
   ],
   "hardware_notes": "Torrent downloads into the app's downloads folder (web 9091, peers 51413 tcp+udp). The web UI and RPC need the generated login (pc apps credentials transmission). Heavy disk writes.",
   "description": "Transmission BitTorrent Client with web UI behind a login (9091 web, 51413 peers)",

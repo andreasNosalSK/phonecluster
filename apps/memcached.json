@@ -2,7 +2,7 @@
   "name": "memcached",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "databases",
   "tags": [
     "memcached",
     "cache",

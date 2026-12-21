@@ -2,7 +2,7 @@
   "name": "cyberchef-offline",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": ["cyberchef", "security", "crypto", "encoding", "offline"],
   "hardware_notes": "Zero-state offline browser toolkit on Tier 3 Snap Docker (8090/tcp); great for CTF/crypto/encoding labs.",
   "description": "GCHQ CyberChef Offline Cyber Swiss Army Knife (8090/tcp)",

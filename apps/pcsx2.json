@@ -2,7 +2,7 @@
   "name": "pcsx2",
   "type": "app",
   "mode": "service",
-  "category": "gaming",
+  "category": "retro",
   "tags": [
     "pcsx2",
     "ps2",

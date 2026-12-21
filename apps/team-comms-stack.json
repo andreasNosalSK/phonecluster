@@ -1,7 +1,7 @@
 {
   "name": "team-comms-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "mumble",
     "gotify",

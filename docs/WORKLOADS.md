@@ -214,7 +214,7 @@ Deploy long-running apps and multi-service stacks across Tier 3 (Ubuntu Touch Sn
 
 ```bash
 # Browse starter & engineering expansion catalog by category or keyword
-pc app catalog --category embedded
+pc app catalog --category engineering
 pc app catalog --category printfarm
 pc app catalog --search vhdl
 

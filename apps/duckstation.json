@@ -2,7 +2,7 @@
   "name": "duckstation",
   "type": "app",
   "mode": "service",
-  "category": "gaming",
+  "category": "retro",
   "tags": [
     "duckstation",
     "ps1",

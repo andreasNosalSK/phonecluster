@@ -2,7 +2,7 @@
   "name": "lldap",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "network",
   "tags": [
     "lldap",
     "ldap",

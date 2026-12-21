@@ -29,18 +29,18 @@ RFC1918_ALLOW_FROM = ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/1
 
 NEW_APPS: dict[str, dict] = {
     "searxng": {"port": 8084, "category": "ai", "tiers": [3]},
-    "vikunja": {"port": 3456, "category": "homelab", "tiers": [3, 2]},
-    "kavita": {"port": 5000, "category": "homelab", "tiers": [3]},
-    "radicale": {"port": 5232, "category": "homelab", "tiers": [3, 2]},
-    "miniflux": {"port": 8088, "category": "homelab", "tiers": [3, 2]},
-    "actual-budget": {"port": 5006, "category": "homelab", "tiers": [3]},
-    "mealie": {"port": 9925, "category": "homelab", "tiers": [3]},
-    "audiobookshelf": {"port": 13378, "category": "homelab", "tiers": [3]},
-    "obsidian-livesync": {"port": 5984, "category": "homelab", "tiers": [3]},
-    "nocodb": {"port": 8089, "category": "it", "tiers": [3]},
-    "changedetection": {"port": 5005, "category": "homelab", "tiers": [3]},
-    "pairdrop": {"port": 3014, "category": "homelab", "tiers": [3]},
-    "excalidraw": {"port": 5010, "category": "it", "tiers": [3]},
+    "vikunja": {"port": 3456, "category": "home", "tiers": [3, 2]},
+    "kavita": {"port": 5000, "category": "media", "tiers": [3]},
+    "radicale": {"port": 5232, "category": "home", "tiers": [3, 2]},
+    "miniflux": {"port": 8088, "category": "notes", "tiers": [3, 2]},
+    "actual-budget": {"port": 5006, "category": "home", "tiers": [3]},
+    "mealie": {"port": 9925, "category": "home", "tiers": [3]},
+    "audiobookshelf": {"port": 13378, "category": "media", "tiers": [3]},
+    "obsidian-livesync": {"port": 5984, "category": "notes", "tiers": [3]},
+    "nocodb": {"port": 8089, "category": "office", "tiers": [3]},
+    "changedetection": {"port": 5005, "category": "monitoring", "tiers": [3]},
+    "pairdrop": {"port": 3014, "category": "files", "tiers": [3]},
+    "excalidraw": {"port": 5010, "category": "office", "tiers": [3]},
 }
 
 LOGINLESS_LAN_APPS = ("searxng", "changedetection", "pairdrop", "excalidraw")

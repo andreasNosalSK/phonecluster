@@ -2,7 +2,7 @@
   "name": "retroarch",
   "type": "app",
   "mode": "service",
-  "category": "gaming",
+  "category": "retro",
   "tags": [
     "retroarch",
     "libretro",

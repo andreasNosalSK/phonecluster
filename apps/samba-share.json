@@ -2,14 +2,13 @@
   "name": "samba-share",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "samba",
     "smb",
     "nas",
     "files",
-    "windows",
-    "homelab"
+    "windows"
   ],
   "hardware_notes": "SMB/Windows file share (445/tcp) of the app's storage folder. The login comes from `pc apps credentials samba-share`; guests are refused. Port 445 on the Master needs root, so connect to the phone's IP if the Master can't publish it.",
   "description": "Samba SMB File Share for Windows, macOS and Linux (445/tcp, login required)",

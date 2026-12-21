@@ -2,7 +2,7 @@
   "name": "flatnotes",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "notes",
   "tags": [
     "flatnotes",
     "notes",

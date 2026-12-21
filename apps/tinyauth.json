@@ -2,7 +2,7 @@
   "name": "tinyauth",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "network",
   "tags": ["tinyauth", "auth", "forward-auth", "sso", "oidc", "security"],
   "hardware_notes": "Tinyauth v5 forward-auth & OIDC login portal (3012/tcp) using strict v5 TINYAUTH_* env vars (`pc apps credentials tinyauth`). Zero legacy v4 vars; pair with HTTPS ingress.",
   "description": "Tinyauth v5 Lightweight Forward-Auth & OIDC Login Portal (3012/tcp)",

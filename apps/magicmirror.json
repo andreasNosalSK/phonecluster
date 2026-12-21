@@ -2,7 +2,7 @@
   "name": "magicmirror",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "home",
   "tags": [
     "magicmirror",
     "wall-display",
@@ -10,8 +10,7 @@
     "dashboard",
     "family",
     "calendar",
-    "weather",
-    "homelab"
+    "weather"
   ],
   "hardware_notes": "Turns an old phone or tablet into a wall display (8942): open http://<phone>:8942 in its browser for a clock, calendar, news and weather. Edit the modules in ~/phonecluster/docker-data/magicmirror/config/config.js. No login: anyone on your network can view it, nobody can change it from the page.",
   "description": "MagicMirror² Wall Display for old phones and tablets (8942/tcp)",

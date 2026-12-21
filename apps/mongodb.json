@@ -1,0 +1,80 @@
+{
+  "name": "mongodb",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "mongodb",
+    "mongo",
+    "nosql",
+    "document-db",
+    "database",
+    "uniza-fri"
+  ],
+  "hardware_notes": "MongoDB document database on 27018 (LAN only) with a generated root login (pc apps credentials mongodb). Cache capped at 256 MB. Needs an ARMv8.2 phone (most since 2018; not a Raspberry Pi 4) or an AVX PC.",
+  "description": "MongoDB Document Database (27018/tcp, generated root login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mongodb",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 27017,
+      "expose": 27018,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 27017,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "MONGO_INITDB_ROOT_USERNAME": "phonecluster",
+    "MONGO_INITDB_ROOT_PASSWORD": "{{secret:mongodb}}"
+  },
+  "require_cluster_login": false,
+  "adapters": {
+    "tier3_docker": {
+      "image": "mongo:9.0.9",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "db",
+          "container": "/data/db"
+        },
+        {
+          "subpath": "configdb",
+          "container": "/data/configdb"
+        }
+      ],
+      "command": [
+        "mongod",
+        "--wiredTigerCacheSizeGB",
+        "0.25"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

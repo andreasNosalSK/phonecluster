@@ -1,8 +1,8 @@
 {
   "name": "fri-student-devkit-stack",
   "type": "stack",
-  "category": "embedded",
-  "tags": ["uniza-fri", "devkit", "git", "database", "dsp", "stack"],
+  "category": "engineering",
+  "tags": ["uniza-fri", "devkit", "git", "database", "dsp", "stack", "embedded"],
   "hardware_notes": "Best spread across 2-3 cluster phones (4-6 GB RAM total): Git + PostgreSQL + Adminer + VS Code + DSP Workbench.",
   "description": "1-Click FRI UNIZA Computer Engineering Stack: Forgejo Git -> PostgreSQL -> Adminer -> code-server -> DSP Workbench",
   "services": [

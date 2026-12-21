@@ -2,13 +2,12 @@
   "name": "librespeed",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "network",
   "tags": [
     "speedtest",
     "network",
     "wifi",
-    "diagnostics",
-    "it"
+    "diagnostics"
   ],
   "hardware_notes": "LAN speed test in the browser (8095/tcp) to compare Wi-Fi, USB and phones. Results are not stored (telemetry off). There is no login: anyone on the LAN can run a test unless you deploy with --allow-from.",
   "description": "LibreSpeed LAN Speed Test for Wi-Fi and USB Links (8095/tcp, no telemetry)",

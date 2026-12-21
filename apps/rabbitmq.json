@@ -2,7 +2,7 @@
   "name": "rabbitmq",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "databases",
   "tags": [
     "rabbitmq",
     "amqp",

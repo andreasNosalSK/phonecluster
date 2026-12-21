@@ -2,7 +2,7 @@
   "name": "drawio",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "office",
   "tags": [
     "drawio",
     "diagrams",

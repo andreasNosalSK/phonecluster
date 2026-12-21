@@ -1,0 +1,79 @@
+{
+  "name": "victorialogs",
+  "type": "app",
+  "mode": "service",
+  "category": "monitoring",
+  "tags": [
+    "victorialogs",
+    "logs",
+    "logsql",
+    "observability",
+    "grafana",
+    "monitoring"
+  ],
+  "hardware_notes": "Low-RAM log store with a built-in search UI at /select/vmui (8954). Accepts logs from Vector, Fluent Bit, Promtail and syslog shippers. Keeps 14 days, at most 2 GiB. Login: pc apps credentials victorialogs.",
+  "description": "VictoriaLogs Fast Low-Memory Log Database & Search UI (8954/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "victorialogs",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9428,
+      "expose": 8954,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9428,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "VL_httpAuth_username": "phonecluster",
+    "VL_httpAuth_password": "{{secret:victorialogs}}"
+  },
+  "require_cluster_login": false,
+  "adapters": {
+    "tier3_docker": {
+      "image": "victoriametrics/victoria-logs:v1.56.0",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/victoria-logs-data"
+        }
+      ],
+      "command": [
+        "-envflag.enable",
+        "-envflag.prefix=VL_",
+        "-storageDataPath=/victoria-logs-data",
+        "-httpListenAddr=:9428",
+        "-retentionPeriod=14d",
+        "-retention.maxDiskSpaceUsageBytes=2GiB"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

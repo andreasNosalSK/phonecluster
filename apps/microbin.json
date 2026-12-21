@@ -2,12 +2,11 @@
   "name": "microbin",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "microbin",
     "pastebin",
-    "file-sharing",
-    "homelab"
+    "file-sharing"
   ],
   "hardware_notes": "Pastebin and file drop for the LAN (8071). The whole site needs the generated login, plus a separate admin login (pc apps credentials microbin). Telemetry and update checks off.",
   "description": "MicroBin Pastebin and File Sharing behind a login (8071/tcp)",

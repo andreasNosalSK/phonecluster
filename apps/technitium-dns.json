@@ -2,7 +2,7 @@
   "name": "technitium-dns",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "network",
   "tags": [
     "technitium",
     "dns",

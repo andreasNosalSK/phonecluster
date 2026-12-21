@@ -2066,6 +2066,136 @@ def check_registry_ui(ctx: Ctx) -> None:
     ctx.expect("serves Docker Registry UI", code == 200 and "registry" in body.lower(), f"HTTP {code}")
 
 
+def check_kitchenowl(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("web app answers", wait_http(base + "/", 180) == 200)
+    code, body, _ = http("GET", base + "/api/onboarding")
+    fresh = code == 200 and json.loads(body or "{}").get("onboarding") is True
+    ctx.expect("a fresh install offers onboarding", fresh, f"HTTP {code} {body[:120]}")
+    admin = {"username": "admin", "name": "Admin", "password": "first-admin-pass-1"}
+    code, body, _ = http("POST", base + "/api/onboarding", admin)
+    ctx.expect("the first visit creates the admin", code == 200 and "access_token" in body, f"HTTP {code} {body[:160]}")
+    code = http("POST", base + "/api/onboarding", {**admin, "username": "second-admin"})[0]
+    ctx.expect("onboarding closes after the first admin", code in (400, 403), f"HTTP {code}")
+    code = http("POST", base + "/api/auth/signup", {"username": "intruder", "name": "x", "password": "intruder-pass-1"})[0]
+    ctx.expect("sign-up is closed", code in (404, 405), f"HTTP {code}")
+    code = http("POST", base + "/api/auth", {"username": "admin", "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (400, 401, 403), f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/auth", {"username": "admin", "password": admin["password"]})
+    ctx.expect("the admin can log in", code == 200 and "access_token" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_backrest(ctx: Ctx) -> None:
+    base = ctx.base(9898)
+    ctx.expect("web UI answers", wait_http(base + "/", 120) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves the Backrest UI", code == 200 and "backrest" in body.lower(), f"HTTP {code}")
+    res = ctx.exec(["/bin/restic", "version"])
+    ctx.expect("the bundled restic runs", res.returncode == 0 and "restic" in res.stdout, (res.stdout + res.stderr)[-200:])
+    res = ctx.exec(["sh", "-c", "touch /data/.w /config/.w /cache/.w /source/.w && echo ok"])
+    ctx.expect("its folders are writable", res.stdout.strip() == "ok", (res.stdout + res.stderr)[-200:])
+    errors = permission_errors(ctx.logs())
+    ctx.expect("no permission errors", not errors, "; ".join(errors)[:300])
+
+
+def check_victorialogs(ctx: Ctx) -> None:
+    base = ctx.base(9428)
+    user, password = ctx.env["VL_httpAuth_username"], ctx.env["VL_httpAuth_password"]
+    auth = basic(user, password)
+    code = poll(lambda: http("GET", base + "/health", headers=auth)[0], lambda c: c == 200, 90)
+    ctx.expect("server answers /health", code == 200, f"HTTP {code}")
+    _login_checks(ctx, base + "/select/vmui/", (200,), user, password)
+    line = json.dumps({"_msg": "phonecluster-check hello", "app": "check"}).encode() + b"\n"
+    code = http("POST", base + "/insert/jsonline?_stream_fields=app", line, headers=auth)[0]
+    ctx.expect("accepts a log line", code in (200, 204), f"HTTP {code}")
+    query = base + "/select/logsql/query?query=" + urllib.parse.quote("phonecluster-check")
+    code, body, _ = poll(lambda: http("GET", query, headers=auth), lambda r: r[0] == 200 and "phonecluster-check" in r[1], 30)
+    ctx.expect("finds it again with LogsQL", code == 200 and "phonecluster-check" in body, f"HTTP {code} {body[:120]}")
+
+
+def check_mongodb(ctx: Ctx) -> None:
+    def admin_cmd(user: str, password: str) -> subprocess.CompletedProcess[str]:
+        login = ["-u", user, "-p", password, "--authenticationDatabase", "admin"] if user else []
+        # test-only: the throwaway password is in mongosh's argv inside the container
+        return ctx.exec(["mongosh", "--quiet", "--host", "127.0.0.1", *login, "--eval",
+                         "db.adminCommand({listDatabases: 1}).ok"], timeout=60)
+
+    user, password = ctx.env["MONGO_INITDB_ROOT_USERNAME"], ctx.env["MONGO_INITDB_ROOT_PASSWORD"]
+    res = poll(lambda: admin_cmd(user, password), lambda r: r.returncode == 0 and r.stdout.strip().endswith("1"), 180, 3)
+    ctx.expect("generated root login works", res.returncode == 0 and res.stdout.strip().endswith("1"),
+               (res.stdout + res.stderr)[-200:])
+    res = admin_cmd("", "")
+    out = (res.stdout + res.stderr).lower()
+    ctx.expect("anonymous access is refused", res.returncode != 0 or "requires authentication" in out, out[-200:])
+    res = admin_cmd(user, "wrong-password")
+    out = (res.stdout + res.stderr).lower()
+    ctx.expect("wrong password is refused", res.returncode != 0 and "authentication failed" in out, out[-200:])
+
+
+def check_semaphore(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    code = poll(lambda: http("GET", base + "/api/ping")[0], lambda c: c == 200, 180, 3)
+    ctx.expect("server answers /api/ping", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/api/projects")[0]
+    ctx.expect("anonymous access is refused", code == 401, f"HTTP {code}")
+    login = base + "/api/auth/login"
+    code = http("POST", login, {"auth": ctx.env["SEMAPHORE_ADMIN"], "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code = http("POST", login, {"auth": ctx.env["SEMAPHORE_ADMIN"], "password": ctx.env["SEMAPHORE_ADMIN_PASSWORD"]})[0]
+    ctx.expect("generated admin login is accepted", code == 204, f"HTTP {code}")
+    res = ctx.exec(["sh", "-c", "command -v ansible-playbook && ansible-playbook --version"], timeout=60)
+    ctx.expect("Ansible is available", res.returncode == 0, (res.stdout + res.stderr)[-200:])
+
+
+def check_opengist(ctx: Ctx) -> None:
+    from http.cookiejar import CookieJar  # `import http.cookiejar` would hide this module's http() helper
+
+    base = ctx.base(6157)
+    code = poll(lambda: http("GET", base + "/healthcheck")[0], lambda c: c == 200, 120)
+    ctx.expect("server answers /healthcheck", code == 200, f"HTTP {code}")
+
+    def form(path: str, fields: dict[str, str]) -> tuple[int, str]:
+        """POST a form with its CSRF token; returns (status, where it redirects)."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()),
+                                             _NoRedirect())
+        with opener.open(base + path, timeout=15) as resp:
+            page = resp.read().decode("utf-8", "replace")
+        token = re.search(r'name="_csrf" value="([^"]+)"', page)
+        data = urllib.parse.urlencode({"_csrf": token.group(1) if token else "", **fields}).encode()
+        req = urllib.request.Request(base + path, data=data, headers={"Origin": base, "Referer": base + path})
+        try:
+            with opener.open(req, timeout=15) as resp:
+                return resp.status, ""
+        except urllib.error.HTTPError as exc:
+            return exc.code, str(exc.headers.get("Location") or "")
+
+    code, body, _ = http("GET", base + "/-/register")
+    ctx.expect("register page is served", code == 200 and "opengist" in body.lower(), f"HTTP {code}")
+    account = {"username": "admin", "password": "first-admin-pass-1"}
+    # Opengist answers every form with a redirect: home on success, back to the form on failure
+    code, where = form("/-/register", account)
+    ctx.expect("the first account registers", code in (302, 303) and where == "/", f"HTTP {code} -> {where}")
+    code, where = form("/-/login", {**account, "password": "wrong-password"})
+    ctx.expect("wrong password is refused", where != "/", f"HTTP {code} -> {where}")
+    code, where = form("/-/login", account)
+    ctx.expect("the account can log in", code in (302, 303) and where == "/", f"HTTP {code} -> {where}")
+    tables = ctx.exec(["cat", "/proc/net/tcp", "/proc/net/tcp6"]).stdout
+    ssh_listening = any(f.split()[1].endswith(":08AE") and f.split()[3] == "0A"
+                        for f in tables.splitlines()[1:] if len(f.split()) > 3)
+    ctx.expect("Git over SSH is off", not ssh_listening, "port 2222 is listening" if ssh_listening else "nothing on 2222")
+
+
+def check_zwave_js_ui(ctx: Ctx) -> None:
+    base = ctx.base(8091)
+    ctx.expect("web UI answers", wait_http(base + "/", 120) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves Z-Wave JS UI", code == 200 and "z-wave" in body.lower(), f"HTTP {code}")
+    res = ctx.exec(["sh", "-c", "touch /usr/src/app/store/.w && echo ok"])
+    ctx.expect("its store is writable", res.stdout.strip() == "ok", (res.stdout + res.stderr)[-200:])
+    errors = permission_errors(ctx.logs())
+    ctx.expect("no permission errors", not errors, "; ".join(errors)[:300])
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -2251,6 +2381,14 @@ SPECS: dict[str, AppSpec] = {
     "smokeping": AppSpec(check=check_smokeping, settle=240),
     "picoshare": AppSpec(check=check_picoshare),
     "registry-ui": AppSpec(check=check_registry_ui),
+    "kitchenowl": AppSpec(check=check_kitchenowl),
+    "backrest": AppSpec(check=check_backrest),
+    "victorialogs": AppSpec(check=check_victorialogs),
+    "mongodb": AppSpec(check=check_mongodb, settle=240),
+    "semaphore": AppSpec(check=check_semaphore, settle=240),
+    "opengist": AppSpec(check=check_opengist),
+    "zwave-js-ui": AppSpec(check=check_zwave_js_ui, ready=(8091,)),  # 3000 opens once the HA server is turned on
+    "dosbox-staging": AppSpec(check=selkies_web_check("DOSBox Staging"), settle=300),
 }
 
 

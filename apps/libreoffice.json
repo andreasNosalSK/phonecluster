@@ -2,7 +2,7 @@
   "name": "libreoffice",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "office",
   "tags": [
     "libreoffice",
     "office",

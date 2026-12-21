@@ -1,10 +1,9 @@
 {
   "name": "media-center-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "stack",
-    "homelab",
     "media"
   ],
   "hardware_notes": "Jellyfin (8097) and Navidrome (4533), placed on the phones with the most free RAM. Admin logins: `pc apps credentials media-center-stack`.",

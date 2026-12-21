@@ -2,7 +2,7 @@
   "name": "rpcs3",
   "type": "app",
   "mode": "service",
-  "category": "gaming",
+  "category": "retro",
   "tags": [
     "rpcs3",
     "ps3",

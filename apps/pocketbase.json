@@ -2,7 +2,7 @@
   "name": "pocketbase",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": ["pocketbase", "sqlite", "baas", "backend", "api", "auth"],
   "hardware_notes": "Embedded SQLite backend & realtime API (8091/tcp -> 8090). Bootstraps superuser from PB_ADMIN_EMAIL + PB_ADMIN_PASSWORD (`pc apps credentials pocketbase`).",
   "description": "PocketBase Embedded SQLite Backend-as-a-Service, Auth & Realtime API (8091/tcp)",

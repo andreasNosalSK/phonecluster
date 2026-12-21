@@ -2,13 +2,12 @@
   "name": "restic-rest-server",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "restic",
     "backup",
     "storage",
-    "encryption",
-    "homelab"
+    "encryption"
   ],
   "hardware_notes": "Encrypted Restic REST backup server (8000/tcp) with fail-closed --private-repos auth (`pc apps credentials restic-rest-server`). Non-browser API (require_cluster_login=false).",
   "description": "Restic REST Server Encrypted Deduplicated Backup Target (8000/tcp, --private-repos)",

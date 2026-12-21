@@ -138,7 +138,7 @@ class TestIndividualInfraProfileContracts(unittest.TestCase):
     def test_unbound_dns_uses_5335_without_port_53_or_net_bind_service(self) -> None:
         p = validate_profile(_load_raw("unbound-dns"))
         self.assertEqual(p["preferred_tiers"], [3, 2])
-        self.assertEqual(p["category"], "homelab")
+        self.assertEqual(p["category"], "network")
         ports = {(x["proto"], x["internal"], x["expose"]) for x in p["ports"]}
         self.assertEqual(ports, {("tcp", 5335, 5335), ("udp", 5335, 5335)})
         dk = p["adapters"]["tier3_docker"]
@@ -210,7 +210,7 @@ class TestIndividualInfraProfileContracts(unittest.TestCase):
 
     def test_esphome_openscad_and_netalertx_special_constraints(self) -> None:
         esp = validate_profile(_load_raw("esphome-builder"))
-        self.assertEqual(esp["category"], "embedded")
+        self.assertEqual(esp["category"], "smarthome")
         self.assertTrue(esp["thermal_pausable"])
         self.assertEqual(esp["ports"][0]["expose"], 6052)
         # ESPHome only honours ESPHOME_USERNAME / ESPHOME_PASSWORD (plain USERNAME / PASSWORD left it open)

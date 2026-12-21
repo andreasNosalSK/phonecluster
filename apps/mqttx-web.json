@@ -2,7 +2,7 @@
   "name": "mqttx-web",
   "type": "app",
   "mode": "service",
-  "category": "embedded",
+  "category": "smarthome",
   "tags": [
     "mqtt",
     "mqttx",

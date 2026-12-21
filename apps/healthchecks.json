@@ -2,15 +2,14 @@
   "name": "healthchecks",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "monitoring",
   "tags": [
     "healthchecks",
     "cron",
     "heartbeat",
     "monitoring",
     "backups",
-    "alerts",
-    "homelab"
+    "alerts"
   ],
   "hardware_notes": "Watches your cron jobs, backups and scripts (8943): each job pings its own URL, and you get an alert when a ping is late. Log in with pc apps credentials healthchecks; sign-ups are closed. Set SITE_ROOT to http://<phone>:8943 so the ping URLs it shows use the phone's address.",
   "description": "Healthchecks Cron & Backup Monitoring with alerts (8943/tcp, admin created on first start)",

@@ -2,7 +2,7 @@
   "name": "nats",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "databases",
   "tags": [
     "nats",
     "messaging",

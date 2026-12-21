@@ -1,7 +1,7 @@
 {
   "name": "media-automation-stack",
   "type": "stack",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "arr",
     "sonarr",

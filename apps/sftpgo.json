@@ -2,7 +2,7 @@
   "name": "sftpgo",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "sftpgo",
     "sftp",

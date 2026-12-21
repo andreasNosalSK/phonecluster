@@ -2,7 +2,7 @@
   "name": "apprise-api",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "monitoring",
   "tags": [
     "apprise",
     "notifications",

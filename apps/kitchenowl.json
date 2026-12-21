@@ -1,0 +1,71 @@
+{
+  "name": "kitchenowl",
+  "type": "app",
+  "mode": "service",
+  "category": "home",
+  "tags": [
+    "kitchenowl",
+    "groceries",
+    "shopping-list",
+    "recipes",
+    "meal-plan",
+    "household",
+    "family"
+  ],
+  "hardware_notes": "Shared grocery list, recipes, meal plans and expenses for the household (8952), with Android and iOS apps. The first visit creates the admin; sign-ups stay closed. Data: ~/phonecluster/docker-data/kitchenowl/data.",
+  "description": "KitchenOwl Grocery List, Recipes & Meal Planner (8952/tcp, admin created on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "kitchenowl",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8952,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "JWT_SECRET_KEY": "{{secret:kitchenowl-jwt}}",
+    "OPEN_REGISTRATION": "false"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "tombursch/kitchenowl:v0.9.1",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

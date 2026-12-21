@@ -2,7 +2,7 @@
   "name": "yamtrack",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "media",
   "tags": [
     "yamtrack",
     "movies",
@@ -10,8 +10,7 @@
     "books",
     "games",
     "anime",
-    "tracker",
-    "homelab"
+    "tracker"
   ],
   "hardware_notes": "Track movies, TV shows, anime, books and video games on SQLite (8287/tcp). Needs valkey running on the cluster; create your account on first visit, secret generated (pc apps credentials yamtrack). ~256 MB RAM.",
   "description": "Yamtrack Self-Hosted Movies, TV, Books, Anime & Video Games Tracker (8287/tcp, needs Valkey)",

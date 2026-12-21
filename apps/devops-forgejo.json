@@ -2,7 +2,7 @@
   "name": "devops-forgejo",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": ["git", "forgejo", "devops", "ci", "uniza-fri"],
   "hardware_notes": "Self-hosted Git forge on Tier 3 Snap Docker (3000/tcp web, 2222/tcp SSH). No open install page: the generated SECRET_KEY locks it, sign-up starts closed, and the admin is created from `pc apps credentials devops-forgejo`. Applies to a new data folder only.",
   "description": "Forgejo Self-Hosted Git Server & Student Team Repository Hub (3000/tcp & 2222/tcp)",

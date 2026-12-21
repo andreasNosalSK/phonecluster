@@ -6,6 +6,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **8 more apps and 2 templates for the thinner categories**, each with a container check:
+  - **`kitchenowl`:** a shared grocery list, recipes, meal plans and expenses, with phone apps (`:8952`, admin created on first visit, sign-ups closed).
+  - **`backrest`:** a web UI for restic backups: plans, schedules, browsing and restores (`:8953`, behind the cluster login).
+  - **`victorialogs`:** a low-RAM log store with a search UI (`:8954`, generated login, keeps 14 days or 2 GiB).
+  - **`mongodb`:** a document database (`:27018`, generated root login; needs an ARMv8.2 phone or an AVX PC).
+  - **`semaphore`:** run Ansible playbooks from the browser (`:8956`, generated admin login).
+  - **`opengist`:** code snippets with Git history (`:8957`, behind the cluster login).
+  - **`zwave-js-ui`:** a Z-Wave control panel and Home Assistant server; it uses a stick on the Master's hub through `pc serial-bridge` (`:8958`, `:8959`).
+  - **`dosbox-staging`:** DOS games in the browser (PC-only, generated login).
+  - **Templates:** `backup-center-stack` (restic REST server + Backrest) and `victoria-observability-stack` (VictoriaMetrics + VictoriaLogs + Grafana).
 - **Automatic profile updates:**
   - **`pc apps update-pins`** finds newer stable image versions for every profile and, with `--apply`, changes only the image tag text. Formatting and every other setting (capabilities, env, mounts) stay byte for byte; the rewrite must parse back to the same profile and still validate, or it isn't written.
   - **Major versions are held back:** that includes minor versions below 1.0, unless `--allow-major`. Installer pins are never changed, because their checksums move with them.
@@ -75,6 +85,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 - **`pc join` on plain Linux now makes the worker start at boot:** a `systemd --user` service (with `loginctl enable-linger` when allowed), or on OpenRC it prints the one root command. The postmarketOS script now stops the worker `pc join` started before its service takes over.
 - **`install.sh` on plain Linux names what's missing** (git, python3, openssl, curl, tar) with the exact `apk`/`apt-get`/`dnf`/`pacman` command, instead of failing midway.
 - **New guide: [Set Up a Phone](docs/PHONES.md).** One page with every phone type, step by step: unrooted Android, rooted Android, Android with Debian, the Android 16 Linux Terminal, Ubuntu Touch, postmarketOS and other Linux phones. The README's three overlapping "get started" sections are now one, and the older setup pages point to the guide.
+
+### Changed
+- **Clearer catalog categories:** the 10 categories became 15, each named for what the apps are for.
+  - **The catch-alls are split up:** "Homelab" (111 profiles) and "IT" (64) became Media & Creative; Files, Sync & Backup; Notes, Wikis & Reading; Office & Documents; Home & Family; Smart Home & IoT; Network & Security; Monitoring & Alerts; Developer & Web Tools; and Databases & Messaging.
+  - **Gaming** is split into Game Servers and Emulators & Retro.
+  - **The five small engineering categories** (1 to 5 profiles each) became Engineering & Science. Their old names stay as tags, e.g. `pc apps list --tag mechatronics`.
+  - **One list, `phonecluster/categories.py`,** drives the dashboard buttons, `pc apps`, compose import, scaffolding and the Homepage export. Each dashboard button explains on hover what is in it, and a category with nothing in it stays hidden.
+  - **Old names still work:**
+    - Custom profiles, `--category embedded` and saved links map to the new category, and `pc apps` explains the change.
+    - Custom profiles that used `homelab` or `it` show under **Other** until you pick a category.
+    - New custom and imported profiles default to **Other**.
+  - **Less overlap:** the leftover `homelab` and `it` tags are gone. The dashboard's Emulators, Media & Creative and 3D Slicers & CAD collections were removed because they now repeat categories; Starter Stacks and Browser Desktop & Office stay.
+  - **A test keeps it tidy:** every bundled profile has a current category (never Other), and no category may grow past a quarter of the catalog or shrink below 5 profiles.
 
 ### Fixed
 - The five console emulators had gamepad support switched off (`NO_GAMEPAD=true`, copied from the slicer profiles), so controllers didn't work. Removed: PlayStation, Xbox and Switch pads now pass through the browser (up to four players, vibration, touch gamepad on phones). `docs/EMULATORS.md` now lists the game formats and how to upload games.

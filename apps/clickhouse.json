@@ -2,7 +2,7 @@
   "name": "clickhouse",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "databases",
   "tags": [
     "clickhouse",
     "analytics",

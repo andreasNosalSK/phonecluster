@@ -1,7 +1,7 @@
 {
   "name": "backend-dev-stack",
   "type": "stack",
-  "category": "it",
+  "category": "databases",
   "tags": [
     "postgres",
     "redis",

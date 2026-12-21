@@ -2,7 +2,7 @@
   "name": "pocket-id",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "network",
   "tags": ["oidc", "sso", "passkeys", "webauthn", "identity", "auth"],
   "hardware_notes": "Passkey OIDC identity provider (1411/tcp, v2 schema). WebAuthn passkeys require an HTTPS hostname via Wave 2 ingress (e.g. https://pocket-id.home.arpa:9443) rather than a bare IP.",
   "description": "Pocket ID Passkey-First OIDC Identity Provider for Cluster SSO (1411/tcp, v2 schema)",

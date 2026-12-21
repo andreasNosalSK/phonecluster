@@ -1,0 +1,78 @@
+{
+  "name": "semaphore",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "semaphore",
+    "ansible",
+    "automation",
+    "playbooks",
+    "devops",
+    "ci"
+  ],
+  "hardware_notes": "Run Ansible playbooks from the browser (8956): keep inventories and SSH keys, schedule runs and see the logs. Login: pc apps credentials semaphore. Data and config stay in ~/phonecluster/docker-data/semaphore.",
+  "description": "Semaphore UI for Ansible Playbooks, Inventories & Schedules (8956/tcp, generated admin login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "semaphore",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 8956,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SEMAPHORE_DB_DIALECT": "sqlite",
+    "SEMAPHORE_ADMIN": "phonecluster",
+    "SEMAPHORE_ADMIN_PASSWORD": "{{secret:semaphore}}",
+    "SEMAPHORE_ADMIN_NAME": "PhoneCluster",
+    "SEMAPHORE_ADMIN_EMAIL": "admin@phonecluster.local",
+    "HOME": "/var/lib/semaphore"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "semaphoreui/semaphore:v2.20.26",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/etc/semaphore"
+        },
+        {
+          "subpath": "data",
+          "container": "/var/lib/semaphore"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

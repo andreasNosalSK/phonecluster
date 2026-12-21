@@ -1,7 +1,7 @@
 {
   "name": "dev-registries-stack",
   "type": "stack",
-  "category": "it",
+  "category": "dev",
   "tags": [
     "docker-registry",
     "verdaccio",

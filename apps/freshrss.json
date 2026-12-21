@@ -2,14 +2,13 @@
   "name": "freshrss",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "notes",
   "tags": [
     "freshrss",
     "rss",
     "feeds",
     "reader",
-    "news",
-    "homelab"
+    "news"
   ],
   "hardware_notes": "RSS/Atom feed reader (8093/tcp) with the Google Reader API for mobile apps. The admin is created on first start; web and API passwords: `pc apps credentials freshrss`. Feeds refresh every 20 minutes.",
   "description": "FreshRSS Self-Hosted Feed Reader with Mobile API (8093/tcp, admin created on first start)",

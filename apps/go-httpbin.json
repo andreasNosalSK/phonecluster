@@ -2,7 +2,7 @@
   "name": "go-httpbin",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": [
     "httpbin",
     "http",

@@ -2,15 +2,14 @@
   "name": "myspeed",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "network",
   "tags": [
     "myspeed",
     "speedtest",
     "network",
     "bandwidth",
     "monitoring",
-    "sqlite",
-    "homelab"
+    "sqlite"
   ],
   "hardware_notes": "Scheduled ISP speedtest monitor with history charts (5216/tcp, Ookla/LibreSpeed/Cloudflare). Protected by LAN allow_from; set an optional UI password in Settings on first visit. ~128 MB RAM.",
   "description": "MySpeed Automated Internet Speedtest Tracker & Outage History Graphs (5216/tcp, SQLite)",

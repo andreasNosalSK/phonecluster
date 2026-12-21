@@ -1,0 +1,28 @@
+{
+  "name": "backup-center-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "restic",
+    "backrest",
+    "backup",
+    "restore",
+    "stack"
+  ],
+  "hardware_notes": "Encrypted, deduplicated backups you can see: a restic REST server as the target (8000) and the Backrest web UI to plan, run, browse and restore them (8953). Put each on a different phone for a real copy.",
+  "description": "Backup Center Stack: restic REST server target + Backrest web UI",
+  "services": [
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "backrest",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -2,15 +2,14 @@
   "name": "smokeping",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "monitoring",
   "tags": [
     "smokeping",
     "latency",
     "ping",
     "network",
     "isp",
-    "monitoring",
-    "homelab"
+    "monitoring"
   ],
   "hardware_notes": "Graphs your internet and Wi-Fi latency and packet loss over days and weeks (8950): see when the connection gets bad. Open http://<phone>:8950/smokeping/ (behind the cluster login). Edit what it pings in ~/phonecluster/docker-data/smokeping/config/Targets.",
   "description": "SmokePing Network Latency Graphs (8950/tcp)",

@@ -2,7 +2,7 @@
   "name": "pypiserver",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "dev",
   "tags": [
     "pypi",
     "python",

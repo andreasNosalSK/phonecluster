@@ -2,7 +2,7 @@
   "name": "victoria-metrics",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "monitoring",
   "tags": ["metrics", "timeseries", "prometheus", "monitoring", "observability"],
   "hardware_notes": "Low-RAM Prometheus-compatible TSDB (8428/tcp) with LAN allow_from, cluster login, and VM_HTTP_AUTH_PASSWORD (`pc apps credentials victoria-metrics`). 30d retention limits MicroSD writes.",
   "description": "VictoriaMetrics Fast Low-Memory Time-Series Database & PromQL Engine (8428/tcp)",

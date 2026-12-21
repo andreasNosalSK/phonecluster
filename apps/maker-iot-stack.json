@@ -1,7 +1,7 @@
 {
   "name": "maker-iot-stack",
   "type": "stack",
-  "category": "embedded",
+  "category": "smarthome",
   "tags": [
     "mosquitto",
     "mqttx-web",

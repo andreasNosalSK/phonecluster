@@ -2,7 +2,7 @@
   "name": "gotenberg",
   "type": "app",
   "mode": "service",
-  "category": "it",
+  "category": "office",
   "tags": [
     "gotenberg",
     "pdf",

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from phonecluster.app_browser import build_app_info, filter_profiles, summarize_profile
+from phonecluster.categories import CATEGORY_IDS, DEFAULT_CATEGORY
 from phonecluster.apps import (
     AppCatalog,
     analyze_profile_security,
@@ -86,7 +87,8 @@ class TestHomelabExpansion(unittest.TestCase):
         for name, secret_keys in NEW_APPS.items():
             with self.subTest(name):
                 raw = _raw(name)
-                self.assertEqual(raw["category"], "homelab")
+                # Filed by what it is for; catalog-wide placement is pinned in test_categories.
+                self.assertIn(raw["category"], set(CATEGORY_IDS) - {DEFAULT_CATEGORY})
                 self.assertLessEqual(len(raw["hardware_notes"]), 240)
                 prof = validate_profile(raw)
                 sec = analyze_profile_security(raw)
@@ -221,10 +223,10 @@ class TestHomelabExpansion(unittest.TestCase):
     def test_stacks_and_catalog_browser_integration(self) -> None:
         cat = AppCatalog()
         all_profiles = cat.list_profiles()
-        homelab = filter_profiles(all_profiles, category="homelab")
-        homelab_names = {p["name"] for p in homelab}
+        by_name = {p["name"]: p for p in all_profiles}
         for name in set(NEW_APPS) | set(NEW_STACKS):
-            self.assertIn(name, homelab_names)
+            in_category = filter_profiles(all_profiles, category=by_name[name]["category"])
+            self.assertIn(name, {p["name"] for p in in_category})
 
         for stack_name, members in NEW_STACKS.items():
             with self.subTest(stack_name):

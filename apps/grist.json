@@ -2,15 +2,14 @@
   "name": "grist",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "office",
   "tags": [
     "grist",
     "spreadsheet",
     "airtable",
     "database",
     "python",
-    "sqlite",
-    "homelab"
+    "sqlite"
   ],
   "hardware_notes": "Relational spreadsheet with Python formulas on SQLite (8484/tcp). Protected by LAN allow_from + cluster login; session secret is generated (pc apps credentials grist). ~384 MB RAM.",
   "description": "Grist Self-Hosted Relational Spreadsheet & Airtable Alternative (8484/tcp, Python formulas)",

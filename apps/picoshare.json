@@ -2,14 +2,13 @@
   "name": "picoshare",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "files",
   "tags": [
     "picoshare",
     "file-sharing",
     "upload",
     "links",
-    "transfer",
-    "homelab"
+    "transfer"
   ],
   "hardware_notes": "Share a file by link (8948): upload it, copy the link, and anyone you send it to can download it without an account; links can expire. Only uploading needs the passphrase (pc apps credentials picoshare). Files stay in ~/phonecluster/docker-data/picoshare/data.",
   "description": "PicoShare Simple File Sharing by link (8948/tcp, passphrase created on first start)",

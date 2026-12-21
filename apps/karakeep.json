@@ -2,7 +2,7 @@
   "name": "karakeep",
   "type": "app",
   "mode": "service",
-  "category": "homelab",
+  "category": "notes",
   "tags": [
     "karakeep",
     "hoarder",
@@ -10,8 +10,7 @@
     "read-later",
     "ai",
     "archive",
-    "sqlite",
-    "homelab"
+    "sqlite"
   ],
   "hardware_notes": "Bookmark, note, image and link archive on SQLite (3075/tcp). First visitor creates the admin account (then set DISABLE_SIGNUPS=true); auth secret generated (pc apps credentials karakeep). ~256 MB RAM.",
   "description": "Karakeep Bookmark-Everything, Read-It-Later & AI Tagging Archive (3075/tcp, formerly Hoarder)",

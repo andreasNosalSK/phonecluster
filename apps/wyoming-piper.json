@@ -2,7 +2,7 @@
   "name": "wyoming-piper",
   "type": "app",
   "mode": "service",
-  "category": "ai",
+  "category": "smarthome",
   "tags": ["wyoming", "piper", "tts", "voice", "homeassistant", "ai"],
   "hardware_notes": "Local ARM64 neural TTS for Home Assistant Assist (10200/tcp). Voice models persist under ~/phonecluster/docker-data/wyoming-piper/piper/voices.",
   "description": "Wyoming Piper Offline Neural Text-to-Speech Server for Home Assistant Assist (10200/tcp)",

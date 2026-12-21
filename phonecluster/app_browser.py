@@ -11,21 +11,12 @@ from typing import Any, Callable, Iterable
 
 from .apps import VALID_APP_CATEGORIES
 from .appsecrets import _USERNAME_KEY_RE, _looks_like_username, collect_secret_refs, profile_secret_env
+from .categories import CATEGORIES, CUSTOM_LABEL, DEFAULT_CATEGORY, normalize_category
+from .categories import category_label as _category_label
 from .platform_detect import SUPPORTED_ARCHES, normalize_profile_arches
 
-CATEGORY_LABELS: dict[str, str] = {
-    "embedded": "Computer Eng / Embedded",
-    "printfarm": "Print Farm & AI Monitoring",
-    "mechatronics": "Mechatronics & Robotics",
-    "materials": "Materials & Physics",
-    "electrical": "Electrical & Electronics",
-    "ai": "Local AI & LLM",
-    "it": "IT, Networking & DevOps",
-    "homelab": "Homelab & Smart Home",
-    "gaming": "Gaming & Emulators",
-    "compute": "Distributed Compute",
-    "custom": "Your Custom Profiles",
-}
+CATEGORY_LABELS: dict[str, str] = {**{c.id: c.label for c in CATEGORIES}, "custom": CUSTOM_LABEL}
+_PLAY_CATEGORIES = frozenset({"gaming", "retro"})
 
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -38,7 +29,7 @@ _TIER_ADAPTERS = {3: "tier3_docker", 2: "tier2_debian", 1: "tier1_termux"}
 
 
 def category_label(cat: str) -> str:
-    return CATEGORY_LABELS.get(cat, cat.title())
+    return _category_label(cat)
 
 
 def profile_kind(p: dict[str, Any]) -> str:
@@ -77,6 +68,8 @@ def filter_profiles(
     """Filter and rank profiles. Every word of `query` must match; name and tag hits rank first."""
     words = [w for w in str(query or "").lower().split() if w]
     cat = str(category or "").strip().lower()
+    if cat and cat not in {"all", "custom"}:
+        cat = normalize_category(cat) or cat  # an old name still finds its profiles
     want_tag = str(tag or "").strip().lower().lstrip("#")
     want_kind = str(kind or "").strip().lower()
     ranked: list[tuple[int, str, dict[str, Any]]] = []
@@ -118,7 +111,7 @@ def category_summary(profiles: Iterable[dict[str, Any]]) -> list[dict[str, Any]]
     tags_by_cat: dict[str, Counter[str]] = {}
     custom = 0
     for p in profiles:
-        cat = str(p.get("category") or "it")
+        cat = str(p.get("category") or DEFAULT_CATEGORY)
         counts[cat] += 1
         tags_by_cat.setdefault(cat, Counter()).update(str(t) for t in (p.get("tags") or []))
         if p.get("source") == "custom":
@@ -269,7 +262,7 @@ def has_gamepad_support(p: dict[str, Any]) -> bool:
         return False
     tags = {str(t).strip().lower() for t in (p.get("tags") or [])}
     category = str(p.get("category") or "").strip().lower()
-    return "emulator" in tags or "emulation" in tags or category == "gaming"
+    return "emulator" in tags or "emulation" in tags or category in _PLAY_CATEGORIES
 
 
 def summarize_profile(
@@ -280,7 +273,7 @@ def summarize_profile(
     """Return a compact, enriched catalog summary dict for an app, toolchain, or stack."""
     name = str(profile.get("name") or "")
     kind = profile_kind(profile)
-    cat = str(profile.get("category") or "it")
+    cat = str(profile.get("category") or DEFAULT_CATEGORY)
     summary: dict[str, Any] = {
         "name": name,
         "type": str(profile.get("type") or "app"),
@@ -405,8 +398,8 @@ def build_app_info(
         "name": name,
         "type": profile.get("type") or "app",
         "kind": kind,
-        "category": profile.get("category") or "it",
-        "category_label": category_label(str(profile.get("category") or "it")),
+        "category": profile.get("category") or DEFAULT_CATEGORY,
+        "category_label": category_label(str(profile.get("category") or DEFAULT_CATEGORY)),
         "source": profile.get("source") or "builtin",
         "tags": list(profile.get("tags") or []),
         "description": str(profile.get("description") or ""),
