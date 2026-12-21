@@ -309,7 +309,7 @@ Master's LAN IP on Wi-Fi):
 |---|---|
 | Home Assistant ZHA | Add the Zigbee integration, choose to enter the radio path manually: `socket://<master-ip>:6638` and the radio type (EZSP for Sonoff -E / SkyConnect, ZNP for Sonoff -P / CC2652) |
 | Zigbee2MQTT | `pc apps deploy zigbee2mqtt --env ZIGBEE2MQTT_CONFIG_SERIAL_PORT=tcp://<master-ip>:6638 --env ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER=ember` (or `zstack`) |
-| Z-Wave JS UI | Serial port `tcp://<master-ip>:6639` (add the stick as a second bridge with `--port 6639`) |
+| Z-Wave JS UI | `pc apps deploy zwave-js-ui --env ZWAVE_PORT=tcp://<master-ip>:6639` (add the stick as a second bridge with `--port 6639`; `smart-home-radios-stack` deploys it with Mosquitto and Zigbee2MQTT) |
 | LoRa / Meshtastic serial modules | Any app that takes a TCP serial port; add the module with its baud rate, e.g. `--baud 9600` |
 
 **Seeing it:** the dashboard's **Apps** tab has a **USB radios on the Master** card. It shows each shared stick, whether it

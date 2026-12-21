@@ -2198,6 +2198,149 @@ def check_zwave_js_ui(ctx: Ctx) -> None:
     ctx.expect("no permission errors", not errors, "; ".join(errors)[:300])
 
 
+def prepare_mongo_express(mongodb: Ctx) -> dict[str, str]:
+    assert mongodb.engine is not None
+    return {"ME_CONFIG_MONGODB_SERVER": mongodb.engine.host_alias(), "ME_CONFIG_MONGODB_PORT": str(mongodb.ports[27017])}
+
+
+def check_mongo_express(ctx: Ctx) -> None:
+    base = ctx.base(8081)
+    user, password = ctx.env["ME_CONFIG_BASICAUTH_USERNAME"], ctx.env["ME_CONFIG_BASICAUTH_PASSWORD"]
+    code = poll(lambda: http("GET", base + "/", headers=basic(user, password))[0], lambda c: c == 200, 120)
+    ctx.expect("web admin answers", code == 200, f"HTTP {code}")
+    _login_checks(ctx, base + "/", (200,), user, password)
+    code, body, _ = http("GET", base + "/", headers=basic(user, password))
+    ctx.expect("it is signed in to MongoDB (lists its databases)", code == 200 and "/db/admin" in body, f"HTTP {code}")
+
+
+def check_otterwiki(ctx: Ctx) -> None:
+    from http.cookiejar import CookieJar  # `import http.cookiejar` would hide this module's http() helper
+
+    base = ctx.base(8080)
+    ctx.expect("wiki answers", wait_http(base + "/-/login", 120) == 200)
+
+    def browser() -> urllib.request.OpenerDirector:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
+
+    def form(opener: urllib.request.OpenerDirector, path: str, fields: dict[str, str]) -> int:
+        with opener.open(base + path, timeout=15) as resp:
+            page = resp.read().decode("utf-8", "replace")
+        token = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', page)
+        data = urllib.parse.urlencode({"csrf_token": token.group(1) if token else "", **fields}).encode()
+        try:
+            with opener.open(urllib.request.Request(base + path, data=data), timeout=15) as resp:
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    def can_read(opener: urllib.request.OpenerDirector) -> bool:
+        try:
+            with opener.open(base + "/-/changelog", timeout=15) as resp:
+                return resp.status == 200 and "/-/login" not in resp.geturl()
+        except urllib.error.HTTPError:
+            return False
+
+    ctx.expect("anonymous visitors cannot read it", not can_read(browser()))
+    admin, second = browser(), browser()
+    for who, email in ((admin, "admin@phonecluster.local"), (second, "second@phonecluster.local")):
+        form(who, "/-/register", {"email": email, "name": email.split("@")[0], "password1": "first-admin-pass-1",
+                                  "password2": "first-admin-pass-1"})
+        form(who, "/-/login", {"email": email, "password": "first-admin-pass-1"})
+    ctx.expect("the first account (the admin) can read", can_read(admin))
+    ctx.expect("a later account waits for the admin's approval", not can_read(second))
+    stranger = browser()
+    form(stranger, "/-/login", {"email": "admin@phonecluster.local", "password": "wrong-password"})
+    ctx.expect("wrong password is refused", not can_read(stranger))
+
+
+def check_traccar(ctx: Ctx) -> None:
+    base = ctx.base(8082)
+    code = poll(lambda: http("GET", base + "/api/server")[0], lambda c: c == 200, 240, 3)
+    ctx.expect("web API answers /api/server", code == 200, f"HTTP {code}")
+    account = {"name": "admin", "email": "admin@phonecluster.local", "password": "first-admin-pass-1"}
+    code, body, _ = http("POST", base + "/api/users", account)
+    ctx.expect("the first account registers", code == 200, f"HTTP {code} {body[:160]}")
+
+    def login(password: str) -> int:
+        data = urllib.parse.urlencode({"email": account["email"], "password": password}).encode()
+        return http("POST", base + "/api/session", data, headers={"Content-Type": "application/x-www-form-urlencoded"})[0]
+
+    ctx.expect("wrong password is refused", login("wrong-password") == 401)
+    ctx.expect("the account can log in", login(account["password"]) == 200)
+    ctx.expect("the phone-app (OsmAnd) port answers", tcp_ready(ctx.ports[5055]))
+
+
+def check_lyrion(ctx: Ctx) -> None:
+    base = ctx.base(8962)
+    code = wait_http(base + "/", 240)  # a fresh server redirects to its setup page
+    ctx.expect("web UI answers", code in (200, 301, 302), f"HTTP {code}")
+    rpc = {"id": 1, "method": "slim.request", "params": ["", ["serverstatus", 0, 0]]}
+    code, body, _ = http("POST", base + "/jsonrpc.js", rpc)
+    ctx.expect("JSON-RPC answers (serverstatus)", code == 200 and "version" in body, f"HTTP {code} {body[:120]}")
+    ctx.expect("players can connect on 3483", tcp_ready(ctx.ports[3483]))
+
+
+def check_evcc(ctx: Ctx) -> None:
+    base = ctx.base(7070)
+    ctx.expect("web UI answers", wait_http(base + "/", 120) == 200)
+    code, body, _ = http("GET", base + "/api/auth/status")
+    ctx.expect("a fresh install has no admin password yet", code == 501, f"HTTP {code} {body[:80]}")  # 501: not set up
+    password = "first-admin-pass-1"
+    code, body, _ = http("PUT", base + "/api/auth/password", {"current": "", "new": password})
+    ctx.expect("the first visit sets the admin password", code in (200, 201, 202, 204), f"HTTP {code} {body[:120]}")
+    code = http("PUT", base + "/api/auth/password", {"current": "", "new": "intruder-pass-1"})[0]
+    ctx.expect("it cannot be changed without the current one", code in (400, 401, 403), f"HTTP {code}")
+    code = http("POST", base + "/api/auth/login", {"password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (401, 403), f"HTTP {code}")
+    code = http("POST", base + "/api/auth/login", {"password": password})[0]
+    ctx.expect("the admin password works", code == 200, f"HTTP {code}")
+
+
+def prepare_romm(db: Ctx) -> dict[str, str]:
+    assert db.engine is not None
+    return {"DB_HOST": db.engine.host_alias(), "DB_PORT": str(db.ports[3306])}
+
+
+def check_romm(ctx: Ctx) -> None:
+    from http.cookiejar import CookieJar  # `import http.cookiejar` would hide this module's http() helper
+
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/api/heartbeat")[0], lambda c: c == 200, 300, 3)
+    ctx.expect("server answers /api/heartbeat", code == 200, f"HTTP {code}")
+    jar = CookieJar()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar))
+
+    def call(method: str, path: str, body: Any = None, auth: dict[str, str] | None = None) -> tuple[int, str]:
+        token = next((c.value for c in jar if "csrf" in c.name.lower()), "")
+        hdrs = {"Accept": "application/json", "x-csrftoken": token, **(auth or {})}
+        data = b"" if body is None and method == "POST" else None
+        if body is not None:
+            data, hdrs["Content-Type"] = json.dumps(body).encode(), "application/json"
+        try:
+            with opener.open(urllib.request.Request(base + path, data=data, headers=hdrs, method=method), timeout=20) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", "replace")
+
+    call("GET", "/api/heartbeat")  # hands out the CSRF cookie
+    admin = {"username": "admin", "email": "admin@phonecluster.local", "password": "first-admin-pass-1", "role": "admin"}
+    code, body = call("POST", "/api/users", admin)
+    ctx.expect("the first visit creates the admin", code in (200, 201), f"HTTP {code} {body[:160]}")
+    code, body = call("POST", "/api/users", {**admin, "username": "intruder", "email": "intruder@phonecluster.local"})
+    ctx.expect("nobody else can create users", code in (401, 403), f"HTTP {code} {body[:120]}")
+    code, _ = call("POST", "/api/login", auth=basic("admin", "wrong-password"))
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code, body = call("POST", "/api/login", auth=basic("admin", admin["password"]))
+    ctx.expect("the admin can sign in", code in (200, 204), f"HTTP {code} {body[:120]}")
+
+
+def check_bentopdf(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    ctx.expect("app answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves BentoPDF", code == 200 and "bento" in body.lower(), f"HTTP {code}")
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -2391,6 +2534,13 @@ SPECS: dict[str, AppSpec] = {
     "opengist": AppSpec(check=check_opengist),
     "zwave-js-ui": AppSpec(check=check_zwave_js_ui, ready=(8091,)),  # 3000 opens once the HA server is turned on
     "dosbox-staging": AppSpec(check=selkies_web_check("DOSBox Staging"), settle=300),
+    "mongo-express": AppSpec(check=check_mongo_express, needs="mongodb", prepare=prepare_mongo_express),
+    "otterwiki": AppSpec(check=check_otterwiki),
+    "traccar": AppSpec(check=check_traccar, settle=300),
+    "lyrion-music-server": AppSpec(check=check_lyrion, settle=300),
+    "evcc": AppSpec(check=check_evcc),
+    "romm": AppSpec(check=check_romm, needs="mariadb-db", prepare=prepare_romm, settle=300),
+    "bentopdf": AppSpec(check=check_bentopdf),
 }
 
 

@@ -1,0 +1,96 @@
+{
+  "name": "traccar",
+  "type": "app",
+  "mode": "service",
+  "category": "home",
+  "tags": [
+    "traccar",
+    "gps",
+    "tracking",
+    "location",
+    "vehicles",
+    "family"
+  ],
+  "hardware_notes": "GPS tracking for phones and vehicles (8961). Install Traccar Client on a phone and point it at http://<phone-ip>:8969. The first account you register is the admin; then turn off registration in Settings.",
+  "description": "Traccar GPS Tracking for Phones & Vehicles (8961/tcp web, 8969/tcp phone app)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "traccar",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8082,
+      "expose": 8961,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 5055,
+      "expose": 8969,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8082,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "CONFIG_USE_ENVIRONMENT_VARIABLES": "true",
+    "PROTOCOLS_ENABLE": "osmand",
+    "LOGGER_CONSOLE": "true",
+    "WEB_PORT": "8082",
+    "WEB_OVERRIDE": "./data/override",
+    "MEDIA_PATH": "./data/media"
+  },
+  "require_cluster_login": true,
+  "adapters": {
+    "tier3_docker": {
+      "image": "traccar/traccar:6.18.1",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/opt/traccar/data"
+        },
+        {
+          "subpath": "logs",
+          "container": "/opt/traccar/logs"
+        }
+      ],
+      "command": [
+        "-Xmx256m",
+        "-jar",
+        "tracker-server.jar",
+        "conf/traccar.xml"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

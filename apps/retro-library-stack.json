@@ -1,0 +1,29 @@
+{
+  "name": "retro-library-stack",
+  "type": "stack",
+  "category": "retro",
+  "tags": [
+    "romm",
+    "mariadb",
+    "roms",
+    "retro",
+    "library",
+    "stack"
+  ],
+  "hardware_notes": "Your retro game library: RomM (8965) on the MariaDB database (3306). Put ROMs in docker-data/romm/library and RomM fetches covers; many systems play right in the browser.",
+  "description": "Retro Library Stack: RomM game library + MariaDB",
+  "services": [
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "romm",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

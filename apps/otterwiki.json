@@ -1,0 +1,75 @@
+{
+  "name": "otterwiki",
+  "type": "app",
+  "mode": "service",
+  "category": "notes",
+  "tags": [
+    "otterwiki",
+    "wiki",
+    "markdown",
+    "git",
+    "knowledge",
+    "docs"
+  ],
+  "hardware_notes": "Markdown wiki where every page lives in a Git repository (8960). The first account you register is the admin and approves everyone after it; nothing is readable without an approved account. Data: docker-data/otterwiki.",
+  "description": "An Otter Wiki: Markdown Wiki with Git History (8960/tcp, admin is the first account you register)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "otterwiki",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8960,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SITE_NAME": "PhoneCluster Wiki",
+    "READ_ACCESS": "APPROVED",
+    "WRITE_ACCESS": "APPROVED",
+    "ATTACHMENT_ACCESS": "APPROVED",
+    "AUTO_APPROVAL": "False",
+    "EMAIL_NEEDS_CONFIRMATION": "False"
+  },
+  "require_cluster_login": true,
+  "adapters": {
+    "tier3_docker": {
+      "image": "redimp/otterwiki:2.28.1-slim",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/app-data"
+        }
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

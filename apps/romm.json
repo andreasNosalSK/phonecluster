@@ -1,0 +1,98 @@
+{
+  "name": "romm",
+  "type": "app",
+  "mode": "service",
+  "category": "retro",
+  "tags": [
+    "romm",
+    "roms",
+    "retro",
+    "library",
+    "emulatorjs",
+    "gaming"
+  ],
+  "hardware_notes": "Retro game library (8965): scans your ROMs into a collection with covers and plays many in the browser. Uses the mariadb-db app (deploy retro-library-stack). The first visit creates the admin. ROMs: docker-data/romm/library.",
+  "description": "RomM Retro Game Library & Browser Player (8965/tcp, admin created on first visit)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "romm",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8965,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ROMM_DB_DRIVER": "mariadb",
+    "DB_HOST": "mariadb-db.cluster",
+    "DB_PORT": "3306",
+    "DB_NAME": "labdb",
+    "DB_USER": "phonecluster",
+    "DB_PASSWD": "{{secret:mariadb-db}}",
+    "ROMM_AUTH_SECRET_KEY": "{{secret:romm}}"
+  },
+  "require_cluster_login": true,
+  "adapters": {
+    "tier3_docker": {
+      "image": "rommapp/romm:5.5.2",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "mounts": [
+        {
+          "subpath": "library",
+          "container": "/romm/library"
+        },
+        {
+          "subpath": "resources",
+          "container": "/romm/resources"
+        },
+        {
+          "subpath": "assets",
+          "container": "/romm/assets"
+        },
+        {
+          "subpath": "config",
+          "container": "/romm/config"
+        },
+        {
+          "subpath": "redis",
+          "container": "/redis-data"
+        }
+      ]
+    }
+  }
+}

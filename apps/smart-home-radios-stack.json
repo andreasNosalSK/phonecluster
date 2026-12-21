@@ -1,0 +1,35 @@
+{
+  "name": "smart-home-radios-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "zigbee",
+    "zwave",
+    "mqtt",
+    "homeassistant",
+    "iot",
+    "stack"
+  ],
+  "hardware_notes": "Zigbee and Z-Wave on one MQTT broker for Home Assistant: Mosquitto (1883), Zigbee2MQTT (8098) and Z-Wave JS UI (8958). Share the sticks on the Master's hub with pc serial-bridge.",
+  "description": "Smart Home Radios Stack: Mosquitto + Zigbee2MQTT + Z-Wave JS UI",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zigbee2mqtt",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zwave-js-ui",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

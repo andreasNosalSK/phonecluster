@@ -1,0 +1,29 @@
+{
+  "name": "mongodb-admin-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "mongodb",
+    "mongo-express",
+    "nosql",
+    "database",
+    "uniza-fri",
+    "stack"
+  ],
+  "hardware_notes": "MongoDB (27018) with the Mongo Express web admin (8955) signed in to it. Point apps at mongodb.cluster:27018 with the generated root login (pc apps credentials mongodb).",
+  "description": "MongoDB Admin Stack: MongoDB + Mongo Express web admin",
+  "services": [
+    {
+      "app": "mongodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mongo-express",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "name": "mongo-express",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "mongo-express",
+    "mongodb",
+    "admin",
+    "database",
+    "web-ui",
+    "uniza-fri"
+  ],
+  "hardware_notes": "Web admin for the mongodb app (8955): browse, edit and query documents. It signs in to mongodb.cluster:27018 with mongodb's generated root login (pc services --hosts sets up .cluster names). Login: pc apps credentials.",
+  "description": "Mongo Express Web Admin for MongoDB (8955/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mongo-express",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8081,
+      "expose": 8955,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8081,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ME_CONFIG_MONGODB_SERVER": "mongodb.cluster",
+    "ME_CONFIG_MONGODB_PORT": "27018",
+    "ME_CONFIG_MONGODB_ADMINUSERNAME": "phonecluster",
+    "ME_CONFIG_MONGODB_ADMINPASSWORD": "{{secret:mongodb}}",
+    "ME_CONFIG_MONGODB_ENABLE_ADMIN": "true",
+    "ME_CONFIG_BASICAUTH": "true",
+    "ME_CONFIG_BASICAUTH_USERNAME": "phonecluster",
+    "ME_CONFIG_BASICAUTH_PASSWORD": "{{secret:mongo-express}}",
+    "ME_CONFIG_SITE_COOKIESECRET": "{{secret:mongo-express-cookie}}",
+    "ME_CONFIG_SITE_SESSIONSECRET": "{{secret:mongo-express-session}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "mongo-express:1.0.2-20",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": [],
+      "run_as_worker_user": true
+    }
+  }
+}

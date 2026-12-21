@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **7 more apps and 3 templates**, each with a container check:
+  - **`mongo-express`:** a web admin for the `mongodb` app, signed in with its generated root login (`:8955`).
+  - **`otterwiki`:** a Markdown wiki with Git history; nothing is readable until the admin approves an account (`:8960`).
+  - **`traccar`:** GPS tracking for phones and vehicles; phones report with the Traccar Client app (`:8961`, `:8969`).
+  - **`lyrion-music-server`:** multi-room music for Squeezebox and Squeezelite players, old phones included (`:8962`, players on 3483).
+  - **`evcc`:** charges an electric car from surplus solar and cheap tariffs (`:8963`, OCPP chargers on `:8964`).
+  - **`romm`:** a retro game library with covers that plays many systems in the browser (`:8965`, uses `mariadb-db`).
+  - **`bentopdf`:** PDF tools that run entirely in your browser; files never leave your device (`:8966`).
+  - **Templates:** `mongodb-admin-stack` (MongoDB + Mongo Express), `retro-library-stack` (RomM + MariaDB) and `smart-home-radios-stack` (Mosquitto + Zigbee2MQTT + Z-Wave JS UI).
 - **8 more apps and 2 templates for the thinner categories**, each with a container check:
   - **`kitchenowl`:** a shared grocery list, recipes, meal plans and expenses, with phone apps (`:8952`, admin created on first visit, sign-ups closed).
   - **`backrest`:** a web UI for restic backups: plans, schedules, browsing and restores (`:8953`, behind the cluster login).

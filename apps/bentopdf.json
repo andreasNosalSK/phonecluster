@@ -1,0 +1,62 @@
+{
+  "name": "bentopdf",
+  "type": "app",
+  "mode": "service",
+  "category": "office",
+  "tags": [
+    "bentopdf",
+    "pdf",
+    "merge",
+    "compress",
+    "convert",
+    "privacy"
+  ],
+  "hardware_notes": "PDF tools that run entirely in your browser (8966): merge, split, compress, sign, convert and more. Files never leave your device; the server only hands out the app, so it needs no login and keeps no data.",
+  "description": "BentoPDF Private PDF Toolkit that runs in your browser (8966/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 128,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "bentopdf",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 8966,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "bentopdf/bentopdf:v1.15.3",
+      "network_mode": "bridge",
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 64,
+      "cap_drop": [
+        "ALL"
+      ],
+      "mounts": []
+    }
+  }
+}
