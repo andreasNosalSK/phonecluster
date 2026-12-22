@@ -112,6 +112,9 @@ def not_ready_fix(node_id: str, reasons: Iterable[str]) -> str:
     """A fix for a node that refuses work, from its own `not_ready_reasons`."""
     shown = ", ".join(str(r) for r in reasons)
     text = shown.lower()
+    if "cordoned" in text:
+        return (f"{node_id} is cordoned, so it gets no new work: {_short(shown, 160)}. Once that is sorted out, run "
+                f"`pc node uncordon {node_id}`.")
     if any(w in text for w in ("overheat", "cooling", "temp", "thermal")):
         return (f"{node_id} is too hot to take work. Let it cool (out of its case, not charging hard), or check the "
                 "limits with `pc thermal` (cluster.json safety.max_temp_c).")
@@ -119,8 +122,6 @@ def not_ready_fix(node_id: str, reasons: Iterable[str]) -> str:
         return f"{node_id} has too little free RAM. Stop apps on it (`pc apps ps`) or lower safety.min_free_ram_mb."
     if "battery" in text:
         return f"{node_id}'s battery is too low. Charge it; see `pc status` for the battery guard."
-    if "cordon" in text:
-        return f"{node_id} is cordoned. Re-enable it with `pc node uncordon {node_id}`."
     return f"{node_id} is not ready for work ({_short(shown, 80) or 'busy'}). See `pc status`."
 
 
@@ -261,7 +262,8 @@ class SelfTest:
     def _work_fix(self, node_id: str, error: str, default: str) -> str:
         if "docker" in error.lower():
             return docker_fix(node_id)
-        reasons = self.not_ready.get(node_id) or []
+        # A cordon stays after the phone has cooled down, so it matters more than what the phone reports now.
+        reasons = [] if "cordoned" in error.lower() else self.not_ready.get(node_id) or []
         if reasons or any(w in error.lower() for w in _NOT_READY_WORDS):
             return not_ready_fix(node_id, reasons or [error])
         return default

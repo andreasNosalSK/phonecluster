@@ -175,7 +175,8 @@ class InstallerNextStepsTests(unittest.TestCase):
             self.assertIn("PhoneCluster Installed!", out)
             self.assertIn("Next steps:", out)
             self.assertRegex(out, r"pc dashboard   then open http://[^ ]+:8080")
-            self.assertIn("2. Add a phone:          pc add", out)
+            self.assertRegex(out, r"2\. Let this computer run jobs too:  pc sync --node node0 ")
+            self.assertIn("3. Add a phone:          pc add", out)
             self.assertIn("Most used commands: pc help", out)
             self.assertIn("Open a new terminal first", out)
             self.assertNotIn("Installing the dashboard as a system service", out)  # only with --service or a yes

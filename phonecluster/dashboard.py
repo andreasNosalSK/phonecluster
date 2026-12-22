@@ -12771,6 +12771,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             def _persist_battery_cfg() -> None:
                 save_config(controller.config, config_path)
             controller._battery_save_config_fn = _persist_battery_cfg
+        self._ingress_enabled = bool(enable_ingress)
         if enable_ingress:
             self.ingress_manager.start_configured_routes()
         self.autoupdate_engine = AutoUpdateEngine(
@@ -12854,6 +12855,11 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self.controller.transport.sync_nodes()
         except Exception:
             pass
+        if self._ingress_enabled:
+            try:
+                self.ingress_manager.sync_with_config()
+            except Exception as exc:
+                LOG.warning("Auto-reload error syncing Master ingress routes: %s", exc)
         self.invalidate_live()
         LOG.info(
             "Auto-reloaded updated config from %s (%d node(s), gateway=%s)",
