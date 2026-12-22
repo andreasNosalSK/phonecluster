@@ -17,7 +17,7 @@
   "env_defaults": {},
   "adapters": {
     "tier2_debian": {
-      "apt": ["ngspice", "kicad-cli", "python3-numpy"],
+      "apt": ["ngspice", "kicad", "python3-numpy"],
       "workdir": "/srv/phonecluster/spice-circuit-lab"
     }
   }

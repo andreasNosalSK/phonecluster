@@ -29,15 +29,13 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "excalidraw/excalidraw:0.18.0",
+      "image": "excalidraw/excalidraw@sha256:f7ee194addd607bf831d2af0f0a34463dd4225e426cf35199ef0b12a803398e9",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
-      "cap_add": ["NET_BIND_SERVICE"],
+      "cap_add": ["NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID"],
       "no_new_privileges": true,
       "pids_limit": 128,
-      "mounts": [
-        { "subpath": "cache", "container": "/var/cache/nginx" }
-      ],
+      "mounts": [],
       "env": {}
     }
   }

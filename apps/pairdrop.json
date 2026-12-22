@@ -37,7 +37,8 @@
       "mounts": [
         { "subpath": "config", "container": "/config" }
       ],
-      "env": {}
+      "env": {},
+      "cap_add": ["CHOWN", "SETUID", "SETGID"]
     }
   }
 }

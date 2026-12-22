@@ -23,7 +23,9 @@
       "image": "prom/prometheus:latest",
       "network_mode": "bridge",
       "mounts": [{ "subpath": "data", "container": "/prometheus" }],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true,
+      "cap_drop": ["ALL"]
     }
   }
 }

@@ -24,7 +24,8 @@
     "MTX_HLSADDRESS": ":8888",
     "MTX_WEBRTCADDRESS": ":8889",
     "MTX_AUTHINTERNALUSERS_0_USER": "phonecluster",
-    "MTX_AUTHINTERNALUSERS_0_PASS": "{{secret:mediamtx-cam-hub}}"
+    "MTX_AUTHINTERNALUSERS_0_PASS": "{{secret:mediamtx-cam-hub}}",
+    "MTX_MOQ": "no"
   },
   "adapters": {
     "tier3_docker": {

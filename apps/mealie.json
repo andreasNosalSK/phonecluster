@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "home",
   "tags": ["mealie", "recipes", "kitchen", "meal-plan"],
-  "hardware_notes": "Self-hosted recipe manager & meal planner (9925/tcp, >=384 MB RAM on SQLite). Public signup is disabled (ALLOW_SIGNUP=false); configure the household admin on first launch.",
+  "hardware_notes": "Self-hosted recipe manager & meal planner (9925/tcp, >=384 MB RAM on SQLite). Public signup is disabled (ALLOW_SIGNUP=false); on first launch sign in with Mealie's public default (changeme@example.com / MyPassword) and change it at once.",
   "description": "Mealie Self-Hosted Recipe Manager, Meal Planner & Shopping List (9925/tcp)",
   "arch": "arm64",
   "arches": ["arm64", "amd64"],
@@ -33,7 +33,10 @@
       "mounts": [
         { "subpath": "data", "container": "/app/data" }
       ],
-      "env": {}
+      "env": {
+        "HOME": "/app/data"
+      },
+      "run_as_worker_user": true
     }
   }
 }

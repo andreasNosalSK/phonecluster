@@ -56,7 +56,8 @@ class TestSelection(unittest.TestCase):
     def test_profile_and_script_changes_pick_their_apps(self) -> None:
         self.assertEqual(ca.apps_for_paths(["apps/filebrowser.json", "README.md"]), ["filebrowser"])
         self.assertEqual(ca.apps_for_paths(["scripts/apps/install_adguard.sh"]), ["adguard-home"])
-        self.assertEqual(ca.apps_for_paths(["docs/SECURITY.md", "apps/grafana.json"]), [])
+        self.assertEqual(ca.apps_for_paths(["docs/SECURITY.md", "README.md"]), [])
+        self.assertEqual(ca.apps_for_paths(["apps/grafana.json"]), ["grafana"])
 
     def test_an_app_another_one_needs_also_tests_the_dependent(self) -> None:
         self.assertEqual(ca.apps_for_paths(["apps/devops-forgejo.json"]), ["devops-forgejo", "forgejo-runner"])

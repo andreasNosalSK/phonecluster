@@ -15,9 +15,9 @@
   "preferred_tiers": [3],
   "persistent_dir": "audiobookshelf",
   "ports": [
-    { "proto": "tcp", "internal": 80, "expose": 13378 }
+    { "proto": "tcp", "internal": 13378, "expose": 13378 }
   ],
-  "healthcheck": { "tcp": 80, "interval_sec": 30 },
+  "healthcheck": { "tcp": 13378, "interval_sec": 30 },
   "env_defaults": {
     "TZ": "UTC"
   },
@@ -26,7 +26,6 @@
       "image": "ghcr.io/advplyr/audiobookshelf:2.19.5",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
-      "cap_add": ["NET_BIND_SERVICE"],
       "no_new_privileges": true,
       "pids_limit": 256,
       "mounts": [
@@ -34,7 +33,10 @@
         { "subpath": "metadata", "container": "/metadata" },
         { "subpath": "audiobooks", "container": "/audiobooks", "read_only": true }
       ],
-      "env": {}
+      "env": {
+        "PORT": "13378"
+      },
+      "run_as_worker_user": true
     }
   }
 }

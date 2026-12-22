@@ -426,11 +426,11 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
         sol = json.loads(p_sol.stdout)
         self.assertGreater(sol["self_sufficiency_pct"], 50.0)
 
-        # 4. Verify `# pc-requires:` directives parse cleanly across all 5 tool-dependent simulation scripts
+        # 4. Verify `# pc-requires:` directives parse cleanly across the tool-dependent simulation scripts
+        # (fea_cantilever_sweep.py has none: Debian 13 has no ccx package, the toolchain installs it)
         expected_reqs = {
             "vhdl_regression_sweep.py": ("apt", "ghdl"),
             "spice_monte_carlo.py": ("apt", "ngspice"),
-            "fea_cantilever_sweep.py": ("apt", "calculix-ccx"),
             "solar_microgrid_sweep.py": ("pip", "numpy"),
             "lammps_sweep.py": ("apt", "lammps"),
         }

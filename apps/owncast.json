@@ -11,7 +11,7 @@
     "video",
     "media"
   ],
-  "hardware_notes": "Self-hosted Twitch-style live streaming server (8284/tcp web UI, 1935/tcp RTMP ingest). Admin login at /admin uses generated password (pc apps credentials owncast). Thermal-pausable; 256 MB+ RAM.",
+  "hardware_notes": "Twitch-style live streaming server (8284/tcp web UI, 1935/tcp RTMP ingest). The /admin login and the OBS stream key are generated: pc apps credentials owncast. Thermal-pausable; 256 MB+ RAM.",
   "description": "Owncast Self-Hosted Live Video Streaming & Chat Server (8284/tcp Web, 1935/tcp RTMP)",
   "arch": "any",
   "arches": [
@@ -44,6 +44,7 @@
   },
   "env_defaults": {
     "OWNCAST_ADMIN_PASSWORD": "{{secret:owncast-admin}}",
+    "OWNCAST_STREAM_KEY": "{{secret:owncast-stream}}",
     "TZ": "UTC"
   },
   "adapters": {
@@ -64,7 +65,12 @@
       "cap_drop": [
         "ALL"
       ],
-      "run_as_worker_user": true
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "case \"$OWNCAST_ADMIN_PASSWORD$OWNCAST_STREAM_KEY\" in ''|*'{{'*) echo 'OWNCAST_ADMIN_PASSWORD or OWNCAST_STREAM_KEY is missing; refusing the public default login' >&2; exit 1;; esac; exec /app/owncast -adminpassword \"$OWNCAST_ADMIN_PASSWORD\" -streamkey \"$OWNCAST_STREAM_KEY\""
+      ]
     }
   }
 }

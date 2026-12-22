@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "gaming",
   "tags": ["minecraft", "papermc", "java", "gaming"],
-  "hardware_notes": "Best on 6-8 GB Tier 3 Ubuntu Touch or Tier 2 Debian phone with fan cooling.",
+  "hardware_notes": "Best on 6-8 GB Tier 3 Ubuntu Touch or Tier 2 Debian phone with fan cooling. RCON password: pc apps credentials minecraft-paper.",
   "description": "PaperMC Minecraft Java Server (ARM64) with automatic EULA, memory caps, and persistent world data",
   "arch": "arm64",
   "min_ram_mb": 3072,
@@ -20,17 +20,19 @@
   "env_defaults": {
     "MEMORY": "3G",
     "EULA": "TRUE",
-    "PAPER_VERSION": "latest"
+    "PAPER_VERSION": "latest",
+    "ENABLE_RCON": "true",
+    "RCON_PASSWORD": "{{secret:minecraft-paper-rcon}}"
   },
   "adapters": {
     "tier3_docker": {
-      "image": "itzg/minecraft-server:java21",
+      "image": "itzg/minecraft-server:2026.12.0-java25",
       "network_mode": "bridge",
       "mounts": [{ "subpath": "data", "container": "/data" }],
       "env": { "TYPE": "PAPER" }
     },
     "tier2_debian": {
-      "apt": ["openjdk-21-jre-headless", "curl", "jq"],
+      "apt": ["openjdk-25-jre-headless", "curl", "jq"],
       "install_script": "scripts/apps/install_paper.sh",
       "install_cmd": "bash /srv/phonecluster/minecraft-paper/install_paper.sh",
       "workdir": "/srv/phonecluster/minecraft-paper",

@@ -39,7 +39,10 @@
       "mounts": [
         { "subpath": "datastore", "container": "/datastore" }
       ],
-      "env": {}
+      "env": {
+        "HOME": "/datastore"
+      },
+      "run_as_worker_user": true
     }
   }
 }

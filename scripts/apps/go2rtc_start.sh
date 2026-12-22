@@ -27,8 +27,9 @@ for value in "${USER_NAME}" "${PASSWORD}"; do
 done
 
 mkdir -p "${CONF_DIR}"
-if [ ! -f "${CONF_DIR}/go2rtc.yaml" ]; then
-  printf 'streams: {}\n' > "${CONF_DIR}/go2rtc.yaml"
+# "streams: {}" is the starter file older versions wrote: go2rtc cannot add a camera to that form.
+if [ ! -f "${CONF_DIR}/go2rtc.yaml" ] || [ "$(cat "${CONF_DIR}/go2rtc.yaml")" = "streams: {}" ]; then
+  printf 'streams:\n' > "${CONF_DIR}/go2rtc.yaml"
 fi
 
 AUTH_FILE="${CONF_DIR}/phonecluster-auth.yaml"

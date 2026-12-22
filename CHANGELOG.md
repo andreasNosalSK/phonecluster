@@ -232,6 +232,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
   - Upstream pin drift checker (`pc apps check-updates`), per-port source allowlists (`allow_from`), mixed `arm64`/`amd64` platform detection (`phonecluster/platform_detect.py`), Android 16 AVF Tier `2b` (`scripts/08_android16_avf_setup.sh`), and postmarketOS OpenRC Tier `3p` (`scripts/09_postmarketos_node_setup.sh`).
 - **101 Zero-Overlap Lightweight ARM64 App Profiles:** Added 25 profiles across infra/auth/maker (`unbound-dns`, `victoria-metrics`, `restic-rest-server`, `pocketbase`, `homepage-portal`, `pocket-id`, `tinyauth`, `woodpecker-agent`, `esphome-builder`, `openscad-render-farm`, `it-tools`, `netalertx`) and homelab/knowledge/productivity (`searxng`, `vikunja`, `kavita`, `radicale`, `miniflux`, `actual-budget`, `mealie`, `audiobookshelf`, `obsidian-livesync`, `nocodb`, `changedetection`, `pairdrop`, `excalidraw`).
 - **Complete Beginner, 3-Path & Hardware Documentation:** Added `docs/INSTALL_PATHS.md`, `docs/ANDROID_BEGINNER_GUIDE.md`, `docs/ANDROID_PREFLIGHT.md`, `docs/DEVICES.md`, `CONTRIBUTING.md`, and `CHANGELOG.md`, and simplified `README.md` with top-level one-command ADB installs (Pi, Linux, Windows) and a 3-Path Android Setup selector.
+- **A real-container check for every app:** the last 76 apps without one (62 container apps such as Home Assistant, Grafana, Mealie and Audiobookshelf, and 14 Debian-only toolchains) are now started and used like a person would: signing in, saving something, compiling, simulating or slicing. A unit test keeps new apps from being added without a check.
 
 ### Changed
 - **Clearer catalog categories:** the 10 categories became 15, each named for what the apps are for.
@@ -250,6 +251,18 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Lighter workers, faster Master and CLI:** the worker's 3-second health sample reads the process table straight from `/proc` instead of starting `ps` (which stays as the fallback), reuses tool lookups until a PATH directory changes, and reads only CPU thermal zones for the CPU temperature, so an idle worker uses about 55 % less CPU. The health sampler, the service status refresher and the SIGTERM watcher sleep for their whole interval instead of waking every 0.25 s (about 80 % fewer wakeups). The app catalog is parsed again only when a profile file changes, the dashboard page and the full catalog are sent gzip-compressed when the browser accepts it (473 KB → 110 KB and 367 KB → 64 KB), and `pc` builds only the parser of the command being run (about 30 % faster start).
 
 ### Fixed
+- **Login problems the new container checks found.** Redeploy these apps to get the fix:
+  - **Owncast** ignored the generated admin password and accepted its public default login and stream key. Both are now generated and set at every start.
+  - **VictoriaMetrics** had no login of its own in the container version, because the password setting was never read.
+  - **Tinyauth** and **Radicale** could not be signed in to with the generated login. Tinyauth's address is now `https://auth.phone.home.arpa:9443`, because browsers refuse its login cookie directly under `home.arpa`.
+  - **Paper Minecraft** now has a generated RCON password, like the other Minecraft servers.
+- **Apps that could not start or save on a real worker:**
+  - **No access to their data folder:** Actual Budget, Audiobookshelf, Changedetection, Grafana, Homepage, JupyterLab, Mealie, NocoDB, Node-RED, Obsidian LiveSync, Pocket ID, PocketBase, Prometheus, SearXNG, Spoolman, Unbound, Vikunja and the Woodpecker agent now run as the worker's account, which owns the folder.
+  - **Image versions that do not exist:** Excalidraw, Radicale and SearXNG.
+  - **Wrong port, rights or start command:** CyberChef, PairDrop, MediaMTX, Unbound and Terraria. Paper Minecraft moves to Java 25, which current versions need.
+  - **go2rtc** could not add cameras from its web page, because of how its starter file was written. An untouched starter file is repaired.
+- **Two Debian toolchains could never install:** Debian 13 has no `calculix-ccx` package, so CalculiX now comes from conda-forge (pinned and checked), and KiCad's command line is part of the `kicad` package.
+- **OpenFOAM jobs** failed on Debian because its programs could not find their own settings; the toolchain now links them. The **SPICE example** never ran its simulation.
 - **The Master's own worker starts again after a reboot.** On a Linux Master (a Pi or PC) `pc sync` started it as a plain
   background process, so after a restart the Master showed as offline until the next sync. It now runs as a `systemd`
   service; an existing Master gets it with its next `pc update --sync` or `pc sync --node node0`. If the system needs

@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "network",
   "tags": ["netalertx", "network", "arp", "scanner", "discovery"],
-  "hardware_notes": "Tier 2 ONLY (opt_in): Tier 3 Snap Docker blocks NET_RAW/raw ARP scanning. Runs arp-scan + nmap inside rooted Debian chroot on 20211/tcp; protect via cluster login.",
+  "hardware_notes": "Does not start yet: Debian has no NetAlertX package, and the official image needs the NET_ADMIN right that PhoneCluster blocks. Tier 2 ONLY (opt_in): Tier 3 Snap Docker blocks NET_RAW/raw ARP scanning. Runs arp-scan + nmap inside rooted Debian chroot on 20211/tcp; protect via cluster login.",
   "description": "NetAlertX LAN Device & ARP Presence Monitor (20211/tcp, Tier 2 Debian only)",
   "arch": "any",
   "arches": ["arm64", "amd64"],

@@ -42,7 +42,7 @@ jobs:
   containers:
     name: ARM64 containers
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v6
         with:

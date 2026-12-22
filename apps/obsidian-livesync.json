@@ -45,7 +45,8 @@
         { "subpath": "data", "container": "/opt/couchdb/data" },
         { "subpath": "local-d", "container": "/opt/couchdb/etc/local.d" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true
     }
   }
 }

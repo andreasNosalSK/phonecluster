@@ -39,6 +39,7 @@ V1 in 0 AC 1
 R1 in out {r_val:.6g}
 C1 out 0 {c_val:.6g}
 .ac dec 50 1 1e6
+.print ac vdb(out)
 .meas ac fc_3db WHEN vdb(out)=-3.01
 .meas ac gain_10hz FIND vdb(out) AT=10
 .end

@@ -27,7 +27,12 @@
       "mounts": [
         { "subpath": "data", "container": "/home/app/.local/share/spoolman" }
       ],
-      "env": {}
+      "env": {
+        "HOME": "/home/app/.local/share/spoolman",
+        "SPOOLMAN_DIR_DATA": "/home/app/.local/share/spoolman"
+      },
+      "run_as_worker_user": true,
+      "cap_drop": ["ALL"]
     }
   }
 }
