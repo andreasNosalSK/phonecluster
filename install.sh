@@ -674,6 +674,9 @@ if [[ -z "${ROLE}" && "${NON_INTERACTIVE}" -eq 0 ]]; then
 fi
 
 pc_guard_master_overwrite
+if [[ -n "${ROLE}" && "${NON_INTERACTIVE}" -eq 1 ]]; then
+  echo "[3/4] Setting this device up as: ${ROLE}"
+fi
 
 if [[ "${ROLE}" == "master" ]]; then
   if [[ -f "${INSTALL_DIR}/config/cluster.json" ]]; then
@@ -813,8 +816,14 @@ PYIP
       echo "     To keep it running after reboots: sudo pc dashboard install-service --apply"
     fi
   fi
-  echo "  2. Add a phone:          pc add"
-  echo "  3. Check everything:     pc doctor"
+  if [[ "${IS_TERMUX}" -eq 0 && "${IS_UBUNTU_TOUCH}" -eq 0 ]]; then
+    echo "  2. Let this computer run jobs too:  pc sync --node ${NODE_ID}   (until then it shows as offline)"
+    echo "  3. Add a phone:          pc add"
+    echo "  4. Check everything:     pc doctor"
+  else
+    echo "  2. Add a phone:          pc add"
+    echo "  3. Check everything:     pc doctor"
+  fi
 elif [[ "${ROLE}" == "worker" && -z "${JOIN_CODE}" ]]; then
   echo "Next step: join the cluster with  pc join  (open pairing on the Master first: pc pair)."
   echo "  Easier: set phones up from the Master with  pc add"

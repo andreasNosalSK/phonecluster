@@ -78,6 +78,8 @@ def extract_battery_details(health: dict[str, Any] | None) -> dict[str, Any]:
             return None
 
     temp_c = _opt_float(det.get("temp_c") if det.get("temp_c") is not None else h.get("temp_c"))
+    if det.get("temp_source") == "thermal_zone":
+        temp_c = None  # CPU/SoC temperature: a busy chip says nothing about the battery (the thermal limit covers it)
     pct = _opt_int(h.get("battery_pct"))
     voltage_mv = _opt_int(det.get("voltage_mv"))
     current_ma = _opt_int(det.get("current_ma"))

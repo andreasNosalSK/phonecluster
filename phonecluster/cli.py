@@ -2193,6 +2193,9 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     if not (0 <= int(args.port) <= 65535):
         print(f"Error: --port must be between 0 and 65535 (got {args.port})", file=sys.stderr)
         return 2
+    if hasattr(sys.stdout, "reconfigure"):
+        # Show the code and PIN at once, also when the output goes to a pipe or a log file.
+        sys.stdout.reconfigure(line_buffering=True)
     cfg_path = resolve_config_path(args.config)
     cfg = load_config(cfg_path)
     return run_cli_pairing_host(
@@ -4972,9 +4975,13 @@ def _cmd_ingress(args: argparse.Namespace) -> int:
                     f"{r['target_node']} ({r['target_host']}:{r['target_port']}) [{st}]"
                 )
         print("Master Dynamic TCP/UDP Ingress Router running. Press Ctrl+C to stop.")
+        from .config import ConfigAutoReloader
+
+        reloader = ConfigAutoReloader(ctrl, cfg_path, on_reload=lambda _cfg: mgr.sync_with_config())
         try:
             while True:
                 time.sleep(1.0)
+                reloader.check_and_reload()
         except KeyboardInterrupt:
             print("\nStopping Master Ingress Router...")
         finally:

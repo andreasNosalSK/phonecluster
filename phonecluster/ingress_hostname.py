@@ -704,6 +704,10 @@ class HostnameHTTPSRouter:
         with self._lock:
             return self._routes.pop(clean, None) is not None
 
+    def hostnames(self) -> list[str]:
+        with self._lock:
+            return list(self._routes)
+
     def get_route(self, hostname: str) -> tuple[HostnameRoute, "ssl.SSLContext"] | None:
         """Return `(HostnameRoute, SSLContext)` for a registered enabled hostname, or None."""
         entry = self.lookup_entry(hostname)

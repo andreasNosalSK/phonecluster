@@ -1092,7 +1092,6 @@ class IngressManager:
         with self.controller.config_lock:
             routes = list(self.controller.config.ingress_routes)
             raw_h_routes = list(getattr(self.controller.config, "hostname_routes", []) or [])
-            h_port = int(getattr(self.controller.config, "hostname_https_port", 9443) or 9443)
         with self._lock:
             for route in routes:
                 if not route.enabled:
@@ -1114,16 +1113,73 @@ class IngressManager:
                     LOG.warning("Failed starting ingress %s:%d -> %s: %s", route.proto, route.listen_port, route.target_node, exc)
         has_enabled_hostname_routes = any(isinstance(r, dict) and r.get("enabled", True) for r in raw_h_routes)
         if has_enabled_hostname_routes:
-            from .tls_ca import is_ca_initialized
+            self._start_hostname_listener_if_ready()
 
-            if is_ca_initialized(ca_dir=self._ca_dir):
+    def _start_hostname_listener_if_ready(self) -> None:
+        """Serve (or refresh) the HTTPS hostname routes once the Local Cluster CA exists."""
+        from .tls_ca import is_ca_initialized
+
+        if not is_ca_initialized(ca_dir=self._ca_dir):
+            return
+        with self.controller.config_lock:
+            h_port = int(getattr(self.controller.config, "hostname_https_port", 9443) or 9443)
+        try:
+            self.start_hostname_listener()
+            LOG.info("Shared HTTPS hostname ingress listener ready on :%d", h_port)
+        except Exception as exc:
+            with self._lock:
+                self._errors[("https_hostname", h_port)] = str(exc)[:200]
+            LOG.warning("Failed starting HTTPS hostname listener on :%d: %s", h_port, exc)
+
+    def sync_with_config(self) -> None:
+        """Make the running listeners match the config after another process (the `pc` CLI) changed it.
+
+        Unchanged routes keep their listener and open connections, and a route that only moved to another
+        phone keeps its listener too.
+        """
+        with self._lock:
+            with self.controller.config_lock:
+                routes = list(self.controller.config.ingress_routes)
+                hostnames = {
+                    str(r.get("hostname") or "").lower()
+                    for r in (getattr(self.controller.config, "hostname_routes", []) or [])
+                    if isinstance(r, dict) and r.get("enabled", True)
+                }
+            wanted = {(r.proto, int(r.listen_port)): r for r in routes if r.enabled}
+            for key in [k for k in self._proxies if k not in wanted]:
+                self._proxies.pop(key).stop()
+                LOG.info("Ingress %s :%d closed (route removed)", key[0].upper(), key[1])
+            for key in [k for k in self._errors if k not in wanted and k[0] in {"tcp", "udp"}]:
+                self._errors.pop(key)
+            for key, route in wanted.items():
+                proxy = self._proxies.get(key)
                 try:
-                    self.start_hostname_listener()
-                    LOG.info("Shared HTTPS hostname ingress listener ready on :%d", h_port)
+                    self._validate_route_against_cluster(route)
+                    if proxy is not None and proxy.is_running:
+                        if proxy.route == route:
+                            continue
+                        moved = replace(proxy.route, target_node=route.target_node,
+                                        target_port=route.target_port, app_name=route.app_name)
+                        if moved == route:
+                            proxy.route = route  # the target is looked up again for every connection
+                            continue
+                    self._start_proxy_locked(route)
+                    LOG.info("Ingress %s :%d -> %s:%d ready", route.proto.upper(), route.listen_port,
+                             route.target_node, route.target_port)
                 except Exception as exc:
-                    with self._lock:
-                        self._errors[("https_hostname", h_port)] = str(exc)[:200]
-                    LOG.warning("Failed starting HTTPS hostname listener on :%d: %s", h_port, exc)
+                    stale = self._proxies.pop(key, None)
+                    if stale is not None:
+                        stale.stop()
+                    self._errors[key] = str(exc)[:200]
+                    LOG.warning("Failed starting ingress %s:%d -> %s: %s", route.proto, route.listen_port,
+                                route.target_node, exc)
+            router = self._hostname_router
+        if router is not None:
+            for hostname in router.hostnames():
+                if hostname not in hostnames:
+                    router.unregister_route(hostname)
+        if hostnames:
+            self._start_hostname_listener_if_ready()
 
     def stop_all(self) -> None:
         with self._lock:

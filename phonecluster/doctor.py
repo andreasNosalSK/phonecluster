@@ -138,7 +138,8 @@ def _master_tls_check(cfg: ClusterConfig) -> CheckResult | None:
             "fail",
             f"network.require_worker_tls is on, but the Master reaches these same-host workers over plain HTTP, "
             f"so they refuse it: {', '.join(local)}",
-            f"Pin this machine's own worker with `pc tls pin {local[0]} --local` (or run `pc sync` without --skip-node).",
+            f"Start and pin this machine's own worker with `pc sync --node {local[0]}` "
+            f"(if it already runs, `pc tls pin {local[0]} --local` is enough).",
         )
     parts = [f"{len(pinned)} remote node(s) use pinned TLS"]
     if local:

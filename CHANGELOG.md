@@ -158,6 +158,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
   - **A test keeps it tidy:** every bundled profile has a current category (never Other), and no category may grow past a quarter of the catalog or shrink below 5 profiles.
 
 ### Fixed
+- **Found by a trial run of a fresh cluster** (install, pairing, apps, backup, failover):
+  - **App ports follow the `pc` command at once.** The running dashboard now opens, moves and closes the Master's ports when `pc apps deploy`, `pc apps remove` or `pc failover restore` changes them. Before, a new or restored app was unreachable through the Master, and a removed app's port stayed open, until the dashboard was restarted. `pc ingress serve` does the same.
+  - **No false battery alarms.** A phone that hides its battery sensor reports its chip temperature instead. That no longer counts as battery heat, so a busy phone on the charger is not cordoned for swell risk. The normal heat limit still applies.
+  - A battery folder the phone refuses to open no longer stops all of its health readings.
+  - `pc selftest` names `pc node uncordon` when a cordon is what blocks a phone, and placement says "no temperature sensor" instead of showing 32 °C.
+  - The installer and `pc doctor` name the command that starts the Master's own worker (`pc sync --node node0`), and `pc pair` shows its code at once when its output goes to a file.
+  - Running the test suite no longer stops a real `node0` worker on the same computer.
 - **`kavita` could not be installed:** its image pointed at a ghcr.io copy that refuses downloads, and as root without capabilities it could not write its config folder on a phone. It now uses the Docker Hub image, runs as the worker user and has a container check.
 - The five console emulators had gamepad support switched off (`NO_GAMEPAD=true`, copied from the slicer profiles), so controllers didn't work. Removed: PlayStation, Xbox and Switch pads now pass through the browser (up to four players, vibration, touch gamepad on phones). `docs/EMULATORS.md` now lists the game formats and how to upload games.
 - `install.sh --join <code>` rejected every join code: the pattern escaped `]` with a backslash inside a bracket expression, which POSIX regex doesn't support. IPv4 and `[IPv6]` codes are accepted again, and malformed ones are still refused.

@@ -57,6 +57,8 @@ class BatteryInfo:
     health: str = "UNKNOWN"
     plugged: str = "UNKNOWN"
     source: str = "none"
+    # "battery", or "thermal_zone" when the phone hides its battery sensor and this is the CPU/SoC temperature.
+    temperature_source: str = "battery"
     voltage_mv: int | None = None
     current_ma: int | None = None
     cycle_count: int | None = None
@@ -70,6 +72,7 @@ class BatteryInfo:
             "voltage_mv": self.voltage_mv,
             "current_ma": self.current_ma,
             "temp_c": self.temperature_c,
+            "temp_source": self.temperature_source,
             "status": self.status,
             "health": self.health,
             "cycle_count": self.cycle_count,
@@ -288,6 +291,14 @@ def detect_os_environment() -> str:
     return platform.system().lower()
 
 
+def _is_dir_safe(path: Path) -> bool:
+    """`Path.is_dir()` that treats "permission denied" (common in Android's /sys) as "not there"."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _read_text_safe(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="ignore").strip()
@@ -391,7 +402,7 @@ def read_battery_via_termux(timeout_sec: float = 4.0) -> BatteryInfo | None:
 
 def read_battery_via_sysfs(base_dir: Path = POWER_SUPPLY_DIR) -> BatteryInfo | None:
     """Read battery telemetry directly from Linux /sys/class/power_supply."""
-    if not base_dir.exists():
+    if not _is_dir_safe(base_dir):
         return None
     try:
         entries = sorted(base_dir.iterdir())
@@ -401,7 +412,7 @@ def read_battery_via_sysfs(base_dir: Path = POWER_SUPPLY_DIR) -> BatteryInfo | N
     battery_dir: Path | None = None
     fallback_dir: Path | None = None
     for entry in entries:
-        if not entry.is_dir():
+        if not _is_dir_safe(entry):
             continue
         scope = (_read_text_safe(entry / "scope") or "").strip().lower()
         if scope == "device":
@@ -496,7 +507,7 @@ def read_battery_via_sysfs(base_dir: Path = POWER_SUPPLY_DIR) -> BatteryInfo | N
 
 def read_thermal_zone_temp(base_dir: Path = THERMAL_DIR) -> float | None:
     """Fallback temperature sensor reading from /sys/class/thermal (uses hottest CPU/SoC zone)."""
-    if not base_dir.exists():
+    if not _is_dir_safe(base_dir):
         return None
     cpu_readings: list[float] = []
     other_readings: list[float] = []
@@ -604,10 +615,10 @@ def detect_has_battery(power_supply_dir: Path | None = None) -> bool:
     Returns False on battery-less SBCs and Linux servers (Raspberry Pi, Orange Pi, desktops).
     """
     base_dir = POWER_SUPPLY_DIR if power_supply_dir is None else Path(power_supply_dir)
-    if base_dir.exists():
+    if _is_dir_safe(base_dir):
         try:
             for entry in sorted(base_dir.iterdir()):
-                if not entry.is_dir():
+                if not _is_dir_safe(entry):
                     continue
                 scope = (_read_text_safe(entry / "scope") or "").strip().lower()
                 if scope == "device":
@@ -740,6 +751,7 @@ def read_battery_info() -> BatteryInfo:
         fallback_temp = read_thermal_zone_temp()
         if fallback_temp is not None:
             info.temperature_c = fallback_temp
+            info.temperature_source = "thermal_zone"
             if info.source == "none":
                 info.source = "sysfs:thermal_zone"
     return info

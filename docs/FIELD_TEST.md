@@ -18,7 +18,7 @@ Commands run on the Master unless the step says otherwise.
 
 | # | Do | You should see |
 |---|----|----------------|
-| A1 | `pc update` | It reports the new version or "already up to date", with no signature error. |
+| A1 | `pc update --sync`, then `sudo systemctl restart phonecluster-dashboard` (or stop and start `pc dashboard` if you run it by hand) | It reports the new version or "already up to date", with no signature error. Until there is a signed release it warns that the code is unsigned. Without the restart the dashboard keeps running the old version. |
 | A2 | `pc doctor` | Mostly green. Note every red or yellow line, even if you know why. |
 | A3 | `pc dashboard-login on`, then `pc dashboard-login show` | Login is on and the token is printed. |
 | A4 | `sudo pc dashboard install-service --apply` (skip if the dashboard already runs as a service) | The service is installed and started. Backups, failover and alerts run inside it, so it must stay running. |

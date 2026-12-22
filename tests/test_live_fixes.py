@@ -360,6 +360,10 @@ class TestSyncAndSshDefaults(unittest.TestCase):
             sys_stub = bindir / "systemctl"
             sys_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             sys_stub.chmod(0o755)
+            # The sync script ends leftover workers by name: never let that reach a real node0 worker on this machine
+            pkill_stub = bindir / "pkill"
+            pkill_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            pkill_stub.chmod(0o755)
 
             env = {
                 k: v

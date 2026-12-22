@@ -884,7 +884,8 @@ def select_node_for_app(
 
         tier_rank = pref_tiers.index(eff_tier) if eff_tier in pref_tiers else len(pref_tiers)
         th_pol = node.effective_thermal_policy(config.safety)
-        temp_c = float(h.get("temp_c")) if isinstance(h.get("temp_c"), (int, float)) else 32.0
+        has_temp = isinstance(h.get("temp_c"), (int, float))
+        temp_c = float(h["temp_c"]) if has_temp else 32.0  # no sensor: rank it like a cool phone
         thermal_headroom = th_pol["block_temp_c"] - temp_c
         ram_headroom = float(eff_free_ram - min_ram)
         cpu_load = float(h.get("cpu_pct") or 0.0)
@@ -897,7 +898,7 @@ def select_node_for_app(
         engine_txt = f"{adapter} via Podman, no Tier 3 phone fits" if podman_fallback else adapter
         reason = (
             f"Tier {eff_tier} ({engine_txt}), {eff_free_ram} MB free RAM, "
-            f"{temp_c:.1f}C (headroom {thermal_headroom:+.1f}C)"
+            + (f"{temp_c:.1f}C (headroom {thermal_headroom:+.1f}C)" if has_temp else "no temperature sensor")
         )
         scored.append((score_key, snap, adapter, reason))
 
