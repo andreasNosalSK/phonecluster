@@ -23,6 +23,7 @@ Commands run on the Master unless the step says otherwise.
 | A3 | `pc dashboard-login on`, then `pc dashboard-login show` | Login is on and the token is printed. |
 | A4 | `sudo pc dashboard install-service --apply` (skip if the dashboard already runs as a service) | The service is installed and started. Backups, failover and alerts run inside it, so it must stay running. |
 | A5 | Open `http://<master-ip>:8080` on a laptop and log in with the token | The Overview tab, with **Needs attention** and **Get set up** at the top. |
+| A6 | `pc sync --node node0` (without sudo; use your Master's own name if it differs), then restart the Pi, wait two minutes and run `pc status` | The sync says "It starts again after a reboot", or gives one `sudo loginctl` command to run first. After the restart the Master's own node is online without you starting anything. Skip this if the Master should not run jobs itself. |
 
 ## B. Phones (15 min)
 

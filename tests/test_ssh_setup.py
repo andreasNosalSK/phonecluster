@@ -233,6 +233,111 @@ class TestAutostart(unittest.TestCase):
         self.assertIn(["systemctl", "--user", "restart", "phonecluster-worker.service"], calls)
         self.assertEqual(calls[-1][:2], ["loginctl", "enable-linger"])
 
+    def _ensure(self, tmp: Path, *, active: str = "active", linger_rc: int = 0, sudo_rc: int = 1,
+                **patches: object) -> tuple[dict, list[list[str]]]:
+        """ensure_master_worker against a fake systemd, in a throwaway home."""
+        calls: list[list[str]] = []
+
+        def run(argv, **_kw):
+            calls.append(argv)
+            if argv[:2] == ["loginctl", "enable-linger"]:
+                return subprocess.CompletedProcess(argv, linger_rc, "", "")
+            if argv[0] == "sudo":
+                return subprocess.CompletedProcess(argv, sudo_rc, "", "")
+            return subprocess.CompletedProcess(argv, 0, active if argv[2:3] == ["is-active"] else "", "")
+
+        env = {"SUDO_USER": "", "PREFIX": ""}
+        env.update(patches.pop("env", {}))  # type: ignore[arg-type,call-overload]
+        with mock.patch.dict(os.environ, env), mock.patch.object(autostart, "boot_setup_disabled", return_value=""), \
+                mock.patch.object(autostart, "init_system", return_value=patches.pop("init", "systemd")), \
+                mock.patch("phonecluster.telemetry.is_ubuntu_touch_os", return_value=False), \
+                mock.patch.object(autostart.time, "sleep"), mock.patch.object(autostart, "_missing_groups", return_value=[]), \
+                mock.patch.object(autostart.os, "geteuid", return_value=patches.pop("euid", 1000)), \
+                mock.patch.object(Path, "home", return_value=tmp), \
+                mock.patch.object(autostart.shutil, "which", return_value="/usr/bin/x"):
+            with mock.patch.object(autostart, "_service_settled", return_value=active == "active"):
+                res = autostart.ensure_master_worker(tmp / "phonecluster", "node0", tmp / "my.json", run=run)
+        return res, calls
+
+    def test_master_worker_becomes_a_boot_service_with_its_own_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls = self._ensure(Path(tmp))
+            unit = (Path(tmp) / ".config/systemd/user/phonecluster-worker.service").read_text()
+        self.assertTrue(res["ok"], res)
+        self.assertIn(f"--config {tmp}/my.json worker --node-id node0 --bind 0.0.0.0\n", unit)
+        self.assertNotIn("--port", unit, "the port comes from the config, so changing it there keeps working")
+        self.assertEqual(res["notes"], ["It starts again after a reboot."])
+        self.assertFalse([c for c in calls if c[0] == "sudo"], "no sudo when logind allows it")
+
+    def test_boot_start_is_only_promised_when_lingering_is_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            denied, calls = self._ensure(Path(tmp), linger_rc=1)
+            self.assertIn(["sudo", "-n", "loginctl", "enable-linger"], [c[:4] for c in calls])
+            allowed, _ = self._ensure(Path(tmp), linger_rc=1, sudo_rc=0)
+        self.assertTrue(denied["ok"])
+        self.assertIn("Run once: sudo loginctl enable-linger", denied["notes"][0])
+        self.assertEqual(allowed["notes"], ["It starts again after a reboot."])
+
+    def test_a_service_that_cannot_run_is_switched_off_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls = self._ensure(Path(tmp), active="failed")
+        self.assertFalse(res["ok"])
+        self.assertEqual(calls[-1], ["systemctl", "--user", "disable", "--now", "phonecluster-worker.service"])
+
+    def test_master_worker_is_left_alone_under_sudo_or_without_systemd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls = self._ensure(Path(tmp), euid=0, env={"SUDO_USER": "pi"})
+            self.assertFalse(res["ok"])
+            self.assertIn("without it: pc sync --node node0", res["notes"][0])
+            self.assertEqual(calls, [])
+            self.assertEqual(self._ensure(Path(tmp), init=""), ({"ok": False, "notes": []}, []))
+            self.assertFalse((Path(tmp) / ".config").exists())
+
+    def test_boot_status_reads_user_and_system_services(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(autostart, "boot_setup_disabled", return_value=""), \
+                mock.patch.object(autostart, "init_system", return_value="systemd"), \
+                mock.patch("phonecluster.telemetry.is_ubuntu_touch_os", return_value=False), \
+                mock.patch.object(Path, "home", return_value=Path(tmp)):
+            system, linger = Path(tmp) / "system", Path(tmp) / "linger"
+            linger.mkdir()
+
+            def state(node: str = "node0") -> str:
+                return autostart.boot_status(node, system_dir=system, linger_dir=linger)["state"]
+
+            def enable(folder: Path, target: str) -> None:
+                (folder / f"{target}.wants").mkdir(parents=True)
+                (folder / autostart.UNIT_NAME).write_text("ExecStart=x worker --node-id node0 --bind 0.0.0.0\n")
+                (folder / f"{target}.wants" / autostart.UNIT_NAME).symlink_to(folder / autostart.UNIT_NAME)
+
+            self.assertEqual(state(), "missing")
+            enable(Path(tmp) / ".config/systemd/user", "default.target")
+            self.assertEqual(state(), "linger")
+            self.assertEqual(state("node"), "missing", "another node's service does not count")
+            (linger / autostart.pwd.getpwuid(os.getuid()).pw_name).touch()
+            self.assertEqual(state(), "ok")
+            for p in linger.iterdir():
+                p.unlink()
+            enable(system, "multi-user.target")
+            self.assertEqual(state(), "ok", "a system service needs no lingering")
+
+    def test_doctor_reports_whether_the_master_worker_starts_at_boot(self) -> None:
+        from phonecluster.config import create_default_config
+        from phonecluster.doctor import _master_worker_boot_check
+
+        cfg = create_default_config(master_host="127.0.0.1", worker_hosts=[])
+        for state, status, hint in (("ok", "ok", ""), ("linger", "warn", "sudo loginctl enable-linger pi"),
+                                    ("missing", "warn", "pc sync --node node0")):
+            with mock.patch.object(autostart, "boot_status", return_value={"state": state, "user": "pi"}):
+                check = _master_worker_boot_check(cfg)
+            assert check is not None
+            self.assertEqual(check.status, status)
+            self.assertIn(hint, check.fix_hint)
+        with mock.patch.object(autostart, "boot_status", return_value={"state": "unknown", "user": ""}):
+            self.assertIsNone(_master_worker_boot_check(cfg))
+        cfg.get_node("node0").host = "192.0.2.1"
+        with mock.patch.object(autostart, "boot_status", side_effect=AssertionError("not this computer")):
+            self.assertIsNone(_master_worker_boot_check(cfg))
+
     def test_openrc_command(self) -> None:
         cmd = autostart.openrc_boot_command(Path("/home/u/phonecluster"), "pine", 8765)
         self.assertIn("09_postmarketos_node_setup.sh --node-id pine --port 8765", cmd)

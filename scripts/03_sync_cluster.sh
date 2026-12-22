@@ -256,6 +256,64 @@ with tarfile.open(archive, "r") as tf:
             if cur.is_symlink():
                 raise SystemExit(f"Refusing to extract through symlink: {cur}")'
 
+# Ends a Master worker that was started by hand or by an earlier sync, so the new one gets the port.
+stop_plain_local_worker() {
+  local OLD_PID OLD_CMDLINE SHOULD_KILL NODE_ID_RE
+  if [[ -f "${LOCAL_PID_FILE}" ]]; then
+    OLD_PID="$(cat "${LOCAL_PID_FILE}" 2>/dev/null || true)"
+    if [[ "${OLD_PID}" =~ ^[0-9]+$ ]] && (( OLD_PID > 1 )) && kill -0 "${OLD_PID}" 2>/dev/null; then
+      SHOULD_KILL=1
+      if [[ -d /proc ]]; then
+        if [[ -r "/proc/${OLD_PID}/cmdline" ]]; then
+          OLD_CMDLINE="$(tr '\0' ' ' < "/proc/${OLD_PID}/cmdline" 2>/dev/null || true)"
+          [[ "${OLD_CMDLINE}" == *"phonecluster"* ]] || SHOULD_KILL=0
+        else
+          SHOULD_KILL=0
+        fi
+      fi
+      if [[ "${SHOULD_KILL}" -eq 1 ]]; then
+        kill "${OLD_PID}" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+          kill -0 "${OLD_PID}" 2>/dev/null || break
+          sleep 0.3
+        done
+        if kill -0 "${OLD_PID}" 2>/dev/null; then
+          kill -9 "${OLD_PID}" 2>/dev/null || true
+          sleep 0.2
+        fi
+      fi
+    fi
+  fi
+  rm -f -- "${LOCAL_PID_FILE}"
+  if command -v pkill >/dev/null 2>&1; then
+    NODE_ID_RE="${NODE_ID//./\\.}"
+    pkill -f "phonecluster_cli\.py.*worker --node-id ${NODE_ID_RE}(\$| )" 2>/dev/null || true
+    sleep 0.2
+  fi
+}
+
+system_worker_pid() {
+  systemctl show phonecluster-worker.service --property=MainPID --value 2>/dev/null || echo 0
+}
+
+# The worker service from scripts/setup_pi_master.sh runs as this user but belongs to root. Without root, ending
+# the worker is enough: systemd starts it again with the new code (Restart=always).
+restart_system_worker() {
+  local old new
+  old="$(system_worker_pid)"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    systemctl restart phonecluster-worker.service
+  elif [[ "${old}" =~ ^[0-9]+$ ]] && (( old > 1 )); then
+    kill "${old}" 2>/dev/null || return 1
+  fi
+  for _ in $(seq 40); do
+    new="$(system_worker_pid)"
+    [[ "${new}" =~ ^[0-9]+$ ]] && (( new > 1 )) && [[ "${new}" != "${old}" ]] && return 0
+    sleep 0.3
+  done
+  return 1
+}
+
 while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; do
   [[ -z "${NODE_ID}" ]] && continue
   TARGET="${HOST}"
@@ -306,41 +364,31 @@ while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; d
           systemctl --user daemon-reload >/dev/null 2>&1 || true
           systemctl --user restart phonecluster-worker.service
           echo "Restarted local systemd --user phonecluster-worker.service for '${NODE_ID}'"
+          PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m phonecluster.autostart linger || true
           LOCAL_RESTARTED_SYSTEMD=1
         fi
       fi
     fi
+    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 \
+        && systemctl is-enabled --quiet phonecluster-worker.service 2>/dev/null \
+        && systemctl cat phonecluster-worker.service 2>/dev/null | grep -Eq -- "--node-id ${NODE_ID//./\\.}( |\$)"; then
+      if ! restart_system_worker; then
+        echo "ERROR: could not restart the Master worker service. Run: sudo systemctl restart phonecluster-worker" >&2
+        exit 1
+      fi
+      echo "Restarted the system service phonecluster-worker for '${NODE_ID}'"
+      LOCAL_RESTARTED_SYSTEMD=1
+    fi
     if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]]; then
-      if [[ -f "${LOCAL_PID_FILE}" ]]; then
-        OLD_PID="$(cat "${LOCAL_PID_FILE}" 2>/dev/null || true)"
-        if [[ "${OLD_PID}" =~ ^[0-9]+$ ]] && (( OLD_PID > 1 )) && kill -0 "${OLD_PID}" 2>/dev/null; then
-          SHOULD_KILL=1
-          if [[ -d /proc ]]; then
-            if [[ -r "/proc/${OLD_PID}/cmdline" ]]; then
-              OLD_CMDLINE="$(tr '\0' ' ' < "/proc/${OLD_PID}/cmdline" 2>/dev/null || true)"
-              [[ "${OLD_CMDLINE}" == *"phonecluster"* ]] || SHOULD_KILL=0
-            else
-              SHOULD_KILL=0
-            fi
-          fi
-          if [[ "${SHOULD_KILL}" -eq 1 ]]; then
-            kill "${OLD_PID}" 2>/dev/null || true
-            for _ in 1 2 3 4 5 6 7 8 9 10; do
-              kill -0 "${OLD_PID}" 2>/dev/null || break
-              sleep 0.3
-            done
-            if kill -0 "${OLD_PID}" 2>/dev/null; then
-              kill -9 "${OLD_PID}" 2>/dev/null || true
-              sleep 0.2
-            fi
-          fi
-        fi
+      stop_plain_local_worker
+      # A plain background process would be gone after a reboot: let systemd run the worker where it can.
+      if PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m phonecluster.autostart ensure \
+          --node-id "${NODE_ID}" --repo-dir "${LOCAL_RUN_DIR}" --config "${ABS_CONFIG_PATH}"; then
+        echo "Started local Master worker '${NODE_ID}' as a service (phonecluster-worker)"
+        LOCAL_RESTARTED_SYSTEMD=1
       fi
-      if command -v pkill >/dev/null 2>&1; then
-        NODE_ID_RE="${NODE_ID//./\\.}"
-        pkill -f "phonecluster_cli\.py.*worker --node-id ${NODE_ID_RE}(\$| )" 2>/dev/null || true
-        sleep 0.2
-      fi
+    fi
+    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]]; then
       (
         cd "${LOCAL_RUN_DIR}"
         nohup python3 "${LOCAL_RUN_DIR}/phonecluster_cli.py" \
