@@ -146,6 +146,12 @@ pc dashboard install-service
 pc dashboard install-service --apply
 ```
 
+This covers the dashboard. To let the Master run jobs and apps itself, start its own worker once, without sudo. On a
+`systemd` Master it becomes a service too and starts again after a reboot (`pc doctor` shows whether it will):
+```bash
+pc sync --node node0
+```
+
 ### Option 2: Full Raspberry Pi / Debian Master Setup Script
 Installs both `phonecluster-worker.service` and `phonecluster-master.service`, configures `/usr/local/bin/pc`, and optionally adds Network Guard, native AdGuard Home, and a LAN-only `nftables` firewall:
 ```bash

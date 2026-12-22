@@ -755,6 +755,10 @@ if [[ "${ROLE}" == "master" && "${IS_TERMUX}" -eq 0 && "${IS_UBUNTU_TOUCH}" -eq 
       "${BIN_DIR}/phonecluster" dashboard install-service --apply && DASHBOARD_SERVICE=1
     elif command -v sudo >/dev/null 2>&1; then
       sudo "${BIN_DIR}/phonecluster" dashboard install-service --apply && DASHBOARD_SERVICE=1
+      # This computer's own worker runs as a user service: let it start at boot too, before anyone logs in.
+      if [[ "${DASHBOARD_SERVICE}" -eq 1 ]] && command -v loginctl >/dev/null 2>&1; then
+        sudo loginctl enable-linger "$(id -un)" || true
+      fi
     fi
     if [[ "${DASHBOARD_SERVICE}" -ne 1 ]]; then
       echo "Warning: the dashboard service was not installed. Later, run: sudo pc dashboard install-service --apply" >&2
@@ -817,7 +821,7 @@ PYIP
     fi
   fi
   if [[ "${IS_TERMUX}" -eq 0 && "${IS_UBUNTU_TOUCH}" -eq 0 ]]; then
-    echo "  2. Let this computer run jobs too:  pc sync --node ${NODE_ID}   (until then it shows as offline)"
+    echo "  2. Let this computer run jobs too:  pc sync --node ${NODE_ID}   (also after a reboot; until then it shows as offline)"
     echo "  3. Add a phone:          pc add"
     echo "  4. Check everything:     pc doctor"
   else

@@ -345,6 +345,30 @@ def _worker_setup_checks(cfg: ClusterConfig, snaps: list[Any]) -> list[CheckResu
     return out
 
 
+def _master_worker_boot_check(cfg: ClusterConfig) -> CheckResult | None:
+    """Does the Master's own worker come back after a reboot? Only on the Master itself, and only with systemd."""
+    from .autostart import boot_status, linger_note
+    from .workertls import is_same_host_endpoint
+
+    master = next((n for n in cfg.nodes if n.role == "master"), None)
+    if master is None or not is_same_host_endpoint(master.host):
+        return None
+    status = boot_status(master.id)
+    if status["state"] == "unknown":
+        return None
+    name = "Master Worker Auto-Start"
+    if status["state"] == "ok":
+        return CheckResult(name, "ok", f"This computer's own worker ({master.id}) starts again after a reboot")
+    if status["state"] == "linger":
+        return CheckResult(name, "warn", f"The worker {master.id} only starts after someone logs in", linger_note(status["user"]))
+    return CheckResult(
+        name,
+        "warn",
+        f"This computer's own worker ({master.id}) does not start after a reboot, so it would show as offline",
+        f"Run `pc sync --node {master.id}` once, without sudo. Skip this if this computer should not run jobs itself.",
+    )
+
+
 def run_doctor(config_path: str | Path | None = None, check_remote: bool = True) -> dict[str, Any]:
     """Run local environment, safety, and optional live cluster connectivity checks."""
     checks: list[CheckResult] = []
@@ -642,6 +666,9 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                     )
                 )
             has_master = any(n.role == "master" for n in cfg.nodes)
+            boot_check = _master_worker_boot_check(cfg)
+            if boot_check is not None:
+                checks.append(boot_check)
             worker_nodes = [n for n in cfg.nodes if n.role != "master"]
             if worker_nodes:
                 if not has_master:

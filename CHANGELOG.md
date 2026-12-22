@@ -165,6 +165,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
   - **A test keeps it tidy:** every bundled profile has a current category (never Other), and no category may grow past a quarter of the catalog or shrink below 5 profiles.
 
 ### Fixed
+- **The Master's own worker starts again after a reboot.** On a Linux Master (a Pi or PC) `pc sync` started it as a plain
+  background process, so after a restart the Master showed as offline until the next sync. It now runs as a `systemd`
+  service; an existing Master gets it with its next `pc update --sync` or `pc sync --node node0`. If the system needs
+  one `sudo loginctl` command to allow this, sync prints it, and `pc doctor` checks it. A Master set up with
+  `setup_pi_master.sh` keeps its system service, which sync now restarts instead of starting a second worker.
 - **Found by a trial run of a fresh cluster** (install, pairing, apps, backup, failover):
   - **App ports follow the `pc` command at once.** The running dashboard now opens, moves and closes the Master's ports when `pc apps deploy`, `pc apps remove` or `pc failover restore` changes them. Before, a new or restored app was unreachable through the Master, and a removed app's port stayed open, until the dashboard was restarted. `pc ingress serve` does the same.
   - **No false battery alarms.** A phone that hides its battery sensor reports its chip temperature instead. That no longer counts as battery heat, so a busy phone on the charger is not cordoned for swell risk. The normal heat limit still applies.
