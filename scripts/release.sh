@@ -78,13 +78,14 @@ SIGN_KEY="$(git config user.signingkey || true)"
 case "${SIGN_FORMAT}" in
   ssh)
     [[ -n "${SIGN_KEY}" ]] || die "gpg.format is ssh but user.signingkey is not set.
-  git config --global user.signingkey ~/.ssh/id_ed25519.pub"
+  git config user.signingkey ~/.ssh/phonecluster-release.pub"
     ;;
   openpgp)
     if [[ -z "${SIGN_KEY}" ]] && ! gpg --batch --list-secret-keys 2>/dev/null | grep -q '^sec'; then
-      die "no signing key is configured. Use your SSH key:
-  git config --global gpg.format ssh
-  git config --global user.signingkey ~/.ssh/id_ed25519.pub
+      die "no signing key is configured. Make an SSH key only for releases (see CONTRIBUTING.md):
+  ssh-keygen -t ed25519 -f ~/.ssh/phonecluster-release -C phonecluster-release
+  git config gpg.format ssh
+  git config user.signingkey ~/.ssh/phonecluster-release.pub
 or a GPG key: git config --global user.signingkey <GPG key id>"
     fi
     ;;

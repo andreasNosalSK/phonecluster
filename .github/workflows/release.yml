@@ -151,6 +151,8 @@ jobs:
         run: |
           set -euo pipefail
           notes="$(cat <<EOF
+          What's new: [CHANGELOG.md](https://github.com/${GH_REPO}/blob/${TAG}/CHANGELOG.md)
+
           Install this release on a phone (installer and code from the same tag):
 
           \`\`\`bash

@@ -65,12 +65,16 @@ maintainer's own machine. CI never holds a signing key: pushing the tag runs
 `main`, runs the CI and ARM64 catalog suites, builds the `.deb` and `SHA256SUMS`, and publishes
 the GitHub release. Nothing on `main` is released automatically.
 
-One-time setup (SSH signing shown; a GPG key works too):
+One-time setup (SSH signing shown; a GPG key works too). Use a key made only for releases, with a passphrase, not the
+key that logs in to your phones: whoever holds it can sign updates that phones accept. Run this in the checkout:
 
 ```bash
-git config --global gpg.format ssh
-git config --global user.signingkey ~/.ssh/id_ed25519.pub
+ssh-keygen -t ed25519 -f ~/.ssh/phonecluster-release -C phonecluster-release
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/phonecluster-release.pub
 ```
+
+Keep a backup of the private key somewhere safe. If it is lost, every phone has to trust a new one.
 
 Cut a release from an up-to-date `main` (it bumps `pyproject.toml`, `phonecluster/__init__.py`
 and `CHANGELOG.md`, runs `python3 -W error -m unittest discover -s tests`, commits, creates the
