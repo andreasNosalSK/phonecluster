@@ -18,6 +18,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
   - **No flicker:** a refresh changes only what is different, so scroll position, focus, typed text and opened details stay. Each tab remembers where you had scrolled to.
   - **Feedback:** buttons show at once that they are working, and the charts give exact values on hover or touch.
   - **Phones:** pages fit from 320 px wide without sideways scrolling, and animations respect the reduced-motion setting.
+- **More for the dashboard:**
+  - **Shelf view:** all phones at a glance, standing on a shelf with their state and apps underneath. It is the default on narrow screens with more than three phones; the Shelf / Cards switch remembers your choice.
+  - **Open an app:** the Apps tab starts with a home screen of app icons. An icon opens the app's web page, or its row in the list when it has none.
+  - **Phone page:** shows the phone itself, steps to the next or previous phone (also with ← and →), and grows out of the handset you tapped in browsers that support it.
+  - **Screen backlight:** lime, amber, ice or paper, under Settings → Appearance.
+  - **On phones:** jobs show their status and Cancel button without sideways scrolling, long pages have links to their sections, and the battery notice and advanced tools no longer push every page down (advanced tools are under Settings).
+  - **Network history:** each phone's network chart is filled as soon as the page opens; the Master now records it.
 - **8 more templates and 2 apps**, each app with a container check:
   - **Templates:**
     - `sso-gate-stack`: LLDAP + Pocket ID + Tinyauth.

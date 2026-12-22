@@ -93,6 +93,8 @@ class DashboardControls(unittest.TestCase):
 
     def open_advanced_tab(self, name):
         toggle = self.page.locator("#btn-advanced-toggle")
+        if not toggle.is_visible():  # on a phone the advanced tools live under Settings
+            self.page.locator("#tab-settings").click()
         if toggle.get_attribute("aria-expanded") != "true":
             toggle.click()
         expect(toggle).to_have_attribute("aria-expanded", "true")
@@ -400,7 +402,7 @@ class DashboardControls(unittest.TestCase):
         self.assertEqual(self.page.evaluate("_phonePageId"), "")
         self.page.go_forward()
         expect(self.page.locator("#phone-modal")).to_be_visible()
-        self.page.locator("#phone-modal button").first.click()  # the close button
+        self.page.locator("#phone-close").click()
         expect(self.page.locator("#phone-modal")).to_be_hidden()
         expect(self.page).to_have_url(re.compile(r"#overview$"))
 
@@ -764,6 +766,89 @@ class DashboardControls(unittest.TestCase):
         expect(table.locator("a.open-link[href='https://dashboard.test:3001/']")).to_have_count(1)
         expect(table.locator("a[href*=':5432']")).to_have_count(0)
         expect(table.locator("button.copy-chip", has_text="TCP:5432")).to_have_count(1)
+
+        # The home screen above the table: a streamed desktop opens over HTTPS, an app without a web page leads to its row.
+        home = self.page.locator("#apps-home")
+        expect(home.locator("a.home-app")).to_have_count(1)
+        expect(home.locator("a.home-app")).to_have_attribute("href", "https://dashboard.test:3001/")
+        home.locator("button.home-app").click()
+        expect(table.locator("tr[data-key='postgres@phone-a'] .svc-actions button").first).to_be_focused()
+        self.page.evaluate("clearToken()")
+        expect(home).to_be_hidden()
+        expect(self.page.locator(".home-app")).to_have_count(0)
+
+    def use_phones(self, count):
+        self.nodes[:] = [
+            {"id": f"phone-{c}", "role": "worker", "tier": 1, "host": f"phone-{c}.test", "online": True, "ready_for_jobs": True,
+             "health": {"cpu_pct": 10, "temp_c": 31, "managed_services": [{"name": "web"}], "managed_services_count": 1}}
+            for c in "abcdefgh"[:count]
+        ]
+        self.page.evaluate("refreshLive()")
+
+    def test_shelf_is_the_default_on_a_narrow_screen_and_the_choice_is_kept(self):
+        shelf = self.page.locator("button.shelf-phone")
+        cards = self.page.locator("article.node-card")
+        self.use_phones(5)
+        expect(cards).to_have_count(5)
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.page.evaluate("refreshLive()")
+        expect(shelf).to_have_count(5)
+        expect(cards).to_have_count(0)
+        expect(shelf.first).to_have_accessible_name("phone-a, Ready, 31°, CPU 10%, runs web. Open phone page")
+        self.page.locator("#phone-view").get_by_role("button", name="Cards").click()
+        expect(cards).to_have_count(5)
+        self.page.reload()
+        expect(cards).to_have_count(5)
+        self.page.locator("#phone-view").get_by_role("button", name="Shelf").click()
+        self.page.locator("#node-search").fill("phone-c")
+        expect(shelf).to_have_count(1)
+        self.page.locator("#node-search").fill("nothing like this")
+        expect(self.page.locator("#nodes-grid")).to_contain_text("No phones match")
+        expect(self.page.locator("#nodes-grid.shelf")).to_have_count(0)
+
+    def test_phone_page_steps_through_the_phones_on_screen(self):
+        self.use_phones(3)
+        self.page.evaluate("setPhoneView('shelf')")
+        opener = self.page.locator("button.shelf-phone[data-node-id='phone-a']")
+        opener.click()
+        title = self.page.locator("#phone-title")
+        expect(title).to_have_text("phone-a")
+        expect(self.page.locator("#phone-body .handset")).to_have_count(1)
+        self.page.locator("#phone-next").click()
+        expect(title).to_have_text("phone-b")
+        expect(self.page).to_have_url(re.compile(r"#phone/phone-b$"))
+        self.page.keyboard.press("ArrowLeft")
+        self.page.keyboard.press("ArrowLeft")
+        expect(title).to_have_text("phone-c")
+        self.page.go_back()  # one Back closes the page, however many phones were looked at
+        expect(self.page.locator("#phone-modal")).to_be_hidden()
+        expect(opener).to_be_focused()
+
+    def test_backlight_choice_is_kept(self):
+        html = self.page.locator("html")
+        expect(html).to_have_attribute("data-lcd", "lime")
+        self.page.locator("#tab-settings").click()
+        self.page.locator("#lcd-pick").get_by_text("Amber").click()
+        expect(html).to_have_attribute("data-lcd", "amber")
+        self.page.reload()
+        expect(html).to_have_attribute("data-lcd", "amber")
+        expect(self.page.locator("#lcd-pick input[value='amber']")).to_be_checked()
+
+    def test_jump_links_lead_to_sections(self):
+        self.page.locator("#tab-settings").click()
+        self.page.locator(".jump").get_by_role("button", name="Heat & battery").click()
+        expect(self.page.get_by_role("heading", name="Heat & battery safety")).to_be_in_viewport()
+
+    def test_a_running_job_can_be_cancelled_on_a_narrow_screen(self):
+        self.jobs = [{"node_id": "phone-a", "online": True, "recent": [],
+                      "active": [{"job_id": "job-7", "command": "example " * 30, "running_sec": 1}]}]
+        self.page.set_viewport_size({"width": 360, "height": 740})
+        self.page.evaluate("refreshLive()")
+        cancel = self.page.get_by_role("button", name="Cancel job-7 on phone-a")
+        cancel.scroll_into_view_if_needed()
+        box = cancel.bounding_box()
+        self.assertLessEqual(box["x"] + box["width"], 360)
+        expect(cancel).to_be_in_viewport(ratio=1)
 
 
 if __name__ == "__main__":

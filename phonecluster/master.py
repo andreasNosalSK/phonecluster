@@ -395,6 +395,11 @@ class MetricsHistory:
                         bi = _safe_int(bat_raw, -1)
                         if 0 <= bi <= 100:
                             bat_clean = bi
+                    # None, not 0, when a phone does not report traffic: the chart then shows a gap.
+                    net = {
+                        k: None if h.get(k) is None else max(0.0, _safe_float(h.get(k), 0.0))
+                        for k in ("net_rx_kbps", "net_tx_kbps")
+                    }
                     self._nodes[nid].append(
                         {
                             "ts": ts,
@@ -404,6 +409,8 @@ class MetricsHistory:
                             "temp_c": temp_clean if temp_clean is not None and temp_clean > -500.0 else None,
                             "battery_pct": bat_clean,
                             "active_jobs": max(0, _safe_int(h.get("active_jobs", 0), 0)),
+                            "net_rx_kbps": net["net_rx_kbps"],
+                            "net_tx_kbps": net["net_tx_kbps"],
                         }
                     )
                 else:
@@ -416,6 +423,8 @@ class MetricsHistory:
                             "temp_c": None,
                             "battery_pct": None,
                             "active_jobs": 0,
+                            "net_rx_kbps": None,
+                            "net_tx_kbps": None,
                         }
                     )
             for stale_id in [k for k in self._nodes if k not in current_ids]:

@@ -472,6 +472,13 @@ DASHBOARD_HTML = r"""<!doctype html>
     --c-temp: #ffaa00;
     --c-disk: #66d9ff;
   }
+  /* Backlight: the lit colour of every little screen (Settings > Appearance). High Contrast keeps its own. */
+  [data-theme="dark"][data-lcd="amber"] { --lcd: #e6b45a; --lcd-lo: #d3a048; --lcd-ink: #291a05; --lcd-ghost: rgba(41, 26, 5, 0.13); --lcd-warm: #ee8468; --accent-fill: #e6b45a; --accent-fg: #221503; }
+  [data-theme="dark"][data-lcd="ice"] { --lcd: #8fcfe0; --lcd-lo: #7bbdce; --lcd-ink: #0a222b; --lcd-ghost: rgba(10, 34, 43, 0.13); --accent-fill: #8fcfe0; --accent-fg: #08202a; }
+  [data-theme="dark"][data-lcd="paper"] { --lcd: #cdd4ce; --lcd-lo: #bac2bb; --lcd-ink: #1a201d; --lcd-ghost: rgba(26, 32, 29, 0.12); --accent-fill: #cdd4ce; --accent-fg: #151a17; }
+  [data-theme="light"][data-lcd="amber"] { --lcd: #dfb767; --lcd-lo: #cfa655; --lcd-ink: #2a1b06; --lcd-ghost: rgba(42, 27, 6, 0.12); --lcd-warm: #e58b70; }
+  [data-theme="light"][data-lcd="ice"] { --lcd: #9cc9d6; --lcd-lo: #8ab8c6; --lcd-ink: #0d242d; --lcd-ghost: rgba(13, 36, 45, 0.12); }
+  [data-theme="light"][data-lcd="paper"] { --lcd: #d3d9d3; --lcd-lo: #c1c8c1; --lcd-ink: #1a201d; --lcd-ghost: rgba(26, 32, 29, 0.11); }
   [data-scale="large"] { --font-size: 18px; }
   [data-scale="xl"] { --font-size: 20px; }
 
@@ -827,6 +834,33 @@ DASHBOARD_HTML = r"""<!doctype html>
   .hs-sig i.on { opacity: 1; }
   .hs-bat { width: 17px; height: 9px; border: 1.5px solid currentColor; border-radius: 2px; padding: 1px; }
   .hs-bat > span { display: block; height: 100%; background: currentColor; transition: width .6s var(--ease); }
+  /* The shelf: every phone at a glance, standing on a ledge with its name on the edge. One background draws all ledges,
+     so a half-empty last row still has a whole shelf. A phone that is off leans over. */
+  .nodes-grid.shelf {
+    --shelf-row: calc(194px + 4.4rem); grid-template-columns: repeat(auto-fill, minmax(min(33.3%, 118px), 1fr)); grid-auto-rows: var(--shelf-row); gap: 0;
+    padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow);
+    background: linear-gradient(transparent 176px, var(--shell-hi) 176px 178px, var(--shell) 178px 187px, transparent 187px) 0 0 / 100% var(--shelf-row) repeat-y, var(--surface-3);
+  }
+  .shelf-phone {
+    display: grid; grid-template-rows: 176px 11px minmax(0, 1fr); justify-items: center; min-width: 0; padding: 0; border: none; border-radius: 0;
+    background: none; box-shadow: none; font-weight: 400; text-align: center;
+  }
+  .shelf-phone:active:not(:disabled) { transform: none; box-shadow: none; }
+  .shelf-phone:focus-visible { outline-offset: -4px; border-radius: 16px; }
+  .shelf-phone .handset { align-self: end; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.14) inset, 5px -2px 12px -4px rgba(0, 0, 0, 0.4); }
+  .shelf-phone .handset.off { transform: rotate(-4deg); transform-origin: 0 100%; }
+  .shelf-phone:hover .handset { transform: translateY(-5px); }
+  .shelf-tag { grid-row: 3; width: 100%; min-width: 0; padding: 6px 4px 0; line-height: 1.3; }
+  .shelf-tag strong, .shelf-state { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .shelf-tag strong { font-family: var(--font-head); font-size: 0.92rem; }
+  .shelf-phone:hover strong { color: var(--accent); }
+  .shelf-state { font-size: 0.78rem; color: var(--muted); }
+  .shelf-state.warn { color: var(--warn); } .shelf-state.bad { color: var(--bad); }
+  .shelf-apps { display: flex; justify-content: center; align-items: center; gap: 3px; margin-top: 5px; font-size: 0.72rem; color: var(--muted); }
+  .seg-toggle { display: inline-flex; padding: 3px; gap: 2px; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--border); }
+  .seg-toggle button { border: none; border-radius: 999px; background: none; box-shadow: none; padding: 4px 13px; min-height: 32px; font-size: 0.84rem; color: var(--muted); }
+  .seg-toggle button[aria-pressed="true"] { background: var(--surface-2); color: var(--fg); box-shadow: inset 0 0 0 1px var(--accent-fill); }
+  .section-title { display: flex; align-items: center; gap: 14px; }
   .hs-num { height: 21px; margin: 13px auto 0; }
   .hs-num .px { margin: 0 auto; }
   .hs-cap { text-align: center; font-size: 10px; font-weight: 700; line-height: 1.2; margin-top: 5px; }
@@ -884,6 +918,24 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
   [data-theme="light"] .app-icon { background: hsl(var(--h, 200) 42% 82%); color: hsl(var(--h, 200) 60% 22%); }
   [data-theme="contrast"] .app-icon { background: #000; color: #fff; border: 1px solid #fff; }
+  .app-icon.mini { width: 20px; height: 20px; border-radius: 6px; font-size: 0.56rem; letter-spacing: 0; }
+  /* The home screen: what is installed, one tap away */
+  .home-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 16px 4px; }
+  .home-app {
+    display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 4px 2px; min-width: 0; border: none; border-radius: 16px;
+    background: none; box-shadow: none; color: var(--fg); font-weight: 600; font-size: 0.82rem; line-height: 1.2; text-align: center; text-decoration: none;
+  }
+  .home-app .app-icon { position: relative; width: 62px; height: 62px; border-radius: 18px; font-size: 1.35rem; transition: transform .16s var(--ease); }
+  .home-app:hover .app-icon { transform: translateY(-3px); }
+  .home-app:active .app-icon { transform: scale(0.93); }
+  .home-app .lbl { max-width: 100%; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+  .home-app .sub { display: block; font-weight: 400; font-size: 0.74rem; color: var(--muted); }
+  .home-app.stopped .app-icon { filter: grayscale(1); opacity: 0.6; }
+  .home-app .mark {
+    position: absolute; top: -5px; right: -5px; min-width: 21px; height: 21px; border-radius: 11px; display: grid; place-items: center;
+    font: 800 0.74rem/1 var(--font-ui); background: var(--bad); color: var(--bg); border: 2px solid var(--surface);
+  }
+  .home-app .mark.warn { background: var(--warn); }
   .app-card-head { grid-column: 2; min-width: 0; }
   .app-card-head strong { overflow-wrap: anywhere; font-size: 0.98rem; line-height: 1.25; }
   .app-card .desc {
@@ -930,6 +982,13 @@ DASHBOARD_HTML = r"""<!doctype html>
   .phone-card { max-width: 780px; }
   .phone-card h2 { font-size: 1.4rem; }
   .phone-card h3 { margin: 22px 0 8px; font-size: 1.05rem; }
+  .phone-portrait { float: left; margin: 6px 18px 8px 0; }
+  .phone-portrait .handset, .phone-portrait .handset:hover { cursor: default; transform: none; }
+  .phone-card h3, .phone-card .phone-chart, .phone-card .place-list { clear: both; }
+  .phone-nav { display: flex; gap: 6px; flex: none; }
+  .phone-nav button { min-width: 40px; }
+  ::view-transition-group(pc-handset) { animation-duration: .3s; animation-timing-function: cubic-bezier(0.2, 0.7, 0.2, 1); }
+  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .2s; }
   .phone-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px; margin: 12px 0; }
   .phone-stat { background: var(--surface-3); border-radius: 13px; padding: 10px 13px; }
   .phone-stat .v { font-size: 1.3rem; font-weight: 700; line-height: 1.25; }
@@ -971,6 +1030,34 @@ DASHBOARD_HTML = r"""<!doctype html>
   .svc-sub { color: var(--muted); font-size: 0.78rem; }
   .svc-actions { white-space: nowrap; }
   .svc-actions button { margin: 2px 0; }
+  .svc-more { display: inline-block; vertical-align: top; }
+  .svc-more > summary {
+    display: inline-block; list-style: none; cursor: pointer; margin: 2px 0; padding: 5px 11px; border: 1px solid transparent; border-radius: var(--radius-s);
+    color: var(--muted); font-size: 0.84rem; font-weight: 600;
+  }
+  .svc-more > summary::-webkit-details-marker { display: none; }
+  .svc-more > summary::after { content: ' ▾'; }
+  .svc-more[open] > summary::after { content: ' ▴'; }
+  .svc-more > summary:hover { color: var(--fg); background: var(--surface-2); }
+  /* Jump links on the long pages */
+  .jump { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .jump button { border-radius: 999px; padding: 5px 13px; font-size: 0.86rem; background: transparent; box-shadow: none; color: var(--muted); white-space: nowrap; }
+  .jump button:hover { background: var(--surface); color: var(--fg); }
+  .jump button[aria-current="true"] { background: var(--surface-2); color: var(--fg); border-color: var(--accent-fill); }
+  /* Backlight picker: four small lit screens */
+  .lcd-pick { border: none; margin: 0 0 14px; padding: 0; min-width: 0; }
+  .lcd-pick legend { padding: 0; margin-bottom: 5px; font-size: 0.86rem; font-weight: 600; }
+  .lcd-pick > div { display: grid; grid-template-columns: repeat(4, minmax(0, 104px)); gap: 8px; }
+  .lcd-pick label { cursor: pointer; text-align: center; font-size: 0.84rem; min-width: 0; }
+  .lcd-pick .swatch {
+    display: grid; place-items: center; height: 46px; margin-bottom: 4px; border-radius: 10px; background: var(--sw); color: var(--sw-ink);
+    border: 4px solid var(--shell); box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.35);
+  }
+  .lcd-pick .swatch .px { height: 14px; }
+  .lcd-pick input:checked + .swatch { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .lcd-pick input:focus-visible + .swatch { outline: 3px solid var(--focus); outline-offset: 2px; }
+  [data-theme="contrast"] .lcd-pick { display: none; }
+  body[data-tab]:not([data-tab="overview"]) #battery-banner { display: none; }
   .svc-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
   .import-mode-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
   pre.code {
@@ -1050,6 +1137,15 @@ DASHBOARD_HTML = r"""<!doctype html>
     nav.tabs .tabs-primary button[role="tab"][aria-selected="true"] { box-shadow: inset 0 3px 0 var(--accent-fill); }
     .tabs-primary .icon { width: 22px; height: 22px; }
     .adv-toggle { width: 100%; justify-content: center; border-color: var(--border); min-height: 40px; }
+    /* On a phone the advanced tools live under Settings, so every other screen starts with its content. */
+    body:is([data-tab="overview"], [data-tab="apps"], [data-tab="deploy"], [data-tab="logs"]) nav.tabs :is(.adv-toggle, .tabs-advanced) { display: none; }
+    body:is([data-tab="overview"], [data-tab="apps"], [data-tab="deploy"], [data-tab="logs"]) nav.tabs { margin: 0; }
+    .jump {
+      position: sticky; top: 0; z-index: 50; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 0 -12px 10px; padding: 8px 12px;
+      background: var(--bg); border-bottom: 1px solid var(--border);
+    }
+    .jump::-webkit-scrollbar { display: none; }
+    .jump button { flex: none; }
     .tabs-advanced { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 8px -12px 0; padding: 2px 12px; }
     .tabs-advanced::-webkit-scrollbar { display: none; }
     nav.tabs .tabs-advanced button[role="tab"] { flex: none; border-color: var(--border); min-height: 40px; }
@@ -1072,6 +1168,14 @@ DASHBOARD_HTML = r"""<!doctype html>
     .node-card { padding: 14px 13px 10px; }
     .node-main { grid-template-columns: 76px minmax(0, 1fr); gap: 0 13px; }
     .handset { width: 76px; }
+    .nodes-grid.shelf { padding: 0 4px; }
+    .section-title { flex: 1 1 100%; justify-content: space-between; }
+    .home-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px 2px; }
+    .home-app { font-size: 0.76rem; }
+    .home-app .app-icon { width: 58px; height: 58px; }
+    .bat-why { display: none; }
+    .banner { padding: 9px 13px; }
+    .phone-portrait { margin-right: 13px; }
     .node-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(74px, 1fr)); }
     .node-actions button { padding-left: 4px; padding-right: 4px; }
     .pool-strip, .cat-pills { flex-wrap: nowrap; overflow-x: auto; margin-left: -14px; margin-right: -14px; padding: 2px 14px 4px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
@@ -1100,9 +1204,20 @@ DASHBOARD_HTML = r"""<!doctype html>
     .svc-table td { display: block; border: none; padding: 0; min-width: 0; }
     .svc-table td:first-child, .svc-table td.svc-actions { grid-column: 1 / -1; }
     .svc-table td[data-label]::before { content: attr(data-label); display: block; font-size: 0.78rem; color: var(--muted); font-family: var(--font-ui); }
-    .svc-table td.svc-actions { white-space: normal !important; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .svc-table td.svc-actions { white-space: normal !important; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
     .svc-table td { white-space: normal; }
     .svc-table .svc-actions button { margin: 0; }
+    .svc-more { text-align: center; }
+    .svc-more[open] { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .svc-more > summary { grid-column: 1 / -1; padding: 7px 0; }
+    /* jobs: phone and result on top, the command under them, details last */
+    .jobs-table, .jobs-table tbody { display: block; }
+    .jobs-table thead { display: none; }
+    .jobs-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 12px; align-items: center; padding: 11px 0; border-bottom: 1px solid var(--border); }
+    .jobs-table td { display: block; border: none; padding: 0; min-width: 0; }
+    .jobs-table td.cmd { grid-column: 1 / -1; grid-row: 2; overflow-wrap: anywhere; }
+    .jobs-table td.job-id { grid-row: 3; color: var(--muted); font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; }
+    .jobs-table td.job-act { grid-column: 2 / -1; grid-row: 3; text-align: right; }
   }
   @keyframes sheet-in { from { transform: translateY(60px); opacity: 0.4; } }
   @media (pointer: coarse) {
@@ -1118,7 +1233,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
 </style>
 </head>
-<body>
+<body data-tab="overview">
 <a href="#main-content" class="skip-link">Skip to main content</a>
 <div id="toast" class="toast hidden" role="status" aria-live="polite">
   <span id="toast-msg"></span>
@@ -1136,8 +1251,12 @@ DASHBOARD_HTML = r"""<!doctype html>
 <div id="phone-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="phone-title" hidden onclick="if(event.target===this)closePhonePage()">
   <div class="modal-card phone-card">
     <div class="row" style="justify-content:space-between; margin-bottom:4px; gap:8px; flex-wrap:wrap;">
-      <h2 id="phone-title" style="margin:0;">Phone</h2>
-      <button class="small ghost" onclick="closePhonePage()" aria-label="Close phone page">✕</button>
+      <h2 id="phone-title" style="margin:0; flex:1 1 0; min-width:0; overflow-wrap:anywhere;" aria-live="polite">Phone</h2>
+      <div class="phone-nav">
+        <button id="phone-prev" class="small ghost" onclick="stepPhone(-1)" aria-label="Previous phone" title="Previous phone (←)">‹</button>
+        <button id="phone-next" class="small ghost" onclick="stepPhone(1)" aria-label="Next phone" title="Next phone (→)">›</button>
+        <button id="phone-close" class="small ghost" onclick="closePhonePage()" aria-label="Close phone page">✕</button>
+      </div>
     </div>
     <div id="phone-body"></div>
   </div>
@@ -1315,7 +1434,13 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
 
       <div class="section-head">
-        <h2>Phones</h2>
+        <div class="section-title">
+          <h2>Phones</h2>
+          <div id="phone-view" class="seg-toggle" role="group" aria-label="How phones are shown" hidden>
+            <button type="button" data-view="shelf" aria-pressed="false" onclick="setPhoneView('shelf')" title="Every phone at a glance">Shelf</button>
+            <button type="button" data-view="cards" aria-pressed="true" onclick="setPhoneView('cards')" title="Charts and actions for each phone">Cards</button>
+          </div>
+        </div>
         <div id="pool-strip" class="pool-strip" role="group" aria-label="Filter phones by Tier and Pool"></div>
       </div>
       <div id="fleet-filter-bar" class="filter-bar" aria-label="Search and sort phones">
@@ -1374,6 +1499,10 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     <!-- APPS: what is deployed -->
     <section id="panel-apps" class="panel" role="tabpanel" aria-labelledby="tab-apps">
+      <div id="apps-home" class="card" hidden>
+        <h2>Open an app</h2>
+        <div id="apps-home-grid" class="home-grid"></div>
+      </div>
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
           <h2 style="margin:0;">Deployed apps</h2>
@@ -1707,6 +1836,7 @@ pc dashboard-login status  # check</pre>
               </select>
             </div>
           </div>
+          <fieldset class="lcd-pick" id="lcd-pick"><legend>Screen backlight</legend><div></div></fieldset>
           <div class="row" style="margin:0;">
             <button class="small ghost" onclick="showSetupChecklist()">Show the setup checklist</button>
             <button id="btn-setup-reload-cfg" class="small ghost" onclick="reloadConfigFromDisk()" title="Reload cluster.json if edited via CLI">🔄 Reload config from disk</button>
@@ -1714,7 +1844,7 @@ pc dashboard-login status  # check</pre>
         </div>
       </div>
       <div class="card">
-        <h2>Heat &amp; battery safety</h2>
+        <h2 data-jump="Heat &amp; battery">Heat &amp; battery safety</h2>
         <p class="hint">Adjust automatic overheat throttling, heavy-app auto-pause limits, and unrooted smart-plug / Home Assistant webhook alerts.</p>
         <div id="thermal-lipo-warn" class="banner warn hidden" role="status" aria-live="polite" style="margin-bottom:10px;">
           <div><strong>Li-Po Battery Warning:</strong> <span id="thermal-lipo-warn-text"></span></div>
@@ -2072,7 +2202,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
     <section id="panel-workloads" class="panel" role="tabpanel" aria-labelledby="tab-workloads">
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <h2 style="margin:0;">Services running on the phones</h2>
+          <h2 style="margin:0;" data-jump="Services">Services running on the phones</h2>
           <button class="small primary" onclick="loadWorkloads()">Rescan Services</button>
         </div>
         <p class="hint" style="margin-top:0;">Every tier sees every other tier's live services automatically — zero hardcoded IPs. Click <strong>Test</strong> to verify live reachability from your Master, or register extra custom apps below.</p>
@@ -2110,7 +2240,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
       <div class="col-grid">
         <div class="card">
-          <h2>Compile faster with the phones (distcc)</h2>
+          <h2 data-jump="distcc">Compile faster with the phones (distcc)</h2>
           <p class="hint">Spread C/C++ builds across all healthy ARM64 cores.</p>
           <div class="row">
             <input id="distcc-cidr" type="text" value="192.168.1.0/24" aria-label="Allowed LAN subnet" style="width:165px" oninput="this.dataset.edited='user'" />
@@ -2122,7 +2252,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
         </div>
 
         <div class="card">
-          <h2>Local AI across the phones (llama.cpp)</h2>
+          <h2 data-jump="Local AI">Local AI across the phones (llama.cpp)</h2>
           <p class="hint">Pool phone RAM via RPC, or use Parallel Batch to run compact 1.5B–3B models per phone.</p>
           <div class="row">
             <button class="small primary" onclick="workloadAction('llama-rpc-start')">Start RPC Workers</button>
@@ -2141,7 +2271,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
         </div>
 
         <div class="card">
-          <h2>Home Assistant, Ubuntu Touch &amp; Snap Docker</h2>
+          <h2 data-jump="Home Assistant">Home Assistant, Ubuntu Touch &amp; Snap Docker</h2>
           <div id="wl-services" class="hint">Checking cluster services...</div>
           <div class="row" style="margin-top:8px;">
             <button class="small primary" onclick="workloadAction('docker-status')">Check Docker Containers</button>
@@ -2192,7 +2322,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <h2 style="margin:0;">What each phone exposes</h2>
+          <h2 style="margin:0;" data-jump="Open ports">What each phone exposes</h2>
           <button class="small primary" onclick="checkWanIsolation()">Check phones can't reach the internet</button>
         </div>
         <p class="hint" style="margin-top:0;">For each phone: does it have its own login token, does it accept commands only from the Master, and does it have unexpected open ports? <strong>Quarantine</strong> cuts a suspicious phone off with one click.</p>
@@ -2204,7 +2334,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
         <summary><strong>Advanced network tools</strong> <span class="hint">internet filter for phones, AdGuard Home, firewall rules, USB hub networking, USB + Wi-Fi failover, USB watchdog</span></summary>
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Internet filter for phones (Network Guard)</h2>
+          <h2 style="margin:0;" data-jump="Internet filter">Internet filter for phones (Network Guard)</h2>
           <div class="row" style="margin:0;">
             <span id="gw-status-pill" class="pill neutral">OFF (Direct LAN)</span>
             <button class="small" onclick="loadGatewayStatus()">Refresh Log</button>
@@ -2288,7 +2418,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
       <div class="col-grid">
         <div class="card">
-          <h2>AdGuard Home: ad blocking for the whole network</h2>
+          <h2 data-jump="Ad blocking">AdGuard Home: ad blocking for the whole network</h2>
           <p class="hint" style="margin-top:0;"><strong>No Docker required:</strong> AdGuard Home is a single ~12 MB native Go binary (~30–60 MB RAM) — runs effortlessly on a <strong>Raspberry Pi Zero 2 W</strong> or <strong>Tier 2 Debian 13</strong> phone.</p>
           <div id="net-adguard-status" class="check-item" style="margin-bottom:10px;">Checking AdGuard Home status...</div>
           <div class="row" style="justify-content:space-between; margin-bottom:4px;">
@@ -2311,7 +2441,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
         </div>
 
         <div class="card">
-          <h2>Firewall rules for the Master and phones</h2>
+          <h2 data-jump="Firewall">Firewall rules for the Master and phones</h2>
           <div class="form-grid" style="margin-bottom:8px;">
             <div class="field"><label for="hard-subnet">Home LAN Subnet (CIDR)</label><input id="hard-subnet" placeholder="192.168.1.0/24" /></div>
             <div class="field"><label for="hard-ag-url">Custom AdGuard URL (optional)</label><input id="hard-ag-url" placeholder="http://192.168.1.200:3000" /></div>
@@ -2360,7 +2490,7 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
 
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <h2 style="margin:0;">USB hub networking (phones without Wi-Fi)</h2>
+          <h2 style="margin:0;" data-jump="USB networking">USB hub networking (phones without Wi-Fi)</h2>
           <div class="row" style="margin:0;">
             <button class="small primary" onclick="loadUsbHub()">Scan USB Hub</button>
             <button class="small" onclick="applyUsbHubSetup('adb')">Apply ADB Hub</button>
@@ -2385,7 +2515,7 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
 
       <div id="transport-card" class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">USB and Wi-Fi together, with automatic failover</h2>
+          <h2 style="margin:0;" data-jump="USB + Wi-Fi">USB and Wi-Fi together, with automatic failover</h2>
           <div class="row" style="margin:0;">
             <span id="tr-status-pill" class="pill neutral">AUTO</span>
             <button id="btn-tr-probe" class="small primary" onclick="probeTransportNow()">Probe Both Planes Now</button>
@@ -2449,7 +2579,7 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
       <div id="usb-hardening-card" class="card">
         <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
           <div>
-            <h2 style="margin:0;">USB hub health and watchdog</h2>
+            <h2 style="margin:0;" data-jump="USB hub health">USB hub health and watchdog</h2>
             <p class="hint" style="margin:2px 0 0;">Serial-pinned <code class="mono">pcusb*</code> interfaces (<code class="mono">75-phonecluster-usb.rules</code>), dedicated IPv4/IPv6 <code class="mono">nftables</code> isolation, BadUSB USBGuard protection, and zero-<code class="mono">sudo</code> rate-limited freeze recovery.</p>
           </div>
           <div class="row" style="margin:0;">
@@ -2554,7 +2684,7 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
 
       <div class="col-grid">
         <div id="setup-wireless-card" class="card">
-          <h2>Pair a phone over Wi-Fi</h2>
+          <h2 data-jump="Pair over Wi-Fi">Pair a phone over Wi-Fi</h2>
           <p class="hint">Opens a 2-minute window. On the new phone, run the join command below and type the 6-digit PIN shown here. The connection is encrypted, the PIN works once, and each phone gets its own login token.</p>
           <div class="row">
             <label for="pair-slots" class="sr-only">How many phones to pair</label>
@@ -2617,7 +2747,7 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
 
         <div id="setup-usb-card" class="card" style="display:none;">
           <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
-            <h2 style="margin:0;">USB hub setup (no Wi-Fi)</h2>
+            <h2 style="margin:0;" data-jump="USB hub">USB hub setup (no Wi-Fi)</h2>
             <span id="setup-usb-wd-badge" class="pill neutral">Watchdog: OFF</span>
           </div>
           <p class="hint" style="margin-top:0;">Plug 2–6 phones into a <strong>powered USB 3.0 hub</strong> attached to your Master Host. Phones talk to Master <em>and to each other</em> over USB with Wi-Fi OFF.</p>
@@ -2650,7 +2780,7 @@ pc usb-hub verify</pre>
       <div id="ops-alerts-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
           <div>
-            <h2 style="margin:0;">Alerts, dead-man&#39;s switch &amp; cluster-as-code</h2>
+            <h2 style="margin:0;" data-jump="Alerts">Alerts, dead-man&#39;s switch &amp; cluster-as-code</h2>
             <p class="hint" style="margin:2px 0 0;">Just want alerts on your phone? Use <button type="button" class="linklike" onclick="openNotifyCard()">Settings → Notify my phone</button>: one tap. Here: Telegram, Discord, webhooks, a dead-man's switch that warns when the Master itself goes quiet, and exporting the cluster's setup as a file.</p>
           </div>
           <div class="row" style="margin:0;">
@@ -2747,7 +2877,7 @@ pc usb-hub verify</pre>
         <summary><strong>Advanced</strong> <span class="hint">certificates and HTTPS, microSD wear, power and UPS, encrypted secrets, scheduled jobs, a standby Master</span></summary>
       <div id="ops-tls-storage-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Certificates, HTTPS and microSD wear</h2>
+          <h2 style="margin:0;" data-jump="Certificates">Certificates, HTTPS and microSD wear</h2>
           <div class="row" style="margin:0;">
             <span id="ops-ca-pill" class="pill neutral">CA: checking...</span>
             <button class="small" onclick="loadHardeningSuiteSection()">Refresh</button>
@@ -2778,7 +2908,7 @@ pc usb-hub verify</pre>
 
       <div id="ops-wave1-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Power, UPS and phone guards</h2>
+          <h2 style="margin:0;" data-jump="Power">Power, UPS and phone guards</h2>
           <div class="row" style="margin:0;">
             <span id="ops-power-pill" class="pill neutral">Power: --</span>
             <span id="ops-ups-pill" class="pill neutral">UPS: standby</span>
@@ -2798,7 +2928,7 @@ pc usb-hub verify</pre>
 
       <div id="ops-wave2-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;">Secrets, scheduled jobs, standby Master and HTTPS names</h2>
+          <h2 style="margin:0;" data-jump="Secrets &amp; schedules">Secrets, scheduled jobs, standby Master and HTTPS names</h2>
           <div class="row" style="margin:0;">
             <span id="ops-w2-https-pill" class="pill neutral">HTTPS Hostnames: --</span>
             <button class="small" onclick="loadWave2ResilienceSection()">Refresh</button>
@@ -3639,22 +3769,6 @@ function renderClusterGraphs(cHist, d, tempLimit) {
     i => temps[i] == null ? 'not reported' : temps[i].toFixed(1) + ' °C');
 }
 
-const nodeNetHist = new Map();  // node id -> {ts, rx: [], tx: []} (per-phone network history, kept in the page)
-
-function nodeNetSeries(n) {
-  const h = n.health || {};
-  let rec = nodeNetHist.get(n.id);
-  if (!rec) { rec = { ts: 0, rx: [], tx: [] }; nodeNetHist.set(n.id, rec); }
-  const ts = Number(h.timestamp || 0);
-  if (ts && ts !== rec.ts && h.net_rx_kbps != null) {
-    rec.ts = ts;
-    rec.rx.push(Number(h.net_rx_kbps) || 0);
-    rec.tx.push(Number(h.net_tx_kbps) || 0);
-    if (rec.rx.length > 60) { rec.rx.shift(); rec.tx.shift(); }
-  }
-  return rec;
-}
-
 // One line of a phone card: label | picture | value, all on the card's shared grid.
 function meterRow(label, picture, value, tone, title) {
   return '<div class="mini-chart"' + (title ? ' title="' + esc(title) + '"' : '') + '><span class="k">' + esc(label) + '</span>' + picture
@@ -3662,7 +3776,7 @@ function meterRow(label, picture, value, tone, title) {
 }
 
 function nodeMiniCharts(n, h, nHist, info) {
-  const net = nodeNetSeries(n);
+  const net = { rx: nHist.map(p => p.net_rx_kbps ?? null), tx: nHist.map(p => p.net_tx_kbps ?? null) };
   const row = (label, value, series, opts, tone, title) => meterRow(label, '<div class="mini-chart-box">'
     + (series ? chartSvg(series, opts) : '') + '</div>', value, tone, title);
   return row('CPU', info.cpuPct.toFixed(0) + '%', [{ values: nHist.map(p => p.cpu_pct), color: '--c-cpu' }], { max: 100 },
@@ -4003,6 +4117,7 @@ function scrubSensitiveDom(scrubFleet) {
   if (appDep) appDep.innerHTML = '<p class="hint">Log in (top of the page) to manage supervised services.</p>';
   appCatalogCache = [];
   deployedServicesCache = [];
+  renderAppsHome([]);
   populateLogsPicker();
   pendingCustomProfileObj = null;
   const appGrid = document.getElementById('apps-catalog-grid');
@@ -4172,6 +4287,22 @@ function scheduleRefresh() {
   }
 }
 
+const BACKLIGHTS = [['lime', 'Lime', '#b9c95f', '#1b250d'], ['amber', 'Amber', '#e6b45a', '#291a05'], ['ice', 'Ice', '#8fcfe0', '#0a222b'], ['paper', 'Paper', '#cdd4ce', '#1a201d']];
+
+function initBacklightPicker() {
+  const saved = safeStoreGet('local', 'pc_lcd', '');
+  const now = BACKLIGHTS.some(b => b[0] === saved) ? saved : 'lime';
+  document.documentElement.dataset.lcd = now;
+  const box = document.querySelector('#lcd-pick > div');
+  if (!box) return;
+  box.innerHTML = BACKLIGHTS.map(([id, name, bg, ink]) => '<label><input type="radio" class="sr-only" name="lcd" value="' + id + '"' + (id === now ? ' checked' : '')
+    + '><span class="swatch" style="--sw:' + bg + ';--sw-ink:' + ink + '" aria-hidden="true">' + pxSvg('12:30') + '</span>' + name + '</label>').join('');
+  box.addEventListener('change', e => {
+    document.documentElement.dataset.lcd = e.target.value;
+    safeStoreSet('local', 'pc_lcd', e.target.value);
+  });
+}
+
 function initPreferences() {
   const savedTheme = safeStoreGet('local', 'pc_theme', '') ||
     (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
@@ -4179,6 +4310,7 @@ function initPreferences() {
   document.documentElement.dataset.theme = savedTheme;
   document.documentElement.dataset.scale = savedScale;
   syncThemeColorMeta(savedTheme);
+  initBacklightPicker();
   document.getElementById('theme-select').value = savedTheme;
   document.getElementById('scale-select').value = savedScale;
 
@@ -4524,6 +4656,52 @@ window.addEventListener('popstate', (ev) => {
   }
 });
 
+// Long pages start with links to their sections; the one you are reading is marked.
+const JUMP_TABS = ['settings', 'workloads', 'network', 'setup'];
+let _jumpHeads = [];
+
+function buildJumpLinks(name) {
+  _jumpHeads = [];
+  const panel = document.getElementById('panel-' + name);
+  if (!panel || !JUMP_TABS.includes(name)) return;
+  let nav = panel.querySelector('.jump');
+  if (!nav) {
+    nav = document.createElement('nav');
+    nav.className = 'jump';
+    nav.setAttribute('aria-label', 'Sections on this page');
+    panel.prepend(nav);
+  }
+  _jumpHeads = Array.from(panel.querySelectorAll('h2')).filter(h => h.offsetParent !== null);
+  nav.hidden = _jumpHeads.length < 3;
+  patchHtml(nav, _jumpHeads.map((h, i) => '<button type="button" onclick="jumpTo(' + i + ')">' + esc(h.dataset.jump || h.textContent.trim()) + '</button>').join(''));
+  markJumpLink();
+}
+
+function jumpTo(i) {
+  const h = _jumpHeads[i];
+  if (h) smoothScrollIntoView(h.closest('.card') || h, 'start');
+}
+
+function markJumpLink() {
+  if (!_jumpHeads.length) return;
+  const nav = document.querySelector('.panel.active > .jump');
+  if (!nav || nav.hidden) return;
+  let at = 0;
+  _jumpHeads.forEach((h, i) => { if (h.getBoundingClientRect().top < 150) at = i; });
+  if (window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) at = _jumpHeads.length - 1;
+  Array.from(nav.children).forEach((b, i) => {
+    if ((b.getAttribute('aria-current') === 'true') === (i === at)) return;
+    if (i !== at) { b.removeAttribute('aria-current'); return; }
+    b.setAttribute('aria-current', 'true');
+    nav.scrollLeft = b.offsetLeft - (nav.clientWidth - b.offsetWidth) / 2;
+  });
+}
+
+let _jumpFrame = 0;
+window.addEventListener('scroll', () => {
+  if (_jumpHeads.length && !_jumpFrame) _jumpFrame = requestAnimationFrame(() => { _jumpFrame = 0; markJumpLink(); });
+}, { passive: true });
+
 const _tabScroll = {};
 function selectTab(name, opts) {
   const tabs = MAIN_TABS.concat(ADVANCED_TABS);
@@ -4548,6 +4726,7 @@ function selectTab(name, opts) {
     const advFirst = document.getElementById('tab-terminal');
     if (advFirst) advFirst.tabIndex = 0;
   }
+  document.body.dataset.tab = name;
   if (ADVANCED_TABS.includes(name)) toggleAdvancedTabs(true);
   else if (opts && opts.fromUser) toggleAdvancedTabs(false);
   if (from !== name) window.scrollTo(0, _tabScroll[name] || 0);
@@ -4558,6 +4737,7 @@ function selectTab(name, opts) {
     // Each tab the user opens gets a history entry: Back returns to the previous one, links can name it.
     try { history.pushState({ pcTab: name }, '', '#' + name); } catch (_e) { /* sandboxed page */ }
   }
+  buildJumpLinks(name);
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
@@ -4691,7 +4871,7 @@ function renderTasksBoard(live) {
           : '';
         return '<tr data-key="' + esc(r.node_id + '/' + r.job_id) + '">' + phoneCell(r.node_id)
           + '<td class="mono cmd">' + esc(r.command) + '</td><td><span class="pill ' + tone + '">' + esc(r.state) + '</span></td>'
-          + '<td class="mono">' + esc(r.duration) + '</td><td class="mono">' + esc(r.job_id) + '</td><td>' + btn + '</td></tr>';
+          + '<td class="mono">' + esc(r.duration) + '</td><td class="mono job-id">' + esc(r.job_id) + '</td><td class="job-act">' + btn + '</td></tr>';
       }).join('') + '</tbody></table></div>');
   if (focusedJob && !wrap.contains(document.activeElement)) document.getElementById('btn-board-tasks').focus({ preventScroll: true });
 }
@@ -4987,8 +5167,9 @@ async function refreshLive(opts) {
     try { batDismissed = sessionStorage.getItem('pc_bat_dismissed') || ''; } catch (_e) { /* private mode */ }
     if (batWarnings.length && batKey !== batDismissed) {
       const who = batWarnings.map(w => w.id + ' ' + w.pct + '%').join(', ');
-      document.getElementById('battery-banner-text').textContent = (batWarnings.length === 1 ? '1 phone is' : batWarnings.length + ' phones are')
-        + ' charging above ' + batHigh + '% (' + who + '). Keeping Li-Po batteries full all the time wears them out; a smart plug or a charge limit helps.';
+      patchHtml(document.getElementById('battery-banner-text'), esc((batWarnings.length === 1 ? '1 phone is' : batWarnings.length + ' phones are')
+        + ' charging above ' + batHigh + '% (' + who + ').')
+        + '<span class="bat-why"> Keeping Li-Po batteries full all the time wears them out; a smart plug or a charge limit helps.</span>');
       banner.dataset.key = batKey;
       banner.classList.remove('hidden');
     } else {
@@ -5067,7 +5248,7 @@ function clearNodeFilters() {
 }
 
 // The little phone on each card: lit when ready, amber when too warm, dark when off. Bars are its CPU cores.
-function handsetHtml(n, info) {
+function handsetHtml(n, info, plain) {
   const h = n.health || {};
   const board = h.has_battery === false || n.no_battery;
   const on = n.online && !n.health_unhealthy;
@@ -5080,10 +5261,61 @@ function handsetHtml(n, info) {
     ? '<span class="hs-bat"><span style="width:' + Math.max(0, Math.min(100, bat)) + '%"></span></span>' : '';
   const cores = on && Array.isArray(h.per_core_pct) ? h.per_core_pct.slice(0, 16).map(p => '<span class="core-col"><span style="height:'
     + Math.max(6, Math.min(100, Math.round(Number(p) || 0))) + '%"></span></span>').join('') : '';
-  return '<div class="handset' + cls + (board ? ' board' : '') + '" aria-hidden="true" onclick="openPhonePage(' + jsArg(n.id) + ')"><div class="screen">'
+  return '<div class="handset' + cls + (board ? ' board' : '') + '" aria-hidden="true"'
+    + (plain ? '' : ' onclick="zoomToPhone(' + jsArg(n.id) + ', this)"') + '><div class="screen">'
     + '<div class="hs-top"><span class="hs-sig">' + sig + '</span>' + batt + '</div>'
     + '<div class="hs-num">' + pxSvg(on ? (info.cpuPct >= 99.5 ? '100' : info.cpuPct.toFixed(0) + '%') : (n.health_unhealthy ? '?' : 'OFF')) + '</div>'
     + (on ? '<div class="hs-cap">CPU</div>' : '') + (cores ? '<div class="core-grid">' + cores + '</div>' : '') + '</div></div>';
+}
+
+// Opens a phone's page. Where the browser can, the little handset grows into the one on the page.
+function zoomToPhone(id, el) {
+  if (!el || !document.startViewTransition || prefersReducedMotion()) { openPhonePage(id); return; }
+  let portrait = null;
+  el.style.viewTransitionName = 'pc-handset';
+  const vt = document.startViewTransition(() => {
+    el.style.viewTransitionName = '';
+    openPhonePage(id);
+    portrait = document.querySelector('#phone-body .handset');
+    if (portrait) portrait.style.viewTransitionName = 'pc-handset';
+  });
+  const done = () => { if (portrait) portrait.style.viewTransitionName = ''; };
+  vt.ready.catch(() => {});  // skipped, e.g. in a background tab: the page still opens
+  vt.finished.then(done, done);
+}
+
+// Shelf or cards. Until someone chooses, a narrow screen with more than a few phones starts with the shelf.
+function phoneView(count) {
+  const saved = safeStoreGet('local', 'pc_phone_view', '');
+  if (saved === 'shelf' || saved === 'cards') return saved;
+  return window.innerWidth < 700 && count > 3 ? 'shelf' : 'cards';
+}
+
+function setPhoneView(view) {
+  safeStoreSet('local', 'pc_phone_view', view);
+  if (lastLive) renderNodesGrid(lastLive);
+}
+
+function shelfPhoneHtml(n) {
+  const h = n.health || {};
+  const temp = h.temp_c != null && Number.isFinite(Number(h.temp_c)) ? ' · ' + Math.round(Number(h.temp_c)) + '°' : '';
+  let state = ['', 'Ready' + temp];
+  if (n.quarantined) state = ['bad', 'Quarantined'];
+  else if (n.health_unhealthy) state = ['bad', 'No health data'];
+  else if (!n.online) state = ['bad', 'Offline'];
+  else if (n.cordoned) state = ['warn', 'No new work' + temp];
+  else if (!n.ready_for_jobs) state = ['warn', 'Paused' + temp];
+  const apps = n.online && Array.isArray(h.managed_services) ? h.managed_services.filter(a => a && a.name).map(a => String(a.name)) : [];
+  const total = Math.max(apps.length, n.online ? Number(h.managed_services_count) || 0 : 0);
+  const shown = apps.slice(0, total > 4 ? 3 : 4);
+  const cpu = n.online ? _nodeCpuPct(n) : 0;
+  const label = n.id + ', ' + state[1].replace(' · ', ', ') + (n.online ? ', CPU ' + cpu.toFixed(0) + '%' : '')
+    + (apps.length ? ', runs ' + apps.join(', ') : '') + '. Open phone page';
+  return '<button type="button" class="shelf-phone" data-action="page" data-node-id="' + esc(n.id) + '" aria-label="' + esc(label) + '" title="' + esc(n.id)
+    + '" onclick="zoomToPhone(' + jsArg(n.id) + ', this.querySelector(\'.handset\'))">' + handsetHtml(n, { cpuPct: cpu }, true)
+    + '<span class="shelf-tag"><strong>' + esc(n.id) + '</strong><span class="shelf-state ' + state[0] + '">' + esc(state[1]) + '</span>'
+    + (total ? '<span class="shelf-apps">' + shown.map(a => appTileHtml(a, 'mini')).join('')
+      + (total > shown.length ? '<span>+' + (total - shown.length) + '</span>' : '') + '</span>' : '') + '</span></button>';
 }
 
 function _wireNodeDetails() {
@@ -5145,6 +5377,13 @@ function renderNodesGrid(live) {
     if (filterBar) filterBar.hidden = fewPhones;
     const poolStrip = document.getElementById('pool-strip');
     if (poolStrip) poolStrip.hidden = fewPhones;
+    const shelf = phoneView(allNodes.length) === 'shelf';
+    const viewBox = document.getElementById('phone-view');
+    if (viewBox) {
+      viewBox.hidden = !allNodes.length;
+      viewBox.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String((b.dataset.view === 'shelf') === shelf)));
+    }
+    grid.classList.toggle('shelf', shelf && visibleNodes.length > 0);
     const cntEl = document.getElementById('node-filter-count');
     if (cntEl) {
       cntEl.textContent = allNodes.length ? ('Showing ' + visibleNodes.length + '/' + allNodes.length) : '';
@@ -5163,6 +5402,11 @@ function renderNodesGrid(live) {
       patchHtml(grid, '<div class="card" data-key="empty">' + emptyStateHtml('🔎', 'No phones match this filter',
         'Try clearing the search box or switching back to All Phones.',
         '<button class="small primary" onclick="clearNodeFilters()">Clear filters</button>') + '</div>');
+      return;
+    }
+
+    if (shelf) {
+      patchHtml(grid, visibleNodes.map(shelfPhoneHtml).join(''));
       return;
     }
 
@@ -7239,6 +7483,7 @@ function setSetupConnectionMode(mode, opts) {
   const btnUsb = document.getElementById('btn-setup-mode-usb');
   if (wifiCard) wifiCard.style.display = isUsb ? 'none' : '';
   if (usbCard) usbCard.style.display = isUsb ? '' : 'none';
+  if (_currentTab() === 'setup') buildJumpLinks('setup');
   if (btnWifi) {
     btnWifi.classList.toggle('primary', !isUsb);
     btnWifi.setAttribute('aria-pressed', String(!isUsb));
@@ -8161,6 +8406,22 @@ function _mkPill(text, cls) {
   return sp;
 }
 
+// A two-letter tile in a colour of its own: easier to scan than many copies of the category's emoji.
+function appTile(name) {
+  const parts = String(name || '?').split(/[^a-z0-9]+/i).filter(Boolean);
+  let hue = 0;
+  for (const ch of String(name || '')) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
+  return {
+    hue, text: parts.length > 1 ? parts[0][0].toUpperCase() + parts[1][0].toUpperCase()
+      : String(parts[0] || '?').slice(0, 2).replace(/^./, c => c.toUpperCase()),
+  };
+}
+
+function appTileHtml(name, cls, inner) {
+  const t = appTile(name);
+  return '<span class="app-icon' + (cls ? ' ' + cls : '') + '" style="--h:' + t.hue + '" aria-hidden="true">' + esc(t.text) + (inner || '') + '</span>';
+}
+
 function appKind(p) {
   if (p.type === 'stack') return 'stack';
   return p.mode === 'toolchain' ? 'toolchain' : 'app';
@@ -8183,14 +8444,10 @@ function appCardEl(p, isInstalled) {
   card.dataset.app = p.name || '';
   // The whole card opens the details; the button is the same thing for keyboards and screen readers.
   card.addEventListener('click', e => { if (!e.target.closest('button')) openAppDetail(p.name); });
-  // A two-letter tile in a colour of its own: easier to scan than 34 copies of the category's emoji.
-  const parts = String(p.name || '?').split(/[^a-z0-9]+/i).filter(Boolean);
-  const icon = el('span', 'app-icon', parts.length > 1 ? parts[0][0].toUpperCase() + parts[1][0].toUpperCase()
-    : String(parts[0] || '?').slice(0, 2).replace(/^./, c => c.toUpperCase()));
+  const tile = appTile(p.name);
+  const icon = el('span', 'app-icon', tile.text);
   icon.setAttribute('aria-hidden', 'true');
-  let hue = 0;
-  for (const ch of String(p.name || '')) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
-  icon.style.setProperty('--h', String(hue));
+  icon.style.setProperty('--h', String(tile.hue));
   const head = el('div', 'app-card-head');
   head.appendChild(el('strong', '', p.name || ''));
   const get = el('div', 'get');
@@ -9640,12 +9897,55 @@ function clearDeployedFilters() {
   renderDeployedServices();
 }
 
+// The app's own web page, or null when it has none (databases, brokers...).
+function appWebHref(s) {
+  const ports = Array.isArray(s.ports) ? s.ports : [];
+  // Streamed desktops answer on 3000 but only work over HTTPS on 3001.
+  const desktop = ports.some(p => safePort(p.internal) === 3000) && ports.find(p => safePort(p.internal) === 3001);
+  const link = (desktop ? [desktop] : ports).map(_portLinkInfo).find(li => li.clickable);
+  return link ? link.href : null;
+}
+
+function renderAppsHome(svcs) {
+  const box = document.getElementById('apps-home');
+  if (!box) return;
+  box.hidden = !svcs.length;
+  const copies = {};
+  svcs.forEach(s => { copies[s.name] = (copies[s.name] || 0) + 1; });
+  const items = svcs.map(s => {
+    const st = String(s.status || 'stopped');
+    const up = st === 'running' || st === 'starting' || st === 'restarting';
+    return { s, st, up, href: up ? appWebHref(s) : null };
+  }).sort((a, b) => (b.href ? 1 : 0) - (a.href ? 1 : 0) || String(a.s.name).localeCompare(String(b.s.name)) || String(a.s.node_id).localeCompare(String(b.s.node_id)));
+  patchHtml(document.getElementById('apps-home-grid'), items.map(({ s, st, up, href }) => {
+    const mark = st === 'failed' ? '<span class="mark">!</span>' : (st === 'thermal_paused' ? '<span class="mark warn">°</span>' : '');
+    const stTxt = st === 'thermal_paused' ? 'cooling' : st.replace(/_/g, ' ');
+    const tip = s.name + ' on ' + s.node_id + ' (' + stTxt + '). ' + (href ? 'Opens in a new tab' : 'Show it in the list');
+    const body = appTileHtml(s.name, '', mark) + '<span class="lbl">' + esc(s.name)
+      + (copies[s.name] > 1 ? '<span class="sub">' + esc(s.node_id) + '</span>' : (up ? '' : '<span class="sub">' + esc(stTxt) + '</span>')) + '</span>';
+    const attrs = ' class="home-app' + (up || mark ? '' : ' stopped') + '" data-key="home:' + esc(s.name + '@' + s.node_id) + '" title="' + esc(tip) + '" aria-label="' + esc(tip) + '"';
+    return href ? '<a' + attrs + ' href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + body + '</a>'
+      : '<button type="button"' + attrs + ' onclick="showAppRow(' + jsArg(s.name + '@' + s.node_id) + ')">' + body + '</button>';
+  }).join(''));
+}
+
+function showAppRow(key) {
+  clearDeployedFilters();
+  const row = Array.from(document.querySelectorAll('#apps-deployed-table tr[data-key]')).find(tr => tr.dataset.key === key);
+  if (!row) return;
+  smoothScrollIntoView(row, 'center');
+  row.classList.add('search-flash');
+  setTimeout(() => row.classList.remove('search-flash'), 1600);
+  row.querySelector('.svc-actions button')?.focus({ preventScroll: true });
+}
+
 function renderDeployedServices() {
   const tbl = document.getElementById('apps-deployed-table');
   const sumEl = document.getElementById('apps-deployed-summary');
   const fbar = document.getElementById('apps-deployed-filter-bar');
   if (!tbl) return;
   const svcs = Array.isArray(deployedServicesCache) ? deployedServicesCache : [];
+  renderAppsHome(svcs.filter(s => s && s.name));
   if (!svcs.length) {
     if (sumEl) { sumEl.replaceChildren(); sumEl.hidden = true; }
     if (fbar) fbar.hidden = true;
@@ -9733,14 +10033,16 @@ function renderDeployedServices() {
           + '<td data-label="Status"><span class="pill ' + stCls + '">' + esc(st.replace(/_/g, ' ')) + '</span></td>'
           + '<td class="mono" data-label="Ports">' + portsHtml + '</td>'
           + '<td class="svc-actions" style="white-space:nowrap;">'
-          + '<button class="small" onclick="openAppFromRunning(' + jsArg(s.name) + ')" title="Show profile details &amp; ports">Info</button> '
           + '<button class="small" onclick="viewAppLogs(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ')">Logs</button> '
-          + '<button class="small" title="Show generated logins (MQTT, Redis, passwords)" onclick="viewAppCredentials(' + jsArg(s.name) + ')">Login</button> '
           + '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'restart\')">Restart</button> '
           + (running
             ? '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'stop\')">Stop</button> '
             : '<button class="small" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'start\')">Start</button> ')
+          + '<details class="svc-more"><summary>More</summary>'
+          + '<button class="small" onclick="openAppFromRunning(' + jsArg(s.name) + ')" title="Show profile details &amp; ports">Info</button> '
+          + '<button class="small" title="Show generated logins (MQTT, Redis, passwords)" onclick="viewAppCredentials(' + jsArg(s.name) + ')">Login</button> '
           + '<button class="small danger" onclick="serviceActionUi(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ',\'remove\')">Remove</button>'
+          + '</details>'
           + '</td></tr>';
       }).join('')
     + '</tbody></table></div>');
@@ -11648,6 +11950,7 @@ function _buildSearchIndex() {
       sel.value = order[(order.indexOf(sel.value) + 1) % order.length];
       sel.dispatchEvent(new Event('change'));
     } },
+    { label: 'Change the screen backlight', hint: 'Lime, amber, ice or paper', words: 'lcd color colour appearance theme amber blue', go: () => { selectTab('settings', { fromUser: true }); setTimeout(() => _flashElement(document.getElementById('appearance-card')), 60); } },
     { label: 'Run Health Check (Doctor)', hint: 'Inspect SSH, Termux:API, thermal, TLS and battery safety', words: 'doctor check diagnose', go: () => { selectTab('overview', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('doctor-card')); runDoctorUi(); }, 60); } },
     { label: 'Import Docker Compose', hint: 'Convert a docker-compose.yml into a hardened PhoneCluster profile', words: 'yaml compose custom profile', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openImportCard('compose'), 60); } },
     { label: 'Start Live Cluster Log Stream', hint: 'Open Logs & logins and stream real-time cluster logs', words: 'logs tail stream sse', go: () => { selectTab('logs', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('cluster-logs-card')); if (!_wave1LogAbort) toggleClusterLogStream(); }, 60); } },
@@ -11807,20 +12110,42 @@ let _phoneDetails = null;  // Master-side recovery and connection details (no wo
 let _phoneDetailsError = false;
 let _phoneBusy = false;  // a change is being saved: don't rebuild the page under the user's hands
 
-function openPhonePage(nodeId) {
+function openPhonePage(nodeId, opts) {
   const modal = document.getElementById('phone-modal');
   if (!modal) return;
+  const step = Boolean(opts && opts.step);  // moving from one phone's page to the next
   _phonePageId = String(nodeId || '');
-  _phoneReturnFocus = document.activeElement;
+  if (!step) _phoneReturnFocus = document.activeElement;
   modal.hidden = false;
   _syncModalBodyLock();
   if (!_applyingRoute && location.hash !== '#phone/' + encodeURIComponent(_phonePageId)) {
     // Back (or the phone's back button) closes the page again instead of leaving the dashboard.
-    try { history.pushState({ pcTab: _currentTab(), pcPhone: _phonePageId }, '', '#phone/' + encodeURIComponent(_phonePageId)); } catch (_e) { /* sandboxed page */ }
+    try { history[step ? 'replaceState' : 'pushState']({ pcTab: _currentTab(), pcPhone: _phonePageId }, '', '#phone/' + encodeURIComponent(_phonePageId)); } catch (_e) { /* sandboxed page */ }
   }
   loadPhoneApps();
-  modal.querySelector('button')?.focus();
+  modal.querySelector('.modal-card').scrollTop = 0;
+  if (!step) document.getElementById('phone-close')?.focus();
 }
+
+// The order on screen (filtered and sorted); every phone when this one is not among them.
+function _phoneOrder() {
+  const shown = Array.from(document.querySelectorAll('#nodes-grid > [data-node-id]')).map(el => el.dataset.nodeId);
+  if (shown.includes(_phonePageId)) return shown;
+  return ((lastLive && lastLive.summary && lastLive.summary.nodes) || []).map(n => String(n.id));
+}
+
+function stepPhone(dir) {
+  const ids = _phoneOrder();
+  if (ids.length < 2 || _phoneBusy) return;  // wait for a change that is still being saved
+  openPhonePage(ids[(ids.indexOf(_phonePageId) + dir + ids.length) % ids.length], { step: true });
+}
+
+document.addEventListener('keydown', e => {
+  if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  if (_activeTopModal()?.id !== 'phone-modal' || (e.target.closest && e.target.closest('input, select, textarea'))) return;
+  e.preventDefault();
+  stepPhone(e.key === 'ArrowLeft' ? -1 : 1);
+});
 
 async function loadPhoneApps() {
   // Keep the search and logs inventory fleet-wide. A late reply may even be for
@@ -11888,7 +12213,7 @@ function closePhonePage(opts) {
   } else if (prevId) {
     const cards = document.querySelectorAll('#nodes-grid [data-node-id]');
     const card = Array.from(cards).find(el => el.dataset.nodeId === prevId);
-    const fallbackBtn = card ? card.querySelector('button[data-action="page"]') : null;
+    const fallbackBtn = card ? (card.matches('button') ? card : card.querySelector('button[data-action="page"]')) : null;
     if (fallbackBtn) fallbackBtn.focus({ preventScroll: true });
   }
   _phoneReturnFocus = null;
@@ -12010,9 +12335,11 @@ function renderPhonePage() {
     if (samePhone) patchInto(page, body); else page.replaceChildren(body);
     if (!focusKey || page.contains(document.activeElement)) return;
     const target = Array.from(page.querySelectorAll('[data-phone-focus]')).find(el => el.dataset.phoneFocus === focusKey);
-    (target || document.querySelector('#phone-modal button'))?.focus({ preventScroll: true });
+    (target || document.getElementById('phone-close'))?.focus({ preventScroll: true });
   };
-  title.textContent = _phonePageId;
+  if (!samePhone) title.textContent = _phonePageId;
+  const many = _phoneOrder().length > 1;
+  ['phone-prev', 'phone-next'].forEach(id => { const b = document.getElementById(id); if (b) b.hidden = !many; });
   if (!n) {
     body.appendChild(_usbhEl('p', 'hint', !lastLive
       ? 'Loading phone details…'
@@ -12022,6 +12349,9 @@ function renderPhonePage() {
   }
   const h = n.health || {};
   const hist = ((lastLive.history || {}).nodes || {})[n.id] || [];
+  const portrait = _usbhEl('div', 'phone-portrait');
+  patchHtml(portrait, handsetHtml(n, { cpuPct: n.online ? _nodeCpuPct(n) : 0 }, true));
+  body.appendChild(portrait);
   const chips = _usbhEl('div', 'row');
   chips.style.cssText = 'gap:6px; flex-wrap:wrap; margin:4px 0 8px 0;';
   let state = ['bad', 'Offline'];
