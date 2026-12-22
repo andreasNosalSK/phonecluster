@@ -62,7 +62,7 @@ pc dashboard                          # Web dashboard + mobile PWA on :8080
 pc dashboard-login on                 # Require a login for every dashboard page (see "Dashboard Login")
 sudo pc dashboard install-service --apply  # Keep the dashboard running 24/7 (systemd service)
 pc gateway preset debian_apt          # Allowlist Debian APT for air-gapped USB workers (:8888)
-pc top                                # btop-style live view: per-core CPU, memory, disk, net, temps, processes
+pc btop                               # btop for all phones: per-core CPU, memory, disk, net, temps, processes
 pc apps search mqtt                   # Find an app or stack profile (see "Apps & Stacks")
 pc status --watch                     # Live cluster status table
 pc adb setup                          # Add every phone on USB / Wireless debugging in one go (safe to re-run)
@@ -205,29 +205,34 @@ Details, all settings and the split-brain rules: [Setup Guide](docs/SETUP_GUIDE.
 
 ---
 
-## Terminal Dashboard (`pc top`)
+## Terminal Dashboard (`pc btop`)
 
-`pc top` is btop for the whole cluster, on one screen:
+`pc btop` (also `pc top`) is btop for the whole cluster, with btop's layout, colours and braille graphs on one screen:
 
-- **¹cpu**: a CPU history graph, and every core of every phone grouped by phone, with temperatures, frequency and load.
-- **²mem / disks**: Total, Used, Available, Cached, Free and Swap meters, and every mounted disk with read/write rates.
+- **¹cpu**: total CPU above the line and the busiest phone below it, next to every core of every phone (or one line per
+  phone when they do not all fit), with temperatures, frequency, load and the lowest battery.
+- **²mem / disks**: a graph each for Used, Available, Cached, Free and Swap, and every mounted disk with read/write rates.
 - **³net**: download and upload graphs with current, top and total figures, for all phones or one interface (`b` / `n`).
 - **⁴proc**: the busiest processes of all phones with Node, Pid, Program, Command, Threads, User, Mem and Cpu% columns.
 
 It uses btop's default colours and keys: `+` / `-` change the update interval in 100 ms steps (shown as `- 2000ms +`),
-`p` / `P` switch layout presets, `1`–`4` show or hide boxes, `m` opens the menu (key list), ← → change the sort column,
-`r` reverses it, `f` filters, `e` shows a tree grouped by phone, `c` toggles per-core cpu%, and in the net box `b` / `n`
+`p` / `P` switch layout presets, `1`–`4` show or hide boxes (`d` the disks), `m` or Esc opens the menu (key list), ← → change the sort column,
+Enter shows a process's details, `r` reverses the order, `f` filters, `e` shows a tree grouped by phone, `c` toggles per-core cpu%, and in the net box `b` / `n`
 pick the interface, `a` auto-scales, `y` syncs the download/upload scale and `z` zeroes Top and Total. PhoneCluster
 extras: **Tab** focuses one phone in every box, `v` switches the proc box to services or jobs, `x` runs a command
 (`X` on all phones), `s` opens SSH to the focused phone, and `q` quits. Small terminals get a stacked layout
 (down to 36×10); phones running an older PhoneCluster show "not reported" for the parts they don't send.
-`pc top --once` prints one snapshot; `pc top --classic` opens the previous view.
+The mouse works too: click a label, a process or the scrollbar arrows, or use the wheel.
+
+It uses 24-bit colour when the terminal has it, else 256 or 16 colours, or none with `NO_COLOR`; the Linux console gets
+block graphs and a locale without UTF-8 gets plain ASCII. Force it with `--low-color`, `--tty` or `--force-utf`. Start with
+a layout or filter using `--preset 1` or `--filter docker`. `--once` prints one snapshot; `--classic` opens the previous view.
 
 ---
 
 ## Highlights
 
-- **Web Dashboard, Mobile PWA & Terminal `btop`:** Live per-core CPU heat bars, cluster sparklines, multi-node browser terminal, Midnight / Daylight / High-Contrast themes, and 100% offline LAN PWA — zero cloud required.
+- **Web Dashboard, Mobile PWA & Terminal `btop`:** Live per-core CPU heat bars, cluster sparklines, multi-node browser terminal, Night / Daylight / High-Contrast themes, and 100% offline LAN PWA — zero cloud required.
 - **Secure by Default:** Silent on UDP unless pairing; 2048-bit DH + 6-digit PIN pairing; unique per-node tokens; pinned TLS + HMAC-signed Master ↔ worker API; one-command dashboard login (`pc dashboard-login on`); friendly HTTPS hostname proxy (`:9443`) + forward-auth SSO; encrypted `secret://` vault; optional Master Network Guard (dashboard → Advanced tools).
 - **Hardware-Safe 24/7 Operation:** Thermal gate (`40 °C` phones / `65 °C` battery-less SBCs), built-in UPS blackout shedding (`pc ups`), and 45–60% battery hysteresis (`vr-25/acc`, `pc charge-loop`, or smart-plug webhook).
 - **Zero Pip Dependencies:** Pure Python 3.9+ standard library across Master, Worker, CLI, Dashboard, Ingress, and Onboarding.

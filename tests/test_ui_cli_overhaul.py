@@ -45,7 +45,7 @@ from phonecluster.btop import (
     node_metrics,
     proc_rows,
     render_screen,
-    sparkline,
+    draw_mini_graph,
 )
 from phonecluster.cli import main as cli_main
 from phonecluster.config import ConfigAutoReloader, create_default_config, load_config, save_config
@@ -771,7 +771,7 @@ class TestBtopRenderer(unittest.TestCase):
         m = self.model([_node("phone-a"), _node("phone-b")])
         ui = UIState()
         text = render_screen(m, ui, 150, 42).text()
-        for needle in ("┐menu┌", "┐preset 0┌", "- 2000ms +", "┐sync┌", "┐auto┌", "┐zero┌", "<b all phones n>"):
+        for needle in ("┐menu┌", "┐preset 0┌", "- 2000ms +", "┐sync┌", "┐auto┌", "┐zero┌", "←b all phones n→"):
             self.assertIn(needle, text)
         handle_key("+", ui, m)
         self.assertAlmostEqual(ui.interval, 2.1)  # btop: + is slower, 100 ms steps
@@ -799,17 +799,21 @@ class TestBtopRenderer(unittest.TestCase):
         self.assertIn("menu", render_screen(m, ui, 120, 40).text())
 
     def test_btop_default_theme(self) -> None:
-        from phonecluster.btop import THEME, _ANSI
+        from phonecluster.btop import sgr, style_colors
 
-        self.assertEqual(THEME["sel"][3], 88)  # selected process row: white on dark red, like btop
-        self.assertEqual(THEME["hotkey"][0], 167)  # hotkeys and box numbers in btop's red
-        self.assertIn("48;5;88", _ANSI["sel"])
+        self.assertIn("48;2;106;47;47", sgr("sel", "true"))  # selected process row: white on dark red, like btop
+        self.assertIn("38;2;181;64;64", sgr("hotkey", "true"))  # hotkeys and box numbers in btop's red
+        self.assertIn("48;5;88", sgr("sel", "256"))  # still dark red, not the grey next to it in the palette
+        self.assertNotIn("38;", sgr("sel", "mono"))
         m = self.model([_node("phone-a", cores=8)])
         cv = render_screen(m, UIState(), 150, 42)
         styles = {cv.style_at(y, x) for y in range(cv.h) for x in range(cv.w)}
-        for st in ("border_cpu", "border_mem", "border_net", "border_proc", "hotkey", "sel", "used1", "avail1", "down1"):
+        for st in ("border_cpu", "border_mem", "border_net", "border_proc", "hotkey", "sel"):
             self.assertIn(st, styles)
-        self.assertTrue(styles <= set(THEME), styles - set(THEME))  # every style has a colour
+        for grad in ("cpu:", "used:", "avail:", "down:", "up:", "temp:", "proc:"):
+            self.assertTrue(any(st.startswith(grad) for st in styles), grad)
+        for st in styles:  # every style has a colour
+            style_colors(st)
 
     def test_small_terminals_and_overlays(self) -> None:
         nodes = [_node(f"phone-{i}", cores=8) for i in range(6)]
@@ -845,15 +849,17 @@ class TestBtopRenderer(unittest.TestCase):
     def test_canvas_and_sparkline(self) -> None:
         cv = Canvas(14, 3)
         cv.box(0, 0, 3, 14, "cpu", num="¹")
-        self.assertTrue(cv.text().startswith("╭─¹cpu─"))
+        self.assertTrue(cv.text().startswith("╭─┐¹cpu┌─"))
         cv.label(2, 2, "tree", hot="t")
         self.assertIn("┐tree┌", cv.text())
         cv.put(1, 1, "■■", "ok")
         cv.put(1, 3, "■", "meter_empty")
         self.assertIn("■■·", cv.text())
         self.assertIn((1, "■■", "ok"), list(cv.runs(1)))
-        self.assertEqual(len(sparkline([0, 50, 100], 6)), 6)
-        self.assertTrue(sparkline([], 4).startswith("····"))
+        line = Canvas(6, 1)
+        draw_mini_graph(line, 0, 0, 6, [0, 50, 100])
+        self.assertEqual(line.text(), "⣀⣀⣀⣀⣀⣼")  # two samples per cell; a dim baseline where there is no data
+        self.assertEqual(line.style_at(0, 0), "inactive")
 
     def test_poller_reports_errors_without_crashing(self) -> None:
         m = TopModel()
@@ -974,15 +980,17 @@ class TestDashboardRedesign(unittest.TestCase):
         html = DASHBOARD_HTML
         for needle in ('id="cluster-graphs"', 'id="chart-cpu"', 'id="chart-mem"', 'id="chart-net"', 'id="chart-temp"',
                        "function chartSvg(", "function renderClusterGraphs(", "function nodeMiniCharts(", "function nodeDiskBars(",
-                       "--c-cpu-lo", "--c-net-down", 'id="app-detail-backdrop"', "function showDeployLogins(",
+                       "--c-cpu", "--c-net-down", 'id="app-detail-backdrop"', "function showDeployLogins(",
                        "function emptyStateEl(", "Nothing deployed yet", "Welcome to PhoneCluster", "No profiles match",
                        "open-link", "APP_CAT_ICONS"):
             self.assertIn(needle, html)
         # Still a single self-contained page
         self.assertNotIn("<script src=", html)
         self.assertNotIn("cdn", html.split("<script>", 1)[0].lower())
+        for needle in ("function patchHtml(", "function inkSvg(", "function setPx(", 'class="lcd cold"', "prefers-reduced-motion"):
+            self.assertIn(needle, html)
         # Charts build SVG from numbers only; labels go through esc()
-        chart_js = html.split("function chartSvg(", 1)[1].split("\nfunction chartHtml(", 1)[0]
+        chart_js = html.split("function chartSvg(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("esc(", chart_js)
 
 

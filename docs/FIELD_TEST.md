@@ -30,7 +30,7 @@ Commands run on the Master unless the step says otherwise.
 |---|----|----------------|
 | B1 | Plug a phone in with USB debugging on: `pc adb setup` | Per-phone progress ending in OK, and the phone answers over pinned TLS. Note any step that needed a retry. |
 | B2 | `pc selftest` | PASS for every step. It deploys and removes a throwaway app; note any FAIL with its fix text. |
-| B3 | `pc top` | The phone appears with CPU, memory and temperature. The bottom border shows "⚠ N problems" if anything needs attention. |
+| B3 | `pc btop` | The phone appears with CPU, memory and temperature. The bottom border shows "⚠ N problems" if anything needs attention. |
 | B4 | Dashboard → Health → the phone's card → **Phone page** | Live stats; history charts fill in over a few minutes; the apps list is "None." or your apps. |
 | B5 | Leave the phone page open for 2 minutes | The numbers update by themselves. |
 

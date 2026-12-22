@@ -2559,25 +2559,23 @@ def _cmd_top(args: argparse.Namespace) -> int:
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     if args.classic:
         return run_top_tui(ctrl, refresh_sec=args.interval, once=args.once or not interactive)
-    if args.once or not interactive:
-        from .btop import TopModel, UIState, canvas_to_ansi, render_screen
+    from . import btop
 
-        model = TopModel()
+    colors = "16" if args.tty else ("256" if args.low_color and btop.color_mode() == "true" else None)
+    glyphs = "braille" if args.force_utf else ("tty" if args.tty and btop.glyph_mode() == "braille" else None)
+    ui = btop.UIState(interval=args.interval, boxes=set(btop.PRESETS[args.preset]), proc_filter=args.filter)
+    if args.once or not interactive:
+        model = btop.TopModel()
         model.ingest(*ctrl.cluster_summary_and_jobs())
         size = shutil.get_terminal_size((120, 34))
-        canvas = render_screen(model, UIState(interval=args.interval), size.columns, max(10, size.lines - 1))
-        print(canvas_to_ansi(canvas) if sys.stdout.isatty() else canvas.text())
+        canvas = btop.render_screen(model, ui, size.columns, max(10, size.lines - 1))
+        shown = glyphs or btop.glyph_mode()
+        print(btop.canvas_to_ansi(canvas, colors or btop.color_mode(), shown) if sys.stdout.isatty() else btop.to_glyphs(canvas.text(), shown))
         return 0
     try:
-        import curses  # missing on some Python builds (e.g. Windows)
-
-        from .btop import run_btop
-    except ImportError:
-        return run_top_tui(ctrl, refresh_sec=args.interval)
-    try:
-        return run_btop(ctrl, refresh_sec=args.interval)
-    except curses.error as exc:  # e.g. curses cannot drive this terminal (unknown TERM)
-        print(f"pc top: curses unavailable ({exc}); using the classic view.", file=sys.stderr)
+        return btop.run_btop(ctrl, refresh_sec=args.interval, mode=colors, glyphs=glyphs, ui=ui)
+    except (ImportError, btop.TerminalError) as exc:  # no termios (Windows), or a terminal without full-screen mode
+        print(f"pc btop: {exc}; using the classic view.", file=sys.stderr)
         return run_top_tui(ctrl, refresh_sec=args.interval)
 
 
@@ -7105,7 +7103,7 @@ Start here
   pc dashboard             Web dashboard and phone app on port 8080 (unlock code: pc token)
 
 Every day
-  pc status                Phones, temperatures and jobs (live view: pc top)
+  pc status                Phones, temperatures and jobs (live view: pc btop)
   pc run "<command>"       Run a command on the best phone
   pc apps search <word>    Find an app, then install it with: pc apps deploy <app>
   pc logs --all --follow   Live logs from every app
@@ -7406,8 +7404,9 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     # top (multi-device btop terminal control)
     p_top = sub.add_parser(
         "top",
-        help="btop-style live view: per-core CPU, memory, swap, disk, network, temperature, battery, processes",
-        description="Keys: arrows select a phone (top entry = whole cluster), Tab switches processes/services/jobs, ? shows all keys, q quits.",
+        aliases=["btop"],
+        help="btop for all phones: per-core CPU, memory, swap, disk, network, temperature, battery, processes",
+        description="btop for the whole cluster. Keys: Tab focuses one phone, arrows select and sort processes, ? shows all keys, q quits.",
     )
     p_top.add_argument(
         "-i",
@@ -7421,6 +7420,11 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
         action="store_true",
         help="Render one snapshot frame and exit (non-interactive)",
     )
+    p_top.add_argument("-l", "--low-color", action="store_true", help="Use 256 colours even when the terminal shows more")
+    p_top.add_argument("-t", "--tty", action="store_true", help="Use 16 colours and plain block characters")
+    p_top.add_argument("--force-utf", action="store_true", help="Draw braille graphs even when the locale is not UTF-8")
+    p_top.add_argument("-p", "--preset", type=int, choices=(0, 1, 2), default=0, help="Start with box layout 0 (all), 1 (cpu, proc) or 2 (cpu, mem, net)")
+    p_top.add_argument("-f", "--filter", default="", metavar="TEXT", help="Start with this process filter")
     p_top.add_argument("--classic", action="store_true", help="Use the previous single-list view instead of the btop layout")
     p_top.set_defaults(func=_cmd_top)
 

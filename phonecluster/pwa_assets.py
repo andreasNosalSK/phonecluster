@@ -9,7 +9,7 @@ Security & offline invariants:
   `/pwa/icon.svg`, `/pwa/mobile.css`) — never CSRF tokens or live cluster telemetry.
 - `PWA_REGISTER_JS` is guarded by `window.isSecureContext && 'serviceWorker' in navigator`
   so plain-HTTP LAN loads emit zero console errors, and uses zero `innerHTML`.
-- `MOBILE_PWA_CSS` works across Midnight Dark (`dark`), Daylight Light (`light`), and
+- `MOBILE_PWA_CSS` works across Night (`dark`), Daylight (`light`), and
   High-Contrast (`contrast`) themes using `var(--bg)`, `var(--panel)`, `var(--text)`,
   `var(--border)`, and `var(--accent)`.
 """
@@ -39,7 +39,7 @@ PWA_PNG_ICONS: dict[str, tuple[int, str]] = {
     "/pwa/icon-maskable-512.png": (512, "maskable"),
     "/pwa/apple-touch-icon.png": (180, "square"),
 }
-PWA_THEME_COLOR = "#0f1012"
+PWA_THEME_COLOR = "#101920"
 
 PWA_STATIC_CACHE_PATHS: tuple[str, ...] = (
     PWA_MANIFEST_PATH,
@@ -118,17 +118,17 @@ def build_web_manifest(
     return (json.dumps(manifest, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
 
 
-# The icon: three phones linked into one cluster on the dashboard's coral badge.
+# The icon: three phones with lit screens, linked into one cluster.
 # Coordinates are on a 128 x 128 grid; the PNG renderer below draws the same shapes.
-_ICON_BG_TOP = (0xE2, 0x57, 0x4C)
-_ICON_BG_BOTTOM = (0xB5, 0x36, 0x2C)
-_ICON_LINK = (0xFF, 0xD8, 0xD2)
-_ICON_PHONE = (0xFF, 0xFF, 0xFF)
-_ICON_SCREEN = (0x1A, 0x1B, 0x1E)
+_ICON_BG_TOP = (0x2C, 0x3F, 0x4C)
+_ICON_BG_BOTTOM = (0x14, 0x20, 0x29)
+_ICON_LINK = (0x86, 0xC3, 0xE6)
+_ICON_PHONE = (0xE7, 0xEE, 0xF2)
+_ICON_SCREEN = (0xB9, 0xC9, 0x5F)
 # (x, y, w, h) of each phone body; screens are inset.
 _ICON_PHONES = ((16, 26, 28, 46), (84, 26, 28, 46), (50, 62, 28, 46))
 _ICON_LINKS = (((30, 49), (98, 49)), ((30, 49), (64, 85)), ((98, 49), (64, 85)))
-_ICON_DOTS = (((30, 49), (0x50, 0xE0, 0x8F)), ((98, 49), (0xF2, 0xC1, 0x4E)), ((64, 85), (0x50, 0xE0, 0x8F)))
+_ICON_DOTS = (((30, 49), (0x1B, 0x25, 0x0D)), ((98, 49), (0x1B, 0x25, 0x0D)), ((64, 85), (0x1B, 0x25, 0x0D)))
 
 
 def _hex(rgb: tuple[int, int, int]) -> str:
@@ -229,13 +229,13 @@ def render_icon_png(size: int, shape: str = "rounded") -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b"")
 
 
-MOBILE_PWA_CSS: str = """/* PhoneCluster offline-first responsive mobile PWA styles */
+MOBILE_PWA_CSS: str = """/* PhoneCluster: what the installed app and small screens need on top of the page's own styles */
 :root,
 [data-theme="dark"],
 [data-theme="light"],
 [data-theme="contrast"] {
-  --panel: var(--surface, #111824);
-  --text: var(--fg, #eaf1fb);
+  --panel: var(--surface, #18242d);
+  --text: var(--fg, #e7eef2);
 }
 
 .pwa-card {
@@ -250,44 +250,19 @@ MOBILE_PWA_CSS: str = """/* PhoneCluster offline-first responsive mobile PWA sty
   border-left: 3px solid var(--accent);
 }
 
+/* No browser bar: keep clear of the notch. The bottom edge belongs to the tab bar, which pads itself. */
 @media (display-mode: standalone) {
   body {
     background: var(--bg);
-    color: var(--text);
     padding-top: env(safe-area-inset-top, 0px);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 }
 
 @media (max-width: 720px) {
   body {
-    background: var(--bg);
-    color: var(--text);
     overflow-x: hidden;
   }
 
-  .wrap {
-    padding: 10px;
-  }
-
-  header.topbar {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-  }
-
-  nav.tabs {
-    display: flex;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    gap: 6px;
-    padding-bottom: 4px;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  nav.tabs button[role="tab"],
   button,
   input:not([type="checkbox"]):not([type="radio"]),
   select {
@@ -300,42 +275,17 @@ MOBILE_PWA_CSS: str = """/* PhoneCluster offline-first responsive mobile PWA sty
     gap: 12px;
   }
 
-  .card,
-  .pwa-card {
-    background: var(--panel);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 12px;
-    min-width: 0;
-  }
-
-  .card h2,
-  .card h3,
-  .pwa-card h2,
-  .pwa-card h3 {
-    color: var(--text);
-    font-size: 1rem;
-  }
-
-  .card a,
-  .pwa-card a {
-    color: var(--accent);
-  }
-
+  /* Wide tables scroll inside themselves, never the page. */
   table {
     display: block;
     width: 100%;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
-    border-color: var(--border);
   }
 
   th,
   td {
     white-space: nowrap;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--border);
   }
 
   #shortcuts-modal table {
@@ -357,7 +307,7 @@ SERVICE_WORKER_JS: bytes = """/* PhoneCluster offline-safe Service Worker (stati
  */
 'use strict';
 
-const CACHE_NAME = 'phonecluster-pwa-static-v3';
+const CACHE_NAME = 'phonecluster-pwa-static-v4';
 const OFFLINE_PAGE = '/pwa/offline.html';
 const STATIC_ASSETS = [
   '/pwa/offline.html',
@@ -468,27 +418,31 @@ OFFLINE_HTML: bytes = """<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta http-equiv="refresh" content="20" />
-<meta name="theme-color" content="#0f1012" />
+<meta name="theme-color" content="#101920" />
 <title>PhoneCluster: can't reach the Master</title>
 <style>
-  :root { color-scheme: dark light; --bg: #0f1012; --panel: #18191c; --text: #ececef; --muted: #a3a3ad; --accent-fill: #c53d34; }
-  @media (prefers-color-scheme: light) { :root { --bg: #f6f6f7; --panel: #ffffff; --text: #17181b; --muted: #5c5d66; } }
+  :root { color-scheme: dark light; --bg: #101920; --panel: #18242d; --text: #e7eef2; --muted: #9bafbb; --accent-fill: #c2d264; --accent-fg: #161d0a;
+          --shell: #2c3f4c; --edge: #46606f; --off: #3a4638; }
+  @media (prefers-color-scheme: light) { :root { --bg: #dfe6ea; --panel: #f7fafb; --text: #14212a; --muted: #4d616d; --accent-fill: #1f4257; --accent-fg: #ffffff;
+          --shell: #2f4a5b; --edge: #58788b; --off: #97a29a; } }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text);
          font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
          padding: env(safe-area-inset-top, 0) 16px env(safe-area-inset-bottom, 0); box-sizing: border-box; }
-  main { max-width: 420px; background: var(--panel); border-radius: 16px; padding: 24px; }
-  img { width: 56px; height: 56px; }
-  h1 { font-size: 1.25rem; margin: 12px 0 8px; }
+  main { max-width: 420px; background: var(--panel); border-radius: 22px; padding: 26px; }
+  /* a phone with its backlight off */
+  .off { width: 52px; height: 88px; box-sizing: border-box; border-radius: 11px; background: var(--off); border: solid var(--shell); border-width: 10px 5px 12px;
+         outline: 1px solid var(--edge); display: grid; place-items: center; font: 700 11px ui-monospace, monospace; color: var(--edge); }
+  h1 { font-size: 1.3rem; margin: 16px 0 8px; }
   p, li { color: var(--muted); }
   ul { padding-left: 1.2em; }
   code { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--text); }
-  a.btn { display: inline-block; margin-top: 8px; background: var(--accent-fill); color: #fff; text-decoration: none;
-          padding: 10px 18px; border-radius: 10px; font-weight: 600; }
+  a.btn { display: inline-block; margin-top: 8px; background: var(--accent-fill); color: var(--accent-fg); text-decoration: none;
+          padding: 11px 20px; border-radius: 12px; font-weight: 700; }
 </style>
 </head>
 <body>
 <main>
-  <img src="/pwa/icon.svg" alt="" />
+  <div class="off" aria-hidden="true">OFF</div>
   <h1>Can't reach the Master</h1>
   <p>Your cluster may be fine. This device just can't get to the Master right now.</p>
   <ul>

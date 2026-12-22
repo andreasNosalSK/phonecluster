@@ -60,7 +60,7 @@ class TestHomeScreenInstall(unittest.TestCase):
         self.assertEqual(data["display"], "standalone")
         self.assertEqual(data["start_url"], "/")
         self.assertEqual(data["id"], "/")
-        self.assertEqual(data["theme_color"], "#0f1012")
+        self.assertEqual(data["theme_color"], "#101920")
         icons = {(i["src"], i["sizes"], i["purpose"]) for i in data["icons"]}
         self.assertIn(("/pwa/icon-192.png", "192x192", "any"), icons)
         self.assertIn(("/pwa/icon-512.png", "512x512", "any"), icons)
@@ -102,7 +102,7 @@ class TestHomeScreenInstall(unittest.TestCase):
         sw = SERVICE_WORKER_JS.decode("utf-8")
         for path in PWA_PNG_ICONS:
             self.assertIn("'" + path + "'", sw)
-        self.assertIn("phonecluster-pwa-static-v3", sw)
+        self.assertIn("phonecluster-pwa-static-v4", sw)
         self.assertNotIn("'/'", sw.split("STATIC_ASSETS = [", 1)[1].split("];", 1)[0])  # the page itself is never cached
 
 

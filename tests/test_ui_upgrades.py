@@ -508,8 +508,9 @@ class TestAppBrowserSetupAndPwaUpgrades(unittest.TestCase):
         self.assertIn('input:not([type="checkbox"]):not([type="radio"])', pwa_assets.MOBILE_PWA_CSS)
         self.assertIn("#shortcuts-modal table", pwa_assets.MOBILE_PWA_CSS)
         offline = pwa_assets.OFFLINE_HTML.decode("utf-8")
-        self.assertIn("#c53d34", offline)
-        self.assertGreaterEqual(_contrast_ratio("#c53d34", "#ffffff"), 4.5)
+        for fill, text in (("#c2d264", "#161d0a"), ("#1f4257", "#ffffff")):  # the button, dark and light
+            self.assertIn(f"--accent-fill: {fill}; --accent-fg: {text};", offline)
+            self.assertGreaterEqual(_contrast_ratio(fill, text), 4.5)
 
 
 class TestDashboardHtmlSecurityAndUxContracts(unittest.TestCase):

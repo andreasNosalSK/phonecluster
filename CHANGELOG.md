@@ -6,6 +6,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
+- **`pc btop`, a match for the real btop** (`pc top` still works and opens the same view):
+  - **Look:** btop's layout and exact default colours, braille graphs with colour gradients, titles and keys in the box borders, a graph for each kind of memory, disk activity, processes that fade with distance, and a CPU history per process.
+  - **For a cluster:** the CPU graph shows the total above the line and the busiest phone below it. Every core of every phone is listed, or one line per phone when they do not all fit.
+  - **Keys and mouse:** Enter shows a process's details, `d` hides the disks, `/` filters, Home / End jump, and labels, processes and the wheel work with the mouse.
+  - **Every terminal:** 24-bit, 256 or 16 colours or none, block graphs on the Linux console and plain ASCII without a UTF-8 locale (`--low-color`, `--tty`, `--force-utf`, `--preset`, `--filter`).
+  - **Behaviour:** only changed cells are sent, slow actions such as running a command no longer freeze the screen, log messages no longer print across it, and the terminal is put back after quitting, Ctrl+C, Ctrl+Z or being stopped.
+- **A new look for the web dashboard,** built around the old phones that run it:
+  - **Overview:** a large phone-style screen shows CPU, memory, network and the hottest phone, with a pixel font, signal bars and battery. Each phone is drawn as a small handset whose screen shows its real state (ready, hot, offline).
+  - **Everywhere:** one consistent set of colours, spacing and buttons for the app catalog, phone page, dialogs, terminal, logs and settings, plus the sign-in page, the offline page and the app icon. The themes are Night, Daylight and High Contrast.
+  - **No flicker:** a refresh changes only what is different, so scroll position, focus, typed text and opened details stay. Each tab remembers where you had scrolled to.
+  - **Feedback:** buttons show at once that they are working, and the charts give exact values on hover or touch.
+  - **Phones:** pages fit from 320 px wide without sideways scrolling, and animations respect the reduced-motion setting.
 - **8 more templates and 2 apps**, each app with a container check:
   - **Templates:**
     - `sso-gate-stack`: LLDAP + Pocket ID + Tinyauth.
