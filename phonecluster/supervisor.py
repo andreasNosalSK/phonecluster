@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -32,8 +33,9 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .allowfrom import merge_allow_from, validate_allow_from
 from .config import (
@@ -1035,6 +1037,22 @@ def _start_rank(svc: ManagedService) -> tuple[bool, str]:
     return (manifest.get("category") != "databases" and svc.name not in {"mosquitto"}, svc.name)
 
 
+RUN_LABEL = "org.phonecluster.run"
+FIRST_RUN_SEC = 60.0  # `docker run` starts a container this soon after creating it, even on a slow phone
+
+
+def _engine_time(raw: str) -> float | None:
+    """Seconds since 1970 of a quoted engine timestamp such as "2026-12-23T16:46:28.123456789+01:00"."""
+    match = re.fullmatch(r'"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)"', raw.strip())
+    if match is None:
+        return None
+    zone = "+00:00" if match.group(3) == "Z" else match.group(3)
+    try:
+        return datetime.fromisoformat(match.group(1) + zone).timestamp() + float(match.group(2) or 0)
+    except (ValueError, OverflowError):
+        return None
+
+
 IMAGE_PULL_TIMEOUT_SEC = 3600.0  # a large image on a slow line
 IMAGE_WAIT_SEC = 270.0  # the Master waits 320 s for a deploy, and the app still has to start after this
 
@@ -1065,6 +1083,8 @@ class ServiceSupervisor:
         self.logs_dir = self.state_dir / "logs"
         self.services_file = self.state_dir / "services.json"
         self.thermal_file = self.state_dir / "thermal.json"
+        # One empty file per app whose data a backup replaced while its container ran.
+        self.restored_dir = self.state_dir / "restored-apps"
         self.docker_data_root = (
             docker_data_root.resolve()
             if docker_data_root is not None
@@ -1354,6 +1374,10 @@ class ServiceSupervisor:
                 s.name for s in sorted(self._services.values(), key=_start_rank)
                 if s.autostart and not s.bootstrap_pending and s.desired_state == "running" and s.status != "running"
             ]
+        try:
+            to_start = self._keep_running_containers(to_start)
+        except Exception as exc:
+            LOG.warning("Could not check for running containers: %s", exc)
         for name in to_start:
             try:
                 self._start_service_internal(name)
@@ -1370,11 +1394,16 @@ class ServiceSupervisor:
         self._monitor_stop.set()
         self._refresh_wake.set()
         with self._lock:
-            names = [s.name for s in self._services.values() if s.adapter != "tier3_docker"]
+            local = [(not _start_rank(s)[0], s.name) for s in self._services.values() if s.adapter != "tier3_docker"]
             guarded = list(self._guards.keys())
             rt = self._refresh_thread
-        for name in names:
-            self._stop_local_supervisor_thread(name)
+        for databases in (False, True):  # databases last, once nothing writes to them any more
+            stopping = [threading.Thread(target=self._stop_local_supervisor_thread, args=(name,), daemon=True)
+                        for is_db, name in local if is_db is databases]
+            for t in stopping:
+                t.start()
+            for t in stopping:
+                t.join()
         for name in guarded:
             self._stop_port_guards(name)
         if rt is not None and rt.is_alive() and rt is not threading.current_thread():
@@ -2090,21 +2119,8 @@ class ServiceSupervisor:
                 cnames = [ln.strip() for ln in (ps_res.stdout or "").splitlines() if ln.strip()]
             except (OSError, subprocess.SubprocessError):
                 cnames = []
-            for cname in cnames[:64]:
+            for cname, inspected in self._inspect_each(eng, cnames[:64]):
                 try:
-                    ins = self._cmd_runner(
-                        eng.argv(["inspect", cname]),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=8.0,
-                    )
-                    if ins.returncode != 0:
-                        continue
-                    arr = json.loads(ins.stdout or "[]")
-                    if not isinstance(arr, list) or not arr:
-                        continue
-                    inspected = arr[0] or {}
                     hc = inspected.get("HostConfig") or {}
                     cfg_obj = inspected.get("Config") or {}
                     labels = cfg_obj.get("Labels") if isinstance(cfg_obj.get("Labels"), dict) else {}
@@ -2204,6 +2220,32 @@ class ServiceSupervisor:
             "external_containers": [f["name"] for f in external],
             "containers": findings,
         }
+
+    def _inspect_each(self, eng: Any, cnames: list[str]) -> Iterator[tuple[str, dict[str, Any]]]:
+        """`(name, details)` per container, from one engine call. What that call did not tell is asked one by one."""
+
+        def ask(names: list[str]) -> list[Any]:
+            try:
+                res = self._cmd_runner(eng.argv(["inspect", *names]), stdin=subprocess.DEVNULL, capture_output=True,
+                                       text=True, timeout=8.0)
+                rows = json.loads(res.stdout or "[]")
+            except subprocess.TimeoutExpired:
+                hangs.append(True)
+                return []
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return []
+            return rows if isinstance(rows, list) and (res.returncode == 0 or len(names) > 1) else []
+
+        hangs: list[bool] = []  # an engine that hangs once would hang for every other container too
+        found: dict[str, dict[str, Any]] = {}
+        if len(cnames) > 1:
+            for row in ask(cnames):
+                if isinstance(row, dict) and row.get("Name"):
+                    found[str(row["Name"]).lstrip("/")] = row
+        for cname in cnames:
+            row = found.get(cname) or (None if hangs else next(iter(ask([cname])), None))
+            if isinstance(row, dict) and row:
+                yield cname, row
 
     # ------------------------------------------------------------------
     # Internal Adapter Implementations
@@ -2499,8 +2541,6 @@ class ServiceSupervisor:
             ports = list(svc.ports)
             relay_from = list(svc.ingress_relay_from)
             pdir = svc.persistent_dir
-            max_cpus = svc.max_cpus
-            ram_mb = svc.ram_mb_reserved
 
         def _fail(err: str) -> tuple[bool, str]:
             with self._lock:
@@ -2534,11 +2574,7 @@ class ServiceSupervisor:
                     else app_root_dir
                 )
                 _stage_script_atomically(stage_base, raw_script_name, script_content, allowed_root=self.docker_data_root)
-            mount_args: list[str] = []
-            for m in adapter_cfg["mounts"]:
-                host_dir = resolve_snap_safe_data_dir(pdir, m["subpath"], base_root=self.docker_data_root, create=True)
-                ro_suffix = ":ro" if m.get("read_only") else ""
-                mount_args.extend(["-v", f"{host_dir}:{m['container']}{ro_suffix}"])
+            mount_args = self._mount_args(pdir, adapter_cfg, create=True)
         except (OSError, ValueError) as exc:
             with self._lock:
                 svc.status = "failed"
@@ -2578,57 +2614,15 @@ class ServiceSupervisor:
                 proxy.stop()
             return _fail(err)
 
-        cmd: list[str] = [
-            "run",
-            "-d",
-            "--name",
-            cname,
-            "--restart",
-            "unless-stopped",
-            # Without a limit a chatty app fills the SD card or the phone. Named, because the host's own
-            # default (journald on some) refuses these options.
-            "--log-driver",
-            "json-file",
-            "--log-opt",
-            "max-size=10m",
-            "--log-opt",
-            "max-file=3",
-            "--label",
-            "phonecluster.managed=true",
-        ]
-        if svc.bootstrap_pending:
-            cmd.extend(["--label", f"org.phonecluster.deployment={svc.manifest['_deployment_id']}"])
-        if adapter_cfg.get("no_new_privileges", True):
-            cmd.extend(["--security-opt", "no-new-privileges:true"])
-        for cap in adapter_cfg.get("cap_drop") or []:
-            cmd.extend(["--cap-drop", str(cap)])
-        for cap in adapter_cfg.get("cap_add") or []:
-            cmd.extend(["--cap-add", str(cap)])
-        if adapter_cfg.get("read_only"):
-            cmd.append("--read-only")
-        for tf_spec in adapter_cfg.get("tmpfs") or []:
-            cmd.extend(["--tmpfs", str(tf_spec)])
-        if adapter_cfg.get("pids_limit"):
-            cmd.extend(["--pids-limit", str(int(adapter_cfg["pids_limit"]))])
-        if max_cpus is not None and max_cpus > 0:
-            cmd.extend(["--cpus", f"{host_cpu_cap(max_cpus):g}"])
-        if ram_mb > 0:
-            cmd.extend(["--memory", f"{ram_mb}m"])
-        if adapter_cfg["network_mode"] == "host":
-            cmd.extend(["--network", "host"])
-        else:
-            for idx, p in enumerate(ports):
-                internal = int(p["internal"])
-                expose = int(p["expose"]) if p.get("expose") else internal
-                proto = p["proto"]
-                if idx in loopback_by_idx:
-                    cmd.extend(["-p", f"127.0.0.1:{loopback_by_idx[idx]}:{internal}/{proto}"])
-                else:
-                    cmd.extend(["-p", f"{expose}:{internal}/{proto}"])
+        runtime_secret_env = dict(getattr(svc, "_runtime_secret_env", None) or {})
+        options = self._container_options(svc, adapter_cfg, ports, loopback_by_idx)
+        tail = self._container_tail(adapter_cfg)
+        cmd: list[str] = ["run", "-d", "--name", cname, *options]
+        if not guards and not runtime_secret_env and not svc.bootstrap_pending:
+            cmd.extend(["--label", f"{RUN_LABEL}={self._run_fingerprint(svc, options, mount_args, merged_env, tail)}"])
         # Env values (generated passwords among them) go through a private, short-lived --env-file so
         # they never appear in the host's process list. Transient `secret://` values go via bare `-e KEY`
         # + subprocess `env=` (zero `=VALUE` in argv and zero `/run` files that Snap AppArmor blocks).
-        runtime_secret_env = dict(getattr(svc, "_runtime_secret_env", None) or {})
         base_merged_env = {k: v for k, v in merged_env.items() if k not in runtime_secret_env}
         file_env = {k: str(v) for k, v in base_merged_env.items() if "\n" not in str(v) and "\r" not in str(v)}
         env_file: Path | None = None
@@ -2650,12 +2644,7 @@ class ServiceSupervisor:
             sec_flags, docker_subproc_env = build_tier3_docker_secret_flags(runtime_secret_env, base_env=dict(os.environ))
             cmd.extend(sec_flags)
         cmd.extend(mount_args)
-        if adapter_cfg.get("run_as_worker_user") and hasattr(os, "getuid"):
-            cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
-        if adapter_cfg.get("entrypoint"):
-            cmd.extend(["--entrypoint", adapter_cfg["entrypoint"]])
-        cmd.append(adapter_cfg["image"])
-        cmd.extend(adapter_cfg["command"])
+        cmd.extend(tail)
 
         try:
             run_kwargs: dict[str, Any] = {
@@ -2690,9 +2679,141 @@ class ServiceSupervisor:
             svc.started_at = time.time()
             svc.last_error = ""
             self._save_services_locked()
+        with contextlib.suppress(OSError):
+            os.unlink(self.restored_dir / name)
         for _info, proxy in stale_guards:
             proxy.stop()
         return True, ""
+
+    @staticmethod
+    def _container_options(svc: ManagedService, adapter_cfg: dict[str, Any], ports: list[dict[str, Any]],
+                           loopback_by_idx: dict[int, int]) -> list[str]:
+        """The `docker run` options that follow from the app's settings (without name, env and mounts)."""
+        cmd: list[str] = [
+            "--restart",
+            "unless-stopped",
+            # Without a limit a chatty app fills the SD card or the phone. Named, because the host's own
+            # default (journald on some) refuses these options.
+            "--log-driver",
+            "json-file",
+            "--log-opt",
+            "max-size=10m",
+            "--log-opt",
+            "max-file=3",
+            "--label",
+            "phonecluster.managed=true",
+        ]
+        if svc.bootstrap_pending:
+            cmd.extend(["--label", f"org.phonecluster.deployment={svc.manifest['_deployment_id']}"])
+        if adapter_cfg.get("no_new_privileges", True):
+            cmd.extend(["--security-opt", "no-new-privileges:true"])
+        for cap in adapter_cfg.get("cap_drop") or []:
+            cmd.extend(["--cap-drop", str(cap)])
+        for cap in adapter_cfg.get("cap_add") or []:
+            cmd.extend(["--cap-add", str(cap)])
+        if adapter_cfg.get("read_only"):
+            cmd.append("--read-only")
+        for tf_spec in adapter_cfg.get("tmpfs") or []:
+            cmd.extend(["--tmpfs", str(tf_spec)])
+        if adapter_cfg.get("pids_limit"):
+            cmd.extend(["--pids-limit", str(int(adapter_cfg["pids_limit"]))])
+        if svc.max_cpus is not None and svc.max_cpus > 0:
+            cmd.extend(["--cpus", f"{host_cpu_cap(svc.max_cpus):g}"])
+        if svc.ram_mb_reserved > 0:
+            cmd.extend(["--memory", f"{svc.ram_mb_reserved}m"])
+        if adapter_cfg["network_mode"] == "host":
+            cmd.extend(["--network", "host"])
+            return cmd
+        for idx, p in enumerate(ports):
+            internal = int(p["internal"])
+            expose = int(p["expose"]) if p.get("expose") else internal
+            public = f"127.0.0.1:{loopback_by_idx[idx]}" if idx in loopback_by_idx else str(expose)
+            cmd.extend(["-p", f"{public}:{internal}/{p['proto']}"])
+        return cmd
+
+    @staticmethod
+    def _container_tail(adapter_cfg: dict[str, Any]) -> list[str]:
+        cmd: list[str] = []
+        if adapter_cfg.get("run_as_worker_user") and hasattr(os, "getuid"):
+            cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        if adapter_cfg.get("entrypoint"):
+            cmd.extend(["--entrypoint", adapter_cfg["entrypoint"]])
+        return [*cmd, adapter_cfg["image"], *adapter_cfg["command"]]
+
+    @staticmethod
+    def _run_fingerprint(svc: ManagedService, options: list[str], mount_args: list[str],
+                         env: dict[str, str], tail: list[str]) -> str:
+        """Everything a container was started with, so a restarted worker can tell whether it still fits."""
+        parts = [str(svc.manifest.get("_deployment_id") or ""), options, mount_args, env, tail]
+        return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _keep_running_containers(self, names: list[str]) -> list[str]:
+        """Take over containers that ran on while the worker restarted; returns the apps that still need a start.
+
+        Only a container in its first run, started with exactly the settings the app has now, is kept.
+        One that the engine started again (after a power cut, or because the app crashed) is replaced as
+        before, so databases still come up first. Apps with allow_from need a new guard and private port,
+        and apps with secret:// values need those from the Master: both start anew too. So does an app whose
+        files were restored from a backup, because it still has the old ones open.
+        """
+        wanted: dict[str, str] = {}
+        with self._lock:
+            for name in names:
+                svc = self._services.get(name)
+                if (svc is None or svc.adapter != "tier3_docker" or svc.secret_refs or svc._runtime_secret_env
+                        or ports_need_guard(svc.ports) or not svc.manifest.get("_deployment_id")
+                        or os.path.lexists(self.restored_dir / name)):
+                    continue
+                try:
+                    cfg = validate_docker_adapter(svc.manifest["adapters"]["tier3_docker"])
+                    mounts = self._mount_args(svc.persistent_dir, cfg, create=False)
+                except (KeyError, TypeError, OSError, ValueError):
+                    continue
+                wanted[name] = self._run_fingerprint(svc, self._container_options(svc, cfg, svc.ports, {}), mounts,
+                                                     {**cfg["env"], **svc.env}, self._container_tail(cfg))
+        eng = self._container_engine() if wanted else None
+        if eng is None:
+            return names
+        fmt = ('{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}|{{json .Created}}|{{json .State.StartedAt}}|'
+               '{{index .Config.Labels "' + RUN_LABEL + '"}}')
+        try:
+            res = self._cmd_runner(
+                eng.argv(["inspect", "--type", "container", "--format", fmt, *(f"pc-app-{n}" for n in wanted)]),
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return names
+        kept: set[str] = set()
+        for line in (res.stdout or "").splitlines():
+            parts = line.strip().lstrip("/").split("|")
+            name = parts[0][len("pc-app-"):]
+            if len(parts) != 7 or parts[0] != f"pc-app-{name}" or name not in wanted:
+                continue
+            _cname, status, restarts, cid, created, started, label = parts
+            created_at, started_at = _engine_time(created), _engine_time(started)
+            if (status != "running" or restarts != "0" or label != wanted[name] or created_at is None
+                    or started_at is None or not 0 <= started_at - created_at <= FIRST_RUN_SEC):
+                continue
+            with self._lock:
+                svc = self._services[name]
+                svc.status = "running"
+                svc.pid_or_id = cid[:12]
+                svc.started_at = started_at
+                svc.last_error = ""
+            kept.add(name)
+        if kept:
+            LOG.info("Kept %d running app(s): %s", len(kept), ", ".join(sorted(kept)))
+        return [n for n in names if n not in kept]
+
+    def _mount_args(self, persistent_dir: str, adapter_cfg: dict[str, Any], *, create: bool) -> list[str]:
+        """The `-v` options. With `create=False` a data folder that is gone raises ValueError."""
+        args: list[str] = []
+        for m in adapter_cfg["mounts"]:
+            host_dir = resolve_snap_safe_data_dir(persistent_dir, m["subpath"], base_root=self.docker_data_root, create=create)
+            if not create and not host_dir.is_dir():
+                raise ValueError(f"{host_dir} is missing")
+            args.extend(["-v", f"{host_dir}:{m['container']}{':ro' if m.get('read_only') else ''}"])
+        return args
 
     _ENV_FILE_MAX_AGE_SEC = 600.0
 
@@ -3452,6 +3573,7 @@ class ServiceSupervisor:
                 except (ValueError, UnicodeDecodeError):
                     pass
 
+        noted: set[str] = set()
         for key, raw in sorted(app_files.items()):
             parts = key.split("/")
             if len(parts) < 4 or parts[0] != "appdata":
@@ -3460,6 +3582,10 @@ class ServiceSupervisor:
                 sname = validate_app_name(parts[1])
             except ValueError:
                 continue
+            if sname not in noted:
+                noted.add(sname)
+                self.restored_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (self.restored_dir / sname).touch(mode=0o600)
             bucket = parts[2]
             rel_sub = "/".join(parts[3:])
             if not rel_sub or ".." in parts[3:] or any(p in {"", "."} for p in parts[3:]):

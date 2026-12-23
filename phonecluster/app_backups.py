@@ -57,6 +57,7 @@ from typing import Any, Callable
 from .config import exclusive_file_lock, validate_app_name
 from .state_vault import (
     _atomic_write_bytes,
+    content_fingerprint,
     decrypt_vault_bytes,
     encrypt_vault_bytes,
     ensure_secure_dir,
@@ -286,13 +287,6 @@ def verify_due(entry: dict[str, Any], pol: AppBackupPolicy, now: float) -> bool:
     return (now - float(entry.get("last_verify_at") or 0)) >= pol.verify_interval_sec
 
 
-def content_fingerprint(manifest_files: dict[str, str], app: str) -> str:
-    """Hash of the app's own files only (other apps' and node-wide files change independently)."""
-    prefix = f"appdata/{app}/"
-    mine = {k: v for k, v in sorted(manifest_files.items()) if k.startswith(prefix)}
-    return hashlib.sha256(json.dumps(mine, sort_keys=True).encode("utf-8")).hexdigest()
-
-
 def _require_complete(manifest: dict[str, Any], app: str, warnings: Any = None) -> None:
     """Only positive evidence from the collector can qualify a single-app backup."""
     issues = manifest.get("warnings") or warnings
@@ -331,6 +325,24 @@ def _archive_intact(arc: dict[str, Any]) -> bool:
                 and sha256_file(path) == arc.get("sha256"))
     except OSError:
         return False
+
+
+def _reusable_archive(entry: dict[str, Any], *, installation_id: Any, node_id: str, encrypted: bool) -> dict[str, Any] | None:
+    """The newest archive, if it still stands for this app as long as the app's files are the same."""
+    newest = (list(entry.get("archives") or []) or [None])[-1]
+    if (newest is not None and _usable_id(entry, newest.get("snapshot_id"))
+            and newest.get("installation_id") == installation_id and newest.get("node_id") == node_id
+            and bool(newest.get("encrypted")) == encrypted):
+        return newest
+    return None
+
+
+def _check_deployment(meta_json: bytes, rec: dict[str, Any], app: str, node_id: str) -> None:
+    if rec.get("deployment_id"):
+        meta = json.loads(meta_json)
+        service = meta.get("manifest") if isinstance(meta, dict) else None
+        if not isinstance(service, dict) or service.get("_deployment_id") != rec["deployment_id"]:
+            raise ValueError(f"The deployment of '{app}' on {node_id} differs from the Master record")
 
 
 def same_installation(arc: dict[str, Any], record: dict[str, Any]) -> bool:
@@ -609,13 +621,25 @@ class AppBackupManager:
             # or two quick manual runs. Use the same unique ID in the manifest and on disk.
             snap_id = generate_snapshot_id("scheduled" if reason == "scheduled" else "manual", app)
             snap_id += "-" + secrets.token_hex(8)
-            code, resp = self._call(node, "/backup/snapshot", {
+            request = {
                 "snapshot_id": snap_id, "from_ref": "app-backup", "to_ref": app,
                 "backup_app_data": True, "max_app_backup_mb": int(au.max_app_backup_mb),
                 "min_free_disk_mb": int(au.min_free_disk_mb), "keep_backups": int(au.keep_backups),
                 "store_local": False, "return_archive_b64": True, "tier": int(node.tier or 0),
                 "app_filter": app,
-            }, 180.0)
+            }
+            key = vault._load_encryption_key_bytes()
+            prev = store.load(strict=True)["apps"].get(app, {})
+            newest = _reusable_archive(prev, installation_id=installation_id, node_id=node_id, encrypted=key is not None)
+            known = str((newest or {}).get("fingerprint") or "")
+            # The phone still reads and hashes every file, but need not pack and send what is already here.
+            code, resp = self._call(node, "/backup/snapshot",
+                                    {**request, "known_fingerprint": known} if known else request, 180.0)
+            unchanged = False
+            if code == 200 and resp.get("ok") and resp.get("unchanged") is True:
+                unchanged = bool(known) and self._confirms_archive(resp, newest or {}, app, rec, node_id, snap_id)
+                if not unchanged:  # any doubt, or our copy is damaged: get everything
+                    code, resp = self._call(node, "/backup/snapshot", request, 180.0)
             if code != 200 or not resp.get("ok"):
                 raise RuntimeError(f"{node_id} could not create the backup: {resp.get('error') or f'HTTP {code}'}")
             manifest = resp.get("manifest") if isinstance(resp.get("manifest"), dict) else {}
@@ -623,36 +647,29 @@ class AppBackupManager:
             if f"appdata/{app}/meta.json" not in files:
                 raise RuntimeError(f"{node_id} returned no data for '{app}'. Is it still registered there? Check `pc apps ps`")
             _require_complete(manifest, app, resp.get("warnings"))
-            raw = base64.b64decode(str(resp.get("archive_b64") or ""), validate=True)
-            raw_sha = sha256_bytes(raw)
-            sent_sha = str(resp.get("archive_sha256") or "")
-            if sent_sha and raw_sha != sent_sha.lower():
-                raise RuntimeError("The archive was damaged in transit (checksum mismatch). It was not saved")
-            # Check the embedded report and file hashes before deduplication or retention.
-            embedded, entries = _read_complete_archive(raw, app)
-            if embedded != manifest:
-                raise ValueError("The worker's reported manifest differs from the archived manifest")
+            raw, raw_sha, meta_json = b"", "", b""
+            if not unchanged:
+                raw = base64.b64decode(str(resp.get("archive_b64") or ""), validate=True)
+                raw_sha = sha256_bytes(raw)
+                sent_sha = str(resp.get("archive_sha256") or "")
+                if sent_sha and raw_sha != sent_sha.lower():
+                    raise RuntimeError("The archive was damaged in transit (checksum mismatch). It was not saved")
+                # Check the embedded report and file hashes before deduplication or retention.
+                embedded, entries = _read_complete_archive(raw, app)
+                if embedded != manifest:
+                    raise ValueError("The worker's reported manifest differs from the archived manifest")
+                meta_json = entries[f"appdata/{app}/meta.json"]
+                del entries
             if manifest.get("node_id") != node_id or manifest.get("snapshot_id") != snap_id:
                 raise ValueError("The archive does not match the requested worker and snapshot")
-            if rec.get("deployment_id"):
-                meta = json.loads(entries[f"appdata/{app}/meta.json"])
-                service = meta.get("manifest") if isinstance(meta, dict) else None
-                if not isinstance(service, dict) or service.get("_deployment_id") != rec["deployment_id"]:
-                    raise ValueError(f"The deployment of '{app}' on {node_id} differs from the Master record")
-            del entries
+            if not unchanged:  # an unchanged reply passed the same check already
+                _check_deployment(meta_json, rec, app, node_id)
             warnings = [str(w) for w in resp.get("warnings") or []]
             fingerprint = content_fingerprint(files, app)
             data_files = sum(1 for k in files if k.startswith(f"appdata/{app}/") and k.split("/", 2)[2].startswith(_DATA_BUCKETS))
 
-            prev = store.load(strict=True)["apps"].get(app, {})
-            prev_archives = list(prev.get("archives") or [])
-            newest = prev_archives[-1] if prev_archives else None
-            key = vault._load_encryption_key_bytes()
-            reusable = (newest is not None and _usable_id(prev, newest.get("snapshot_id"))
-                        and newest.get("installation_id") == installation_id
-                        and newest.get("fingerprint") == fingerprint
-                        and newest.get("node_id") == node_id and bool(newest.get("encrypted")) == (key is not None))
-            if reusable and not _archive_intact(newest):
+            reusable = newest is not None and newest.get("fingerprint") == fingerprint
+            if reusable and not unchanged and not _archive_intact(newest):
                 damaged = newest.get("snapshot_id")
                 reusable = False
             if reusable:
@@ -729,6 +746,23 @@ class AppBackupManager:
                         f"Retry with `pc backup run {app}`.", severity=sev, node_id=node_id)
         result.pop("archive", None)
         return result
+
+    @staticmethod
+    def _confirms_archive(resp: dict[str, Any], newest: dict[str, Any], app: str, rec: dict[str, Any],
+                          node_id: str, snap_id: str) -> bool:
+        """Whether a reply without an archive proves that `newest` holds exactly what the phone has now."""
+        try:
+            manifest = resp["manifest"]
+            files = manifest["files"]
+            _require_complete(manifest, app, resp.get("warnings"))
+            meta = base64.b64decode(str(resp["app_meta_b64"]), validate=True)
+            if sha256_bytes(meta) != files[f"appdata/{app}/meta.json"]:
+                return False
+            _check_deployment(meta, rec, app, node_id)
+            return (manifest.get("node_id") == node_id and manifest.get("snapshot_id") == snap_id
+                    and content_fingerprint(files, app) == newest.get("fingerprint") and _archive_intact(newest))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
 
     @staticmethod
     def _prune(archives: list[dict[str, Any]], retention: int, keep_snapshot: Any) -> list[dict[str, Any]]:
