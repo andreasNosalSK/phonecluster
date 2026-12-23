@@ -1880,7 +1880,9 @@ def build_signed_update_manifest(
     if not _NONCE_RE.fullmatch(nc):
         raise ValueError(f"Invalid nonce: {nc!r}")
 
-    code_files = collect_code_only_files(root)
+    # Workers never read the app catalog (the Master sends each profile with its deployment, and `pc sync` leaves
+    # it out too). Its hundreds of files alone would exceed the limit that workers in the field enforce.
+    code_files = {rel: path for rel, path in collect_code_only_files(root).items() if not rel.startswith("apps/")}
     if len(code_files) > MAX_UPDATE_MANIFEST_FILES:
         raise ValueError(f"Too many code files ({len(code_files)} > {MAX_UPDATE_MANIFEST_FILES})")
 

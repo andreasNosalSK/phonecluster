@@ -435,6 +435,14 @@ class ArchiveIntegrityAndWorkerSwapTests(unittest.TestCase):
             self.assertIn("snap-20261202-010000-v0.1.0-v0.2.0-master.tar.gz", remaining)
             self.assertLessEqual(len(remaining), 3)
 
+    def test_this_repository_fits_in_one_worker_update(self) -> None:
+        """The limits are those of workers already installed, so growing past them would end their updates."""
+        manifest = build_signed_update_manifest(
+            Path(__file__).resolve().parent.parent, version="v9.9.9", commit_sha="a" * 40, node_token="t" * 32)
+        self.assertLessEqual(len(manifest["files"]), 512 * 3 // 4)
+        self.assertLess(len(json.dumps(manifest)), 24 * 1024 * 1024 // 2)
+        self.assertIn("phonecluster/worker.py", manifest["files"])
+
     def test_hmac_update_manifest_atomic_swap_and_replay_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -461,6 +469,7 @@ class ArchiveIntegrityAndWorkerSwapTests(unittest.TestCase):
             )
             self.assertNotIn("apps/custom/master_only.json", manifest["files"])
             self.assertIn("phonecluster/_release_marker.py", manifest["files"])
+            self.assertFalse([rel for rel in manifest["files"] if rel.startswith("apps/")])
 
             rcache = ReplayCache(ttl_sec=600.0)
             res = verify_and_apply_update_manifest(
