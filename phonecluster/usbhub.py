@@ -32,6 +32,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -40,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    CONFIG_SETTLE_SEC,
     AdbNodeConfig,
     ClusterConfig,
     NodeConfig,
@@ -629,12 +631,25 @@ def revoke_adb_device_reverses(
         return False, str(exc)[:120]
 
 
+class SettledRoutes:
+    """What `apply_adb_usb_hub` last found in place for one plan. Use a new one for every new plan.
+
+    ADB is still asked every round. Only a listing that reads exactly like the one in which every rule
+    was found in place is not taken apart again.
+    """
+
+    def __init__(self) -> None:
+        self.reverses: dict[str, list[dict[str, Any]]] | None = None  # the plan's reverse rules by phone
+        self.listings: dict[tuple[str, str | None], str] = {}
+
+
 def apply_adb_usb_hub(
     plan: dict[str, Any],
     *,
     adb_bin: str | None = None,
     timeout_sec: float = 5.0,
     ask_server: bool = False,
+    settled: SettledRoutes | None = None,
 ) -> dict[str, Any]:
     """Create missing ADB routes and preserve existing routes with other destinations."""
     cmd = adb_bin or shutil.which("adb")
@@ -653,14 +668,17 @@ def apply_adb_usb_hub(
             raise OSError(detail[:120])
         return result.stdout
 
-    def list_active(direction: str, device: str | None = None) -> dict[str, tuple[str, str]]:
+    def read_listing(direction: str, device: str | None = None) -> str:
         scope = ["-s", device] if device is not None else []
-        active: dict[str, tuple[str, str]] = {}
         listing = None
         if ask_server:
             service = "host:list-forward" if direction == "forward" else "reverse:list-forward"
             listing = ask_adb_server(service, serial=device, timeout_sec=timeout_sec)
-        for raw_line in (run_adb(*scope, direction, "--list") if listing is None else listing).splitlines():
+        return run_adb(*scope, direction, "--list") if listing is None else listing
+
+    def parse_listing(listing: str, device: str | None = None) -> dict[str, tuple[str, str]]:
+        active: dict[str, tuple[str, str]] = {}
+        for raw_line in listing.splitlines():
             line = raw_line.strip()
             if not line or line.startswith("*"):
                 continue
@@ -681,14 +699,22 @@ def apply_adb_usb_hub(
         nonlocal applied, unchanged, failed
         if not rules:
             return
+        seen = settled.listings if settled is not None else {}
+        known = seen.pop((direction, device), None)
         try:
-            active = list_active(direction, device=device)
+            listing = read_listing(direction, device)
+            if listing == known:
+                seen[(direction, device)] = listing
+                unchanged += len(rules)
+                return
+            active = parse_listing(listing, device)
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             failed += len(rules)
             label = f" for {device}" if device is not None else ""
             errors.append(f"Cannot inspect adb {direction} rules{label}: {exc}")
             return
 
+        in_place = 0
         source_field, dest_field = ("local_port", "remote_port") if direction == "forward" else ("remote_port", "local_port")
         for rule in rules:
             serial = validate_usb_serial(rule["serial"])
@@ -696,7 +722,7 @@ def apply_adb_usb_hub(
             destination = f"tcp:{int(rule[dest_field])}"
             existing = active.get(source)
             if existing == (serial, destination):
-                unchanged += 1
+                in_place += 1
                 continue
             if existing is not None:
                 failed += 1
@@ -710,12 +736,19 @@ def apply_adb_usb_hub(
             else:
                 applied += 1
                 active[source] = (serial, destination)
+        unchanged += in_place
+        if in_place == len(rules):
+            seen[(direction, device)] = listing
 
     reconcile("forward", plan.get("forward_rules") or [])
-    reverses: dict[str, list[dict[str, Any]]] = {}
-    for rule in plan.get("reverse_rules") or []:
-        serial = validate_usb_serial(rule["serial"])
-        reverses.setdefault(serial, []).append(rule)
+    reverses = settled.reverses if settled is not None else None
+    if reverses is None:
+        reverses = {}
+        for rule in plan.get("reverse_rules") or []:
+            serial = validate_usb_serial(rule["serial"])
+            reverses.setdefault(serial, []).append(rule)
+        if settled is not None:
+            settled.reverses = reverses
     for serial, rules in reverses.items():
         reconcile("reverse", rules, device=serial)
 
@@ -730,7 +763,7 @@ def apply_adb_usb_hub(
     revoked_fwds = plan.get("revoked_forwards") or []
     if revoked_fwds:
         try:
-            active_fwds = list_active("forward")
+            active_fwds = parse_listing(read_listing("forward"))
             for rf in revoked_fwds:
                 src_spec = f"tcp:{int(rf['local_port'])}"
                 if active_fwds.get(src_spec) is not None and active_fwds[src_spec][0] == str(rf["serial"]):
@@ -754,7 +787,7 @@ def apply_adb_usb_hub(
                 continue
         for ser, ports in by_ser.items():
             try:
-                active_revs = list_active("reverse", device=ser)
+                active_revs = parse_listing(read_listing("reverse", ser), ser)
             except (subprocess.SubprocessError, OSError, ValueError):
                 continue
             for p in ports:
@@ -1125,12 +1158,35 @@ class UsbHubWatchdog(threading.Thread):
         self._last_result: dict[str, Any] = {}
         self._last_sync_ts: float = 0.0
         self._active_gateway_port: int | None = None
+        self._loaded_config: tuple[tuple[int, ...], ClusterConfig] | None = None
+        # What the last plan was made from, that plan, and what it found in place.
+        self._planned: tuple[tuple[Any, ...], dict[str, Any], SettledRoutes] | None = None
+
+    def _saved_config(self) -> ClusterConfig:
+        """The saved config. A file that has not changed is not read and checked again every few seconds."""
+        assert self.config_path is not None
+        meta: tuple[int, ...] | None = None
+        settled = False
+        try:
+            st = os.lstat(self.config_path)
+            if stat.S_ISREG(st.st_mode):
+                meta = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                settled = time.time() - max(st.st_mtime, st.st_ctime) >= CONFIG_SETTLE_SEC
+        except OSError:
+            pass
+        if meta is not None and self._loaded_config is not None and self._loaded_config[0] == meta:
+            return self._loaded_config[1]
+        self._loaded_config = None
+        cfg = load_config(self.config_path)
+        if meta is not None and settled:
+            self._loaded_config = (meta, cfg)
+        return cfg
 
     def sync_once(self) -> dict[str, Any]:
         with self._sync_lock:
             devs = list_adb_devices(adb_bin=self.adb_bin, ask_server=self._ask_server)
             ready_serials = tuple(sorted(d["serial"] for d in devs if d.get("state") == "device"))
-            cfg = load_config(self.config_path) if self.config_path is not None else self._discovered
+            cfg = self._saved_config() if self.config_path is not None else self._discovered
             eff_gw_rev = self.enable_gateway_reverse
             eff_gw_port = int(self.gateway_port or 0)
             if self.config_path is not None:
@@ -1143,19 +1199,27 @@ class UsbHubWatchdog(threading.Thread):
                         cfg_port = 0
                 if cfg_port > 0:
                     eff_gw_port = cfg_port
-            plan = plan_adb_usb_hub(
-                devs,
-                worker_base_port=self.worker_base_port,
-                ssh_base_port=self.ssh_base_port,
-                remote_worker_port=self.remote_worker_port,
-                remote_ssh_port=self.remote_ssh_port,
-                gateway_port=eff_gw_port,
-                enable_gateway_reverse=eff_gw_rev,
-                enable_peer_mesh=self.enable_peer_mesh,
-                existing_nodes=cfg.nodes,
-                registered_only=self.config_path is not None,
-                quarantined_nodes=cfg.gateway.quarantined_nodes,
-            )
+            # The same phones and settings give the same plan. Without a config file every plan adds to `cfg`.
+            basis = (devs, cfg, eff_gw_rev, eff_gw_port)
+            known = self._planned if self.config_path is not None else None
+            if known is not None and known[0][1] is cfg and known[0][0] == devs and known[0][2:] == basis[2:]:
+                _basis, plan, routes = known
+            else:
+                plan = plan_adb_usb_hub(
+                    devs,
+                    worker_base_port=self.worker_base_port,
+                    ssh_base_port=self.ssh_base_port,
+                    remote_worker_port=self.remote_worker_port,
+                    remote_ssh_port=self.remote_ssh_port,
+                    gateway_port=eff_gw_port,
+                    enable_gateway_reverse=eff_gw_rev,
+                    enable_peer_mesh=self.enable_peer_mesh,
+                    existing_nodes=cfg.nodes,
+                    registered_only=self.config_path is not None,
+                    quarantined_nodes=cfg.gateway.quarantined_nodes,
+                )
+                routes = SettledRoutes()
+                self._planned = (basis, plan, routes)
             # If gateway was previously reversed on an old port and is now disabled or moved, prune the old reverse
             prev_gw_port = self._active_gateway_port
             new_gw_port = eff_gw_port if (eff_gw_rev and 1 <= eff_gw_port <= 65535) else None
@@ -1163,8 +1227,10 @@ class UsbHubWatchdog(threading.Thread):
                 rev_list = list(plan.get("revoked_reverses") or [])
                 for n_item in plan.get("nodes") or []:
                     rev_list.append({"serial": n_item["serial"], "node_id": n_item["node_id"], "remote_port": prev_gw_port})
-                plan["revoked_reverses"] = rev_list
-            res = apply_adb_usb_hub(plan, adb_bin=self.adb_bin, ask_server=self._ask_server) if plan["nodes"] else {
+                plan = {**plan, "revoked_reverses": rev_list}  # this round only
+            res = apply_adb_usb_hub(
+                plan, adb_bin=self.adb_bin, ask_server=self._ask_server, settled=routes
+            ) if plan["nodes"] else {
                 "ok": True, "applied": 0, "unchanged": 0, "failed": 0, "errors": [],
             }
             self._active_gateway_port = new_gw_port
