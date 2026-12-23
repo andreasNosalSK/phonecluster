@@ -411,6 +411,28 @@ class TestUsbIsolationFirewall(unittest.TestCase):
         self.assertIn("tcp dport { 2377, 7946 } accept", nft2)
         self.assertIn("udp dport { 4789, 7946 } accept", nft2)
 
+    def test_remove_is_repeatable_and_reports_what_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = {"persist_path": Path(td) / "rules.nft", "isolation_service_path": Path(td) / "iso.service"}
+
+            def nft(message: str):
+                def run(argv, **_kwargs):
+                    return subprocess.CompletedProcess(argv, 1, "", message if argv[0] == "nft" else "")
+                return run
+
+            res = remove_usb_isolation(dry_run=False, cmd_runner=nft("Error: No such file or directory"), **paths)
+            self.assertEqual((res["removed"], res["backends"], res["files_removed"]), (True, [], []))
+            res = remove_usb_isolation(dry_run=False, cmd_runner=nft("Operation not permitted (you must be root)"), **paths)
+            self.assertFalse(res["removed"])
+            self.assertIn("must be root", res["error"])
+            paths["persist_path"].mkdir()  # cannot be deleted like a file
+            res = remove_usb_isolation(dry_run=False, cmd_runner=nft("No such file or directory"), **paths)
+            self.assertFalse(res["removed"])
+            self.assertIn("rules.nft", res["error"])
+            preview = remove_usb_isolation(dry_run=True, **paths)["command"]
+            self.assertIn("iso.service", preview)
+            self.assertIn("rules.nft", preview)
+
     def test_apply_remove_and_status_for_nft_and_iptables_fallback(self) -> None:
         cfg = _make_usb_cluster_config(gateway_enabled=True)
         spec = generate_usb_isolation_rules(cfg, allow_ntp=True)
@@ -441,9 +463,15 @@ class TestUsbIsolationFirewall(unittest.TestCase):
             self.assertTrue(st["ntp_allowed"])
             self.assertTrue(st["established_ok"])
 
-            rem = remove_usb_isolation(dry_run=False, cmd_runner=fake_nft)
+            unit = Path(td) / "phonecluster-usb-isolation.service"
+            unit.write_text("[Unit]\n", encoding="utf-8")
+            seen.clear()
+            rem = remove_usb_isolation(dry_run=False, persist_path=persist, isolation_service_path=unit, cmd_runner=fake_nft)
             self.assertTrue(rem["removed"])
             self.assertIn(["nft", "delete", "table", "inet", "phonecluster_usb"], seen)
+            # Nothing may load the rules again after a reboot or when a phone is plugged in
+            self.assertEqual(seen[:2], [["systemctl", "disable", unit.name], ["systemctl", "daemon-reload"]])
+            self.assertFalse(persist.exists() or unit.exists())
 
         # iptables + ip6tables fallback when nft is absent
         ipt_seen: list[list[str]] = []

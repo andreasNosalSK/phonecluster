@@ -327,6 +327,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 
 ### Fixed
 - **Commands that need `sudo` ask for it themselves:** type `pc dashboard install-service --apply` and `pc` asks for the password. The guides used to say `sudo pc …`, which fails with "command not found" on Debian and Raspberry Pi OS, because `sudo` does not look in your home folder. This covers the dashboard service, remote access, USB radio sharing and the USB hub rules.
+- **`pc usb-hub isolate --remove` is permanent:** the saved rules and their startup service stayed behind, so the rules came back after a reboot or when a phone was plugged in. Run it once more to clean up an earlier removal. It now also says so when something could not be removed.
 - **USB radio sharing and WireGuard start again** when they were set up with a full path to `pc`. Their services could not find the program.
 - **Apps on the Master itself kept their ports after a reboot:** the Master no longer opens its own relay on a port that an app on the same computer already uses. Before, whichever started first won, and the relay could end up calling itself.
 - **The Tuya and dust sensor bridges now send MQTT messages from their containers.** They needed a program that their image does not have, so nothing was ever sent.

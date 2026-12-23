@@ -1336,9 +1336,14 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
             res = remove_usb_isolation(dry_run=not do_rm)
             if args.json:
                 print(json.dumps(res, indent=2))
+            elif not do_rm:
+                print(res.get("command", ""))
+            elif res.get("removed"):
+                was_on = res.get("backends") or res.get("files_removed")
+                print("USB isolation is off, also after a reboot." if was_on else "USB isolation was not on.")
             else:
-                print("Removed dedicated table inet phonecluster_usb." if do_rm else res.get("command", ""))
-            return 0
+                print(f"Error: USB isolation is not fully removed: {res.get('error')}", file=sys.stderr)
+            return 0 if (not do_rm or res.get("removed")) else 1
         try:
             spec = generate_usb_isolation_rules(
                 cfg,

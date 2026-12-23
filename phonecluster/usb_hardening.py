@@ -1491,17 +1491,54 @@ def apply_usb_isolation(
 def remove_usb_isolation(
     *,
     dry_run: bool = True,
+    persist_path: Path | None = None,
+    isolation_service_path: Path | None = None,
     cmd_runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
-    """Remove ONLY `table inet phonecluster_usb` (and fallback chains), never touching host/Docker tables."""
+    """Remove ONLY `table inet phonecluster_usb` (and fallback chains), never touching host/Docker tables.
+
+    The saved rules and their boot service go first: the service, a phone being plugged in and the hub
+    router all load the saved file again.
+    """
+    saved = DEFAULT_USB_ISOLATION_PERSIST_PATH if persist_path is None else Path(persist_path)
+    unit = DEFAULT_USB_ISOLATION_SERVICE_PATH if isolation_service_path is None else Path(isolation_service_path)
     if dry_run:
-        return {"removed": False, "dry_run": True, "command": f"nft delete table inet {DEFAULT_NFT_TABLE}"}
+        return {"removed": False, "dry_run": True, "command": "\n".join((
+            f"systemctl disable {unit.name}", f"rm -f {unit} {saved}", f"nft delete table inet {DEFAULT_NFT_TABLE}"))}
     runner = cmd_runner or subprocess.run
     removed_backends: list[str] = []
+    removed_files: list[str] = []
+    errors: list[str] = []
+    has_systemctl = cmd_runner is not None or bool(shutil.which("systemctl"))
+
+    def systemctl(*argv: str) -> None:
+        if not has_systemctl:
+            return
+        try:
+            done = runner(["systemctl", *argv], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
+            if done.returncode != 0:
+                LOG.warning("systemctl %s: %s", " ".join(argv), (done.stderr or done.stdout or "").strip()[:200])
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.warning("systemctl %s: %s", " ".join(argv), exc)
+
+    had_unit = os.path.lexists(unit)
+    if had_unit:
+        systemctl("disable", unit.name)
+    for path in (unit, saved):
+        try:
+            path.unlink()
+            removed_files.append(str(path))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            errors.append(f"could not delete {path}: {exc.strerror or exc}")
+    if had_unit:
+        systemctl("daemon-reload")
     if cmd_runner is not None or shutil.which("nft"):
         res = runner(
             ["nft", "delete", "table", "inet", DEFAULT_NFT_TABLE],
             shell=False,
+            env={**os.environ, "LC_ALL": "C"},  # the error text is read below
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -1509,6 +1546,8 @@ def remove_usb_isolation(
         )
         if res.returncode == 0:
             removed_backends.append("nftables")
+        elif "no such file" not in (res.stderr or "").lower():  # nft's words for "there is no such table"
+            errors.append(f"nft: {(res.stderr or res.stdout or f'rc={res.returncode}').strip()[:240]}")
     for tbl_bin, hook, chain in (
         ("iptables", "INPUT", "PHONECLUSTER_USB_IN"),
         ("iptables", "FORWARD", "PHONECLUSTER_USB_FWD"),
@@ -1522,7 +1561,7 @@ def remove_usb_isolation(
         r = runner([tbl_bin, "-X", chain], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0)
         if r.returncode == 0 and tbl_bin not in removed_backends:
             removed_backends.append(tbl_bin)
-    return {"removed": True, "backends": removed_backends}
+    return {"removed": not errors, "backends": removed_backends, "files_removed": removed_files, "error": "; ".join(errors)}
 
 
 def _is_permission_error_text(text: str) -> bool:

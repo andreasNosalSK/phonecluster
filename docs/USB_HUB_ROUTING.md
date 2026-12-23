@@ -213,7 +213,7 @@ pc usb-hub isolate --apply --allow-ntp
 #   --allow-discovery  Master UDP/8766
 #   --allow-swarm      Allow lateral pcusb* <-> pcusb* Docker Swarm ports (2377/7946/4789)
 pc usb-hub isolate --status
-pc usb-hub isolate --remove
+pc usb-hub isolate --remove     # also deletes the saved rules, so they stay off after a reboot
 ```
 - Lives in its own dedicated **`table inet phonecluster_usb`** — never flushes host, `ufw`, or Docker tables, and never touches `eth0`, `wlan0`, `docker0`, or VPN interfaces.
 - Drops **all IPv6** traffic on `pcusb*` (`meta nfproto ipv6 ... drop`).
