@@ -91,22 +91,47 @@ def validate_subnet_prefix(prefix: str) -> str:
     return clean
 
 
+def ask_adb_server(service: str, serial: str | None = None, timeout_sec: float = 5.0) -> str | None:
+    """What a read-only `adb` command prints, straight from the running adb server.
+
+    Starting `adb` for each question is most of what an idle Master with USB phones does. None means the
+    server could not be asked this way (not running, elsewhere, phone gone): run `adb` instead.
+    """
+    if any(os.environ.get(k) for k in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT", "ANDROID_ADB_SERVER_ADDRESS")):
+        return None
+    try:
+        with socket.create_connection(("127.0.0.1", 5037), timeout=timeout_sec) as conn, conn.makefile("rb") as reply:
+            for request in ([f"host:transport:{serial}"] if serial else []) + [service]:
+                raw = request.encode("ascii")
+                conn.sendall(b"%04x" % len(raw) + raw)
+                if reply.read(4) != b"OKAY":
+                    return None
+            size = int(reply.read(4), 16)
+            body = reply.read(size)
+            return body.decode("utf-8", errors="replace") if len(body) == size else None
+    except (OSError, ValueError):
+        return None
+
+
 def list_adb_devices(
     adb_bin: str | None = None,
     timeout_sec: float = 5.0,
+    ask_server: bool = False,
 ) -> list[dict[str, str]]:
     """Return connected ADB devices parsed from `adb devices -l`."""
     cmd = adb_bin or shutil.which("adb")
     if not cmd:
         return []
-    try:
-        out = subprocess.check_output(
-            [cmd, "devices", "-l"],
-            stderr=subprocess.DEVNULL,
-            timeout=timeout_sec,
-        ).decode("utf-8", errors="replace")
-    except (subprocess.SubprocessError, OSError):
-        return []
+    out = ask_adb_server("host:devices-l", timeout_sec=timeout_sec) if ask_server else None
+    if out is None:
+        try:
+            out = subprocess.check_output(
+                [cmd, "devices", "-l"],
+                stderr=subprocess.DEVNULL,
+                timeout=timeout_sec,
+            ).decode("utf-8", errors="replace")
+        except (subprocess.SubprocessError, OSError):
+            return []
 
     devices: list[dict[str, str]] = []
     for raw_line in out.splitlines():
@@ -609,6 +634,7 @@ def apply_adb_usb_hub(
     *,
     adb_bin: str | None = None,
     timeout_sec: float = 5.0,
+    ask_server: bool = False,
 ) -> dict[str, Any]:
     """Create missing ADB routes and preserve existing routes with other destinations."""
     cmd = adb_bin or shutil.which("adb")
@@ -630,7 +656,11 @@ def apply_adb_usb_hub(
     def list_active(direction: str, device: str | None = None) -> dict[str, tuple[str, str]]:
         scope = ["-s", device] if device is not None else []
         active: dict[str, tuple[str, str]] = {}
-        for raw_line in run_adb(*scope, direction, "--list").splitlines():
+        listing = None
+        if ask_server:
+            service = "host:list-forward" if direction == "forward" else "reverse:list-forward"
+            listing = ask_adb_server(service, serial=device, timeout_sec=timeout_sec)
+        for raw_line in (run_adb(*scope, direction, "--list") if listing is None else listing).splitlines():
             line = raw_line.strip()
             if not line or line.startswith("*"):
                 continue
@@ -1086,6 +1116,7 @@ class UsbHubWatchdog(threading.Thread):
         self.config_path = config_path
         self.gateway_port_getter = gateway_port_getter
         self._discovered = ClusterConfig("ADB watchdog", "", [])
+        self._ask_server = False  # only the background loop asks often enough for this to matter
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
@@ -1097,7 +1128,7 @@ class UsbHubWatchdog(threading.Thread):
 
     def sync_once(self) -> dict[str, Any]:
         with self._sync_lock:
-            devs = list_adb_devices(adb_bin=self.adb_bin)
+            devs = list_adb_devices(adb_bin=self.adb_bin, ask_server=self._ask_server)
             ready_serials = tuple(sorted(d["serial"] for d in devs if d.get("state") == "device"))
             cfg = load_config(self.config_path) if self.config_path is not None else self._discovered
             eff_gw_rev = self.enable_gateway_reverse
@@ -1133,7 +1164,7 @@ class UsbHubWatchdog(threading.Thread):
                 for n_item in plan.get("nodes") or []:
                     rev_list.append({"serial": n_item["serial"], "node_id": n_item["node_id"], "remote_port": prev_gw_port})
                 plan["revoked_reverses"] = rev_list
-            res = apply_adb_usb_hub(plan, adb_bin=self.adb_bin) if plan["nodes"] else {
+            res = apply_adb_usb_hub(plan, adb_bin=self.adb_bin, ask_server=self._ask_server) if plan["nodes"] else {
                 "ok": True, "applied": 0, "unchanged": 0, "failed": 0, "errors": [],
             }
             self._active_gateway_port = new_gw_port
@@ -1165,6 +1196,7 @@ class UsbHubWatchdog(threading.Thread):
         self._stop_event.set()
 
     def run(self) -> None:
+        self._ask_server = self.adb_bin is None
         while not self._stop_event.is_set():
             try:
                 self.sync_once()
