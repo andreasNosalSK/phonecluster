@@ -695,6 +695,8 @@ class TestDashboardWorkerTLS(unittest.TestCase):
         for name, kwargs in (
             ("poll_health", {"side_effect": lambda tags=None: [
                 NodeSnapshot(node=n, online=False, error="offline") for n in self.ctrl.config.nodes]}),
+            ("get_node_jobs", {"side_effect": lambda n: {
+                "node_id": n.id, "online": False, "error": "offline", "active": [], "recent": []}}),
             ("push_config_to_all", {"return_value": {"total": 0, "ok_count": 0, "persisted_count": 0, "results": []}}),
         ):
             patcher = mock.patch.object(self.ctrl, name, **kwargs)

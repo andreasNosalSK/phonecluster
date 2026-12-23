@@ -22,6 +22,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from phonecluster.adb_rndis_hook import AdbRndisRecoveryHook
 from phonecluster.charge_loop import (
@@ -388,7 +389,9 @@ class TestChargeLoop(unittest.TestCase):
 
         # Allowed LAN targets
         self.assertEqual(validate_smart_plug_url("http://192.168.1.50/", resolve_dns=False), "http://192.168.1.50")
-        self.assertEqual(validate_smart_plug_url("https://ha.local:8123", resolve_dns=False), "https://ha.local:8123")
+        # The webhook guard looks the name up even so; a real lookup of a .local name can take 5 s to fail.
+        with mock.patch("socket.getaddrinfo", side_effect=OSError("name not known")):
+            self.assertEqual(validate_smart_plug_url("https://ha.local:8123", resolve_dns=False), "https://ha.local:8123")
 
         # Shelly Gen1
         r_g1 = build_smart_plug_request({"type": "shelly_gen1", "url": "http://192.168.1.51", "channel": 0}, False, resolve_dns=False)
