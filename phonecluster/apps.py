@@ -10,8 +10,6 @@ deployment over `MasterController.transport` + automatic `IngressManager` port e
 from __future__ import annotations
 
 import concurrent.futures
-import http.client
-import importlib.metadata
 import json
 import logging
 import math
@@ -36,7 +34,6 @@ from .appsecrets import (
     generate_app_secret_key,
     resolve_secret_refs,
 )
-from .auth import read_json_object_bounded, safe_json_dumps
 from .categories import CATEGORY_IDS, normalize_category
 from .config import (
     IngressRouteConfig,
@@ -47,7 +44,6 @@ from .config import (
     normalize_host,
     validate_app_name,
 )
-from .routing import resolve_node_tier_and_pool
 from .service_refs import resolve_service_refs, service_refs
 from .supervisor import (
     allow_from_unsupported_reason,
@@ -57,14 +53,12 @@ from .supervisor import (
     validate_ports_spec,
     validate_relative_subpath,
 )
-from .workertls import build_worker_opener, is_same_host_endpoint, worker_request
 
 LOG = logging.getLogger("phonecluster.apps")
 
 MAX_PROFILE_BYTES = 64 * 1024  # 64 KiB cap for custom profile JSON imports
 _MAX_WORKER_SVC_RESP_BYTES = 1024 * 1024  # 1 MiB cap (accommodates JSON-escaped ANSI log tails)
 _MOVE_READY_TIMEOUT = 20.0
-_DIRECT_OPENER = build_worker_opener()  # Pinned TLS to workers (deploy env carries app passwords)
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _GATEWAY_RESERVED_ENV_KEYS = frozenset(
@@ -86,11 +80,22 @@ _TIER_TO_ADAPTER = {
 }
 
 
+def __getattr__(name: str) -> Any:
+    """Build the worker HTTP client on first use: browsing the catalog needs neither TLS nor http.client."""
+    if name == "_DIRECT_OPENER":  # Pinned TLS to workers (deploy env carries app passwords)
+        from .workertls import build_worker_opener
+
+        return globals().setdefault(name, build_worker_opener())
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def default_apps_dir() -> Path:
     """Locate the built-in `apps/` catalog in a repo checkout or installed wheel."""
     repo_apps = Path(__file__).resolve().parent.parent / "apps"
     if repo_apps.is_dir():
         return repo_apps
+    import importlib.metadata
+
     try:
         files = importlib.metadata.files("phonecluster") or ()
         for entry in files:
@@ -169,7 +174,11 @@ def validate_profile(raw: Any) -> dict[str, Any]:
     encoded_len = len(json.dumps(raw).encode("utf-8"))
     if encoded_len > MAX_PROFILE_BYTES:
         raise ValueError(f"Profile exceeds maximum allowed size ({MAX_PROFILE_BYTES // 1024} KB)")
+    return _validate_profile_fields(raw)
 
+
+def _validate_profile_fields(raw: dict[str, Any]) -> dict[str, Any]:
+    """`validate_profile` for a dict whose encoded size is already known to be within the limit."""
     name = validate_app_name(str(raw.get("name") or ""))
     ptype = str(raw.get("type") or "app").strip().lower()
     if ptype not in {"app", "stack"}:
@@ -540,7 +549,17 @@ def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _load_profile_file(path: Path, sig: tuple[int, int, int, int] | None) -> dict[str, Any]:
+def _parse_profile(data: bytes) -> dict[str, Any]:
+    """Validate the contents of a profile file."""
+    raw = json.loads(data.decode("utf-8"))
+    # Encoding a parsed file again makes it at most 6 times longer (a DEL byte becomes "\u007f"), so
+    # only a large file needs `validate_profile`'s exact size check.
+    if isinstance(raw, dict) and len(data) * 6 <= MAX_PROFILE_BYTES:
+        return _validate_profile_fields(raw)
+    return validate_profile(raw)
+
+
+def _load_profile_file(path: Path | str, sig: tuple[int, int, int, int] | None) -> dict[str, Any]:
     """Return the validated profile at `path` (shared cached object: copy before handing it out).
 
     Raises OSError/ValueError like the uncached read. Failures are cached too, so a broken custom
@@ -555,7 +574,8 @@ def _load_profile_file(path: Path, sig: tuple[int, int, int, int] | None) -> dic
                 raise ValueError(hit[2])
             return hit[1]
     try:
-        clean = validate_profile(json.loads(path.read_text(encoding="utf-8")))
+        with open(path, "rb", buffering=0) as fh:
+            clean = _parse_profile(fh.read())
     except ValueError as exc:
         if sig is not None:
             with _PROFILE_CACHE_LOCK:
@@ -584,7 +604,10 @@ class AppCatalog:
         *,
         category: str | None = None,
         search: str | None = None,
+        read_only: bool = False,
     ) -> list[dict[str, Any]]:
+        """Every valid profile, sorted by name. With `read_only` the values inside are shared with the
+        cache instead of copied: only for callers that never change what they get back."""
         profiles: dict[str, tuple[dict[str, Any], str]] = {}
         for folder, source in ((self.apps_dir, "builtin"), (self.custom_dir, "custom")):
             if not folder.is_dir():
@@ -596,21 +619,22 @@ class AppCatalog:
                 LOG.warning("Cannot list app profiles in %s: %s", folder, exc)
                 continue
             for entry in entries:
-                p = Path(entry.path)
                 try:
                     sig = _stat_signature(entry.stat())
                 except OSError:
                     sig = None
+                with _PROFILE_CACHE_LOCK:
+                    hit = _PROFILE_CACHE.get(entry.path)
+                if sig is not None and hit is not None and hit[0] == sig:
+                    if hit[1] is not None:  # a broken profile is reported once per file change, not on every listing
+                        profiles[hit[1]["name"]] = (hit[1], source)
+                    continue
                 try:
-                    with _PROFILE_CACHE_LOCK:
-                        hit = _PROFILE_CACHE.get(entry.path)
-                    fresh = sig is None or hit is None or hit[0] != sig
-                    clean = _load_profile_file(p, sig)
+                    clean = _load_profile_file(entry.path, sig)
                     profiles[clean["name"]] = (clean, source)
                 except (OSError, ValueError) as exc:
-                    if fresh:  # warn once per file change, not on every listing
-                        LOG.warning("Skipping invalid app profile %s: %s", p, exc)
-        items = [{**_copy_profile(profiles[k][0]), "source": profiles[k][1]} for k in sorted(profiles.keys())]
+                    LOG.warning("Skipping invalid app profile %s: %s", entry.path, exc)
+        items = [{**clean, "source": source} for _name, (clean, source) in sorted(profiles.items())]
         cat_f = str(category or "").strip().lower()
         if cat_f and cat_f != "all":
             if cat_f == "custom":
@@ -635,7 +659,7 @@ class AppCatalog:
                 if q in hay:
                     filtered.append(p)
             items = filtered
-        return items
+        return items if read_only else [_copy_profile(p) for p in items]
 
     def listing_token(self) -> tuple[Any, ...]:
         """Cheap change token for `list_profiles()` (names + stat signatures, no parsing)."""
@@ -840,6 +864,8 @@ def select_node_for_app(
     - `preferred_tiers` priority, thermal headroom, free RAM headroom, and low CPU load
     - Ports with `allow_from`: only `tier3_docker` on workers that advertise the `port_allow_from` feature
     """
+    from .routing import resolve_node_tier_and_pool
+
     adapters = profile.get("adapters") or {}
     pref_tiers = list(profile.get("preferred_tiers") or [3, 2, 1])
     min_ram = int(profile.get("min_ram_mb") or 0)
@@ -1182,6 +1208,12 @@ class AppManager:
 
         `max_response_bytes` raises the 1 MiB reply cap for calls that return archives (`/backup/*`).
         """
+        import http.client
+
+        from .auth import read_json_object_bounded, safe_json_dumps
+        from .workertls import worker_request
+
+        opener = globals().get("_DIRECT_OPENER") or __getattr__("_DIRECT_OPENER")
         resp_cap = _MAX_WORKER_SVC_RESP_BYTES if max_response_bytes is None else max(1024, int(max_response_bytes))
         body = safe_json_dumps(payload).encode("utf-8") if payload is not None else b""
         tried: set[tuple[str, int]] = set()
@@ -1208,7 +1240,7 @@ class AppManager:
                 method=method,
             )
             try:
-                with _DIRECT_OPENER.open(req, timeout=per_try_timeout) as resp:
+                with opener.open(req, timeout=per_try_timeout) as resp:
                     data = read_json_object_bounded(resp, resp_cap, deadline_sec=per_try_timeout)
                     self.controller.transport.record_probe(node.id, ctl_plane, True)
                     return int(resp.status), data
@@ -1309,6 +1341,8 @@ class AppManager:
         if cand.is_file():
             return cand.name, cand.read_text(encoding="utf-8")
         # Fallback for installed wheel (`share/phonecluster/scripts/...`)
+        import importlib.metadata
+
         try:
             target_tail = ("share", "phonecluster", *Path(clean_rel).parts)
             for entry in importlib.metadata.files("phonecluster") or ():
@@ -1864,6 +1898,8 @@ class AppManager:
             if loaded_script is not None:
                 deploy_payload["_install_script_name"] = loaded_script[0]
                 deploy_payload["_install_script_content"] = loaded_script[1]
+
+        from .workertls import is_same_host_endpoint
 
         # An app that used to run on a phone may still be relayed by this Master on the port it now needs here.
         released = 0

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import gc
 import io
 import json
 import subprocess
@@ -49,6 +50,37 @@ class TestCliLazyImports(unittest.TestCase):
         self.assertEqual(data["after_parser"], [])
         self.assertEqual(data["after_init"], [])
         self.assertEqual(data["after_tls"], [])
+
+    def test_catalog_commands_skip_the_network_and_master_modules(self) -> None:
+        code = (
+            "import json, sys\n"
+            "import phonecluster.cli as cli\n"
+            "heavy = ['http.client', 'ssl', 'urllib.request', 'importlib.metadata', 'phonecluster.auth', "
+            "'phonecluster.workertls', 'phonecluster.routing', 'phonecluster.master', 'phonecluster.ingress']\n"
+            "rcs = [cli.main(a) for a in (['apps'], ['apps', 'list'], ['apps', 'search', 'mqtt'], "
+            "['apps', 'info', 'mosquitto', '--no-placement'], ['secrets', 'list', '--state-dir', sys.argv[1]])]\n"
+            "print(json.dumps({'rcs': rcs, 'loaded': [m for m in heavy if m in sys.modules]}))\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            res = subprocess.run([sys.executable, "-c", code, td], capture_output=True, text=True, check=True, timeout=60)
+        self.assertEqual(json.loads(res.stdout.splitlines()[-1]), {"rcs": [0] * 5, "loaded": []})
+
+    def test_plain_pc_prints_the_full_help_without_a_terminal(self) -> None:
+        full = io.StringIO()
+        with redirect_stdout(full):
+            cli.build_parser().print_help()
+        out = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO()), redirect_stdout(out):
+            self.assertEqual(cli.main([]), 0)
+        self.assertEqual(out.getvalue(), full.getvalue())
+
+    def test_only_the_program_itself_sets_objects_aside_at_exit(self) -> None:
+        with mock.patch("atexit.register") as register, redirect_stdout(io.StringIO()):
+            cli.main(["help"])
+            register.assert_not_called()
+            with mock.patch.object(sys, "argv", ["pc", "help"]):
+                cli.main()
+            register.assert_called_once_with(gc.freeze)
 
     def test_every_cli_function_referencing_deferred_symbols_declares_needs(self) -> None:
         src = Path(cli.__file__).read_text(encoding="utf-8")

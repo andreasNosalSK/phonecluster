@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import errno
 import functools
+import gc
 import importlib
 import ipaddress
 import json
@@ -3741,7 +3743,7 @@ def _apps_browse(args: argparse.Namespace, action: str) -> int:
     from .app_browser import category_label, category_summary, filter_profiles, render_profile_rows, tag_counts
     from .apps import VALID_APP_CATEGORIES, AppCatalog
 
-    profiles = AppCatalog().list_profiles()
+    profiles = AppCatalog().list_profiles(read_only=True)
     as_json = bool(getattr(args, "json", False))
     width = max(60, min(160, shutil.get_terminal_size((100, 24)).columns))
 
@@ -3828,9 +3830,8 @@ def _apps_browse(args: argparse.Namespace, action: str) -> int:
     return 0
 
 
-@_needs("master")
 def _apps_info(
-    ctrl: MasterController | None,
+    ctrl: Any,  # a MasterController, or None to skip the placement
     name: str,
     *,
     target_node: str | None = None,
@@ -3845,7 +3846,7 @@ def _apps_info(
     try:
         profile = catalog.get_profile(name)
     except KeyError:
-        print(f"Error: {_unknown_profile_message(name, catalog.list_profiles())}", file=sys.stderr)
+        print(f"Error: {_unknown_profile_message(name, catalog.list_profiles(read_only=True))}", file=sys.stderr)
         return 2
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -3943,7 +3944,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
     if action in {"overview", "list", "search", "categories", "tags"}:
         return _apps_browse(args, action)
 
-    _load_modules("allowfrom", "apps", "ingress", "master")
+    _load_modules("apps")
 
     if action == "import":
         from .apps import AppCatalog
@@ -4113,6 +4114,8 @@ def _cmd_apps(args: argparse.Namespace) -> int:
     if action == "info" and getattr(args, "no_placement", False):
         return _apps_info(None, args.name, as_json=bool(getattr(args, "json", False)))
 
+    # Everything below talks to the phones; the catalog commands above start faster without the Master code.
+    _load_modules("allowfrom", "ingress", "master")
     cfg = load_config(cfg_path)
     ctrl = MasterController(cfg)
 
@@ -4197,7 +4200,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         except KeyError as exc:
             msg = str(exc).strip("'\"")
             if "not found in catalog" in msg:
-                msg = _unknown_profile_message(args.name, ctrl.apps.catalog.list_profiles())
+                msg = _unknown_profile_message(args.name, ctrl.apps.catalog.list_profiles(read_only=True))
             print(f"Error: {msg}", file=sys.stderr)
             return 2
         except ValueError as exc:
@@ -6928,7 +6931,6 @@ def _cmd_sensors(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
 def _cmd_secrets(args: argparse.Namespace) -> int:
     import getpass
     from .secrets_store import EncryptedSecretsStore
@@ -6983,6 +6985,7 @@ def _cmd_secrets(args: argparse.Namespace) -> int:
                 print(f"Stored secret://{meta['name']} (version={meta['version']}, sha256={meta['sha256_prefix']}...).")
             return 0
         # action == "rotate"
+        _load_modules("master")
         cfg_path = resolve_config_path(args.config).resolve()
         ctrl = MasterController(load_config(cfg_path)) if cfg_path.is_file() else None
         apps_state = ctrl.apps.load_apps_state(config_path=cfg_path, strict=False) if ctrl is not None else {}
@@ -8807,6 +8810,10 @@ def _run_again_as_root(args: argparse.Namespace, arg_list: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     arg_list = list(sys.argv[1:] if argv is None else argv)
+    if argv is None:
+        # Python searches everything for reference cycles as it exits, ~8% of a short command. The process ends
+        # anyway, so set the objects aside. Only for the program itself, not for code that calls main().
+        atexit.register(gc.freeze)
     if arg_list == ["--version"]:
         # Same output and exit code as argparse's version action, without building all ~200 subcommands.
         print(f"phonecluster {__version__}")
@@ -8814,7 +8821,7 @@ def main(argv: list[str] | None = None) -> int:
     if arg_list in (["-h"], ["--help"]):
         print(QUICK_HELP, end="")  # the grouped overview; `pc help all` prints every command
         raise SystemExit(0)
-    wanted = _subcommand_from_argv(arg_list)
+    wanted = _subcommand_from_argv(arg_list) if arg_list else "menu"  # plain `pc` opens the menu
     parser = build_parser(only_subcommand=wanted)
     try:
         args = parser.parse_args(arg_list)
@@ -8827,7 +8834,7 @@ def main(argv: list[str] | None = None) -> int:
         if sys.stdin.isatty():
             _load_modules("wizard")
             return run_interactive_menu(args.config)
-        parser.print_help()
+        build_parser().print_help()
         return 0
     try:
         # Only for the program itself, never for code (or a test) that calls main() with its own arguments.
