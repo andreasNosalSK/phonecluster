@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import ipaddress
 import json
@@ -13,6 +14,7 @@ import secrets
 import stat
 import tempfile
 import threading
+import time
 import urllib.parse
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -137,6 +139,12 @@ def validate_thermal_policy(
 def normalize_host(host: str) -> str:
     """Normalize a host/IP string (strip whitespace/brackets and canonicalize IPv4/IPv6/IPv4-mapped literals)."""
     h = str(host or "").strip()
+    # The same few addresses come back thousands of times. Longer text is no host name and is not kept.
+    return _normalize_host_text(h) if len(h) <= 255 else _normalize_host_text.__wrapped__(h)
+
+
+@functools.lru_cache(maxsize=1024)
+def _normalize_host_text(h: str) -> str:
     if h.startswith("[") and h.endswith("]"):
         h = h[1:-1].strip()
     if not h:
@@ -1814,6 +1822,11 @@ def _write_config(out: Path, payload: bytes) -> None:
         raise
 
 
+# Two writes inside one tick of the filesystem's clock can leave the same times behind. A file is only
+# taken as unchanged from its metadata once it has been left alone for this long.
+CONFIG_SETTLE_SEC = 2.0
+
+
 class ConfigAutoReloader:
     """Track `(mtime_ns, size, sha256_revision)` of `cluster.json` and hot-reload changes safely."""
 
@@ -1831,6 +1844,24 @@ class ConfigAutoReloader:
         self.prepare = prepare
         self._lock = threading.Lock()
         self._last_sig: tuple[int, int, str] | None = self._read_signature()
+        # Metadata of the file whose content is known to be `_last_sig`, or None to read it again.
+        self._settled_stat: tuple[int, ...] | None = None
+        self._stat_path = os.path.expanduser(str(config_path or ""))
+
+    def _file_stat(self) -> tuple[int, ...] | None:
+        """Identity, size and times of the config file, in one system call. None if it needs a closer look."""
+        try:
+            st = os.lstat(self._stat_path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def _remember_unchanged(self, seen: tuple[int, ...] | None) -> None:
+        """Skip reading the file next time if it still has the metadata `seen` had before the last read."""
+        settled = seen is not None and time.time() - max(seen[3], seen[4]) / 1e9 >= CONFIG_SETTLE_SEC
+        self._settled_stat = seen if settled else None
 
     def _read_signature(self) -> tuple[int, int, str] | None:
         if self.config_path is None:
@@ -1860,15 +1891,22 @@ class ConfigAutoReloader:
             return False
         reloaded_cfg: ClusterConfig | None = None
         with self._lock:
+            # Asked on every dashboard request, so an unchanged file must not be read and hashed each time.
+            seen = self._file_stat()
+            if seen is not None and seen == self._settled_stat:
+                return False
+            self._settled_stat = None
             sig = self._read_signature()
             if sig is None:
                 return False
             if self._last_sig is not None:
                 if sig == self._last_sig:
+                    self._remember_unchanged(seen)
                     return False
                 if sig[2] == self._last_sig[2]:
                     # Only metadata changed (identical SHA-256 content) — update signature without reload
                     self._last_sig = sig
+                    self._remember_unchanged(seen)
                     return False
             try:
                 new_cfg = load_config(self.config_path)
