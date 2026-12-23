@@ -37,7 +37,8 @@ _MAX_IFACES = 8
 
 def _read(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8", errors="ignore")
+        with open(path, "rb", buffering=0) as fh:  # for many tiny files much cheaper than `Path.read_text`
+            return fh.read().decode("utf-8", errors="ignore")
     except OSError:
         return ""
 
@@ -197,6 +198,57 @@ class NetIfaceSampler:
             return [dict(x) for x in self._last]
 
 
+_CPU_SOURCES_TTL_SEC = 300.0
+_cpu_sources_cache: dict[tuple[Path, ...], tuple[float, tuple[str, list[Path], list[Path], list[Path]]]] = {}
+
+
+def _cpu_sources(
+    cpuinfo_path: Path, cpu_dir: Path, thermal_dir: Path, hwmon_dir: Path
+) -> tuple[str, list[Path], list[Path], list[Path]]:
+    """CPU model name and the frequency, thermal zone and hwmon files to read.
+
+    None of this changes while the system runs, short of a driver or a CPU core coming up late, so it
+    is looked up again every few minutes only: a phone can have a hundred thermal zones to tell apart.
+    """
+    key = (cpuinfo_path, cpu_dir, thermal_dir, hwmon_dir)
+    now = time.monotonic()
+    cached = _cpu_sources_cache.get(key)
+    if cached is not None and now - cached[0] < _CPU_SOURCES_TTL_SEC:
+        return cached[1]
+    model = ""
+    for line in _read(cpuinfo_path).splitlines():
+        label, _, val = line.partition(":")
+        label = label.strip().lower()
+        if label in {"model name", "hardware", "processor", "cpu model"} and val.strip() and not val.strip().isdigit():
+            model = val.strip()
+            if label == "model name":
+                break
+    freq_files: list[Path] = []
+    zone_files: list[Path] = []
+    hwmon_files: list[Path] = []
+    try:
+        freq_files = sorted(cpu_dir.glob("cpu[0-9]*/cpufreq/scaling_cur_freq"))
+    except OSError:
+        pass
+    try:
+        for zone in sorted(thermal_dir.glob("thermal_zone*")):
+            # Check the cheap type file first: reading a zone's temp makes the kernel poll that sensor,
+            # and phones expose dozens of non-CPU zones (battery, PMIC, skin, modem ...).
+            if _CPU_THERMAL_RE.search(_read(zone / "type").strip()):
+                zone_files.append(zone / "temp")
+    except OSError:
+        pass
+    try:
+        for mon in sorted(hwmon_dir.glob("hwmon*")):
+            if _read(mon / "name").strip() in _CPU_HWMON_NAMES:
+                hwmon_files.extend(sorted(mon.glob("temp*_input")))
+    except OSError:
+        pass
+    sources = (model, freq_files, zone_files, hwmon_files)
+    _cpu_sources_cache[key] = (now, sources)
+    return sources
+
+
 def read_cpu_info(
     cpuinfo_path: Path = CPUINFO_PATH,
     cpu_dir: Path = CPU_SYS_DIR,
@@ -204,48 +256,25 @@ def read_cpu_info(
     hwmon_dir: Path = HWMON_DIR,
 ) -> dict[str, Any]:
     """CPU model name, average current frequency (MHz) and hottest CPU thermal zone (°C)."""
-    model = ""
-    for line in _read(cpuinfo_path).splitlines():
-        key, _, val = line.partition(":")
-        key = key.strip().lower()
-        if key in {"model name", "hardware", "processor", "cpu model"} and val.strip() and not val.strip().isdigit():
-            model = val.strip()
-            if key == "model name":
-                break
+    model, freq_files, zone_files, hwmon_files = _cpu_sources(cpuinfo_path, cpu_dir, thermal_dir, hwmon_dir)
     freqs = []
-    try:
-        for d in sorted(cpu_dir.glob("cpu[0-9]*/cpufreq/scaling_cur_freq")):
-            raw = _read(d).strip()
-            if raw.isdigit():
-                freqs.append(int(raw) / 1000.0)
-    except OSError:
-        pass
+    for path in freq_files:
+        raw = _read(path).strip()
+        if raw.isdigit():
+            freqs.append(int(raw) / 1000.0)
     temps = []
-    try:
-        for zone in sorted(thermal_dir.glob("thermal_zone*")):
-            # Check the cheap type file first: reading a zone's temp makes the kernel poll that sensor,
-            # and phones expose dozens of non-CPU zones (battery, PMIC, skin, modem ...).
-            if not _CPU_THERMAL_RE.search(_read(zone / "type").strip()):
-                continue
-            raw = _read(zone / "temp").strip().lstrip("-")
-            if not raw.isdigit():
-                continue
-            val = int(raw) / (1000.0 if int(raw) > 1000 else 1.0)
-            if 0 < val < 150:
-                temps.append(val)
-    except OSError:
-        pass
+    for path in zone_files:
+        raw = _read(path).strip().lstrip("-")
+        if not raw.isdigit():
+            continue
+        val = int(raw) / (1000.0 if int(raw) > 1000 else 1.0)
+        if 0 < val < 150:
+            temps.append(val)
     if not temps:  # PCs and some boards expose the CPU sensor only through hwmon (coretemp, k10temp ...)
-        try:
-            for mon in sorted(hwmon_dir.glob("hwmon*")):
-                if _read(mon / "name").strip() not in _CPU_HWMON_NAMES:
-                    continue
-                for inp in sorted(mon.glob("temp*_input")):
-                    raw = _read(inp).strip()
-                    if raw.isdigit() and 0 < int(raw) / 1000.0 < 150:
-                        temps.append(int(raw) / 1000.0)
-        except OSError:
-            pass
+        for path in hwmon_files:
+            raw = _read(path).strip()
+            if raw.isdigit() and 0 < int(raw) / 1000.0 < 150:
+                temps.append(int(raw) / 1000.0)
     return {
         "cpu_model": model[:48],
         "cpu_freq_mhz": round(sum(freqs) / len(freqs)) if freqs else None,
@@ -306,7 +335,7 @@ def _read_process_table_proc(limit: int, proc_dir: Path) -> list[dict[str, Any]]
         return None
     if hertz <= 0 or page_kb <= 0:
         return None
-    rows: list[tuple[float, float, int, int, int, str]] = []
+    rows: list[tuple[float, float, int, int, int, bytes]] = []
     for entry in names:
         if not entry.isdigit():
             continue
@@ -317,7 +346,7 @@ def _read_process_table_proc(limit: int, proc_dir: Path) -> list[dict[str, Any]]
         lpar, rpar = raw.find(b"("), raw.rfind(b")")
         if lpar < 0 or rpar < lpar:
             continue
-        fields = raw[rpar + 2:].split()
+        fields = raw[rpar + 2:].split(None, 22)
         if len(fields) < 22:
             continue
         try:
@@ -330,13 +359,13 @@ def _read_process_table_proc(limit: int, proc_dir: Path) -> list[dict[str, Any]]
         elapsed = uptime - start_ticks / hertz
         cpu = (total_ticks / hertz) * 100.0 / elapsed if elapsed > 0 else 0.0
         mem = rss_kb * 100.0 / mem_total_kb if mem_total_kb > 0 else 0.0
-        comm = raw[lpar + 1:rpar].translate(_CTRL_TO_SPACE).decode("utf-8", errors="replace")
-        rows.append((round(cpu, 1), round(mem, 1), int(entry), rss_kb, threads, comm))
+        rows.append((round(cpu, 1), round(mem, 1), int(entry), rss_kb, threads, raw[lpar + 1:rpar]))
     if not rows:
         return None
     rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
     out: list[dict[str, Any]] = []
-    for cpu, mem, pid, rss_kb, threads, comm in rows:
+    for cpu, mem, pid, rss_kb, threads, raw_comm in rows:
+        comm = raw_comm.translate(_CTRL_TO_SPACE).decode("utf-8", errors="replace")
         if comm == "ps":
             continue
         try:

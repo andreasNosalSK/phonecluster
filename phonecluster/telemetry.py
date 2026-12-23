@@ -301,7 +301,9 @@ def _is_dir_safe(path: Path) -> bool:
 
 def _read_text_safe(path: Path) -> str | None:
     try:
-        return path.read_text(encoding="utf-8", errors="ignore").strip()
+        # Unbuffered: a sample reads dozens of tiny /sys files, and `Path.read_text` costs half as much again.
+        with open(path, "rb", buffering=0) as fh:
+            return fh.read().decode("utf-8", errors="ignore").strip()
     except OSError:
         return None
 
@@ -1317,7 +1319,8 @@ def collect_node_health(
     safety fast without spawning `ps`, probing ports, or disturbing `cpu_sampler`/`net_sampler`.
     """
     battery = read_battery_info()
-    has_battery = bool(detect_has_battery())
+    # A reading that only a battery can give answers this already; Termux:API and UPower start processes for it.
+    has_battery = battery.source in {"termux-api", "upower"} or bool(detect_has_battery())
     os_env = detect_os_environment()
     effective_chroot = str(chroot_path or "").strip() or DEFAULT_DEBIAN_CHROOT_PATH
     chroot_installed = is_debian_chroot_installed(effective_chroot)

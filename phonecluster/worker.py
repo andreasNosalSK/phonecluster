@@ -130,6 +130,9 @@ HEALTH_SAMPLE_BATTERY_INTERVAL_SEC = 10.0  # a phone in a power cut should spend
 HEALTH_SAMPLE_QUIET_INTERVAL_SEC = 10.0  # ... and so should one that nobody is watching
 HEALTH_WATCHED_GAP_SEC = 10.0  # health requests closer together than this mean somebody is watching
 HEALTH_SAMPLE_MAX_AGE_SEC = 20.0
+# The process table costs more than the rest of a sample together, and only people look at it.
+PROCESS_TABLE_QUIET_INTERVAL_SEC = 30.0
+HOST_FACTS_MAX_AGE_SEC = 60.0
 
 
 @dataclass
@@ -218,6 +221,8 @@ class WorkerState:
         self._health_wakeup = threading.Event()
         self._health_asked_mono = float("-inf")
         self._health_watched_until = float("-inf")
+        self._process_table: tuple[float, list[dict[str, Any]]] | None = None
+        self._host_facts: tuple[float, dict[str, Any]] | None = None
         self.recent_alerts: collections.deque[dict[str, Any]] = collections.deque(maxlen=25)
         self._last_alert_ts: dict[str, float] = {}
         self._next_webhook_ts: dict[str, float] = {}
@@ -453,7 +458,16 @@ class WorkerState:
             self._health_wakeup.set()
 
     def _collect_health(self) -> dict[str, Any]:
-        return collect_node_health(
+        now = time.monotonic()
+        with self.lock:
+            table = self._process_table
+            keep_table = (
+                self._sample_health_in_background
+                and table is not None
+                and now > self._health_watched_until
+                and now - table[0] < PROCESS_TABLE_QUIET_INTERVAL_SEC
+            )
+        health = collect_node_health(
             node_id=self.node_id,
             role=self.role,
             safety=self.safety,
@@ -465,7 +479,24 @@ class WorkerState:
             disk_io_sampler=self.disk_io_sampler,
             iface_sampler=self.iface_sampler,
             exec_cache=self.exec_cache,
+            include_processes=not keep_table,
         )
+        if keep_table and table is not None:
+            health["top_processes"] = table[1]
+        else:
+            with self.lock:
+                self._process_table = now, health.get("top_processes") or []
+        return health
+
+    def host_facts(self) -> dict[str, Any]:
+        """Facts for `pc doctor` that hardly ever change, so not every health request reads them again."""
+        from .host_tuning import read_host_facts
+
+        now = time.monotonic()
+        cached = self._host_facts
+        if cached is None or now - cached[0] >= HOST_FACTS_MAX_AGE_SEC:
+            cached = self._host_facts = now, read_host_facts(self.supervisor.docker_data_root)
+        return dict(cached[1])
 
     def apply_power_config(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Take over the Master's power-cut settings and keep them for the time it cannot be reached."""
@@ -1986,6 +2017,14 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
             self.address_family = socket.AF_INET6
         super().__init__((clean_host, server_address[1]), WorkerRequestHandler)
 
+    def shutdown(self) -> None:
+        # Wakes `serve_forever` right away, so an idle worker need not wake up twice a second to look for this.
+        try:
+            self.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        super().shutdown()
+
     def plain_http_allowed(self) -> bool:
         # With mutual TLS required, plain HTTP would skip the Master client-certificate check entirely.
         return not (bool(self.state.require_worker_tls) or bool(self.state.require_mtls))
@@ -2371,6 +2410,13 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
     def version_string(self) -> str:
         return "PhoneCluster"
 
+    def log_request(self, code: Any = "-", size: Any = "-") -> None:
+        # The Master asks for these every few seconds, for as long as the phone lives: thousands of equal
+        # lines a day that would only wear out its flash. Anything but a plain 200 is still logged.
+        if code == HTTPStatus.OK and self.path in ("/health", "/health-jobs") and not LOG.isEnabledFor(logging.DEBUG):
+            return
+        super().log_request(code, size)
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         msg = _CTRL_LOG_RE.sub("?", format % args)
         LOG.info("%s - %s", self.address_string(), msg)
@@ -2596,9 +2642,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 "enabled": auto_guard.config.enabled,
                 "held": len(self.server.state.supervisor.power_held()),
             }
-        from .host_tuning import read_host_facts
-
-        health["host_facts"] = read_host_facts(self.server.state.supervisor.docker_data_root)
+        health["host_facts"] = self.server.state.host_facts()
         health["worker_capabilities"] = list(WORKER_CAPABILITIES)
         health["code_version"] = self.server.state._code_version
         health["code_sha"] = self.server.state._code_sha
@@ -3207,7 +3251,7 @@ def serve_worker(
         state.safety.max_temp_c,
     )
     try:
-        server.serve_forever(poll_interval=0.5)
+        server.serve_forever(poll_interval=5.0)  # `shutdown` does not wait for this
     except KeyboardInterrupt:
         pass
     finally:
