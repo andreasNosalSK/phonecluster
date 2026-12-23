@@ -11,7 +11,7 @@
 # This script never pushes anything; it prints the push commands at the end.
 #
 # Environment:
-#   PHONECLUSTER_RELEASE_TEST_CMD   test command (default: python3 -W error -m unittest discover -s tests)
+#   PHONECLUSTER_RELEASE_TEST_CMD   test command (default: python3 tests/run_parallel.py)
 #   PHONECLUSTER_RELEASE_REMOTE     remote to compare with (default: origin)
 set -euo pipefail
 
@@ -44,7 +44,7 @@ VERSION="${VERSION#v}"
   || die "version must be MAJOR.MINOR.PATCH (e.g. 0.2.0), got '${VERSION}'."
 TAG="v${VERSION}"
 REMOTE="${PHONECLUSTER_RELEASE_REMOTE:-origin}"
-TEST_CMD="${PHONECLUSTER_RELEASE_TEST_CMD:-python3 -W error -m unittest discover -s tests}"
+TEST_CMD="${PHONECLUSTER_RELEASE_TEST_CMD:-python3 tests/run_parallel.py}"
 KEYS_DIR="docs/release-keys"
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "run this inside the PhoneCluster git checkout."
