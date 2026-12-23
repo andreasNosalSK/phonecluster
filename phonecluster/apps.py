@@ -2559,8 +2559,13 @@ class AppManager:
                 "external_containers": [],
             }
 
+        quick_check = getattr(type(self.controller), "quick_unreachable", None)
+
         def _query(node: NodeConfig) -> dict[str, Any]:
-            code, data = self._worker_request(node, "GET", "/services/audit", timeout_sec=8.0)
+            # `pc doctor` audits right after a health poll: a phone that missed it is not worth 8 more seconds.
+            why = quick_check(self.controller, node) if quick_check is not None else ""
+            timeout = 1.0 if isinstance(why, str) and why else 8.0
+            code, data = self._worker_request(node, "GET", "/services/audit", timeout_sec=timeout)
             if code != 200:
                 return {
                     "node_id": node.id,

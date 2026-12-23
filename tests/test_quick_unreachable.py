@@ -5,13 +5,16 @@ from __future__ import annotations
 import io
 import json
 import socket
+import tempfile
+import threading
 import time
 import unittest
 import urllib.error
+from pathlib import Path
 from unittest import mock
 
-from phonecluster import master
-from phonecluster.config import ClusterConfig, NodeConfig
+from phonecluster import doctor, master
+from phonecluster.config import ClusterConfig, NodeConfig, save_config
 
 
 class _Reply(io.BytesIO):
@@ -117,6 +120,43 @@ class QuickUnreachableTests(unittest.TestCase):
         self.assertEqual([s["name"] for s in self.ctrl.apps.list_deployed(node_ids=["p1"], require_complete=True)],
                          ["web"])
         worker.assert_called_once()
+
+    def test_container_audit_does_not_wait_long_for_a_phone_that_is_off(self):
+        worker = mock.Mock(return_value=(503, {"error": "timed out"}))
+        self.ctrl.apps._worker_request = worker
+        self.ctrl.apps.audit_containers()  # reachable as far as anyone knows
+        self.offline()
+        self.ctrl.check_node_health(self.node)
+        self.assertFalse(self.ctrl.apps.audit_containers()["nodes"][0]["online"])
+        self.connect_ok = True
+        self.ctrl.apps.audit_containers()
+        self.assertEqual([c.kwargs["timeout_sec"] for c in worker.call_args_list], [8.0, 1.0, 8.0])
+
+    def test_doctor_checks_adb_and_the_release_while_it_polls_and_keeps_the_order(self):
+        polling = threading.Event()
+
+        def poll(_ctrl):
+            polling.set()
+            return []
+
+        def during_poll(result):
+            def check(*_a):
+                self.assertTrue(polling.wait(20))
+                return result
+            return check
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "cluster.json"
+            save_config(self.ctrl.config, path)
+            with (
+                mock.patch.object(master.MasterController, "poll_health", poll),
+                mock.patch.object(doctor, "_adb_enrollment_check", during_poll(doctor.CheckResult("Phones on ADB", "info", "x"))),
+                mock.patch.object(doctor, "_release_check", during_poll(doctor.CheckResult("PhoneCluster Release", "ok", "y"))),
+            ):
+                names = [c["name"] for c in doctor.run_doctor(path)["checks"]]
+        self.assertEqual(names[-1], "PhoneCluster Release")
+        self.assertEqual(names.count("PhoneCluster Release"), 1)
+        self.assertLess(names.index("Cluster Nodes"), names.index("Phones on ADB"))
 
 
 if __name__ == "__main__":
