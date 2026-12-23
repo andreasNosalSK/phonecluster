@@ -678,12 +678,15 @@ class MasterController:
             try:
                 with _DIRECT_OPENER.open(req, timeout=health_to) as resp:
                     inconclusive = True
+                    announced = getattr(resp, "length", None)  # None when unknown; reading never goes past it
+                    # The parts of a small reply are within their own limits. Only a large one needs measuring.
+                    small = isinstance(announced, int) and 0 <= announced <= _MAX_HEALTH_RESP_BYTES
                     data = read_json_object_bounded(resp, _MAX_HEALTH_JOBS_RESP_BYTES, deadline_sec=health_to)
                     latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     health_obj = data.get("health")
                     if not isinstance(health_obj, dict):
                         raise ValueError("combined response missing health object")
-                    if len(safe_json_dumps(health_obj).encode("utf-8")) > _MAX_HEALTH_RESP_BYTES:
+                    if not small and len(safe_json_dumps(health_obj).encode("utf-8")) > _MAX_HEALTH_RESP_BYTES:
                         raise ValueError("combined health payload exceeded 256 KiB limit")
                     self.transport.record_probe(node.id, ctl_plane, True, latency_ms=latency_ms)
                     self._note_reachability(node.id, True)
@@ -692,7 +695,7 @@ class MasterController:
                     jobs_ok = data.get("jobs_ok", True)
                     jobs_obj = data.get("jobs")
                     if jobs_ok is True and isinstance(jobs_obj, dict):
-                        if len(safe_json_dumps(jobs_obj).encode("utf-8")) <= _MAX_JOBS_RESP_BYTES:
+                        if small or len(safe_json_dumps(jobs_obj).encode("utf-8")) <= _MAX_JOBS_RESP_BYTES:
                             return snap, self._normalize_jobs_payload(node.id, jobs_obj)
                         jobs_err = "jobs payload exceeded 512 KiB limit"
                     else:
@@ -2973,6 +2976,14 @@ class MasterController:
             if (ctl_host, ctl_port) in tried:
                 break
             tried.add((ctl_host, ctl_port))
+            quick = self._quick_unreachable(node, ctl_host, ctl_port)
+            if quick:
+                last_err = quick
+                self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                next_h, next_p, _ = self.transport.control_endpoint(node)
+                if (next_h, next_p) in tried:
+                    break
+                continue
             req = worker_request(
                 node, ctl_host, ctl_port, "/jobs", headers=self._headers_for(node, "GET", "/jobs"), method="GET"
             )

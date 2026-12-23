@@ -256,6 +256,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                     release.set()
                     time.sleep(0.05)
                     stop_bg.set()
+                    dash._live_refresh_event.set()
                     bg.join(timeout=2.0)
                 # The invalidated in-flight sample must have been discarded (next loop ran fresh or stopped)
                 self.assertEqual(dash._live_json_cache, {})

@@ -17,6 +17,7 @@ import re
 import shlex
 import signal
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -13652,6 +13653,13 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self._release_ip_slot(ip_key)
             self._conn_sem.release()
 
+    def shutdown(self) -> None:
+        try:
+            self.socket.shutdown(socket.SHUT_RDWR)  # wakes `serve_forever` now instead of at its next poll
+        except OSError:
+            pass
+        super().shutdown()
+
     def server_close(self) -> None:
         # Also runs when binding the port fails inside __init__, before these helpers exist.
         try:
@@ -13683,6 +13691,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         msg = re.sub(r"[\x00-\x1f\x7f]", "?", format % args)
         LOG.info("dashboard %s - %s", self.address_string(), msg)
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # Every open dashboard asks for this every few seconds. Written to the journal, that wears out an SD card.
+        if code == HTTPStatus.OK and self.path.split("?", 1)[0] == "/api/live" and not LOG.isEnabledFor(logging.DEBUG):
+            return
+        super().log_request(code, size)
 
     def send_response(self, code: int, message: str | None = None) -> None:
         self._response_sent = True
@@ -14088,6 +14102,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _check_host(self) -> bool:
         """Defend against browser DNS rebinding & duplicate-Host smuggling."""
+        if is_allowed_http_host(self.headers):
+            return True
+        # Phone names only ever allow more hosts, so they are collected for the rare request that needs them.
         with self.server.controller.config_lock:
             configured_hosts = {h for n in self.server.controller.config.nodes for h in n.all_hosts()}
         if not is_allowed_http_host(self.headers, extra_allowed_hosts=configured_hosts):
@@ -17745,11 +17762,16 @@ def _start_background_sampler(
     stop_event: threading.Event,
     interval_sec: float = LIVE_SAMPLE_SEC,
 ) -> threading.Thread:
-    """Share one fleet sample across dashboard viewers."""
+    """Share one fleet sample across dashboard viewers.
+
+    To stop it, set `stop_event` and then `server._live_refresh_event`, which wakes it.
+    """
     server.sample_live_in_background = True
     def _loop() -> None:
-        while not stop_event.is_set():
+        while True:
             server._live_refresh_event.clear()
+            if stop_event.is_set():  # checked after the clear, so a stop cannot be missed
+                break
             delay = interval_sec
             try:
                 server.maybe_reload_config()
@@ -17766,12 +17788,7 @@ def _start_background_sampler(
                 delay = server.next_sample_delay(live, interval_sec)
             except Exception:
                 LOG.exception("Dashboard live sampling failed")
-            deadline = time.monotonic() + delay
-            while not stop_event.is_set() and not server._live_refresh_event.is_set():
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                server._live_refresh_event.wait(min(1.0, rem))
+            server._live_refresh_event.wait(delay)
 
     t = threading.Thread(target=_loop, name="metrics-sampler", daemon=True)
     t.start()
@@ -17812,6 +17829,7 @@ def serve_dashboard(
         if not watcher_stop.is_set():
             LOG.info("Received SIGTERM; shutting down Master Dashboard...")
             stop_event.set()
+            server._live_refresh_event.set()
             server._shutdown_event.set()
             server.shutdown()
 
@@ -17843,7 +17861,8 @@ def serve_dashboard(
         format_host_port(lan_ip, actual_port),
     )
     try:
-        server.serve_forever(poll_interval=0.5)
+        # `shutdown()` wakes the wait on Linux. Elsewhere a short wait notices it.
+        server.serve_forever(poll_interval=60.0 if sys.platform.startswith("linux") else 0.5)
     except KeyboardInterrupt:
         pass
     finally:
@@ -17855,5 +17874,6 @@ def serve_dashboard(
         watcher_stop.set()
         sigterm_event.set()  # lets the watcher thread end
         stop_event.set()
+        server._live_refresh_event.set()
         server._shutdown_event.set()
         server.server_close()
