@@ -15,10 +15,13 @@ Exposes apps hosted on private USB `/30` subnets (`10.77.x.2`) or Dual-Plane nod
 from __future__ import annotations
 
 import dataclasses
+import errno
 import ipaddress
 import logging
+import os
 import selectors
 import socket
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -52,6 +55,21 @@ LOG = logging.getLogger("phonecluster.ingress")
 RELAY_CHUNK_BYTES = 64 * 1024
 RELAY_MAX_BUF_BYTES = 64 * 1024
 _RELAY_MAX_BURST_READS = 4
+# Read buffer of a new connection. It grows to RELAY_CHUNK_BYTES once a read fills it, so idle
+# websockets stay small.
+_RELAY_FIRST_CHUNK_BYTES = 8 * 1024
+# Bulk transfers between two plain sockets go through a kernel pipe (splice), without copying the
+# bytes into Python. Small and idle connections never take this path. Not used on Android, where a
+# forbidden system call can kill the process instead of failing.
+_SPLICE_AFTER_BYTES = 1024 * 1024
+_SPLICE_PIPE_BYTES = 1024 * 1024
+_HAS_SPLICE = hasattr(os, "splice") and sys.platform == "linux" and not hasattr(sys, "getandroidapilevel")
+_SPLICE_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOSYS, errno.EPERM, errno.EACCES, errno.EOPNOTSUPP})
+_SPLICE_SLOTS = threading.BoundedSemaphore(32)  # each slot holds two file descriptors
+# Linux wakes accept() and select() when another thread shuts the socket down, so idle listeners need
+# no polling there. Elsewhere they check for stop() twice a second.
+_LISTEN_POLL_SEC = None if sys.platform in ("linux", "android") else 0.5
+_UDP_SWEEP_SEC = 2.0
 UDP_MAX_DATAGRAM = 65507
 DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
 _DENIED_LOG_INTERVAL_SEC = 30.0
@@ -75,6 +93,30 @@ def _open_listen_socket(bind_host: str, kind: int, *, dual_stack: bool) -> socke
         sock.close()
         raise
     return sock
+
+
+def _open_splice_pipe() -> tuple[int, int] | None:
+    """A pipe for one bulk direction, or None when splice is unavailable or too many are open."""
+    if not _HAS_SPLICE or not _SPLICE_SLOTS.acquire(blocking=False):
+        return None
+    try:
+        r_fd, w_fd = os.pipe()
+    except OSError:
+        _SPLICE_SLOTS.release()
+        return None
+    try:
+        import fcntl
+
+        fcntl.fcntl(w_fd, getattr(fcntl, "F_SETPIPE_SZ", 1031), _SPLICE_PIPE_BYTES)
+    except (ImportError, OSError):
+        pass  # the default size works too, with more system calls
+    return r_fd, w_fd
+
+
+def _close_splice_pipe(pipe: tuple[int, int]) -> None:
+    for fd in pipe:
+        os.close(fd)
+    _SPLICE_SLOTS.release()
 
 
 class _DeniedPeers:
@@ -219,6 +261,7 @@ class TcpIngressProxy:
         self._sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._relay_threads: set[threading.Thread] = set()
+        self._relay_socks: dict[int, tuple[socket.socket, socket.socket]] = {}
         self._conn_counters: dict[int, list[int]] = {}
         self._next_conn_id = 0
         self.bound_port: int = int(route.listen_port)
@@ -240,7 +283,7 @@ class TcpIngressProxy:
         try:
             sock.bind((bind_h, int(self.route.listen_port)))
             sock.listen(min(128, max(16, int(self.route.max_connections))))
-            sock.settimeout(0.5)
+            sock.settimeout(_LISTEN_POLL_SEC)
         except OSError:
             sock.close()
             raise
@@ -272,6 +315,13 @@ class TcpIngressProxy:
             t.join(timeout=2.0)
         with self._lock:
             relays = list(self._relay_threads)
+            relay_socks = [s for pair in self._relay_socks.values() for s in pair]
+        for s in relay_socks:
+            # Wakes the relay, which waits without polling. The plain method leaves TLS state alone.
+            try:
+                (socket.socket.shutdown if isinstance(s, socket.socket) else type(s).shutdown)(s, socket.SHUT_RDWR)
+            except OSError:
+                pass
         deadline = time.monotonic() + 1.0
         for rt in relays:
             if not rt.is_alive():
@@ -342,6 +392,7 @@ class TcpIngressProxy:
         conn_id: int | None = None
         conn_bytes = [0, 0]  # [bytes_in (upstream->client), bytes_out (client->upstream)]
         scratch_mv: memoryview | None = None
+        pipes: dict[socket.socket, tuple[int, int]] = {}
         try:
             # Perform TLS handshake inside the per-connection worker thread with a bounded timeout
             # so slowloris TLS handshakes can never starve the accept loop or open backend sockets.
@@ -370,6 +421,7 @@ class TcpIngressProxy:
                 self._next_conn_id += 1
                 conn_id = self._next_conn_id
                 self._conn_counters[conn_id] = conn_bytes
+                self._relay_socks[conn_id] = (active_client, upstream)
 
             is_tls_client = ssl is not None and isinstance(active_client, ssl.SSLSocket)
             chunk_size = max(1, int(RELAY_CHUNK_BYTES))
@@ -386,13 +438,22 @@ class TcpIngressProxy:
                 active_client: (not is_tls_client) and hasattr(active_client, "recv_into"),
                 upstream: hasattr(upstream, "recv_into"),
             }
-            scratch = bytearray(min(chunk_size, max_buf))
-            scratch_mv = memoryview(scratch)
+            scratch_max = min(chunk_size, max_buf)
+            scratch_mv = memoryview(bytearray(min(scratch_max, _RELAY_FIRST_CHUNK_BYTES)))
+            can_splice = _HAS_SPLICE and type(active_client) is socket.socket and type(upstream) is socket.socket
+            piped = {active_client: 0, upstream: 0}  # bytes waiting in the pipe towards each socket
             idle_to = max(self._MIN_IDLE_TIMEOUT_SEC, float(self.route.idle_timeout_sec))
             last_act = time.monotonic()
 
             def _queued(sock: socket.socket) -> int:
-                return len(out_buf[sock]) - out_off[sock]
+                return len(out_buf[sock]) - out_off[sock] + piped[sock]
+
+            def _free(sock: socket.socket) -> int:
+                # Bytes still in a pipe must leave first, or later data would overtake them.
+                return 0 if piped[sock] else max_buf - _queued(sock)
+
+            def _count(dst: socket.socket, sent: int) -> None:
+                conn_bytes[1 if dst is upstream else 0] += sent
 
             def _append_out(dst: socket.socket, data: bytes | memoryview) -> None:
                 buf = out_buf[dst]
@@ -416,7 +477,54 @@ class TcpIngressProxy:
                     except OSError:
                         pass
 
+            def _stop_splicing(dst: socket.socket) -> None:
+                """Splice does not work here: continue with normal copies, keeping what is in the pipe."""
+                nonlocal can_splice
+                can_splice = False
+                while piped[dst]:
+                    data = os.read(pipes[dst][0], piped[dst])
+                    piped[dst] -= len(data)
+                    out_buf[dst].extend(data)
+
+            def _flush_pipe(dst: socket.socket) -> bool:
+                """Send what is in the pipe. Returns True when the connection must end."""
+                while piped[dst]:
+                    try:
+                        sent = os.splice(pipes[dst][0], dst.fileno(), piped[dst],
+                                         flags=os.SPLICE_F_MOVE | os.SPLICE_F_NONBLOCK)
+                    except (BlockingIOError, InterruptedError):
+                        return False
+                    except OSError as exc:
+                        if exc.errno not in _SPLICE_UNSUPPORTED:
+                            return True
+                        _stop_splicing(dst)
+                        return False
+                    piped[dst] -= sent
+                    _count(dst, sent)
+                return False
+
+            def _splice_from(src: socket.socket, dst: socket.socket) -> tuple[bool, bool]:
+                """Move one batch through the pipe. Returns (ready for more, connection must end)."""
+                try:
+                    n = os.splice(src.fileno(), pipes[dst][1], _SPLICE_PIPE_BYTES,
+                                  flags=os.SPLICE_F_MOVE | os.SPLICE_F_NONBLOCK)
+                except (BlockingIOError, InterruptedError):
+                    return False, False
+                except OSError as exc:
+                    if exc.errno not in _SPLICE_UNSUPPORTED:
+                        return False, True
+                    _stop_splicing(dst)
+                    return True, False
+                if n == 0:
+                    _mark_eof(src)
+                    return False, False
+                piped[dst] = n
+                abort_now = _flush_pipe(dst)
+                return _queued(dst) == 0, abort_now
+
             def _flush_out(dst: socket.socket) -> tuple[int, bool]:
+                if piped[dst]:
+                    return 0, _flush_pipe(dst)
                 buf = out_buf[dst]
                 off = out_off[dst]
                 if off >= len(buf):
@@ -449,10 +557,7 @@ class TcpIngressProxy:
                         out_off[dst] = 0
                     else:
                         out_off[dst] = new_off
-                    if dst is upstream:
-                        conn_bytes[1] += sent
-                    else:
-                        conn_bytes[0] += sent
+                    _count(dst, sent)
                 return sent, False
 
             def _forward_or_buffer(dst: socket.socket, data: bytes | memoryview) -> tuple[bool, bool]:
@@ -478,10 +583,7 @@ class TcpIngressProxy:
                         return False, True
                     if sent > 0:
                         ssl_write_needs_read[dst] = False
-                        if dst is upstream:
-                            conn_bytes[1] += sent
-                        else:
-                            conn_bytes[0] += sent
+                        _count(dst, sent)
                         if sent >= len(data):
                             return True, False
                         _append_out(dst, data[sent:])
@@ -560,7 +662,7 @@ class TcpIngressProxy:
                 for s in (active_client, upstream):
                     other_s = peer[s]
                     mask = 0
-                    if not eof_from[s] and _queued(other_s) < max_buf:
+                    if not eof_from[s] and _free(other_s) > 0:
                         mask |= selectors.EVENT_WRITE if ssl_read_needs_write[s] else selectors.EVENT_READ
                     if _queued(s) > 0:
                         mask |= selectors.EVENT_READ if ssl_write_needs_read[s] else selectors.EVENT_WRITE
@@ -578,7 +680,7 @@ class TcpIngressProxy:
                 rem_idle = idle_to - (time.monotonic() - last_act)
                 if rem_idle <= 0.0:
                     break
-                events = sel.select(timeout=min(0.2, rem_idle))
+                events = sel.select(timeout=rem_idle)
                 if not events:
                     if time.monotonic() - last_act >= idle_to:
                         break
@@ -606,7 +708,7 @@ class TcpIngressProxy:
                                 pass
                     read_ready = (
                         not eof_from[s]
-                        and _queued(other) < max_buf
+                        and _free(other) > 0
                         and (
                             bool(mask & selectors.EVENT_WRITE)
                             if ssl_read_needs_write[s]
@@ -649,11 +751,19 @@ class TcpIngressProxy:
                             for _ in range(_RELAY_MAX_BURST_READS):
                                 if self._stop.is_set() or eof_from[s]:
                                     break
-                                free = max_buf - _queued(other)
+                                free = _free(other)
                                 if free <= 0:
                                     break
+                                if can_splice and other in pipes and _queued(other) == 0:
+                                    more, abort_f = _splice_from(s, other)
+                                    if abort_f:
+                                        abort = True
+                                    if abort_f or not more:
+                                        break
+                                    continue
                                 to_read = min(chunk_size, free)
                                 if can_recv_into[s]:
+                                    to_read = min(to_read, len(scratch_mv))
                                     try:
                                         n = s.recv_into(scratch_mv, to_read)
                                     except (BlockingIOError, InterruptedError):
@@ -685,6 +795,17 @@ class TcpIngressProxy:
                                 if abort_f:
                                     abort = True
                                     break
+                                if n == len(scratch_mv):
+                                    if n < scratch_max:
+                                        scratch_mv.release()
+                                        scratch_mv = memoryview(bytearray(scratch_max))
+                                    elif (can_splice and other not in pipes
+                                          and conn_bytes[1 if other is upstream else 0] >= _SPLICE_AFTER_BYTES):
+                                        pipe = _open_splice_pipe()
+                                        if pipe is None:
+                                            can_splice = False
+                                        else:
+                                            pipes[other] = pipe
                                 if not fully_sent or n < to_read:
                                     break
                             if abort:
@@ -698,6 +819,8 @@ class TcpIngressProxy:
             if scratch_mv is not None:
                 scratch_mv.release()
             sel.close()
+            for pipe in pipes.values():
+                _close_splice_pipe(pipe)
             try:
                 active_client.close()
             except OSError:
@@ -717,6 +840,7 @@ class TcpIngressProxy:
                     self.bytes_in += conn_bytes[0]
                     self.bytes_out += conn_bytes[1]
                     self._conn_counters.pop(conn_id, None)
+                    self._relay_socks.pop(conn_id, None)
                 self._relay_threads.discard(threading.current_thread())
                 self.active_connections = max(0, self.active_connections - 1)
             self._sem.release()
@@ -802,11 +926,16 @@ class UdpIngressProxy:
 
     def stop(self) -> None:
         self._stop.set()
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)  # wakes the loop; "not connected" is expected
+            except OSError:
+                pass
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
-        sock = self._sock
-        self._sock = None
         if sock is not None:
             try:
                 sock.close()
@@ -841,11 +970,12 @@ class UdpIngressProxy:
             last_sweep = time.monotonic()
             while not self._stop.is_set():
                 try:
-                    events = sel.select(timeout=0.5)
+                    # Without sessions there is nothing to expire.
+                    events = sel.select(timeout=_UDP_SWEEP_SEC if sessions else _LISTEN_POLL_SEC)
                 except (OSError, ValueError):
                     break
                 now = time.monotonic()
-                if (now - last_sweep) >= 2.0:
+                if (now - last_sweep) >= _UDP_SWEEP_SEC:
                     _evict_expired(now)
                     last_sweep = now
 

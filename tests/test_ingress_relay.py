@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
+import selectors
 import socket
 import ssl
 import tempfile
@@ -563,6 +565,165 @@ class TestTcpIngressRelay(unittest.TestCase):
         finally:
             proxy.stop()
             srv.close()
+
+
+_BULK = bytes((i * 11) % 251 for i in range(1024 * 1024)) * 6  # well over _SPLICE_AFTER_BYTES
+
+
+class TestBulkSplice(unittest.TestCase):
+    """Bulk transfers through a kernel pipe must behave exactly like the copying relay."""
+
+    def _start(self, handler) -> TcpIngressProxy:
+        srv = _TcpTestServer(handler)
+        self.addCleanup(srv.close)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        return proxy
+
+    def _wait_closed(self, proxy: TcpIngressProxy) -> dict:
+        deadline = time.monotonic() + 5.0
+        while proxy.stats()["active_connections"] > 0 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        st = proxy.stats()
+        self.assertEqual(st["active_connections"], 0)
+        return st
+
+    def _both_ways(self) -> None:
+        """Bulk in both directions at once, a half-close each way and a reader that starts late."""
+        seen: list[bytes] = []
+        client_sent = threading.Event()
+
+        def handler(conn: socket.socket) -> None:
+            t = threading.Thread(target=lambda: (conn.sendall(_BULK), conn.shutdown(socket.SHUT_WR)), daemon=True)
+            t.start()
+            client_sent.wait(1.0)  # the relay has to hold data back until then
+            got = bytearray()
+            while True:
+                d = conn.recv(65536)
+                if not d:
+                    break
+                got += d
+            t.join(timeout=10.0)
+            seen.append(bytes(got))
+
+        proxy = self._start(handler)
+        with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=10.0) as c:
+            def send() -> None:
+                c.sendall(_BULK[:100])
+                client_sent.set()
+                c.sendall(_BULK[100:])
+                c.shutdown(socket.SHUT_WR)
+
+            t = threading.Thread(target=send, daemon=True)
+            t.start()
+            got = bytearray()
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                got += d
+            t.join(timeout=10.0)
+        st = self._wait_closed(proxy)
+        self.assertTrue(got == _BULK, "upstream -> client data differs")
+        self.assertTrue(seen == [_BULK], "client -> upstream data differs")
+        self.assertEqual((st["bytes_in"], st["bytes_out"]), (len(_BULK), len(_BULK)))
+
+    @unittest.skipUnless(ingress_mod._HAS_SPLICE, "needs os.splice (Linux, Python 3.10+)")
+    def test_bulk_is_spliced_and_the_pipes_are_closed(self) -> None:
+        opened: list[tuple[int, int]] = []
+        real = ingress_mod._open_splice_pipe
+
+        def spy():
+            pipe = real()
+            opened.append(pipe)
+            return pipe
+
+        before = _open_fd_count()
+        with mock.patch.object(ingress_mod, "_open_splice_pipe", side_effect=spy), \
+             mock.patch.object(ingress_mod, "_close_splice_pipe", side_effect=ingress_mod._close_splice_pipe) as close:
+            self._both_ways()
+        self.assertTrue(opened)
+        self.assertEqual(close.call_count, len(opened))
+        self.assertLessEqual(_open_fd_count(), before + 4)  # the listeners of this test
+
+    @unittest.skipUnless(ingress_mod._HAS_SPLICE, "needs os.splice (Linux, Python 3.10+)")
+    def test_falls_back_to_copying_when_splice_is_refused(self) -> None:
+        real = os.splice
+        for allowed in (0, 1, 2, 5):  # refused while reading, while writing, and in the middle
+            calls = []
+
+            def refusing(*a, **kw):
+                calls.append(1)
+                if len(calls) > allowed:
+                    raise OSError(errno.EINVAL, "not here")
+                return real(*a, **kw)
+
+            with self.subTest(allowed=allowed), mock.patch.object(os, "splice", side_effect=refusing):
+                self._both_ways()
+                self.assertGreater(len(calls), allowed)
+
+    def test_works_without_splice_or_pipes(self) -> None:
+        with mock.patch.object(ingress_mod, "_HAS_SPLICE", False):
+            self._both_ways()
+        with mock.patch.object(os, "pipe", side_effect=OSError(errno.EMFILE, "too many open files")):
+            self._both_ways()
+
+    def test_client_disconnect_mid_transfer_ends_the_upstream(self) -> None:
+        upstream_ended = threading.Event()
+
+        def endless(conn: socket.socket) -> None:
+            try:
+                while True:
+                    conn.sendall(_BULK)
+            except OSError:
+                upstream_ended.set()
+
+        proxy = self._start(endless)
+        with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=10.0) as c:
+            left = 3 * 1024 * 1024
+            while left > 0:
+                left -= len(c.recv(65536))
+        self.assertTrue(upstream_ended.wait(5.0))
+        self._wait_closed(proxy)
+
+
+class TestIdleRelay(unittest.TestCase):
+    def test_idle_connection_waits_without_polling_and_stop_wakes_it(self) -> None:
+        srv = _TcpTestServer(lambda conn: [conn.sendall(d) for d in iter(lambda: conn.recv(4096), b"")])
+        self.addCleanup(srv.close)
+        timeouts: list[float] = []
+
+        class Spy(selectors.DefaultSelector):
+            def select(self, timeout=None):
+                timeouts.append(timeout)
+                return super().select(timeout)
+
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        with mock.patch.object(selectors, "DefaultSelector", Spy):
+            proxy.start()
+            try:
+                with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as c:
+                    c.sendall(b"hello")
+                    self.assertEqual(c.recv(64), b"hello")
+                    self.assertGreater(min(timeouts), 5.0)  # the route's idle timeout is 10 s
+                    t0 = time.monotonic()
+                    proxy.stop()
+                    self.assertLess(time.monotonic() - t0, 0.9)
+                    self.assertEqual(proxy.stats()["active_connections"], 0)
+                    self.assertEqual(c.recv(64), b"")
+            finally:
+                proxy.stop()
+
+    def test_idle_udp_route_stops_at_once(self) -> None:
+        route = IngressRouteConfig(listen_port=_free_port(), target_node="w1", target_port=9, proto="udp",
+                                   bind_host="127.0.0.1")
+        proxy = ingress_mod.UdpIngressProxy(route, lambda: ("127.0.0.1", 9))
+        proxy.start()
+        t0 = time.monotonic()
+        proxy.stop()
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertFalse(proxy._thread.is_alive())
 
 
 if __name__ == "__main__":
