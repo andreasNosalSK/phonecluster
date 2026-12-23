@@ -303,6 +303,8 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Container logs are limited to 30 MB per app,** so a chatty app no longer fills an SD card or a phone. Applies to each app at its next deploy.
 - **Less work for the phones:** a worker checks all its containers with one Docker command instead of one per app, which saves roughly a quarter of a CPU core with ten apps (measured on a PC). On battery it also checks its health and apps less often.
 - **Faster app list:** the dashboard downloads over a third less for the same number of profiles.
+- **Quieter when nobody is watching:** with no dashboard open and nothing going on, the Master asks the phones for their state every 15 seconds instead of every 4, and a phone measures itself every 10 seconds instead of every 3. A phone that disappears, returns, gets too hot or changes between charger and battery brings back the quick pace for 3 minutes; running jobs, a failover or power cut being judged, and an open dashboard keep it.
+- **Smaller live updates:** the dashboard's live data is sent compressed, about a tenth of the size. The page and the app list are only downloaded again after they changed.
 - **Clearer catalog categories:** the 10 categories became 15, each named for what the apps are for.
   - **The catch-alls are split up:** "Homelab" (111 profiles) and "IT" (64) became Media & Creative; Files, Sync & Backup; Notes, Wikis & Reading; Office & Documents; Home & Family; Smart Home & IoT; Network & Security; Monitoring & Alerts; Developer & Web Tools; and Databases & Messaging.
   - **Gaming** is split into Game Servers and Emulators & Retro.

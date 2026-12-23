@@ -127,6 +127,8 @@ WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs", "app_restore")
 WEBHOOK_RETRY_SEC = 30
 HEALTH_SAMPLE_INTERVAL_SEC = 3.0
 HEALTH_SAMPLE_BATTERY_INTERVAL_SEC = 10.0  # a phone in a power cut should spend its battery on its apps
+HEALTH_SAMPLE_QUIET_INTERVAL_SEC = 10.0  # ... and so should one that nobody is watching
+HEALTH_WATCHED_GAP_SEC = 10.0  # health requests closer together than this mean somebody is watching
 HEALTH_SAMPLE_MAX_AGE_SEC = 20.0
 
 
@@ -214,6 +216,8 @@ class WorkerState:
         self._sample_health_in_background = False
         self._health_sample: tuple[float, dict[str, Any]] | None = None
         self._health_wakeup = threading.Event()
+        self._health_asked_mono = float("-inf")
+        self._health_watched_until = float("-inf")
         self.recent_alerts: collections.deque[dict[str, Any]] = collections.deque(maxlen=25)
         self._last_alert_ts: dict[str, float] = {}
         self._next_webhook_ts: dict[str, float] = {}
@@ -381,10 +385,30 @@ class WorkerState:
                 # timed wait per sample (not 0.25 s slices) keeps an idle phone's CPU asleep;
                 # `stop_health_sampler` sets the wakeup event so shutdown is still immediate.
                 if not stop_event.is_set():
-                    self._health_wakeup.wait(
-                        HEALTH_SAMPLE_BATTERY_INTERVAL_SEC if self.on_battery else HEALTH_SAMPLE_INTERVAL_SEC)
+                    self._health_wakeup.wait(self.health_sample_interval())
 
         threading.Thread(target=sample_loop, name="worker-health", daemon=True).start()
+
+    def health_sample_interval(self) -> float:
+        """Seconds between two samples: short while somebody watches, a job runs or the phone is hot."""
+        if self.on_battery:
+            return HEALTH_SAMPLE_BATTERY_INTERVAL_SEC
+        with self.lock:
+            busy = bool(self.active_jobs) or bool(self.thermal_gate.is_overheated)
+            watched = time.monotonic() <= self._health_watched_until
+        return HEALTH_SAMPLE_INTERVAL_SEC if busy or watched else HEALTH_SAMPLE_QUIET_INTERVAL_SEC
+
+    def note_health_request(self) -> None:
+        """The Master polls every 4 s while a dashboard is open and every 15 s otherwise. Follow its pace."""
+        now = time.monotonic()
+        with self.lock:
+            close = now - self._health_asked_mono <= HEALTH_WATCHED_GAP_SEC
+            was_watched = now <= self._health_watched_until
+            self._health_asked_mono = now
+            if close:
+                self._health_watched_until = now + HEALTH_WATCHED_GAP_SEC
+        if close and not was_watched and not self.on_battery:
+            self._health_wakeup.set()
 
     def stop_health_sampler(self) -> None:
         """Wake the background sampler so it sees its (already set) stop event without waiting out the interval."""
@@ -2595,6 +2619,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         ok, _ = self._authenticate("GET", path, read_body=False)
         if not ok:
             return
+        if path in ("/health", "/health-jobs"):
+            self.server.state.note_health_request()
         if path == "/health":
             self._send_json(HTTPStatus.OK, self._build_health_payload())
         elif path == "/health-jobs":

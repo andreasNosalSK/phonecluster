@@ -147,8 +147,8 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
-| `GET /` | None | Accessible btop-inspired HTML/CSS/JS Control Center + Web Terminal |
-| `GET /api/live` | None | Single-request combined `summary`, `jobs`, and `history` (sparklines) payload |
+| `GET /` | None | Accessible btop-inspired HTML/CSS/JS Control Center + Web Terminal. Has an `ETag`; answers `304` to a matching `If-None-Match`, as does the full `GET /api/apps/catalog` |
+| `GET /api/live` | None | Single-request combined `summary`, `jobs`, and `history` (sparklines) payload, gzipped if the client accepts it. Sampled every 4 s while somebody asks for it or something is happening, otherwise every 15 s; `X-PhoneCluster-Sample-Age` gives its age |
 | `GET /api/metrics` | None | Time-series ring buffer (last 60 samples) for cluster & per-node CPU/RAM/Temp/Net |
 | `GET /api/status` | None | Unified cluster summary + per-node health + non-secret safety thresholds + per-node Master→worker transport (`worker_tls`, see [Master→worker TLS controls](#masterworker-tls-controls)) |
 | `GET /api/jobs` | None | Live active & recent jobs across every configured phone |

@@ -110,7 +110,7 @@ class TestPass15DashboardBackendHardening(TestCase):
             self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
             self.assertEqual(hdrs.get("cross-origin-resource-policy"), "same-origin")
             self.assertEqual(hdrs.get("cross-origin-opener-policy"), "same-origin")
-            self.assertEqual(hdrs.get("cache-control"), "no-store")
+            self.assertEqual(hdrs.get("cache-control"), "private, no-cache")  # the page holds nothing private
             self.assertIn("camera=()", hdrs.get("permissions-policy", ""))
             self.assertIn("object-src 'none'", hdrs.get("content-security-policy", ""))
 

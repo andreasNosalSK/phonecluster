@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import gzip
+import hashlib
 import html
 import http.client
 import ipaddress
@@ -311,6 +313,11 @@ def _host_with_default_port(netloc: str, scheme: str) -> str:
         h, p = raw.rsplit(":", 1)
         return h if p == default_p else raw
     return raw
+
+LIVE_SAMPLE_SEC = 4.0  # how often the phones are polled while a dashboard is open or something is happening
+QUIET_SAMPLE_SEC = 15.0  # ... and when nobody looks and all is quiet
+LIVE_VIEWER_SEC = 60.0  # a dashboard counts as open this long after its last request
+FLEET_SETTLE_SEC = 180.0  # poll quickly this long after a phone changed (gone, back, too hot, on battery)
 
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en" data-theme="dark" data-scale="normal">
@@ -13112,6 +13119,12 @@ def _dashboard_page_bytes() -> tuple[bytes, bytes]:
     return page
 
 
+@functools.lru_cache(maxsize=8)
+def _body_digest(raw: bytes) -> str:
+    """Short fingerprint of a page or list that is built once and sent many times (hashed once, too)."""
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
 def _accepts_gzip(accept_encoding: str | None) -> bool:
     """True when an `Accept-Encoding` header allows gzip (honours `q=0` refusals)."""
     for part in str(accept_encoding or "").split(","):
@@ -13165,6 +13178,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._catalog_cache: tuple[Any, bytes, bytes] | None = None
         self._live_sample_lock = threading.Lock()
         self._live_refresh_event = threading.Event()
+        self._live_gzip_cache: dict[int, tuple[bytes, bytes]] = {}
+        self._last_viewer_mono = float("-inf")
+        self._fleet_state: tuple[Any, ...] = ()
+        self._fleet_changed_mono = float("-inf")
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
         self._conn_sem = threading.BoundedSemaphore(64)
         self._ip_lock = threading.Lock()
@@ -13491,6 +13508,54 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 self._live_json_cache[(sample_gen, access_key)] = encoded
         return encoded, sampled_mono
 
+    def gzip_live(self, raw: bytes) -> bytes:
+        """`raw` (a body from `get_live_json_response`) compressed, once per sample for all viewers.
+
+        The chart history makes it over 100 KB, sent every few seconds to every open dashboard. It holds
+        no login or token, and nothing from the request, so compressing it cannot leak one.
+        """
+        with self._live_state_lock:
+            hit = self._live_gzip_cache.get(id(raw))
+            if hit is not None and hit[0] is raw:
+                return hit[1]
+        packed = gzip.compress(raw, compresslevel=5, mtime=0)
+        with self._live_state_lock:
+            while len(self._live_gzip_cache) >= 2:  # one per access level
+                self._live_gzip_cache.pop(next(iter(self._live_gzip_cache)))
+            self._live_gzip_cache[id(raw)] = (raw, packed)
+        return packed
+
+    def note_viewer(self) -> None:
+        """Somebody is looking at live data: sample quickly, starting now if the last sample is old."""
+        now = time.monotonic()
+        with self._live_state_lock:
+            woke = now - self._last_viewer_mono > LIVE_VIEWER_SEC
+            self._last_viewer_mono = now
+            stale = self._live_sampled_mono > 0 and now - self._live_sampled_mono > LIVE_SAMPLE_SEC
+        if woke and stale and self.sample_live_in_background:
+            self._live_refresh_event.set()
+
+    def next_sample_delay(self, live: dict[str, Any], interval_sec: float) -> float:
+        """Seconds until the next poll of the phones: longer while nobody looks and nothing happens.
+
+        Every poll wakes each phone's radio, day and night. Anything that needs attention (a phone that went
+        away or came back, a change of power, a running job, a failover in progress) goes back to `interval_sec`.
+        """
+        now = time.monotonic()
+        summary = live.get("summary") if isinstance(live.get("summary"), dict) else {}
+        state = tuple(
+            (n.get("id"), bool(n.get("online")), bool(n.get("overheated")), (n.get("health") or {}).get("battery_status"))
+            for n in summary.get("nodes") or [] if isinstance(n, dict)
+        )
+        with self._live_state_lock:
+            if state != self._fleet_state:
+                self._fleet_state, self._fleet_changed_mono = state, now
+            if now - self._last_viewer_mono <= LIVE_VIEWER_SEC or now - self._fleet_changed_mono <= FLEET_SETTLE_SEC:
+                return interval_sec
+        if summary.get("total_active_jobs") or self.controller.failover.watching() or self.controller.ups_guard.watching():
+            return interval_sec
+        return max(interval_sec, QUIET_SAMPLE_SEC)
+
     def usb_watchdog_status(self) -> dict[str, Any]:
         with self._usb_watchdog_lock:
             wd = self._usb_watchdog
@@ -13631,7 +13696,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def _write_security_headers(self, content_type: str) -> None:
+    def _write_security_headers(self, content_type: str, *, cache_control: str = "no-store") -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -13640,7 +13705,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "Permissions-Policy",
             "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
         )
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         if content_type.startswith("text/html"):
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             self.send_header(
@@ -13681,25 +13746,36 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         """
         use_gz = _accepts_gzip(self.headers.get("Accept-Encoding"))
         body = gz if use_gz else raw
-        self.send_response(int(status))
+        # The browser may keep the body, but asks every time whether it is still the current one.
+        etag = f'"{_body_digest(raw)}{"-gz" if use_gz else ""}"'
+        known = {t.strip().removeprefix("W/") for t in str(self.headers.get("If-None-Match") or "").split(",")}
+        unchanged = int(status) == HTTPStatus.OK and etag in known
+        self.send_response(int(HTTPStatus.NOT_MODIFIED if unchanged else status))
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        if use_gz:
-            self.send_header("Content-Encoding", "gzip")
+        if not unchanged:
+            self.send_header("Content-Length", str(len(body)))
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+        self.send_header("ETag", etag)
         self.send_header("Vary", "Accept-Encoding")
-        self._write_security_headers(content_type)
+        self._write_security_headers(content_type, cache_control="private, no-cache")
         self.end_headers()
-        if head_only:
+        if head_only or unchanged:
             return
         try:
             self.wfile.write(body)
         except OSError:
             pass
 
-    def _send(self, status: int, content_type: str, raw: bytes, *, sampled_mono: float = 0.0) -> None:
+    def _send(
+        self, status: int, content_type: str, raw: bytes, *, sampled_mono: float = 0.0, encoding: str = "",
+    ) -> None:
         self.send_response(int(status))
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+            self.send_header("Vary", "Accept-Encoding")
         if sampled_mono > 0:
             self.send_header("X-PhoneCluster-Sample-Age", f"{max(0.0, time.monotonic() - sampled_mono):.3f}")
         self._write_security_headers(content_type)
@@ -14687,7 +14763,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Waiting for first health sample"})
                 else:
                     live_bytes, sampled_mono = response
-                    self._send(HTTPStatus.OK, "application/json", live_bytes, sampled_mono=sampled_mono)
+                    self.server.note_viewer()
+                    if _accepts_gzip(self.headers.get("Accept-Encoding")):
+                        self._send(HTTPStatus.OK, "application/json", self.server.gzip_live(live_bytes),
+                                   sampled_mono=sampled_mono, encoding="gzip")
+                    else:
+                        self._send(HTTPStatus.OK, "application/json", live_bytes, sampled_mono=sampled_mono)
             elif path == "/api/jobs":
                 self._send_json(HTTPStatus.OK, {"nodes": self.server.controller.get_all_jobs()})
             elif path == "/api/services":
@@ -17662,13 +17743,14 @@ def _collect_live(controller: MasterController) -> dict[str, Any]:
 def _start_background_sampler(
     server: DashboardHTTPServer,
     stop_event: threading.Event,
-    interval_sec: float = 4.0,
+    interval_sec: float = LIVE_SAMPLE_SEC,
 ) -> threading.Thread:
     """Share one fleet sample across dashboard viewers."""
     server.sample_live_in_background = True
     def _loop() -> None:
         while not stop_event.is_set():
             server._live_refresh_event.clear()
+            delay = interval_sec
             try:
                 server.maybe_reload_config()
                 with server._live_sample_lock:
@@ -17681,14 +17763,15 @@ def _start_background_sampler(
                     )
                     if not committed:
                         server._live_refresh_event.set()
+                delay = server.next_sample_delay(live, interval_sec)
             except Exception:
                 LOG.exception("Dashboard live sampling failed")
-            deadline = time.monotonic() + interval_sec
+            deadline = time.monotonic() + delay
             while not stop_event.is_set() and not server._live_refresh_event.is_set():
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
-                server._live_refresh_event.wait(min(0.25, rem))
+                server._live_refresh_event.wait(min(1.0, rem))
 
     t = threading.Thread(target=_loop, name="metrics-sampler", daemon=True)
     t.start()
@@ -17719,19 +17802,18 @@ def serve_dashboard(
         controller.failover._config_path = Path(config_path)
         controller.app_backups._config_path = Path(config_path)
         controller.reliability_daemon = True
-    _start_background_sampler(server, stop_event, interval_sec=4.0)
+    _start_background_sampler(server, stop_event)
 
     sigterm_event = threading.Event()
     watcher_stop = threading.Event()
 
     def _sigterm_watcher() -> None:
-        while not watcher_stop.is_set():
-            if sigterm_event.wait(timeout=0.25):
-                LOG.info("Received SIGTERM; shutting down Master Dashboard...")
-                stop_event.set()
-                server._shutdown_event.set()
-                server.shutdown()
-                return
+        sigterm_event.wait()
+        if not watcher_stop.is_set():
+            LOG.info("Received SIGTERM; shutting down Master Dashboard...")
+            stop_event.set()
+            server._shutdown_event.set()
+            server.shutdown()
 
     threading.Thread(target=_sigterm_watcher, name="dashboard-sigterm", daemon=True).start()
 
@@ -17771,6 +17853,7 @@ def serve_dashboard(
             except ValueError:
                 pass
         watcher_stop.set()
+        sigterm_event.set()  # lets the watcher thread end
         stop_event.set()
         server._shutdown_event.set()
         server.server_close()

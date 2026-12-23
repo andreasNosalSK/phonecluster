@@ -175,7 +175,7 @@ class TestDashboardGzip(unittest.TestCase):
                 self.assertEqual(int(h["content-length"]), len(body))
                 self.assertEqual(gzip.decompress(body).decode("utf-8"), DASHBOARD_HTML)
                 self.assertIn("Content-Security-Policy".lower(), h)
-                self.assertEqual(h.get("cache-control"), "no-store")
+                self.assertEqual(h.get("cache-control"), "private, no-cache")
 
                 h_head, head_body = get("/", "gzip", method="HEAD")
                 self.assertEqual((h_head.get("content-encoding"), h_head["content-length"], head_body),

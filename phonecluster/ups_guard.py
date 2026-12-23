@@ -911,6 +911,11 @@ class ClusterUpsGuard:
 
     # -- one round ---------------------------------------------------------
 
+    def watching(self) -> bool:
+        """True while a possible power cut is being judged. Not during one: slow polls then save the phones' batteries."""
+        with self._lock:
+            return self._state == "ac_power" and self._discharging_streak > 0
+
     def tick(self, snapshots: list[Any], *, now: float | None = None) -> dict[str, Any]:
         """Evaluate one UPS poll cycle over live node snapshots. Slow app actions run in the background."""
         ts = float(self._now_fn() if now is None else now)

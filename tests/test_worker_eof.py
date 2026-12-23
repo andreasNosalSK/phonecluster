@@ -4,10 +4,12 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from phonecluster import worker
@@ -113,30 +115,38 @@ class TestWorkerPipeEOF(unittest.TestCase):
             self.assertTrue(job.reaped)
 
     def test_concurrent_cancellation_after_eof_does_not_deadlock(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        closed = Path(tmp.name) / "closed"
         code = (
-            "import os, time\n"
+            "import os, sys, time\n"
             "os.write(1, b'ready\\n')\n"
             "os.close(1)\n"
             "os.close(2)\n"
-            "time.sleep(5.0)\n"
+            "open(sys.argv[1], 'w').close()\n"
+            "time.sleep(20.0)\n"
         )
         with subprocess.Popen(
-            [sys.executable, "-c", code],
+            [sys.executable, "-c", code, str(closed)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
         ) as proc:
             job = worker.ActiveJob("job-cancel", "cancel", time.monotonic(), process=proc)
 
+            cancelled_at: list[float] = []
+
             def cancel_soon() -> None:
+                while not closed.exists():  # a busy computer needs a while to start the program
+                    time.sleep(0.01)
                 time.sleep(0.05)
+                cancelled_at.append(time.monotonic())
                 worker._terminate_process_group(proc, job=job)
 
             canceller = threading.Thread(target=cancel_soon, daemon=True)
             canceller.start()
-            t0 = time.monotonic()
-            rc, out, _err, timed_out = worker._run_process_bounded(proc, timeout_sec=5.0, job=job)
-            elapsed = time.monotonic() - t0
+            rc, out, _err, timed_out = worker._run_process_bounded(proc, timeout_sec=15.0, job=job)
+            elapsed = time.monotonic() - cancelled_at[0]
             canceller.join(timeout=2.0)
             self.assertFalse(timed_out)
             self.assertNotEqual(rc, 0)

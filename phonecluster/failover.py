@@ -441,6 +441,10 @@ class FailoverManager:
             ingress = IngressManager(self.controller)
         return ingress, save
 
+    def watching(self) -> bool:
+        """True while a phone is being judged (gone, or back but not yet trusted), so polls should be close together."""
+        return any(w.state in (SUSPECT, RECOVERING) for w in list(self.tracker.nodes.values()))
+
     # -- daemon tick ------------------------------------------------------
 
     def tick(self, snapshots: list[Any]) -> list[tuple[str, str]]:
