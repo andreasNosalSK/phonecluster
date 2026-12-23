@@ -18,14 +18,16 @@
       "tier": null
     },
     {
-      "app": "prometheus",
+      "app": "node-exporter",
       "env": {},
       "node": null,
       "tier": null
     },
     {
-      "app": "node-exporter",
-      "env": {},
+      "app": "prometheus",
+      "env": {
+        "SCRAPE_TARGETS": "{{service:node-exporter}}"
+      },
       "node": null,
       "tier": null
     }

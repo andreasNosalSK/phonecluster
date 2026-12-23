@@ -1,0 +1,43 @@
+{
+  "name": "family-history-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "dokuwiki",
+    "photoprism",
+    "paperless-ngx",
+    "valkey",
+    "stack"
+  ],
+  "hardware_notes": "One page per person in DokuWiki, pictures in PhotoPrism and scanned letters in Paperless.",
+  "description": "Write the family history with photos and letters",
+  "services": [
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "photoprism",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

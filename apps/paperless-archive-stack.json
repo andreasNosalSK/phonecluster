@@ -22,7 +22,10 @@
     },
     {
       "app": "paperless-ngx",
-      "env": {},
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
       "node": null,
       "tier": null
     }

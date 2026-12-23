@@ -28,7 +28,9 @@
     },
     {
       "app": "grafana",
-      "env": {},
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
       "node": null,
       "tier": null
     }

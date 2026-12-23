@@ -1,0 +1,33 @@
+{
+  "name": "meal-planning-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "mealie",
+    "grocy",
+    "radicale",
+    "stack"
+  ],
+  "hardware_notes": "Mealie plans and makes shopping lists, Grocy knows your stock. Change Grocy's and Mealie's public default logins first.",
+  "description": "Plan the week's meals and use up what is in the pantry",
+  "services": [
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

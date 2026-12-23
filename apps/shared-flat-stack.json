@@ -1,0 +1,40 @@
+{
+  "name": "shared-flat-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "ihatemoney",
+    "donetick",
+    "kitchenowl",
+    "pairdrop",
+    "stack"
+  ],
+  "hardware_notes": "IHateMoney settles who owes what. PairDrop sends files between phones and laptops in the flat.",
+  "description": "Living together: costs, cleaning, shopping and sharing files",
+  "services": [
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

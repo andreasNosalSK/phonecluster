@@ -1,0 +1,33 @@
+{
+  "name": "gaming-night-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "scribble-rs",
+    "luanti",
+    "mumble-server",
+    "stack"
+  ],
+  "hardware_notes": "Runs on old phones and plays in the browser or with a free client. No accounts needed.",
+  "description": "Games evening with drawing, blocks and voice chat",
+  "services": [
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "luanti",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "name": "home-security-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "homeassistant",
+    "mosquitto",
+    "zigbee2mqtt",
+    "mediamtx-cam-hub",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Use the Manual alarm panel in Home Assistant with Zigbee door and motion sensors. It is a help, not a replacement for a certified alarm.",
+  "description": "Alarm system from door sensors, cameras and phone alerts",
+  "same_node": true,
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zigbee2mqtt",
+      "env": {
+        "ZIGBEE2MQTT_CONFIG_MQTT_SERVER": "mqtt://{{service:mosquitto}}",
+        "ZIGBEE2MQTT_CONFIG_SERIAL_PORT": "tcp://{{master:host}}:6638"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

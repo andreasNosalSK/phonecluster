@@ -1,0 +1,26 @@
+{
+  "name": "laptop-backup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "restic-rest-server",
+    "healthchecks",
+    "stack"
+  ],
+  "hardware_notes": "Add a Healthchecks ping to the end of each backup job.",
+  "description": "Backups of your laptops that tell you when they stop",
+  "services": [
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

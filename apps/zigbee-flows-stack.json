@@ -1,0 +1,44 @@
+{
+  "name": "zigbee-flows-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "mosquitto",
+    "zigbee2mqtt",
+    "nodered-plc-lab",
+    "stack"
+  ],
+  "hardware_notes": "A light alternative to Home Assistant. Zigbee2MQTT publishes your devices, Node-RED reacts to them. Share the Zigbee stick on the Pi first: pc serial-bridge add.",
+  "description": "Zigbee buttons, lamps and sensors automated with Node-RED",
+  "same_node": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zigbee2mqtt",
+      "env": {
+        "ZIGBEE2MQTT_CONFIG_MQTT_SERVER": "mqtt://{{service:mosquitto}}",
+        "ZIGBEE2MQTT_CONFIG_SERIAL_PORT": "tcp://{{master:host}}:6638"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

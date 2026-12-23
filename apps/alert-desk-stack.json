@@ -19,7 +19,9 @@
     },
     {
       "app": "karma",
-      "env": {},
+      "env": {
+        "ALERTMANAGER_URI": "http://{{service:alertmanager}}"
+      },
       "node": null,
       "tier": null
     },

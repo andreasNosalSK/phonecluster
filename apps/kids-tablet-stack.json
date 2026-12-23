@@ -1,0 +1,40 @@
+{
+  "name": "kids-tablet-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "kiwix-offline-wiki",
+    "jellyfin",
+    "audiobookshelf",
+    "adguard-home",
+    "stack"
+  ],
+  "hardware_notes": "Your own films, audiobooks and encyclopedia. AdGuard Home can block the rest for the tablet. Kiwix needs a .zim file.",
+  "description": "A tablet for children with only what you chose",
+  "services": [
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

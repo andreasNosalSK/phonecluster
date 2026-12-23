@@ -25,7 +25,10 @@
     },
     {
       "app": "mongo-express",
-      "env": {},
+      "env": {
+        "ME_CONFIG_MONGODB_SERVER": "{{service:mongodb:host}}",
+        "ME_CONFIG_MONGODB_PORT": "{{service:mongodb:port}}"
+      },
       "node": null,
       "tier": null
     }

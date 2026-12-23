@@ -1,0 +1,35 @@
+{
+  "name": "ai-chat-choice-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "hollama",
+    "lobe-chat",
+    "stack"
+  ],
+  "hardware_notes": "Both talk to Ollama. Hollama is small, LobeChat has more features. Models must be downloaded once.",
+  "description": "Two chat pages for the same AI models",
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "hollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lobe-chat",
+      "env": {
+        "OLLAMA_PROXY_URL": "http://{{service:ollama}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

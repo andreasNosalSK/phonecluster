@@ -1,0 +1,26 @@
+{
+  "name": "shopping-list-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "kitchenowl",
+    "grocy",
+    "stack"
+  ],
+  "hardware_notes": "KitchenOwl for the list in the shop, Grocy for stock and best-before dates. Change Grocy's public default login first.",
+  "description": "Shopping lists that know what is still in the cupboard",
+  "services": [
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

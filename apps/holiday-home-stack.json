@@ -1,0 +1,48 @@
+{
+  "name": "holiday-home-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "homeassistant",
+    "mosquitto",
+    "uptime-kuma",
+    "ddns-updater",
+    "stack"
+  ],
+  "hardware_notes": "Heating, leak sensors and a notice when the connection drops. Reach it through a VPN, not an open port.",
+  "description": "Look after a holiday home from far away",
+  "same_node": true,
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1280
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 384
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

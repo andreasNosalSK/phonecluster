@@ -1,0 +1,26 @@
+{
+  "name": "family-wiki-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "dokuwiki",
+    "pigallery2",
+    "stack"
+  ],
+  "hardware_notes": "Write down what only one person knows. DokuWiki stores plain text files, easy to back up.",
+  "description": "How the heating works, and other family knowledge",
+  "services": [
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "web-folder-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "rclone-webdav",
+    "filebrowser",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "WebDAV works with many phone apps. Store its login in Vaultwarden.",
+  "description": "Folders that any app can open",
+  "services": [
+    {
+      "app": "rclone-webdav",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "filebrowser",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

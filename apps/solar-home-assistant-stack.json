@@ -1,0 +1,33 @@
+{
+  "name": "solar-home-assistant-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "evcc",
+    "homeassistant",
+    "mosquitto",
+    "stack"
+  ],
+  "hardware_notes": "evcc has its own Home Assistant integration. Turn on MQTT in evcc if you want its values in other apps.",
+  "description": "Solar surplus charging together with Home Assistant",
+  "services": [
+    {
+      "app": "evcc",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

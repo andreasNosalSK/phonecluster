@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "monitoring",
   "tags": ["grafana", "dashboards", "metrics", "observability"],
-  "hardware_notes": "ARM64 Grafana visualization dashboard on Tier 3 Snap Docker (3002/tcp -> internal 3000) with Snap-safe storage.",
+  "hardware_notes": "Dashboards on 3002/tcp. Templates connect it to Prometheus, Loki and InfluxDB by themselves; alone, set PROMETHEUS_URL, LOKI_URL or INFLUXDB_URL. Login: pc apps credentials grafana.",
   "description": "Grafana OSS Telemetry & Lab Metrics Visualization Server (3002/tcp)",
   "arch": "arm64",
   "min_ram_mb": 384,
@@ -20,12 +20,19 @@
   "env_defaults": {
     "GF_SECURITY_ADMIN_USER": "admin",
     "GF_SECURITY_ADMIN_PASSWORD": "{{secret:grafana}}",
-    "GF_PLUGINS_PREINSTALL_AUTO_UPDATE": "false"
+    "GF_PLUGINS_PREINSTALL_AUTO_UPDATE": "false",
+    "PROMETHEUS_URL": "",
+    "LOKI_URL": "",
+    "INFLUXDB_URL": "",
+    "INFLUXDB_TOKEN": "{{secret:influxdb-token}}"
   },
   "adapters": {
     "tier3_docker": {
       "image": "grafana/grafana-oss:latest",
       "network_mode": "bridge",
+      "install_script": "scripts/apps/grafana_start.sh",
+      "entrypoint": "/bin/sh",
+      "command": ["/var/lib/grafana/grafana_start.sh"],
       "mounts": [{ "subpath": "data", "container": "/var/lib/grafana" }],
       "env": {},
       "run_as_worker_user": true,

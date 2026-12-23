@@ -1,0 +1,33 @@
+{
+  "name": "road-trip-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "traccar",
+    "pigallery2",
+    "memos-notes",
+    "stack"
+  ],
+  "hardware_notes": "Traccar records the route from a phone, Memos keeps the notes of the day, PiGallery 2 shows the pictures.",
+  "description": "Your route, photos and a travel diary",
+  "services": [
+    {
+      "app": "traccar",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

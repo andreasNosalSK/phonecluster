@@ -1,0 +1,35 @@
+{
+  "name": "home-certificates-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "step-ca",
+    "caddy-local-https",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Install the root certificate on your devices once. Caddy then serves your apps over HTTPS.",
+  "description": "Green padlocks for pages at home",
+  "services": [
+    {
+      "app": "step-ca",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "caddy-local-https",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

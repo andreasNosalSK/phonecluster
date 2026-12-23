@@ -1,0 +1,33 @@
+{
+  "name": "music-files-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "samba-share",
+    "navidrome",
+    "syncthing",
+    "stack"
+  ],
+  "hardware_notes": "Copy albums over the network and listen to them from anywhere with a Subsonic app.",
+  "description": "One music folder for computers, phones and the server",
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

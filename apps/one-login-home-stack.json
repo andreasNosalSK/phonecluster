@@ -1,0 +1,33 @@
+{
+  "name": "one-login-home-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "pocket-id",
+    "tinyauth",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Pocket ID signs you in with a fingerprint, and Tinyauth protects apps that have no login.",
+  "description": "One passkey for all apps at home",
+  "services": [
+    {
+      "app": "pocket-id",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tinyauth",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

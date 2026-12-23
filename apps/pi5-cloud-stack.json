@@ -1,0 +1,42 @@
+{
+  "name": "pi5-cloud-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "raspberry-pi-5",
+    "nextcloud",
+    "vaultwarden",
+    "kopia",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Nextcloud for files and calendars, Vaultwarden for passwords. Point Kopia at a USB disk or another phone.",
+  "description": "Your own cloud on one Pi 5, with backups and a watchdog",
+  "same_node": true,
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

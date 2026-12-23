@@ -1,0 +1,35 @@
+{
+  "name": "server-health-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "beszel-hub",
+    "uptime-kuma",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Install the small Beszel agent on each computer. It shows load, memory, disks and temperature.",
+  "description": "How the computers and phones are doing",
+  "services": [
+    {
+      "app": "beszel-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

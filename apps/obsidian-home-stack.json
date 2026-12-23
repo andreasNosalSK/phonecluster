@@ -1,0 +1,26 @@
+{
+  "name": "obsidian-home-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "obsidian-livesync",
+    "syncthing",
+    "stack"
+  ],
+  "hardware_notes": "LiveSync is the server for Obsidian's Self-hosted LiveSync plugin. Syncthing is the simple alternative.",
+  "description": "Obsidian notes on every device without a subscription",
+  "services": [
+    {
+      "app": "obsidian-livesync",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

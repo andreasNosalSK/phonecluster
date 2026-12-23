@@ -1,0 +1,33 @@
+{
+  "name": "learn-programming-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "code-server",
+    "it-tools",
+    "excalidraw",
+    "stack"
+  ],
+  "hardware_notes": "VS Code in the browser, small helpers and a place to draw how it works.",
+  "description": "Learn to program in the browser, also on a tablet",
+  "services": [
+    {
+      "app": "code-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "it-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

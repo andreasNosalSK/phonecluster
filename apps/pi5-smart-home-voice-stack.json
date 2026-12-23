@@ -1,0 +1,52 @@
+{
+  "name": "pi5-smart-home-voice-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "homeassistant",
+    "mosquitto",
+    "wyoming-whisper",
+    "wyoming-piper",
+    "wyoming-openwakeword",
+    "stack"
+  ],
+  "hardware_notes": "Speech is understood on the Pi, not in the cloud. In Home Assistant add the Wyoming integration once for each of the three voice apps, then pick them under Voice assistants.",
+  "description": "Private voice assistant for the home, on one Raspberry Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-whisper",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-piper",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-openwakeword",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

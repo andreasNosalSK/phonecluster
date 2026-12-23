@@ -1,0 +1,33 @@
+{
+  "name": "guest-files-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "pairdrop",
+    "picoshare",
+    "gokapi",
+    "stack"
+  ],
+  "hardware_notes": "PairDrop works between devices in the same Wi-Fi. PicoShare and Gokapi make links that expire.",
+  "description": "Swap files with guests, without accounts",
+  "services": [
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "picoshare",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gokapi",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

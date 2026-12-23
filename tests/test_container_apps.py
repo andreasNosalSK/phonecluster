@@ -48,9 +48,24 @@ def _add_case(app: str, tier: int) -> None:
     setattr(ContainerAppTests, f"test_tier{tier}_{app.replace('-', '_')}", test)
 
 
+def _add_stack_case(name: str) -> None:
+    def test(self: ContainerAppTests) -> None:
+        outcome = ca.run_stack(name, self.engine)
+        print("\n" + outcome.report(), flush=True)
+        if not outcome.ok:
+            self.fail(f"{outcome.report()}\n--- log tail ---\n{outcome.logs[-6000:]}")
+
+    test.__doc__ = f"{name} as a whole"
+    setattr(ContainerAppTests, f"test_stack_{name.replace('-', '_')}", test)
+
+
 if ENABLED:
-    for _app, _tier in ca.selected_cases():
+    _cases = ca.selected_cases()
+    for _app, _tier in _cases:
         _add_case(_app, _tier)
+    for _stack, _trigger in ca.STACK_TRIGGERS.items():
+        if (_trigger, 3) in _cases:
+            _add_stack_case(_stack)
 else:
     ContainerAppTests.test_opt_in = lambda self: None  # type: ignore[attr-defined]
 

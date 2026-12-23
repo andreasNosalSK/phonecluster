@@ -1,0 +1,33 @@
+{
+  "name": "intruder-alarm-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "cowrie-honeypot",
+    "ntfy-alerts",
+    "victorialogs",
+    "stack"
+  ],
+  "hardware_notes": "Cowrie pretends to be a weak computer. Keep it inside your network; never open it to the internet.",
+  "description": "Notice when something strange knocks on your network",
+  "services": [
+    {
+      "app": "cowrie-honeypot",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "victorialogs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

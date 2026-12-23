@@ -1,0 +1,33 @@
+{
+  "name": "family-chores-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "donetick",
+    "kitchenowl",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Donetick rotates the chores and reminds people; KitchenOwl holds the shopping list.",
+  "description": "Who does what at home, fairly shared",
+  "services": [
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

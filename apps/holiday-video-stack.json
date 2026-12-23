@@ -1,0 +1,33 @@
+{
+  "name": "holiday-video-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "jellyfin",
+    "kdenlive",
+    "nextcloud",
+    "stack"
+  ],
+  "hardware_notes": "Collect clips in Nextcloud, cut them in Kdenlive in the browser and watch the result in Jellyfin.",
+  "description": "Cut the holiday film and show it on the TV",
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kdenlive",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

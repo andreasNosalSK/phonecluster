@@ -1,0 +1,33 @@
+{
+  "name": "writer-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "silverbullet",
+    "languagetool",
+    "stirling-pdf",
+    "stack"
+  ],
+  "hardware_notes": "Write in Markdown, check grammar in many languages, and put the PDF together in Stirling.",
+  "description": "Write a book or thesis",
+  "services": [
+    {
+      "app": "silverbullet",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

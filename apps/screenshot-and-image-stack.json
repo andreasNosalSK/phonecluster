@@ -1,0 +1,33 @@
+{
+  "name": "screenshot-and-image-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "mazanoke",
+    "gimp",
+    "pigallery2",
+    "stack"
+  ],
+  "hardware_notes": "Mazanoke makes images smaller in the browser, GIMP does the real work. Change PiGallery's public default login first.",
+  "description": "Shrink, fix and show pictures without uploading them",
+  "services": [
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gimp",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

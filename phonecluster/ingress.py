@@ -45,6 +45,7 @@ from .tls_ca import (
     build_ingress_server_ssl_context,
     init_local_cluster_ca,
 )
+from .workertls import is_same_host_endpoint
 
 LOG = logging.getLogger("phonecluster.ingress")
 
@@ -1054,13 +1055,43 @@ class IngressManager:
             init_local_cluster_ca(config=cfg, ca_dir=self._ca_dir)
             return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
 
+    def served_directly(self, route: IngressRouteConfig) -> bool:
+        """True when the app already answers on this very port of this computer, because it runs here.
+
+        A listener would then compete with the app for the port: whichever starts first after a reboot
+        wins, and the listener would relay to itself.
+        """
+        if route.tls or int(route.listen_port) != int(route.target_port):
+            return False
+        try:
+            node, ip = resolve_registered_target(self.controller, route.target_node)
+        except (KeyError, ValueError):
+            return False
+        if node.adb is not None or "usb-mode:adb" in (node.tags or []):
+            return False  # 127.0.0.1 is a tunnel to a phone here
+        return is_same_host_endpoint(ip)
+
+    def release_app_ports(self, app_name: str) -> int:
+        """Stop this app's plain listeners, so its container can take the same ports on this computer."""
+        with self._lock:
+            keys = [k for k, p in self._proxies.items() if p.route.app_name == app_name and not p.route.tls]
+            for key in keys:
+                self._proxies.pop(key).stop()
+            return len(keys)
+
     def _start_proxy_locked(
         self,
         route: IngressRouteConfig,
         *,
         ssl_context: "ssl.SSLContext | None" = None,
-    ) -> TcpIngressProxy | UdpIngressProxy:
+    ) -> TcpIngressProxy | UdpIngressProxy | None:
         key = (route.proto, int(route.listen_port))
+        if self.served_directly(route):
+            old = self._proxies.pop(key, None)
+            if old is not None:
+                old.stop()
+            self._errors.pop(key, None)
+            return None
         # Build or auto-initialize TLS context before tearing down any existing listener.
         ctx = ssl_context if ssl_context is not None else self._ensure_tls_context(route)
         old = self._proxies.pop(key, None)
@@ -1155,7 +1186,10 @@ class IngressManager:
                 proxy = self._proxies.get(key)
                 try:
                     self._validate_route_against_cluster(route)
-                    if proxy is not None and proxy.is_running:
+                    if proxy is None and self.served_directly(route):
+                        self._errors.pop(key, None)
+                        continue
+                    if proxy is not None and proxy.is_running and not self.served_directly(route):
                         if proxy.route == route:
                             continue
                         moved = replace(proxy.route, target_node=route.target_node,
@@ -1400,6 +1434,11 @@ class IngressManager:
             offline = [r.listen_port for r in previous if r.enabled and not r.app_name
                        and r.target_node == source and (r.proto, r.target_port) in port_map]
             for route in targets:
+                if self.served_directly(route):
+                    old = self._proxies.pop((route.proto, route.listen_port), None)
+                    if old is not None:
+                        old.stop()
+                    continue
                 proxy = self._proxies.get((route.proto, route.listen_port))
                 if proxy is not None and proxy.is_running:
                     intended = replace(proxy.route, target_node=route.target_node, target_port=route.target_port)
@@ -1434,8 +1473,9 @@ class IngressManager:
                 _, t_ip = resolve_registered_target(self.controller, route.target_node)
             except (KeyError, ValueError):
                 t_ip = ""
+        direct = proxy is None and route.enabled and self.served_directly(route)
         st = proxy.stats() if proxy is not None else {
-            "running": False,
+            "running": direct,
             "bound_port": route.listen_port,
             "tls": bool(route.tls),
             "active_connections": 0,
@@ -1462,6 +1502,7 @@ class IngressManager:
             "enabled": route.enabled,
             "tls": bool(route.tls),
             "allow_from": list(route.allow_from),
+            "direct": direct,
             **st,
         }
 

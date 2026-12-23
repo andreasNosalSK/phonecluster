@@ -1,0 +1,33 @@
+{
+  "name": "phone-backup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "syncthing",
+    "nextcloud",
+    "restic-rest-server",
+    "stack"
+  ],
+  "hardware_notes": "Syncthing or the Nextcloud app sends pictures, and restic keeps older versions.",
+  "description": "Copies of what is on your phones",
+  "services": [
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

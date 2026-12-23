@@ -1,0 +1,36 @@
+{
+  "name": "manga-library-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "komga",
+    "yamtrack",
+    "valkey",
+    "stack"
+  ],
+  "hardware_notes": "Komga works with Tachiyomi-style reader apps; Yamtrack counts chapters.",
+  "description": "Manga and comics, and which volume comes next",
+  "services": [
+    {
+      "app": "komga",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "yamtrack",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

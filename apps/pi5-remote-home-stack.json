@@ -1,0 +1,44 @@
+{
+  "name": "pi5-remote-home-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "raspberry-pi-5",
+    "ddns-updater",
+    "vaultwarden",
+    "homepage-portal",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "The DDNS updater keeps your domain on your changing address. Use a VPN for access from outside.",
+  "description": "Reach home under a fixed name",
+  "same_node": true,
+  "services": [
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

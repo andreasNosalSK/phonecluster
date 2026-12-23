@@ -1,0 +1,33 @@
+{
+  "name": "car-household-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "lubelogger",
+    "actual-budget",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "LubeLogger records fuel, services and repairs, and Actual puts them into the family budget.",
+  "description": "What the car really costs",
+  "services": [
+    {
+      "app": "lubelogger",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "actual-budget",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

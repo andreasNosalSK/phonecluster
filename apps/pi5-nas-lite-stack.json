@@ -1,0 +1,45 @@
+{
+  "name": "pi5-nas-lite-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "raspberry-pi-5",
+    "samba-share",
+    "filebrowser",
+    "syncthing",
+    "restic-rest-server",
+    "stack"
+  ],
+  "hardware_notes": "Network folders, a file manager in the browser, and a place where your computers store their backups.",
+  "description": "Small network storage for a Pi with 4 GB",
+  "same_node": true,
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "filebrowser",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 384
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

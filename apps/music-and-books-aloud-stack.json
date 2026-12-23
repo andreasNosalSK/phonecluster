@@ -1,0 +1,38 @@
+{
+  "name": "music-and-books-aloud-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "music-assistant",
+    "audiobookshelf",
+    "homeassistant",
+    "stack"
+  ],
+  "hardware_notes": "Add Audiobookshelf as a provider in Music Assistant to continue a book on another speaker.",
+  "description": "Music, podcasts and audiobooks on the speakers at home",
+  "same_node": true,
+  "services": [
+    {
+      "app": "music-assistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

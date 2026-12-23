@@ -1,0 +1,40 @@
+{
+  "name": "slow-internet-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "speedtest-tracker",
+    "smokeping",
+    "myspeed",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Speed tests all day and SmokePing's graphs of delay and lost packets, ready to print.",
+  "description": "Prove to your provider that the line is bad",
+  "services": [
+    {
+      "app": "speedtest-tracker",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "smokeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "myspeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

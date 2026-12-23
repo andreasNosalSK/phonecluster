@@ -1,0 +1,54 @@
+{
+  "name": "openhab-zigbee-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "openhab",
+    "mosquitto",
+    "zigbee2mqtt",
+    "influxdb",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Add the MQTT binding in openHAB with the Mosquitto login, and the InfluxDB persistence service for history.",
+  "description": "openHAB with Zigbee devices and history",
+  "same_node": true,
+  "services": [
+    {
+      "app": "openhab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zigbee2mqtt",
+      "env": {
+        "ZIGBEE2MQTT_CONFIG_MQTT_SERVER": "mqtt://{{service:mosquitto}}",
+        "ZIGBEE2MQTT_CONFIG_SERIAL_PORT": "tcp://{{master:host}}:6638"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

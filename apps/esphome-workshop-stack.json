@@ -1,0 +1,64 @@
+{
+  "name": "esphome-workshop-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "esphome-builder",
+    "mosquitto",
+    "influxdb",
+    "mqtt-recorder",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Flash ESP boards in ESPHome and give them an mqtt: block that points at Mosquitto. The values are recorded and can be charted in Grafana.",
+  "description": "Build your own Wi-Fi sensors and see their values as charts",
+  "same_node": true,
+  "services": [
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mqtt-recorder",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}",
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "limits": {
+        "max_ram_mb": 128
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

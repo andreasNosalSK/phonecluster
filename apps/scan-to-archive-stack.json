@@ -1,0 +1,36 @@
+{
+  "name": "scan-to-archive-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "samba-share",
+    "paperless-ngx",
+    "valkey",
+    "stack"
+  ],
+  "hardware_notes": "Let the scanner save to the network folder, then copy the files to Paperless's consume folder. It reads the text.",
+  "description": "Scanner to searchable archive",
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

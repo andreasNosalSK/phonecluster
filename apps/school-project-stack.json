@@ -1,0 +1,40 @@
+{
+  "name": "school-project-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "etherpad",
+    "excalidraw",
+    "drawio",
+    "pairdrop",
+    "stack"
+  ],
+  "hardware_notes": "Write, sketch and draw diagrams together in the browser, and swap files without accounts.",
+  "description": "Group work for school",
+  "services": [
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

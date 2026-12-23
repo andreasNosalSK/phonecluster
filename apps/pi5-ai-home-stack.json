@@ -1,0 +1,35 @@
+{
+  "name": "pi5-ai-home-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "raspberry-pi-5",
+    "ollama",
+    "open-webui",
+    "stack"
+  ],
+  "hardware_notes": "Open WebUI is already connected to Ollama. Download a small model first, for example llama3.2:1b or qwen2.5:3b. Expect a few words per second.",
+  "description": "Private AI chat on one Raspberry Pi 5 with 8 GB",
+  "same_node": true,
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 4096
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "open-webui",
+      "env": {
+        "ENABLE_OLLAMA_API": "true",
+        "OLLAMA_BASE_URL": "http://{{service:ollama}}",
+        "ENABLE_OPENAI_API": "false"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

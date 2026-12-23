@@ -1,0 +1,38 @@
+{
+  "name": "whole-home-audio-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "music-assistant",
+    "homeassistant",
+    "navidrome",
+    "stack"
+  ],
+  "hardware_notes": "Music Assistant plays on Sonos, Chromecast, AirPlay and more. Connect it to Navidrome with the Subsonic provider, and to Home Assistant for automations.",
+  "description": "Your own music on every speaker in the house",
+  "same_node": true,
+  "services": [
+    {
+      "app": "music-assistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

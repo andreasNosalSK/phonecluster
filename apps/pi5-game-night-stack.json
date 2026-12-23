@@ -1,0 +1,45 @@
+{
+  "name": "pi5-game-night-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "raspberry-pi-5",
+    "luanti",
+    "minecraft-bedrock",
+    "mumble-server",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Two block worlds and voice chat. The Bedrock server suits about five players on a Pi.",
+  "description": "Game server for the family on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "luanti",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "minecraft-bedrock",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 2560
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

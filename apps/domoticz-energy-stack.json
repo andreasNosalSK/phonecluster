@@ -1,0 +1,50 @@
+{
+  "name": "domoticz-energy-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "domoticz",
+    "mosquitto",
+    "influxdb",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Domoticz needs little memory. Send its values to InfluxDB under Setup, Data push. Change Domoticz's public default login first.",
+  "description": "Light home automation with energy charts",
+  "same_node": true,
+  "services": [
+    {
+      "app": "domoticz",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 768
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

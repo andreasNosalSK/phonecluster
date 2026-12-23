@@ -1,0 +1,33 @@
+{
+  "name": "minecraft-family-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "minecraft-bedrock",
+    "mumble-server",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Bedrock works with phones, tablets and consoles. Mumble is the voice chat, Uptime Kuma shows whether the world is up.",
+  "description": "A Minecraft world only for the family",
+  "services": [
+    {
+      "app": "minecraft-bedrock",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

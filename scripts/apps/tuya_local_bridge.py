@@ -29,6 +29,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -170,6 +171,38 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
         raise
 
 
+def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes, *, retain: bool = False) -> None:
+    """One MQTT 3.1.1 message at QoS 0, for containers without the `mosquitto_pub` program."""
+
+    def text(value: str) -> bytes:
+        raw = value.encode("utf-8")
+        return len(raw).to_bytes(2, "big") + raw
+
+    def packet(kind: int, body: bytes) -> bytes:
+        size, head = len(body), bytearray([kind])
+        while True:
+            size, digit = divmod(size, 128)
+            head.append(digit | (0x80 if size else 0))
+            if not size:
+                return bytes(head) + body
+
+    login = bool(username and password)
+    hello = text("MQTT") + bytes([4, 0xC2 if login else 0x02]) + (30).to_bytes(2, "big") + text(f"pc-{os.getpid()}-{time.time_ns() % 10**9}")
+    if login:
+        hello += text(username) + text(password)
+    with socket.create_connection((host, port), timeout=4.0) as sock:
+        sock.sendall(packet(0x10, hello))
+        reply = b""
+        while len(reply) < 4:
+            chunk = sock.recv(4 - len(reply))
+            if not chunk:
+                raise OSError("the MQTT broker closed the connection")
+            reply += chunk
+        if reply[0] != 0x20 or reply[3] != 0:
+            raise OSError(f"the MQTT broker refused the login (code {reply[3]})")
+        sock.sendall(packet(0x31 if retain else 0x30, text(topic) + payload) + b"\xe0\x00")
+
+
 class TuyaLocalBridge:
     """LAN-only Tuya device registry and DPS dispatcher."""
 
@@ -243,10 +276,14 @@ class TuyaLocalBridge:
         _atomic_write_json(self.devices_path, self.devices, mode=0o600)
 
     def _publish_mqtt(self, dev_id: str, payload: dict[str, Any]) -> None:
-        if not self.mqtt_host or not _ID_RE.fullmatch(dev_id) or not shutil.which("mosquitto_pub"):
+        if not self.mqtt_host or not _ID_RE.fullmatch(dev_id):
             return
         try:
             raw = json.dumps(payload, allow_nan=False).encode("utf-8")
+            if not shutil.which("mosquitto_pub"):
+                mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
+                                    f"phonecluster/tuya/{dev_id}/state", raw)
+                return
             subprocess.run(
                 [
                     "mosquitto_pub",

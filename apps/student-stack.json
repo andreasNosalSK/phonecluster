@@ -1,0 +1,40 @@
+{
+  "name": "student-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "vikunja",
+    "trilium",
+    "excalidraw",
+    "languagetool",
+    "stack"
+  ],
+  "hardware_notes": "Trilium for structured notes, Excalidraw for diagrams, LanguageTool to check essays without sending them away.",
+  "description": "Study: tasks, notes, sketches and clean writing",
+  "services": [
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

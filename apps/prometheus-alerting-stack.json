@@ -39,7 +39,9 @@
     },
     {
       "app": "grafana",
-      "env": {},
+      "env": {
+        "PROMETHEUS_URL": "http://{{service:prometheus}}"
+      },
       "node": null,
       "tier": null
     }

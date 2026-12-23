@@ -1,0 +1,33 @@
+{
+  "name": "remote-help-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "sshwifty",
+    "ddns-updater",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "A terminal in the browser and a notice when their devices go offline. Put it behind a VPN.",
+  "description": "Help relatives with their computer from afar",
+  "services": [
+    {
+      "app": "sshwifty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

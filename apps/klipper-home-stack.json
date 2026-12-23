@@ -1,0 +1,33 @@
+{
+  "name": "klipper-home-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "mainsail",
+    "spoolman",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Mainsail talks to Moonraker on your printer. Add Spoolman's address to moonraker.conf.",
+  "description": "Klipper printer with filament stock and messages",
+  "services": [
+    {
+      "app": "mainsail",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

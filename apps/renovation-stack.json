@@ -1,0 +1,40 @@
+{
+  "name": "renovation-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "vikunja",
+    "homebox",
+    "actual-budget",
+    "drawio",
+    "stack"
+  ],
+  "hardware_notes": "Tasks in Vikunja, costs in Actual, floor plans in draw.io, and paint codes and receipts in Homebox.",
+  "description": "Renovate with a plan, a budget and drawings",
+  "services": [
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "actual-budget",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

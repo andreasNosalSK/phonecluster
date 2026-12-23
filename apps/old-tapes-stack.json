@@ -1,0 +1,33 @@
+{
+  "name": "old-tapes-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "jellyfin",
+    "kdenlive",
+    "copyparty",
+    "stack"
+  ],
+  "hardware_notes": "Upload the digitised files with Copyparty, trim them in Kdenlive and put them into Jellyfin.",
+  "description": "Save old video tapes and cassettes",
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kdenlive",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

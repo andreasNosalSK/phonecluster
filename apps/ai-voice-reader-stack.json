@@ -1,0 +1,26 @@
+{
+  "name": "ai-voice-reader-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "kokoro-tts",
+    "readeck",
+    "stack"
+  ],
+  "hardware_notes": "Readeck saves the article, and Kokoro speaks the text with a natural voice.",
+  "description": "Have articles read aloud",
+  "services": [
+    {
+      "app": "kokoro-tts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "readeck",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

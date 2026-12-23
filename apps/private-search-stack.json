@@ -1,0 +1,33 @@
+{
+  "name": "private-search-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "searxng",
+    "whoogle",
+    "adguard-home",
+    "stack"
+  ],
+  "hardware_notes": "Two private search pages to compare. Set the one you like as the browser's search engine.",
+  "description": "Search the web without a profile",
+  "services": [
+    {
+      "app": "searxng",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "whoogle",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

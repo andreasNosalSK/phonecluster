@@ -1,0 +1,33 @@
+{
+  "name": "family-tracker-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "traccar",
+    "homeassistant",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Traccar receives the positions, and Home Assistant reacts to them, for example to open the garage.",
+  "description": "Family phones and the car on a private map",
+  "services": [
+    {
+      "app": "traccar",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

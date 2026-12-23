@@ -1,0 +1,61 @@
+{
+  "name": "pi5-sensor-database-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "raspberry-pi-5",
+    "influxdb",
+    "mosquitto",
+    "mqtt-recorder",
+    "grafana",
+    "mqttx-web",
+    "stack"
+  ],
+  "hardware_notes": "Like pi5-sensor-history-stack, with MQTTX to send test values and look at messages.",
+  "description": "Sensor database with a test client",
+  "same_node": true,
+  "services": [
+    {
+      "app": "influxdb",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 768
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mqtt-recorder",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}",
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mqttx-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

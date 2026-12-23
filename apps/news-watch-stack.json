@@ -1,0 +1,33 @@
+{
+  "name": "news-watch-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "changedetection",
+    "freshrss",
+    "rss-bridge",
+    "stack"
+  ],
+  "hardware_notes": "RSS-Bridge builds feeds for many sites, changedetection watches the rest and FreshRSS shows them all.",
+  "description": "Follow pages that have no news feed",
+  "services": [
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "freshrss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "rss-bridge",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

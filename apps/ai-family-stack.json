@@ -1,0 +1,37 @@
+{
+  "name": "ai-family-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "open-webui",
+    "ollama",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Children can get their own limited account. Questions stay at home. Models must be downloaded once.",
+  "description": "AI chat for the family, with accounts for each person",
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "open-webui",
+      "env": {
+        "ENABLE_OLLAMA_API": "true",
+        "OLLAMA_BASE_URL": "http://{{service:ollama}}",
+        "ENABLE_OPENAI_API": "false"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

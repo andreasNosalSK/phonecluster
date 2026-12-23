@@ -1,0 +1,38 @@
+{
+  "name": "pi5-web-hosting-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "raspberry-pi-5",
+    "ghost-blog",
+    "goatcounter",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Ghost for writing, GoatCounter for visitors. Publish it through a tunnel or reverse proxy, not an open port.",
+  "description": "Your own blog on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "ghost-blog",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "goatcounter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 384
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

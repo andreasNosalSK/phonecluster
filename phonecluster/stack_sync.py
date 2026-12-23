@@ -503,6 +503,7 @@ def apply_cluster_stack(
                         target_tier=spec["tier"],
                         env_overrides=rec.get("env") if isinstance(rec.get("env"), dict) else spec["env"],
                         ports_override=spec["ports"],
+                        limits=rec.get("limits"),
                         expose=bool(rec.get("expose", spec["expose"])),
                         ingress_manager=ingress_manager,
                         save_config_fn=save_config_fn,

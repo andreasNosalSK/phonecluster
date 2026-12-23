@@ -1,0 +1,33 @@
+{
+  "name": "file-server-choice-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "copyparty",
+    "sftpgo",
+    "filebrowser",
+    "stack"
+  ],
+  "hardware_notes": "Copyparty for fast uploads, SFTPGo for accounts and SFTP, File Browser for simple folders.",
+  "description": "Three file servers to compare",
+  "services": [
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sftpgo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "filebrowser",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

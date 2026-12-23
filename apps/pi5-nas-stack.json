@@ -1,0 +1,52 @@
+{
+  "name": "pi5-nas-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "raspberry-pi-5",
+    "samba-share",
+    "nextcloud",
+    "syncthing",
+    "jellyfin",
+    "kopia",
+    "stack"
+  ],
+  "hardware_notes": "Folders for Windows and Mac, a private cloud, phone sync and films. Let Kopia write to a different disk.",
+  "description": "START HERE: network storage on one Pi 5 with an SSD",
+  "same_node": true,
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1024
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

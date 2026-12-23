@@ -1,0 +1,55 @@
+{
+  "name": "pi5-home-office-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "raspberry-pi-5",
+    "nextcloud",
+    "paperless-ngx",
+    "valkey",
+    "stirling-pdf",
+    "vikunja",
+    "stack"
+  ],
+  "hardware_notes": "Scan letters into Paperless, edit PDFs in Stirling and keep the rest in Nextcloud. Needs an SSD.",
+  "description": "Home office on one Pi 5: files, scanned papers, PDF tools and tasks",
+  "same_node": true,
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "limits": {
+        "max_ram_mb": 1280
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

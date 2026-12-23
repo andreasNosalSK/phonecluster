@@ -27,6 +27,7 @@ Opt-in, because it pulls images and takes a while:
     python3 tests/container_apps.py changed <git ref>   apps a change since <git ref> affects (CI)
     python3 tests/container_apps.py run <app> [--tier 2] deploy one app and print its checks (any profile in
                                                     apps/ or apps/custom/; apps without SPECS get the common checks)
+    python3 tests/container_apps.py stack <name>        deploy a whole template with its apps connected, and check it
 """
 
 from __future__ import annotations
@@ -59,8 +60,10 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from phonecluster.apps import validate_profile  # noqa: E402
+from phonecluster.apps import AppCatalog, apply_limits, validate_profile  # noqa: E402
 from phonecluster.appsecrets import resolve_secret_refs  # noqa: E402
+from phonecluster.scheduling_rules import topological_deploy_order  # noqa: E402
+from phonecluster.service_refs import resolve_service_refs  # noqa: E402
 from phonecluster.supervisor import ServiceSupervisor, chroot_exec, resolve_snap_safe_data_dir  # noqa: E402
 
 ENABLE_ENV = "PHONECLUSTER_CONTAINER_TESTS"
@@ -345,6 +348,8 @@ _BENIGN_PERMISSION_LINE_RE = re.compile(
     r"|^mknod:\s+operation not permitted \(os error 1\)$"
     # Home Assistant's optional device discovery needs raw sockets, which rootless Podman does not give.
     r"|aiodhcpwatcher\] Cannot watch for dhcp packets: \[Errno 1\] operation not permitted"
+    # Music Assistant's most exact AirPlay 2 clock needs ports below 1024; it uses the ordinary one instead.
+    r"|\[PTP\] (?:Cannot bind UDP 319|daemon: cannot bind UDP 319)"
     # The nginx image's optional IPv6 helper, for images that bring their own site file.
     r"|10-listen-on-ipv6-by-default\.sh: info: can not modify \S+ \(read-only file system\?\)",
     re.IGNORECASE,
@@ -1155,6 +1160,25 @@ def check_mumble(ctx: Ctx) -> None:
     res = ctx.exec(["sh", "-c", 'grep -rh "^serverpassword=" /data 2>/dev/null | head -1'], timeout=30)
     ctx.expect("join password comes from the generated value",
                res.stdout.strip() == f"serverpassword={ctx.env['MUMBLE_CONFIG_SERVERPASSWORD']}", res.stdout[:80].replace(ctx.env["MUMBLE_CONFIG_SERVERPASSWORD"], "<generated>"))
+
+
+def check_mqtt_recorder(ctx: Ctx) -> None:
+    """Without a broker it must refuse to guess an address; the pi5-smart-home-stack check runs it for real."""
+    ctx.expect("asks for the broker's address", bool(ctx.wait_for_log(("MQTT_HOST is not set",), 60)), ctx.logs()[-200:])
+
+
+def check_matter_server(ctx: Ctx) -> None:
+    code, body, _ = poll(lambda: http("GET", ctx.base(5580) + "/"), lambda r: r[0] == 200, 180, 3)
+    ctx.expect("serves its page", code == 200 and "matter" in body.lower(), f"HTTP {code} {body[:120]}")
+
+
+def check_music_assistant(ctx: Ctx) -> None:
+    base = ctx.base(8095)
+    code, body, _ = poll(lambda: http("GET", base + "/info"), lambda r: r[0] == 200, 180, 3)
+    ctx.expect("server describes itself", code == 200 and "server_version" in body, f"HTTP {code} {body[:160]}")
+    code, body, _ = http("POST", base + "/api", {"message_id": "1", "command": "players/all", "args": {}})
+    ctx.expect("commands are refused before the admin is created", code in (401, 403) or (code == 503 and "Setup required" in body),
+               f"HTTP {code} {body[:80]}")
 
 
 def check_influxdb(ctx: Ctx) -> None:
@@ -4224,6 +4248,9 @@ SPECS: dict[str, AppSpec] = {
     "lldap": AppSpec(check=check_lldap, ready=(17170, 3890)),
     "loki": AppSpec(check=check_loki),
     "influxdb": AppSpec(check=check_influxdb),
+    "mqtt-recorder": AppSpec(check=check_mqtt_recorder, ready=(), stays_up=False),
+    "matter-server": AppSpec(check=check_matter_server, settle=240),
+    "music-assistant": AppSpec(check=check_music_assistant, settle=240),
     "gotify": AppSpec(check=check_gotify),
     "nextcloud": AppSpec(check=check_nextcloud, settle=600),
     "ollama": AppSpec(check=check_ollama),
@@ -4601,9 +4628,92 @@ def _settle(ctx: Ctx, spec: AppSpec, profile: dict[str, Any]) -> bool:
     return ctx.expect("no permission errors in its log", not found, ", ".join(found) or "none")
 
 
+def mqtt_publish(port: int, user: str, password: str, topic: str, payload: str) -> None:
+    """MQTT 3.1.1 CONNECT, one QoS 0 PUBLISH, DISCONNECT."""
+
+    def field_(text: str) -> bytes:
+        raw = text.encode()
+        return len(raw).to_bytes(2, "big") + raw
+
+    def packet(kind: int, body: bytes) -> bytes:
+        assert len(body) < 128
+        return bytes([kind, len(body)]) + body
+
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(packet(0x10, field_("MQTT") + bytes([4, 0xC2]) + (30).to_bytes(2, "big")
+                            + field_("pc-stack-test") + field_(user) + field_(password)))
+        if sock.recv(4)[3:] != b"\x00":
+            raise OSError("the broker refused the login")
+        sock.sendall(packet(0x30, field_(topic) + payload.encode()) + b"\xe0\x00")
+
+
+def _value_reaches_grafana(up: dict[str, Ctx], results: list[Check], label: str, send: Callable[[], object],
+                           device: str, field_name: str, value: str) -> None:
+    """Call `send` until `value` can be read back through Grafana's own data source."""
+    grafana = up["grafana"]
+    login = basic("admin", grafana.env["GF_SECURITY_ADMIN_PASSWORD"])
+
+    def query() -> str:
+        send()
+        flux = (f'from(bucket: "cluster") |> range(start: -15m) |> filter(fn: (r) => r._measurement == "sensors" '
+                f'and r.device == "{device}" and r._field == "{field_name}")')
+        body = {"from": "now-15m", "to": "now", "queries": [
+            {"refId": "A", "datasource": {"uid": "pc-influxdb"}, "query": flux, "intervalMs": 1000, "maxDataPoints": 100}]}
+        code, text, _ = http("POST", grafana.base(3000) + "/api/ds/query", body, headers=login)
+        return f"HTTP {code} {text}"
+
+    seen = poll(query, lambda t: value in t, 90, 5)
+    results.append(Check(label, value in seen, seen[:300]))
+
+
+def check_smart_home_stack(up: dict[str, Ctx], results: list[Check]) -> None:
+    """A sensor value sent to the broker must show up in Grafana, with nothing set up by hand."""
+    broker, grafana = up["mosquitto"], up["grafana"]
+    _value_reaches_grafana(
+        up, results, "a sensor value sent over MQTT reaches Grafana",
+        lambda: mqtt_publish(broker.ports[1883], broker.env["MQTT_USERNAME"], broker.env["MQTT_PASSWORD"],
+                             "zigbee2mqtt/kitchen", '{"temperature": 21.5, "humidity": 40}'),
+        "kitchen", "temperature", "21.5")
+    code, text, _ = http("GET", grafana.base(3000) + "/api/dashboards/uid/pc-home-sensors",
+                         headers=basic("admin", grafana.env["GF_SECURITY_ADMIN_PASSWORD"]))
+    results.append(Check("the Home sensors dashboard is there", code == 200 and "Temperature" in text, f"HTTP {code}"))
+
+
+# Sends one reading with the bridge's own code and settings, from inside its container.
+_DUST_READING = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("bridge", "/data/usb_pm_sds011_bridge.py")
+bridge = importlib.util.module_from_spec(spec); sys.modules["bridge"] = bridge; spec.loader.exec_module(bridge)
+bridge.mqtt_publish_direct(os.environ["MQTT_HOST"], int(os.environ["MQTT_PORT"]), os.environ["MQTT_USERNAME"],
+                           os.environ["MQTT_PASSWORD"], "printfarm/air/hall", b'{"ts": 1, "pm2_5": 7.25, "pm10_0": 9.5}')
+"""
+
+
+def check_air_quality_stack(up: dict[str, Ctx], results: list[Check]) -> None:
+    bridge = up["usb-pm-sds011-bridge"]
+    sent: list[str] = []
+
+    def send() -> None:
+        res = bridge.engine.exec(bridge.container, ["python3", "-B", "-c", _DUST_READING])
+        sent.append("" if res.returncode == 0 else (res.stderr or res.stdout)[-300:])
+
+    _value_reaches_grafana(up, results, "a dust reading from the bridge reaches Grafana", send, "hall", "pm2_5", "7.25")
+    results.append(Check("the bridge can publish without mosquitto_pub", bool(sent) and not sent[-1], sent[-1] if sent else "not sent"))
+
+
+# Templates whose apps are also checked working together, and the app whose selection runs them in CI.
+STACK_CHECKS: dict[str, Callable[[dict[str, Ctx], list[Check]], None]] = {
+    "pi5-smart-home-stack": check_smart_home_stack,
+    "pi5-sensor-history-stack": check_smart_home_stack,
+    "air-quality-home-stack": check_air_quality_stack,
+}
+STACK_LOGS = ("mqtt-recorder",)  # has no port, so its log is what explains a failed check
+STACK_TRIGGERS = {"pi5-smart-home-stack": "mqtt-recorder", "air-quality-home-stack": "usb-pm-sds011-bridge"}
+
+
 def _deploy_tier3(app: str, engine: Engine, workdir: Path, extra_env: dict[str, str],
-                  started: list[tuple[str, str]]) -> tuple[Ctx, dict[str, Any]]:
-    profile = load_profile(app)
+                  started: list[tuple[str, str]], limits: dict[str, Any] | None = None) -> tuple[Ctx, dict[str, Any]]:
+    profile = apply_limits(load_profile(app), limits)
     image = profile["adapters"]["tier3_docker"]["image"]
     engine.ensure_image(image)
     host_ports: dict[int, int] = {}
@@ -4650,6 +4760,54 @@ def run_tier3(app: str, engine: Engine) -> Outcome:
             except Exception as exc:  # noqa: BLE001 - report it as a failed check with the app's log
                 ctx.expect("app checks run to the end", False, f"{type(exc).__name__}: {exc}")
         return Outcome(app, 3, ctx.results, ctx.logs())
+    finally:
+        if os.environ.get(KEEP_ENV) != "1":
+            for container, _ in started:
+                engine.remove(container)
+            if started:
+                engine.remove_tree(workdir, started[-1][1])
+            shutil.rmtree(workdir, ignore_errors=True)
+        if os.environ.get(PRUNE_ENV) == "1":
+            for _, image in started:
+                engine.remove_image(image)
+
+
+def run_stack(name: str, engine: Engine) -> Outcome:
+    """Deploy every app of a template the way the Master does, addresses and limits included, then check them together."""
+    stack = load_profile(name)
+    workdir = Path(tempfile.mkdtemp(prefix=f"pc-ct-{name}-", dir=os.environ.get("TMPDIR") or "/var/tmp"))
+    started: list[tuple[str, str]] = []
+    up: dict[str, Ctx] = {}
+    results: list[Check] = []
+    waiting: list[threading.Thread] = []
+
+    def address(app: str, port: int | None) -> tuple[str, int]:
+        internal = port if port is not None else next(iter(up[app].ports))
+        return engine.host_alias(), up[app].ports[internal]
+
+    try:
+        catalog = AppCatalog()
+        for step in topological_deploy_order(stack["services"], catalog=catalog):
+            app = step["app"]
+            env = resolve_service_refs(step.get("env") or {}, address, engine.host_alias)
+            ctx, profile = _deploy_tier3(app, engine, workdir, env, started, limits=step.get("limits"))
+            up[app] = ctx
+            if ctx.results[0].ok:
+                waiting.append(threading.Thread(target=_settle, args=(ctx, spec_for(app), profile), daemon=True))
+                waiting[-1].start()
+        for thread in waiting:
+            thread.join()
+        check = STACK_CHECKS.get(name)
+        if check is not None:
+            try:
+                check(up, results)
+            except Exception as exc:  # noqa: BLE001 - report it as a failed check
+                results.append(Check("stack checks run to the end", False, f"{type(exc).__name__}: {exc}"))
+        for app, ctx in up.items():
+            results.extend(Check(f"{app}: {c.label}", c.ok, c.detail) for c in ctx.results)
+        logs = "\n".join(f"--- {app}\n{ctx.logs()[-1500:]}" for app, ctx in up.items()
+                         if any(not c.ok for c in ctx.results) or (app in STACK_LOGS and any(not c.ok for c in results)))
+        return Outcome(name, 3, results, logs)
     finally:
         if os.environ.get(KEEP_ENV) != "1":
             for container, _ in started:
@@ -4776,6 +4934,12 @@ def main(argv: list[str]) -> int:
         print(outcome.report())
         if not outcome.ok:
             print("--- log tail ---\n" + outcome.logs[-4000:])
+        return 0 if outcome.ok else 1
+    if cmd == "stack" and len(rest) == 1:
+        outcome = run_stack(rest[0], Engine.detect())
+        print(outcome.report())
+        if not outcome.ok:
+            print("--- log tail ---\n" + outcome.logs[-6000:])
         return 0 if outcome.ok else 1
     if cmd == "_tier2-inside" and len(rest) == 1 and rest[0] in SPECS:
         return _tier2_inside(rest[0])

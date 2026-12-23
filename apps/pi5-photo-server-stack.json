@@ -1,0 +1,38 @@
+{
+  "name": "pi5-photo-server-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "raspberry-pi-5",
+    "photoprism",
+    "syncthing",
+    "pigallery2",
+    "stack"
+  ],
+  "hardware_notes": "Syncthing brings pictures from the phones, PhotoPrism sorts them by place and content. The first import takes a night.",
+  "description": "Private photo library on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "photoprism",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 2048
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

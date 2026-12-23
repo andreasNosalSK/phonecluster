@@ -1,0 +1,40 @@
+{
+  "name": "home-office-day-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "vikunja",
+    "etherpad",
+    "excalidraw",
+    "pairdrop",
+    "stack"
+  ],
+  "hardware_notes": "Tasks, shared notes, a whiteboard and quick file exchange with the laptop.",
+  "description": "A working day at home",
+  "services": [
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

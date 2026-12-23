@@ -1,0 +1,44 @@
+{
+  "name": "pi5-status-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "raspberry-pi-5",
+    "gatus",
+    "healthchecks",
+    "ntfy-alerts",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Gatus asks your apps whether they are fine, Healthchecks waits for jobs to report. Both can write to ntfy.",
+  "description": "Small status page for everything at home",
+  "same_node": true,
+  "services": [
+    {
+      "app": "gatus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

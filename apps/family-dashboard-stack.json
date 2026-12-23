@@ -1,0 +1,42 @@
+{
+  "name": "family-dashboard-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "homepage-portal",
+    "magicmirror",
+    "radicale",
+    "vikunja",
+    "stack"
+  ],
+  "hardware_notes": "Shared calendars from Radicale and tasks from Vikunja, shown by MagicMirror on an old tablet in the kitchen.",
+  "description": "The family's day on one screen",
+  "services": [
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

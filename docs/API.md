@@ -321,6 +321,7 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 ## 5. v1.0 Observability, Phone-Native, Resilience & Friendly HTTPS Endpoints
 
 ### Worker Extensions
+- `GET /health` includes `host_facts` (model, memory page size, whether memory limits work, weak power supply, SD card), which `pc doctor` turns into advice.
 - `GET /health` now also includes `platform` (normalized `arch`, `init_system`, `docker_flavor`, `tier_variant`) and `needs_secret_hydration` (apps requiring Master secret re-push after worker reboot).
 - `POST /services/<name>/hydrate-secrets` *(Signed/Pinned TLS)* — Injects transient resolved `secret://` env values (via bare `-e KEY` + subprocess `env=` on Tier 3 Snap Docker or ephemeral `0600` tmpfs on Tier 2) without persisting plaintext values to `services.json`.
 

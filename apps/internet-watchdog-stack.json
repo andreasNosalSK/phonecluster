@@ -1,0 +1,33 @@
+{
+  "name": "internet-watchdog-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "gatus",
+    "smokeping",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Gatus checks websites and services; ntfy sends the news once the line is back.",
+  "description": "Know when the internet was down, and for how long",
+  "services": [
+    {
+      "app": "gatus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "smokeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

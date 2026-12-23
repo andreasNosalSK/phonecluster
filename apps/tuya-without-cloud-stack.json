@@ -1,0 +1,36 @@
+{
+  "name": "tuya-without-cloud-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "tuya-local-bridge",
+    "homeassistant",
+    "stack"
+  ],
+  "hardware_notes": "The bridge talks to the devices on your own network and sends their state over MQTT; switch them through its small web API. You need each device's local key once.",
+  "description": "Use Tuya and Smart Life devices without their cloud",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tuya-local-bridge",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

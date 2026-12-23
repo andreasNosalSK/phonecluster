@@ -1,0 +1,40 @@
+{
+  "name": "garden-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "mosquitto",
+    "esphome-builder",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Build moisture sensors and valves with ESPHome. Home Assistant checks the weather before it waters.",
+  "description": "Water the garden by soil moisture, not by the clock",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

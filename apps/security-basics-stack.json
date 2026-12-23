@@ -1,0 +1,33 @@
+{
+  "name": "security-basics-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "vaultwarden",
+    "adguard-home",
+    "healthchecks",
+    "stack"
+  ],
+  "hardware_notes": "Unique passwords, blocked bad sites, and a warning when a backup or check stops.",
+  "description": "Three things that make a home network safer",
+  "services": [
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

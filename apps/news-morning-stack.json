@@ -1,0 +1,33 @@
+{
+  "name": "news-morning-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "freshrss",
+    "rss-bridge",
+    "magicmirror",
+    "stack"
+  ],
+  "hardware_notes": "FreshRSS gathers the feeds, and MagicMirror shows headlines beside weather and calendar.",
+  "description": "The morning's news on the kitchen screen",
+  "services": [
+    {
+      "app": "freshrss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "rss-bridge",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "language-learning-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "libretranslate",
+    "languagetool",
+    "trilium",
+    "stack"
+  ],
+  "hardware_notes": "Translate and check your sentences at home, and collect vocabulary in Trilium.",
+  "description": "Learn a language with private tools",
+  "services": [
+    {
+      "app": "libretranslate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

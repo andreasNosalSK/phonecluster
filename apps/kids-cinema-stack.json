@@ -1,0 +1,33 @@
+{
+  "name": "kids-cinema-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "jellyfin",
+    "pinchflat",
+    "adguard-home",
+    "stack"
+  ],
+  "hardware_notes": "Make a child account in Jellyfin that sees only one library. Pinchflat adds the channels you picked.",
+  "description": "Children's films without adverts or suggestions",
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pinchflat",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

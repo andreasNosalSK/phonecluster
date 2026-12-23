@@ -1,0 +1,33 @@
+{
+  "name": "kids-games-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "luanti",
+    "scribble-rs",
+    "emulatorjs",
+    "stack"
+  ],
+  "hardware_notes": "All run at home and need no account. Use only games you own in EmulatorJS.",
+  "description": "Games for children, without adverts or purchases",
+  "services": [
+    {
+      "app": "luanti",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "emulatorjs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

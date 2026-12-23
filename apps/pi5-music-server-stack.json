@@ -1,0 +1,38 @@
+{
+  "name": "pi5-music-server-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "raspberry-pi-5",
+    "navidrome",
+    "lyrion-music-server",
+    "metube",
+    "stack"
+  ],
+  "hardware_notes": "Navidrome for phones, Lyrion for speakers. MeTube saves audio you are allowed to keep.",
+  "description": "Music server for a small Pi",
+  "same_node": true,
+  "services": [
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lyrion-music-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "metube",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

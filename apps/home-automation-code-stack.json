@@ -1,0 +1,33 @@
+{
+  "name": "home-automation-code-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "devops-forgejo",
+    "code-server",
+    "esphome-builder",
+    "stack"
+  ],
+  "hardware_notes": "Save ESPHome and Home Assistant files in Forgejo, so you can go back after a bad change.",
+  "description": "Keep smart home settings under version control",
+  "services": [
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "code-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

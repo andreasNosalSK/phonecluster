@@ -1,0 +1,45 @@
+{
+  "name": "travel-router-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "raspberry-pi-5",
+    "adguard-home",
+    "vaultwarden",
+    "jellyfin",
+    "pairdrop",
+    "stack"
+  ],
+  "hardware_notes": "Works in a hotel room without internet, apart from ad list updates. Set up the Pi's own Wi-Fi first.",
+  "description": "A Pi for the suitcase: films, ad blocking and file swap",
+  "same_node": true,
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1024
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -48,6 +48,38 @@ _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 
+def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes, *, retain: bool = False) -> None:
+    """One MQTT 3.1.1 message at QoS 0, for containers without the `mosquitto_pub` program."""
+
+    def text(value: str) -> bytes:
+        raw = value.encode("utf-8")
+        return len(raw).to_bytes(2, "big") + raw
+
+    def packet(kind: int, body: bytes) -> bytes:
+        size, head = len(body), bytearray([kind])
+        while True:
+            size, digit = divmod(size, 128)
+            head.append(digit | (0x80 if size else 0))
+            if not size:
+                return bytes(head) + body
+
+    login = bool(username and password)
+    hello = text("MQTT") + bytes([4, 0xC2 if login else 0x02]) + (30).to_bytes(2, "big") + text(f"pc-{os.getpid()}-{time.time_ns() % 10**9}")
+    if login:
+        hello += text(username) + text(password)
+    with socket.create_connection((host, port), timeout=4.0) as sock:
+        sock.sendall(packet(0x10, hello))
+        reply = b""
+        while len(reply) < 4:
+            chunk = sock.recv(4 - len(reply))
+            if not chunk:
+                raise OSError("the MQTT broker closed the connection")
+            reply += chunk
+        if reply[0] != 0x20 or reply[3] != 0:
+            raise OSError(f"the MQTT broker refused the login (code {reply[3]})")
+        sock.sendall(packet(0x31 if retain else 0x30, text(topic) + payload) + b"\xe0\x00")
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         if fp is not None:
@@ -246,7 +278,14 @@ class Sds011Bridge:
         self.sample_count: int = 0
 
     def _publish_mqtt(self, topic: str, payload: str, *, retain: bool = False) -> None:
-        if not self.mqtt_host or not shutil.which("mosquitto_pub"):
+        if not self.mqtt_host:
+            return
+        if not shutil.which("mosquitto_pub"):
+            try:
+                mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
+                                    topic, payload.encode("utf-8"), retain=retain)
+            except (OSError, ValueError):
+                pass
             return
         cmd = [
             "mosquitto_pub",

@@ -1,0 +1,33 @@
+{
+  "name": "web-automation-home-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "n8n",
+    "changedetection",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "changedetection notices, n8n acts, and ntfy tells you.",
+  "description": "Let the computer do the boring web work",
+  "services": [
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

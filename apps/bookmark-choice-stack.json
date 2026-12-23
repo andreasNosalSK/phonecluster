@@ -1,0 +1,33 @@
+{
+  "name": "bookmark-choice-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "linkding-bookmarks",
+    "karakeep",
+    "shiori",
+    "stack"
+  ],
+  "hardware_notes": "linkding is small, Karakeep adds pictures and AI tags, Shiori keeps a copy. Change Shiori's public default login first.",
+  "description": "Three bookmark apps to compare",
+  "services": [
+    {
+      "app": "linkding-bookmarks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "karakeep",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shiori",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

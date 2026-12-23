@@ -21,7 +21,10 @@
     },
     {
       "app": "romm",
-      "env": {},
+      "env": {
+        "DB_HOST": "{{service:mariadb-db:host}}",
+        "DB_PORT": "{{service:mariadb-db:port}}"
+      },
       "node": null,
       "tier": null
     }

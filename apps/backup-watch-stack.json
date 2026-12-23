@@ -1,0 +1,33 @@
+{
+  "name": "backup-watch-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "healthchecks",
+    "ntfy-alerts",
+    "kopia",
+    "stack"
+  ],
+  "hardware_notes": "A backup nobody checks is a guess. Give each job a Healthchecks address.",
+  "description": "Backups that report when they fail",
+  "services": [
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

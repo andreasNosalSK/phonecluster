@@ -1,0 +1,40 @@
+{
+  "name": "voice-llm-home-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "wyoming-whisper",
+    "wyoming-piper",
+    "ollama",
+    "stack"
+  ],
+  "hardware_notes": "Add the Ollama integration in Home Assistant and choose it as conversation agent. Small models such as a 1B or 3B one suit a Pi 5.",
+  "description": "Voice assistant that answers questions with your own AI model",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-whisper",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-piper",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "hobby-collection-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "homebox",
+    "pigallery2",
+    "dokuwiki",
+    "stack"
+  ],
+  "hardware_notes": "Stamps, records or tools: items in Homebox, pictures in PiGallery 2, background stories in DokuWiki.",
+  "description": "Catalogue a collection with photos and notes",
+  "services": [
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

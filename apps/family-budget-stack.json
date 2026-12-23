@@ -1,0 +1,33 @@
+{
+  "name": "family-budget-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "actual-budget",
+    "ezbookkeeping",
+    "radicale",
+    "stack"
+  ],
+  "hardware_notes": "Actual for the monthly budget, ezBookkeeping for quick entries on the phone, Radicale for due dates.",
+  "description": "Plan the family's money and never miss a payment day",
+  "services": [
+    {
+      "app": "actual-budget",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

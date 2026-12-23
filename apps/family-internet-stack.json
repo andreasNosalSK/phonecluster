@@ -1,0 +1,35 @@
+{
+  "name": "family-internet-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "adguard-home",
+    "speedtest-tracker",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Set bedtime and blocked services per device in AdGuard Home.",
+  "description": "Safer internet for the family, and proof when it is slow",
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "speedtest-tracker",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

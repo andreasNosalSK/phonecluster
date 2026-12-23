@@ -1,0 +1,33 @@
+{
+  "name": "photo-frame-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "pigallery2",
+    "magicmirror",
+    "syncthing",
+    "stack"
+  ],
+  "hardware_notes": "Syncthing brings the pictures from your phone. Copy the ones to show into PiGallery 2's folder.",
+  "description": "Old tablet as a photo frame that fills itself",
+  "services": [
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

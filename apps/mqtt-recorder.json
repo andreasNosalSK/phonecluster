@@ -1,0 +1,69 @@
+{
+  "name": "mqtt-recorder",
+  "type": "app",
+  "mode": "service",
+  "category": "smarthome",
+  "tags": [
+    "mqtt",
+    "telegraf",
+    "influxdb",
+    "sensors",
+    "history"
+  ],
+  "hardware_notes": "Saves sensor values from mosquitto into influxdb, without setup. Reads Zigbee2MQTT, Tasmota and ESPHome topics. The templates fill in both addresses; alone, set MQTT_HOST and INFLUXDB_URL. No web page.",
+  "description": "Sensor history: writes every MQTT sensor value into InfluxDB (Telegraf)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 0.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mqtt-recorder",
+  "ports": [],
+  "healthcheck": {},
+  "env_defaults": {
+    "TZ": "UTC",
+    "MQTT_HOST": "",
+    "MQTT_PORT": "1883",
+    "MQTT_USERNAME": "phonecluster",
+    "MQTT_PASSWORD": "{{secret:mqtt}}",
+    "INFLUXDB_URL": "",
+    "INFLUXDB_ORG": "phonecluster",
+    "INFLUXDB_BUCKET": "cluster",
+    "INFLUXDB_TOKEN": "{{secret:influxdb-token}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "telegraf:1.41.0-alpine",
+      "network_mode": "bridge",
+      "install_script": "scripts/apps/mqtt_recorder_start.sh",
+      "entrypoint": "/bin/sh",
+      "command": [
+        "/data/mqtt_recorder_start.sh"
+      ],
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 128,
+      "read_only": true,
+      "tmpfs": [
+        "/tmp:size=16m"
+      ],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "run_as_worker_user": true
+    }
+  }
+}

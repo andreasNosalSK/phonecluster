@@ -1,0 +1,43 @@
+{
+  "name": "family-archive-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "photoprism",
+    "paperless-ngx",
+    "valkey",
+    "kopia",
+    "stack"
+  ],
+  "hardware_notes": "PhotoPrism for pictures, Paperless for letters, and Kopia so that one broken disk is not the end.",
+  "description": "Photos and papers of three generations",
+  "services": [
+    {
+      "app": "photoprism",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

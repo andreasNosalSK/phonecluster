@@ -1,0 +1,45 @@
+{
+  "name": "voice-music-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "homeassistant",
+    "music-assistant",
+    "wyoming-whisper",
+    "wyoming-piper",
+    "stack"
+  ],
+  "hardware_notes": "Home Assistant understands the sentence and Music Assistant plays it, all without a cloud service.",
+  "description": "Say what to play, and it plays",
+  "same_node": true,
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "music-assistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-whisper",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-piper",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "retro-evening-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "emulatorjs",
+    "jellyfin",
+    "scribble-rs",
+    "stack"
+  ],
+  "hardware_notes": "EmulatorJS plays in the browser with a gamepad. Use only games you own.",
+  "description": "Old games, a film and a drawing game",
+  "services": [
+    {
+      "app": "emulatorjs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

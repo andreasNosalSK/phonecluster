@@ -1,0 +1,33 @@
+{
+  "name": "home-database-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "postgres-db",
+    "dbgate",
+    "kopia",
+    "stack"
+  ],
+  "hardware_notes": "DbGate shows and edits the tables. Dump the database before Kopia copies it.",
+  "description": "One database for your own projects, with backups",
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dbgate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

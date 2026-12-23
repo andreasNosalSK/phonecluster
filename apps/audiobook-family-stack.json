@@ -1,0 +1,33 @@
+{
+  "name": "audiobook-family-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "audiobookshelf",
+    "calibre-web",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Audiobookshelf remembers the place for each person. Change Calibre-Web's public default login first.",
+  "description": "Audiobooks and e-books for the whole family",
+  "services": [
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "calibre-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "name": "lan-party-home-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "mindustry",
+    "openttd",
+    "scribble-rs",
+    "mumble-server",
+    "stack"
+  ],
+  "hardware_notes": "Everyone can play: the games are free and run on old laptops.",
+  "description": "LAN party with free games",
+  "services": [
+    {
+      "app": "mindustry",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "openttd",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

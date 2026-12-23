@@ -1,0 +1,36 @@
+{
+  "name": "retro-home-stack",
+  "type": "stack",
+  "category": "retro",
+  "tags": [
+    "emulatorjs",
+    "romm",
+    "mariadb-db",
+    "stack"
+  ],
+  "hardware_notes": "RomM shows covers and descriptions, EmulatorJS plays. Use only games you own.",
+  "description": "Retro game shelf for the living room",
+  "services": [
+    {
+      "app": "emulatorjs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "romm",
+      "env": {
+        "DB_HOST": "{{service:mariadb-db:host}}",
+        "DB_PORT": "{{service:mariadb-db:port}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "name": "club-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "vikunja",
+    "etherpad",
+    "ihatemoney",
+    "radicale",
+    "stack"
+  ],
+  "hardware_notes": "No accounts with a big company needed. Back up all four apps, as they hold other people's data.",
+  "description": "Run a small club: tasks, minutes, costs and dates",
+  "services": [
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

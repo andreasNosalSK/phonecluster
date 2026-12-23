@@ -1,0 +1,40 @@
+{
+  "name": "wedding-party-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "wishlist",
+    "vikunja",
+    "pigallery2",
+    "psitransfer",
+    "stack"
+  ],
+  "hardware_notes": "Guests upload pictures with PsiTransfer. Copy the best into PiGallery 2. Change its public default login first.",
+  "description": "Plan a party and collect everyone's photos afterwards",
+  "services": [
+    {
+      "app": "wishlist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

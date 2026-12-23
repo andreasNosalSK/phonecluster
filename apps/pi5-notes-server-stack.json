@@ -1,0 +1,35 @@
+{
+  "name": "pi5-notes-server-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "raspberry-pi-5",
+    "memos-notes",
+    "trilium",
+    "linkding-bookmarks",
+    "stack"
+  ],
+  "hardware_notes": "Memos for quick thoughts, Trilium for the big collection, linkding for links.",
+  "description": "Notes, knowledge and bookmarks for a small Pi",
+  "same_node": true,
+  "services": [
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "linkding-bookmarks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

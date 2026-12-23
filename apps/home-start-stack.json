@@ -16,7 +16,9 @@
   "services": [
     {
       "app": "homepage-portal",
-      "env": {},
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
       "node": null,
       "tier": null
     },

@@ -1,0 +1,48 @@
+{
+  "name": "pi5-documents-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "raspberry-pi-5",
+    "paperless-ngx",
+    "valkey",
+    "stirling-pdf",
+    "docuseal",
+    "stack"
+  ],
+  "hardware_notes": "Paperless reads the text of every scan, so a word from the letter is enough to find it. Needs an SSD.",
+  "description": "Scan, find, edit and sign documents on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

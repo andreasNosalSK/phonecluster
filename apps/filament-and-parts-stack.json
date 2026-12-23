@@ -1,0 +1,33 @@
+{
+  "name": "filament-and-parts-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "spoolman",
+    "homebox",
+    "manyfold",
+    "stack"
+  ],
+  "hardware_notes": "Know what is left on the spool before you start a long print.",
+  "description": "Filament, spare parts and models in order",
+  "services": [
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "manyfold",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

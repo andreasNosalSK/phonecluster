@@ -1,0 +1,54 @@
+{
+  "name": "pi5-smart-home-lite-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "mosquitto",
+    "homeassistant",
+    "zigbee2mqtt",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Home Assistant, Zigbee and phone alerts, with memory limits for the 4 GB Pi. Share the Zigbee stick on the Pi first: pc serial-bridge add.",
+  "description": "Small smart home for a Raspberry Pi 5 with 4 GB",
+  "same_node": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1280
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zigbee2mqtt",
+      "env": {
+        "ZIGBEE2MQTT_CONFIG_MQTT_SERVER": "mqtt://{{service:mosquitto}}",
+        "ZIGBEE2MQTT_CONFIG_SERIAL_PORT": "tcp://{{master:host}}:6638"
+      },
+      "limits": {
+        "max_ram_mb": 384
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 128
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "app-builder-home-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "pocketbase",
+    "it-tools",
+    "static-site",
+    "stack"
+  ],
+  "hardware_notes": "PocketBase is the database with logins, the static site serves your page.",
+  "description": "Build a small app for the family",
+  "services": [
+    {
+      "app": "pocketbase",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "it-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

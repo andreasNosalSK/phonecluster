@@ -975,7 +975,7 @@ class FailoverManager:
             res = self.controller.apps.deploy(
                 app, target_node=target_node, target_tier=target_tier,
                 env_overrides=rec.get("env") if isinstance(rec.get("env"), dict) else None,
-                ports_override=ports, exclude_nodes={from_node},
+                ports_override=ports, limits=rec.get("limits"), exclude_nodes={from_node},
                 expose=bool(rec.get("expose", True)), ingress_manager=ingress, save_config_fn=save,
                 start_ingress_listener=getattr(self.controller, "_battery_ingress_manager", None) is not None,
                 config_path=self.config_path(), _failover_check=recheck,

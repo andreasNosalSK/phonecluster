@@ -1,0 +1,43 @@
+{
+  "name": "tv-time-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "jellyfin",
+    "yamtrack",
+    "valkey",
+    "pinchflat",
+    "stack"
+  ],
+  "hardware_notes": "Pinchflat keeps your favourite channels for offline watching, Yamtrack remembers where you stopped.",
+  "description": "Films, series and saved videos, and what you have seen",
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "yamtrack",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pinchflat",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

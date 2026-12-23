@@ -1,0 +1,43 @@
+{
+  "name": "digital-will-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "vaultwarden",
+    "paperless-ngx",
+    "valkey",
+    "kopia",
+    "stack"
+  ],
+  "hardware_notes": "Set up emergency access in Vaultwarden for a person you trust, and store contracts in Paperless. Kopia keeps copies.",
+  "description": "Important papers and passwords, safe and findable",
+  "services": [
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

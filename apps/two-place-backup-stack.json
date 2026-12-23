@@ -1,0 +1,33 @@
+{
+  "name": "two-place-backup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "syncthing",
+    "kopia",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Run Syncthing in both homes. Kopia encrypts the copies first, so the other house cannot read them.",
+  "description": "Keep a copy at a relative's house",
+  "services": [
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

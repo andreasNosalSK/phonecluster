@@ -1,0 +1,26 @@
+{
+  "name": "wifi-check-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "librespeed",
+    "smokeping",
+    "stack"
+  ],
+  "hardware_notes": "Walk around with LibreSpeed on a phone. It measures the Wi-Fi, not the internet line.",
+  "description": "Find the bad spots in your Wi-Fi",
+  "services": [
+    {
+      "app": "librespeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "smokeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

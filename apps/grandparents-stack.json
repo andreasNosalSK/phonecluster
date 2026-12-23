@@ -1,0 +1,33 @@
+{
+  "name": "grandparents-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "pigallery2",
+    "jellyfin",
+    "nextcloud",
+    "stack"
+  ],
+  "hardware_notes": "The family uploads to Nextcloud, you put the best into PiGallery 2 and Jellyfin. Change PiGallery's public default login first.",
+  "description": "Family photos and videos for the grandparents' TV",
+  "services": [
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

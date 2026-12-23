@@ -1,0 +1,45 @@
+{
+  "name": "camera-home-assistant-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "homeassistant",
+    "go2rtc-camera-hub",
+    "mosquitto",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Add each camera to go2rtc once, then use its address as a Generic Camera in Home Assistant.",
+  "description": "Cameras inside Home Assistant with low delay",
+  "same_node": true,
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

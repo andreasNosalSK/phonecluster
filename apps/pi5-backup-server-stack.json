@@ -1,0 +1,52 @@
+{
+  "name": "pi5-backup-server-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "raspberry-pi-5",
+    "restic-rest-server",
+    "backrest",
+    "kopia",
+    "healthchecks",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Computers send copies to the Pi. Healthchecks warns you when a backup did not arrive. Use a separate disk.",
+  "description": "Backup server for all computers at home",
+  "same_node": true,
+  "services": [
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "backrest",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 128
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

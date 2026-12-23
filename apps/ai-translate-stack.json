@@ -1,0 +1,26 @@
+{
+  "name": "ai-translate-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "libretranslate",
+    "stirling-pdf",
+    "stack"
+  ],
+  "hardware_notes": "Read the text of a scan with Stirling-PDF, then translate it. Nothing is sent to a cloud service.",
+  "description": "Translate letters and documents at home",
+  "services": [
+    {
+      "app": "libretranslate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

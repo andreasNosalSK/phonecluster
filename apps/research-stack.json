@@ -1,0 +1,33 @@
+{
+  "name": "research-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "karakeep",
+    "freshrss",
+    "searxng",
+    "stack"
+  ],
+  "hardware_notes": "SearXNG searches without a profile of you, FreshRSS follows sources and Karakeep keeps what matters.",
+  "description": "Search, collect and follow a topic",
+  "services": [
+    {
+      "app": "karakeep",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "freshrss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "searxng",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "name": "start-page-family-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "homer",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Homer is one settings file and loads at once, also on old tablets.",
+  "description": "A simple start page for everyone",
+  "services": [
+    {
+      "app": "homer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

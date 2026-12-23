@@ -19,13 +19,17 @@
     },
     {
       "app": "lobe-chat",
-      "env": {},
+      "env": {
+        "OLLAMA_PROXY_URL": "http://{{service:ollama}}"
+      },
       "node": null,
       "tier": null
     },
     {
       "app": "big-agi",
-      "env": {},
+      "env": {
+        "OLLAMA_API_HOST": "http://{{service:ollama}}"
+      },
       "node": null,
       "tier": null
     }

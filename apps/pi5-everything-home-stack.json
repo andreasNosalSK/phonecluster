@@ -1,0 +1,120 @@
+{
+  "name": "pi5-everything-home-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "raspberry-pi-5",
+    "nextcloud",
+    "vaultwarden",
+    "adguard-home",
+    "jellyfin",
+    "audiobookshelf",
+    "navidrome",
+    "mealie",
+    "vikunja",
+    "homeassistant",
+    "mosquitto",
+    "paperless-ngx",
+    "valkey",
+    "uptime-kuma",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Files, passwords, media, recipes, tasks, papers and the smart home. Needs the 16 GB Pi, an SSD and a second disk for backups.",
+  "description": "The whole household on one Raspberry Pi 5 with 16 GB",
+  "same_node": true,
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "limits": {
+        "max_ram_mb": 1280
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

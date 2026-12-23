@@ -1,0 +1,61 @@
+{
+  "name": "music-assistant",
+  "type": "app",
+  "mode": "service",
+  "category": "smarthome",
+  "tags": [
+    "music",
+    "multiroom",
+    "speakers",
+    "homeassistant",
+    "audio"
+  ],
+  "hardware_notes": "Plays your music library, radio and streaming services on Sonos, Chromecast, AirPlay and Snapcast speakers (9307). Uses the host network to find speakers. The first visit creates the admin. Pairs with homeassistant.",
+  "description": "Music Assistant: one music player for all speakers at home (9307/tcp, host network)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "music-assistant",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8095,
+      "expose": 9307
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8095,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/music-assistant/server:2.11.1",
+      "network_mode": "host",
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "run_as_worker_user": true
+    }
+  }
+}

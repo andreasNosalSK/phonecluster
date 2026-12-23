@@ -1,0 +1,33 @@
+{
+  "name": "second-brain-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "silverbullet",
+    "karakeep",
+    "excalidraw",
+    "stack"
+  ],
+  "hardware_notes": "SilverBullet links Markdown pages, Karakeep saves pages and pictures, Excalidraw draws.",
+  "description": "Collect, connect and sketch your ideas",
+  "services": [
+    {
+      "app": "silverbullet",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "karakeep",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

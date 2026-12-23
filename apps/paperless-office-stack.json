@@ -1,0 +1,43 @@
+{
+  "name": "paperless-office-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "paperless-ngx",
+    "valkey",
+    "stirling-pdf",
+    "nextcloud",
+    "stack"
+  ],
+  "hardware_notes": "Fix scans in Stirling-PDF, file them in Paperless and share what others need through Nextcloud.",
+  "description": "Get rid of the paper folders",
+  "services": [
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

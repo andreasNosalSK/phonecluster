@@ -1,0 +1,33 @@
+{
+  "name": "ticket-watch-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "changedetection",
+    "apprise-api",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Check a page every few minutes, politely, and get the message on your phone. Apprise can reach other services too.",
+  "description": "Notice when tickets or appointments become free",
+  "services": [
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "apprise-api",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

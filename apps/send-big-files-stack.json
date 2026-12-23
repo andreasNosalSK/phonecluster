@@ -1,0 +1,33 @@
+{
+  "name": "send-big-files-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "psitransfer",
+    "transfer-sh",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "PsiTransfer for people, transfer.sh for the command line. Uploads expire by themselves.",
+  "description": "Send files that are too big for e-mail",
+  "services": [
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "transfer-sh",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

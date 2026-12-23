@@ -1,0 +1,115 @@
+{
+  "name": "pi5-smart-home-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "mosquitto",
+    "homeassistant",
+    "nodered-plc-lab",
+    "esphome-builder",
+    "influxdb",
+    "mqtt-recorder",
+    "grafana",
+    "ntfy-alerts",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Sensors, automations, history and charts, already connected. In Home Assistant add the MQTT integration: broker 127.0.0.1, login from pc apps credentials mosquitto. Grafana opens with a Home sensors dashboard.",
+  "description": "START HERE: complete smart home on one Raspberry Pi 5 (8 GB)",
+  "same_node": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 224
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "limits": {
+        "max_ram_mb": 896
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1344
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 896
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mqtt-recorder",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}",
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "limits": {
+        "max_ram_mb": 224
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "limits": {
+        "max_ram_mb": 896
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 320
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "limits": {
+        "max_ram_mb": 448
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "printer-watch-home-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "octoprint",
+    "mediamtx-cam-hub",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "An old phone is the camera. Add the ntfy plugin in OctoPrint for a message when the print is done.",
+  "description": "Watch a print from the sofa",
+  "services": [
+    {
+      "app": "octoprint",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

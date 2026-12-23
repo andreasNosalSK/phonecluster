@@ -8749,6 +8749,7 @@ function renderAppDetail(info) {
       ul.appendChild(li);
     }
     _detailRow(dl, 'Services', ul);
+    if (info.same_node) _detailRow(dl, 'Placement', 'All apps on one device');
   } else {
     _detailRow(dl, 'Runs on', (info.tiers || []).map(t => t.label + (t.preferred ? '' : ' (fallback)') + ': ' + t.detail).join('\n') || 'no tier adapters');
     let needs = (info.min_ram_mb || 0) + ' MB RAM';

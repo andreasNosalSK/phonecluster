@@ -31,6 +31,7 @@ from typing import Any, Callable, Iterator
 
 from .allowfrom import format_allow_from, merge_allow_from, validate_allow_from
 from .appsecrets import (
+    SECRET_REF_RE,
     describe_app_credentials,
     generate_app_secret_key,
     resolve_secret_refs,
@@ -47,6 +48,7 @@ from .config import (
     validate_app_name,
 )
 from .routing import resolve_node_tier_and_pool
+from .service_refs import resolve_service_refs, service_refs
 from .supervisor import (
     allow_from_unsupported_reason,
     ports_need_guard,
@@ -55,7 +57,7 @@ from .supervisor import (
     validate_ports_spec,
     validate_relative_subpath,
 )
-from .workertls import build_worker_opener, worker_request
+from .workertls import build_worker_opener, is_same_host_endpoint, worker_request
 
 LOG = logging.getLogger("phonecluster.apps")
 
@@ -124,6 +126,42 @@ def _read_http_error(exc: urllib.error.HTTPError) -> str:
 # Strict Schema Validation & 2-Step Security Review Analyzer
 # ---------------------------------------------------------------------------
 
+def _generated_refs(env: dict[str, str] | None) -> dict[str, str]:
+    """`{{secret:...}}` values of `env`. They name a generated login without containing it, and a template's
+    apps need them again after a move or a failover."""
+    return {k: v for k, v in (env or {}).items() if SECRET_REF_RE.fullmatch(str(v))}
+
+
+def validate_limits(raw: Any, *, field: str = "limits") -> dict[str, Any]:
+    """`{"max_ram_mb": 512, "max_cpus": 1.5}`: a template's own caps for one of its apps. Both are optional."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or set(raw) - {"max_ram_mb", "max_cpus"}:
+        raise ValueError(f"{field} may only contain max_ram_mb and max_cpus")
+    out: dict[str, Any] = {}
+    ram, cpus = raw.get("max_ram_mb"), raw.get("max_cpus")
+    if ram is not None:
+        if isinstance(ram, bool) or not isinstance(ram, int) or not 16 <= ram <= 65536:
+            raise ValueError(f"{field}.max_ram_mb must be an integer between 16 and 65536")
+        out["max_ram_mb"] = ram
+    if cpus is not None:
+        if isinstance(cpus, bool) or not isinstance(cpus, (int, float)) or not 0.1 <= float(cpus) <= 128.0:
+            raise ValueError(f"{field}.max_cpus must be between 0.1 and 128")
+        out["max_cpus"] = round(float(cpus), 2)
+    return out
+
+
+def apply_limits(profile: dict[str, Any], limits: dict[str, Any] | None) -> dict[str, Any]:
+    """Copy of an app profile with a template's caps. A cap below the app's minimum lowers the minimum too."""
+    clean = validate_limits(limits)
+    if not clean:
+        return profile
+    out = {**profile, **clean}
+    if "max_ram_mb" in clean:
+        out["min_ram_mb"] = min(int(profile.get("min_ram_mb") or 0), clean["max_ram_mb"])
+    return out
+
+
 def validate_profile(raw: Any) -> dict[str, Any]:
     """Strictly validate an `"app"` or `"stack"` profile dict and return a normalized copy."""
     if not isinstance(raw, dict):
@@ -189,7 +227,14 @@ def validate_profile(raw: Any) -> dict[str, Any]:
                 clean_step["depends_on_health"] = validate_depends_on_health(
                     item.get("depends_on_health"), app_name=app_ref
                 )
+            service_refs(env_ov)  # refuses a misspelled {{service:...}} before anything is deployed
+            step_limits = validate_limits(item.get("limits"), field=f"Stack services[{idx}].limits")
+            if step_limits:
+                clean_step["limits"] = step_limits
             clean_svcs.append(clean_step)
+        same_node = raw.get("same_node", False)
+        if not isinstance(same_node, bool):
+            raise ValueError("Stack 'same_node' must be true or false")
         return {
             "name": name,
             "type": "stack",
@@ -199,6 +244,7 @@ def validate_profile(raw: Any) -> dict[str, Any]:
             "hardware_notes": hw_notes,
             "description": desc,
             "services": clean_svcs,
+            **({"same_node": True} if same_node else {}),
         }
 
     # Single-app profile validation
@@ -1074,6 +1120,7 @@ class AppManager:
         ports: list[dict[str, Any]] | None = None,
         secret_refs: dict[str, str] | None = None,
         deployment_id: str | None = None,
+        limits: dict[str, Any] | None = None,
         config_path: Path | str | None = None,
     ) -> None:
         from .stack_sync import sanitize_env_for_export
@@ -1086,13 +1133,16 @@ class AppManager:
                 # settings written twice in a second. Neither ID is a worker instance ID.
                 "installation_id": cur.get(app_name, {}).get("installation_id") or uuid.uuid4().hex,
                 "revision": uuid.uuid4().hex,
-                "env": sanitize_env_for_export(env_overrides), "expose": bool(expose),
+                "env": {**sanitize_env_for_export(env_overrides), **_generated_refs(env_overrides)},
+                "expose": bool(expose),
                 "ports": list(ports or []), "updated_at": int(time.time()),
             }
             if isinstance(deployment_id, str) and deployment_id:
                 entry["deployment_id"] = deployment_id
             if secret_refs:
                 entry["secret_refs"] = dict(secret_refs)
+            if limits:
+                entry["limits"] = dict(limits)  # kept for a move or a failover
             cur[app_name] = entry
 
     def _ensure_installation_id(self, name: str, config_path: Path, record: dict[str, Any]) -> str:
@@ -1307,6 +1357,100 @@ class AppManager:
             out["PHONECLUSTER_LLAMA_API_URL"] = mapping["llama-server"]
         return out
 
+    def service_address(
+        self, app_name: str, internal_port: int | None = None, *,
+        config_path: Path | str | None = None, recent: dict[str, str] | None = None,
+    ) -> tuple[str, int]:
+        """`(host, port)` at which another app reaches `app_name`, for `{{service:...}}` placeholders.
+
+        The Master's own port comes first: it stays the same when the app moves to another phone. An app
+        without one is reached on its phone.
+        """
+        profile = self.catalog.get_profile(app_name)
+        if profile["type"] != "app":
+            raise ValueError(f"'{app_name}' is a template; point at one of its apps")
+        record = self.load_apps_state(config_path=config_path, strict=False).get(app_name) or {}
+        recorded = record.get("ports") if isinstance(record.get("ports"), list) else None
+        ports = recorded or profile.get("ports") or []
+        spec = next((p for p in ports if internal_port is None or int(p["internal"]) == internal_port), None)
+        if spec is None:
+            raise ValueError(f"'{app_name}' has no port {internal_port}" if internal_port else f"'{app_name}' has no port")
+        with self.controller.config_lock:
+            routes = [r for r in self.controller.config.ingress_routes if r.app_name == app_name and not r.tls]
+        listen = int(spec.get("expose") or 0)
+        route = next((r for r in routes if r.listen_port == listen and r.proto == spec["proto"]), None)
+        master = self._master_address()
+        if route is not None and master:
+            return master, listen
+        node_id = str(record.get("node_id") or (route.target_node if route else ""))
+        if not node_id:
+            if recent and app_name in recent:  # deployed a moment ago in the same template, without a saved record
+                parts = urllib.parse.urlsplit(recent[app_name])
+                if parts.hostname and parts.port:
+                    return parts.hostname, parts.port
+            raise ValueError(f"This needs '{app_name}', which is not deployed yet. Run: pc apps deploy {app_name}")
+        with self.controller.config_lock:
+            node = self.controller.config.get_node(node_id)
+            host = self.controller.transport.data_host(node)
+        if is_loopback_or_unspecified_host(host):
+            host = master
+        if not host:
+            raise ValueError(f"Could not find an address of {node_id} that '{app_name}' can be reached at")
+        return host, self._worker_port_for_adapter(profile, str(record.get("adapter") or "tier3_docker"), spec)
+
+    def _master_address(self) -> str:
+        """The Master's address on the home network, or "" when only a loopback address is known."""
+        from .discovery import detect_local_ip
+
+        try:
+            host = self.controller._resolve_master_lan_host_unlocked()
+        except Exception as exc:  # detection is best effort
+            LOG.debug("Master LAN address detection failed: %s", exc)
+            host = ""
+        if not host or is_loopback_or_unspecified_host(host):
+            host = normalize_host(detect_local_ip())
+        return "" if not host or is_loopback_or_unspecified_host(host) else host
+
+    def _one_node_for_stack(
+        self, steps: list[dict[str, Any]], *, target_tier: int | None = None, exclude_nodes: set[str] | None = None,
+    ) -> str:
+        """Pick one device with room for every app of a `same_node` template, before any of them is started."""
+        members = [apply_limits(self.catalog.get_profile(s["app"]), s.get("limits")) for s in steps]
+        if any(m["type"] != "app" for m in members):
+            raise ValueError("A same_node template cannot contain another template")
+        names = {m["name"] for m in members}
+        snapshots = self.controller.poll_health()
+        why: list[str] = []
+        fits: list[tuple[int, str]] = []
+        for snap in snapshots:
+            health = snap.health if isinstance(snap.health, dict) else {}
+            try:
+                with self.controller.config_lock:
+                    for step, member in zip(steps, members):
+                        select_node_for_app(
+                            {**member, "min_ram_mb": 0}, [snap], self.controller.config,
+                            target_tier=step.get("tier") or target_tier, exclude_nodes=exclude_nodes,
+                        )
+            except ValueError as exc:
+                why.append(f"{snap.node.id}: {exc}")
+                continue
+            # What select_node_for_app will see as each app is added. Copies already running here are replaced.
+            running = health.get("managed_services") if isinstance(health.get("managed_services"), list) else []
+            again = sum(int(s.get("ram_mb_reserved") or 0) for s in running if isinstance(s, dict) and s.get("name") in names)
+            available = int(health.get("mem_available_mb") or 0)
+            free = available - int(health.get("ram_reserved_mb") or 0) + again
+            need = most = 0
+            for member in members:
+                most = max(most, need + int(member.get("min_ram_mb") or 0))
+                need += int(member.get("max_ram_mb") or 0)
+            if available > 0 and free < most:
+                why.append(f"{snap.node.id}: {free} MB of memory left, {most} MB needed")
+                continue
+            fits.append((free, snap.node.id))
+        if not fits:
+            raise ValueError("This template keeps all its apps on one device, and none has room. " + "; ".join(why)[:600])
+        return max(fits)[1]
+
     def _ingress_relay_sources(self, node: NodeConfig) -> tuple[list[str], list[str]]:
         """Addresses the Master's ingress relay may connect to `node` from, as allow_from entries.
 
@@ -1407,6 +1551,7 @@ class AppManager:
         env_overrides: dict[str, str] | None = None,
         ports_override: list[dict[str, Any]] | None = None,
         allow_from: list[str] | None = None,
+        limits: dict[str, Any] | None = None,
         exclude_nodes: set[str] | None = None,
         expose: bool = True,
         ingress_manager: Any | None = None,
@@ -1419,6 +1564,7 @@ class AppManager:
         _stack_services: dict[str, str] | None = None,
         _visited_stacks: frozenset[str] | None = None,
         _failover_check: Callable[[list[Any], str, str, str], str] | None = None,
+        _room_checked: bool = False,
     ) -> dict[str, Any]:
         """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure.
 
@@ -1432,6 +1578,9 @@ class AppManager:
             profile = {**profile, "ports": validate_ports_spec(ports_override)}
         clean_allow = validate_allow_from(allow_from)
         clean_env_ov = validate_env_map(env_overrides)
+        clean_limits = validate_limits(limits)
+        if clean_limits and profile["type"] == "app":
+            profile = apply_limits(profile, clean_limits)
 
         if profile["type"] == "stack":
             visited = _visited_stacks or frozenset()
@@ -1459,6 +1608,9 @@ class AppManager:
                 check_allow_from_supported(eff_prof, target_tier=step.get("tier") or target_tier)
             if clean_allow and not step_allow:
                 raise ValueError(f"allow_from was given, but no service in stack '{profile['name']}' publishes a port")
+            one_node = bool(profile.get("same_node")) and not target_node
+            if one_node:
+                target_node = self._one_node_for_stack(ordered_services, target_tier=target_tier, exclude_nodes=exclude_nodes)
             step_results: list[dict[str, Any]] = []
             stack_services: dict[str, str] = dict(_stack_services or {})
             deployed_endpoints: dict[str, tuple[str, int]] = {}
@@ -1497,6 +1649,7 @@ class AppManager:
                     env_overrides=merged_env,
                     ports_override=step.get("ports"),
                     allow_from=step_allow.get(idx),
+                    limits=step.get("limits"),
                     exclude_nodes=exclude_nodes,
                     expose=expose,
                     ingress_manager=ingress_manager,
@@ -1506,6 +1659,7 @@ class AppManager:
                     config_path=config_path,
                     _stack_services=stack_services,
                     _visited_stacks=next_visited,
+                    _room_checked=one_node,
                 )
                 step_results.append(res)
                 if not res.get("ok"):
@@ -1543,7 +1697,7 @@ class AppManager:
                 expose=expose, ingress_manager=ingress_manager, save_config_fn=save_config_fn,
                 start_ingress_listener=start_ingress_listener, config_path=config_path, stack_services=_stack_services,
                 create_only=create_only, move_id=_move_id, relay_ingress=_relay_ingress,
-                failover_check=_failover_check,
+                failover_check=_failover_check, limits=clean_limits, room_checked=_room_checked,
             )
 
     def _deploy_one(
@@ -1553,6 +1707,8 @@ class AppManager:
         config_path: Path | str | None, stack_services: dict[str, str] | None, create_only: bool, move_id: str | None,
         relay_ingress: bool | None = None,
         failover_check: Callable[[list[Any], str, str, str], str] | None = None,
+        limits: dict[str, Any] | None = None,
+        room_checked: bool = False,
     ) -> dict[str, Any]:
         guarded = ports_need_guard(profile.get("ports"))
         if config_path is not None:
@@ -1576,7 +1732,9 @@ class AppManager:
         snapshots = self.controller.poll_health()
         with self.controller.config_lock:
             snap, adapter, reason = select_node_for_app(
-                profile,
+                # A one-device template was checked as a whole. Its first apps now count twice: as used
+                # memory and as reserved memory.
+                {**profile, "min_ram_mb": 0} if room_checked else profile,
                 snapshots,
                 self.controller.config,
                 target_node=target_node,
@@ -1612,6 +1770,12 @@ class AppManager:
                 if is_secret_ref(orig_v) and k in resolved_all:
                     transient_secret_env[k] = resolved_all[k]
             combined_env = redact_env_map(combined_env)
+        # Only what this deploy was told to use: the record keeps the placeholder, so a move fills it in again.
+        combined_env = resolve_service_refs(
+            combined_env,
+            lambda app, port: self.service_address(app, port, config_path=config_path, recent=stack_services),
+            self._master_address,
+        )
         # Replace `{{secret:<label>}}` placeholders (and legacy public defaults) with per-cluster credentials
         combined_env, generated_secret_keys = resolve_secret_refs(
             profile["name"],
@@ -1659,6 +1823,10 @@ class AppManager:
                 deploy_payload["_install_script_name"] = loaded_script[0]
                 deploy_payload["_install_script_content"] = loaded_script[1]
 
+        # An app that used to run on a phone may still be relayed by this Master on the port it now needs here.
+        released = 0
+        if ingress_manager is not None and not create_only and is_same_host_endpoint(node.host) and node.adb is None:
+            released = ingress_manager.release_app_ports(profile["name"])
         path = "/services/deploy-new" if create_only else "/services/deploy"
         if move_id is not None:
             deploy_payload["move_id"] = move_id
@@ -1672,6 +1840,8 @@ class AppManager:
         else:
             code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0)
         if code != 200 or not resp.get("deployed"):
+            if released:
+                ingress_manager.sync_with_config()
             return {
                 "ok": False,
                 "type": "app",
@@ -1749,7 +1919,7 @@ class AppManager:
                 self._record_app_state(
                     profile["name"], node_id=node.id, adapter=adapter, tier=eff_tier,
                     env_overrides=clean_env_ov, expose=expose, ports=profile.get("ports"),
-                    secret_refs=secret_ref_map or None, config_path=config_path,
+                    secret_refs=secret_ref_map or None, config_path=config_path, limits=limits,
                     deployment_id=(resp.get("service") or {}).get("deployment_id"),
                 )
             except (OSError, ValueError) as exc:
@@ -1839,20 +2009,27 @@ class AppManager:
         if profile["type"] == "stack":
             from .scheduling_rules import topological_deploy_order
 
+            ordered = topological_deploy_order(profile["services"], catalog=self.catalog)
+            if profile.get("same_node") and not target_node:
+                try:
+                    target_node = self._one_node_for_stack(ordered, target_tier=target_tier)
+                except ValueError as exc:
+                    return [{"app": step["app"], "error": str(exc)} for step in ordered]
             steps = [
-                (step["app"], step.get("node") or target_node, step.get("tier") or target_tier)
-                for step in topological_deploy_order(profile["services"], catalog=self.catalog)
+                (step["app"], step.get("node") or target_node, step.get("tier") or target_tier, step.get("limits"))
+                for step in ordered
             ]
         else:
-            steps = [(profile["name"], target_node, target_tier)]
+            steps = [(profile["name"], target_node, target_tier, None)]
         snapshots = self.controller.poll_health()
         out: list[dict[str, Any]] = []
-        for app_name, node_pin, tier_pin in steps:
+        for app_name, node_pin, tier_pin, caps in steps:
             try:
                 member = profile if app_name == profile["name"] else self.catalog.get_profile(app_name)
                 if member["type"] == "stack":
                     out.append({"app": app_name, "error": "nested stack: its services are placed when it deploys"})
                     continue
+                member = apply_limits(member, caps)
                 with self.controller.config_lock:
                     snap, adapter, reason = select_node_for_app(
                         member, snapshots, self.controller.config, target_node=node_pin, target_tier=tier_pin
@@ -2092,7 +2269,7 @@ class AppManager:
         pending = {
             "to_node": dest, "adapter": adapter, "deployment_id": uuid.uuid4().hex,
             "source_adapter": src_adapter, "source_deployment_id": service.get("deployment_id"),
-            "ports": ports, "env": sanitize_env_for_export(env),
+            "ports": ports, "env": {**sanitize_env_for_export(env), **_generated_refs(env)},
         }
         # Record the operation before contacting the destination. A lost reply can be recovered
         # by this exact ID, even if a different copy of the app already lives there.
@@ -2102,7 +2279,7 @@ class AppManager:
             records[name] = {**rec, "app": name, "node_id": src, "pending_move": pending}
         try:
             deployed = self.deploy(
-                name, target_node=dest, target_tier=target_tier, env_overrides=env,
+                name, target_node=dest, target_tier=target_tier, env_overrides=env, limits=rec.get("limits"),
                 ports_override=ports, expose=False, create_only=True, _move_id=pending["deployment_id"],
                 _relay_ingress=bool(rec.get("expose", True)), save_config_fn=save,
             )
@@ -2263,7 +2440,9 @@ class AppManager:
                     keep_ports = validate_ports_spec(ports_override)
                 elif ports_need_guard(rec.get("ports") if isinstance(rec.get("ports"), list) else None):
                     keep_ports = validate_ports_spec(rec["ports"])
-                place_profile = profile if keep_ports is None else {**profile, "ports": keep_ports}
+                place_profile = apply_limits(profile, rec.get("limits"))
+                if keep_ports is not None:
+                    place_profile = {**place_profile, "ports": keep_ports}
                 if ports_need_guard(place_profile.get("ports")):
                     check_allow_from_supported(place_profile, target_tier=target_tier)
                 move_exclude = {src}

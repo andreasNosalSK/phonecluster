@@ -1,0 +1,35 @@
+{
+  "name": "wall-tablet-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "magicmirror",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Open a Home Assistant dashboard for control, or MagicMirror for weather and calendar, in the tablet's browser.",
+  "description": "Old tablets as control panels on the wall",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "backup-choice-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "duplicati",
+    "kopia",
+    "backrest",
+    "stack"
+  ],
+  "hardware_notes": "Duplicati is the easiest, Kopia the fastest, Backrest a web page for restic. Keep the one you understand.",
+  "description": "Three backup programs to compare",
+  "services": [
+    {
+      "app": "duplicati",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "backrest",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

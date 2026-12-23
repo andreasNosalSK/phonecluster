@@ -1,0 +1,49 @@
+{
+  "name": "pi5-office-lite-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "raspberry-pi-5",
+    "bentopdf",
+    "omni-tools",
+    "excalidraw",
+    "memos-notes",
+    "vikunja",
+    "stack"
+  ],
+  "hardware_notes": "PDF tools, converters, a whiteboard, notes and tasks, all light on memory.",
+  "description": "Useful office tools for a small Pi",
+  "same_node": true,
+  "services": [
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "omni-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

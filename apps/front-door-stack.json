@@ -1,0 +1,40 @@
+{
+  "name": "front-door-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "mediamtx-cam-hub",
+    "ntfy-alerts",
+    "mosquitto",
+    "stack"
+  ],
+  "hardware_notes": "Use an old phone as the door camera. A button or door sensor in Home Assistant sends an ntfy message with a link to the picture.",
+  "description": "Who is at the door: camera, sensor and phone message",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

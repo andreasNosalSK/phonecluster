@@ -1,0 +1,33 @@
+{
+  "name": "podcast-studio-home-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "audiobookshelf",
+    "owncast",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Owncast streams live, Audiobookshelf keeps the episodes with a feed, ntfy tells the listeners.",
+  "description": "Make and publish a small podcast or live show",
+  "services": [
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "owncast",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

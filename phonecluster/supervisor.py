@@ -2479,6 +2479,14 @@ class ServiceSupervisor:
             cname,
             "--restart",
             "unless-stopped",
+            # Without a limit a chatty app fills the SD card or the phone. Named, because the host's own
+            # default (journald on some) refuses these options.
+            "--log-driver",
+            "json-file",
+            "--log-opt",
+            "max-size=10m",
+            "--log-opt",
+            "max-file=3",
             "--label",
             "phonecluster.managed=true",
         ]

@@ -1,0 +1,45 @@
+{
+  "name": "smart-home-private-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "homeassistant",
+    "mosquitto",
+    "adguard-home",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Set AdGuard Home as DNS server in the router so smart TVs and gadgets stop reporting home.",
+  "description": "Smart home, blocked trackers and shared passwords",
+  "same_node": true,
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

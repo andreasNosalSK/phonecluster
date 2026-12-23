@@ -1,0 +1,65 @@
+{
+  "name": "pi5-monitoring-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "raspberry-pi-5",
+    "prometheus",
+    "node-exporter",
+    "grafana",
+    "uptime-kuma",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Grafana is connected to Prometheus, which reads the Pi's own values. Import the Node Exporter Full dashboard for the full picture.",
+  "description": "START HERE: watch the Pi and your apps, on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "node-exporter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {
+        "SCRAPE_TARGETS": "{{service:node-exporter}}"
+      },
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "PROMETHEUS_URL": "http://{{service:prometheus}}"
+      },
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 384
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 128
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -28,7 +28,10 @@
     },
     {
       "app": "nodered-plc-lab",
-      "env": {},
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
       "node": null,
       "tier": null
     },

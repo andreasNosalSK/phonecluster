@@ -1,0 +1,44 @@
+{
+  "name": "pi5-starter-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "raspberry-pi-5",
+    "adguard-home",
+    "vaultwarden",
+    "uptime-kuma",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Fewer ads, safe passwords, a start page and a warning when something is down. Add more templates later.",
+  "description": "First apps for a new Raspberry Pi 5 with 4 GB",
+  "same_node": true,
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

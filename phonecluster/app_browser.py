@@ -265,6 +265,12 @@ def has_gamepad_support(p: dict[str, Any]) -> bool:
     return "emulator" in tags or "emulation" in tags or category in _PLAY_CATEGORIES
 
 
+def _step_min_ram(step: dict[str, Any], app_min: int) -> int:
+    """Memory an app of a template needs: the template's own cap wins when it is lower."""
+    cap = (step.get("limits") or {}).get("max_ram_mb")
+    return min(app_min, int(cap)) if cap else app_min
+
+
 def summarize_profile(
     profile: dict[str, Any],
     *,
@@ -307,7 +313,7 @@ def summarize_profile(
             if member.get("type") == "app":
                 ma = profile_arches(member)
                 member_arches[app_name] = ma
-                total_min_ram_mb += int(member.get("min_ram_mb") or 0)
+                total_min_ram_mb += _step_min_ram(step, int(member.get("min_ram_mb") or 0))
                 if is_browser_gui(member):
                     any_gui = True
                 if has_gamepad_support(member):
@@ -431,7 +437,7 @@ def build_app_info(
             if member.get("type") == "app":
                 credentials.extend(app_credentials(member))
             m_arches = list(facts.get("arches") or [])
-            m_ram = int(facts.get("min_ram_mb") or 0)
+            m_ram = _step_min_ram(step, int(facts.get("min_ram_mb") or 0))
             member_arches[app_name] = m_arches
             total_min_ram_mb += m_ram
             members.append(
@@ -443,6 +449,7 @@ def build_app_info(
                     "tiers": [t["tier"] for t in facts["tiers"]],
                     "ports": facts["ports"],
                     "min_ram_mb": m_ram,
+                    "max_ram_mb": int((step.get("limits") or {}).get("max_ram_mb") or member.get("max_ram_mb") or 0),
                     "arches": m_arches,
                     "requires_amd64": bool(facts.get("requires_amd64")),
                     "browser_gui": bool(facts.get("browser_gui")),
@@ -459,7 +466,18 @@ def build_app_info(
         info["gamepad"] = any(bool(m.get("gamepad")) for m in members)
         order = " -> ".join(m["app"] for m in members)
         steps.append(f"Deploy {len(members)} services in order: {order}.")
-        steps.append("Each service is placed on its own best phone (free RAM, temperature, preferred tier).")
+        info["same_node"] = bool(profile.get("same_node"))
+        if info["same_node"]:
+            steps.append("All of them go on one device, picked up front so that every app fits.")
+        else:
+            steps.append("Each service is placed on its own best phone (free RAM, temperature, preferred tier).")
+        linked = [s["app"] for s in profile.get("services") or [] if "{{service:" in str(s.get("env") or "")]
+        if linked:
+            steps.append(f"Fill in the addresses of the other apps for {', '.join(linked)}, so they find each other.")
+        capped = [f"{s['app']} {s['limits']['max_ram_mb']} MB" for s in profile.get("services") or []
+                  if (s.get("limits") or {}).get("max_ram_mb")]
+        if capped:
+            steps.append(f"Cap memory for this template: {', '.join(capped)}.")
     else:
         facts = _app_facts(profile)
         info.update(facts)
@@ -552,6 +570,8 @@ def render_app_info(info: dict[str, Any]) -> list[str]:
             )
             out.append(f"  - {m['app']:<24} {tiers:<9} {ports}{arch_note}{pin}")
         stack_needs: list[str] = []
+        if info.get("same_node"):
+            stack_needs.append("one device for all apps")
         if info.get("total_min_ram_mb"):
             stack_needs.append(f"{info['total_min_ram_mb']} MB RAM total")
         if info.get("arches"):

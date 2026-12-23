@@ -1,0 +1,35 @@
+{
+  "name": "camera-dashboard-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "go2rtc-camera-hub",
+    "mediamtx-cam-hub",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "go2rtc turns almost any camera into a stream for the browser; MediaMTX records and passes it on.",
+  "description": "All cameras in one place, in the browser",
+  "services": [
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

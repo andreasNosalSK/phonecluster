@@ -25,14 +25,19 @@
     {
       "app": "air-quality-ai-guardian",
       "env": {
-        "HA_MQTT_DISCOVERY": "TRUE"
+        "HA_MQTT_DISCOVERY": "TRUE",
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
       },
       "node": null,
       "tier": null
     },
     {
       "app": "printfarm-ai-watcher",
-      "env": {},
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
       "node": null,
       "tier": null
     }

@@ -1,0 +1,36 @@
+{
+  "name": "learn-databases-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "mariadb-db",
+    "phpmyadmin",
+    "sqlite-web",
+    "stack"
+  ],
+  "hardware_notes": "phpMyAdmin is already pointed at MariaDB. Login: pc apps credentials mariadb-db.",
+  "description": "Learn SQL on real databases",
+  "services": [
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "phpmyadmin",
+      "env": {
+        "PMA_HOST": "{{service:mariadb-db:host}}",
+        "PMA_PORT": "{{service:mariadb-db:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sqlite-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

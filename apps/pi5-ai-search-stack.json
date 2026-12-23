@@ -1,0 +1,42 @@
+{
+  "name": "pi5-ai-search-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "raspberry-pi-5",
+    "ollama",
+    "open-webui",
+    "searxng",
+    "stack"
+  ],
+  "hardware_notes": "Turn on web search in Open WebUI and enter the SearXNG address. Small models answer fastest.",
+  "description": "AI chat with web search on a Pi 5 with 16 GB",
+  "same_node": true,
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "searxng",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "open-webui",
+      "env": {
+        "ENABLE_OLLAMA_API": "true",
+        "OLLAMA_BASE_URL": "http://{{service:ollama}}",
+        "ENABLE_OPENAI_API": "false",
+        "ENABLE_WEB_SEARCH": "true",
+        "WEB_SEARCH_ENGINE": "searxng",
+        "SEARXNG_QUERY_URL": "http://{{service:searxng}}/search?q=<query>"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

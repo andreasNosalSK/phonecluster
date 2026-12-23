@@ -1,0 +1,50 @@
+{
+  "name": "music-discovery-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "navidrome",
+    "lidarr",
+    "prowlarr",
+    "yamtrack",
+    "valkey",
+    "stack"
+  ],
+  "hardware_notes": "Lidarr follows your artists. Use it only with sources you may use.",
+  "description": "Find new music and keep it in your library",
+  "services": [
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lidarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prowlarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "yamtrack",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

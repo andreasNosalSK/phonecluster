@@ -1,0 +1,46 @@
+{
+  "name": "pi5-logs-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "raspberry-pi-5",
+    "loki",
+    "grafana",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Loki is already set up in Grafana. Send logs with Grafana Alloy or Docker's Loki plugin.",
+  "description": "Logs of your devices in one place, for a small Pi",
+  "same_node": true,
+  "services": [
+    {
+      "app": "loki",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "LOKI_URL": "http://{{service:loki}}"
+      },
+      "limits": {
+        "max_ram_mb": 512
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 128
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

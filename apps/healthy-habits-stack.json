@@ -1,0 +1,33 @@
+{
+  "name": "healthy-habits-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "beaver-habits",
+    "donetick",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Tick off habits in Beaver Habits; Donetick reminds you of the things that must not slip.",
+  "description": "Build habits with gentle reminders",
+  "services": [
+    {
+      "app": "beaver-habits",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

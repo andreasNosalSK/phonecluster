@@ -18,7 +18,10 @@
     },
     {
       "app": "phpmyadmin",
-      "env": {},
+      "env": {
+        "PMA_HOST": "{{service:mariadb-db:host}}",
+        "PMA_PORT": "{{service:mariadb-db:port}}"
+      },
       "node": null,
       "tier": null
     }

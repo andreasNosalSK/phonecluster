@@ -1,0 +1,61 @@
+{
+  "name": "pi5-family-server-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "raspberry-pi-5",
+    "nextcloud",
+    "vaultwarden",
+    "mealie",
+    "vikunja",
+    "jellyfin",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Give everyone their own account. Change Mealie's public default login first. Films play without conversion if the TV supports the format.",
+  "description": "Family server on one Pi 5: files, recipes, tasks and films",
+  "same_node": true,
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1024
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

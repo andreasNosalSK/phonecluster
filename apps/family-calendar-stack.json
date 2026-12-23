@@ -1,0 +1,33 @@
+{
+  "name": "family-calendar-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "radicale",
+    "magicmirror",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Radicale works with the calendar apps of iPhone and Android (with DAVx5). MagicMirror shows it on a screen.",
+  "description": "One family calendar on every phone and on the wall",
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

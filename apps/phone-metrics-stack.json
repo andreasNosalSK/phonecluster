@@ -19,13 +19,17 @@
     },
     {
       "app": "prometheus",
-      "env": {},
+      "env": {
+        "SCRAPE_TARGETS": "{{service:node-exporter}}"
+      },
       "node": null,
       "tier": null
     },
     {
       "app": "grafana",
-      "env": {},
+      "env": {
+        "PROMETHEUS_URL": "http://{{service:prometheus}}"
+      },
       "node": null,
       "tier": null
     }

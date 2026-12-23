@@ -1,0 +1,40 @@
+{
+  "name": "homeschool-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "kiwix-offline-wiki",
+    "excalidraw",
+    "etherpad",
+    "jellyfin",
+    "stack"
+  ],
+  "hardware_notes": "Kiwix serves Wikipedia offline after you add a .zim file. Etherpad lets several children write together.",
+  "description": "Lessons at home, also when the internet is down",
+  "services": [
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

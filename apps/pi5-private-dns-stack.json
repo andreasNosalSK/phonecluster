@@ -1,0 +1,28 @@
+{
+  "name": "pi5-private-dns-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "raspberry-pi-5",
+    "adguard-home",
+    "unbound-dns",
+    "stack"
+  ],
+  "hardware_notes": "Small enough for any Pi. Set AdGuard Home's upstream to Unbound and the router's DNS server to the Pi.",
+  "description": "Block ads and trackers, and ask no DNS company",
+  "same_node": true,
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "unbound-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

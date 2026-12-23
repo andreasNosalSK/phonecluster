@@ -1,0 +1,49 @@
+{
+  "name": "care-at-home-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "mosquitto",
+    "zigbee2mqtt",
+    "ntfy-alerts",
+    "healthchecks",
+    "stack"
+  ],
+  "hardware_notes": "Door and motion sensors tell you when the usual morning routine is missing. Not a medical alarm. Share the Zigbee stick with pc serial-bridge add.",
+  "description": "Look after a parent who lives alone",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zigbee2mqtt",
+      "env": {
+        "ZIGBEE2MQTT_CONFIG_MQTT_SERVER": "mqtt://{{service:mosquitto}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

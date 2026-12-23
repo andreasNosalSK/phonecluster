@@ -2572,6 +2572,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 "enabled": auto_guard.config.enabled,
                 "held": len(self.server.state.supervisor.power_held()),
             }
+        from .host_tuning import read_host_facts
+
+        health["host_facts"] = read_host_facts(self.server.state.supervisor.docker_data_root)
         health["worker_capabilities"] = list(WORKER_CAPABILITIES)
         health["code_version"] = self.server.state._code_version
         health["code_sha"] = self.server.state._code_sha

@@ -1,0 +1,33 @@
+{
+  "name": "ai-automation-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "n8n",
+    "ollama",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "n8n fetches mails or pages, Ollama sums them up, and ntfy brings the result to your phone.",
+  "description": "Automations that can read and summarise",
+  "services": [
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

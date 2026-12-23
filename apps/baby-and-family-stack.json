@@ -1,0 +1,40 @@
+{
+  "name": "baby-and-family-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "babybuddy",
+    "radicale",
+    "vikunja",
+    "nextcloud",
+    "stack"
+  ],
+  "hardware_notes": "Everyone who helps can log feeds and sleep in Baby Buddy. Change its public default login first.",
+  "description": "A baby at home: feeds, appointments, tasks and photos",
+  "services": [
+    {
+      "app": "babybuddy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

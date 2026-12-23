@@ -1,0 +1,40 @@
+{
+  "name": "small-business-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "nextcloud",
+    "docuseal",
+    "ezbookkeeping",
+    "radicale",
+    "stack"
+  ],
+  "hardware_notes": "Files, signatures, bookkeeping and appointments. Check your country's rules for keeping records.",
+  "description": "The office of a small business",
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "photo-backup-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "photoprism",
+    "syncthing",
+    "kopia",
+    "stack"
+  ],
+  "hardware_notes": "Three steps: Syncthing copies, PhotoPrism sorts, Kopia keeps versions on another disk.",
+  "description": "Phone photos with a sorted library and a second copy",
+  "services": [
+    {
+      "app": "photoprism",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "print-and-pdf-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "stirling-pdf",
+    "gotenberg",
+    "bentopdf",
+    "stack"
+  ],
+  "hardware_notes": "Gotenberg turns web pages and Office files into PDFs through its API, Stirling and BentoPDF arrange the pages.",
+  "description": "Prepare anything for printing",
+  "services": [
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotenberg",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

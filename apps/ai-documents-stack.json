@@ -1,0 +1,39 @@
+{
+  "name": "ai-documents-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "open-webui",
+    "tika",
+    "stack"
+  ],
+  "hardware_notes": "In Open WebUI choose Tika under Documents, so it can read scans, Word files and PDFs.",
+  "description": "Ask questions about your own documents",
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tika",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "open-webui",
+      "env": {
+        "ENABLE_OLLAMA_API": "true",
+        "OLLAMA_BASE_URL": "http://{{service:ollama}}",
+        "ENABLE_OPENAI_API": "false",
+        "CONTENT_EXTRACTION_ENGINE": "tika",
+        "TIKA_SERVER_URL": "http://{{service:tika}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

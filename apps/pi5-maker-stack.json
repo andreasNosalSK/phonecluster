@@ -1,0 +1,42 @@
+{
+  "name": "pi5-maker-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "raspberry-pi-5",
+    "octoprint",
+    "spoolman",
+    "manyfold",
+    "go2rtc-camera-hub",
+    "stack"
+  ],
+  "hardware_notes": "Print, count filament, keep the models in order and watch the printer. A printer on USB needs octoprint on that same device.",
+  "description": "3D printing corner on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "octoprint",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "manyfold",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

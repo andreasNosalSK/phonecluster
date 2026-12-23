@@ -1,0 +1,33 @@
+{
+  "name": "pantry-garden-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "grocy",
+    "mealie",
+    "donetick",
+    "stack"
+  ],
+  "hardware_notes": "Grocy counts the harvest and jars, Mealie finds recipes, Donetick reminds you to water. Change the public default logins of Grocy and Mealie first.",
+  "description": "From the garden to the plate",
+  "services": [
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

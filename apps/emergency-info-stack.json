@@ -1,0 +1,33 @@
+{
+  "name": "emergency-info-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "kiwix-offline-wiki",
+    "dokuwiki",
+    "mumble-server",
+    "stack"
+  ],
+  "hardware_notes": "First-aid guides and maps from Kiwix (.zim files), a family plan in DokuWiki and voice calls over your own Wi-Fi.",
+  "description": "Useful when the internet or phone network fails",
+  "services": [
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "name": "home-cinema-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "jellyfin",
+    "bazarr",
+    "sonarr",
+    "radarr",
+    "stack"
+  ],
+  "hardware_notes": "Bazarr fetches subtitles in your languages for what Sonarr and Radarr know about.",
+  "description": "Films and series with the right subtitles",
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bazarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sonarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "name": "matter-lab-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "matter-server",
+    "homeassistant",
+    "mqttx-web",
+    "mosquitto",
+    "stack"
+  ],
+  "hardware_notes": "In Home Assistant add Matter with the matter-server address and MQTT with the Mosquitto login. Best with both on the same device.",
+  "description": "Try Matter next to your MQTT devices",
+  "services": [
+    {
+      "app": "matter-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mqttx-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

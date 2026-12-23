@@ -1,0 +1,54 @@
+{
+  "name": "pi5-home-server-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "raspberry-pi-5",
+    "nextcloud",
+    "vaultwarden",
+    "adguard-home",
+    "jellyfin",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "A home server for the family on a Raspberry Pi 5 with 8 GB and an SSD. Set AdGuard Home as DNS server in your router.",
+  "description": "START HERE: files, passwords, films and ad blocking on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1024
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

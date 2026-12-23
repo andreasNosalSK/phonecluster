@@ -1,0 +1,33 @@
+{
+  "name": "recipe-collection-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "mealie",
+    "kitchenowl",
+    "stirling-pdf",
+    "stack"
+  ],
+  "hardware_notes": "Mealie imports recipes from links. Scan old recipe cards and read the text with Stirling-PDF.",
+  "description": "Every family recipe in one place, from websites and paper",
+  "services": [
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

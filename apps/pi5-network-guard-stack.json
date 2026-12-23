@@ -1,0 +1,42 @@
+{
+  "name": "pi5-network-guard-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "raspberry-pi-5",
+    "adguard-home",
+    "unbound-dns",
+    "uptime-kuma",
+    "speedtest-tracker",
+    "stack"
+  ],
+  "hardware_notes": "Set the Pi as DNS server in the router. In AdGuard Home use Unbound as upstream, so no DNS company sees your visits.",
+  "description": "START HERE: ad blocking, private DNS and speed checks on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "unbound-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "speedtest-tracker",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

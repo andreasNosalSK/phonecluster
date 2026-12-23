@@ -1,0 +1,66 @@
+{
+  "name": "pi5-media-automation-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "raspberry-pi-5",
+    "jellyfin",
+    "jellyseerr",
+    "sonarr",
+    "radarr",
+    "prowlarr",
+    "transmission",
+    "bazarr",
+    "stack"
+  ],
+  "hardware_notes": "Connect the apps to each other with their API keys. Use it only for content you may download. Needs an SSD or a USB disk.",
+  "description": "Film and series library that sorts itself, on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyseerr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sonarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prowlarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "transmission",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bazarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

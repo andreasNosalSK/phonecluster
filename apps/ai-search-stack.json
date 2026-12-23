@@ -34,7 +34,11 @@
     },
     {
       "app": "open-webui",
-      "env": {},
+      "env": {
+        "ENABLE_OLLAMA_API": "true",
+        "OLLAMA_BASE_URL": "http://{{service:ollama}}",
+        "ENABLE_OPENAI_API": "false"
+      },
       "node": null,
       "tier": null
     }

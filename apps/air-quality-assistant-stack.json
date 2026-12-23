@@ -1,0 +1,43 @@
+{
+  "name": "air-quality-assistant-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "usb-pm-sds011-bridge",
+    "homeassistant",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "The sensor appears in Home Assistant by itself through MQTT. Automate the purifier there and get a message when the air is bad.",
+  "description": "Air purifier that reacts to dust in the air",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "usb-pm-sds011-bridge",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

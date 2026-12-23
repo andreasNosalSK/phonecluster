@@ -1,0 +1,33 @@
+{
+  "name": "moving-house-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "homebox",
+    "vikunja",
+    "excalidraw",
+    "stack"
+  ],
+  "hardware_notes": "Label boxes in Homebox with QR codes, plan the steps in Vikunja and draw the rooms in Excalidraw.",
+  "description": "Move house without losing a box",
+  "services": [
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

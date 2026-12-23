@@ -1,0 +1,26 @@
+{
+  "name": "price-watch-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "changedetection",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Give changedetection the shop page and mark the price. It writes to ntfy when the price changes.",
+  "description": "Get a message when a price drops",
+  "services": [
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

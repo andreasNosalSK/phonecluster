@@ -1,0 +1,33 @@
+{
+  "name": "convert-anything-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "convertx",
+    "mazanoke",
+    "stirling-pdf",
+    "stack"
+  ],
+  "hardware_notes": "ConvertX for documents, audio and video, Mazanoke for pictures, Stirling for PDFs.",
+  "description": "Turn any file into another kind",
+  "services": [
+    {
+      "app": "convertx",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

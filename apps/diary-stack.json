@@ -1,0 +1,33 @@
+{
+  "name": "diary-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "memos-notes",
+    "radicale",
+    "beaver-habits",
+    "stack"
+  ],
+  "hardware_notes": "Short notes in Memos from any device, next to what you did that day.",
+  "description": "A private diary with calendar and habits",
+  "services": [
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "beaver-habits",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

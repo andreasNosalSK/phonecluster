@@ -1,0 +1,33 @@
+{
+  "name": "personal-website-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "static-site",
+    "goatcounter",
+    "shlink",
+    "stack"
+  ],
+  "hardware_notes": "For a small site without a hosting contract. Publish it through a tunnel or reverse proxy.",
+  "description": "Website, visitor numbers and short links",
+  "services": [
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "goatcounter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shlink",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

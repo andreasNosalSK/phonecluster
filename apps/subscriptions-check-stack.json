@@ -1,0 +1,33 @@
+{
+  "name": "subscriptions-check-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "wallos",
+    "actual-budget",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Wallos lists every subscription and reminds you before it renews. Actual shows what they cost over a year.",
+  "description": "Find the subscriptions you forgot about",
+  "services": [
+    {
+      "app": "wallos",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "actual-budget",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

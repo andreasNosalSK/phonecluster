@@ -1,0 +1,35 @@
+{
+  "name": "home-status-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "uptime-kuma",
+    "homepage-portal",
+    "gotify",
+    "stack"
+  ],
+  "hardware_notes": "Uptime Kuma has a status page you can share with the family.",
+  "description": "Start page with a green or red light for each app",
+  "services": [
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

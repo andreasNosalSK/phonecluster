@@ -1,0 +1,33 @@
+{
+  "name": "network-lab-home-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "netlab-packet-bench",
+    "smokeping",
+    "librespeed",
+    "stack"
+  ],
+  "hardware_notes": "For cables, switches and Wi-Fi access points you want to compare.",
+  "description": "Measure and learn how your network behaves",
+  "services": [
+    {
+      "app": "netlab-packet-bench",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "smokeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "librespeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

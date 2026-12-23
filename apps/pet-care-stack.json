@@ -1,0 +1,40 @@
+{
+  "name": "pet-care-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mediamtx-cam-hub",
+    "homeassistant",
+    "ntfy-alerts",
+    "donetick",
+    "stack"
+  ],
+  "hardware_notes": "An old phone is the pet camera. Donetick shares feeding and vet dates with the family.",
+  "description": "See the pets, and never forget to feed them",
+  "services": [
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

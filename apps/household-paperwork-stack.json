@@ -1,0 +1,43 @@
+{
+  "name": "household-paperwork-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "paperless-ngx",
+    "valkey",
+    "actual-budget",
+    "homebox",
+    "stack"
+  ],
+  "hardware_notes": "Scan letters into Paperless, keep receipts with the item in Homebox, and follow the money in Actual.",
+  "description": "Bills, warranties and contracts, found in seconds",
+  "services": [
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "actual-budget",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

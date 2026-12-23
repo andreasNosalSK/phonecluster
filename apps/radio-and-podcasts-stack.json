@@ -1,0 +1,26 @@
+{
+  "name": "radio-and-podcasts-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "audiobookshelf",
+    "music-assistant",
+    "stack"
+  ],
+  "hardware_notes": "Music Assistant plays radio stations and connects to Audiobookshelf for podcasts.",
+  "description": "Podcasts and internet radio on your speakers",
+  "services": [
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "music-assistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

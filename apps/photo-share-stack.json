@@ -1,0 +1,33 @@
+{
+  "name": "photo-share-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "photoprism",
+    "picoshare",
+    "psitransfer",
+    "stack"
+  ],
+  "hardware_notes": "PhotoPrism is the library. PicoShare gives a link to one file, PsiTransfer takes whole folders.",
+  "description": "Sort your photos and send full-size copies to friends",
+  "services": [
+    {
+      "app": "photoprism",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "picoshare",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

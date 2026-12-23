@@ -1,0 +1,26 @@
+{
+  "name": "retro-console-stack",
+  "type": "stack",
+  "category": "retro",
+  "tags": [
+    "retroarch",
+    "emulatorjs",
+    "stack"
+  ],
+  "hardware_notes": "RetroArch for the full set of options, EmulatorJS for a quick start.",
+  "description": "Old consoles in the browser",
+  "services": [
+    {
+      "app": "retroarch",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "emulatorjs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

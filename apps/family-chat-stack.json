@@ -1,0 +1,33 @@
+{
+  "name": "family-chat-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "matrix-conduit",
+    "element-web",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Element works in the browser and as a phone app. Add your own server address when signing in.",
+  "description": "A family chat that belongs to the family",
+  "services": [
+    {
+      "app": "matrix-conduit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "element-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -345,6 +345,21 @@ def _worker_setup_checks(cfg: ClusterConfig, snaps: list[Any]) -> list[CheckResu
     return out
 
 
+def _host_tuning_checks(snaps: list[Any]) -> list[CheckResult]:
+    """Settings of the devices that run containers which make apps fail, slow down or lose data."""
+    from .host_tuning import host_advice
+
+    out: list[CheckResult] = []
+    for s in snaps:
+        health = s.health if s.online and isinstance(s.health, dict) else {}
+        tools = health.get("tools") if isinstance(health.get("tools"), dict) else {}
+        runs_containers = bool(tools.get("docker") or tools.get("podman"))
+        for topic, status, detail, fix in host_advice(health.get("host_facts")):
+            if topic == "Power Supply" or runs_containers:
+                out.append(CheckResult(f"{topic}: {s.node.id}", status, detail, fix))
+    return out
+
+
 def _master_worker_boot_check(cfg: ClusterConfig) -> CheckResult | None:
     """Does the Master's own worker come back after a reboot? Only on the Master itself, and only with systemd."""
     from .autostart import boot_status, linger_note
@@ -1175,6 +1190,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
             )
         checks.extend(_live_tls_checks(snaps))
         checks.extend(_worker_setup_checks(cfg, snaps))
+        checks.extend(_host_tuning_checks(snaps))
         adb_check = _adb_enrollment_check(cfg)
         if adb_check is not None:
             checks.append(adb_check)

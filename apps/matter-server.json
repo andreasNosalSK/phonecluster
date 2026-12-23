@@ -1,0 +1,67 @@
+{
+  "name": "matter-server",
+  "type": "app",
+  "move_requires_restore": true,
+  "mode": "service",
+  "category": "smarthome",
+  "tags": [
+    "matter",
+    "thread",
+    "homeassistant",
+    "smarthome"
+  ],
+  "hardware_notes": "Lets Home Assistant control Matter devices. Best on the same device as homeassistant: add the Matter integration there with ws://127.0.0.1:5580/ws. Needs IPv6 on your network. Thread devices also need a border router.",
+  "description": "Matter controller for Home Assistant (5580/tcp, host network)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "matter-server",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5580,
+      "expose": 5580
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5580,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/matter-js/python-matter-server:8.1.2",
+      "network_mode": "host",
+      "cap_drop": [
+        "ALL"
+      ],
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "command": [
+        "--storage-path",
+        "/data",
+        "--paa-root-cert-dir",
+        "/data/credentials"
+      ],
+      "env": {},
+      "run_as_worker_user": true
+    }
+  }
+}

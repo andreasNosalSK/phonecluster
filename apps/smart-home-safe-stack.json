@@ -1,0 +1,40 @@
+{
+  "name": "smart-home-safe-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "mosquitto",
+    "kopia",
+    "restic-rest-server",
+    "stack"
+  ],
+  "hardware_notes": "Kopia and the restic server keep copies on another phone. Home Assistant's own backups go into the folder you choose.",
+  "description": "Smart home with a second copy of its settings",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

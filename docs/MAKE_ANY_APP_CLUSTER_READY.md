@@ -46,6 +46,35 @@ Notes in the preview tell you about anything left out (`env_file`, `depends_on`,
 names used as host names, `${VARIABLES}` from your shell). For an app with a database, convert each
 service and put them in a stack profile (see `apps/nas-stack.json` for the format).
 
+### Connect the apps of a stack
+
+Apps in different containers cannot reach each other at `127.0.0.1`. Write a placeholder instead, and the Master
+fills in the address when it deploys the app and again after a move:
+
+| Placeholder | Becomes |
+|---|---|
+| `{{service:mosquitto}}` | host and port of the app's first port |
+| `{{service:mosquitto:host}}`, `{{service:mosquitto:port}}` | only one of the two |
+| `{{service:postgres-db:5432}}` | host and port for the port the app uses inside its container |
+| `{{master:host}}` | the Master's address, for example for a shared Zigbee stick |
+
+The app you point at has to come earlier in `services`. Two more settings help on a single computer:
+
+```json
+{
+  "name": "my-home-stack",
+  "type": "stack",
+  "same_node": true,
+  "services": [
+    { "app": "mosquitto" },
+    { "app": "nodered-plc-lab", "env": { "MQTT_HOST": "{{service:mosquitto:host}}" }, "limits": { "max_ram_mb": 512 } }
+  ]
+}
+```
+
+`same_node` puts all apps on one device and starts none of them if they do not fit. `limits` (`max_ram_mb`,
+`max_cpus`) replaces the app's own limits in this stack only.
+
 Compose YAML is read without any extra package. The usual subset works: maps, lists, quoted strings,
 `[a, b]` lists, `- KEY=VALUE` environment lists, `|` / `>` text and comments. YAML anchors (`&`, `*`,
 `<<:`) and multiple documents are refused with the line number; run `docker compose config --format

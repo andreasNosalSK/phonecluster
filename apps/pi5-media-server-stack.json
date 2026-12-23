@@ -1,0 +1,54 @@
+{
+  "name": "pi5-media-server-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "raspberry-pi-5",
+    "jellyfin",
+    "navidrome",
+    "audiobookshelf",
+    "kavita",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "One device for the whole library. The Pi 5 plays H.265 films without conversion best; keep the files in formats your TV supports.",
+  "description": "START HERE: films, music, audiobooks and e-books on one Pi 5",
+  "same_node": true,
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "limits": {
+        "max_ram_mb": 1536
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kavita",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

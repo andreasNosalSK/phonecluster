@@ -1,0 +1,45 @@
+{
+  "name": "metrics-and-logs-home-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "prometheus",
+    "node-exporter",
+    "loki",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Both sources are already connected in Grafana. Useful for finding out why something was slow last night.",
+  "description": "Numbers and logs side by side",
+  "services": [
+    {
+      "app": "node-exporter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {
+        "SCRAPE_TARGETS": "{{service:node-exporter}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "loki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "PROMETHEUS_URL": "http://{{service:prometheus}}",
+        "LOKI_URL": "http://{{service:loki}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

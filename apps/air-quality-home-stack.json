@@ -1,0 +1,56 @@
+{
+  "name": "air-quality-home-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "usb-pm-sds011-bridge",
+    "influxdb",
+    "mqtt-recorder",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Uses an SDS011 dust sensor on USB or over the network. Other MQTT air sensors are recorded as well.",
+  "description": "Dust and air quality at home, measured and charted",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "usb-pm-sds011-bridge",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mqtt-recorder",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}",
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

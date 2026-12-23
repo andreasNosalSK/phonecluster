@@ -1,0 +1,28 @@
+{
+  "name": "multiroom-music-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "raspberry-pi-5",
+    "music-assistant",
+    "lyrion-music-server",
+    "stack"
+  ],
+  "hardware_notes": "Music Assistant for current speakers, Lyrion for Squeezebox players and software copies of them on old phones.",
+  "description": "Multi-room music for old and new speakers",
+  "same_node": true,
+  "services": [
+    {
+      "app": "music-assistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lyrion-music-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "dns-with-backup-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "adguard-home",
+    "technitium-dns",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Enter both in the router. If one phone is switched off, the other answers.",
+  "description": "Two DNS servers, so the internet stays up",
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "technitium-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "name": "living-room-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "jellyfin",
+    "jellyseerr",
+    "homepage-portal",
+    "stack"
+  ],
+  "hardware_notes": "Everyone can request a title in Jellyseerr. You decide what is added.",
+  "description": "Films for the family, and a page to wish for more",
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyseerr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homepage-portal",
+      "env": {
+        "HOMEPAGE_ALLOWED_HOSTS": "homepage-portal.home.arpa:9443,127.0.0.1:3010,localhost:3010,{{master:host}}:3010"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

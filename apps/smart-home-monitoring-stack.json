@@ -1,0 +1,40 @@
+{
+  "name": "smart-home-monitoring-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "mosquitto",
+    "uptime-kuma",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Uptime Kuma checks Home Assistant and the MQTT broker, and warns you before the family does.",
+  "description": "Get a message when the smart home itself stops",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

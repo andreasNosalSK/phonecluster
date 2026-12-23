@@ -1,0 +1,26 @@
+{
+  "name": "read-later-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "readeck",
+    "miniflux",
+    "stack"
+  ],
+  "hardware_notes": "Miniflux collects the feeds, Readeck saves the long articles without adverts.",
+  "description": "Read the web in peace",
+  "services": [
+    {
+      "app": "readeck",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "miniflux",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

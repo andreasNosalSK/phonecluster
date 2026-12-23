@@ -25,7 +25,9 @@
     },
     {
       "app": "zigbee2mqtt",
-      "env": {},
+      "env": {
+        "ZIGBEE2MQTT_CONFIG_MQTT_SERVER": "mqtt://{{service:mosquitto}}"
+      },
       "node": null,
       "tier": null
     }

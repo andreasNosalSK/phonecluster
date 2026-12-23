@@ -1,0 +1,42 @@
+{
+  "name": "pi5-developer-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "raspberry-pi-5",
+    "devops-forgejo",
+    "code-server",
+    "docker-registry",
+    "it-tools",
+    "stack"
+  ],
+  "hardware_notes": "Keep your projects at home. Back up Forgejo's folder.",
+  "description": "Developer's Pi 5: Git, editor, images and small tools",
+  "same_node": true,
+  "services": [
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "code-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docker-registry",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "it-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

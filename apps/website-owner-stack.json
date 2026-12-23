@@ -1,0 +1,33 @@
+{
+  "name": "website-owner-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "uptime-kuma",
+    "goatcounter",
+    "changedetection",
+    "stack"
+  ],
+  "hardware_notes": "Is it up, who reads it, and did anything change? GoatCounter needs no cookie banner.",
+  "description": "For people with a small website",
+  "services": [
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "goatcounter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}
