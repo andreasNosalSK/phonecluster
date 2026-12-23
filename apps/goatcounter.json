@@ -55,7 +55,9 @@
           "container": "/home/goatcounter/goatcounter-data"
         }
       ],
-      "env": {},
+      "env": {
+        "GOATCOUNTER_EMAIL_FROM": "goatcounter@localhost"
+      },
       "no_new_privileges": true,
       "pids_limit": 256,
       "cap_drop": [

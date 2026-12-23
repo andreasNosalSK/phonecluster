@@ -64,7 +64,7 @@
       ],
       "run_as_worker_user": true,
       "tmpfs": [
-        "/tmp:rw,nosuid,nodev"
+        "/tmp:rw,nosuid,nodev,exec"
       ],
       "entrypoint": "/bin/sh",
       "command": [

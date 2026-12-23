@@ -9,6 +9,9 @@
 #   USER (PHONECLUSTER_SHIM_IMAGE_USER; root when the image sets none). A --user the worker passes for this
 #   host user (run_as_worker_user) becomes 32011, the uid this user has inside.
 # - label=disable: SELinux hosts (Fedora) block bind mounts otherwise; phones do not label them either.
+# - --passwd=false: Podman would add the --user uid to the container's /etc/passwd. Docker does not, and a
+#   program that looks up its own user name then fails (GoatCounter did).
+# - noexec: Docker mounts a --tmpfs that way unless the profile says "exec". Podman leaves it out when options are given.
 # - --pull=never: the tests pull images first, so a slow pull never eats the worker's `docker run` timeout.
 if [ "$1" = "run" ]; then
   shift
@@ -21,12 +24,17 @@ if [ "$1" = "run" ]; then
     shift
     if [ "$prev" = "--user" ] && [ "$arg" = "$me" ]; then
       arg="32011:32011"
+    elif [ "$prev" = "--tmpfs" ]; then
+      case ",${arg#*:}," in
+        *,exec,* | *,noexec,*) ;;
+        *) case "$arg" in *:*) arg="$arg,noexec" ;; *) arg="$arg:noexec" ;; esac ;;
+      esac
     fi
     set -- "$@" "$arg"
     prev="$arg"
     i=$((i + 1))
   done
   exec podman run --userns=keep-id:uid=32011,gid=32011 --user "${PHONECLUSTER_SHIM_IMAGE_USER:-0:0}" \
-    --pull=never --security-opt label=disable "$@"
+    --passwd=false --pull=never --security-opt label=disable "$@"
 fi
 exec podman "$@"

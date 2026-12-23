@@ -95,12 +95,18 @@ class TestPodmanShim(unittest.TestCase):
     def test_run_maps_the_worker_like_a_phone(self) -> None:
         me = f"{os.getuid()}:{os.getgid()}"
         argv = self.run_shim("run", "-d", "--name", "pc-app-x", "--user", me, "-e", "A=b c", "image:1", "cmd")
-        self.assertEqual(argv[:9], ["run", "--userns=keep-id:uid=32011,gid=32011", "--user", "1000", "--pull=never",
-                                    "--security-opt", "label=disable", "-d", "--name"])
+        self.assertEqual(argv[:10], ["run", "--userns=keep-id:uid=32011,gid=32011", "--user", "1000", "--passwd=false",
+                                     "--pull=never", "--security-opt", "label=disable", "-d", "--name"])
         self.assertEqual(argv[argv.index("32011:32011") - 1], "--user", "the worker's own --user becomes uid 32011")
         self.assertNotIn(me, argv)
         self.assertIn("A=b c", argv, "arguments with spaces must survive intact")
         self.assertEqual(argv[-2:], ["image:1", "cmd"])
+
+    def test_temporary_folders_cannot_run_code_unless_the_profile_says_so(self) -> None:
+        for spec, seen in (("/tmp:rw,nosuid,nodev", "/tmp:rw,nosuid,nodev,noexec"), ("/tmp", "/tmp:noexec"),
+                           ("/tmp:rw,exec", "/tmp:rw,exec"), ("/tmp:rw,noexec", "/tmp:rw,noexec")):
+            argv = self.run_shim("run", "--tmpfs", spec, "image:1")
+            self.assertEqual(argv[argv.index("--tmpfs") + 1], seen)
 
     def test_other_commands_pass_through(self) -> None:
         self.assertEqual(self.run_shim("rm", "-f", "pc-app-x"), ["rm", "-f", "pc-app-x"])
