@@ -17,6 +17,7 @@ Zero external dependencies (Python 3.9+ stdlib only).
 
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import json
 import logging
@@ -694,12 +695,16 @@ class WanFailoverController:
             }
 
         eff_probe = probe_fn or self._probe_fn
-        probe_results: dict[str, bool] = {}
-        for target in cfg.probe_targets:
+
+        def reachable(target: str) -> bool:
             try:
-                probe_results[target] = bool(eff_probe(target, cfg.probe_timeout_sec))
+                return bool(eff_probe(target, cfg.probe_timeout_sec))
             except Exception:
-                probe_results[target] = False
+                return False
+
+        # Side by side: the Master's health round waits here, and without internet every probe times out.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(cfg.probe_targets))) as pool:
+            probe_results = dict(zip(cfg.probe_targets, pool.map(reachable, cfg.probe_targets)))
 
         succeeded_hosts = {
             parse_probe_target(t)[0].lower() for t, ok in probe_results.items() if ok

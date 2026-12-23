@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from phonecluster import usb_watchdog, usbhub
-from phonecluster.config import create_default_config, load_config, save_config
+from phonecluster import alerts, charge_loop, phone_sensors, usb_watchdog, usbhub, wan_failover
+from phonecluster.config import AlertsConfig, create_default_config, load_config, save_config
 
 
 class UsbHubWatchdogTests(unittest.TestCase):
@@ -154,6 +156,151 @@ class UsbFreezeWatchdogEventTests(unittest.TestCase):
             self.absent("p1", action, detail)
         saved = json.loads((self.dir / "usb_watchdog_events.json").read_text())
         self.assertEqual(len(saved), 6)
+
+
+def lookups(answers: dict[str, str]) -> mock._patch:
+    """Replace name lookups. Names without an answer cannot be found."""
+
+    def fake(host: str, port: int, *_a: object, **_k: object) -> list[tuple[object, ...]]:
+        if host not in answers:
+            raise socket.gaierror("Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (answers[host], port))]
+
+    return mock.patch.object(socket, "getaddrinfo", side_effect=fake)
+
+
+class SlowServiceTests(unittest.TestCase):
+    """Things that do not answer are waited for together. The barriers break if they run one after another."""
+
+    def controller(self, **config: object) -> SimpleNamespace:
+        cfg = create_default_config(worker_hosts=[f"192.168.7.{i}" for i in range(1, 6)])
+        for key, value in config.items():
+            setattr(cfg, key, value)
+        return SimpleNamespace(config=cfg, config_lock=threading.RLock(), alerts=mock.Mock())
+
+    def snapshots(self, ctl: SimpleNamespace, pct: int) -> list[SimpleNamespace]:
+        health = {"battery_pct": pct, "battery_status": "CHARGING"}
+        return [SimpleNamespace(node=n, online=True, health=dict(health)) for n in ctl.config.nodes[1:]]
+
+    def test_plugs_are_switched_together_and_reported_in_order(self) -> None:
+        ctl = self.controller()
+        ids = [n.id for n in ctl.config.nodes[1:]]
+        barrier = threading.Barrier(len(ids))
+        dead = f"192.168.8.{ids.index(ids[2])}"
+
+        def request(_method: str, url: str, *_a: object) -> tuple[bool, int, str]:
+            barrier.wait(timeout=20)
+            return (False, 0, "timed out") if f"//{dead}/" in url else (True, 200, "HTTP 200")
+
+        cfg = charge_loop.ChargeLoopConfig(
+            enabled=True, node_plugs={n: {"type": "shelly_gen1", "url": f"http://192.168.8.{i}"} for i, n in enumerate(ids)})
+        loop = charge_loop.ChargeLoopController(ctl, cfg, http_request_fn=request)
+        actions = loop.tick(self.snapshots(ctl, 80), now=1000.0)["actions"]
+        self.assertEqual([(a["node_id"], a["action"], a["ok"]) for a in actions],
+                         [(n, "turn_off", n != ids[2]) for n in ids])
+        self.assertEqual({n for n in ids if loop.is_node_intentionally_off(n)}, set(ids) - {ids[2]})
+        ctl.alerts.dispatch.assert_called_once()
+        barrier.reset()
+        # In the next round only the phone whose plug did not answer is tried again.
+        loop._http_request_fn = mock.Mock(return_value=(True, 200, "HTTP 200"))
+        self.assertEqual([a["action"] for a in loop.tick(self.snapshots(ctl, 80), now=1015.0)["actions"]],
+                         ["hold_off", "hold_off", "turn_off", "hold_off", "hold_off"])
+        self.assertEqual(loop._http_request_fn.call_count, 1)
+
+    def test_the_usb_helper_gets_one_request_at_a_time(self) -> None:
+        ctl = self.controller()
+        ids = [n.id for n in ctl.config.nodes[1:]]
+        busy = threading.Lock()
+
+        def call(*_a: object) -> dict[str, object]:
+            self.assertTrue(busy.acquire(blocking=False))
+            time.sleep(0.01)
+            busy.release()
+            return {"ok": True}
+
+        cfg = charge_loop.ChargeLoopConfig(enabled=True, backend="uhubctl_socket", node_plugs={n: {"serial": f"S{n}"} for n in ids})
+        loop = charge_loop.ChargeLoopController(
+            ctl, cfg, socket_call_fn=call, verify_uhubctl_fn=lambda *_a, **_k: {"safe": True, "hub_location": "1-1", "port": 1})
+        self.assertEqual([a["ok"] for a in loop.tick(self.snapshots(ctl, 80), now=1000.0)["actions"]], [True] * 5)
+
+    def test_internet_probes_run_together(self) -> None:
+        targets = ["1.1.1.1:443", "9.9.9.9:443", "8.8.8.8:443"]
+        barrier = threading.Barrier(3)
+
+        def probe(target: str, _timeout: float) -> bool:
+            barrier.wait(timeout=20)
+            if target.startswith("9."):
+                raise OSError("unreachable")
+            return target.startswith("8.")
+
+        wan = wan_failover.WanFailoverController(
+            self.controller(), wan_failover.WanFailoverConfig(enabled=True, probe_targets=targets), probe_fn=probe)
+        wan.tick(now=1000.0)
+        self.assertEqual(list(wan._last_probe_results.items()), list(zip(targets, (False, False, True))))
+
+    def test_alert_channels_do_not_wait_for_each_other(self) -> None:
+        cfg = AlertsConfig(enabled=True, ntfy_url="https://ntfy.sh/topic", telegram_bot_token="123456:abcdefghijkl",
+                           telegram_chat_id="1", discord_webhook_url="https://discord.com/api/webhooks/1/x",
+                           webhook_url="http://ha.local:8123/api/webhook/x")
+        barrier = threading.Barrier(4)
+        opener = mock.Mock()
+
+        def send(req: object, timeout: float) -> object:
+            barrier.wait(timeout=20)
+            if req.host != "ha.local:8123":  # type: ignore[attr-defined]
+                raise OSError("timed out")
+            reply = mock.MagicMock()
+            reply.__enter__.return_value.status = 200
+            return reply
+
+        opener.open.side_effect = send
+        names = {"ntfy.sh": "93.184.216.34", "discord.com": "93.184.216.35", "ha.local": "192.168.7.7"}
+        with tempfile.TemporaryDirectory() as tmp, lookups(names) as dns:
+            manager = alerts.AlertManager(self.controller(alerts=cfg), state_dir=Path(tmp), opener=opener)
+            record = manager.dispatch("k", "t", "m", wait=True)["record"]
+        self.assertEqual({k: v["ok"] for k, v in record["channels"].items()},
+                         {"ntfy": False, "telegram": False, "discord": False, "webhook": True})
+        self.assertEqual(list(record["channels"]), ["ntfy", "telegram", "discord", "webhook"])
+        self.assertTrue(record["delivered"])
+        # One lookup per address to check it. The connection does its own and checks that answer too.
+        self.assertEqual(sorted(c.args[0] for c in dns.call_args_list), sorted(names))
+
+
+class AddressCheckTests(unittest.TestCase):
+    PLUG = {"type": "shelly_gen1", "url": "http://plug.local"}
+
+    def test_a_check_without_lookup_makes_none(self) -> None:
+        with lookups({}) as dns:
+            self.assertEqual(charge_loop.validate_smart_plug_url("http://plug.local/", resolve_dns=False), "http://plug.local")
+            phone_sensors.validate_sensor_target_url("http://cam.lan/x", kind="imu", resolve_dns=False)
+            for bad in ("http://169.254.169.254/", "http://plug.example.com/", "http://localhost/", "http://[fe80::1]/"):
+                with self.assertRaises(ValueError):
+                    charge_loop.validate_smart_plug_url(bad, resolve_dns=False)
+        dns.assert_not_called()
+
+    def test_names_that_lead_to_forbidden_addresses_are_refused_before_sending(self) -> None:
+        for address in ("169.254.169.254", "0.0.0.0", "224.0.0.1", "8.8.8.8", "127.0.0.1", "fe80::1%wlan0", "fd00::a9fe:a9fe%1"):
+            with self.subTest(address), lookups({"plug.local": address, "cam.lan": address}) as dns:
+                with self.assertRaises(ValueError):
+                    charge_loop.build_smart_plug_request(self.PLUG, True)
+                self.assertEqual(dns.call_count, 1)
+                if address != "127.0.0.1":  # sensors may talk to a service on the same phone
+                    with self.assertRaises(ValueError):
+                        phone_sensors.validate_sensor_target_url("http://cam.lan/x", kind="imu")
+        for address in ("169.254.169.254", "127.0.0.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "0.0.0.0", "fe80::1%wlan0"):
+            for channel in ("webhook", "ntfy", "discord", "deadman"):
+                with self.subTest(address, channel=channel), lookups({"hook.lan": address}) as dns:
+                    with self.assertRaises(ValueError):
+                        alerts.validate_alert_url("http://hook.lan/x", channel=channel)
+                    self.assertEqual(dns.call_count, 1)
+
+    def test_the_plug_connection_checks_the_address_again(self) -> None:
+        """The name may lead elsewhere by the time the request is sent."""
+        with lookups({"plug.local": "169.254.169.254"}), mock.patch.object(socket.socket, "connect") as connect:
+            ok, _code, detail = charge_loop._default_http_request("GET", "http://plug.local/relay/0", {}, None, 1.0)
+        connect.assert_not_called()
+        self.assertFalse(ok)
+        self.assertIn("non-LAN", detail)
 
 
 if __name__ == "__main__":

@@ -20,8 +20,10 @@ Security & Anti-Spam Guardrails:
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -36,7 +38,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from .auth import build_webhook_opener, is_webhook_target_unsafe, safe_json_dumps
+from .auth import build_webhook_opener, is_webhook_address_unsafe, is_webhook_target_unsafe, safe_json_dumps
 from .config import AlertsConfig, ClusterConfig, VALID_ALERT_SEVERITIES
 from .state_vault import _atomic_write_bytes, ensure_secure_dir
 
@@ -68,45 +70,41 @@ def _registered_ntfy_loopback_ports(config: ClusterConfig | None) -> set[int]:
     return ports
 
 
-def _host_is_loopback(host: str) -> bool:
-    clean = str(host or "").strip().strip("[]").lower().rstrip(".")
-    if not clean:
-        return False
-    if clean == "localhost" or clean.endswith(".localhost"):
-        return True
+def _lookup(host: str, port: int) -> list[str]:
+    """Addresses of `host`, or [] when it is an address itself, or cannot be found (sending will then fail)."""
+    clean = host.strip().strip("[]").lower()
     try:
-        addr = ipaddress.ip_address(clean)
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-        return bool(addr.is_loopback)
+        ipaddress.ip_address(clean.rstrip("."))
+        return []
     except ValueError:
         pass
     try:
-        infos = socket.getaddrinfo(clean, None, type=socket.SOCK_STREAM)
+        return [str(sa[0]) for *_x, sa in socket.getaddrinfo(clean, port, type=socket.SOCK_STREAM)]
     except OSError:
-        return False
-    for _f, _t, _p, _c, sa in infos:
+        return []
+
+
+def _host_is_loopback(host: str, addresses: list[str]) -> bool:
+    clean = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if clean == "localhost" or clean.endswith(".localhost"):
+        return True
+    for raw in [clean, *addresses]:
         try:
-            addr = ipaddress.ip_address(str(sa[0]).split("%", 1)[0])
-            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-                addr = addr.ipv4_mapped
-            if addr.is_loopback:
-                return True
+            addr = ipaddress.ip_address(raw.split("%", 1)[0])
         except ValueError:
             continue
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if addr.is_loopback:
+            return True
     return False
 
 
-def validate_alert_url(
-    url: str,
-    *,
-    channel: str = "webhook",
-    config: ClusterConfig | None = None,
-) -> str:
-    """Validate an alert channel URL strictly against SSRF (blocks metadata and unauthorized loopback)."""
+def _check_alert_url(url: str, channel: str, config: ClusterConfig | None) -> tuple[str, bool]:
+    """`(clean URL, whether it is on this machine)`, with one lookup of the host. Raises ValueError if refused."""
     clean = str(url or "").strip()
     if not clean:
-        return ""
+        return "", False
     if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in clean):
         raise ValueError(f"Alert {channel} URL contains invalid whitespace or control characters")
     try:
@@ -116,19 +114,30 @@ def validate_alert_url(
         raise ValueError(f"Malformed alert {channel} URL: {exc}") from exc
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Alert {channel} URL must start with http:// or https:// and include a host")
-    if is_webhook_target_unsafe(clean):
+    eff_port = raw_port if raw_port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+    unsafe = is_webhook_target_unsafe(clean, resolve_dns=False)
+    addresses = [] if unsafe else _lookup(parsed.hostname, eff_port)
+    if unsafe or any(is_webhook_address_unsafe(ip) for ip in addresses):
         raise ValueError(f"Alert {channel} URL target is blocked by SSRF guard (link-local/metadata/multicast)")
 
-    eff_port = raw_port if raw_port is not None else (443 if parsed.scheme.lower() == "https" else 80)
-    if _host_is_loopback(parsed.hostname):
-        allowed_ntfy_ports = _registered_ntfy_loopback_ports(config)
-        if channel == "ntfy" and eff_port in allowed_ntfy_ports:
-            return clean
+    if _host_is_loopback(parsed.hostname, addresses):
+        if channel == "ntfy" and eff_port in _registered_ntfy_loopback_ports(config):
+            return clean, True
         raise ValueError(
             f"Alert {channel} URL cannot target loopback ({parsed.hostname}) — blocked by SSRF guard "
             "(only registered PhoneCluster ntfy-alerts endpoints may use loopback)"
         )
-    return clean
+    return clean, False
+
+
+def validate_alert_url(
+    url: str,
+    *,
+    channel: str = "webhook",
+    config: ClusterConfig | None = None,
+) -> str:
+    """Validate an alert channel URL strictly against SSRF (blocks metadata and unauthorized loopback)."""
+    return _check_alert_url(url, channel, config)[0]
 
 
 def _redact_secret(val: str) -> str:
@@ -222,7 +231,7 @@ def _http_post_bytes(
                 exc.close()
             except OSError:
                 pass
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         clean_err = _TELEGRAM_URL_SECRET_RE.sub("bot***", str(exc))
         return False, clean_err[:180]
 
@@ -377,7 +386,6 @@ class AlertManager:
 
     def _deliver_item(self, item: dict[str, Any]) -> dict[str, Any]:
         cluster_cfg, acfg = self._cfg()
-        results: dict[str, dict[str, Any]] = {}
         title = str(item.get("title") or "PhoneCluster Alert")
         message = str(item.get("message") or "")
         severity = str(item.get("severity") or "warning").lower()
@@ -386,78 +394,61 @@ class AlertManager:
         ts = int(item.get("ts") or self._now_fn())
         cluster_name = cluster_cfg.cluster_name
 
-        # 1. ntfy
-        if acfg.ntfy_url:
-            try:
-                url = validate_alert_url(acfg.ntfy_url, channel="ntfy", config=cluster_cfg)
-                ntfy_parsed = urllib.parse.urlsplit(url)
-                ntfy_allow_lo = _host_is_loopback(ntfy_parsed.hostname or "")
-                prio = {"info": "3", "warning": "4", "critical": "5"}.get(severity, "3")
-                hdrs = {
-                    "Content-Type": "text/plain; charset=utf-8",
-                    "Title": f"[{cluster_name}] {title}"[:120],
-                    "Priority": prio,
-                    "Tags": f"phonecluster,{severity}" + (f",{node_id}" if node_id else ""),
-                }
-                if acfg.ntfy_token:
-                    hdrs["Authorization"] = f"Bearer {acfg.ntfy_token}"
-                ok, det = _http_post_bytes(
-                    url,
-                    message.encode("utf-8"),
-                    headers=hdrs,
-                    opener=self._opener,
-                    allow_loopback=ntfy_allow_lo,
-                )
-                results["ntfy"] = {"ok": ok, "detail": det}
-            except ValueError as exc:
-                results["ntfy"] = {"ok": False, "detail": str(exc)}
+        def ntfy() -> tuple[bool, str]:
+            url, on_this_machine = _check_alert_url(acfg.ntfy_url, "ntfy", cluster_cfg)
+            prio = {"info": "3", "warning": "4", "critical": "5"}.get(severity, "3")
+            hdrs = {
+                "Content-Type": "text/plain; charset=utf-8",
+                "Title": f"[{cluster_name}] {title}"[:120],
+                "Priority": prio,
+                "Tags": f"phonecluster,{severity}" + (f",{node_id}" if node_id else ""),
+            }
+            if acfg.ntfy_token:
+                hdrs["Authorization"] = f"Bearer {acfg.ntfy_token}"
+            return _http_post_bytes(
+                url,
+                message.encode("utf-8"),
+                headers=hdrs,
+                opener=self._opener,
+                allow_loopback=on_this_machine,
+            )
 
-        # 2. Telegram
-        if acfg.telegram_bot_token and acfg.telegram_chat_id:
+        def telegram() -> tuple[bool, str]:
             if not _TELEGRAM_TOKEN_RE.fullmatch(acfg.telegram_bot_token):
-                results["telegram"] = {"ok": False, "detail": "Invalid Telegram bot token format"}
-            else:
-                tg_url = f"https://api.telegram.org/bot{acfg.telegram_bot_token}/sendMessage"
-                tg_body = safe_json_dumps(
-                    {
-                        "chat_id": acfg.telegram_chat_id,
-                        "text": f"[{severity.upper()}] {cluster_name} — {title}\n{message}",
-                        "disable_web_page_preview": True,
-                    }
-                ).encode("utf-8")
-                ok, det = _http_post_bytes(
-                    tg_url,
-                    tg_body,
-                    headers={"Content-Type": "application/json"},
-                    opener=self._opener,
-                    allow_loopback=False,
-                )
-                results["telegram"] = {"ok": ok, "detail": det}
+                raise ValueError("Invalid Telegram bot token format")
+            tg_body = safe_json_dumps(
+                {
+                    "chat_id": acfg.telegram_chat_id,
+                    "text": f"[{severity.upper()}] {cluster_name} — {title}\n{message}",
+                    "disable_web_page_preview": True,
+                }
+            ).encode("utf-8")
+            return _http_post_bytes(
+                f"https://api.telegram.org/bot{acfg.telegram_bot_token}/sendMessage",
+                tg_body,
+                headers={"Content-Type": "application/json"},
+                opener=self._opener,
+                allow_loopback=False,
+            )
 
-        # 3. Discord
-        if acfg.discord_webhook_url:
-            try:
-                d_url = validate_alert_url(acfg.discord_webhook_url, channel="discord", config=cluster_cfg)
-                d_body = safe_json_dumps(
-                    {
-                        "content": f"**[{severity.upper()}] {cluster_name} — {title}**\n{message}"[:1950],
-                    }
-                ).encode("utf-8")
-                ok, det = _http_post_bytes(
-                    d_url,
-                    d_body,
-                    headers={"Content-Type": "application/json", "User-Agent": "PhoneCluster/1.0"},
-                    opener=self._opener,
-                )
-                results["discord"] = {"ok": ok, "detail": det}
-            except ValueError as exc:
-                results["discord"] = {"ok": False, "detail": str(exc)}
+        def discord() -> tuple[bool, str]:
+            url = validate_alert_url(acfg.discord_webhook_url, channel="discord", config=cluster_cfg)
+            d_body = safe_json_dumps(
+                {
+                    "content": f"**[{severity.upper()}] {cluster_name} — {title}**\n{message}"[:1950],
+                }
+            ).encode("utf-8")
+            return _http_post_bytes(
+                url,
+                d_body,
+                headers={"Content-Type": "application/json", "User-Agent": "PhoneCluster/1.0"},
+                opener=self._opener,
+            )
 
-        # 4. Generic Webhook (with optional HMAC-SHA256 signature)
-        if acfg.webhook_url:
-            try:
-                w_url = validate_alert_url(acfg.webhook_url, channel="webhook", config=cluster_cfg)
-                w_payload = {
+        def webhook() -> tuple[bool, str]:  # generic, with optional HMAC-SHA256 signature
+            url = validate_alert_url(acfg.webhook_url, channel="webhook", config=cluster_cfg)
+            w_body = safe_json_dumps(
+                {
                     "cluster_name": cluster_name,
                     "event_key": event_key,
                     "severity": severity,
@@ -467,15 +458,37 @@ class AlertManager:
                     "metadata": item.get("metadata") or {},
                     "timestamp": ts,
                 }
-                w_body = safe_json_dumps(w_payload).encode("utf-8")
-                hdrs = {"Content-Type": "application/json", "User-Agent": "PhoneCluster/1.0"}
-                if acfg.webhook_hmac_secret:
-                    sig = hmac.new(acfg.webhook_hmac_secret.encode("utf-8"), w_body, hashlib.sha256).hexdigest()
-                    hdrs["X-PhoneCluster-Signature"] = f"sha256={sig}"
-                ok, det = _http_post_bytes(w_url, w_body, headers=hdrs, opener=self._opener)
-                results["webhook"] = {"ok": ok, "detail": det}
+            ).encode("utf-8")
+            hdrs = {"Content-Type": "application/json", "User-Agent": "PhoneCluster/1.0"}
+            if acfg.webhook_hmac_secret:
+                sig = hmac.new(acfg.webhook_hmac_secret.encode("utf-8"), w_body, hashlib.sha256).hexdigest()
+                hdrs["X-PhoneCluster-Signature"] = f"sha256={sig}"
+            return _http_post_bytes(url, w_body, headers=hdrs, opener=self._opener)
+
+        channels: list[tuple[str, Callable[[], tuple[bool, str]]]] = []
+        if acfg.ntfy_url:
+            channels.append(("ntfy", ntfy))
+        if acfg.telegram_bot_token and acfg.telegram_chat_id:
+            channels.append(("telegram", telegram))
+        if acfg.discord_webhook_url:
+            channels.append(("discord", discord))
+        if acfg.webhook_url:
+            channels.append(("webhook", webhook))
+
+        def send(channel: Callable[[], tuple[bool, str]]) -> dict[str, Any]:
+            try:
+                ok, detail = channel()
             except ValueError as exc:
-                results["webhook"] = {"ok": False, "detail": str(exc)}
+                ok, detail = False, str(exc)
+            return {"ok": ok, "detail": detail}
+
+        # Side by side: without internet a service out there takes many seconds to fail, and one at home
+        # (or the next alert) must not wait for that.
+        if len(channels) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(channels)) as pool:
+                results = dict(zip([n for n, _f in channels], pool.map(send, [f for _n, f in channels])))
+        else:
+            results = {name: send(fn) for name, fn in channels}
 
         record = {
             "ts": ts,

@@ -17,6 +17,7 @@ Zero external dependencies (Python 3.9+ stdlib only).
 
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import json
 import logging
@@ -32,7 +33,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-from .auth import is_webhook_target_unsafe, safe_json_dumps
+from .auth import is_webhook_address_unsafe, is_webhook_target_unsafe, safe_json_dumps
 from .battery_guard import extract_battery_details
 from .config import DEFAULT_USB_RECOVER_SOCKET, validate_node_id
 from .power import _build_lan_opener
@@ -168,7 +169,7 @@ def validate_smart_plug_url(
             f"Smart-plug URL host '{host}' is not a LAN IP or local hostname (.local/.lan/.home/.internal)"
         )
 
-    if is_webhook_target_unsafe(clean):
+    if is_webhook_target_unsafe(clean, resolve_dns=False):
         raise ValueError(f"Smart-plug URL '{host}' blocked by SSRF guard")
 
     if resolve_dns:
@@ -185,6 +186,8 @@ def validate_smart_plug_url(
                 resolved_ip = ipaddress.ip_address(ip_raw)
             except ValueError as exc:
                 raise ValueError(f"Smart-plug host '{host}' resolved to invalid IP") from exc
+            if is_webhook_address_unsafe(ip_raw):
+                raise ValueError(f"Smart-plug URL '{host}' blocked by SSRF guard")
             if not _is_lan_private_ip(resolved_ip, allow_loopback=allow_loopback):
                 raise ValueError(
                     f"Smart-plug host '{host}' resolved to non-LAN/blocked IP '{resolved_ip}'"
@@ -760,6 +763,33 @@ class ChargeLoopController:
             node=node,
         )
 
+    def _run_switches(
+        self, switches: list[tuple[int, Any, bool, str]], actions: list[dict[str, Any]], ts: float, cfg: ChargeLoopConfig
+    ) -> None:
+        """Switch the phones' power and fill in `actions`.
+
+        The Master's health round waits for this, and the power-cut and failover checks come after it. So
+        plugs are switched side by side: several that do not answer cost one timeout, not one each. The USB
+        helper takes one request at a time.
+        """
+
+        def switch(item: tuple[int, Any, bool, str]) -> None:
+            pos, node, on, reason = item
+            actions[pos].update(self._execute_power_change(node.id, on, reason=reason, ts=ts, node=node, cfg=cfg))
+
+        plugs: list[tuple[int, Any, bool, str]] = []
+        ports: list[tuple[int, Any, bool, str]] = []
+        for item in switches:
+            backend = str((cfg.node_plugs.get(item[1].id) or {}).get("backend") or cfg.backend).strip().lower()
+            (plugs if backend == "smart_plug" else ports).append(item)
+        if len(plugs) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(plugs))) as pool:
+                list(pool.map(switch, plugs))
+        else:
+            ports = plugs + ports
+        for item in ports:
+            switch(item)
+
     def tick(self, snapshots: list[Any], *, now: float | None = None) -> dict[str, Any]:
         """Evaluate one non-blocking charge hysteresis cycle across configured nodes."""
         ts = float(self._now_fn() if now is None else now)
@@ -772,6 +802,7 @@ class ChargeLoopController:
             }
 
         actions: list[dict[str, Any]] = []
+        switches: list[tuple[int, Any, bool, str]] = []  # position in `actions`, phone, on or off, why
         for snap in snapshots or []:
             node = getattr(snap, "node", None)
             if node is None or not getattr(snap, "online", False):
@@ -823,15 +854,8 @@ class ChargeLoopController:
                         }
                     )
                     continue
-                res = self._execute_power_change(
-                    nid,
-                    False,
-                    reason=f"battery_pct {pct}% >= high_pct {cfg.high_pct}%",
-                    ts=ts,
-                    node=node,
-                    cfg=cfg,
-                )
-                actions.append({"action": "turn_off", "battery_pct": pct, **res})
+                switches.append((len(actions), node, False, f"battery_pct {pct}% >= high_pct {cfg.high_pct}%"))
+                actions.append({"action": "turn_off", "battery_pct": pct})
             elif pct <= cfg.low_pct:
                 if (not is_off) and cur_state == "on" and bstatus in {"CHARGING", "FULL"}:
                     actions.append({"node_id": nid, "action": "hold_on", "battery_pct": pct, "ok": True})
@@ -848,17 +872,12 @@ class ChargeLoopController:
                         }
                     )
                     continue
-                res = self._execute_power_change(
-                    nid,
-                    True,
-                    reason=f"battery_pct {pct}% <= low_pct {cfg.low_pct}%",
-                    ts=ts,
-                    node=node,
-                    cfg=cfg,
-                )
-                actions.append({"action": "turn_on", "battery_pct": pct, **res})
+                switches.append((len(actions), node, True, f"battery_pct {pct}% <= low_pct {cfg.low_pct}%"))
+                actions.append({"action": "turn_on", "battery_pct": pct})
             else:
                 actions.append({"node_id": nid, "action": "hold_band", "battery_pct": pct, "ok": True})
+
+        self._run_switches(switches, actions, ts, cfg)
 
         with self._lock:
             off_list = sorted(self._intentionally_off)

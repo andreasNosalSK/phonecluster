@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .auth import is_webhook_target_unsafe
+from .auth import is_webhook_address_unsafe, is_webhook_target_unsafe
 from .config import validate_node_id
 
 LOG = logging.getLogger("phonecluster.phone_sensors")
@@ -155,7 +155,7 @@ def validate_sensor_target_url(
             f"Sensor '{clean_kind}' target host '{host}' must be a LAN IP or local hostname (.local/.lan/.cluster)"
         )
 
-    if scheme in {"http", "https"} and is_webhook_target_unsafe(clean):
+    if scheme in {"http", "https"} and is_webhook_target_unsafe(clean, resolve_dns=False):
         raise ValueError(f"Sensor '{clean_kind}' target URL blocked by SSRF guard")
 
     if resolve_dns and host != "localhost":
@@ -172,6 +172,8 @@ def validate_sensor_target_url(
                 resolved_ip = ipaddress.ip_address(ip_raw)
             except ValueError as exc:
                 raise ValueError(f"Sensor host '{host}' resolved to invalid IP") from exc
+            if scheme in {"http", "https"} and is_webhook_address_unsafe(ip_raw):
+                raise ValueError(f"Sensor '{clean_kind}' target URL blocked by SSRF guard")
             if not _is_lan_ip(resolved_ip, allow_loopback=allow_lo):
                 raise ValueError(f"Sensor host '{host}' resolved to blocked/non-LAN IP '{resolved_ip}'")
 
