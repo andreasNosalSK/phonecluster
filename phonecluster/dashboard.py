@@ -13379,7 +13379,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         # The page never shows these; `/api/apps/info` has the details of one app. They are 40% of the body.
         unused = {"adapters", "env_defaults", "healthcheck", "depends_on_health", "anti_affinity"}
         profs = [{k: v for k, v in p.items() if k not in unused}
-                 for p in self._enrich_catalog_profiles(catalog, catalog.list_profiles())]
+                 for p in self._enrich_catalog_profiles(catalog, catalog.list_profiles(read_only=True))]
         raw = safe_json_dumps({"profiles": profs, "count": len(profs)}).encode("utf-8")
         gz = gzip.compress(raw, compresslevel=6, mtime=0)
         with self._catalog_cache_lock:
@@ -14576,6 +14576,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     catalog.list_profiles(
                         category=cat_q,
                         search=search_q,
+                        read_only=True,
                     ),
                 )
                 self._send_json(HTTPStatus.OK, {"profiles": profs, "count": len(profs)})
