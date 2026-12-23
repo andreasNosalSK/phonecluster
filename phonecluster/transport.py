@@ -832,9 +832,4 @@ class TransportProbeThread(threading.Thread):
                 LOG.warning("Dual-plane transport prober tick error: %s", exc)
             tcfg, _ = self.manager._get_config_snapshot()
             interval = max(1.0, min(300.0, float(tcfg.probe_interval_sec)))
-            deadline = time.monotonic() + interval
-            while not self._stop_event.is_set():
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                self._stop_event.wait(min(0.25, rem))
+            self._stop_event.wait(interval)

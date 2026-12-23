@@ -717,6 +717,45 @@ class TestIdleRelay(unittest.TestCase):
             finally:
                 proxy.stop()
 
+    def test_udp_session_reuses_its_target_only_briefly(self) -> None:
+        lookups: list[int] = []
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as up_a, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as up_b, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
+            for s in (up_a, up_b, other, cli):
+                s.settimeout(5.0)
+                s.bind(("127.0.0.1", 0))
+            current = [up_a.getsockname()]
+
+            def resolve() -> tuple[str, int]:
+                lookups.append(1)
+                return current[0]
+
+            route = IngressRouteConfig(listen_port=_free_port(), target_node="w1", target_port=9, proto="udp",
+                                       bind_host="127.0.0.1")
+            proxy = ingress_mod.UdpIngressProxy(route, resolve)
+            proxy.start()
+            try:
+                dest = ("127.0.0.1", proxy.bound_port)
+                with mock.patch.object(ingress_mod, "_UDP_TARGET_TTL_SEC", 60.0):
+                    for i in range(5):
+                        cli.sendto(b"a%d" % i, dest)
+                        self.assertEqual(up_a.recv(64), b"a%d" % i)
+                    self.assertEqual(len(lookups), 1)
+                    current[0] = up_b.getsockname()
+                    other.sendto(b"new session", dest)  # looks up for itself
+                    self.assertEqual(up_b.recv(64), b"new session")
+                    proxy.route = ingress_mod.replace(route, target_port=10)  # a moved app applies at once
+                    cli.sendto(b"moved", dest)
+                    self.assertEqual(up_b.recv(64), b"moved")
+                current[0] = up_a.getsockname()
+                with mock.patch.object(ingress_mod, "_UDP_TARGET_TTL_SEC", 0.0):
+                    cli.sendto(b"expired", dest)
+                    self.assertEqual(up_a.recv(64), b"expired")
+            finally:
+                proxy.stop()
+
     def test_idle_udp_route_stops_at_once(self) -> None:
         route = IngressRouteConfig(listen_port=_free_port(), target_node="w1", target_port=9, proto="udp",
                                    bind_host="127.0.0.1")

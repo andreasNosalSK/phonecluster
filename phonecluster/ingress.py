@@ -70,6 +70,7 @@ _SPLICE_SLOTS = threading.BoundedSemaphore(32)  # each slot holds two file descr
 # no polling there. Elsewhere they check for stop() twice a second.
 _LISTEN_POLL_SEC = None if sys.platform in ("linux", "android") else 0.5
 _UDP_SWEEP_SEC = 2.0
+_UDP_TARGET_TTL_SEC = 0.25  # an open UDP session looks its target up again after this long
 UDP_MAX_DATAGRAM = 65507
 DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
 _DENIED_LOG_INTERVAL_SEC = 30.0
@@ -873,6 +874,8 @@ class _UdpSession:
     upstream_sock: socket.socket
     target_addr: tuple[str, int]
     last_active: float
+    route: IngressRouteConfig
+    resolved_at: float
 
 
 class UdpIngressProxy:
@@ -989,17 +992,24 @@ class UdpIngressProxy:
                             continue
                         # Source allowlist: a refused sender gets no session, no upstream socket,
                         # and no reply. (UDP senders can be forged; see docs/SECURITY.md.)
-                        if self._allowlist is not None and not self._allowlist.allows(client_addr):
+                        # An open session means this address already passed: the list never changes.
+                        sess = sessions.get(client_addr)
+                        if sess is None and self._allowlist is not None and not self._allowlist.allows(client_addr):
                             with self._lock:
                                 self._denied.note(client_addr)
                             continue
-                        sess = sessions.get(client_addr)
-                        try:
-                            target = self._target_resolver()
-                        except (OSError, KeyError, ValueError) as exc:
-                            with self._lock:
-                                self.last_error = str(exc)[:180]
-                            continue
+                        route = self.route
+                        if sess is not None and sess.route is route and now - sess.resolved_at < _UDP_TARGET_TTL_SEC:
+                            target = sess.target_addr
+                        else:
+                            try:
+                                target = self._target_resolver()
+                            except (OSError, KeyError, ValueError) as exc:
+                                with self._lock:
+                                    self.last_error = str(exc)[:180]
+                                continue
+                            if sess is not None:
+                                sess.route, sess.resolved_at = route, now
                         family = socket.AF_INET6 if ":" in target[0] else socket.AF_INET
                         if sess is not None and sess.upstream_sock.family != family:
                             _forget(sess)
@@ -1030,6 +1040,8 @@ class UdpIngressProxy:
                                 upstream_sock=u_sock,
                                 target_addr=target,
                                 last_active=now,
+                                route=route,
+                                resolved_at=now,
                             )
                             sessions[client_addr] = sess
                             by_sock[u_sock] = sess
