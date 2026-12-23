@@ -306,7 +306,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 ## Development & Tests
 
 ```bash
-python3 -W error -m unittest discover -s tests -q
+python3 tests/run_parallel.py
 sh tests/check_shell_syntax.sh
 ```
 

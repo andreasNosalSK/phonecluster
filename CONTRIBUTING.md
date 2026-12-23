@@ -49,7 +49,7 @@ pc apps scaffold my-app --image ghcr.io/org/my-app:1.2.3 --port 8090
 python3 -m compileall -q phonecluster phonecluster_cli.py scripts/phonecluster-usb-recover.py tests
 for s in install.sh scripts/*.sh scripts/apps/*.sh; do [ -f "$s" ] && bash -n "$s" || exit 1; done
 sh tests/check_shell_syntax.sh
-python3 -W error -m unittest discover -s tests -v
+python3 tests/run_parallel.py
 bash scripts/build_deb.sh --out-dir /tmp/pc-deb-check
 ```
 
@@ -77,7 +77,7 @@ git config user.signingkey ~/.ssh/phonecluster-release.pub
 Keep a backup of the private key somewhere safe. If it is lost, every phone has to trust a new one.
 
 Cut a release from an up-to-date `main` (it bumps `pyproject.toml`, `phonecluster/__init__.py`
-and `CHANGELOG.md`, runs `python3 -W error -m unittest discover -s tests`, commits, creates the
+and `CHANGELOG.md`, runs `python3 tests/run_parallel.py`, commits, creates the
 signed tag and checks it verifies; the first release also adds your public key as
 `docs/release-keys/maintainer.pub`). It never pushes:
 
