@@ -263,6 +263,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
   - **go2rtc** could not add cameras from its web page, because of how its starter file was written. An untouched starter file is repaired.
 - **Two Debian toolchains could never install:** Debian 13 has no `calculix-ccx` package, so CalculiX now comes from conda-forge (pinned and checked), and KiCad's command line is part of the `kicad` package.
 - **OpenFOAM jobs** failed on Debian because its programs could not find their own settings; the toolchain now links them. The **SPICE example** never ran its simulation.
+- **The VHDL lab** could not install on ARM64 phones: cocotb has no ready-made ARM64 package and is compiled there, so the compiler it needs is now installed too.
 - **The Master's own worker starts again after a reboot.** On a Linux Master (a Pi or PC) `pc sync` started it as a plain
   background process, so after a restart the Master showed as offline until the next sync. It now runs as a `systemd`
   service; an existing Master gets it with its next `pc update --sync` or `pc sync --node node0`. If the system needs

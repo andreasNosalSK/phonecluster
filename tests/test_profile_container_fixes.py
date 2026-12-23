@@ -100,6 +100,10 @@ class TestImagesAndFolders(unittest.TestCase):
             with self.subTest(app):
                 self.assertFalse({"calculix-ccx", "kicad-cli"} & set(packages))
 
+    def test_vhdl_lab_installs_a_compiler_for_cocotb(self) -> None:
+        # cocotb publishes no ARM64 wheel, so pip compiles it on the phone (PCs get a wheel, which hides a missing compiler).
+        self.assertLessEqual({"g++", "python3-dev"}, set(PROFILES["vhdl-fpga-lab"]["adapters"]["tier2_debian"]["apt"]))
+
     def test_calculix_download_is_pinned_and_verified(self) -> None:
         text = (REPO / "scripts" / "apps" / "install_calculix.sh").read_text(encoding="utf-8")
         self.assertRegex(text, r'MICROMAMBA_VERSION="[0-9.]+-[0-9]+"')
