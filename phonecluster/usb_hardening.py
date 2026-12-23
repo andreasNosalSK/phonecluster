@@ -259,8 +259,13 @@ def _collect_device_interfaces(dev_dir: Path) -> list[dict[str, str]]:
     return ifaces
 
 
-def inspect_sysfs_usb_devices(sys_bus_usb: Path = SYS_BUS_USB_DIR) -> list[dict[str, Any]]:
-    """Inspect attached USB devices from `/sys/bus/usb/devices/` using pure stdlib."""
+def inspect_sysfs_usb_devices(
+    sys_bus_usb: Path = SYS_BUS_USB_DIR, *, only_serial: str | None = None
+) -> list[dict[str, Any]]:
+    """Inspect attached USB devices from `/sys/bus/usb/devices/` using pure stdlib.
+
+    `only_serial` skips every other device after reading its serial number.
+    """
     if not sys_bus_usb.is_dir():
         return []
     devices: list[dict[str, Any]] = []
@@ -272,11 +277,13 @@ def inspect_sysfs_usb_devices(sys_bus_usb: Path = SYS_BUS_USB_DIR) -> list[dict[
     for entry in entries:
         if not _is_usb_device_dir_name(entry.name) or not entry.is_dir():
             continue
+        serial = _read_text(entry / "serial")
+        if only_serial is not None and serial != only_serial:
+            continue
         vid = _read_text(entry / "idVendor").lower()
         pid = _read_text(entry / "idProduct").lower()
         if not vid:
             continue
-        serial = _read_text(entry / "serial")
         speed = _read_text(entry / "speed")
         power_control = _read_text(entry / "power" / "control") or "unknown"
         authorized = _read_text(entry / "authorized")
@@ -330,10 +337,7 @@ def find_usb_device_by_serial(
     clean = str(serial or "").strip()
     if not clean:
         return None
-    for dev in inspect_sysfs_usb_devices(sys_bus_usb=sys_bus_usb):
-        if dev.get("serial") == clean:
-            return dev
-    return None
+    return next(iter(inspect_sysfs_usb_devices(sys_bus_usb=sys_bus_usb, only_serial=clean)), None)
 
 
 def _climb_to_usb_parent(dev_dir: Path) -> Path | None:

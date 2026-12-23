@@ -51,6 +51,9 @@ from .usbhub import apply_adb_usb_hub, list_adb_devices, plan_adb_usb_hub
 LOG = logging.getLogger("phonecluster.usb_watchdog")
 
 MAX_WATCHDOG_EVENTS = 100
+# Outcomes that say "still waiting". They come back on every round for as long as the reason lasts (an
+# unplugged phone: for days), so a repeat refreshes the event in memory instead of adding and saving one.
+_WAITING_ACTIONS = frozenset({"device_absent", "deferred_update_lock", "rate_limited_hourly"})
 MAX_SOCKET_RESP_BYTES = 16384
 _HUB_LOC_RE = re.compile(r"^[0-9]+(?:-[0-9]+(?:\.[0-9]+)*)?$")
 
@@ -390,21 +393,33 @@ class UsbFreezeWatchdog:
             pass
         return []
 
+    def _repeated_event_locked(self, entry: dict[str, Any]) -> dict[str, Any] | None:
+        """The newest event of this phone if `entry` only says the same thing again, else None."""
+        if entry.get("action") not in _WAITING_ACTIONS:
+            return None
+        last = next((e for e in reversed(self._events) if e.get("node_id") == entry.get("node_id")), None)
+        same = last is not None and {**last, "ts": 0} == {**entry, "ts": 0}
+        return last if same else None
+
     def _record_event(self, event: dict[str, Any]) -> dict[str, Any]:
         entry = {"ts": int(self._now_fn()), **event}
         with self._lock:
+            repeat = self._repeated_event_locked(entry)
+            if repeat is not None:
+                self._events.remove(repeat)
             self._events.append(entry)
             self._events = self._events[-MAX_WATCHDOG_EVENTS:]
             snapshot = list(self._events)
-        try:
-            ensure_secure_dir(self.state_dir)
-            _atomic_write_bytes(
-                self._events_path(),
-                (json.dumps(snapshot, indent=2) + "\n").encode("utf-8"),
-                mode=0o600,
-            )
-        except OSError as exc:
-            LOG.warning("Failed persisting usb_watchdog_events.json: %s", exc)
+        if repeat is None:
+            try:
+                ensure_secure_dir(self.state_dir)
+                _atomic_write_bytes(
+                    self._events_path(),
+                    (json.dumps(snapshot, indent=2) + "\n").encode("utf-8"),
+                    mode=0o600,
+                )
+            except OSError as exc:
+                LOG.warning("Failed persisting usb_watchdog_events.json: %s", exc)
         alerts_mgr = getattr(self.controller, "alerts", None)
         act = str(event.get("action") or "")
         if alerts_mgr is not None and act and act not in {"deferred_update_lock", "healthy_or_below_threshold", "cooldown_active", "intentionally_powered_off"}:
