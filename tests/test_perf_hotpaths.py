@@ -69,6 +69,34 @@ class TestCatalogCache(unittest.TestCase):
         self.assertTrue(self.catalog.get_profile("alpha-app")["ports"])
         self.assertEqual([p["source"] for p in again], ["builtin", "builtin"])
 
+    def test_read_only_listing_has_the_same_content_without_copies(self) -> None:
+        shared = self.catalog.list_profiles(read_only=True)
+        self.assertEqual(shared, self.catalog.list_profiles())
+        self.assertIs(shared[0]["adapters"], self.catalog.list_profiles(read_only=True)[0]["adapters"])
+        self.assertIsNot(shared[0]["adapters"], self.catalog.list_profiles()[0]["adapters"])
+
+    def test_a_profile_file_is_refused_exactly_when_its_content_is(self) -> None:
+        """The size check looks at the encoded profile, which can be much longer than the file."""
+        from phonecluster.apps import MAX_PROFILE_BYTES, validate_profile
+
+        profile = json.loads((self.builtin / "alpha-app.json").read_text(encoding="utf-8"))
+        target = self.custom / "big-app.json"
+        for ch, count in (("x", 65000), ("x", 66000), ("\x7f", 10800), ("\x7f", 11000), ("\U0001f600", 5300), ("\U0001f600", 5500)):
+            raw = {**profile, "name": "big-app", "extra": ch * count}
+            target.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            _bump_mtime(target)
+            with self.subTest(char=ch, count=count):
+                if len(json.dumps(raw)) > MAX_PROFILE_BYTES:
+                    with self.assertRaisesRegex(ValueError, "maximum allowed size"):
+                        self.catalog.get_profile("big-app")
+                else:
+                    self.assertEqual(self.catalog.get_profile("big-app"), {**validate_profile(raw), "source": "custom"})
+        for data in (b"[]", b"\xff{}", b"\xef\xbb\xbf{}", b"{}"):
+            target.write_bytes(data)
+            _bump_mtime(target)
+            with self.assertRaises(ValueError):
+                self.catalog.get_profile("big-app")
+
     def test_edits_additions_overrides_and_deletions_are_picked_up(self) -> None:
         self.assertEqual(self.catalog.get_profile("beta-app")["description"], "second")
         token = self.catalog.listing_token()

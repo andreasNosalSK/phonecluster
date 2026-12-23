@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import math
 import os
 import shutil
@@ -387,6 +388,7 @@ def _master_worker_boot_check(cfg: ClusterConfig) -> CheckResult | None:
 def run_doctor(config_path: str | Path | None = None, check_remote: bool = True) -> dict[str, Any]:
     """Run local environment, safety, and optional live cluster connectivity checks."""
     checks: list[CheckResult] = []
+    release_check: CheckResult | None = None
     os_env = detect_os_environment()
 
     # 1. Python runtime check
@@ -1133,7 +1135,12 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
     # 6. Live cluster connectivity & 24/7 battery safety audit
     if cfg is not None and check_remote:
         ctrl = MasterController(cfg)
-        snaps = ctrl.poll_health()
+        # adb and git take a while and need nothing from the phones, so they run during the poll.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            adb_future = pool.submit(_adb_enrollment_check, cfg)
+            release_future = pool.submit(_release_check)
+            snaps = ctrl.poll_health()
+            adb_check, release_check = adb_future.result(), release_future.result()
         quarantined = set(cfg.gateway.quarantined_nodes)
         online = [s for s in snaps if s.online]
         ready = [s for s in snaps if s.ready_for_jobs and s.node.id not in quarantined]
@@ -1191,7 +1198,6 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
         checks.extend(_live_tls_checks(snaps))
         checks.extend(_worker_setup_checks(cfg, snaps))
         checks.extend(_host_tuning_checks(snaps))
-        adb_check = _adb_enrollment_check(cfg)
         if adb_check is not None:
             checks.append(adb_check)
 
@@ -1428,7 +1434,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
         except Exception:
             pass
 
-    checks.append(_release_check())
+    checks.append(release_check or _release_check())
 
     ok_n = sum(1 for c in checks if c.status == "ok")
     info_n = sum(1 for c in checks if c.status == "info")

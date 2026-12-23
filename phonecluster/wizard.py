@@ -422,7 +422,6 @@ def run_interactive_menu(
 ) -> int:
     """Friendly numbered terminal menu so users never need to memorize flags."""
     from .cli import _cmd_jobs, _cmd_status
-    from .dashboard import serve_dashboard
     from .tui import run_top_tui
     import argparse
 
@@ -544,6 +543,8 @@ def run_interactive_menu(
                             check=False,
                         )
             elif choice == "7":
+                from .dashboard import serve_dashboard
+
                 cfg = load_config(cfg_path)
                 ctrl = MasterController(cfg)
                 ip = detect_local_ip()
