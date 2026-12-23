@@ -155,6 +155,7 @@ class TestSkKeyFormat(unittest.TestCase):
         key = "k" * 32
         self.assertEqual(derive_secret_value(key, ref), "sk-" + derive_app_secret(key, "litellm"))
         self.assertIsNone(SECRET_REF_RE.fullmatch("{{secret:litellm:unknown-format}}"))
+        self.assertEqual(derive_secret_value(key, "openobserve:strong"), "Pc1-" + derive_app_secret(key, "openobserve"))
 
 
 if __name__ == "__main__":

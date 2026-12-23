@@ -1,0 +1,73 @@
+{
+  "name": "versitygw",
+  "type": "app",
+  "mode": "service",
+  "category": "files",
+  "tags": [
+    "versitygw",
+    "s3",
+    "storage",
+    "objects"
+  ],
+  "hardware_notes": "S3 storage where every object is a normal file in docker-data/versitygw/data/buckets. Access key 'phonecluster', secret key generated: pc apps credentials versitygw.",
+  "description": "Versity S3 gateway: S3 storage on ordinary folders (9215/tcp, generated keys)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 48,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "versitygw",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 7070,
+      "expose": 9215,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 7070,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ROOT_ACCESS_KEY": "phonecluster",
+    "ROOT_SECRET_KEY": "{{secret:versitygw}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "versity/versitygw:v1.12.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "mkdir -p /data/buckets /data/meta && exec versitygw posix --sidecar /data/meta /data/buckets"
+      ]
+    }
+  }
+}

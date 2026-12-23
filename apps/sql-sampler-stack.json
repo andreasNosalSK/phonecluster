@@ -1,0 +1,40 @@
+{
+  "name": "sql-sampler-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "mysql",
+    "firebird",
+    "postgres-db",
+    "dbgate",
+    "stack"
+  ],
+  "hardware_notes": "MySQL, Firebird and PostgreSQL side by side; DbGate opens MySQL and PostgreSQL from one page.",
+  "description": "Four ways to learn SQL dialects",
+  "services": [
+    {
+      "app": "mysql",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "firebird",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dbgate",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

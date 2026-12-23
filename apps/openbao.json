@@ -1,0 +1,78 @@
+{
+  "name": "openbao",
+  "type": "app",
+  "mode": "service",
+  "category": "network",
+  "tags": [
+    "openbao",
+    "secrets",
+    "vault",
+    "security"
+  ],
+  "hardware_notes": "Open-source fork of HashiCorp Vault. The first visit creates the unseal key and root token: store them safely. It locks itself after every restart until you unseal it.",
+  "description": "OpenBao: a vault for passwords and keys used by programs (9261/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "openbao",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8200,
+      "expose": 9261,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8200,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "BAO_LOCAL_CONFIG": "{\"storage\": {\"raft\": {\"path\": \"/openbao/data\", \"node_id\": \"phone\"}}, \"api_addr\": \"http://127.0.0.1:8200\", \"cluster_addr\": \"http://127.0.0.1:8201\", \"listener\": [{\"tcp\": {\"address\": \"0.0.0.0:8200\", \"tls_disable\": true}}], \"ui\": true, \"disable_mlock\": true}",
+    "SKIP_SETCAP": "true",
+    "SKIP_CHOWN": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "openbao/openbao:2.7.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/openbao/data"
+        }
+      ],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev",
+        "/openbao/config:rw,nosuid,nodev,mode=1777"
+      ],
+      "command": [
+        "server"
+      ]
+    }
+  }
+}

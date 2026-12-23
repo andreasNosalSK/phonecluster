@@ -1,0 +1,40 @@
+{
+  "name": "music-automation-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "lidarr",
+    "prowlarr",
+    "transmission",
+    "navidrome",
+    "stack"
+  ],
+  "hardware_notes": "Prowlarr feeds Lidarr, Transmission downloads and Navidrome plays. Only download what you are allowed to.",
+  "description": "Collect and play music automatically",
+  "services": [
+    {
+      "app": "lidarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prowlarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "transmission",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

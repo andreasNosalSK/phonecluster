@@ -1,0 +1,76 @@
+{
+  "name": "reposilite",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "reposilite",
+    "maven",
+    "java",
+    "kotlin",
+    "registry"
+  ],
+  "hardware_notes": "Host your own Java and Kotlin packages for Gradle and Maven. Token name 'phonecluster', secret: pc apps credentials reposilite.",
+  "description": "Reposilite: a private Maven repository (9277/tcp, generated token)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "reposilite",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9277,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "REPO_TOKEN": "{{secret:reposilite}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "dzikoysk/reposilite:3.6.9",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/app/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "exec java -Xmx192m -jar /app/reposilite.jar --working-directory=/app/data --token \"phonecluster:$REPO_TOKEN\""
+      ]
+    }
+  }
+}

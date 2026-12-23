@@ -1,0 +1,33 @@
+{
+  "name": "ollama-chat-choice-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "lobe-chat",
+    "big-agi",
+    "stack"
+  ],
+  "hardware_notes": "Both pages look for ollama.cluster (pc services --hosts). Pull a small model first, such as a 1B one.",
+  "description": "Ollama with two chat pages to choose from",
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lobe-chat",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "big-agi",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

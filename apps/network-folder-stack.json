@@ -1,0 +1,26 @@
+{
+  "name": "network-folder-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "rclone-webdav",
+    "samba-share",
+    "stack"
+  ],
+  "hardware_notes": "Samba for Windows and TVs, WebDAV for phones and other apps. Each has its own folder and generated login.",
+  "description": "Network folders for every kind of device",
+  "services": [
+    {
+      "app": "rclone-webdav",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

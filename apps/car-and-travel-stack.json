@@ -1,0 +1,33 @@
+{
+  "name": "car-and-travel-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "lubelogger",
+    "traccar",
+    "owntracks-recorder",
+    "stack"
+  ],
+  "hardware_notes": "LubeLogger tracks fuel and service, Traccar follows GPS trackers and OwnTracks records your own phone.",
+  "description": "Cars and trips",
+  "services": [
+    {
+      "app": "lubelogger",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "traccar",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "owntracks-recorder",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

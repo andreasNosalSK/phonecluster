@@ -1,0 +1,26 @@
+{
+  "name": "kafka-lab-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "kafka",
+    "kafka-ui",
+    "stack"
+  ],
+  "hardware_notes": "Run pc services --hosts first: both apps find each other as kafka.cluster. Kafka wants a phone with 2 GB RAM.",
+  "description": "Event streaming with a page to look inside",
+  "services": [
+    {
+      "app": "kafka",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kafka-ui",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

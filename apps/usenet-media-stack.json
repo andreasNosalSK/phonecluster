@@ -1,0 +1,40 @@
+{
+  "name": "usenet-media-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "sabnzbd",
+    "sonarr",
+    "radarr",
+    "jellyfin",
+    "stack"
+  ],
+  "hardware_notes": "Add SABnzbd as the download client in Sonarr and Radarr. You need your own Usenet provider and enough storage for the library.",
+  "description": "Usenet downloads sorted into a Jellyfin library",
+  "services": [
+    {
+      "app": "sabnzbd",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sonarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radarr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

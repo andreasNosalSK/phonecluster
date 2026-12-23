@@ -1,0 +1,26 @@
+{
+  "name": "comic-corner-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "komga",
+    "kavita",
+    "stack"
+  ],
+  "hardware_notes": "Two readers to compare: Komga is best for comics, Kavita also reads e-books. Copy your files into each app's library folder.",
+  "description": "Comics and manga on every device",
+  "services": [
+    {
+      "app": "komga",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kavita",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

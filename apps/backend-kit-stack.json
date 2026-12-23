@@ -1,0 +1,33 @@
+{
+  "name": "backend-kit-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "pocketbase",
+    "mailpit",
+    "it-tools",
+    "stack"
+  ],
+  "hardware_notes": "PocketBase gives you accounts, data and files, Mailpit catches test mail and IT-Tools fills the gaps.",
+  "description": "Everything for a weekend project",
+  "services": [
+    {
+      "app": "pocketbase",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mailpit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "it-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

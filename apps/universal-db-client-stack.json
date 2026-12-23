@@ -1,0 +1,40 @@
+{
+  "name": "universal-db-client-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "dbgate",
+    "postgres-db",
+    "mariadb-db",
+    "mongodb",
+    "stack"
+  ],
+  "hardware_notes": "Add the three databases in DbGate with the logins from pc apps credentials.",
+  "description": "One page for all your databases",
+  "services": [
+    {
+      "app": "dbgate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mongodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

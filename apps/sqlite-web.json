@@ -1,0 +1,74 @@
+{
+  "name": "sqlite-web",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "sqlite-web",
+    "sqlite",
+    "admin",
+    "web-ui",
+    "sql"
+  ],
+  "hardware_notes": "Opens docker-data/sqlite-web/data/lab.db; set DB_FILE to use another file there. Login: pc apps credentials sqlite-web.",
+  "description": "sqlite-web: edit SQLite files in the browser (9297/tcp, generated password)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 192,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "sqlite-web",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9297,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SQLITE_WEB_PASSWORD": "{{secret:sqlite-web}}",
+    "DB_FILE": "lab.db"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/coleifer/sqlite-web:0.8.2",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "cd /data && exec sqlite_web -H 0.0.0.0 -p 8080 -x -P \"$DB_FILE\""
+      ]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "name": "teacher-desk-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "wbo-whiteboard",
+    "etherpad",
+    "excalidraw",
+    "stack"
+  ],
+  "hardware_notes": "A live whiteboard, shared notes for the class and a sketch pad. None needs student accounts.",
+  "description": "Classroom board and shared notes",
+  "services": [
+    {
+      "app": "wbo-whiteboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "api-workshop-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "wiremock",
+    "swagger-editor",
+    "go-httpbin",
+    "stack"
+  ],
+  "hardware_notes": "Write the API in Swagger Editor, fake it with WireMock and try requests against httpbin.",
+  "description": "Design and test web APIs",
+  "services": [
+    {
+      "app": "wiremock",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "swagger-editor",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go-httpbin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

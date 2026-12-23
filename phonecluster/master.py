@@ -29,7 +29,7 @@ from .log_stream import ClusterLogStream
 from .phone_sensors import PhoneSensorManager
 from .power import PowerTracker
 from .secrets_store import EncryptedSecretsStore, reconcile_secret_hydration
-from .ups_guard import ClusterUpsGuard
+from .ups_guard import ClusterUpsGuard, MainsProbe
 from .wan_failover import WanFailoverController
 from .app_backups import AppBackupManager
 from .failover import FailoverManager, source_unreachable
@@ -457,6 +457,8 @@ class MasterController:
         self.ups_guard = ClusterUpsGuard(
             self,
             is_node_intentionally_off_fn=self.charge_loop.is_node_intentionally_off,
+            mains_probe=MainsProbe(),
+            run_async=True,
         )
         self.wan_failover = WanFailoverController(self)
         self.app_backups = AppBackupManager(self)
@@ -2136,16 +2138,15 @@ class MasterController:
         except Exception as exc:
             LOG.warning("Charge-loop tick error: %s", exc)
         try:
-            if self.ups_guard._get_config().enabled:
-                self.ups_guard.tick(snapshots)
-        except Exception as exc:
-            LOG.warning("UPS guard tick error: %s", exc)
-        try:
             if self.wan_failover._get_config().enabled:
                 self.wan_failover.tick(snapshots=snapshots)
         except Exception as exc:
             LOG.warning("WAN failover tick error: %s", exc)
         if self.reliability_daemon:
+            try:
+                self.ups_guard.tick(snapshots)
+            except Exception as exc:
+                LOG.warning("UPS guard tick error: %s", exc)
             try:
                 self.failover.tick(snapshots)
             except Exception as exc:

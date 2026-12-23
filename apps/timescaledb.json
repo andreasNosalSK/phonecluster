@@ -1,0 +1,74 @@
+{
+  "name": "timescaledb",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "timescaledb",
+    "postgresql",
+    "timeseries",
+    "sql"
+  ],
+  "hardware_notes": "PostgreSQL with fast time-series tables, so ordinary SQL tools work. Database labdb, user phonecluster: pc apps credentials timescaledb.",
+  "description": "TimescaleDB: PostgreSQL 17 for sensor and time data (9285/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "timescaledb",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5432,
+      "expose": 9285,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5432,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "POSTGRES_USER": "phonecluster",
+    "POSTGRES_PASSWORD": "{{secret:timescaledb}}",
+    "POSTGRES_DB": "labdb",
+    "TIMESCALEDB_TELEMETRY": "off"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "timescale/timescaledb:2.32.3-pg17",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/postgresql/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

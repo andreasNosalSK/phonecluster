@@ -1,0 +1,77 @@
+{
+  "name": "keycloak",
+  "type": "app",
+  "mode": "service",
+  "category": "network",
+  "tags": [
+    "keycloak",
+    "sso",
+    "login",
+    "openid"
+  ],
+  "hardware_notes": "Accounts, roles and OpenID/SAML sign-in, in development mode. Sign in as phonecluster with the generated password (pc apps credentials keycloak).",
+  "description": "Keycloak: single sign-on server for learning and testing (9258/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "keycloak",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9258,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "KC_BOOTSTRAP_ADMIN_USERNAME": "phonecluster",
+    "KC_BOOTSTRAP_ADMIN_PASSWORD": "{{secret:keycloak}}",
+    "KC_HTTP_ENABLED": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "quay.io/keycloak/keycloak:26.8.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/opt/keycloak/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev,exec"
+      ],
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "# Keycloak rebuilds itself at start inside its program folder, which only its own user may write: work in a copy\nK=/opt/keycloak; T=/tmp/kc\nmkdir -p $T/lib && cp -r $K/bin $K/conf $T/ && cp -r $K/lib/quarkus $K/lib/app $K/lib/quarkus-run.jar $T/lib/\nfor f in $K/lib/* $K/*; do d=$T${f#$K}; [ -e \"$d\" ] || ln -s \"$f\" \"$d\"; done\nexec $T/bin/kc.sh start-dev --cache=local"
+      ]
+    }
+  }
+}

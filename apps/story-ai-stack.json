@@ -1,0 +1,26 @@
+{
+  "name": "story-ai-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "sillytavern",
+    "stack"
+  ],
+  "hardware_notes": "Choose Text Completion and Ollama in SillyTavern's connection page. Bigger models write better but need a strong phone.",
+  "description": "Stories and characters with a local model",
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sillytavern",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

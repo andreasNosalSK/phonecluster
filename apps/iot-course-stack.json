@@ -1,0 +1,40 @@
+{
+  "name": "iot-course-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "mosquitto",
+    "nodered-plc-lab",
+    "timescaledb",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Sensors publish to Mosquitto, Node-RED stores readings in TimescaleDB and Grafana draws them.",
+  "description": "IoT course: from sensor to graph",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "timescaledb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

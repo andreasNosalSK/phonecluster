@@ -1,0 +1,33 @@
+{
+  "name": "java-build-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "jenkins",
+    "reposilite",
+    "devops-forgejo",
+    "stack"
+  ],
+  "hardware_notes": "Forgejo holds the code, Jenkins builds it and Reposilite stores the results. Jenkins wants a phone with 2 GB RAM.",
+  "description": "Java projects: code, build and packages",
+  "services": [
+    {
+      "app": "jenkins",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "reposilite",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

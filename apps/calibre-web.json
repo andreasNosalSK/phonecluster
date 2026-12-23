@@ -1,0 +1,80 @@
+{
+  "name": "calibre-web",
+  "type": "app",
+  "mode": "service",
+  "category": "media",
+  "tags": [
+    "calibre-web",
+    "ebooks",
+    "books",
+    "calibre",
+    "media"
+  ],
+  "hardware_notes": "Web library for e-books, with a reader and OPDS for e-readers. Copy a Calibre library (metadata.db) to docker-data/calibre-web/books. Starts with the public login admin / admin123: change it at once.",
+  "description": "Calibre-Web: read and share your Calibre e-book library (9204/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "calibre-web",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8083,
+      "expose": 9204,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8083,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PUID": "0",
+    "PGID": "0"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/calibre-web:0.6.28-ls415",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "books",
+          "container": "/books"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

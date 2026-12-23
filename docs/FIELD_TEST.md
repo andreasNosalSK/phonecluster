@@ -66,6 +66,8 @@ Use the test app from D, not something you care about.
 | E3 | Run the copied `pc failover restore …` command | The app comes back on the other phone with its data. |
 | E4 | Turn the first phone back on | It returns to Ready; the old copy is stopped, not running twice. |
 | E5 | On a phone plugged in by USB with Wi-Fi as well: unplug the USB cable for a minute, then plug it back in | Its phone page's **Connection** shows "Using Wi-Fi only" with the reason while unplugged, then the recovery time; the timeline lists the switch, any USB watchdog step and the recovery once each. No app restarted. |
+| E6 | `pc ups status` should say it is on. Then switch off the power strip with the **phones'** chargers for 3 minutes (the Master and router stay on) | After about a minute: Needs attention shows the power cut, and heavy apps pause. `pc ups status` lists them. No failover starts. |
+| E7 | Switch the power strip on again | The paused apps start by themselves within a few minutes, and the notice clears. |
 
 ## F. Notifications (5 min)
 

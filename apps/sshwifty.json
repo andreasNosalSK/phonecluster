@@ -1,0 +1,67 @@
+{
+  "name": "sshwifty",
+  "type": "app",
+  "mode": "service",
+  "category": "network",
+  "tags": [
+    "sshwifty",
+    "ssh",
+    "terminal",
+    "remote"
+  ],
+  "hardware_notes": "Reach your phones and servers from any browser, about 20 MB RAM. Opening it asks for a key: pc apps credentials sshwifty.",
+  "description": "Sshwifty: SSH and Telnet in the browser (9263/tcp, generated key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 24,
+  "max_ram_mb": 128,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "sshwifty",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8182,
+      "expose": 9263,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8182,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SSHWIFTY_SHAREDKEY": "{{secret:sshwifty}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "niruix/sshwifty:0.4.15-beta-release",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "name": "rqlite",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "rqlite",
+    "sqlite",
+    "sql",
+    "http"
+  ],
+  "hardware_notes": "SQL over plain HTTP in about 30 MB RAM. Login: pc apps credentials rqlite.",
+  "description": "rqlite: SQLite over the network (9286/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "rqlite",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4001,
+      "expose": 9286,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4001,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "RQ_PASSWORD": "{{secret:rqlite}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "rqlite/rqlite:10.10.2",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/rqlite/file"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "umask 077; printf '[{\"username\":\"phonecluster\",\"password\":\"%s\",\"perms\":[\"all\"]}]' \"$RQ_PASSWORD\" > /tmp/auth.json; exec rqlited -http-addr 0.0.0.0:4001 -http-adv-addr 127.0.0.1:4001 -raft-addr 127.0.0.1:4002 -auth /tmp/auth.json /rqlite/file/data"
+      ]
+    }
+  }
+}

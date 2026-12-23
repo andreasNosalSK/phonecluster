@@ -1,0 +1,85 @@
+{
+  "name": "localai",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "localai",
+    "llm",
+    "openai",
+    "api"
+  ],
+  "hardware_notes": "Text, speech and image models on the phone's processor; install models from its gallery page. The API key is generated: pc apps credentials localai. Needs 4 GB RAM or more.",
+  "description": "LocalAI: run AI models with an OpenAI-style API (9300/tcp, generated key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 1024,
+  "max_ram_mb": 4096,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "localai",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9300,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "LOCALAI_API_KEY": "{{secret:localai}}",
+    "LOCALAI_THREADS": "4"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "localai/localai:v5.3.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "models",
+          "container": "/models"
+        },
+        {
+          "subpath": "backends",
+          "container": "/backends"
+        },
+        {
+          "subpath": "data",
+          "container": "/data"
+        },
+        {
+          "subpath": "config",
+          "container": "/configuration"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

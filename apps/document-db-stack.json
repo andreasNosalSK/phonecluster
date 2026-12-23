@@ -1,0 +1,33 @@
+{
+  "name": "document-db-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "couchdb",
+    "mongodb",
+    "mongo-express",
+    "stack"
+  ],
+  "hardware_notes": "MongoDB with its admin page and CouchDB with its own, for a NoSQL course.",
+  "description": "Document databases compared",
+  "services": [
+    {
+      "app": "couchdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mongodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mongo-express",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

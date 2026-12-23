@@ -1,0 +1,33 @@
+{
+  "name": "remote-desk-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "webtop-desktop",
+    "firefox",
+    "sshwifty",
+    "stack"
+  ],
+  "hardware_notes": "Webtop is a whole Linux desktop, Firefox a separate browser and Sshwifty opens SSH sessions. The desktop wants a phone with 4 GB RAM.",
+  "description": "A desktop, a browser and a terminal from anywhere",
+  "services": [
+    {
+      "app": "webtop-desktop",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "firefox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sshwifty",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+{
+  "name": "domoticz",
+  "type": "app",
+  "mode": "service",
+  "category": "smarthome",
+  "tags": [
+    "domoticz",
+    "automation",
+    "smarthome",
+    "sensors"
+  ],
+  "hardware_notes": "Switches, sensors and scripts in about 60 MB RAM. Starts with the public login admin / domoticz: change it right after deploying.",
+  "description": "Domoticz: light home automation (9256/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "domoticz",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9256,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "WWW_PORT": "8080"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "domoticz/domoticz:2026.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "userdata",
+          "container": "/opt/domoticz/userdata"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

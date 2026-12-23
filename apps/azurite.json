@@ -1,0 +1,104 @@
+{
+  "name": "azurite",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "azurite",
+    "azure",
+    "mock",
+    "storage",
+    "testing"
+  ],
+  "hardware_notes": "Imitates Azure Storage using Microsoft's published development account, so keep nothing private in it. Data is in docker-data/azurite/data.",
+  "description": "Azurite: a local Azure Storage for tests (9271 blobs, 9272 queues, 9273 tables)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "azurite",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 10000,
+      "expose": 9271,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 10001,
+      "expose": 9272,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 10002,
+      "expose": 9273,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 10000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "mcr.microsoft.com/azure-storage/azurite:3.38.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "command": [
+        "azurite",
+        "-l",
+        "/data",
+        "--blobHost",
+        "0.0.0.0",
+        "--queueHost",
+        "0.0.0.0",
+        "--tableHost",
+        "0.0.0.0",
+        "--disableTelemetry",
+        "--skipApiVersionCheck"
+      ]
+    }
+  }
+}

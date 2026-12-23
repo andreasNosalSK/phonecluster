@@ -1,0 +1,33 @@
+{
+  "name": "home-domain-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "ddns-updater",
+    "step-ca",
+    "adguard-home",
+    "stack"
+  ],
+  "hardware_notes": "Local names in AdGuard Home, trusted certificates from step-ca and a public name kept current by DDNS Updater.",
+  "description": "Own names and certificates at home",
+  "services": [
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "step-ca",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

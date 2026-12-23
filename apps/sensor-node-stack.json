@@ -1,0 +1,33 @@
+{
+  "name": "sensor-node-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "esphome-builder",
+    "mosquitto",
+    "influxdb",
+    "stack"
+  ],
+  "hardware_notes": "ESPHome programs the boards, Mosquitto carries the readings and InfluxDB keeps them.",
+  "description": "Build your own sensors and store the readings",
+  "services": [
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

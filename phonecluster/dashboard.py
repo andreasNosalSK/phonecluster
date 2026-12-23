@@ -699,6 +699,14 @@ DASHBOARD_HTML = r"""<!doctype html>
   .pill.copyable { cursor: pointer; }
   .pill.copyable:hover, .pill.copyable:focus-visible { border-color: var(--accent); color: var(--fg); }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .ups-phones { display: grid; gap: 6px; }
+  .ups-phone { display: grid; grid-template-columns: minmax(70px, 130px) 1fr auto; gap: 10px; align-items: center; }
+  .ups-phone .mono { overflow: hidden; text-overflow: ellipsis; }
+  .ups-phone .hint { margin: 0; }
+  .ups-bar { height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
+  .ups-bar i { display: block; height: 100%; background: var(--ok); }
+  .ups-phone.on-battery .ups-bar i { background: var(--warn); }
+  .ups-phone.low .ups-bar i { background: var(--bad); }
   .copy-chip, .open-link, .var-chip {
     display: inline-flex; align-items: center; gap: 4px; padding: 4px 11px; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
     border: 1px solid var(--border-hi); background: transparent; color: var(--fg); cursor: pointer; box-shadow: none;
@@ -2873,8 +2881,36 @@ pc usb-hub verify</pre>
         <pre id="ops-stack-preview" class="code" style="display:none; max-height:240px;"></pre>
       </div>
 
+      <div id="ops-ups-card" class="card" style="margin-top:14px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;" data-jump="Power cuts">Power cuts</h2>
+          <span id="ups-state-pill" class="pill neutral">Loading</span>
+        </div>
+        <p class="hint" id="ups-summary" style="margin-top:0;">Your phones keep running on battery when the power fails. This saves their battery for the apps that matter and starts everything again afterwards.</p>
+        <div id="ups-phones" class="ups-phones"></div>
+        <div id="ups-paused" class="hint" hidden></div>
+        <div class="row" style="margin:10px 0 0;">
+          <button id="btn-ups-toggle" class="small" onclick="toggleUpsGuardUi()">Turn on</button>
+          <button id="btn-ups-resume" class="small primary" onclick="resumeAfterPowerCutUi()" hidden>Start paused apps now</button>
+        </div>
+        <details id="ups-settings" style="margin-top:10px;">
+          <summary>Settings</summary>
+          <div class="form-grid" style="margin-top:10px;">
+            <div class="field"><label for="ups-grace">Wait before pausing (seconds)</label><input id="ups-grace" type="number" min="0" max="3600" /></div>
+            <div class="field"><label for="ups-start">Pause other apps below (% battery)</label><input id="ups-start" type="number" min="1" max="100" /></div>
+            <div class="field"><label for="ups-floor">Stop everything safely at (% battery)</label><input id="ups-floor" type="number" min="1" max="95" /></div>
+            <div class="field"><label for="ups-resume">Start again above (% battery)</label><input id="ups-resume" type="number" min="0" max="95" /></div>
+            <div class="field"><label for="ups-keep">Keep these running longest</label><input id="ups-keep" type="text" placeholder="adguard-home, vaultwarden" /></div>
+            <div class="field"><label for="ups-nut">Network UPS (optional)</label><input id="ups-nut" type="text" placeholder="ups@localhost" /></div>
+          </div>
+          <label class="hint" style="display:flex; gap:8px; align-items:center;"><input id="ups-auto" type="checkbox" style="width:auto; padding:0;" /> Start paused apps by itself when the power is back</label>
+          <button id="btn-ups-save" class="small" style="margin-top:8px;" onclick="saveUpsSettingsUi()">Save</button>
+        </details>
+        <div id="ups-history" class="hint" style="margin-top:10px;"></div>
+      </div>
+
       <details class="card adv-group" id="setup-advanced" style="margin-top:14px;">
-        <summary><strong>Advanced</strong> <span class="hint">certificates and HTTPS, microSD wear, power and UPS, encrypted secrets, scheduled jobs, a standby Master</span></summary>
+        <summary><strong>Advanced</strong> <span class="hint">certificates and HTTPS, microSD wear, power use, encrypted secrets, scheduled jobs, a standby Master</span></summary>
       <div id="ops-tls-storage-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
           <h2 style="margin:0;" data-jump="Certificates">Certificates, HTTPS and microSD wear</h2>
@@ -2908,10 +2944,9 @@ pc usb-hub verify</pre>
 
       <div id="ops-wave1-card" class="card" style="margin-top:14px;">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0;" data-jump="Power">Power, UPS and phone guards</h2>
+          <h2 style="margin:0;" data-jump="Power">Power use and phone guards</h2>
           <div class="row" style="margin:0;">
             <span id="ops-power-pill" class="pill neutral">Power: --</span>
-            <span id="ops-ups-pill" class="pill neutral">UPS: standby</span>
             <button class="small" onclick="loadWave1OpsSection()">Refresh</button>
           </div>
         </div>
@@ -2920,7 +2955,6 @@ pc usb-hub verify</pre>
         </div>
         <div id="ops-wave1-chips" class="chips" style="margin-bottom:10px;"></div>
         <div class="row" style="margin-bottom:10px;">
-          <button id="btn-ups-toggle" class="small" onclick="toggleUpsGuardUi()">Toggle UPS Guard</button>
           <button id="btn-charge-loop-toggle" class="small" onclick="toggleChargeLoopUi()">Toggle Charge-Loop</button>
           <button id="btn-wan-failover-toggle" class="small" onclick="toggleWanFailoverUi()">Toggle WAN Failover</button>
         </div>
@@ -11461,12 +11495,94 @@ async function rotateWorkerTlsUi(dryRun) {
 let _wave1LogAbort = null;
 let _wave1PhoneNativeState = null;
 
+const _UPS_FIELDS = {'ups-grace': 'grace_sec', 'ups-start': 'shed_start_pct', 'ups-floor': 'shed_floor_pct', 'ups-resume': 'resume_min_pct'};
+
+function renderUpsCard(ups, locked) {
+  const pill = document.getElementById('ups-state-pill');
+  if (!pill) return;
+  const cfg = ups.config || {};
+  const cut = ups.enabled && (ups.state === 'blackout' || ups.state === 'critical_floor');
+  pill.textContent = !ups.enabled ? 'Off' : cut ? (ups.state === 'critical_floor' ? 'Batteries nearly empty' : 'Running on battery') : 'Power is on';
+  pill.className = 'pill ' + (cut ? 'bad' : ups.enabled ? 'ok' : 'neutral');
+  document.getElementById('btn-ups-toggle').textContent = ups.enabled ? 'Turn off' : 'Turn on';
+
+  const phones = document.getElementById('ups-phones');
+  phones.replaceChildren(...(ups.monitored_nodes || []).map(n => {
+    const on = n.status === 'DISCHARGING';
+    const pct = Math.max(0, Math.min(100, Number(n.battery_pct) || 0));
+    const row = _usbhEl('div', 'ups-phone' + (on ? ' on-battery' : '') + (on && pct <= (cfg.shed_floor_pct || 15) ? ' low' : ''));
+    row.appendChild(_usbhEl('span', 'mono', n.node_id));
+    const bar = _usbhEl('span', 'ups-bar');
+    bar.setAttribute('aria-hidden', 'true');
+    const fill = _usbhEl('i');
+    fill.style.width = pct + '%';
+    bar.appendChild(fill);
+    row.appendChild(bar);
+    const left = n.minutes_left != null ? ', about ' + (n.minutes_left >= 90 ? Math.round(n.minutes_left / 60) + ' h' : n.minutes_left + ' min') + ' left' : '';
+    row.appendChild(_usbhEl('span', 'hint', pct + '%' + (on ? ' on battery' + left : ' plugged in')));
+    return row;
+  }));
+
+  const names = list => (list || []).map(a => a.name + (a.node_id ? ' (' + a.node_id + ')' : '')).join(', ');
+  const waiting = [...(ups.shed_apps || []), ...(ups.ready_to_resume || [])];
+  const paused = document.getElementById('ups-paused');
+  paused.hidden = !waiting.length;
+  paused.textContent = waiting.length ? 'Paused: ' + names(waiting) : '';
+  document.getElementById('btn-ups-resume').hidden = !waiting.length;
+
+  const settings = document.getElementById('ups-settings');
+  if (settings && !settings.contains(document.activeElement)) {
+    for (const [id, key] of Object.entries(_UPS_FIELDS)) document.getElementById(id).value = cfg[key] ?? '';
+    document.getElementById('ups-keep').value = (cfg.critical_apps || []).join(', ');
+    document.getElementById('ups-nut').value = cfg.nut_ups || '';
+    document.getElementById('ups-auto').checked = cfg.auto_resume_on_recovery !== false;
+  }
+  const hist = document.getElementById('ups-history');
+  const outages = (ups.outages || []).slice(0, 5).map(o => {
+    const min = Math.max(1, Math.round((o.ended_at - o.started_at) / 60));
+    return _usbhEl('div', '', new Date(o.started_at * 1000).toLocaleString() + ': ' + (min >= 90 ? (min / 60).toFixed(1) + ' h' : min + ' min')
+      + (o.min_battery_pct != null ? ', lowest battery ' + o.min_battery_pct + '%' : ''));
+  });
+  hist.replaceChildren(...(outages.length ? [_usbhEl('strong', '', 'Past power cuts'), ...outages] : []));
+}
+
+async function saveUpsSettingsUi() {
+  const body = {
+    critical_apps: document.getElementById('ups-keep').value.split(',').map(s => s.trim()).filter(Boolean),
+    nut_ups: document.getElementById('ups-nut').value.trim(),
+    auto_resume_on_recovery: document.getElementById('ups-auto').checked,
+  };
+  for (const [id, key] of Object.entries(_UPS_FIELDS)) {
+    const v = document.getElementById(id).value;
+    if (v !== '') body[key] = Number(v);
+  }
+  const data = await authPost('/api/ups/config', body);
+  if (data.error) { showToast('Not saved: ' + data.error, 'bad'); return; }
+  showToast('Power-cut settings saved.', 'ok');
+  document.activeElement?.blur();
+  loadWave1OpsSection();
+}
+
+async function resumeAfterPowerCutUi() {
+  const btn = document.getElementById('btn-ups-resume');
+  btn.disabled = true;
+  try {
+    const data = await authPost('/api/ups/resume', {});
+    const bad = (data.results || []).filter(r => !r.ok);
+    if (data.error || bad.length) showToast('Did not start: ' + (data.error || bad.map(r => r.name + ' (' + r.error + ')').join(', ')), 'bad');
+    else showToast('Paused apps are running again.', 'ok');
+  } finally {
+    btn.disabled = false;
+    loadWave1OpsSection();
+  }
+}
+
 function renderWave1OpsPanel(powerData, pnData) {
   _wave1PhoneNativeState = pnData || {};
   const locked = !(pnData && pnData.dashboard_require_auth);
   const banner = document.getElementById('ops-wave1-lockout-banner');
   if (banner) banner.classList.toggle('hidden', !locked);
-  ['btn-ups-toggle', 'btn-charge-loop-toggle', 'btn-wan-failover-toggle'].forEach(id => {
+  ['btn-ups-toggle', 'btn-ups-resume', 'btn-ups-save', 'btn-charge-loop-toggle', 'btn-wan-failover-toggle'].forEach(id => {
     const b = document.getElementById(id);
     if (b) b.disabled = locked;
   });
@@ -11481,12 +11597,7 @@ function renderWave1OpsPanel(powerData, pnData) {
   const ups = (pnData && pnData.ups_guard) ? pnData.ups_guard : {};
   const cl = (pnData && pnData.charge_loop) ? pnData.charge_loop : {};
   const wf = (pnData && pnData.wan_failover) ? pnData.wan_failover : {};
-  const uPill = document.getElementById('ops-ups-pill');
-  if (uPill) {
-    const uState = String(ups.state || (ups.enabled ? 'ac_power' : 'disabled'));
-    uPill.textContent = 'UPS: ' + uState;
-    uPill.className = 'pill ' + (uState === 'blackout' || uState === 'critical_floor' ? 'bad' : (ups.enabled ? 'ok' : 'neutral'));
-  }
+  renderUpsCard(ups, locked);
 
   const chips = document.getElementById('ops-wave1-chips');
   if (chips) {
@@ -11498,7 +11609,6 @@ function renderWave1OpsPanel(powerData, pnData) {
     if (moCost != null) {
       chips.appendChild(_usbhPill('neutral', 'Est/mo: ' + Number(moCost).toFixed(2)));
     }
-    chips.appendChild(_usbhPill(ups.enabled ? 'ok' : 'neutral', 'UPS Guard: ' + (ups.enabled ? 'ON' : 'off')));
     chips.appendChild(_usbhPill(cl.enabled ? 'ok' : 'neutral', 'Charge-Loop: ' + (cl.enabled ? 'ON' : 'off')));
     chips.appendChild(_usbhPill(wf.enabled ? (wf.state === 'cellular_failover' ? 'warn' : 'ok') : 'neutral', 'WAN Failover: ' + (wf.enabled ? String(wf.state || 'primary') : 'off')));
   }
@@ -11761,8 +11871,8 @@ async function toggleClusterLogStream() {
 async function toggleUpsGuardUi() {
   const cur = Boolean(_wave1PhoneNativeState && _wave1PhoneNativeState.ups_guard && _wave1PhoneNativeState.ups_guard.enabled);
   const data = await authPost('/api/ups/config', { enabled: !cur });
-  if (data.error) { showToast('UPS config failed: ' + data.error, 'bad'); return; }
-  showToast('UPS Guard ' + (!cur ? 'enabled' : 'disabled') + '.', 'ok');
+  if (data.error) { showToast('Not changed: ' + data.error, 'bad'); return; }
+  showToast('Power-cut protection is ' + (!cur ? 'on' : 'off') + '.', 'ok');
   loadWave1OpsSection();
 }
 
@@ -13247,7 +13357,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             cached = self._catalog_cache
             if cached is not None and cached[0] == token:
                 return cached[1], cached[2]
-        profs = self._enrich_catalog_profiles(catalog, catalog.list_profiles())
+        # The page never shows these; `/api/apps/info` has the details of one app. They are 40% of the body.
+        unused = {"adapters", "env_defaults", "healthcheck", "depends_on_health", "anti_affinity"}
+        profs = [{k: v for k, v in p.items() if k not in unused}
+                 for p in self._enrich_catalog_profiles(catalog, catalog.list_profiles())]
         raw = safe_json_dumps({"profiles": profs, "count": len(profs)}).encode("utf-8")
         gz = gzip.compress(raw, compresslevel=6, mtime=0)
         with self._catalog_cache_lock:
@@ -14738,6 +14851,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/ingress/tls/toggle",
             "/api/tls/rotate",
             "/api/ups/config",
+            "/api/ups/resume",
             "/api/charge-loop/config",
             "/api/charge-loop/toggle",
             "/api/wan-failover/config",
@@ -17261,14 +17375,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             from .ups_guard import UpsGuardConfig
 
             with ctrl.config_lock:
-                merged = dict(getattr(ctrl.config, "ups_guard", {}) or {})
-                merged.update({k: v for k, v in body.items() if k in {
-                    "enabled", "min_usb_nodes_for_blackout", "debounce_polls", "critical_apps",
-                    "shed_floor_pct", "auto_resume_on_recovery", "autonomous_shutdown_enabled",
-                    "autonomous_master_timeout_sec", "autonomous_shutdown_battery_pct",
-                }})
+                known = UpsGuardConfig.__dataclass_fields__
                 try:
-                    parsed_cfg = UpsGuardConfig.from_dict(merged)
+                    parsed_cfg = UpsGuardConfig.merged(
+                        getattr(ctrl.config, "ups_guard", None), {k: v for k, v in body.items() if k in known})
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
@@ -17282,6 +17392,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                         return
             self._send_json(HTTPStatus.OK, {"ok": True, "ups_guard": ctrl.ups_guard.status()})
+
+        elif path == "/api/ups/resume":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            done = ctrl.ups_guard.resume_now(ctrl.poll_health())
+            self.server.invalidate_live()
+            self._send_json(HTTPStatus.OK, {"ok": all(r["ok"] for r in done), "results": done})
 
         elif path == "/api/charge-loop/config":
             if not self._require_strict_dashboard_auth_lock():

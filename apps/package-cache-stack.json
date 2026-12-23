@@ -1,0 +1,40 @@
+{
+  "name": "package-cache-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "athens-goproxy",
+    "verdaccio",
+    "pypiserver",
+    "reposilite",
+    "stack"
+  ],
+  "hardware_notes": "Keep the packages your builds need at home, so they work when the internet does not.",
+  "description": "Package servers for Go, JavaScript, Python and Java",
+  "services": [
+    {
+      "app": "athens-goproxy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "verdaccio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pypiserver",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "reposilite",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

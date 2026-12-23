@@ -1,0 +1,26 @@
+{
+  "name": "zettelkasten-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "siyuan",
+    "trilium",
+    "stack"
+  ],
+  "hardware_notes": "Two strong apps for connected notes. SiYuan works in blocks, Trilium in a tree; try both and keep one.",
+  "description": "Linked notes for research and study",
+  "services": [
+    {
+      "app": "siyuan",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

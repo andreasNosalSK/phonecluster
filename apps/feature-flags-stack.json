@@ -1,0 +1,33 @@
+{
+  "name": "feature-flags-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "flipt",
+    "redis-cache",
+    "whoami",
+    "stack"
+  ],
+  "hardware_notes": "Flipt decides who sees a feature; Redis and whoami are there to build a small example app.",
+  "description": "Try features on some users first",
+  "services": [
+    {
+      "app": "flipt",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "redis-cache",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "whoami",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

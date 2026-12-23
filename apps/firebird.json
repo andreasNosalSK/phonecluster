@@ -1,0 +1,73 @@
+{
+  "name": "firebird",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "firebird",
+    "sql",
+    "database"
+  ],
+  "hardware_notes": "Used by many accounting programs. Database /var/lib/firebird/data/labdb.fdb, user phonecluster: pc apps credentials firebird.",
+  "description": "Firebird 5: a small SQL database for business apps (9287/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "firebird",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3050,
+      "expose": 9287,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3050,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "FIREBIRD_ROOT_PASSWORD": "{{secret:firebird-root}}",
+    "FIREBIRD_USER": "phonecluster",
+    "FIREBIRD_PASSWORD": "{{secret:firebird}}",
+    "FIREBIRD_DATABASE": "labdb.fdb"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "firebirdsql/firebird:5.0.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/firebird/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

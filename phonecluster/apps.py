@@ -1924,18 +1924,19 @@ class AppManager:
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
         config_path: Path | str | None = None,
+        reason: str = "",
     ) -> dict[str, Any]:
         clean_name = validate_app_name(app_name)
         with self._app_operation(clean_name, config_path):
             return self._service_action_locked(
-                clean_name, action, node_id=node_id, if_deployment_id=if_deployment_id, purge_data=purge_data,
+                clean_name, action, reason=reason, node_id=node_id, if_deployment_id=if_deployment_id, purge_data=purge_data,
                 ingress_manager=ingress_manager, save_config_fn=save_config_fn, config_path=config_path,
             )
 
     def _service_action_locked(
         self, clean_name: str, action: str, *, node_id: str | None, if_deployment_id: str | None = None,
         purge_data: bool = False, ingress_manager: Any | None = None, save_config_fn: Any | None = None,
-        config_path: Path | str | None = None, cancel_pending: bool = False,
+        config_path: Path | str | None = None, cancel_pending: bool = False, reason: str = "",
     ) -> dict[str, Any]:
         node = self._find_service_node(clean_name, node_id=node_id)
         tracked_copy = False
@@ -1962,6 +1963,8 @@ class AppManager:
                 if_deployment_id = previous["deployment_id"]
                 tracked_copy = True
         payload = {"action": action, "purge_data": bool(purge_data)}
+        if reason:
+            payload["reason"] = reason
         if if_deployment_id is not None:
             payload["if_deployment_id"] = if_deployment_id
         code, resp = self._worker_request(
@@ -1969,7 +1972,7 @@ class AppManager:
             "POST",
             f"/services/{clean_name}/" + ("action-if-current" if if_deployment_id is not None else "action"),
             payload=payload,
-            timeout_sec=320.0 if action in {"start", "restart"} else 30.0,
+            timeout_sec=320.0 if action in {"start", "restart", "power_resume"} else 30.0,
         )
         if tracked_copy and action == "remove" and code in {404, 409}:
             # A repeated removal, or a reservation which never reached this worker. Retire only

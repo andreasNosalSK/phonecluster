@@ -1,0 +1,33 @@
+{
+  "name": "diagram-desk-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "drawio",
+    "excalidraw",
+    "plantuml",
+    "stack"
+  ],
+  "hardware_notes": "draw.io for exact diagrams, Excalidraw for sketches and PlantUML for diagrams written as text. All three are light.",
+  "description": "Three ways to draw a diagram",
+  "services": [
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "plantuml",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "name": "mysql-admin-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "mariadb-db",
+    "phpmyadmin",
+    "stack"
+  ],
+  "hardware_notes": "phpMyAdmin finds the database at mariadb-db.cluster (pc services --hosts). Sign in with MariaDB's generated login.",
+  "description": "MariaDB with phpMyAdmin",
+  "services": [
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "phpmyadmin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

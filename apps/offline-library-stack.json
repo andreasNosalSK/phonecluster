@@ -1,0 +1,26 @@
+{
+  "name": "offline-library-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "kiwix-offline-wiki",
+    "calibre-web",
+    "stack"
+  ],
+  "hardware_notes": "Kiwix serves an offline Wikipedia and Calibre-Web your books. Kiwix starts only after you add a .zim file.",
+  "description": "A library that works without internet",
+  "services": [
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "calibre-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

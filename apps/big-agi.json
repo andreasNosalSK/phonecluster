@@ -1,0 +1,65 @@
+{
+  "name": "big-agi",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "big-agi",
+    "chat",
+    "llm"
+  ],
+  "hardware_notes": "Compare answers from Ollama, LocalAI or online services side by side. Chats and API keys stay in your browser. No login of its own.",
+  "description": "big-AGI: chat page for several AI models at once (9301/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "big-agi",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 9301,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "OLLAMA_API_HOST": "http://ollama.cluster:11434"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/enricoros/big-agi:v2.2.0",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

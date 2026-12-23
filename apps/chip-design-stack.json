@@ -1,0 +1,26 @@
+{
+  "name": "chip-design-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "verilog-fpga-sim",
+    "vhdl-fpga-lab",
+    "stack"
+  ],
+  "hardware_notes": "Simulate the same design in both languages; made for digital-systems classes.",
+  "description": "Digital design in Verilog and VHDL",
+  "services": [
+    {
+      "app": "verilog-fpga-sim",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vhdl-fpga-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "name": "siyuan",
+  "type": "app",
+  "mode": "service",
+  "category": "notes",
+  "tags": [
+    "siyuan",
+    "notes",
+    "knowledge",
+    "markdown"
+  ],
+  "hardware_notes": "Block-based notes with links, databases and flashcards, kept in docker-data/siyuan/workspace. The access code is generated: pc apps credentials siyuan.",
+  "description": "SiYuan linked notes and knowledge base (9208/tcp, generated access code)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 1024,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "siyuan",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 6806,
+      "expose": 9208,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 6806,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SIYUAN_ACCESS_AUTH_CODE": "{{secret:siyuan}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "b3log/siyuan:v3.9.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "workspace",
+          "container": "/siyuan/workspace"
+        },
+        {
+          "subpath": "home",
+          "container": "/siyuan/home"
+        }
+      ],
+      "env": {
+        "HOME": "/siyuan/home"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "entrypoint": "/opt/siyuan/kernel",
+      "command": [
+        "serve",
+        "--workspace=/siyuan/workspace",
+        "--home-dir=/siyuan/home",
+        "--port=6806"
+      ]
+    }
+  }
+}

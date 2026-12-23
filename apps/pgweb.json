@@ -1,0 +1,72 @@
+{
+  "name": "pgweb",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "pgweb",
+    "postgresql",
+    "admin",
+    "web-ui",
+    "sql"
+  ],
+  "hardware_notes": "Connect to any PostgreSQL server, run queries and export results, in about 20 MB RAM. Login: pc apps credentials pgweb.",
+  "description": "pgweb: a tiny PostgreSQL browser (9295/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 24,
+  "max_ram_mb": 128,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pgweb",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8081,
+      "expose": 9295,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8081,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PGWEB_AUTH_USER": "phonecluster",
+    "PGWEB_AUTH_PASS": "{{secret:pgweb}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "sosedoff/pgweb:0.17.0",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "command": [
+        "--sessions"
+      ]
+    }
+  }
+}

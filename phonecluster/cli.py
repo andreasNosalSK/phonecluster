@@ -6590,24 +6590,83 @@ def _cmd_ups(args: argparse.Namespace) -> int:
     action = getattr(args, "ups_action", None) or "status"
     if action == "config":
         merged = dict(getattr(cfg, "ups_guard", {}) or {})
+        changes: dict[str, Any] = {}
         if getattr(args, "enable", False):
-            merged["enabled"] = True
+            changes["enabled"] = True
         elif getattr(args, "disable", False):
-            merged["enabled"] = False
-        if getattr(args, "floor_pct", None) is not None:
-            merged["shed_floor_pct"] = int(args.floor_pct)
-        if getattr(args, "debounce", None) is not None:
-            merged["debounce_polls"] = int(args.debounce)
-        if getattr(args, "min_usb_nodes", None) is not None:
-            merged["min_usb_nodes_for_blackout"] = int(args.min_usb_nodes)
-        parsed = UpsGuardConfig.from_dict(merged)
+            changes["enabled"] = False
+        for arg, key in (
+            ("floor_pct", "shed_floor_pct"), ("debounce", "debounce_polls"), ("min_usb_nodes", "min_usb_nodes_for_blackout"),
+            ("grace", "grace_sec"), ("share", "blackout_share_pct"), ("pause_below", "shed_start_pct"),
+            ("resume_at", "resume_min_pct"), ("ups", "nut_ups"),
+        ):
+            if getattr(args, arg, None) is not None:
+                changes[key] = getattr(args, arg)
+        for arg, key in (("auto_resume", "auto_resume_on_recovery"), ("phone_shutdown", "autonomous_shutdown_enabled")):
+            if getattr(args, arg, None):
+                changes[key] = getattr(args, arg) == "on"
+        if getattr(args, "keep", None) is not None:
+            changes["critical_apps"] = [a.strip() for a in args.keep.split(",") if a.strip()]
+        try:
+            parsed = UpsGuardConfig.merged(merged, changes)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         cfg.ups_guard = parsed.to_dict()
         save_config(cfg, cfg_path)
-    st = ctrl.ups_guard.status()
+    guard = ctrl.ups_guard
+    if action == "plan":
+        rows = guard.preview(ctrl.poll_health())
+        if getattr(args, "json", False):
+            print(json.dumps(rows, indent=2))
+            return 0
+        c = guard._get_config()
+        if not rows:
+            print("No running apps found on phones that answer.")
+        for row in rows:
+            print(row["node_id"])
+            for key, label in (("at_once", "paused at once (heavy)"), ("later", f"paused below {c.shed_start_pct}%"),
+                               ("at_floor", f"kept until {c.shed_floor_pct}%")):
+                if row[key]:
+                    print(f"  {label:<24} {', '.join(row[key])}")
+        if not c.enabled:
+            print("Power-cut protection is off. Turn it on: pc ups config --enable")
+        return 0
+    if action == "resume":
+        done = guard.resume_now(ctrl.poll_health())
+        if getattr(args, "json", False):
+            print(json.dumps(done, indent=2))
+        elif not done:
+            print("No app is paused by a power cut.")
+        else:
+            for r in done:
+                print(f"{'OK  ' if r['ok'] else 'FAIL'}  {r['name']} on {r['node_id']}" + (f": {r['error']}" if r["error"] else ""))
+        return 0 if all(r["ok"] for r in done) else 1
+    st = guard.status()
     if getattr(args, "json", False):
         print(json.dumps(st, indent=2))
-    else:
-        print(f"UPS Guard: enabled={st.get('enabled')} state={st.get('state')} floor={st.get('shed_floor_pct')}% debounce={st.get('debounce_polls')}")
+        return 0
+    c = st["config"]
+    label = {"ac_power": "power is on", "blackout": "POWER CUT, running on battery",
+             "critical_floor": "POWER CUT, batteries nearly empty"}[st["state"]]
+    print(f"Power-cut protection: {'on' if st['enabled'] else 'off'}" + (f" ({label})" if st["enabled"] else ""))
+    if not st["enabled"]:
+        print("  Turn it on: pc ups config --enable")
+        return 0
+    print(f"  Counts as a power cut : {c['blackout_share_pct']}% of the phones on battery for {c['grace_sec']}s"
+          + (f", or the UPS {c['nut_ups']} says so" if c["nut_ups"] else ""))
+    print(f"  Pauses                : heavy apps at once, others below {c['shed_start_pct']}%, everything at {c['shed_floor_pct']}%")
+    print(f"  Kept longest          : {', '.join(c['critical_apps']) or 'none'}")
+    print(f"  Starts them again     : {'by itself' if c['auto_resume_on_recovery'] else 'when you run pc ups resume'}, "
+          f"once a phone is above {c['resume_min_pct']}%")
+    print(f"  Phone without Master  : {'stops its apps safely at ' + str(c['autonomous_shutdown_battery_pct']) + '%' if c['autonomous_shutdown_enabled'] else 'does nothing by itself'}")
+    for key, title in (("shed_apps", "Paused now"), ("ready_to_resume", "Waiting to start")):
+        if st[key]:
+            print(f"  {title:<22}: " + ", ".join(f"{a['name']} ({a.get('node_id') or '?'})" for a in st[key]))
+    for o in st["outages"][:5]:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(o["started_at"]))
+        low = f", lowest battery {o['min_battery_pct']}%" if o.get("min_battery_pct") is not None else ""
+        print(f"  Power cut {when}: {max(1, round((o['ended_at'] - o['started_at']) / 60))} min{low}")
     return 0
 
 
@@ -8541,16 +8600,28 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_fo_rc.add_argument("--json", action="store_true", help="Output raw JSON")
     p_fo.set_defaults(func=_cmd_failover)
 
-    p_ups = sub.add_parser("ups", help="Configure or inspect built-in battery blackout detection & load shedding")
+    p_ups = sub.add_parser("ups", help="Power-cut protection: pause apps on battery, start them again afterwards")
     ups_sub = p_ups.add_subparsers(dest="ups_action")
     p_ups_st = ups_sub.add_parser("status", help="Show UPS blackout guard state")
     p_ups_st.add_argument("--json", action="store_true")
     p_ups_cfg = ups_sub.add_parser("config", help="Update UPS guard policy in cluster.json")
     p_ups_cfg.add_argument("--enable", action="store_true")
     p_ups_cfg.add_argument("--disable", action="store_true")
-    p_ups_cfg.add_argument("--floor-pct", type=int, default=None, help="Critical battery percent floor to stop DBs (default: 15)")
+    p_ups_cfg.add_argument("--floor-pct", type=int, default=None, help="Stop every app cleanly at this battery level (default: 15)")
     p_ups_cfg.add_argument("--debounce", type=int, default=None, help="Consecutive polls before blackout (default: 2)")
-    p_ups_cfg.add_argument("--min-usb-nodes", type=int, default=None, help="Minimum discharging USB phones (default: 1)")
+    p_ups_cfg.add_argument("--min-usb-nodes", type=int, default=None, help="Minimum phones on battery (default: 1)")
+    p_ups_cfg.add_argument("--grace", type=int, default=None, metavar="SEC", help="Seconds without power before anything is paused (default: 60)")
+    p_ups_cfg.add_argument("--share", type=int, default=None, metavar="PCT", help="Share of phones on battery that counts as a power cut (default: 51)")
+    p_ups_cfg.add_argument("--pause-below", type=int, default=None, metavar="PCT", help="Pause non-critical apps below this battery level (default: 60)")
+    p_ups_cfg.add_argument("--resume-at", type=int, default=None, metavar="PCT", help="Start apps again once a phone is above this level (default: 20)")
+    p_ups_cfg.add_argument("--auto-resume", choices=("on", "off"), default=None, help="Start paused apps by itself when the power is back")
+    p_ups_cfg.add_argument("--phone-shutdown", choices=("on", "off"), default=None, help="Let a phone stop its apps itself when the Master is gone and its battery is low")
+    p_ups_cfg.add_argument("--keep", default=None, metavar="APP,APP", help="Apps kept running as long as possible")
+    p_ups_cfg.add_argument("--ups", default=None, metavar="NAME@HOST", help="Network UPS to ask (NUT), e.g. ups@localhost; \"\" to remove")
+    for ups_act, ups_help in (("plan", "Show what a power cut would pause, without doing it"),
+                              ("resume", "Start the apps a power cut paused now")):
+        p_ups_a = ups_sub.add_parser(ups_act, help=ups_help)
+        p_ups_a.add_argument("--json", action="store_true")
     p_ups_cfg.add_argument("--json", action="store_true")
     p_ups.set_defaults(func=_cmd_ups)
 

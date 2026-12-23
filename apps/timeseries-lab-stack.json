@@ -1,0 +1,33 @@
+{
+  "name": "timeseries-lab-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "questdb",
+    "timescaledb",
+    "influxdb",
+    "stack"
+  ],
+  "hardware_notes": "Load the same readings into each and compare speed and size.",
+  "description": "Compare three databases for measurements",
+  "services": [
+    {
+      "app": "questdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "timescaledb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

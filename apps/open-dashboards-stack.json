@@ -1,0 +1,33 @@
+{
+  "name": "open-dashboards-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "perses",
+    "prometheus",
+    "node-exporter",
+    "stack"
+  ],
+  "hardware_notes": "Perses keeps dashboards as files you can put in Git. List each phone's exporter in Prometheus's SCRAPE_TARGETS setting.",
+  "description": "Dashboards as files instead of Grafana",
+  "services": [
+    {
+      "app": "perses",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "node-exporter",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

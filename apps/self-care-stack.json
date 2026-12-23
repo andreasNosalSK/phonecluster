@@ -1,0 +1,26 @@
+{
+  "name": "self-care-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "beaver-habits",
+    "memos-notes",
+    "stack"
+  ],
+  "hardware_notes": "Tick off habits in Beaver Habits and write short daily notes in Memos.",
+  "description": "Habits and a private journal",
+  "services": [
+    {
+      "app": "beaver-habits",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

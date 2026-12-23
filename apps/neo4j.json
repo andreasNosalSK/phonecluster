@@ -1,0 +1,91 @@
+{
+  "name": "neo4j",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "neo4j",
+    "graph",
+    "cypher",
+    "nosql",
+    "uniza-fri"
+  ],
+  "hardware_notes": "Store and query connected data with Cypher. User neo4j, password: pc apps credentials neo4j. Needs about 1 GB RAM.",
+  "description": "Neo4j: the best-known graph database (9281 web, 9282 Bolt, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 768,
+  "max_ram_mb": 2048,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "neo4j",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 7474,
+      "expose": 9281,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 7687,
+      "expose": 9282,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 7474,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PC_PASSWORD": "{{secret:neo4j}}",
+    "NEO4J_server_memory_heap_max__size": "512m",
+    "NEO4J_server_memory_pagecache_size": "128m",
+    "NEO4J_dbms_usage__report_enabled": "false"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "neo4j:2026.11.0-community",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        },
+        {
+          "subpath": "logs",
+          "container": "/logs"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "export NEO4J_AUTH=\"neo4j/$PC_PASSWORD\"; unset PC_PASSWORD; exec tini -g -- /startup/docker-entrypoint.sh neo4j"
+      ]
+    }
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "name": "glance",
+  "type": "app",
+  "mode": "service",
+  "category": "monitoring",
+  "tags": [
+    "glance",
+    "dashboard",
+    "feeds",
+    "start-page"
+  ],
+  "hardware_notes": "Start page with feeds, weather, markets and site checks. A starter page is written to docker-data/glance/config/glance.yml on the first start; edit it to make it yours.",
+  "description": "Glance: news, weather and feeds on one page (9237/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 128,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "glance",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9237,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "glanceapp/glance:v0.8.8",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/app/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "[ -f /app/config/glance.yml ] || cat > /app/config/glance.yml <<'YML'\npages:\n  - name: Home\n    columns:\n      - size: small\n        widgets:\n          - type: calendar\n          - type: clock\n            hour-format: 24h\n      - size: full\n        widgets:\n          - type: hacker-news\n          - type: bookmarks\n            groups:\n              - title: PhoneCluster\n                links:\n                  - title: Project page\n                    url: https://github.com/andreasNosalSK/phonecluster\nYML\nexec /app/glance --config /app/config/glance.yml"
+      ]
+    }
+  }
+}

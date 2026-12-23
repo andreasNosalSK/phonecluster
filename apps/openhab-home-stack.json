@@ -1,0 +1,26 @@
+{
+  "name": "openhab-home-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "openhab",
+    "stack"
+  ],
+  "hardware_notes": "Install the MQTT add-on in openHAB and use Mosquitto's generated login (pc apps credentials mosquitto).",
+  "description": "openHAB smart home with its own MQTT broker",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "openhab",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

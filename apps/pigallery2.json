@@ -1,0 +1,81 @@
+{
+  "name": "pigallery2",
+  "type": "app",
+  "mode": "service",
+  "category": "media",
+  "tags": [
+    "pigallery2",
+    "photos",
+    "gallery",
+    "media"
+  ],
+  "hardware_notes": "Shows folders of photos and videos without copying or changing them: put them in docker-data/pigallery2/images. Starts with the public login admin / admin, so change it right after deploying.",
+  "description": "PiGallery2 fast photo gallery for folders you already have (9201/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pigallery2",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9201,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PORT": "8080",
+    "NODE_ENV": "production"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "bpatrik/pigallery2:4.0.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/app/data/config"
+        },
+        {
+          "subpath": "db",
+          "container": "/app/data/db"
+        },
+        {
+          "subpath": "images",
+          "container": "/app/data/images"
+        },
+        {
+          "subpath": "tmp",
+          "container": "/app/data/tmp"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

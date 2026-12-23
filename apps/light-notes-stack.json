@@ -1,0 +1,33 @@
+{
+  "name": "light-notes-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "flatnotes",
+    "linkding-bookmarks",
+    "fusion-rss",
+    "stack"
+  ],
+  "hardware_notes": "The three lightest apps of their kind; together they need about 200 MB RAM.",
+  "description": "Notes, bookmarks and news on one old phone",
+  "services": [
+    {
+      "app": "flatnotes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "linkding-bookmarks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "fusion-rss",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

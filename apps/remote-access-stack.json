@@ -1,0 +1,26 @@
+{
+  "name": "remote-access-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "sshwifty",
+    "ddns-updater",
+    "stack"
+  ],
+  "hardware_notes": "DDNS Updater keeps your domain current; Sshwifty gives a terminal in the browser. Use a VPN in front rather than an open port.",
+  "description": "Reach home from outside",
+  "services": [
+    {
+      "app": "sshwifty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

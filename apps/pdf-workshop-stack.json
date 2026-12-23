@@ -1,0 +1,33 @@
+{
+  "name": "pdf-workshop-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "stirling-pdf",
+    "pdfding",
+    "bentopdf",
+    "stack"
+  ],
+  "hardware_notes": "Stirling PDF edits, PdfDing keeps and reads them, BentoPDF works entirely in your browser.",
+  "description": "Everything for PDF files",
+  "services": [
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pdfding",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

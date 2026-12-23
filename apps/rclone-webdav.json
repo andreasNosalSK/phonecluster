@@ -1,0 +1,82 @@
+{
+  "name": "rclone-webdav",
+  "type": "app",
+  "mode": "service",
+  "category": "files",
+  "tags": [
+    "rclone-webdav",
+    "webdav",
+    "network-folder"
+  ],
+  "hardware_notes": "A network folder that Windows, macOS, Linux and phone file managers can open. Files are in docker-data/rclone-webdav/data. Login: pc apps credentials rclone-webdav.",
+  "description": "WebDAV network folder served by rclone (9218/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "rclone-webdav",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9218,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "RCLONE_USER": "phonecluster",
+    "RCLONE_PASS": "{{secret:rclone-webdav}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "rclone/rclone:1.76.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/tmp",
+        "XDG_CONFIG_HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "command": [
+        "serve",
+        "webdav",
+        "/data",
+        "--addr",
+        ":8080",
+        "--vfs-cache-mode",
+        "off"
+      ]
+    }
+  }
+}

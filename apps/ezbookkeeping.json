@@ -1,0 +1,76 @@
+{
+  "name": "ezbookkeeping",
+  "type": "app",
+  "mode": "service",
+  "category": "home",
+  "tags": [
+    "ezbookkeeping",
+    "budget",
+    "expenses",
+    "finance"
+  ],
+  "hardware_notes": "Expense tracker with a mobile layout, charts and bank file import, about 30 MB RAM. Create your account on the first visit.",
+  "description": "ezBookkeeping: household money on your phone (9233/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 48,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "ezbookkeeping",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9233,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "EBK_SECURITY_SECRET_KEY": "{{secret:ezbookkeeping}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "mayswind/ezbookkeeping:2.2.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/ezbookkeeping/data"
+        },
+        {
+          "subpath": "storage",
+          "container": "/ezbookkeeping/storage"
+        },
+        {
+          "subpath": "log",
+          "container": "/ezbookkeeping/log"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

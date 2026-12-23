@@ -1,0 +1,26 @@
+{
+  "name": "irc-corner-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "ergo-irc",
+    "microbin",
+    "stack"
+  ],
+  "hardware_notes": "Ergo is a modern IRC server; MicroBin holds the long texts nobody wants in the channel.",
+  "description": "Old-school chat with a paste page",
+  "services": [
+    {
+      "app": "ergo-irc",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "microbin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

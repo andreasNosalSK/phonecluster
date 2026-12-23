@@ -1,0 +1,77 @@
+{
+  "name": "marimo",
+  "type": "app",
+  "mode": "service",
+  "category": "engineering",
+  "tags": [
+    "marimo",
+    "python",
+    "notebook",
+    "data-science"
+  ],
+  "hardware_notes": "Notebooks saved as plain Python files; changing a cell updates everything that uses it. Login: pc apps credentials marimo. Files are in docker-data/marimo/work.",
+  "description": "marimo: Python notebooks that stay in step (9279/tcp, generated password)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "marimo",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9279,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "MARIMO_PW": "{{secret:marimo}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/marimo-team/marimo:0.26.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "work",
+          "container": "/work"
+        }
+      ],
+      "env": {
+        "HOME": "/work"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "cd /work && exec marimo edit --host 0.0.0.0 -p 8080 --token --token-password \"$MARIMO_PW\""
+      ]
+    }
+  }
+}

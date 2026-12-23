@@ -735,6 +735,7 @@ def ensure_master_cluster_config(
         auth_token=generate_auth_token(),
         nodes=[master_node],
         safety=SafetyConfig(),
+        ups_guard={"enabled": True},
     )
     cfg.network.require_worker_tls = True
     if not is_loopback_or_unspecified_host(clean_master_host):

@@ -1,0 +1,73 @@
+{
+  "name": "papra",
+  "type": "app",
+  "mode": "service",
+  "category": "office",
+  "tags": [
+    "papra",
+    "documents",
+    "archive"
+  ],
+  "hardware_notes": "Stores, tags and searches documents, lighter than Paperless. Create your account on the first visit. Set APP_BASE_URL to the address you open it at, e.g. http://<phone>:9220.",
+  "description": "Papra: a simple archive for documents and receipts (9220/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "papra",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 1221,
+      "expose": 9220,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 1221,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "AUTH_SECRET": "{{secret:papra}}",
+    "APP_BASE_URL": "http://localhost:9220"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/papra-hq/papra:26.8.0-rootless",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/app/app-data"
+        }
+      ],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

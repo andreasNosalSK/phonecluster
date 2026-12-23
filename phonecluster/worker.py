@@ -126,6 +126,7 @@ _MAX_JOBS_PART_BYTES = 512 * 1024
 WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs", "app_restore")
 WEBHOOK_RETRY_SEC = 30
 HEALTH_SAMPLE_INTERVAL_SEC = 3.0
+HEALTH_SAMPLE_BATTERY_INTERVAL_SEC = 10.0  # a phone in a power cut should spend its battery on its apps
 HEALTH_SAMPLE_MAX_AGE_SEC = 20.0
 
 
@@ -198,6 +199,7 @@ class WorkerState:
         self.disk_io_sampler = DiskIoSampler()
         self.iface_sampler = NetIfaceSampler()
         self.exec_cache = ExecutableCache()
+        self.on_battery = False
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
         self.replay_cache = ReplayCache(ttl_sec=150.0, max_entries=4096)
         self._update_replay_cache = ReplayCache(ttl_sec=600.0, max_entries=1024)
@@ -232,7 +234,14 @@ class WorkerState:
         from .ups_guard import UpsGuardConfig, WorkerAutonomousPowerGuard
 
         ups_cfg = UpsGuardConfig.from_dict(self.ups_guard) if isinstance(self.ups_guard, dict) else UpsGuardConfig()
+        self._power_config_file = self.supervisor.state_dir / "power.json"
+        if (self.load_persisted_supervisor or self.supervisor_dir is not None) and self._power_config_file.is_file():
+            try:  # the Master's latest settings win over the ones this worker was started with
+                ups_cfg = UpsGuardConfig.from_dict(json.loads(self._power_config_file.read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError) as exc:
+                LOG.warning("Ignoring unreadable %s: %s", self._power_config_file, exc)
         self.autonomous_power_guard = WorkerAutonomousPowerGuard(ups_cfg)
+        self._power_resume_thread: threading.Thread | None = None
         self._platform_info = detect_platform_info()
         self._code_version = ""
         self._code_sha = ""
@@ -363,6 +372,7 @@ class WorkerState:
                 started_at = time.monotonic()
                 try:
                     health = self._collect_health()
+                    self.on_battery = bool(health.get("has_battery")) and health.get("battery_status") == "DISCHARGING"
                     with self.lock:
                         self._health_sample = started_at, health
                 except Exception:
@@ -371,7 +381,8 @@ class WorkerState:
                 # timed wait per sample (not 0.25 s slices) keeps an idle phone's CPU asleep;
                 # `stop_health_sampler` sets the wakeup event so shutdown is still immediate.
                 if not stop_event.is_set():
-                    self._health_wakeup.wait(HEALTH_SAMPLE_INTERVAL_SEC)
+                    self._health_wakeup.wait(
+                        HEALTH_SAMPLE_BATTERY_INTERVAL_SEC if self.on_battery else HEALTH_SAMPLE_INTERVAL_SEC)
 
         threading.Thread(target=sample_loop, name="worker-health", daemon=True).start()
 
@@ -431,6 +442,43 @@ class WorkerState:
             iface_sampler=self.iface_sampler,
             exec_cache=self.exec_cache,
         )
+
+    def apply_power_config(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Take over the Master's power-cut settings and keep them for the time it cannot be reached."""
+        from .ups_guard import UpsGuardConfig, worker_config_digest
+
+        try:
+            cfg = UpsGuardConfig.from_dict(payload)
+        except (TypeError, ValueError) as exc:
+            return 400, {"error": str(exc)}
+        self.autonomous_power_guard.apply_config(cfg)
+        try:
+            self.supervisor._atomic_write_json(self._power_config_file, cfg.to_dict())
+        except OSError as exc:
+            return 500, {"error": f"Could not save the power settings: {exc}"}
+        return 200, {"ok": True, "config": worker_config_digest(cfg)}
+
+    def resume_after_power_cut(self, health: dict[str, Any], *, has_battery: bool) -> None:
+        """Start the apps a power cut paused when the Master is not there to do it."""
+        held = self.supervisor.power_held()
+        guard = self.autonomous_power_guard
+        if not guard.resume_due(health, held=bool(held), has_battery=has_battery):
+            return
+        if self._power_resume_thread is not None and self._power_resume_thread.is_alive():
+            return
+
+        def run() -> None:
+            for i, name in enumerate(held):
+                if i:
+                    time.sleep(guard.config.resume_stagger_sec)
+                code, body = self.supervisor.service_action(name, {"action": "power_resume"})
+                if code == 200:
+                    LOG.info("Power is back: started '%s' again", name)
+                else:
+                    LOG.warning("Power is back but '%s' did not start: %s", name, body.get("error"))
+
+        self._power_resume_thread = threading.Thread(target=run, name="power-resume", daemon=True)
+        self._power_resume_thread.start()
 
     def get_health(self) -> dict[str, Any]:
         """Return telemetry with current job slots and sample age."""
@@ -1753,6 +1801,7 @@ class BatteryGuardLoop(threading.Thread):
                     f"Thermal gate blocks new jobs at {temp_c}C until the node cools to {safety.resume_temp_c}C.",
                     health,
                 )
+            self.state.resume_after_power_cut(health, has_battery=False)
             return
 
         hazardous = is_battery_health_hazardous(bat_health)
@@ -1816,11 +1865,14 @@ class BatteryGuardLoop(threading.Thread):
                 for svc in self.state.supervisor.list_services():
                     sname = str(svc.get("name") or "")
                     if sname and svc.get("status") not in {"stopped", "removed"}:
-                        code, body = self.state.supervisor.service_action(sname, {"action": "stop"})
+                        code, body = self.state.supervisor.service_action(sname, {"action": "stop", "reason": "power"})
                         stopped.append({"name": sname, "code": int(code), "ok": 200 <= int(code) < 300, "detail": body})
+                if hasattr(os, "sync"):
+                    os.sync()  # the battery is about to run out: get everything onto the disk
                 return stopped
 
             auto_guard.evaluate(health, stop_services_fn=_stop_managed_services)
+        self.state.resume_after_power_cut(health, has_battery=True)
 
     def run(self) -> None:
         while not self.stop_event.is_set():
@@ -2512,6 +2564,14 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         health["managed_services"] = svc_snap["managed_services"]
         # The Master places deploys that need a capability (e.g. allow_from) only on workers listing it.
         health["service_features"] = list(SERVICE_FEATURES)
+        if auto_guard is not None:
+            from .ups_guard import worker_config_digest
+
+            health["power_guard"] = {
+                "config": worker_config_digest(auto_guard.config),
+                "enabled": auto_guard.config.enabled,
+                "held": len(self.server.state.supervisor.power_held()),
+            }
         health["worker_capabilities"] = list(WORKER_CAPABILITIES)
         health["code_version"] = self.server.state._code_version
         health["code_sha"] = self.server.state._code_sha
@@ -2658,6 +2718,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status, body)
         elif path == "/config/thermal":
             status, body = self.server.state.supervisor.apply_thermal_config(payload)
+            self._send_json(status, body)
+        elif path == "/config/power":
+            status, body = self.server.state.apply_power_config(payload)
             self._send_json(status, body)
         elif path == "/workloads/llama-rpc-stop":
             if payload:

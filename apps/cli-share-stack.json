@@ -1,0 +1,26 @@
+{
+  "name": "cli-share-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "transfer-sh",
+    "microbin",
+    "stack"
+  ],
+  "hardware_notes": "transfer.sh takes files with one curl command, MicroBin takes text snippets.",
+  "description": "Share files and snippets from the terminal",
+  "services": [
+    {
+      "app": "transfer-sh",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "microbin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

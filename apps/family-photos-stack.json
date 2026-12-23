@@ -1,0 +1,26 @@
+{
+  "name": "family-photos-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "pigallery2",
+    "syncthing",
+    "stack"
+  ],
+  "hardware_notes": "Syncthing collects photos from your phones; PiGallery2 shows what you put in docker-data/pigallery2/images. Each app has its own folder, so copy across the pictures you want to show.",
+  "description": "Family photos: phones send pictures, everyone looks at them",
+  "services": [
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

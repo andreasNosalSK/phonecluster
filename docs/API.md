@@ -196,7 +196,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `POST /api/settings/test-webhook` | Bearer | Send a test JSON POST to the configured battery/smart-plug webhook URL |
 | `GET /api/thermal` | Bearer | Cluster thermal gate, Li-Po warning status, per-node live temperatures, overrides, and worker-reported limits |
 | `POST /api/thermal` | Bearer | Update cluster or per-node (`node_id`) thermal limits (or `clear_override: true`), save atomically, and live-sync to worker(s) |
-| `GET /api/apps/catalog` | Bearer | List built-in (`apps/`) and user-imported (`apps/custom/`) app & stack profiles |
+| `GET /api/apps/catalog` | Bearer | List built-in (`apps/`) and user-imported (`apps/custom/`) app & stack profiles. Without a filter the list leaves out `adapters`, `env_defaults` and `healthcheck`; `?search=` or `?category=` returns them, and `/api/apps/info` explains one app |
 | `GET /api/apps/info?name=<profile>[&node_id=<id>][&tier=1\|2\|3]` | Bearer | What `pc apps info` shows: ports, tiers, generated login names (never their values), the deploy steps, and where it would be placed right now (`placement`, one entry per app or stack service). `404` for an unknown profile |
 | `GET /api/auth/status` | None | `{"login_required", "forced_by_flag", "enable_command", ...}`: whether dashboard login is on. Never returns a token |
 | `GET /api/apps/deployed` | Bearer | List supervised services across reachable nodes. Use `?node_id=<id>` to query one phone. Invalid or repeated IDs return 400, an unknown node returns 404, and an unavailable or malformed inventory returns 502. An empty list with 200 means the selected phone reported no services. Simultaneous requests for the same phone share one worker call (never cached afterwards). |
@@ -284,6 +284,7 @@ The same operations are available as `pc tls show`, `pc tls pin`, `pc tls status
 ## Zero-Trust Auto-Update & Profile Backup Vault Endpoints
 
 ### Worker API (Pinned TLS + HMAC-SHA256)
+- `POST /config/power` — The Master's power-cut settings for this phone (saved, so they also apply while the Master is off). `GET /health` reports them as `power_guard`, with the apps it holds.
 - `POST /update/apply` — Verify HMAC-signed, replay-guarded (`±300s`) code-only manifest, verify SHA-256 digests in `~/.phonecluster/staging/`, back up overwritten code to `~/.phonecluster/backups/prev-code/`, and atomically swap files without touching protected state (`config/`, `apps/custom/`, `services.json`, `thermal.json`, `docker-data/`, TLS keys).
 - `POST /update/reload` — Reconcile `services.json` and `thermal.json` from disk non-destructively (keeps independent Tier 3 Docker containers and healthy supervised processes running).
 - `POST /backup/probe` — Validate a worker backup path (confinement, no symlinks, Tier 3 `$HOME` guard) and report writability & free disk MB.
@@ -332,6 +333,7 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 - `GET /api/cron`, `GET /api/standby`, `GET /api/ingress/hostnames`, `GET /api/ingress/dns-rewrites`.
 
 ### Dashboard Mutating Endpoints *(All enforce CSRF + Bearer + HTTP 403 unless `--require-auth`)*
-- `POST /api/ups/config`, `POST /api/charge-loop/config`, `POST /api/charge-loop/toggle`, `POST /api/wan-failover/config`
+- `POST /api/ups/resume` — Start the apps that a power cut paused, without waiting for the batteries.
+- `POST /api/ups/config` (only the settings you send change), `POST /api/charge-loop/config`, `POST /api/charge-loop/toggle`, `POST /api/wan-failover/config`
 - `POST /api/cron/trigger` & `POST /api/cron/pause` *(Whitelisted built-in maintenance jobs ONLY; arbitrary shell cron jobs are strictly CLI-only)*
 - `POST /api/ingress/hostname/register` & `POST /api/ingress/hostname/remove` *(Shared SNI-strict HTTPS listener defaults to unprivileged reserved port `9443`, never `443` or `8443`; per-host isolated `__Host-pc_app_auth` forward-auth cookies with WebSocket/streaming passthrough)*

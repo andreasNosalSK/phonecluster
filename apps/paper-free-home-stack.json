@@ -1,0 +1,33 @@
+{
+  "name": "paper-free-home-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "papra",
+    "docuseal",
+    "stirling-pdf",
+    "stack"
+  ],
+  "hardware_notes": "Papra stores documents, DocuSeal collects signatures and Stirling PDF merges, splits and converts them.",
+  "description": "Papers at home: file, sign and edit documents",
+  "services": [
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

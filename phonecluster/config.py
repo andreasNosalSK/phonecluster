@@ -1725,6 +1725,7 @@ def create_default_config(
         auth_token=generate_auth_token(),
         nodes=nodes,
         safety=SafetyConfig(),
+        ups_guard={"enabled": True},
     )
 
 

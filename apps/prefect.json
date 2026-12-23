@@ -1,0 +1,83 @@
+{
+  "name": "prefect",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "prefect",
+    "python",
+    "workflows",
+    "automation"
+  ],
+  "hardware_notes": "Runs data and automation jobs written in Python and shows what failed. Set PREFECT_API_URL=http://<phone>:9268/api in your scripts. No login of its own.",
+  "description": "Prefect: schedule and watch Python jobs (9268/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "prefect",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4200,
+      "expose": 9268,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4200,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PREFECT_HOME": "/data",
+    "PREFECT_SERVER_ANALYTICS_ENABLED": "false",
+    "PREFECT_UI_API_URL": "/api",
+    "PREFECT_UI_STATIC_DIRECTORY": "/tmp/ui"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "prefecthq/prefect:3.9.9-python3.12",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "command": [
+        "prefect",
+        "server",
+        "start",
+        "--host",
+        "0.0.0.0"
+      ]
+    }
+  }
+}

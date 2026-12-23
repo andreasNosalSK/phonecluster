@@ -1,0 +1,33 @@
+{
+  "name": "speed-history-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "speedtest-tracker",
+    "myspeed",
+    "librespeed",
+    "stack"
+  ],
+  "hardware_notes": "Two apps test the line on a schedule, LibreSpeed tests your Wi-Fi inside the house.",
+  "description": "Know when your internet is slow",
+  "services": [
+    {
+      "app": "speedtest-tracker",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "myspeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "librespeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

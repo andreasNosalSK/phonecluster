@@ -1,0 +1,26 @@
+{
+  "name": "digital-frame-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "magicmirror",
+    "pigallery2",
+    "stack"
+  ],
+  "hardware_notes": "MagicMirror shows calendar and weather, PiGallery2 the family pictures. Open them full screen on a spare phone.",
+  "description": "An old phone as mirror and picture frame",
+  "services": [
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

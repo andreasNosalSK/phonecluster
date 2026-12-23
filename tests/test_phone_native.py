@@ -256,6 +256,8 @@ class TestUpsGuard(unittest.TestCase):
                 min_usb_nodes_for_blackout=1,
                 shed_floor_pct=15,
                 auto_resume_on_recovery=False,
+                grace_sec=0,
+                shed_start_pct=100,
             )
             ups = ClusterUpsGuard(
                 ctrl,

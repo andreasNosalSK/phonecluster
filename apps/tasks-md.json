@@ -1,0 +1,79 @@
+{
+  "name": "tasks-md",
+  "type": "app",
+  "mode": "service",
+  "category": "home",
+  "tags": [
+    "tasks-md",
+    "tasks",
+    "kanban",
+    "markdown"
+  ],
+  "hardware_notes": "Kanban board where every card is a Markdown file in docker-data/tasks-md/tasks, so Syncthing or Obsidian can use them too. No login of its own.",
+  "description": "Tasks.md: a task board made of Markdown files (9226/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 48,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "tasks-md",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9226,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PUID": "0",
+    "PGID": "0"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "baldissaramatheus/tasks.md:3.3.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "tasks",
+          "container": "/tasks"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

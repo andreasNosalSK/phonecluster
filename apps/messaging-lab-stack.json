@@ -1,0 +1,33 @@
+{
+  "name": "messaging-lab-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "rabbitmq",
+    "activemq-artemis",
+    "nats",
+    "stack"
+  ],
+  "hardware_notes": "RabbitMQ, Artemis and NATS solve the same problem in different ways; good for a distributed-systems course.",
+  "description": "Compare three message brokers",
+  "services": [
+    {
+      "app": "rabbitmq",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "activemq-artemis",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nats",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

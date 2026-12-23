@@ -641,6 +641,44 @@ in the dashboard under **Apps → Backups & failover**. A waiting app there has 
 shows the same data-loss warning and asks you to type the app name. It only works with dashboard login on
 (`pc dashboard-login on`), because restoring moves an app between phones.
 
+### 2c. Power Cuts (`pc ups`)
+
+New clusters have this on. For a cluster made earlier, run `pc ups config --enable` once.
+
+**How a power cut is recognised.** One unplugged phone is not a power cut. The Master acts when more than half of the
+phones that were charging run on battery (`--share`), for at least a minute (`--grace`). If the Master hangs on a UPS
+that speaks NUT, name it with `--ups ups@localhost` and its word counts too; on a laptop, the charger does.
+
+**What happens then**, on each phone by its own battery level:
+
+| Battery | Running |
+|---|---|
+| Right after the grace period | Heavy apps pause (transcoding, AI models, slicers) |
+| Below 60% (`--pause-below`) | The other apps pause too, except those in `--keep` |
+| 15% (`--floor-pct`) | Everything stops cleanly, databases last |
+
+Failover, scheduled backups and app updates wait during the cut and for ten minutes afterwards, so nothing is moved
+away from a phone that is about to come back.
+
+**When the power is back**, a phone's apps start again once it charges and is above 20% (`--resume-at`): databases and
+the MQTT broker first, the rest a few seconds apart. Apps you had stopped yourself stay stopped.
+
+**If the Master is gone too**, each phone keeps the settings and does the same on its own: it stops its apps at the
+floor and starts them again after it has charged for two minutes. A phone that was switched off hard starts its apps
+in the right order at boot, and falls back to a second copy of its app list if the first one was damaged.
+
+```bash
+pc ups status            # state, battery and time left per phone, paused apps
+pc ups plan              # the order in which apps would be paused
+pc ups resume            # start paused apps now, without waiting
+pc ups config --auto-resume off          # keep them paused until you say so
+pc ups config --keep vaultwarden,adguard-home
+```
+
+What it cannot do: a phone whose battery reached 0% may stay in Android's charging screen when the power returns (see
+the [Android guide](ANDROID_BEGINNER_GUIDE.md)), and a phone without a battery stops the moment the power does. Put
+the Master, the router and the USB hub on a small UPS if apps must stay reachable during a cut.
+
 ### 3. Declarative Cluster-as-Code (`pc stack`)
 Export a 100% secret-free `cluster-stack.json` suitable for Git, preview drift, and rebuild a cluster idempotently:
 

@@ -1,0 +1,26 @@
+{
+  "name": "obsidian-anywhere-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "obsidian-livesync",
+    "obsidian",
+    "stack"
+  ],
+  "hardware_notes": "LiveSync keeps vaults in step through your own CouchDB; Obsidian in the browser covers devices without the app.",
+  "description": "Obsidian on all devices with your own sync",
+  "services": [
+    {
+      "app": "obsidian-livesync",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "obsidian",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

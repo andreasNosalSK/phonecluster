@@ -1,0 +1,89 @@
+{
+  "name": "sillytavern",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "sillytavern",
+    "chat",
+    "llm",
+    "stories"
+  ],
+  "hardware_notes": "Role-play and story chat page for Ollama, KoboldCpp or online services. Login: pc apps credentials sillytavern.",
+  "description": "SillyTavern: characters and stories with AI models (9305/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "sillytavern",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8000,
+      "expose": 9305,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SILLYTAVERN_LISTEN": "true",
+    "SILLYTAVERN_WHITELISTMODE": "false",
+    "SILLYTAVERN_BASICAUTHMODE": "true",
+    "SILLYTAVERN_BASICAUTHUSER_USERNAME": "phonecluster",
+    "SILLYTAVERN_BASICAUTHUSER_PASSWORD": "{{secret:sillytavern}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/sillytavern/sillytavern:1.20.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/home/node/app/config"
+        },
+        {
+          "subpath": "data",
+          "container": "/home/node/app/data"
+        },
+        {
+          "subpath": "plugins",
+          "container": "/home/node/app/plugins"
+        },
+        {
+          "subpath": "extensions",
+          "container": "/home/node/app/public/scripts/extensions/third-party"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

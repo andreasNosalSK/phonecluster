@@ -1,0 +1,33 @@
+{
+  "name": "network-devices-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "snmp-exporter",
+    "prometheus",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "The SNMP exporter reads the devices and Grafana draws the numbers. Add a job for your devices to docker-data/prometheus/config/prometheus.yml.",
+  "description": "Graphs for routers, switches and printers",
+  "services": [
+    {
+      "app": "snmp-exporter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

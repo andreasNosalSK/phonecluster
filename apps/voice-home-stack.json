@@ -1,0 +1,33 @@
+{
+  "name": "voice-home-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "wyoming-piper",
+    "wyoming-whisper",
+    "stack"
+  ],
+  "hardware_notes": "Whisper understands, Piper answers and Home Assistant does the work. Add both through its Wyoming integration.",
+  "description": "Talk to your home without the cloud",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-piper",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-whisper",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

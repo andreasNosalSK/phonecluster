@@ -1,0 +1,73 @@
+{
+  "name": "rstudio",
+  "type": "app",
+  "mode": "service",
+  "category": "engineering",
+  "tags": [
+    "rstudio",
+    "r",
+    "statistics",
+    "data-science",
+    "uniza-fri"
+  ],
+  "hardware_notes": "R with the RStudio editor, for statistics classes and data work. Sign in as rstudio with the generated password (pc apps credentials rstudio).",
+  "description": "RStudio: statistics with R in the browser (9278/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 2048,
+  "max_cpus": 3.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "rstudio",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8787,
+      "expose": 9278,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8787,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PASSWORD": "{{secret:rstudio}}",
+    "RUNROOTLESS": "false"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "rocker/rstudio:4.6.2",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "home",
+          "container": "/home/rstudio"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "MKNOD",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "file-drop-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "pairdrop",
+    "psitransfer",
+    "stack"
+  ],
+  "hardware_notes": "PairDrop moves files between devices in the same room; PsiTransfer makes links that expire.",
+  "description": "Send files between devices and to friends",
+  "services": [
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

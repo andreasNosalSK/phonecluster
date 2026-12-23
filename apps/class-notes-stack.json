@@ -1,0 +1,33 @@
+{
+  "name": "class-notes-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "hedgedoc",
+    "excalidraw",
+    "plantuml",
+    "stack"
+  ],
+  "hardware_notes": "HedgeDoc for shared Markdown notes, Excalidraw for sketches and PlantUML for UML homework.",
+  "description": "Lecture notes with drawings and diagrams",
+  "services": [
+    {
+      "app": "hedgedoc",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "plantuml",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "secure-share-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "enclosed",
+    "privatebin",
+    "gokapi",
+    "stack"
+  ],
+  "hardware_notes": "Enclosed and PrivateBin encrypt notes in the browser; Gokapi shares larger files with a download limit.",
+  "description": "Share secrets and files that delete themselves",
+  "services": [
+    {
+      "app": "enclosed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "privatebin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gokapi",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "name": "perses",
+  "type": "app",
+  "mode": "service",
+  "category": "monitoring",
+  "tags": [
+    "perses",
+    "dashboards",
+    "prometheus"
+  ],
+  "hardware_notes": "Light, open dashboard tool for Prometheus and Loki data. Dashboards are files in docker-data/perses/data. No login of its own.",
+  "description": "Perses: dashboards for Prometheus (9251/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 48,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "perses",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9251,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PERSES_PLUGIN_PATH": "/perses/plugins"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "persesdev/perses:v0.55.2",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/perses"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

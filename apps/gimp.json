@@ -1,0 +1,91 @@
+{
+  "name": "gimp",
+  "type": "app",
+  "mode": "service",
+  "category": "media",
+  "tags": [
+    "gimp",
+    "photo",
+    "editor",
+    "creative",
+    "media"
+  ],
+  "hardware_notes": "Browser GIMP behind a generated login (pc apps credentials gimp). Runs on ARM64 phones too, but needs one with 4 GB RAM or more. Files are in docker-data/gimp/config.",
+  "description": "GIMP photo editor in the browser (9206/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 768,
+  "max_ram_mb": 3072,
+  "max_cpus": 4.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "gimp",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 9206,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 3001,
+      "expose": 9207,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PUID": "0",
+    "PGID": "0",
+    "TITLE": "GIMP",
+    "CUSTOM_USER": "phonecluster",
+    "PASSWORD": "{{secret:gimp}}",
+    "SELKIES_ENABLE_BASIC_AUTH": "true",
+    "NO_GAMEPAD": "true"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lscr.io/linuxserver/gimp:2.10.38-r3-ls84",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 1024,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

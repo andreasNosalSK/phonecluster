@@ -1,0 +1,73 @@
+{
+  "name": "flame",
+  "type": "app",
+  "mode": "service",
+  "category": "monitoring",
+  "tags": [
+    "flame",
+    "dashboard",
+    "bookmarks",
+    "start-page"
+  ],
+  "hardware_notes": "Start page with apps, bookmarks and search, edited in the browser. Login: pc apps credentials flame.",
+  "description": "Flame: start page for apps and bookmarks (9238/tcp, generated password)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "flame",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5005,
+      "expose": 9238,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5005,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "PASSWORD": "{{secret:flame}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "pawelmalak/flame:multiarch2.4.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/app/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ]
+    }
+  }
+}

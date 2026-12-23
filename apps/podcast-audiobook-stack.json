@@ -1,0 +1,26 @@
+{
+  "name": "podcast-audiobook-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "audiobookshelf",
+    "pinchflat",
+    "stack"
+  ],
+  "hardware_notes": "Audiobookshelf plays books and podcasts and remembers your place; Pinchflat keeps channels you follow for offline viewing.",
+  "description": "Audiobooks, podcasts and saved videos",
+  "services": [
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pinchflat",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

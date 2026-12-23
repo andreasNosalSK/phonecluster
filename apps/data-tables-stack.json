@@ -1,0 +1,26 @@
+{
+  "name": "data-tables-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "nocodb",
+    "grist",
+    "stack"
+  ],
+  "hardware_notes": "Two Airtable-style apps to compare: NocoDB for forms and boards, Grist for formulas in Python.",
+  "description": "Spreadsheets that behave like databases",
+  "services": [
+    {
+      "app": "nocodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

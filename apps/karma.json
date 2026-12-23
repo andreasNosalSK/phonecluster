@@ -1,0 +1,63 @@
+{
+  "name": "karma",
+  "type": "app",
+  "mode": "service",
+  "category": "monitoring",
+  "tags": [
+    "karma",
+    "alerts",
+    "prometheus",
+    "alertmanager"
+  ],
+  "hardware_notes": "Groups and silences alerts from the alertmanager app, which it finds at alertmanager.cluster:9093 (pc services --hosts sets up .cluster names).",
+  "description": "Karma: a clear board for Alertmanager alerts (9242/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 128,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "karma",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9242,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ALERTMANAGER_URI": "http://alertmanager.cluster:9093"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/prymitive/karma:v0.134",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

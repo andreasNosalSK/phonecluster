@@ -1,0 +1,80 @@
+{
+  "name": "fake-gcs",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "fake-gcs",
+    "gcs",
+    "google",
+    "mock",
+    "storage",
+    "testing"
+  ],
+  "hardware_notes": "Imitates Google Cloud Storage over plain HTTP; no login, so keep nothing private in it. Files are in docker-data/fake-gcs/data.",
+  "description": "Fake Google Cloud Storage for tests (9274/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 24,
+  "max_ram_mb": 192,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "fake-gcs",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4443,
+      "expose": 9274,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4443,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "fsouza/fake-gcs-server:1.56.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/storage"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "command": [
+        "-scheme",
+        "http",
+        "-host",
+        "0.0.0.0",
+        "-port",
+        "4443",
+        "-backend",
+        "filesystem",
+        "-filesystem-root",
+        "/storage"
+      ]
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "login-server-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "keycloak",
+    "lldap",
+    "stack"
+  ],
+  "hardware_notes": "Connect LLDAP to Keycloak as a user directory, then try OpenID and SAML sign-in.",
+  "description": "Accounts and single sign-on for learning",
+  "services": [
+    {
+      "app": "keycloak",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lldap",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

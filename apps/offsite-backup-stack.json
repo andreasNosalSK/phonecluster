@@ -1,0 +1,26 @@
+{
+  "name": "offsite-backup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "duplicati",
+    "versitygw",
+    "stack"
+  ],
+  "hardware_notes": "Point Duplicati at the Versity gateway as S3 storage. Keep the two on different phones, ideally in different rooms.",
+  "description": "Backups to storage on another phone",
+  "services": [
+    {
+      "app": "duplicati",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "versitygw",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

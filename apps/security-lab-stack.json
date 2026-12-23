@@ -1,0 +1,33 @@
+{
+  "name": "security-lab-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "cowrie-honeypot",
+    "victorialogs",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Cowrie logs every break-in attempt. Keep it apart from phones that hold real data and never forward your real SSH port to it.",
+  "description": "Watch attackers in a safe trap",
+  "services": [
+    {
+      "app": "cowrie-honeypot",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "victorialogs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

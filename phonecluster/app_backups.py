@@ -927,6 +927,9 @@ class AppBackupManager:
         if now < self._next_eval:
             return []
         self._next_eval = now + self.eval_interval_sec
+        guard = getattr(self.controller, "ups_guard", None)
+        if guard is not None and guard.hold_reason():
+            return []  # saves battery; whatever is due runs once the power is back
         online = {s.node.id for s in (snapshots or []) if getattr(s, "online", False)} if snapshots is not None else None
         index = self.store().load()
         if index.get("state_error"):

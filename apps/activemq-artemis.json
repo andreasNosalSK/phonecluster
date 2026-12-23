@@ -1,0 +1,94 @@
+{
+  "name": "activemq-artemis",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "activemq-artemis",
+    "messaging",
+    "broker",
+    "jms",
+    "amqp",
+    "mqtt"
+  ],
+  "hardware_notes": "Messages for Java and other apps: 9292 (Artemis, AMQP and STOMP) and 9293 (MQTT). Login: pc apps credentials activemq-artemis.",
+  "description": "ActiveMQ Artemis: message broker for JMS, AMQP and MQTT (9291 web, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "activemq-artemis",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8161,
+      "expose": 9291,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 61616,
+      "expose": 9292,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 1883,
+      "expose": 9293,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8161,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ARTEMIS_USER": "phonecluster",
+    "ARTEMIS_PASSWORD": "{{secret:activemq-artemis}}",
+    "ANONYMOUS_LOGIN": "false",
+    "EXTRA_ARGS": "--http-host 0.0.0.0 --relax-jolokia --nio"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "apache/activemq-artemis:2.44.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/artemis-instance"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

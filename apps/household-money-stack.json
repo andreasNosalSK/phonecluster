@@ -1,0 +1,33 @@
+{
+  "name": "household-money-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "actual-budget",
+    "ezbookkeeping",
+    "wallos",
+    "stack"
+  ],
+  "hardware_notes": "Actual plans the month, ezBookkeeping records spending on the go and Wallos lists subscriptions.",
+  "description": "Budgets, spending and subscriptions",
+  "services": [
+    {
+      "app": "actual-budget",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wallos",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

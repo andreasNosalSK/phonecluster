@@ -1,0 +1,26 @@
+{
+  "name": "circuit-design-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "kicad",
+    "spice-circuit-lab",
+    "stack"
+  ],
+  "hardware_notes": "Draw the board in KiCad and check the circuit with SPICE. KiCad wants a PC worker or a strong phone.",
+  "description": "Design a circuit and simulate it",
+  "services": [
+    {
+      "app": "kicad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spice-circuit-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

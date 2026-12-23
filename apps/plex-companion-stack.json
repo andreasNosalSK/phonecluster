@@ -1,0 +1,33 @@
+{
+  "name": "plex-companion-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "tautulli",
+    "jellyseerr",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Tautulli shows what is playing, Jellyseerr takes requests and ntfy tells your phone about both.",
+  "description": "Extras for a Plex server you already run",
+  "services": [
+    {
+      "app": "tautulli",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyseerr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

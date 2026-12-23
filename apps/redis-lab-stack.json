@@ -1,0 +1,26 @@
+{
+  "name": "redis-lab-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "redis-cache",
+    "redisinsight",
+    "stack"
+  ],
+  "hardware_notes": "Add redis-cache.cluster as a connection in Redis Insight, with the password from pc apps credentials redis-cache.",
+  "description": "Redis with a page to look inside",
+  "services": [
+    {
+      "app": "redis-cache",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "redisinsight",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

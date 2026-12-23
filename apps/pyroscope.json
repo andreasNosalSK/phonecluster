@@ -1,0 +1,73 @@
+{
+  "name": "pyroscope",
+  "type": "app",
+  "mode": "service",
+  "category": "monitoring",
+  "tags": [
+    "pyroscope",
+    "profiling",
+    "performance",
+    "flamegraph"
+  ],
+  "hardware_notes": "Continuous profiling with flame graphs for Go, Python, Java and more. No login: limit it with --allow-from.",
+  "description": "Pyroscope: find the slow code in running programs (9250/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 768,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "pyroscope",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4040,
+      "expose": 9250,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4040,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "grafana/pyroscope:2.5.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/data-compactor:rw,nosuid,nodev,mode=1777",
+        "/data-metastore:rw,nosuid,nodev,mode=1777"
+      ],
+      "command": [
+        "-config.file=/etc/pyroscope/config.yaml"
+      ]
+    }
+  }
+}

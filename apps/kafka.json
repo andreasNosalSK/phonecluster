@@ -1,0 +1,91 @@
+{
+  "name": "kafka",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "kafka",
+    "streaming",
+    "events",
+    "messaging",
+    "uniza-fri"
+  ],
+  "hardware_notes": "Message log for learning and small projects. Clients must reach it as kafka.cluster (pc services --hosts); to use an address instead, change KAFKA_ADVERTISED_LISTENERS. No login: limit it with --allow-from.",
+  "description": "Apache Kafka: event streams on one phone (9289/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1280,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "kafka",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9092,
+      "expose": 9289,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9092,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "KAFKA_NODE_ID": "1",
+    "KAFKA_PROCESS_ROLES": "broker,controller",
+    "KAFKA_LISTENERS": "PLAINTEXT://:9092,LOCAL://127.0.0.1:19092,CONTROLLER://127.0.0.1:9093",
+    "KAFKA_ADVERTISED_LISTENERS": "PLAINTEXT://kafka.cluster:9289,LOCAL://127.0.0.1:19092",
+    "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": "PLAINTEXT:PLAINTEXT,LOCAL:PLAINTEXT,CONTROLLER:PLAINTEXT",
+    "KAFKA_CONTROLLER_LISTENER_NAMES": "CONTROLLER",
+    "KAFKA_INTER_BROKER_LISTENER_NAME": "LOCAL",
+    "KAFKA_CONTROLLER_QUORUM_VOTERS": "1@127.0.0.1:9093",
+    "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
+    "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
+    "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR": "1",
+    "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": "0",
+    "KAFKA_LOG_DIRS": "/var/lib/kafka/data",
+    "KAFKA_HEAP_OPTS": "-Xmx512m -Xms256m",
+    "LOG_DIR": "/tmp/logs"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "apache/kafka:4.4.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/kafka/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev",
+        "/opt/kafka/config:rw,nosuid,nodev,mode=0777"
+      ],
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "# The start script writes its settings here and cannot replace files another user owns\nrm -f /opt/kafka/config/*\nexec /__cacert_entrypoint.sh /etc/kafka/docker/run"
+      ]
+    }
+  }
+}

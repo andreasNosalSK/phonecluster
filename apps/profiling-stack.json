@@ -1,0 +1,26 @@
+{
+  "name": "profiling-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "pyroscope",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Pyroscope collects profiles from your programs; add it to Grafana as a data source.",
+  "description": "Find slow code with flame graphs",
+  "services": [
+    {
+      "app": "pyroscope",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

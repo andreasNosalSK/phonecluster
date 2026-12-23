@@ -1,0 +1,26 @@
+{
+  "name": "blog-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "ghost-blog",
+    "goatcounter",
+    "stack"
+  ],
+  "hardware_notes": "Create the Ghost owner at /ghost first, then paste GoatCounter's script into Ghost's code injection settings.",
+  "description": "A blog with private visitor counts",
+  "services": [
+    {
+      "app": "ghost-blog",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "goatcounter",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

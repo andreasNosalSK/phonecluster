@@ -1,0 +1,26 @@
+{
+  "name": "all-in-one-logs-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "openobserve",
+    "otel-collector",
+    "stack"
+  ],
+  "hardware_notes": "Set the collector's exporter to OpenObserve in its OTEL_CONFIG_YAML setting, using the generated login.",
+  "description": "Logs, metrics and traces with one search page",
+  "services": [
+    {
+      "app": "openobserve",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "otel-collector",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

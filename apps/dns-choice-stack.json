@@ -1,0 +1,26 @@
+{
+  "name": "dns-choice-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "adguard-home",
+    "technitium-dns",
+    "stack"
+  ],
+  "hardware_notes": "AdGuard Home is simpler, Technitium can also run your own zones. Point one test device at each before choosing.",
+  "description": "Two ad-blocking DNS servers",
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "technitium-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

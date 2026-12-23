@@ -1,0 +1,33 @@
+{
+  "name": "markdown-files-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "silverbullet",
+    "tasks-md",
+    "syncthing",
+    "stack"
+  ],
+  "hardware_notes": "Everything is an ordinary text file that Syncthing can copy to your computer.",
+  "description": "Notes and tasks as plain Markdown files",
+  "services": [
+    {
+      "app": "silverbullet",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tasks-md",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

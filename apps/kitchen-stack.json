@@ -1,0 +1,33 @@
+{
+  "name": "kitchen-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "grocy",
+    "mealie",
+    "kitchenowl",
+    "stack"
+  ],
+  "hardware_notes": "Grocy knows what you have, Mealie what to cook and KitchenOwl what to buy. Change Mealie's and Grocy's public default logins first.",
+  "description": "Kitchen: stock, recipes and shopping",
+  "services": [
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "name": "gift-planner-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "wishlist",
+    "radicale",
+    "stack"
+  ],
+  "hardware_notes": "Wishlist keeps gift ideas secret from the person who gets them; Radicale shares the birthday calendar.",
+  "description": "Gifts and birthdays",
+  "services": [
+    {
+      "app": "wishlist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

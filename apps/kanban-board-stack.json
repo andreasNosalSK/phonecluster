@@ -1,0 +1,26 @@
+{
+  "name": "kanban-board-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "kanboard",
+    "tasks-md",
+    "stack"
+  ],
+  "hardware_notes": "Kanboard for teams with rules and limits, Tasks.md for one person who likes plain files.",
+  "description": "Two simple kanban boards",
+  "services": [
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tasks-md",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

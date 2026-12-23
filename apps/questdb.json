@@ -1,0 +1,83 @@
+{
+  "name": "questdb",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "questdb",
+    "timeseries",
+    "sql",
+    "metrics"
+  ],
+  "hardware_notes": "Time-series SQL with a web console; takes InfluxDB-style lines over HTTP. User phonecluster, passwords: pc apps credentials questdb.",
+  "description": "QuestDB: a fast database for measurements over time (9283 web, 9284 PostgreSQL)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "questdb",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9000,
+      "expose": 9283,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 8812,
+      "expose": 9284,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "QDB_HTTP_USER": "phonecluster",
+    "QDB_HTTP_PASSWORD": "{{secret:questdb}}",
+    "QDB_PG_USER": "phonecluster",
+    "QDB_PG_PASSWORD": "{{secret:questdb}}",
+    "QDB_TELEMETRY_ENABLED": "false",
+    "QDB_SHARED_WORKER_COUNT": "2"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "questdb/questdb:10.4.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/questdb"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

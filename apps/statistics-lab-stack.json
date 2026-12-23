@@ -1,0 +1,33 @@
+{
+  "name": "statistics-lab-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "rstudio",
+    "marimo",
+    "postgres-db",
+    "stack"
+  ],
+  "hardware_notes": "RStudio for R, marimo for Python and PostgreSQL for the shared data.",
+  "description": "Statistics with R and Python",
+  "services": [
+    {
+      "app": "rstudio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

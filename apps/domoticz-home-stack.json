@@ -1,0 +1,33 @@
+{
+  "name": "domoticz-home-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "domoticz",
+    "zigbee2mqtt",
+    "stack"
+  ],
+  "hardware_notes": "Domoticz needs only about 60 MB RAM. Zigbee2MQTT needs a Zigbee USB stick or a network adapter.",
+  "description": "Light smart home for one old phone",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "domoticz",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zigbee2mqtt",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

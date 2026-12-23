@@ -1,0 +1,26 @@
+{
+  "name": "ebook-shelf-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "calibre-web",
+    "calibre",
+    "stack"
+  ],
+  "hardware_notes": "Calibre edits the library, Calibre-Web lends it to e-readers and phones. Each app has its own folder: copy the finished library to docker-data/calibre-web/books.",
+  "description": "E-book library: manage with Calibre, read in the browser",
+  "services": [
+    {
+      "app": "calibre-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "calibre",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

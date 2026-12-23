@@ -1,0 +1,33 @@
+{
+  "name": "new-parents-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "babybuddy",
+    "ntfy-alerts",
+    "jellyfin",
+    "stack"
+  ],
+  "hardware_notes": "Baby Buddy records feeds and sleep, ntfy sends reminders and Jellyfin helps on long nights.",
+  "description": "For families with a baby",
+  "services": [
+    {
+      "app": "babybuddy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

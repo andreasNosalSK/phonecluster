@@ -1,0 +1,26 @@
+{
+  "name": "web-stats-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "goatcounter",
+    "liwan",
+    "stack"
+  ],
+  "hardware_notes": "Two private replacements for Google Analytics. GoatCounter is simpler, Liwan has the newer look.",
+  "description": "Visitor statistics without tracking people",
+  "services": [
+    {
+      "app": "goatcounter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "liwan",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

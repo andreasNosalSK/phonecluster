@@ -1,0 +1,33 @@
+{
+  "name": "phone-metrics-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "node-exporter",
+    "prometheus",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Run node-exporter on each phone you want to see and list them in Prometheus's SCRAPE_TARGETS setting, e.g. 192.168.1.20:9240,192.168.1.21:9240. Then add Prometheus as a data source in Grafana.",
+  "description": "Graphs of your phones' load, memory and heat",
+  "services": [
+    {
+      "app": "node-exporter",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

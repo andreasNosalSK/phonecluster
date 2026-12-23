@@ -1,0 +1,26 @@
+{
+  "name": "postgres-tools-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "postgres-db",
+    "pgweb",
+    "stack"
+  ],
+  "hardware_notes": "pgweb needs about 20 MB RAM. Sign in with its own login, then connect with PostgreSQL's (pc apps credentials).",
+  "description": "PostgreSQL with a very light browser page",
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pgweb",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "name": "rsshub",
+  "type": "app",
+  "mode": "service",
+  "category": "notes",
+  "tags": [
+    "rsshub",
+    "rss",
+    "feeds"
+  ],
+  "hardware_notes": "Feeds for thousands of sites, for FreshRSS or any reader. Add ?key=... to each address; the key is generated: pc apps credentials rsshub.",
+  "description": "RSSHub makes feeds for sites that have none (9214/tcp, generated key)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "rsshub",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 1200,
+      "expose": 9214,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 1200,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ACCESS_KEY": "{{secret:rsshub}}",
+    "NODE_ENV": "production"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "diygod/rsshub:2026-12-23",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "bookmark-keeper-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "shiori",
+    "karakeep",
+    "stack"
+  ],
+  "hardware_notes": "Shiori is small and simple; Karakeep also tags with AI and wants more memory.",
+  "description": "Bookmarks that survive when pages disappear",
+  "services": [
+    {
+      "app": "shiori",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "karakeep",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

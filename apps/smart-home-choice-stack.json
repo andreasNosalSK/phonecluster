@@ -1,0 +1,33 @@
+{
+  "name": "smart-home-choice-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "openhab",
+    "domoticz",
+    "stack"
+  ],
+  "hardware_notes": "Try all three before you move your devices. Put Home Assistant and openHAB on different phones.",
+  "description": "Compare three smart-home systems",
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "openhab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "domoticz",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

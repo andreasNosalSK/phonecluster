@@ -1,0 +1,26 @@
+{
+  "name": "home-inventory-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "homebox",
+    "grocy",
+    "stack"
+  ],
+  "hardware_notes": "Homebox for tools, devices and warranties; Grocy for things that run out.",
+  "description": "What you own and what is in the pantry",
+  "services": [
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

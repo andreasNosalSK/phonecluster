@@ -48,7 +48,7 @@ LOG = logging.getLogger("phonecluster.supervisor")
 
 # Capabilities this worker's supervisor advertises in GET /health (`service_features`). The Master
 # only places a deploy that needs one on workers that list it.
-SERVICE_FEATURES: tuple[str, ...] = ("port_allow_from",)
+SERVICE_FEATURES: tuple[str, ...] = ("port_allow_from", "power_hold")
 # Guarded ports (allow_from) cut idle TCP connections only after an hour, so they behave like a
 # plain published port for long-lived clients; UDP sessions without traffic expire sooner.
 GUARD_TCP_IDLE_SEC = 3600.0
@@ -942,6 +942,8 @@ class ManagedService:
     # Master addresses admitted on guarded ports that a Master ingress route relays (see allow_from).
     ingress_relay_from: list[str] = field(default_factory=list)
     secret_refs: list[str] = field(default_factory=list)
+    # Stopped by the blackout guard, not by a person: started again once the power is back.
+    power_hold: bool = False
     _runtime_secret_env: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def to_persisted_dict(self) -> dict[str, Any]:
@@ -961,6 +963,7 @@ class ManagedService:
             "bootstrap_pending": self.bootstrap_pending,
             "ingress_relay_from": self.ingress_relay_from,
             "secret_refs": list(self.secret_refs),
+            "power_hold": self.power_hold,
         }
 
     def to_status_dict(self) -> dict[str, Any]:
@@ -984,6 +987,7 @@ class ManagedService:
             "last_error": self.last_error,
             "ingress_relay_from": list(self.ingress_relay_from),
             "secret_refs": list(self.secret_refs),
+            "power_hold": self.power_hold,
         }
 
 
@@ -1022,6 +1026,12 @@ def _taskset_cpus(max_cpus: float | None) -> str:
     if len(cpus) > 1 and cpus[-1] - cpus[0] + 1 == len(cpus):
         return f"{cpus[0]}-{cpus[-1]}"
     return ",".join(str(cpu) for cpu in cpus)
+
+
+def _start_rank(svc: ManagedService) -> tuple[bool, str]:
+    """Databases and brokers first: after a power cut the other apps look for them as they start."""
+    manifest = svc.manifest if isinstance(svc.manifest, dict) else {}
+    return (manifest.get("category") != "databases" and svc.name not in {"mosquitto"}, svc.name)
 
 
 class ServiceSupervisor:
@@ -1135,6 +1145,7 @@ class ServiceSupervisor:
                         pass
                 fh.write(raw)
                 fh.flush()
+                os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
             os.replace(tmp, path)
         except Exception:
             try:
@@ -1165,15 +1176,42 @@ class ServiceSupervisor:
             if strict:
                 raise
             LOG.warning("Failed persisting %s: %s", self.services_file, exc)
-
-    def _load_persisted_services(self) -> None:
-        if not self.services_file.is_file():
             return
         try:
-            data = json.loads(self.services_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict) or not isinstance(data.get("services"), list):
+            self._atomic_write_json(self.services_backup_file, payload)
+        except OSError as exc:
+            LOG.warning("Failed persisting %s: %s", self.services_backup_file, exc)
+
+    @property
+    def services_backup_file(self) -> Path:
+        return self.services_file.with_name(self.services_file.name + ".bak")
+
+    def _read_services_file(self) -> dict[str, Any] | None:
+        """The saved app list, or its second copy when a power cut or a bad SD card damaged the first."""
+        for path in (self.services_file, self.services_backup_file):
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                LOG.error("Saved app list %s is unreadable: %s", path, exc)
+                self._keep_damaged_copy(path)
+                continue
+            if isinstance(data, dict) and isinstance(data.get("services"), list):
+                if path != self.services_file:
+                    LOG.warning("Recovered %d app(s) from %s", len(data["services"]), path)
+                return data
+            self._keep_damaged_copy(path)
+        return None
+
+    @staticmethod
+    def _keep_damaged_copy(path: Path) -> None:
+        with contextlib.suppress(OSError):
+            os.replace(path, path.with_name(path.name + ".damaged"))
+
+    def _load_persisted_services(self) -> None:
+        data = self._read_services_file()
+        if data is None:
             return
         for item in data["services"]:
             if not isinstance(item, dict):
@@ -1202,6 +1240,7 @@ class ServiceSupervisor:
                     bootstrap_pending=bool(item.get("bootstrap_pending", False)),
                     ingress_relay_from=validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from"),
                     secret_refs=[str(x).strip() for x in (item.get("secret_refs") or []) if str(x).strip()] if isinstance(item.get("secret_refs"), list) else [],
+                    power_hold=desired_state == "stopped" and item.get("power_hold") is True,
                 )
                 self._services[name] = svc
             except (ValueError, TypeError) as exc:
@@ -1287,7 +1326,7 @@ class ServiceSupervisor:
                 rt.start()
                 self._refresh_thread = rt
             to_start = [
-                s.name for s in self._services.values()
+                s.name for s in sorted(self._services.values(), key=_start_rank)
                 if s.autostart and not s.bootstrap_pending and s.desired_state == "running" and s.status != "running"
             ]
         for name in to_start:
@@ -1326,7 +1365,8 @@ class ServiceSupervisor:
                 LOG.warning("Supervisor status refresh error: %s", exc)
             # One timed wait per pass (no 0.25 s polling); stop() and callers wanting an early refresh set _refresh_wake.
             if not self._monitor_stop.is_set():
-                self._refresh_wake.wait(self._status_refresh_sec)
+                slow = 3.0 if getattr(self.worker_state, "on_battery", False) is True else 1.0
+                self._refresh_wake.wait(self._status_refresh_sec * slow)
 
     def _monitor_loop(self) -> None:
         while not self._monitor_stop.is_set():
@@ -1433,6 +1473,12 @@ class ServiceSupervisor:
                 if s.status in {"running", "restarting", "thermal_paused"}
             )
 
+    def power_held(self) -> list[str]:
+        """Apps the blackout guard paused, databases first (the order they should start again)."""
+        with self._lock:
+            held = [s for s in self._services.values() if s.power_hold and s.desired_state == "stopped"]
+        return [s.name for s in sorted(held, key=_start_rank)]
+
     def health_snapshot(self, summary_limit: int = 32) -> dict[str, Any]:
         """Return a consistent, bounded in-memory service snapshot for `GET /health`.
 
@@ -1464,8 +1510,11 @@ class ServiceSupervisor:
                         if (svc.status == "running" and svc.started_at > 0)
                         else 0,
                         "ram_mb_reserved": int(svc.ram_mb_reserved or 0),
+                        "thermal_pausable": bool(svc.thermal_pausable),
                     }
                 )
+                if svc.power_hold:
+                    summaries[-1]["power_hold"] = True
                 # Failed container inspection must not imply a stopped container or force secret redeploy.
                 if svc.adapter == "tier3_docker" and self._last_inspect_ok.get(svc.name) is False:
                     summaries[-1]["inspection_ok"] = False
@@ -1537,6 +1586,9 @@ class ServiceSupervisor:
                     if svc.adapter == "tier3_docker" and not svc.bootstrap_pending
                 ]
             deadline = time.monotonic() + max(0.5, float(total_budget_sec))
+            # One engine process for all containers: starting `docker` costs far more than what it reports,
+            # and this runs every few seconds on a phone that may be on battery.
+            samples = self._inspect_together(docker_names, float(per_service_timeout_sec)) if len(docker_names) > 1 else {}
             for name in docker_names:
                 if self._monitor_stop.is_set() and not force:
                     break
@@ -1544,7 +1596,9 @@ class ServiceSupervisor:
                 if rem <= 0.0:
                     break
                 inspected += 1
-                if self._refresh_docker_status(name, timeout_sec=min(float(per_service_timeout_sec), rem)):
+                if self._refresh_docker_status(
+                    name, timeout_sec=min(float(per_service_timeout_sec), rem), sample=samples.get(name)
+                ):
                     succeeded += 1
             with self._lock:
                 self._status_refreshed_mono = time.monotonic()
@@ -1756,8 +1810,9 @@ class ServiceSupervisor:
         if not isinstance(payload, dict):
             return 400, {"error": "Action payload must be a JSON object"}
         action = str(payload.get("action") or "").strip().lower()
-        if action not in {"start", "stop", "restart", "recreate", "remove"}:
+        if action not in {"start", "stop", "restart", "recreate", "remove", "power_resume"}:
             return 400, {"error": "action must be 'start', 'stop', 'restart', 'recreate', or 'remove'"}
+        for_power = action == "stop" and payload.get("reason") == "power"
         purge_data = bool(payload.get("purge_data", False))
 
         with self._service_op_lock(clean_name):
@@ -1769,12 +1824,24 @@ class ServiceSupervisor:
             if expected is not None and expected != svc.manifest.get("_deployment_id", ""):
                 return 409, {"error": f"The deployment of '{clean_name}' has changed. Check the current instance"}
 
+            if action == "power_resume":
+                with self._lock:
+                    if not svc.power_hold:  # started, stopped or already resumed by someone else meanwhile
+                        return 200, {"ok": True, "action": action, "changed": False, "service": self._status_with_guards(svc)}
+                action = "start"
+
+            if for_power and svc.desired_state == "stopped":
+                # Someone stopped this app before the power cut: it must stay stopped afterwards too.
+                with self._lock:
+                    return 200, {"ok": True, "action": action, "changed": False, "service": self._status_with_guards(svc)}
+
             if action == "stop":
                 if not self._stop_service_internal(clean_name):
                     return 503, {"error": f"Could not confirm stop of {clean_name}. Check the worker and retry"}
                 with self._lock:
                     svc.desired_state = "stopped"
                     svc.status = "stopped"
+                    svc.power_hold = for_power
                     self._mark_service_mutated_locked(clean_name)
                     self._save_services_locked()
                     return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
@@ -1801,6 +1868,7 @@ class ServiceSupervisor:
             if action == "start":
                 with self._lock:
                     svc.desired_state = "running"
+                    svc.power_hold = False
                     svc.last_error = ""
                     self._mark_service_mutated_locked(clean_name)
                     self._save_services_locked()
@@ -1825,6 +1893,7 @@ class ServiceSupervisor:
                     if recreate_secret_env is not None:
                         svc._runtime_secret_env = dict(recreate_secret_env)
                     svc.desired_state = "running"
+                    svc.power_hold = False
                     svc.last_error = ""
                     self._mark_service_mutated_locked(clean_name)
                     self._save_services_locked()
@@ -2573,13 +2642,45 @@ class ServiceSupervisor:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _refresh_docker_status(self, name: str, *, timeout_sec: float = 5.0) -> bool:
+    def _inspect_together(self, names: list[str], timeout_sec: float) -> dict[str, tuple[str, int, str]]:
+        """`{app: (output line, generation, deployment)}` for every container one `inspect` call could answer for."""
+        eng = self._container_engine()
+        if eng is None:
+            return {}
+        with self._lock:
+            gens = {
+                n: (self._service_generations.get(n, 0), str(self._services[n].manifest.get("_deployment_id", "")))
+                for n in names if n in self._services
+            }
+        try:
+            res = self._cmd_runner(
+                eng.argv(["inspect", "--format", "{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}",
+                          *(f"pc-app-{n}" for n in gens)]),
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=max(0.5, timeout_sec),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        # A missing container only costs its own line (and an exit code); the others are still valid.
+        out: dict[str, tuple[str, int, str]] = {}
+        for line in (res.stdout or "").splitlines():
+            cname, sep, rest = line.strip().lstrip("/").partition("|")
+            name = cname[len("pc-app-"):] if cname.startswith("pc-app-") else ""
+            if sep and name in gens and rest.count("|") == 2:
+                out[name] = (rest, *gens[name])
+        return out
+
+    def _refresh_docker_status(
+        self, name: str, *, timeout_sec: float = 5.0, sample: tuple[str, int, str] | None = None
+    ) -> bool:
+        """Update one app from its container. `sample` is its `_inspect_together` line, when there is one."""
         with self._lock:
             svc_snap = self._services.get(name)
             if svc_snap is None or svc_snap.adapter != "tier3_docker" or svc_snap.bootstrap_pending:
                 return False
             captured_gen = self._service_generations.get(name, 0)
             captured_dep_id = str(svc_snap.manifest.get("_deployment_id", ""))
+            if sample is not None and sample[1:] != (captured_gen, captured_dep_id):
+                return False  # started, stopped or replaced since that inspect: the next round tells
 
         def _mark_inspect_failed() -> None:
             with self._lock:
@@ -2591,23 +2692,27 @@ class ServiceSupervisor:
                 ):
                     self._last_inspect_ok[name] = False
 
-        eng = self._container_engine()
-        if eng is None:
+        eng = self._container_engine() if sample is None else None
+        if eng is None and sample is None:
             _mark_inspect_failed()
             return False
         cname = f"pc-app-{name}"
         try:
-            res = self._cmd_runner(
-                eng.argv(["inspect", "--format", "{{.State.Status}}|{{.RestartCount}}|{{.Id}}", cname]),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=max(0.5, float(timeout_sec)),
-            )
-            if res.returncode != 0:
-                _mark_inspect_failed()
-                return False
-            parts = (res.stdout or "").strip().split("|")
+            if sample is not None:
+                line = sample[0]
+            else:
+                res = self._cmd_runner(
+                    eng.argv(["inspect", "--format", "{{.State.Status}}|{{.RestartCount}}|{{.Id}}", cname]),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(0.5, float(timeout_sec)),
+                )
+                if res.returncode != 0:
+                    _mark_inspect_failed()
+                    return False
+                line = res.stdout or ""
+            parts = line.strip().split("|")
             d_st = (parts[0] if parts else "").lower()
             r_cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
             cid = parts[2][:12] if len(parts) > 2 else ""
@@ -3274,60 +3379,58 @@ class ServiceSupervisor:
     def reconcile_from_disk(self) -> dict[str, Any]:
         """Reload `thermal.json` and `services.json` non-destructively (keeps running apps & Docker alive)."""
         self._load_persisted_thermal()
-        if self.services_file.is_file():
-            try:
-                data = json.loads(self.services_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                data = None
-            if isinstance(data, dict) and isinstance(data.get("services"), list):
-                with self._lock:
-                    for item in data["services"]:
-                        if not isinstance(item, dict):
+        data = self._read_services_file()
+        if data is not None:
+            with self._lock:
+                for item in data["services"]:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        name = validate_app_name(str(item.get("name") or ""))
+                        adapter = str(item.get("adapter") or "")
+                        if adapter not in {"tier3_docker", "tier2_debian", "tier1_termux"}:
                             continue
-                        try:
-                            name = validate_app_name(str(item.get("name") or ""))
-                            adapter = str(item.get("adapter") or "")
-                            if adapter not in {"tier3_docker", "tier2_debian", "tier1_termux"}:
-                                continue
-                            desired_state = str(item.get("desired_state") or "running")
-                            existing = self._services.get(name)
-                            raw_refs = item.get("secret_refs")
-                            parsed_refs = [str(x).strip() for x in raw_refs if str(x).strip()] if isinstance(raw_refs, list) else []
-                            if existing is not None:
-                                # Preserve live running status/PID while refreshing persisted metadata
-                                existing.desired_state = desired_state
-                                existing.autostart = bool(item.get("autostart", existing.autostart))
-                                new_ports = validate_ports_spec(item.get("ports"))
-                                new_relay = validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from")
-                                existing.env = validate_env_map(item.get("env"))
-                                existing.ports = new_ports
-                                existing.ingress_relay_from = new_relay
-                                existing.secret_refs = parsed_refs
-                                continue
-                            initial_status = "thermal_paused" if desired_state == "thermal_paused" else "stopped"
-                            self._services[name] = ManagedService(
-                                name=name,
-                                adapter=adapter,
-                                manifest=item.get("manifest") if isinstance(item.get("manifest"), dict) else {},
-                                status=initial_status,
-                                ports=validate_ports_spec(item.get("ports")),
-                                persistent_dir=str(item.get("persistent_dir") or name),
-                                autostart=bool(item.get("autostart", True)),
-                                ram_mb_reserved=max(0, int(item.get("ram_mb_reserved") or 0)),
-                                max_cpus=float(item["max_cpus"]) if item.get("max_cpus") is not None else None,
-                                thermal_pausable=bool(item.get("thermal_pausable", False)),
-                                desired_state=desired_state,
-                                chroot_path=str(item.get("chroot_path") or ""),
-                                env=validate_env_map(item.get("env")),
-                                bootstrap_pending=bool(item.get("bootstrap_pending", False)),
-                                ingress_relay_from=validate_allow_from(
-                                    item.get("ingress_relay_from"), field_name="ingress_relay_from"
-                                ),
-                                secret_refs=parsed_refs,
-                            )
-                            self._mark_service_mutated_locked(name)
-                        except (ValueError, TypeError):
+                        desired_state = str(item.get("desired_state") or "running")
+                        existing = self._services.get(name)
+                        raw_refs = item.get("secret_refs")
+                        parsed_refs = [str(x).strip() for x in raw_refs if str(x).strip()] if isinstance(raw_refs, list) else []
+                        if existing is not None:
+                            # Preserve live running status/PID while refreshing persisted metadata
+                            existing.desired_state = desired_state
+                            existing.power_hold = desired_state == "stopped" and item.get("power_hold") is True
+                            existing.autostart = bool(item.get("autostart", existing.autostart))
+                            new_ports = validate_ports_spec(item.get("ports"))
+                            new_relay = validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from")
+                            existing.env = validate_env_map(item.get("env"))
+                            existing.ports = new_ports
+                            existing.ingress_relay_from = new_relay
+                            existing.secret_refs = parsed_refs
                             continue
+                        initial_status = "thermal_paused" if desired_state == "thermal_paused" else "stopped"
+                        self._services[name] = ManagedService(
+                            name=name,
+                            adapter=adapter,
+                            manifest=item.get("manifest") if isinstance(item.get("manifest"), dict) else {},
+                            status=initial_status,
+                            ports=validate_ports_spec(item.get("ports")),
+                            persistent_dir=str(item.get("persistent_dir") or name),
+                            autostart=bool(item.get("autostart", True)),
+                            ram_mb_reserved=max(0, int(item.get("ram_mb_reserved") or 0)),
+                            max_cpus=float(item["max_cpus"]) if item.get("max_cpus") is not None else None,
+                            thermal_pausable=bool(item.get("thermal_pausable", False)),
+                            desired_state=desired_state,
+                            chroot_path=str(item.get("chroot_path") or ""),
+                            env=validate_env_map(item.get("env")),
+                            bootstrap_pending=bool(item.get("bootstrap_pending", False)),
+                            ingress_relay_from=validate_allow_from(
+                                item.get("ingress_relay_from"), field_name="ingress_relay_from"
+                            ),
+                            secret_refs=parsed_refs,
+                            power_hold=desired_state == "stopped" and item.get("power_hold") is True,
+                        )
+                        self._mark_service_mutated_locked(name)
+                    except (ValueError, TypeError):
+                        continue
         # Ensure any autostart + desired running service that isn't running yet gets started
         with self._lock:
             to_start = [

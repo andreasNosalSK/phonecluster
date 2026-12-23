@@ -1,0 +1,33 @@
+{
+  "name": "tracing-lab-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "otel-collector",
+    "victoria-traces",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Send OpenTelemetry data to the collector; it passes traces to VictoriaTraces, which Grafana can show as a Jaeger data source.",
+  "description": "Request tracing that keeps its data",
+  "services": [
+    {
+      "app": "otel-collector",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "victoria-traces",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

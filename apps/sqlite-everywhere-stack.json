@@ -1,0 +1,26 @@
+{
+  "name": "sqlite-everywhere-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "rqlite",
+    "sqlite-web",
+    "stack"
+  ],
+  "hardware_notes": "sqlite-web edits a normal database file; rqlite puts SQLite behind an HTTP address.",
+  "description": "SQLite for one phone or several",
+  "services": [
+    {
+      "app": "rqlite",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sqlite-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

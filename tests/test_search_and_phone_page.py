@@ -87,7 +87,7 @@ class TestSimplerScreens(unittest.TestCase):
             self.assertIn(cmd, setup)
         self.assertIn("openNotifyCard()", setup)
         adv = setup[setup.index('id="setup-advanced"'):]
-        for card in ('id="ops-tls-storage-card"', "Power, UPS and phone guards", "Secrets, scheduled jobs"):
+        for card in ('id="ops-tls-storage-card"', "Power use and phone guards", "Secrets, scheduled jobs"):
             self.assertIn(card, adv)
         self.assertIn(">Phones &amp; alerts</button>", DASHBOARD_HTML)
 

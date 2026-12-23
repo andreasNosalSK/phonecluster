@@ -1,0 +1,71 @@
+{
+  "name": "nextchat",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "nextchat",
+    "chat",
+    "llm"
+  ],
+  "hardware_notes": "Small chat page that uses the ollama app at ollama.cluster:11434 or an online service. The access code is generated: pc apps credentials nextchat.",
+  "description": "NextChat: a light chat page for AI models (9302/tcp, generated access code)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "nextchat",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3000,
+      "expose": 9302,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "CODE": "{{secret:nextchat}}",
+    "BASE_URL": "http://ollama.cluster:11434",
+    "HIDE_USER_API_KEY": "0"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "yidadaa/chatgpt-next-web:v2.16.1",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {
+        "HOSTNAME": "0.0.0.0",
+        "PORT": "3000"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "exec node server.js"
+      ]
+    }
+  }
+}

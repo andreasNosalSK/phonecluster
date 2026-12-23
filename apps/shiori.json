@@ -1,0 +1,68 @@
+{
+  "name": "shiori",
+  "type": "app",
+  "mode": "service",
+  "category": "notes",
+  "tags": [
+    "shiori",
+    "bookmarks",
+    "read-later"
+  ],
+  "hardware_notes": "Saves bookmarks with a readable offline copy of each page. Until you add an account it accepts the public login shiori / gopher: add your own under Settings right away.",
+  "description": "Shiori bookmark manager with offline copies (9210/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 48,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "shiori",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9210,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SHIORI_DIR": "/data",
+    "SHIORI_HTTP_SECRET_KEY": "{{secret:shiori-session}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/go-shiori/shiori:v1.8.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

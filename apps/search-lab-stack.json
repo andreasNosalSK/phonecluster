@@ -1,0 +1,33 @@
+{
+  "name": "search-lab-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "solr",
+    "meilisearch",
+    "typesense",
+    "stack"
+  ],
+  "hardware_notes": "Solr is the classic, Meilisearch and Typesense answer while you type. Load the same documents into each.",
+  "description": "Compare three search engines",
+  "services": [
+    {
+      "app": "solr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "meilisearch",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "typesense",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

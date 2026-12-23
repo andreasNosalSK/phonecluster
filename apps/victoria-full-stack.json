@@ -1,0 +1,33 @@
+{
+  "name": "victoria-full-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "victoria-metrics",
+    "victorialogs",
+    "victoria-traces",
+    "stack"
+  ],
+  "hardware_notes": "All three VictoriaMetrics tools together need under 300 MB RAM when idle, so they suit old phones.",
+  "description": "Metrics, logs and traces from one family",
+  "services": [
+    {
+      "app": "victoria-metrics",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "victorialogs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "victoria-traces",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

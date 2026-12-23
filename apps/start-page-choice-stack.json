@@ -1,0 +1,33 @@
+{
+  "name": "start-page-choice-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "homer",
+    "glance",
+    "heimdall",
+    "stack"
+  ],
+  "hardware_notes": "Homer is the lightest, Glance shows news and weather, Heimdall is edited in the browser. Keep the one you like.",
+  "description": "Three start pages to choose from",
+  "services": [
+    {
+      "app": "homer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "glance",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "heimdall",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

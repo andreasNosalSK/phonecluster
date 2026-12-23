@@ -1,0 +1,33 @@
+{
+  "name": "family-cloud-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "nextcloud",
+    "vaultwarden",
+    "syncthing",
+    "stack"
+  ],
+  "hardware_notes": "Files and calendars in Nextcloud, passwords in Vaultwarden and phone backups through Syncthing.",
+  "description": "Your own cloud for the family",
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

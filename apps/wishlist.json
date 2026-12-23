@@ -1,0 +1,81 @@
+{
+  "name": "wishlist",
+  "type": "app",
+  "mode": "service",
+  "category": "home",
+  "tags": [
+    "wishlist",
+    "gifts",
+    "family"
+  ],
+  "hardware_notes": "Shared gift lists where buyers can claim a gift without spoiling it. The first visit creates the admin. Set ORIGIN to the address you open it at, e.g. http://<phone>:9234.",
+  "description": "Wishlist: gift ideas for family and friends (9234/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "wishlist",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3280,
+      "expose": 9234,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3280,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ORIGIN": "http://localhost:9234",
+    "DEFAULT_CURRENCY": "EUR"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/cmintey/wishlist:v0.70.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/usr/src/app/data"
+        },
+        {
+          "subpath": "uploads",
+          "container": "/usr/src/app/uploads"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "AUDIT_WRITE",
+        "FSETID",
+        "MKNOD",
+        "NET_BIND_SERVICE",
+        "NET_RAW",
+        "SETFCAP",
+        "SETPCAP",
+        "SYS_CHROOT"
+      ],
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

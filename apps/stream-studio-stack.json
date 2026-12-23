@@ -1,0 +1,33 @@
+{
+  "name": "stream-studio-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "owncast",
+    "kdenlive",
+    "audacity",
+    "stack"
+  ],
+  "hardware_notes": "Owncast streams from OBS to your own page; Kdenlive and Audacity cut the video and sound afterwards. The editors want strong phones or a PC worker.",
+  "description": "Stream live and edit the recording",
+  "services": [
+    {
+      "app": "owncast",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kdenlive",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "audacity",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

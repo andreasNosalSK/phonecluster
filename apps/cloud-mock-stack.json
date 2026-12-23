@@ -1,0 +1,33 @@
+{
+  "name": "cloud-mock-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "moto-aws-mock",
+    "azurite",
+    "fake-gcs",
+    "stack"
+  ],
+  "hardware_notes": "Test cloud code for free. None of them checks logins, so keep only test data in them.",
+  "description": "Pretend AWS, Azure and Google Cloud",
+  "services": [
+    {
+      "app": "moto-aws-mock",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "azurite",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "fake-gcs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

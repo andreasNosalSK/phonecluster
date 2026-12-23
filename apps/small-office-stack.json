@@ -1,0 +1,40 @@
+{
+  "name": "small-office-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "nextcloud",
+    "paperless-ngx",
+    "valkey",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Paperless needs the Valkey app. Give Nextcloud and Paperless their own phones; both like 2 GB RAM or more.",
+  "description": "Small office: files, documents and passwords",
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

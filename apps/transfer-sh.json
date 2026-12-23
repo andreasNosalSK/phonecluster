@@ -1,0 +1,78 @@
+{
+  "name": "transfer-sh",
+  "type": "app",
+  "mode": "service",
+  "category": "files",
+  "tags": [
+    "transfer-sh",
+    "share",
+    "transfer",
+    "cli"
+  ],
+  "hardware_notes": "Upload with curl and get a link back: curl -u phonecluster --upload-file photo.jpg http://<phone>:9217/. Files are deleted after 14 days. Login: pc apps credentials transfer-sh.",
+  "description": "transfer.sh: share files from the command line (9217/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 256,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "transfer-sh",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9217,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "HTTP_AUTH_USER": "phonecluster",
+    "HTTP_AUTH_PASS": "{{secret:transfer-sh}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "dutchcoders/transfer.sh:v1.7.0-noroot",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "command": [
+        "--provider=local",
+        "--basedir=/data",
+        "--temp-path=/tmp/",
+        "--purge-days=14",
+        "--purge-interval=1"
+      ]
+    }
+  }
+}

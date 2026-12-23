@@ -1,0 +1,26 @@
+{
+  "name": "uptime-duo-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "uptime-kuma",
+    "healthchecks",
+    "stack"
+  ],
+  "hardware_notes": "Uptime Kuma asks whether a service answers; Healthchecks notices when a job did not report in.",
+  "description": "Watch servers and scheduled jobs",
+  "services": [
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

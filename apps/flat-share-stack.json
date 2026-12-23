@@ -1,0 +1,33 @@
+{
+  "name": "flat-share-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "ihatemoney",
+    "kitchenowl",
+    "donetick",
+    "stack"
+  ],
+  "hardware_notes": "I Hate Money splits costs, KitchenOwl keeps the shopping list and Donetick takes turns with chores.",
+  "description": "Shared flat: costs, shopping and chores",
+  "services": [
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

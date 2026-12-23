@@ -1,0 +1,82 @@
+{
+  "name": "directus",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "directus",
+    "cms",
+    "api",
+    "database"
+  ],
+  "hardware_notes": "Headless CMS on SQLite with REST and GraphQL. Sign in as admin@phonecluster.org with the generated password (pc apps credentials directus).",
+  "description": "Directus: turn a database into an API and admin site (9267/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 768,
+  "max_cpus": 1.5,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "directus",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8055,
+      "expose": 9267,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8055,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "SECRET": "{{secret:directus-session}}",
+    "ADMIN_EMAIL": "admin@phonecluster.org",
+    "ADMIN_PASSWORD": "{{secret:directus}}",
+    "DB_CLIENT": "sqlite3",
+    "DB_FILENAME": "/directus/database/data.db",
+    "TELEMETRY": "false",
+    "TEMP_PATH": "/tmp/directus"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "directus/directus:12.8.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "database",
+          "container": "/directus/database"
+        },
+        {
+          "subpath": "uploads",
+          "container": "/directus/uploads"
+        }
+      ],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

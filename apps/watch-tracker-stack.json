@@ -1,0 +1,26 @@
+{
+  "name": "watch-tracker-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "yamtrack",
+    "jellyfin",
+    "stack"
+  ],
+  "hardware_notes": "Jellyfin plays your library; Yamtrack remembers films, series, games and books.",
+  "description": "Watch films and keep track of what you have seen",
+  "services": [
+    {
+      "app": "yamtrack",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

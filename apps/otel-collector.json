@@ -1,0 +1,77 @@
+{
+  "name": "otel-collector",
+  "type": "app",
+  "mode": "service",
+  "category": "monitoring",
+  "tags": [
+    "otel-collector",
+    "opentelemetry",
+    "metrics",
+    "logs",
+    "tracing"
+  ],
+  "hardware_notes": "One address for your apps' telemetry. It passes traces to the victoria-traces app and prints a summary of the rest; the whole configuration is the OTEL_CONFIG_YAML setting. No login: limit it with --allow-from.",
+  "description": "OpenTelemetry Collector: receives metrics, logs and traces (9248 HTTP, 9249 gRPC)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 64,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "otel-collector",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 4318,
+      "expose": 9248,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 4317,
+      "expose": 9249,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 4318,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "OTEL_CONFIG_YAML": "receivers:\n  otlp:\n    protocols:\n      http: {endpoint: 0.0.0.0:4318}\n      grpc: {endpoint: 0.0.0.0:4317}\nprocessors:\n  batch: {}\nexporters:\n  debug: {}\n  otlphttp/traces: {traces_endpoint: \"http://victoria-traces.cluster:9247/insert/opentelemetry/v1/traces\"}\nservice:\n  telemetry: {metrics: {level: none}}\n  pipelines:\n    traces: {receivers: [otlp], processors: [batch], exporters: [debug, otlphttp/traces]}\n    metrics: {receivers: [otlp], processors: [batch], exporters: [debug]}\n    logs: {receivers: [otlp], processors: [batch], exporters: [debug]}\n"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "otel/opentelemetry-collector-contrib:0.167.0",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "command": [
+        "--config=env:OTEL_CONFIG_YAML"
+      ]
+    }
+  }
+}

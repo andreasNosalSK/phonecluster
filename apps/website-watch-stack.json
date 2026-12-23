@@ -1,0 +1,33 @@
+{
+  "name": "website-watch-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "changedetection",
+    "gatus",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "changedetection.io follows page content, Gatus checks that sites answer and ntfy tells you.",
+  "description": "Watch websites for changes and outages",
+  "services": [
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gatus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

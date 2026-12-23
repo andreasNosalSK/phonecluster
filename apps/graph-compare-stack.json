@@ -1,0 +1,26 @@
+{
+  "name": "graph-compare-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "neo4j",
+    "memgraph",
+    "stack"
+  ],
+  "hardware_notes": "Run the same Cypher queries on both. Neo4j has the better tools, Memgraph is faster in memory.",
+  "description": "Two graph databases that speak Cypher",
+  "services": [
+    {
+      "app": "neo4j",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memgraph",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

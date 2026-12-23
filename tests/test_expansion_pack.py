@@ -499,7 +499,7 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
 
                 code2, raw2 = _http_req(f"http://127.0.0.1:{port}/api/apps/catalog?category=embedded&search=vhdl", headers=hdrs)
                 self.assertEqual(code2, 200)
-                self.assertEqual([p["name"] for p in json.loads(raw2)["profiles"]], ["vhdl-fpga-lab"])
+                self.assertEqual([p["name"] for p in json.loads(raw2)["profiles"]], ["chip-design-stack", "vhdl-fpga-lab"])
 
                 # UI XSS-safe DOM rendering & filter controls present
                 self.assertIn('id="apps-category-pills"', DASHBOARD_HTML)

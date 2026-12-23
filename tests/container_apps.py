@@ -344,7 +344,9 @@ _BENIGN_PERMISSION_LINE_RE = re.compile(
     r"|mknod:\s+/dev/input/js\d+:\s+operation not permitted"
     r"|^mknod:\s+operation not permitted \(os error 1\)$"
     # Home Assistant's optional device discovery needs raw sockets, which rootless Podman does not give.
-    r"|aiodhcpwatcher\] Cannot watch for dhcp packets: \[Errno 1\] operation not permitted",
+    r"|aiodhcpwatcher\] Cannot watch for dhcp packets: \[Errno 1\] operation not permitted"
+    # The nginx image's optional IPv6 helper, for images that bring their own site file.
+    r"|10-listen-on-ipv6-by-default\.sh: info: can not modify \S+ \(read-only file system\?\)",
     re.IGNORECASE,
 )
 
@@ -3161,6 +3163,14 @@ def check_prometheus(ctx: Ctx) -> None:
     ctx.expect("server is ready", code == 200, f"HTTP {code}")
     code, body, _ = poll(lambda: http("GET", base + "/api/v1/query?query=up"), lambda r: '"1"]' in r[1], 60)
     ctx.expect("collects and answers with its own metrics", '"1"]' in body, f"HTTP {code} {body[:200]}")
+    code, body, _ = poll(lambda: http("GET", base + "/api/v1/query?query=node_memory_MemAvailable_bytes"),
+                         lambda r: "node_memory" in r[1], 60)
+    ctx.expect("reads the phone listed in SCRAPE_TARGETS", "node_memory" in body, f"HTTP {code} {body[:200]}")
+
+
+def prepare_prometheus(exporter: Ctx) -> dict[str, str]:
+    assert exporter.engine is not None
+    return {"SCRAPE_TARGETS": f"192.0.2.1:9240, {exporter.engine.host_alias()}:{exporter.ports[9100]}"}
 
 
 def check_radicale(ctx: Ctx) -> None:
@@ -3516,6 +3526,683 @@ def check_compute_worker(ctx: Ctx) -> None:
     ctx.expect("the compute loop is running", bool(busy), f"processes {busy}")
 
 
+# ---- December batch 9: small page, API and login checks shared by many apps
+
+
+def web_check(internal: int, *needles: str, path: str = "/", wait: float = 120.0, also: Callable[[Ctx, str], None] | None = None) -> Callable[[Ctx], None]:
+    """The app's own page answers and is really that app; `also` goes on with something the app does."""
+    def check(ctx: Ctx) -> None:
+        base = ctx.base(internal)
+        code, body, _ = poll(lambda: http("GET", base + path), lambda r: r[0] == 200, wait)
+        ctx.expect("serves its page", code == 200 and all(n.lower() in body.lower() for n in needles),
+                   f"HTTP {code}, looking for {', '.join(needles)}")
+        if also is not None:
+            also(ctx, base)
+    return check
+
+
+def _says(ctx: Ctx, label: str, method: str, url: str, needle: str, body: Any = None, *,
+          headers: dict[str, str] | None = None, codes: tuple[int, ...] = (200, 201, 202, 204), timeout: float = 30.0) -> str:
+    """One request that must succeed and mention `needle`; returns the answer."""
+    code, text, _ = http(method, url, body, headers=headers, timeout=timeout)
+    ctx.expect(label, code in codes and needle in text, f"HTTP {code} {text[:200]}")
+    return text
+
+
+def _refused(ctx: Ctx, label: str, method: str, url: str, body: Any = None, *, headers: dict[str, str] | None = None,
+             codes: tuple[int, ...] = (401, 403)) -> None:
+    code = http(method, url, body, headers=headers, follow=False)[0]
+    ctx.expect(label, code in codes, f"HTTP {code}")
+
+
+def _kept(ctx: Ctx, name: str) -> bool:
+    """Whether the container has this file, also for images without `ls`."""
+    if ctx.exec(["ls", "-d", name]).returncode == 0:
+        return True
+    with tempfile.TemporaryDirectory() as td:
+        return ctx.engine is not None and ctx.engine.cli("cp", f"{ctx.container}:{name}", f"{td}/copy").returncode == 0
+
+
+def saved_check(internal: int, needle: str, *files: str, path: str = "/", wait: float = 120.0) -> Callable[[Ctx], None]:
+    """The page answers and the app has created its database or settings inside the folders that are kept."""
+    def also(ctx: Ctx, _base: str) -> None:
+        for name in files:
+            found = poll(lambda n=name: _kept(ctx, n), bool, 40)
+            ctx.expect(f"keeps {name.rsplit('/', 1)[-1]} in its data folder", found, name)
+    return web_check(internal, needle, path=path, wait=wait, also=also)
+
+
+def basic_page_check(internal: int, user_key: str, password_key: str, path: str = "/", wait: float = 120.0) -> Callable[[Ctx], None]:
+    def check(ctx: Ctx) -> None:
+        url = ctx.base(internal) + path
+        poll(lambda: http("GET", url)[0], lambda c: c in (200, 401), wait)
+        _login_checks(ctx, url, (200, 207), ctx.env[user_key], ctx.env[password_key])
+    return check
+
+
+def _siyuan(ctx: Ctx, base: str) -> None:
+    _refused(ctx, "notes need the access code", "POST", base + "/api/notebook/lsNotebooks", {})
+    web = WebSession(base)
+    code, body, _ = web.call("POST", "/api/system/loginAuth", body={"authCode": "wrong-code"})
+    ctx.expect("wrong access code is refused", code != 200 or _json(body).get("code") != 0, f"HTTP {code} {body[:100]}")
+    web = WebSession(base)
+    code, body, _ = web.call("POST", "/api/system/loginAuth", body={"authCode": ctx.env["SIYUAN_ACCESS_AUTH_CODE"]})
+    ctx.expect("generated access code is accepted", code == 200 and _json(body).get("code") == 0, f"HTTP {code} {body[:100]}")
+    code, body, _ = web.call("POST", "/api/notebook/createNotebook", body={"name": "check"})
+    ctx.expect("creates a notebook", code == 200 and _json(body).get("code") == 0, f"HTTP {code} {body[:150]}")
+
+
+def _fusion(ctx: Ctx, base: str) -> None:
+    codes = [http("POST", base + "/api/sessions", {"password": pw})[0] for pw in ("wrong-password", ctx.env["PASSWORD"])]
+    ctx.expect("only the generated password signs in", codes[0] in (400, 401, 403) and codes[1] in (200, 201, 204), f"HTTP {codes}")
+
+
+def check_rsshub(ctx: Ctx) -> None:
+    base = ctx.base(1200)
+    poll(lambda: http("GET", base + "/healthz")[0], lambda c: c in (200, 403), 120)
+    _refused(ctx, "feeds need the key", "GET", base + "/test/1")
+    _says(ctx, "makes a feed with the key", "GET", f"{base}/test/1?key={ctx.env['ACCESS_KEY']}", "<rss")
+
+
+def check_versitygw(ctx: Ctx) -> None:
+    base = ctx.base(7070)
+    poll(lambda: http("GET", base + "/")[0], bool, 60)
+    codes = [_s3(base, m, p, ctx.env["ROOT_ACCESS_KEY"], ctx.env["ROOT_SECRET_KEY"], d)
+             for m, p, d in (("PUT", "/check", b""), ("PUT", "/check/a.txt", b"hello"), ("GET", "/check/a.txt", b""))]
+    _refused(ctx, "anonymous access is refused", "GET", base + "/check/a.txt")
+    ctx.expect("stores and returns an object", [c for c, _ in codes] == [200, 200, 200] and codes[2][1] == "hello", str(codes))
+    code, _ = _s3(base, "GET", "/check/a.txt", ctx.env["ROOT_ACCESS_KEY"], "wrong-secret", b"")
+    ctx.expect("wrong secret key is refused", code == 403, f"HTTP {code}")
+
+
+def _s3(base: str, method: str, path: str, access: str, secret: str, data: bytes) -> tuple[int, str]:
+    """One S3 request signed with AWS Signature Version 4."""
+    import hashlib
+    import hmac
+
+    now = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    host, digest = urllib.parse.urlsplit(base).netloc, hashlib.sha256(data).hexdigest()
+    names = "host;x-amz-content-sha256;x-amz-date"
+    canonical = f"{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{digest}\nx-amz-date:{now}\n\n{names}\n{digest}"
+    scope = f"{now[:8]}/us-east-1/s3/aws4_request"
+    key = ("AWS4" + secret).encode()
+    for part in scope.split("/"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    to_sign = f"AWS4-HMAC-SHA256\n{now}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+    signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    code, body, _ = http(method, base + path, data if method == "PUT" else None, headers={
+        "x-amz-date": now, "x-amz-content-sha256": digest, "Content-Type": "application/octet-stream",
+        "Authorization": f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={names}, Signature={signature}"})
+    return code, body
+
+
+def _psitransfer(ctx: Ctx, base: str) -> None:
+    for label, password, good in (("wrong", "wrong-password", False), ("generated", ctx.env["PSITRANSFER_ADMIN_PASS"], True)):
+        code = http("GET", base + "/admin/data.json", headers={"x-passwd": password})[0]
+        ctx.expect(f"{label} admin password is {'accepted' if good else 'refused'}", (code == 200) == good, f"HTTP {code}")
+
+
+def check_transfer_sh(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    poll(lambda: http("GET", base + "/health.html")[0], bool, 60)
+    _refused(ctx, "uploading needs the login", "PUT", base + "/check.txt", b"hello")
+    code, link, _ = http("PUT", base + "/check.txt", b"hello", headers=basic(ctx.env["HTTP_AUTH_USER"], ctx.env["HTTP_AUTH_PASS"]))
+    ctx.expect("generated login uploads a file", code == 200 and "check.txt" in link, f"HTTP {code} {link[:150]}")
+    path = urllib.parse.urlsplit(link.strip()).path
+    _says(ctx, "the link returns the file", "GET", base + path.replace("/check.txt", "/check.txt"), "", codes=(200,))
+
+
+def check_rclone_webdav(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    poll(lambda: http("GET", base + "/")[0], bool, 60)
+    user, password = ctx.env["RCLONE_USER"], ctx.env["RCLONE_PASS"]
+    _login_checks(ctx, base + "/", (207,), user, password, method="PROPFIND")
+    code = http("PUT", base + "/check.txt", b"hello", headers=basic(user, password))[0]
+    _says(ctx, "saves and returns a file", "GET", base + "/check.txt", "hello", headers=basic(user, password))
+    ctx.expect("the file is in the data folder", ctx.exec(["cat", "/data/check.txt"]).stdout == "hello", f"upload HTTP {code}")
+
+
+def _enclosed(ctx: Ctx, base: str) -> None:
+    text = _says(ctx, "stores an encrypted note", "POST", base + "/api/notes", "noteId", {
+        "payload": "Y2hlY2s=", "ttlInSeconds": 3600, "deleteAfterReading": False, "encryptionAlgorithm": "aes-256-gcm",
+        "serializationFormat": "cbor-array", "isPublic": True})
+    _says(ctx, "returns the note", "GET", f"{base}/api/notes/{_json(text).get('noteId')}", "Y2hlY2s=")
+
+
+def _plantuml(ctx: Ctx, base: str) -> None:
+    _says(ctx, "draws a diagram", "GET", base + "/svg/SyfFKj2rKt3CoKnELR1Io4ZDoSa70000", "<svg")
+
+
+def _ihatemoney(ctx: Ctx, base: str) -> None:
+    code, body, _ = http("POST", base + "/api/projects", {"name": "check", "id": "check", "password": "check-password-1",
+                                                          "contact_email": "check@example.com", "default_currency": "XXX"})
+    ctx.expect("creates a project", code == 201, f"HTTP {code} {body[:150]}")
+    _login_checks(ctx, base + "/api/projects/check", (200,), "check", "check-password-1")
+
+
+def check_ergo(ctx: Ctx) -> None:
+    with socket.create_connection(("127.0.0.1", ctx.ports[6667]), timeout=20) as sock:
+        sock.settimeout(20)
+        sock.sendall(b"NICK checker\r\nUSER checker 0 * :check\r\n")
+        text = b""
+        with contextlib.suppress(OSError):
+            while b" 001 " not in text and len(text) < 20000:
+                text += sock.recv(4096) or b""
+                for ping in re.findall(rb"PING :?(\S+)", text):
+                    sock.sendall(b"PONG " + ping + b"\r\n")
+    ctx.expect("welcomes an IRC client", b" 001 " in text, text[-200:].decode("utf-8", "replace"))
+
+
+def _beaver(ctx: Ctx, base: str) -> None:
+    ctx.expect("needs an account", "/login" in WebSession(base).call("GET", "/gui")[2], "opened /gui")
+
+
+def _ezbookkeeping(ctx: Ctx, base: str) -> None:
+    text = _says(ctx, "creates an account", "POST", base + "/api/register.json", '"success":true', {
+        "username": "checker", "password": "check-password-1", "email": "check@example.com", "nickname": "Check",
+        "language": "en", "defaultCurrency": "EUR", "firstDayOfWeek": 1, "categories": []}, headers={"X-Timezone-Offset": "0"})
+    token = (_json(text).get("result") or {}).get("token", "")
+    code, body, _ = http("GET", base + "/api/v1/accounts/list.json")
+    ctx.expect("accounts are private", code in (400, 401) and '"success":false' in body, f"HTTP {code}")
+    _says(ctx, "the new account can sign in", "GET", base + "/api/v1/accounts/list.json", '"success":true',
+          headers={**_bearer(token), "X-Timezone-Offset": "0"})
+
+
+def _flame(ctx: Ctx, base: str) -> None:
+    codes = [http("POST", base + "/api/auth", {"password": pw, "duration": "1h"})[0] for pw in ("wrong-password", ctx.env["PASSWORD"])]
+    ctx.expect("only the generated password signs in", codes == [401, 200], f"HTTP {codes}")
+
+
+def _otlp_trace(ctx: Ctx, url: str, service: str) -> None:
+    now = time.time_ns()
+    _says(ctx, "accepts a trace", "POST", url, "", {"resourceSpans": [{
+        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+        "scopeSpans": [{"spans": [{"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b174", "name": "check",
+                                   "kind": 2, "startTimeUnixNano": str(now - 10**9), "endTimeUnixNano": str(now)}]}]}]})
+
+
+def _jaeger(ctx: Ctx, base: str) -> None:
+    _otlp_trace(ctx, ctx.base(4318) + "/v1/traces", "check-service")
+    body = poll(lambda: http("GET", base + "/api/v3/services")[1], lambda b: "check-service" in b, 30)
+    ctx.expect("finds the trace again", "check-service" in body, body[:150])
+
+
+def _zipkin(ctx: Ctx, base: str) -> None:
+    _says(ctx, "accepts a trace", "POST", base + "/api/v2/spans", "", [{
+        "id": "352bff9a74ca9ad2", "traceId": "5af7183fb1d4cf5f", "name": "check", "timestamp": time.time_ns() // 1000,
+        "duration": 1000, "localEndpoint": {"serviceName": "check-service"}}])
+    body = poll(lambda: http("GET", base + "/api/v2/services")[1], lambda b: "check-service" in b, 30)
+    ctx.expect("finds the trace again", "check-service" in body, body[:150])
+
+
+def check_victoria_traces(ctx: Ctx) -> None:
+    base = ctx.base(10428)
+    poll(lambda: http("GET", base + "/health")[0], lambda c: c == 200, 60)
+    _otlp_trace(ctx, base + "/insert/opentelemetry/v1/traces", "check-service")
+    body = poll(lambda: http("GET", base + "/select/jaeger/api/services")[1], lambda b: "check-service" in b, 40)
+    ctx.expect("finds the trace again", "check-service" in body, body[:150])
+
+
+def check_otel_collector(ctx: Ctx) -> None:
+    poll(lambda: http("GET", ctx.base(4318) + "/")[0], bool, 60)
+    _otlp_trace(ctx, ctx.base(4318) + "/v1/traces", "check-service")
+    ctx.expect("reports the trace", bool(ctx.wait_for_log(('"spans": 1',), 30)), "looked for one span in the log")
+
+
+def _openobserve(ctx: Ctx, base: str) -> None:
+    user, password = ctx.env["ZO_ROOT_USER_EMAIL"], ctx.env["ZO_ROOT_USER_PASSWORD"]
+    _login_checks(ctx, base + "/api/default/streams", (200,), user, password)
+    _says(ctx, "stores a log line", "POST", base + "/api/default/check/_json", '"successful":1', [{"message": "hello"}],
+          headers=basic(user, password))
+
+
+def check_openbao(ctx: Ctx) -> None:
+    base = ctx.base(8200)
+    poll(lambda: http("GET", base + "/v1/sys/health")[0], lambda c: c == 501, 60)
+    text = _says(ctx, "first visit creates the keys", "PUT", base + "/v1/sys/init", "root_token",
+                 {"secret_shares": 1, "secret_threshold": 1})
+    keys = _json(text)
+    _says(ctx, "the key unlocks the vault", "PUT", base + "/v1/sys/unseal", '"sealed":false', {"key": (keys.get("keys") or [""])[0]})
+    token = {"X-Vault-Token": keys.get("root_token", "")}
+    poll(lambda: http("GET", base + "/v1/sys/health")[0], lambda c: c == 200, 20)
+    _says(ctx, "turns on secret storage", "POST", base + "/v1/sys/mounts/kv", "", {"type": "kv"}, headers=token)
+    _says(ctx, "saves a secret", "POST", base + "/v1/kv/check", "", {"value": "hello"}, headers=token)
+    _refused(ctx, "secrets need a token", "GET", base + "/v1/kv/check")
+    _says(ctx, "returns the secret", "GET", base + "/v1/kv/check", "hello", headers=token)
+
+
+def _keycloak(ctx: Ctx, base: str) -> None:
+    def token(password: str) -> int:
+        return WebSession(base).call("POST", "/realms/master/protocol/openid-connect/token", form={
+            "grant_type": "password", "client_id": "admin-cli", "username": ctx.env["KC_BOOTSTRAP_ADMIN_USERNAME"], "password": password})[0]
+    codes = [token("wrong-password"), token(ctx.env["KC_BOOTSTRAP_ADMIN_PASSWORD"])]
+    ctx.expect("only the generated login works", codes[0] in (400, 401) and codes[1] == 200, f"HTTP {codes}")
+
+
+def check_cowrie(ctx: Ctx) -> None:
+    def banner() -> bytes:
+        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", ctx.ports[2222]), timeout=10) as sock:
+            sock.settimeout(10)
+            return sock.recv(200)
+        return b""
+    text = poll(banner, bool, 60)
+    ctx.expect("looks like an SSH server", text.startswith(b"SSH-2.0-"), repr(text[:80]))
+    seen = poll(lambda: ctx.exec(["/cowrie/cowrie-env/bin/python3", "-c", "print(open('/cowrie/cowrie-git/var/log/cowrie/cowrie.json').read())"]).stdout,
+                lambda text: "session.connect" in text, 20)
+    ctx.expect("records the visitor in its data folder", "cowrie.session.connect" in seen, seen[-200:])
+
+
+def _sshwifty(ctx: Ctx, base: str) -> None:
+    _refused(ctx, "a session needs the key", "GET", base + "/sshwifty/socket/verify", codes=(400, 401, 403))
+
+
+def _ghost(ctx: Ctx, base: str) -> None:
+    _says(ctx, "waits for its owner account", "GET", base + "/ghost/api/admin/authentication/setup/", '"status":false')
+
+
+def check_jenkins(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/login")[0], lambda c: c == 200, 240)
+    ctx.expect("setup page answers", code == 200, f"HTTP {code}")
+    _refused(ctx, "nothing is open before setup", "GET", base + "/api/json")
+    password = ctx.exec(["cat", "/var/jenkins_home/secrets/initialAdminPassword"]).stdout.strip()
+    _login_checks(ctx, base + "/api/json", (200,), "admin", password, anon_codes=(401, 403))
+
+
+def check_wiremock(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    poll(lambda: http("GET", base + "/__admin/mappings")[0], lambda c: c == 200, 90)
+    _says(ctx, "learns an answer", "POST", base + "/__admin/mappings", "", {
+        "persistent": True, "request": {"method": "GET", "url": "/check"}, "response": {"status": 200, "body": "hello"}})
+    _says(ctx, "gives that answer", "GET", base + "/check", "hello")
+    saved = ctx.exec(["sh", "-c", "ls /home/wiremock/mappings"]).stdout.strip()
+    ctx.expect("keeps it on disk", ".json" in saved, saved)
+
+
+def check_directus(ctx: Ctx) -> None:
+    base = ctx.base(8055)
+    poll(lambda: http("GET", base + "/server/ping")[0], lambda c: c == 200, 240)
+    code = http("POST", base + "/auth/login", {"email": ctx.env["ADMIN_EMAIL"], "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    text = _says(ctx, "generated login is accepted", "POST", base + "/auth/login", "access_token",
+                 {"email": ctx.env["ADMIN_EMAIL"], "password": ctx.env["ADMIN_PASSWORD"]})
+    _says(ctx, "creates a table", "POST", base + "/collections", "check", {"collection": "check", "schema": {}, "meta": {}},
+          headers=_bearer((_json(text).get("data") or {}).get("access_token", "")))
+
+
+def check_prefect(ctx: Ctx) -> None:
+    base = ctx.base(4200)
+    poll(lambda: http("GET", base + "/api/health")[0], lambda c: c == 200, 240)
+    _says(ctx, "registers a job", "POST", base + "/api/flows/", '"name":"check"', {"name": "check"})
+    _says(ctx, "serves its page", "GET", base + "/", "prefect")
+
+
+def _flipt(ctx: Ctx, base: str) -> None:
+    _says(ctx, "the API answers", "GET", base + "/api/v2/environments", "default")
+
+
+def check_moto(ctx: Ctx) -> None:
+    base = ctx.base(5000)
+    poll(lambda: http("GET", base + "/moto-api/")[0], lambda c: c == 200, 90)
+    codes = [_s3(base, m, p, "test", "test", d) for m, p, d in
+             (("PUT", "/check", b""), ("PUT", "/check/a.txt", b"hello"), ("GET", "/check/a.txt", b""))]
+    ctx.expect("behaves like S3", [c for c, _ in codes] == [200, 200, 200] and codes[2][1] == "hello", str(codes))
+
+
+def check_azurite(ctx: Ctx) -> None:
+    for port, kind in ((10000, "Blob"), (10001, "Queue"), (10002, "Table")):
+        code, _, headers = poll(lambda p=port: http("GET", ctx.base(p) + "/devstoreaccount1?comp=list"), lambda r: r[0] != 0, 60)
+        server = dict((k.lower(), v) for k, v in headers).get("server", "")
+        ctx.expect(f"{kind.lower()} service answers and needs a signature", code in (400, 401, 403) and "Azurite" in server, f"HTTP {code} {server}")
+
+
+def check_fake_gcs(ctx: Ctx) -> None:
+    base = ctx.base(4443)
+    poll(lambda: http("GET", base + "/storage/v1/b")[0], lambda c: c == 200, 60)
+    _says(ctx, "creates a bucket", "POST", base + "/storage/v1/b?project=check", "check-bucket", {"name": "check-bucket"})
+    _says(ctx, "stores an object", "POST", base + "/upload/storage/v1/b/check-bucket/o?uploadType=media&name=a.txt", "a.txt", b"hello")
+    _says(ctx, "returns the object", "GET", base + "/storage/v1/b/check-bucket/o/a.txt?alt=media", "hello")
+
+
+def check_dynamodb(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    poll(lambda: http("GET", base + "/")[0], bool, 60)
+
+    def call(action: str, body: dict[str, Any]) -> tuple[int, str]:
+        code, text, _ = http("POST", base + "/", json.dumps(body).encode(), headers={
+            "X-Amz-Target": f"DynamoDB_20120810.{action}", "Content-Type": "application/x-amz-json-1.0",
+            "Authorization": "AWS4-HMAC-SHA256 Credential=check/20260101/us-east-1/dynamodb/aws4_request, SignedHeaders=host, Signature=0"})
+        return code, text
+    results = [call("CreateTable", {"TableName": "check", "BillingMode": "PAY_PER_REQUEST",
+                                    "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],
+                                    "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}]}),
+               call("PutItem", {"TableName": "check", "Item": {"id": {"S": "a"}, "text": {"S": "hello"}}}),
+               call("GetItem", {"TableName": "check", "Key": {"id": {"S": "a"}}})]
+    ctx.expect("creates a table, saves and reads a record", [c for c, _ in results] == [200] * 3 and "hello" in results[2][1], str(results)[:300])
+    saved = ctx.exec(["ls", "/data"]).stdout
+    ctx.expect("keeps its database on disk", "shared-local-instance.db" in saved, saved)
+
+
+def check_athens(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    poll(lambda: http("GET", base + "/healthz")[0], lambda c: c == 200, 60)
+    code, body, _ = http("GET", base + "/github.com/pkg/errors/@v/v0.9.1.info", timeout=120)
+    ctx.expect("fetches a Go module", code == 200 and "v0.9.1" in body, f"HTTP {code} {body[:120]}")
+
+
+def _reposilite(ctx: Ctx, base: str) -> None:
+    url = base + "/releases/org/check/a/1.0/a-1.0.txt"
+    _refused(ctx, "publishing needs the token", "PUT", url, b"hello")
+    _says(ctx, "publishes with the generated token", "PUT", url, "", b"hello", headers=basic("phonecluster", ctx.env["REPO_TOKEN"]))
+    _says(ctx, "returns the package", "GET", url, "hello")
+
+
+def check_rstudio(ctx: Ctx) -> None:
+    base = ctx.base(8787)
+    code, _, url = poll(lambda: WebSession(base).call("GET", "/"), lambda r: r[0] == 200, 120)
+    ctx.expect("needs a login", code == 200 and ("auth-sign-in" in url or "unsupported_browser" in url), f"HTTP {code} {url}")
+    script = "grep -h pam-helper /etc/rstudio/rserver.conf; printf %s \"$1\" | /usr/lib/rstudio-server/bin/rserver-pam rstudio 2>&1; echo code=$?"
+    out = [ctx.exec(["bash", "-c", script, "x", pw]).stdout for pw in ("wrong-password", ctx.env["PASSWORD"])]
+    ctx.expect("only the generated password is right", "code=0" not in out[0] and "code=0" in out[1], str(out))
+    out2 = ctx.exec(["R", "-s", "-e", "cat(mean(c(1,2,3)))"]).stdout
+    ctx.expect("R calculates", "2" in out2, out2[:100])
+
+
+def check_marimo(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    poll(lambda: http("GET", base + "/health")[0], lambda c: c == 200, 120)
+    url = WebSession(base).call("GET", "/")[2]
+    ctx.expect("needs a login", "/auth/login" in url, url)
+    codes = [WebSession(base).call("GET", f"/?access_token={pw}")[2] for pw in ("wrong-password", ctx.env["MARIMO_PW"])]
+    ctx.expect("only the generated password signs in", "/auth/login" in codes[0] and "/auth/login" not in codes[1], "")
+
+
+def check_couchdb(ctx: Ctx) -> None:
+    base, user, password = ctx.base(5984), ctx.env["COUCHDB_USER"], ctx.env["COUCHDB_PASSWORD"]
+    poll(lambda: http("GET", base + "/")[0], bool, 90)
+    _login_checks(ctx, base + "/_all_dbs", (200,), user, password)
+    _says(ctx, "creates a database", "PUT", base + "/check", "ok", headers=basic(user, password))
+    _says(ctx, "saves a document", "PUT", base + "/check/a", "ok", {"text": "hello"}, headers=basic(user, password))
+    _says(ctx, "returns the document", "GET", base + "/check/a", "hello", headers=basic(user, password))
+
+
+def check_neo4j(ctx: Ctx) -> None:
+    base = ctx.base(7474)
+    poll(lambda: http("GET", base + "/")[0], lambda c: c == 200, 180)
+    url, query = base + "/db/neo4j/query/v2", {"statement": "CREATE (a:Check {text:'hello'}) RETURN a.text"}
+    _refused(ctx, "anonymous queries are refused", "POST", url, query)
+    _refused(ctx, "wrong password is refused", "POST", url, query, headers=basic("neo4j", "wrong-password"))
+    _says(ctx, "generated login saves a node", "POST", url, "hello", query, headers=basic("neo4j", ctx.env["PC_PASSWORD"]))
+
+
+def check_questdb(ctx: Ctx) -> None:
+    base, user, password = ctx.base(9000), ctx.env["QDB_HTTP_USER"], ctx.env["QDB_HTTP_PASSWORD"]
+    poll(lambda: http("GET", base + "/exec?query=select%201")[0], bool, 90)
+    _login_checks(ctx, base + "/exec?query=select%201", (200,), user, password)
+    for label, sql, needle in (("creates a table", "create table chk (ts timestamp, v int) timestamp(ts)", "OK"),
+                               ("saves a value", "insert into chk values (now(), 42)", "OK"),
+                               ("returns the value", "select v from chk", "42")):
+        _says(ctx, label, "GET", base + "/exec?" + urllib.parse.urlencode({"query": sql}), needle, headers=basic(user, password))
+
+
+def _in_container(ctx: Ctx, label: str, script: str, needle: str, *, timeout: float = 60.0, wait: float = 60.0) -> None:
+    res = poll(lambda: ctx.exec(["sh", "-c", script], timeout=timeout), lambda r: needle in r.stdout, wait, 3.0)
+    ctx.expect(label, needle in res.stdout, (res.stdout + res.stderr)[-300:])
+
+
+def check_timescaledb(ctx: Ctx) -> None:
+    sql = ("create extension if not exists timescaledb; create table chk(t timestamptz not null, v int);"
+           " select create_hypertable('chk','t'); insert into chk values (now(), 42); select 'v=' || v from chk;")
+    _in_container(ctx, "stores time-series data with the generated login",
+                  f'PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$(hostname -i | cut -d" " -f1)" -U "$POSTGRES_USER" -d labdb -Atc "{sql}" 2>&1', "v=42")
+    out = ctx.exec(["sh", "-c", 'PGPASSWORD=wrong psql -h "$(hostname -i | cut -d" " -f1)" -U "$POSTGRES_USER" -d labdb -c "select 1" 2>&1']).stdout
+    ctx.expect("wrong password is refused", "authentication failed" in out, out[-200:])
+
+
+def check_rqlite(ctx: Ctx) -> None:
+    base = ctx.base(4001)
+    user, password = "phonecluster", ctx.env["RQ_PASSWORD"]
+    poll(lambda: http("GET", base + "/readyz", headers=basic(user, password))[0], lambda c: c == 200, 60)
+    _login_checks(ctx, base + "/status", (200,), user, password)
+    _says(ctx, "saves a row", "POST", base + "/db/execute", "last_insert_id",
+          ["create table chk (v text)", "insert into chk values ('hello')"], headers=basic(user, password))
+    _says(ctx, "returns the row", "GET", base + "/db/query?q=select%20v%20from%20chk", "hello", headers=basic(user, password))
+
+
+def check_firebird(ctx: Ctx) -> None:
+    query = "echo \"select 'v=' || (40+2) from rdb\\$database;\" | isql -b -u {} -p {} inet://localhost//var/lib/firebird/data/labdb.fdb 2>&1"
+    _in_container(ctx, "generated login runs a query", query.format('"$FIREBIRD_USER"', '"$FIREBIRD_PASSWORD"'), "v=42")
+    out = ctx.exec(["sh", "-c", query.format('"$FIREBIRD_USER"', "wrong")]).stdout
+    ctx.expect("wrong password is refused", "v=42" not in out and "not defined" in out, out[-200:])
+
+
+def check_mysql(ctx: Ctx) -> None:
+    query = "mysql -h 127.0.0.1 -u\"$MYSQL_USER\" -p{} labdb -Nse \"{}\" 2>&1"
+    _in_container(ctx, "generated login saves and reads a row",
+                  query.format('"$MYSQL_PASSWORD"', "create table if not exists chk(v int); insert into chk values (42); select concat('v=',v) from chk limit 1"),
+                  "v=42", wait=150)
+    out = ctx.exec(["sh", "-c", query.format("wrong", "select 1")]).stdout
+    ctx.expect("wrong password is refused", "Access denied" in out, out[-200:])
+
+
+def check_kafka(ctx: Ctx) -> None:
+    tools = "cd /opt/kafka/bin; B=127.0.0.1:19092; export KAFKA_HEAP_OPTS=-Xmx128m;"
+    _in_container(ctx, "creates a topic", f"{tools} ./kafka-topics.sh --bootstrap-server $B --create --if-not-exists --topic chk 2>&1; ./kafka-topics.sh --bootstrap-server $B --list", "chk", wait=120)
+    _in_container(ctx, "sends and receives a message", f"{tools} echo hello-check | ./kafka-console-producer.sh --bootstrap-server $B --topic chk; "
+                  "./kafka-console-consumer.sh --bootstrap-server $B --topic chk --from-beginning --max-messages 1 --timeout-ms 20000 2>&1", "hello-check", wait=60)
+
+
+def _form_login(ctx: Ctx, internal: int, path: str, fields: Callable[[str], dict[str, str]], password: str, landed: Callable[[int, str, str], bool]) -> None:
+    """A login form that takes only the generated password; `landed` tells from the answer whether it let us in."""
+    for label, value, good in (("wrong password is refused", "wrong-password", False), ("generated login is accepted", password, True)):
+        code, body, url = WebSession(ctx.base(internal)).call("POST", path, form=fields(value), follow=False)
+        ctx.expect(label, landed(code, body, url) == good, f"HTTP {code} {url}")
+
+
+def check_kafka_ui(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    poll(lambda: http("GET", base + "/actuator/health")[0], bool, 120)
+    code = http("GET", base + "/api/clusters", follow=False)[0]
+    ctx.expect("anonymous access is refused", code in (302, 401, 403), f"HTTP {code}")
+    _form_login(ctx, 8080, "/login", lambda pw: {"username": ctx.env["SPRING_SECURITY_USER_NAME"], "password": pw},
+                ctx.env["SPRING_SECURITY_USER_PASSWORD"], lambda code, _b, url: code in (302, 303) and "error" not in url)
+
+
+def check_artemis(ctx: Ctx) -> None:
+    base = ctx.base(8161)
+    poll(lambda: http("GET", base + "/console/", follow=False)[0], bool, 120)
+    user, password = ctx.env["ARTEMIS_USER"], ctx.env["ARTEMIS_PASSWORD"]
+    _login_checks(ctx, base + "/console/jolokia/version", (200,), user, password, anon_codes=(401, 403))
+    codes = [mqtt_connack(ctx.ports[1883], user, pw) for pw in ("wrong-password", password)]
+    ctx.expect("MQTT takes only the generated login", codes[0] != 0 and codes[1] == 0, str(codes))
+
+
+def check_pgweb(ctx: Ctx) -> None:
+    base = ctx.base(8081)
+    poll(lambda: http("GET", base + "/")[0], bool, 60)
+    _login_checks(ctx, base + "/", (200,), ctx.env["PGWEB_AUTH_USER"], ctx.env["PGWEB_AUTH_PASS"])
+
+
+def check_dbgate(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    poll(lambda: http("GET", base + "/")[0], lambda c: c == 200, 90)
+    for label, pw, good in (("wrong password is refused", "wrong-password", False), ("generated login is accepted", ctx.env["PASSWORD"], True)):
+        code, body, _ = http("POST", base + "/auth/login", {"amoid": "logins", "login": ctx.env["LOGIN"], "password": pw})
+        ctx.expect(label, ("accessToken" in body) == good, f"HTTP {code} {body[:120] if not good else ''}")
+
+
+def check_sqlite_web(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code, _, url = poll(lambda: WebSession(base).call("GET", "/"), lambda r: r[0] == 200, 60)
+    ctx.expect("needs a login", "/login" in url, f"HTTP {code} {url}")
+    _form_login(ctx, 8080, "/login/", lambda pw: {"password": pw}, ctx.env["SQLITE_WEB_PASSWORD"], lambda code, _b, _u: code in (302, 303))
+
+
+def prepare_phpmyadmin(db: Ctx) -> dict[str, str]:
+    assert db.engine is not None
+    return {"PMA_HOST": db.engine.host_alias(), "PMA_PORT": str(db.ports[3306]), "CHECK_PASSWORD": db.env["MARIADB_PASSWORD"]}
+
+
+def check_phpmyadmin(ctx: Ctx) -> None:
+    web_check(8080, "phpMyAdmin", "pma_username")(ctx)
+    for label, pw, good in (("wrong database password is refused", "wrong-password", False),
+                            ("signs in to MariaDB with its generated login", ctx.env["CHECK_PASSWORD"], True)):
+        web = WebSession(ctx.base(8080))
+        page = web.call("GET", "/")[1]
+        token, session = (re.search(rf'name="{field}" value="([^"]+)"', page) for field in ("token", "set_session"))
+        code, body, _ = web.call("POST", "/index.php?route=/", form={
+            "pma_username": "phonecluster", "pma_password": pw, "server": "1", "token": token.group(1) if token else "",
+            "set_session": session.group(1) if session else ""})
+        ctx.expect(label, ("labdb" in body or "logged_in:true" in body) == good, f"HTTP {code}")
+
+
+def prepare_karma(alertmanager: Ctx) -> dict[str, str]:
+    assert alertmanager.engine is not None
+    http("POST", alertmanager.base(9093) + "/api/v2/alerts", [{"labels": {"alertname": "CheckAlert"}}])
+    return {"ALERTMANAGER_URI": f"http://{alertmanager.engine.host_alias()}:{alertmanager.ports[9093]}"}
+
+
+def _karma(ctx: Ctx, base: str) -> None:
+    body = poll(lambda: http("POST", base + "/alerts.json", {"filters": [], "gridLabel": "", "gridSortReverse": False, "gridLimits": {},
+                                                             "sortOrder": "", "sortLabel": "", "sortReverse": False, "defaultGroupLimit": 5,
+                                                             "groupLimits": {}})[1], lambda b: "CheckAlert" in b, 40)
+    ctx.expect("shows an alert from Alertmanager", "CheckAlert" in body, body[:200])
+
+
+def check_oxigraph(ctx: Ctx) -> None:
+    base = ctx.base(7878)
+    poll(lambda: http("GET", base + "/")[0], lambda c: c == 200, 60)
+    _says(ctx, "saves a fact", "POST", base + "/update", "", b'INSERT DATA { <http://a> <http://b> "hello" }',
+          headers={"Content-Type": "application/sparql-update"})
+    _says(ctx, "answers a query", "GET", base + "/query?" + urllib.parse.urlencode({"query": "SELECT ?o WHERE { ?s ?p ?o }"}), "hello",
+          headers={"Accept": "application/sparql-results+json"})
+
+
+def check_localai(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    poll(lambda: http("GET", base + "/readyz")[0], lambda c: c == 200, 180)
+    _refused(ctx, "the API needs the key", "GET", base + "/v1/models")
+    _says(ctx, "generated key is accepted", "GET", base + "/v1/models", "data", headers=_bearer(ctx.env["LOCALAI_API_KEY"]))
+
+
+def _nextchat(ctx: Ctx, base: str) -> None:
+    _says(ctx, "asks for the access code", "POST", base + "/api/config", '"needCode":true', {})
+    _refused(ctx, "chatting needs the access code", "POST", base + "/api/openai/v1/chat/completions", {"model": "x", "messages": []})
+
+
+def check_anythingllm(ctx: Ctx) -> None:
+    base = ctx.base(3001)
+    poll(lambda: http("GET", base + "/api/ping")[0], lambda c: c == 200, 240)
+    codes = []
+    for pw in ("wrong-password", ctx.env["AUTH_TOKEN"]):
+        codes.append(_json(http("POST", base + "/api/request-token", {"password": pw})[1]).get("valid"))
+    ctx.expect("only the generated password signs in", codes == [False, True], str(codes))
+    _refused(ctx, "documents need a login", "GET", base + "/api/workspaces")
+
+
+def check_solr(ctx: Ctx) -> None:
+    base = ctx.base(8983)
+    poll(lambda: http("GET", base + "/solr/lab/admin/ping")[0], lambda c: c == 200, 150)
+    _says(ctx, "indexes a document", "POST", base + "/solr/lab/update?commit=true", "status", [{"id": "a", "title_t": "hello phone"}])
+    _says(ctx, "finds it again", "GET", base + "/solr/lab/select?q=title_t:hello", '"numFound":1')
+
+
+BATCH9_SPECS: dict[str, AppSpec] = {
+    "pigallery2": AppSpec(check=saved_check(8080, "pigallery", "/app/data/config/config.json", "/app/data/db/sqlite.db")),
+    "swingmusic": AppSpec(check=saved_check(1970, "swing", "/config/.swingmusic/swingmusic.db"), settle=240),
+    "sabnzbd": AppSpec(check=saved_check(8080, "sabnzbd", "/config/sabnzbd.ini")),
+    "calibre-web": AppSpec(check=saved_check(8083, "calibre-web", "/config/app.db")),
+    "tautulli": AppSpec(check=saved_check(8181, "tautulli", "/config/config.ini", "/config/tautulli.db")),
+    "gimp": AppSpec(check=selkies_web_check("GIMP"), settle=300),
+    "siyuan": AppSpec(check=web_check(6806, "siyuan", path="/check-auth", also=_siyuan)),
+    "dokuwiki": AppSpec(check=saved_check(8080, "dokuwiki", "/storage/data", path="/install.php")),
+    "shiori": AppSpec(check=saved_check(8080, "shiori", "/data/shiori.db")),
+    "commafeed": AppSpec(check=saved_check(8082, "commafeed", "/commafeed/data/db.mv.db")),
+    "fusion-rss": AppSpec(check=web_check(8080, "<html", also=_fusion)),
+    "wiki-go": AppSpec(check=saved_check(8080, "wiki", "/wiki/data/config.yaml")),
+    "rsshub": AppSpec(check=check_rsshub, settle=240),
+    "versitygw": AppSpec(check=check_versitygw),
+    "psitransfer": AppSpec(check=web_check(3000, "psitransfer", also=_psitransfer)),
+    "transfer-sh": AppSpec(check=check_transfer_sh),
+    "rclone-webdav": AppSpec(check=check_rclone_webdav),
+    "enclosed": AppSpec(check=web_check(8787, "enclosed", also=_enclosed)),
+    "papra": AppSpec(check=saved_check(1221, "papra", "/app/app-data/db/db.sqlite"), settle=240),
+    "docuseal": AppSpec(check=saved_check(3000, "docuseal", "/data/docuseal/db.sqlite3", path="/setup"), settle=240),
+    "wbo-whiteboard": AppSpec(check=page_check(8080, "board")),
+    "plantuml": AppSpec(check=web_check(8080, "plantuml", also=_plantuml)),
+    "kanboard": AppSpec(check=saved_check(80, "form-login", "/var/www/app/data/db.sqlite", path="/login")),
+    "super-productivity": AppSpec(check=page_check(80, "super productivity")),
+    "tasks-md": AppSpec(check=page_check(8080, "<html")),
+    "babybuddy": AppSpec(check=saved_check(8000, "baby buddy", "/config/data/db.sqlite3", path="/login/")),
+    "ihatemoney": AppSpec(check=web_check(8000, "money", also=_ihatemoney)),
+    "element-web": AppSpec(check=page_check(8080, "element")),
+    "ergo-irc": AppSpec(check=check_ergo),
+    "beaver-habits": AppSpec(check=web_check(8080, "beaver", path="/demo", also=_beaver)),
+    "ezbookkeeping": AppSpec(check=web_check(8080, "ezbookkeeping", also=_ezbookkeeping)),
+    "wishlist": AppSpec(check=saved_check(3280, "wishlist", "/usr/src/app/data/prod.db"), settle=240),
+    "grocy": AppSpec(check=saved_check(80, "grocy", "/config/data/grocy.db", path="/login")),
+    "homer": AppSpec(check=saved_check(8080, "homer", "/www/assets/config.yml")),
+    "glance": AppSpec(check=saved_check(8080, "glance", "/app/config/glance.yml")),
+    "flame": AppSpec(check=web_check(5005, "flame", also=_flame)),
+    "heimdall": AppSpec(check=saved_check(80, "heimdall", "/config/www/app.sqlite")),
+    "node-exporter": AppSpec(check=web_check(9100, "node_cpu_seconds_total", "node_memory_MemAvailable_bytes", path="/metrics")),
+    "snmp-exporter": AppSpec(check=web_check(9116, "snmp")),
+    "karma": AppSpec(check=web_check(8080, "karma", also=_karma), needs="alertmanager", prepare=prepare_karma),
+    "jaeger": AppSpec(check=web_check(16686, "jaeger", also=_jaeger)),
+    "zipkin": AppSpec(check=web_check(9411, "zipkin", path="/zipkin/", also=_zipkin)),
+    "victoria-traces": AppSpec(check=check_victoria_traces),
+    "otel-collector": AppSpec(check=check_otel_collector),
+    "pyroscope": AppSpec(check=web_check(4040, "ready", path="/ready", wait=180)),
+    "perses": AppSpec(check=page_check(8080, "perses")),
+    "openobserve": AppSpec(check=web_check(5080, "openobserve", path="/web/", also=_openobserve)),
+    "goatcounter": AppSpec(check=web_check(8080, "goatcounter")),
+    "liwan": AppSpec(check=web_check(9042, "liwan")),
+    "openhab": AppSpec(check=saved_check(8080, "openhab", "/openhab/userdata/etc", wait=300), settle=300),
+    "domoticz": AppSpec(check=saved_check(8080, "domoticz", "/opt/domoticz/userdata/domoticz.db")),
+    "keycloak": AppSpec(check=web_check(8080, "master", path="/realms/master", wait=240, also=_keycloak), settle=300),
+    "cowrie-honeypot": AppSpec(check=check_cowrie),
+    "openbao": AppSpec(check=check_openbao),
+    # Hangs up on connections that send nothing, so the plain port test does not suit it
+    "ddns-updater": AppSpec(ready=(), check=web_check(8000, "ddns")),
+    "sshwifty": AppSpec(check=web_check(8182, "sshwifty", also=_sshwifty)),
+    "ghost-blog": AppSpec(check=web_check(2368, "ghost", also=_ghost), settle=240),
+    "jenkins": AppSpec(check=check_jenkins, settle=300),
+    "wiremock": AppSpec(check=check_wiremock),
+    "directus": AppSpec(check=check_directus, settle=300),
+    "prefect": AppSpec(check=check_prefect, settle=300),
+    "flipt": AppSpec(check=web_check(8080, "flipt", also=_flipt)),
+    "moto-aws-mock": AppSpec(check=check_moto),
+    "azurite": AppSpec(check=check_azurite),
+    "fake-gcs": AppSpec(check=check_fake_gcs),
+    "athens-goproxy": AppSpec(check=check_athens),
+    "reposilite": AppSpec(check=web_check(8080, "reposilite", also=_reposilite)),
+    "rstudio": AppSpec(check=check_rstudio, settle=240),
+    "marimo": AppSpec(check=check_marimo),
+    "couchdb": AppSpec(check=check_couchdb),
+    "neo4j": AppSpec(check=check_neo4j, settle=240),
+    "questdb": AppSpec(check=check_questdb),
+    "timescaledb": AppSpec(check=check_timescaledb, settle=240),
+    "rqlite": AppSpec(check=check_rqlite),
+    "firebird": AppSpec(check=check_firebird),
+    "mysql": AppSpec(check=check_mysql, settle=240),
+    "kafka": AppSpec(check=check_kafka, settle=240),
+    "kafka-ui": AppSpec(check=check_kafka_ui, settle=240),
+    "activemq-artemis": AppSpec(check=check_artemis, settle=240),
+    "redisinsight": AppSpec(check=saved_check(5540, "redis insight", "/data/redisinsight.db")),
+    "pgweb": AppSpec(check=check_pgweb),
+    "dbgate": AppSpec(check=check_dbgate),
+    "sqlite-web": AppSpec(check=check_sqlite_web),
+    "phpmyadmin": AppSpec(check=check_phpmyadmin, needs="mariadb-db", prepare=prepare_phpmyadmin),
+    "oxigraph": AppSpec(check=check_oxigraph),
+    "localai": AppSpec(check=check_localai, settle=300),
+    "big-agi": AppSpec(check=page_check(3000, "big-agi")),
+    "nextchat": AppSpec(check=web_check(3000, "nextchat", also=_nextchat)),
+    "lobe-chat": AppSpec(check=web_check(3210, "lobe")),
+    "sillytavern": AppSpec(check=basic_page_check(8000, "SILLYTAVERN_BASICAUTHUSER_USERNAME", "SILLYTAVERN_BASICAUTHUSER_PASSWORD"), settle=240),
+    "solr": AppSpec(check=check_solr, settle=240),
+}
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -3770,7 +4457,7 @@ SPECS: dict[str, AppSpec] = {
     "pocketbase": AppSpec(check=check_pocketbase),
     "postgres-db": AppSpec(check=check_postgres),
     "printfarm-ai-watcher": AppSpec(check=check_printfarm_ai),
-    "prometheus": AppSpec(check=check_prometheus),
+    "prometheus": AppSpec(check=check_prometheus, needs="node-exporter", prepare=prepare_prometheus),
     "radicale": AppSpec(check=check_radicale),
     "ros2-foxglove-edge": AppSpec(check=check_ros2, settle=900),
     "searxng": AppSpec(check=check_searxng),
@@ -3830,6 +4517,7 @@ SPECS: dict[str, AppSpec] = {
         ("Verilator and Yosys read it", "printf 'module g(input a, output b); assign b=~a; endmodule\\n' > g.v && verilator --lint-only g.v"
          " && yosys -p 'read_verilog g.v; synth'", "End of script"))),
     "vhdl-fpga-lab": AppSpec(tiers=(2,), stays_up=False, check=check_vhdl),
+    **BATCH9_SPECS,
 }
 
 

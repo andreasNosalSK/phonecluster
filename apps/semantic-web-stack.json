@@ -1,0 +1,26 @@
+{
+  "name": "semantic-web-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "oxigraph",
+    "marimo",
+    "stack"
+  ],
+  "hardware_notes": "Store RDF in Oxigraph and query it from marimo notebooks.",
+  "description": "Linked data with SPARQL and Python",
+  "services": [
+    {
+      "app": "oxigraph",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

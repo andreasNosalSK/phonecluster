@@ -1,0 +1,33 @@
+{
+  "name": "photo-editing-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "gimp",
+    "darktable",
+    "mazanoke",
+    "stack"
+  ],
+  "hardware_notes": "darktable develops RAW photos, GIMP retouches them and Mazanoke makes them small enough to send. The two editors want phones with 4 GB RAM.",
+  "description": "Photo editing: develop, retouch and shrink pictures",
+  "services": [
+    {
+      "app": "gimp",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "darktable",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

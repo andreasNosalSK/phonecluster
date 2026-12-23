@@ -1,0 +1,26 @@
+{
+  "name": "music-server-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "swingmusic",
+    "navidrome",
+    "stack"
+  ],
+  "hardware_notes": "Swing Music has the nicer browser player; Navidrome works with Subsonic phone apps. Give both a copy of the same music folder.",
+  "description": "Your music in the browser and in phone apps",
+  "services": [
+    {
+      "app": "swingmusic",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

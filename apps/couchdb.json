@@ -1,0 +1,72 @@
+{
+  "name": "couchdb",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "couchdb",
+    "nosql",
+    "documents",
+    "sync"
+  ],
+  "hardware_notes": "JSON documents over HTTP, with sync for offline apps. The admin page is at /_utils. Login: pc apps credentials couchdb.",
+  "description": "Apache CouchDB: a document database that syncs (9280/tcp, generated login)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "couchdb",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5984,
+      "expose": 9280,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5984,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "COUCHDB_USER": "phonecluster",
+    "COUCHDB_PASSWORD": "{{secret:couchdb}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "couchdb:3.5.4",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/opt/couchdb/data"
+        },
+        {
+          "subpath": "etc",
+          "container": "/opt/couchdb/etc/local.d"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "s3-lab-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "versitygw",
+    "seaweedfs",
+    "stack"
+  ],
+  "hardware_notes": "Versity keeps objects as normal files, SeaweedFS is faster with many small ones. Versity has generated keys; SeaweedFS has no login, so limit it with --allow-from.",
+  "description": "S3 storage two ways",
+  "services": [
+    {
+      "app": "versitygw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "seaweedfs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

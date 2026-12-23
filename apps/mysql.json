@@ -1,0 +1,78 @@
+{
+  "name": "mysql",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "mysql",
+    "sql",
+    "database",
+    "uniza-fri"
+  ],
+  "hardware_notes": "For software that insists on real MySQL; mariadb-db is lighter. Database labdb, user phonecluster: pc apps credentials mysql.",
+  "description": "MySQL 8.4: the database many courses and apps expect (9288/tcp, generated logins)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "mysql",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3306,
+      "expose": 9288,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3306,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "MYSQL_ROOT_PASSWORD": "{{secret:mysql-root}}",
+    "MYSQL_USER": "phonecluster",
+    "MYSQL_PASSWORD": "{{secret:mysql}}",
+    "MYSQL_DATABASE": "labdb"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "mysql:8.4.13",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/var/lib/mysql"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/var/run/mysqld:rw,nosuid,nodev,mode=1777"
+      ],
+      "command": [
+        "mysqld",
+        "--innodb-buffer-pool-size=128M",
+        "--performance-schema=OFF"
+      ]
+    }
+  }
+}

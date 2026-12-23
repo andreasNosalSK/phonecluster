@@ -9,16 +9,60 @@ The first signed release. It turns spare phones into one small Linux cluster wit
 and the `pc` command. Nothing before it was published as a release.
 
 **Highlights**
-- **366 ready-made profiles** (285 apps and 81 stacks) in 15 categories, hardened and with pinned image versions.
+- **566 ready-made profiles** (376 apps and 190 stacks) in 15 categories, hardened and with pinned image versions.
 - **Easy setup:** one command for the Master, then `pc add` for each phone: Android, Ubuntu Touch, postmarketOS and other Linux phones.
 - **A web dashboard** made for old phones, and `pc btop` for the whole cluster in the terminal.
-- **Runs unattended:** scheduled and checked backups, automatic failover, battery and heat protection, alerts on your phone.
+- **Runs unattended:** scheduled and checked backups, automatic failover, battery, heat and power-cut protection, alerts on your phone.
 - **Secure by default:** pinned TLS between Master and phones, generated logins, and signed releases you can verify.
 
 **Already running PhoneCluster from `main`?** `pc update --sync` moves you to this release. To accept only signed releases
 from then on, trust the release key once: see [release keys](docs/release-keys/README.md).
 
 ### Added
+- **Protection against power cuts** (`pc ups`, on for new clusters; `pc ups config --enable` turns it on for existing ones):
+  - **Noticing it:** when more than half of the charging phones run on battery for a minute, the Master treats it as a power cut, shows it under Needs attention and holds back failovers, scheduled backups and app updates.
+  - **Saving battery:** heavy apps pause first and the others below 60 %. At 15 % a phone stops everything cleanly, databases last, so the data is on disk before it switches off.
+  - **Coming back:** paused apps start by themselves once the phone charges again, databases first. A phone remembers what it paused across a restart, and recovers on its own if the Master is gone.
+  - **Where to see it:** `pc ups status`, `pc ups plan` (what would happen, without doing it), `pc ups resume`, and a Power cuts card in the dashboard. See [setup guide 2c](docs/SETUP_GUIDE.md).
+- **Prometheus collects from other phones:** list them in the `SCRAPE_TARGETS` setting, or edit `prometheus.yml` in its data folder, which is never overwritten. The new `node-exporter` app supplies a phone's numbers.
+- **200 more profiles: 91 apps and 109 templates.** Every app has a container check, and `pc apps list --category <name>` shows them all:
+  - **Media & Creative:**
+    - Apps: `calibre-web`, `gimp`, `pigallery2`, `sabnzbd`, `swingmusic`, `tautulli`.
+    - Templates: `comic-corner-stack`, `ebook-shelf-stack`, `family-photos-stack`, `music-automation-stack`, `music-server-stack`, `photo-editing-stack`, `plex-companion-stack`, `podcast-audiobook-stack`, `stream-studio-stack`, `usenet-media-stack`, `watch-tracker-stack`.
+  - **Files, Sync & Backup:**
+    - Apps: `enclosed`, `psitransfer`, `rclone-webdav`, `transfer-sh`, `versitygw`.
+    - Templates: `backup-lab-stack`, `cli-share-stack`, `family-cloud-stack`, `file-drop-stack`, `network-folder-stack`, `offsite-backup-stack`, `s3-lab-stack`, `secure-share-stack`.
+  - **Notes, Wikis & Reading:**
+    - Apps: `commafeed`, `dokuwiki`, `fusion-rss`, `rsshub`, `shiori`, `siyuan`, `wiki-go`.
+    - Templates: `bookmark-keeper-stack`, `class-notes-stack`, `light-notes-stack`, `markdown-files-stack`, `news-desk-stack`, `obsidian-anywhere-stack`, `offline-library-stack`, `wiki-choice-stack`, `zettelkasten-stack`.
+  - **Office & Documents:**
+    - Apps: `docuseal`, `papra`, `plantuml`, `wbo-whiteboard`.
+    - Templates: `data-tables-stack`, `diagram-desk-stack`, `paper-free-home-stack`, `pdf-workshop-stack`, `remote-desk-stack`, `small-office-stack`, `teacher-desk-stack`.
+  - **Home & Family:**
+    - Apps: `babybuddy`, `beaver-habits`, `element-web`, `ergo-irc`, `ezbookkeeping`, `grocy`, `ihatemoney`, `kanboard`, `super-productivity`, `tasks-md`, `wishlist`.
+    - Templates: `car-and-travel-stack`, `digital-frame-stack`, `flat-share-stack`, `gift-planner-stack`, `home-inventory-stack`, `household-money-stack`, `irc-corner-stack`, `kanban-board-stack`, `kitchen-stack`, `matrix-chat-stack`, `new-parents-stack`, `personal-goals-stack`, `self-care-stack`.
+  - **Smart Home & IoT:**
+    - Apps: `domoticz`, `openhab`.
+    - Templates: `camera-watch-stack`, `domoticz-home-stack`, `energy-history-stack`, `openhab-home-stack`, `sensor-node-stack`, `smart-home-choice-stack`, `voice-home-stack`.
+  - **Network & Security:**
+    - Apps: `cowrie-honeypot`, `ddns-updater`, `keycloak`, `openbao`, `sshwifty`.
+    - Templates: `dns-choice-stack`, `home-domain-stack`, `login-server-stack`, `remote-access-stack`, `secret-keeper-stack`, `security-lab-stack`, `speed-history-stack`.
+  - **Monitoring & Alerts:**
+    - Apps: `flame`, `glance`, `goatcounter`, `heimdall`, `homer`, `jaeger`, `karma`, `liwan`, `node-exporter`, `openobserve`, `otel-collector`, `perses`, `pyroscope`, `snmp-exporter`, `victoria-traces`, `zipkin`.
+    - Templates: `alert-desk-stack`, `all-in-one-logs-stack`, `bookmarks-portal-stack`, `network-devices-stack`, `open-dashboards-stack`, `phone-metrics-stack`, `profiling-stack`, `start-page-choice-stack`, `trace-viewer-stack`, `tracing-lab-stack`, `uptime-duo-stack`, `victoria-full-stack`, `web-stats-stack`, `website-watch-stack`.
+  - **Developer & Web Tools:**
+    - Apps: `athens-goproxy`, `azurite`, `directus`, `fake-gcs`, `flipt`, `ghost-blog`, `jenkins`, `moto-aws-mock`, `prefect`, `reposilite`, `wiremock`.
+    - Templates: `api-workshop-stack`, `backend-kit-stack`, `blog-stack`, `cloud-mock-stack`, `code-and-ci-stack`, `data-pipeline-stack`, `feature-flags-stack`, `headless-cms-stack`, `java-build-stack`, `package-cache-stack`, `python-course-stack`, `team-automation-stack`.
+  - **Databases & Messaging:**
+    - Apps: `activemq-artemis`, `couchdb`, `dbgate`, `firebird`, `kafka`, `kafka-ui`, `mysql`, `neo4j`, `oxigraph`, `pgweb`, `phpmyadmin`, `questdb`, `redisinsight`, `rqlite`, `sqlite-web`, `timescaledb`.
+    - Templates: `document-db-stack`, `graph-compare-stack`, `kafka-lab-stack`, `messaging-lab-stack`, `mysql-admin-stack`, `postgres-tools-stack`, `redis-lab-stack`, `semantic-web-stack`, `sql-sampler-stack`, `sqlite-everywhere-stack`, `timeseries-lab-stack`, `universal-db-client-stack`.
+  - **Local AI & Search:**
+    - Apps: `big-agi`, `lobe-chat`, `localai`, `nextchat`, `sillytavern`, `solr`.
+    - Templates: `local-llm-choice-stack`, `ollama-chat-choice-stack`, `search-lab-stack`, `story-ai-stack`.
+  - **Engineering & Science:**
+    - Apps: `marimo`, `rstudio`.
+    - Templates: `chip-design-stack`, `circuit-design-stack`, `data-science-stack`, `iot-course-stack`, `statistics-lab-stack`.
+  - **Public default logins:** Baby Buddy, Calibre-Web, Domoticz, Grocy, Kanboard, PiGallery 2, Shiori and Wiki-Go start with a login everybody knows and offer no setting for it. Their notes say so: change it right after deploying.
 - **`pc btop`, a match for the real btop** (`pc top` still works and opens the same view; `pc top --classic` is the old one):
   - **Look:** btop's layout and exact default colours, braille graphs with colour gradients, titles and keys in the box borders, a graph for each kind of memory, disk activity, processes that fade with distance, and a CPU history per process.
   - **For a cluster:** the CPU graph shows the total above the line and the busiest phone below it. Every core of every phone is listed, or one line per phone when they do not all fit.
@@ -235,6 +279,8 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **A real-container check for every app:** the last 76 apps without one (62 container apps such as Home Assistant, Grafana, Mealie and Audiobookshelf, and 14 Debian-only toolchains) are now started and used like a person would: signing in, saving something, compiling, simulating or slicing. A unit test keeps new apps from being added without a check.
 
 ### Changed
+- **Less work for the phones:** a worker checks all its containers with one Docker command instead of one per app, which saves roughly a quarter of a CPU core with ten apps (measured on a PC). On battery it also checks its health and apps less often.
+- **Faster app list:** the dashboard downloads over a third less for the same number of profiles.
 - **Clearer catalog categories:** the 10 categories became 15, each named for what the apps are for.
   - **The catch-alls are split up:** "Homelab" (111 profiles) and "IT" (64) became Media & Creative; Files, Sync & Backup; Notes, Wikis & Reading; Office & Documents; Home & Family; Smart Home & IoT; Network & Security; Monitoring & Alerts; Developer & Web Tools; and Databases & Messaging.
   - **Gaming** is split into Game Servers and Emulators & Retro.

@@ -1,0 +1,33 @@
+{
+  "name": "code-and-ci-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "devops-forgejo",
+    "woodpecker-agent",
+    "docker-registry",
+    "stack"
+  ],
+  "hardware_notes": "Connect the Woodpecker agent to your Woodpecker server; Forgejo stores code and the registry the finished images.",
+  "description": "Code, builds and images",
+  "services": [
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "woodpecker-agent",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docker-registry",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

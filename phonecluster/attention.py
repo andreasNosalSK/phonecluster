@@ -38,7 +38,8 @@ def _ago(ts: Any, now: float) -> str:
 
 def collect(*, login_required: bool, backups: dict[str, Any] | None = None, failover: dict[str, Any] | None = None,
             radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
-            nodes: list[dict[str, Any]] | None = None, now: float | None = None) -> list[dict[str, Any]]:
+            nodes: list[dict[str, Any]] | None = None, power: dict[str, Any] | None = None,
+            now: float | None = None) -> list[dict[str, Any]]:
     """Problems worth the owner's time, worst first. Inputs that are None were not available."""
     t = time.time() if now is None else float(now)
     items: list[dict[str, Any]] = []
@@ -51,6 +52,30 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
             "Remote access is set up, so anyone who reaches the dashboard can control the cluster."
             if remote_on else "Anyone on your network can use this dashboard and change the cluster.",
             command="pc dashboard-login on", tab="settings"))
+
+    pw = power or {}
+    if pw.get("enabled"):
+        paused = [str(a.get("name")) for a in pw.get("shed_apps") or [] if isinstance(a, dict)]
+        waiting = [str(a.get("name")) for a in pw.get("ready_to_resume") or [] if isinstance(a, dict)]
+        if pw.get("state") in ("blackout", "critical_floor"):
+            low = pw.get("state") == "critical_floor"
+            pcts = [r["battery_pct"] for r in pw.get("monitored_nodes") or []
+                    if r.get("status") == "DISCHARGING" and isinstance(r.get("battery_pct"), int)]
+            detail = f"Running on battery for {_ago(pw.get('outage_started_at'), t) or 'a moment'}"
+            detail += f", lowest phone at {min(pcts)}%. " if pcts else ". "
+            detail += f"Paused: {', '.join(paused)}." if paused else "Nothing had to be paused yet."
+            items.append(_item("power-cut", "bad", "Power cut: batteries nearly empty" if low else "Power cut", detail,
+                               command="pc ups status", tab="setup"))
+        elif waiting and not (pw.get("config") or {}).get("auto_resume_on_recovery", True):
+            items.append(_item("power-resume", "warn", "Apps are still paused after a power cut", ", ".join(waiting),
+                               command="pc ups resume", tab="setup"))
+        elif any(a.get("error") for a in pw.get("ready_to_resume") or [] if isinstance(a, dict)):
+            bad = [str(a.get("name")) for a in pw["ready_to_resume"] if a.get("error")]
+            items.append(_item("power-resume", "bad", "Some apps did not start again after a power cut", ", ".join(bad),
+                               command="pc ups resume", tab="setup"))
+        if (pw.get("mains") or {}).get("error"):
+            items.append(_item("power-ups", "warn", "The UPS cannot be reached", str(pw["mains"]["error"]),
+                               command="pc ups status", tab="setup"))
 
     for n in nodes or []:
         nid = str(n.get("id") or n.get("node_id") or "?")
@@ -194,6 +219,7 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
         radios=safe("radios", lambda: radios_view(cfg)),
         remote=safe("remote", lambda: remote_view(cfg)),
         nodes=nodes,
+        power=safe("power", lambda: controller.ups_guard.status()) if hasattr(controller, "ups_guard") else None,
     )
 
 

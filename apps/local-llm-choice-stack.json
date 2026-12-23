@@ -1,0 +1,26 @@
+{
+  "name": "local-llm-choice-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "localai",
+    "nextchat",
+    "stack"
+  ],
+  "hardware_notes": "Set NextChat's BASE_URL to the LocalAI phone and use LocalAI's generated key. LocalAI wants 4 GB RAM.",
+  "description": "A local AI server with a light chat page",
+  "services": [
+    {
+      "app": "localai",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nextchat",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

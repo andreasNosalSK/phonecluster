@@ -1,0 +1,33 @@
+{
+  "name": "personal-goals-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "beaver-habits",
+    "super-productivity",
+    "vikunja",
+    "stack"
+  ],
+  "hardware_notes": "Beaver Habits for daily habits, Super Productivity for focused work and Vikunja for shared lists.",
+  "description": "Habits, focus and to-dos",
+  "services": [
+    {
+      "app": "beaver-habits",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "super-productivity",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vikunja",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

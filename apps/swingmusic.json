@@ -1,0 +1,73 @@
+{
+  "name": "swingmusic",
+  "type": "app",
+  "mode": "service",
+  "category": "media",
+  "tags": [
+    "swingmusic",
+    "music",
+    "player",
+    "media"
+  ],
+  "hardware_notes": "Browser music player with albums, artists, mixes and lyrics. Put music in docker-data/swingmusic/music. The first visit creates the admin, so open it right after deploying.",
+  "description": "Swing Music: a fast player for your own music files (9202/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 256,
+  "max_ram_mb": 1024,
+  "max_cpus": 2.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "swingmusic",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 1970,
+      "expose": 9202,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 1970,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/swingmx/swingmusic:v3.1.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "config",
+          "container": "/config"
+        },
+        {
+          "subpath": "music",
+          "container": "/music"
+        }
+      ],
+      "env": {
+        "HOME": "/config"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

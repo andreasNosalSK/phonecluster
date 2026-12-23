@@ -27,6 +27,12 @@ class _FakeEngine:
         return ["docker", *args]
 
 
+def _inspect_reply(argv: list[str]) -> str:
+    """What `docker inspect` prints for one container, or one named line each for several."""
+    names = [a for a in argv if a.startswith("pc-app-")]
+    return "".join((f"/{n}|" if len(names) > 1 else "") + "running|0|abcdef123456\n" for n in names)
+
+
 def _make_docker_svc(
     name: str,
     *,
@@ -110,7 +116,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                 def fake_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
                     if "inspect" in argv:
                         inspections["n"] += 1
-                    return subprocess.CompletedProcess(argv, 0, stdout="running|0|abcdef123456\n", stderr="")
+                    return subprocess.CompletedProcess(argv, 0, stdout=_inspect_reply(argv), stderr="")
 
                 svcs = [_make_docker_svc(f"app-{i:02d}", ram_mb=64) for i in range(count)]
                 server, state, stop, thread, token = self._start_worker(Path(td), svcs, fake_runner)
@@ -123,10 +129,11 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                     # Strictly ZERO engine inspections triggered by /health reads
                     self.assertEqual(inspections["n"], 0)
 
-                    # Explicit GET /services stays fresh and inspects all Docker containers
+                    # Explicit GET /services stays fresh: one engine process looks at all containers
                     listed = self._http_get(server.server_port, "/services", token)
                     self.assertEqual(len(listed["services"]), count)
-                    self.assertEqual(inspections["n"], count)
+                    self.assertEqual(inspections["n"], min(count, 1))
+                    self.assertTrue(all(sup_ok for sup_ok in state.supervisor._last_inspect_ok.values()))
                 finally:
                     stop.set()
                     server.shutdown()
@@ -144,7 +151,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                     inspections["n"] += 1
                     entered.set()
                     release.wait(timeout=5.0)
-                return subprocess.CompletedProcess(argv, 0, stdout="running|2|deadbeef1234\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=_inspect_reply(argv), stderr="")
 
             svcs = [_make_docker_svc(f"svc-{i}") for i in range(4)]
             server, state, stop, thread, token = self._start_worker(Path(td), svcs, blocking_runner)
@@ -169,7 +176,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                 release.set()
                 refresh_t.join(timeout=2.0)
                 t_coal.join(timeout=2.0)
-                self.assertEqual(inspections["n"], 4)
+                self.assertEqual(inspections["n"], 1)
                 health2 = self._http_get(server.server_port, "/health", token)
                 self.assertIsNotNone(health2.get("service_snapshot_age_sec"))
                 self.assertGreaterEqual(health2["service_snapshot_age_sec"], 0.0)

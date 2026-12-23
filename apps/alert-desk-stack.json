@@ -1,0 +1,33 @@
+{
+  "name": "alert-desk-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "alertmanager",
+    "karma",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Alertmanager groups alerts, Karma shows and silences them and ntfy brings them to your phone.",
+  "description": "Alerts sorted on one board",
+  "services": [
+    {
+      "app": "alertmanager",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "karma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

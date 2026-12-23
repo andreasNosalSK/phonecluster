@@ -1,0 +1,26 @@
+{
+  "name": "camera-watch-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mediamtx-cam-hub",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "MediaMTX collects the camera streams; send a message to ntfy from your own motion script.",
+  "description": "Old phones as cameras with alerts",
+  "services": [
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

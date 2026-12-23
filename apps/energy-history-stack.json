@@ -1,0 +1,33 @@
+{
+  "name": "energy-history-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "timescaledb",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Let Node-RED or Home Assistant write readings to TimescaleDB; Grafana reads them as ordinary PostgreSQL.",
+  "description": "Keep years of energy and climate readings",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "timescaledb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "news-desk-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "rsshub",
+    "commafeed",
+    "readeck",
+    "stack"
+  ],
+  "hardware_notes": "RSSHub makes feeds for sites without one, CommaFeed reads them and Readeck keeps articles for later.",
+  "description": "News: make feeds, read them, save the best",
+  "services": [
+    {
+      "app": "rsshub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "commafeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "readeck",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

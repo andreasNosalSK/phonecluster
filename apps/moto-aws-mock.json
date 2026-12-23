@@ -1,0 +1,66 @@
+{
+  "name": "moto-aws-mock",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "moto-aws-mock",
+    "aws",
+    "mock",
+    "testing"
+  ],
+  "hardware_notes": "Imitates S3, DynamoDB, SQS, EC2 and many other AWS services. Use --endpoint-url http://<phone>:9270 with any made-up keys. Everything is lost on restart.",
+  "description": "Moto: a pretend AWS for tests (9270/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "moto-aws-mock",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5000,
+      "expose": 9270,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5000,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "motoserver/moto:5.2.7",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {
+        "HOME": "/tmp"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

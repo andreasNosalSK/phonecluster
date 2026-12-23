@@ -1,0 +1,76 @@
+{
+  "name": "ergo-irc",
+  "type": "app",
+  "mode": "service",
+  "category": "home",
+  "tags": [
+    "ergo-irc",
+    "irc",
+    "chat"
+  ],
+  "hardware_notes": "IRC with accounts and history built in, about 30 MB RAM. Connect any IRC app to port 9231 (TLS, self-signed). The operator password is printed once in the app's log.",
+  "description": "Ergo: a modern IRC chat server (9230 plain, 9231 encrypted)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 32,
+  "max_ram_mb": 192,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "ergo-irc",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 6667,
+      "expose": 9230,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 6697,
+      "expose": 9231,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 6667,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "ghcr.io/ergochat/ergo:v2.19.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "ircd",
+          "container": "/ircd"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

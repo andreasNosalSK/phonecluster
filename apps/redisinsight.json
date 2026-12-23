@@ -1,0 +1,75 @@
+{
+  "name": "redisinsight",
+  "type": "app",
+  "mode": "service",
+  "category": "databases",
+  "tags": [
+    "redisinsight",
+    "redis",
+    "valkey",
+    "admin",
+    "web-ui"
+  ],
+  "hardware_notes": "Browse keys, run commands and watch memory use of the redis-cache or valkey app. No login of its own; saved connections are encrypted.",
+  "description": "Redis Insight: look into Redis and Valkey (9294/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 192,
+  "max_ram_mb": 512,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "redisinsight",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 5540,
+      "expose": 9294,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 5540,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "RI_ENCRYPTION_KEY": "{{secret:redisinsight}}",
+    "RI_ACCEPT_TERMS_AND_CONDITIONS": "false"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "redis/redisinsight:3.12.0",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/data"
+        }
+      ],
+      "env": {
+        "HOME": "/data"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

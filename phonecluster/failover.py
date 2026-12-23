@@ -499,6 +499,11 @@ class FailoverManager:
         unhandled = [n for n in sorted(workers) if (w := self.tracker.nodes.get(n)) and w.state == DOWN and not w.handled]
         with self._queued_lock:
             held = dict(self._held_moves)
+        if (unhandled or held) and self._power_hold():
+            if not self._held_alerted:
+                self._held_alerted = True
+                self._event("held", f"No apps are being moved: {self._power_hold()}")
+            return self._drain(planned)
         if unhandled or held:
             if too_many_down(len(workers), len(down), pol.max_down_fraction):
                 if not self._held_alerted:
@@ -711,8 +716,16 @@ class FailoverManager:
         w = self.tracker.nodes.get(node_id)
         return w is not None and w.state == DOWN
 
+    def _power_hold(self) -> str:
+        """Phones that go dark in a power cut come back by themselves; moving their apps would only add load."""
+        guard = getattr(self.controller, "ups_guard", None)
+        return guard.hold_reason() if guard is not None else ""
+
     def _outage_hold(self, pol: FailoverPolicy, snaps: list[Any]) -> str:
         """Resample the down fraction from the tracker and a fresh poll. Returns why to hold, or ''."""
+        why = self._power_hold()
+        if why:
+            return why
         workers = set(self._worker_ids())
         states = dict(self.tracker.nodes)
         down = {n for n in workers if states.get(n, NodeWatch()).state in (DOWN, SUSPECT)}

@@ -1,0 +1,33 @@
+{
+  "name": "python-course-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "marimo",
+    "code-server",
+    "pypiserver",
+    "stack"
+  ],
+  "hardware_notes": "marimo for notebooks, code-server for projects and pypiserver for the packages the class writes.",
+  "description": "Python course in the browser",
+  "services": [
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "code-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pypiserver",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

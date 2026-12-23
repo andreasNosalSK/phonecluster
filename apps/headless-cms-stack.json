@@ -1,0 +1,26 @@
+{
+  "name": "headless-cms-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "directus",
+    "static-site",
+    "stack"
+  ],
+  "hardware_notes": "Edit content in Directus and let your static site fetch it through the API.",
+  "description": "Content in Directus, pages on your own site",
+  "services": [
+    {
+      "app": "directus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

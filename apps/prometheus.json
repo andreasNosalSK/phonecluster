@@ -3,29 +3,61 @@
   "type": "app",
   "mode": "service",
   "category": "monitoring",
-  "tags": ["prometheus", "metrics", "tsdb", "observability"],
-  "hardware_notes": "ARM64 Prometheus metrics scraper & TSDB on Tier 3 Snap Docker (9090/tcp) with Snap-safe data mount.",
+  "tags": [
+    "prometheus",
+    "metrics",
+    "tsdb",
+    "observability"
+  ],
+  "hardware_notes": "Collects metrics (9090/tcp). List what to read in SCRAPE_TARGETS, e.g. --env SCRAPE_TARGETS=192.168.1.20:9240,192.168.1.21:9240 for phones with node-exporter. Rules and extra jobs go in docker-data/prometheus/config. No login: limit it with --allow-from.",
   "description": "Prometheus Time-Series Metrics Collector & Alerting Engine (9090/tcp)",
   "arch": "arm64",
   "min_ram_mb": 256,
   "max_ram_mb": 1024,
   "max_cpus": 2.0,
   "thermal_pausable": false,
-  "preferred_tiers": [3],
+  "preferred_tiers": [
+    3
+  ],
   "persistent_dir": "prometheus",
   "ports": [
-    { "proto": "tcp", "internal": 9090, "expose": 9090 }
+    {
+      "proto": "tcp",
+      "internal": 9090,
+      "expose": 9090
+    }
   ],
-  "healthcheck": { "tcp": 9090, "interval_sec": 30 },
-  "env_defaults": {},
+  "healthcheck": {
+    "tcp": 9090,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "SCRAPE_TARGETS": ""
+  },
   "adapters": {
     "tier3_docker": {
       "image": "prom/prometheus:latest",
       "network_mode": "bridge",
-      "mounts": [{ "subpath": "data", "container": "/prometheus" }],
+      "mounts": [
+        {
+          "subpath": "data",
+          "container": "/prometheus"
+        },
+        {
+          "subpath": "config",
+          "container": "/config"
+        }
+      ],
       "env": {},
       "run_as_worker_user": true,
-      "cap_drop": ["ALL"]
+      "cap_drop": [
+        "ALL"
+      ],
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "set -e\nmkdir -p /config/targets /config/rules\n[ -f /config/prometheus.yml ] || cat > /config/prometheus.yml <<'YML'\nglobal:\n  scrape_interval: 15s\n  evaluation_interval: 15s\nrule_files: [/config/rules/*.yml]\nscrape_configs:\n  - job_name: prometheus\n    static_configs: [{targets: [\"localhost:9090\"]}]\n  - job_name: phones\n    file_sd_configs: [{files: [/config/targets/*.yml]}]\nYML\nif [ -n \"$SCRAPE_TARGETS\" ]; then\n  echo \"- targets: [\\\"$(echo \"$SCRAPE_TARGETS\" | tr -d ' \"' | sed 's/,/\",\"/g')\\\"]\" > /config/targets/settings.yml\nelse rm -f /config/targets/settings.yml; fi\nexec /bin/prometheus --config.file=/config/prometheus.yml --storage.tsdb.path=/prometheus"
+      ]
     }
   }
 }

@@ -945,6 +945,11 @@ class AutoUpdateEngine:
             if unattended and not au.enabled and not force:
                 return {"ok": True, "status": "disabled", "message": "Auto-update is disabled (auto_update.enabled=false)"}
 
+            guard = getattr(self.controller, "ups_guard", None)
+            power = guard.hold_reason() if guard is not None and unattended and not force else ""
+            if power:
+                return {"ok": True, "status": "deferred_power", "message": f"Auto-update waits: {power}."}
+
             if unattended and not force and not is_within_maintenance_window(au.maintenance_window):
                 return {
                     "ok": True,

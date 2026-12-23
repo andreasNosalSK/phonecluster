@@ -1,0 +1,74 @@
+{
+  "name": "beaver-habits",
+  "type": "app",
+  "mode": "service",
+  "category": "home",
+  "tags": [
+    "beaver-habits",
+    "habits",
+    "tracker"
+  ],
+  "hardware_notes": "Tick off habits day by day, without goals or guilt. Create your account on the first visit. Data is in docker-data/beaver-habits/user.",
+  "description": "Beaver Habits: a simple habit tracker (9232/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 128,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "beaver-habits",
+  "require_cluster_login": true,
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9232,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "HABITS_STORAGE": "USER_DISK",
+    "JWT_SECRET": "{{secret:beaver-habits}}",
+    "RESET_PASSWORD_TOKEN_SECRET": "{{secret:beaver-habits-reset}}"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "daya0576/beaverhabits:0.11.1",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "user",
+          "container": "/app/.user"
+        }
+      ],
+      "env": {
+        "HOME": "/app/.user"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

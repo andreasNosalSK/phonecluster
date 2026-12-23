@@ -1,0 +1,60 @@
+{
+  "name": "node-exporter",
+  "type": "app",
+  "mode": "service",
+  "category": "monitoring",
+  "tags": [
+    "node-exporter",
+    "prometheus",
+    "metrics"
+  ],
+  "hardware_notes": "Publishes the phone's load, memory and temperature. Add <phone>:9240 to the prometheus app's SCRAPE_TARGETS setting to collect them. No login: limit it with --allow-from <Prometheus phone>.",
+  "description": "Prometheus node exporter: a phone's CPU and memory numbers (9240/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 16,
+  "max_ram_mb": 64,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "node-exporter",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 9100,
+      "expose": 9240,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 9100,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "prom/node-exporter:v1.13.1",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true
+    }
+  }
+}

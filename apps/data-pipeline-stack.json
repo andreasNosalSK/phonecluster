@@ -1,0 +1,33 @@
+{
+  "name": "data-pipeline-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "prefect",
+    "postgres-db",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Prefect runs your Python jobs, PostgreSQL stores the results and Grafana shows them.",
+  "description": "Scheduled data jobs with results in graphs",
+  "services": [
+    {
+      "app": "prefect",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

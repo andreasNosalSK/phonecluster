@@ -1,0 +1,26 @@
+{
+  "name": "trace-viewer-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "jaeger",
+    "zipkin",
+    "stack"
+  ],
+  "hardware_notes": "Both keep traces in memory and need no setup, good for a microservices course.",
+  "description": "Compare the two classic tracing tools",
+  "services": [
+    {
+      "app": "jaeger",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "zipkin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

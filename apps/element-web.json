@@ -1,0 +1,66 @@
+{
+  "name": "element-web",
+  "type": "app",
+  "mode": "service",
+  "category": "home",
+  "tags": [
+    "element-web",
+    "matrix",
+    "chat"
+  ],
+  "hardware_notes": "Web client for the matrix-conduit app or any Matrix server. Choose your homeserver on the sign-in page.",
+  "description": "Element: chat in the browser for your Matrix server (9229/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 24,
+  "max_ram_mb": 128,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "element-web",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9229,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ELEMENT_WEB_PORT": "8080"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "vectorim/element-web:v1.12.38",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev,mode=1777",
+        "/run:rw,nosuid,nodev,mode=1777",
+        "/var/cache/nginx:rw,nosuid,nodev,mode=1777"
+      ]
+    }
+  }
+}

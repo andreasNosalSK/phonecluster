@@ -1,0 +1,72 @@
+{
+  "name": "jenkins",
+  "type": "app",
+  "mode": "service",
+  "category": "dev",
+  "tags": [
+    "jenkins",
+    "ci",
+    "build",
+    "automation"
+  ],
+  "hardware_notes": "Classic CI server. The first visit asks for a password that Jenkins writes to docker-data/jenkins/home/secrets/initialAdminPassword and its log. Needs about 600 MB RAM.",
+  "description": "Jenkins: build and test automation (9265/tcp)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 512,
+  "max_ram_mb": 1536,
+  "max_cpus": 2.0,
+  "thermal_pausable": true,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "jenkins",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 8080,
+      "expose": 9265,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 8080,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "jenkins/jenkins:2.580.3-lts-jdk21",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "home",
+          "container": "/var/jenkins_home"
+        }
+      ],
+      "env": {
+        "HOME": "/var/jenkins_home",
+        "JAVA_OPTS": "-Xmx768m"
+      },
+      "no_new_privileges": true,
+      "pids_limit": 512,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

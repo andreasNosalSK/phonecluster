@@ -1,0 +1,33 @@
+{
+  "name": "wiki-choice-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "dokuwiki",
+    "wikijs",
+    "otterwiki",
+    "stack"
+  ],
+  "hardware_notes": "DokuWiki stores plain text files, Wiki.js has the richest editor and Otter Wiki keeps history in Git. Remove the ones you do not keep.",
+  "description": "Three wikis to try before you choose",
+  "services": [
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wikijs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "otterwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

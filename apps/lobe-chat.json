@@ -1,0 +1,65 @@
+{
+  "name": "lobe-chat",
+  "type": "app",
+  "mode": "service",
+  "category": "ai",
+  "tags": [
+    "lobe-chat",
+    "chat",
+    "llm"
+  ],
+  "hardware_notes": "Chat with assistants and plugins, using the ollama app at ollama.cluster:11434 or online services. Chats stay in your browser. Access code: pc apps credentials lobe-chat.",
+  "description": "LobeChat: a polished chat page for AI models (9303/tcp, generated access code)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 384,
+  "max_ram_mb": 1024,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "lobe-chat",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 3210,
+      "expose": 9303,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 3210,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "ACCESS_CODE": "{{secret:lobe-chat}}",
+    "OLLAMA_PROXY_URL": "http://ollama.cluster:11434"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "lobehub/lobe-chat:1.143.3",
+      "network_mode": "bridge",
+      "mounts": [],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ]
+    }
+  }
+}

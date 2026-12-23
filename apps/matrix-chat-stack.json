@@ -1,0 +1,26 @@
+{
+  "name": "matrix-chat-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "matrix-conduit",
+    "element-web",
+    "stack"
+  ],
+  "hardware_notes": "Conduit is the Matrix server, Element the chat page. Enter the Conduit phone's address as homeserver.",
+  "description": "Private chat for family and friends",
+  "services": [
+    {
+      "app": "matrix-conduit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "element-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

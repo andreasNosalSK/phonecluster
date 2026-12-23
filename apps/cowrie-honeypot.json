@@ -1,0 +1,89 @@
+{
+  "name": "cowrie-honeypot",
+  "type": "app",
+  "mode": "service",
+  "category": "network",
+  "tags": [
+    "cowrie-honeypot",
+    "honeypot",
+    "ssh",
+    "security"
+  ],
+  "hardware_notes": "Pretends to be a badly protected server and logs what attackers try. Nothing on it is real. Attempts are in docker-data/cowrie-honeypot/log. Never forward your real SSH port to it.",
+  "description": "Cowrie: a fake SSH server that records intruders (9259 SSH, 9260 Telnet)",
+  "arch": "any",
+  "arches": [
+    "arm64",
+    "amd64"
+  ],
+  "min_ram_mb": 96,
+  "max_ram_mb": 384,
+  "max_cpus": 1.0,
+  "thermal_pausable": false,
+  "preferred_tiers": [
+    3
+  ],
+  "persistent_dir": "cowrie-honeypot",
+  "ports": [
+    {
+      "proto": "tcp",
+      "internal": 2222,
+      "expose": 9259,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    },
+    {
+      "proto": "tcp",
+      "internal": 2223,
+      "expose": 9260,
+      "allow_from": [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+  ],
+  "healthcheck": {
+    "tcp": 2222,
+    "interval_sec": 30
+  },
+  "env_defaults": {
+    "TZ": "UTC",
+    "COWRIE_TELNET_ENABLED": "yes"
+  },
+  "adapters": {
+    "tier3_docker": {
+      "image": "cowrie/cowrie:3.1.13",
+      "network_mode": "bridge",
+      "mounts": [
+        {
+          "subpath": "log",
+          "container": "/cowrie/cowrie-git/var/log/cowrie"
+        },
+        {
+          "subpath": "state",
+          "container": "/cowrie/cowrie-git/var/lib/cowrie"
+        }
+      ],
+      "env": {},
+      "no_new_privileges": true,
+      "pids_limit": 256,
+      "cap_drop": [
+        "ALL"
+      ],
+      "run_as_worker_user": true,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev"
+      ],
+      "command": [
+        "-c",
+        "import os,sys\nfor d in ('downloads','snapshots','tty'): os.makedirs('var/lib/cowrie/'+d, exist_ok=True)\nos.execv('/cowrie/cowrie-env/bin/python3', ['python3','/cowrie/cowrie-env/bin/twistd','-n','--umask=0022','--pidfile=','-l','-','cowrie'])"
+      ]
+    }
+  }
+}

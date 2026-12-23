@@ -1,0 +1,33 @@
+{
+  "name": "data-science-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "engineering-jupyter-lab",
+    "rstudio",
+    "questdb",
+    "stack"
+  ],
+  "hardware_notes": "Jupyter and RStudio read measurements from QuestDB over its PostgreSQL port.",
+  "description": "Data science desk",
+  "services": [
+    {
+      "app": "engineering-jupyter-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "rstudio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "questdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

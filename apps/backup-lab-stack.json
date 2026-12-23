@@ -1,0 +1,33 @@
+{
+  "name": "backup-lab-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "kopia",
+    "restic-rest-server",
+    "duplicati",
+    "stack"
+  ],
+  "hardware_notes": "Kopia, Restic and Duplicati side by side. Keep the one whose restore you have tried yourself.",
+  "description": "Compare three backup tools",
+  "services": [
+    {
+      "app": "kopia",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "duplicati",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

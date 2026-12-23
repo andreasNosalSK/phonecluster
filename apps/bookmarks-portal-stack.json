@@ -1,0 +1,26 @@
+{
+  "name": "bookmarks-portal-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "flame",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Flame holds your links; Uptime Kuma checks them and warns you.",
+  "description": "A start page that knows what is down",
+  "services": [
+    {
+      "app": "flame",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}
