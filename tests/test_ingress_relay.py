@@ -594,7 +594,7 @@ class TestBulkSplice(unittest.TestCase):
     def _both_ways(self) -> None:
         """Bulk in both directions at once, a half-close each way and a reader that starts late."""
         seen: list[bytes] = []
-        client_sent = threading.Event()
+        client_sent, app_done = threading.Event(), threading.Event()
 
         def handler(conn: socket.socket) -> None:
             t = threading.Thread(target=lambda: (conn.sendall(_BULK), conn.shutdown(socket.SHUT_WR)), daemon=True)
@@ -608,6 +608,7 @@ class TestBulkSplice(unittest.TestCase):
                 got += d
             t.join(timeout=10.0)
             seen.append(bytes(got))
+            app_done.set()
 
         proxy = self._start(handler)
         with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=10.0) as c:
@@ -628,6 +629,7 @@ class TestBulkSplice(unittest.TestCase):
             t.join(timeout=10.0)
         st = self._wait_closed(proxy)
         self.assertTrue(got == _BULK, "upstream -> client data differs")
+        self.assertTrue(app_done.wait(10.0))  # it may still be reading what the relay had already passed on
         self.assertTrue(seen == [_BULK], "client -> upstream data differs")
         self.assertEqual((st["bytes_in"], st["bytes_out"]), (len(_BULK), len(_BULK)))
 
