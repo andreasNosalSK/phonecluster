@@ -95,6 +95,18 @@ def _open_listen_socket(bind_host: str, kind: int, *, dual_stack: bool) -> socke
     return sock
 
 
+def _shutdown(sock: Any, how: int) -> None:
+    """Shut down the TCP connection only. SSLSocket.shutdown() would also drop the TLS state, and
+    everything read afterwards would be ciphertext."""
+    try:
+        if isinstance(sock, socket.socket):
+            socket.socket.shutdown(sock, how)
+        else:
+            sock.shutdown(how)
+    except OSError:
+        pass
+
+
 def _open_splice_pipe() -> tuple[int, int] | None:
     """A pipe for one bulk direction, or None when splice is unavailable or too many are open."""
     if not _HAS_SPLICE or not _SPLICE_SLOTS.acquire(blocking=False):
@@ -317,11 +329,7 @@ class TcpIngressProxy:
             relays = list(self._relay_threads)
             relay_socks = [s for pair in self._relay_socks.values() for s in pair]
         for s in relay_socks:
-            # Wakes the relay, which waits without polling. The plain method leaves TLS state alone.
-            try:
-                (socket.socket.shutdown if isinstance(s, socket.socket) else type(s).shutdown)(s, socket.SHUT_RDWR)
-            except OSError:
-                pass
+            _shutdown(s, socket.SHUT_RDWR)  # wakes the relay, which waits without polling
         deadline = time.monotonic() + 1.0
         for rt in relays:
             if not rt.is_alive():
@@ -472,10 +480,7 @@ class TcpIngressProxy:
                 other_s = peer[src]
                 if _queued(other_s) == 0 and not shut_wr[other_s]:
                     shut_wr[other_s] = True
-                    try:
-                        other_s.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
+                    _shutdown(other_s, socket.SHUT_WR)
 
             def _stop_splicing(dst: socket.socket) -> None:
                 """Splice does not work here: continue with normal copies, keeping what is in the pipe."""
@@ -702,10 +707,7 @@ class TcpIngressProxy:
                             break
                         if _queued(s) == 0 and eof_from[other] and not shut_wr[s]:
                             shut_wr[s] = True
-                            try:
-                                s.shutdown(socket.SHUT_WR)
-                            except OSError:
-                                pass
+                            _shutdown(s, socket.SHUT_WR)
                     read_ready = (
                         not eof_from[s]
                         and _free(other) > 0

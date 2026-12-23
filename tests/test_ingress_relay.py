@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import select
 import selectors
 import socket
 import ssl
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import phonecluster.ingress as ingress_mod
+import phonecluster.ingress_hostname as hostname_mod
 from phonecluster.config import IngressRouteConfig
 from phonecluster.ingress import TcpIngressProxy
 from phonecluster.tls_ca import build_ingress_server_ssl_context, init_local_cluster_ca
@@ -724,6 +726,223 @@ class TestIdleRelay(unittest.TestCase):
         proxy.stop()
         self.assertLess(time.monotonic() - t0, 1.0)
         self.assertFalse(proxy._thread.is_alive())
+
+
+class TestTlsHalfClose(unittest.TestCase):
+    """An upstream that finishes first must still receive what the TLS client sends afterwards."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._td = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._td.cleanup)
+        ca_dir = Path(cls._td.name) / "ca"
+        info = init_local_cluster_ca(ca_dir=ca_dir)
+        cls.srv_ctx = build_ingress_server_ssl_context(ca_dir=ca_dir)
+        cls.cli_ctx = ssl.create_default_context(cafile=str(info["ca_cert_path"]))
+        cls.cli_ctx.check_hostname = False
+
+    def _late_client(self, port: int) -> None:
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw:
+            with self.cli_ctx.wrap_socket(raw, server_hostname="localhost") as c:
+                self.assertEqual(c.recv(64), b"BYE")
+                select.select([c], [], [], 5.0)  # the end of the upstream's stream has arrived
+                c.sendall(b"LATE")
+
+    @staticmethod
+    def _bye_first(seen: list[bytes]):
+        def handler(conn: socket.socket) -> None:
+            conn.sendall(b"BYE")
+            conn.shutdown(socket.SHUT_WR)
+            seen.append(b"".join(iter(lambda: conn.recv(4096), b"")))
+        return handler
+
+    def test_port_relay(self) -> None:
+        seen: list[bytes] = []
+        srv = _TcpTestServer(self._bye_first(seen))
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port, tls=True), lambda: ("127.0.0.1", srv.port),
+                                ssl_context=self.srv_ctx)
+        proxy.start()
+        try:
+            self._late_client(proxy.bound_port)
+            deadline = time.monotonic() + 5.0
+            while not seen and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(seen, [b"LATE"])
+        finally:
+            proxy.stop()
+            srv.close()
+
+    def test_websocket_relay(self) -> None:
+        seen: list[bytes] = []
+        srv = _TcpTestServer(self._bye_first(seen))
+        self.addCleanup(srv.close)
+
+        def relay(conn: socket.socket) -> None:
+            with self.srv_ctx.wrap_socket(conn, server_side=True) as tls, \
+                 socket.create_connection(("127.0.0.1", srv.port), timeout=5.0) as up:
+                hostname_mod._relay_bidirectional(tls, up, idle_timeout_sec=5.0)
+
+        front = _TcpTestServer(relay)
+        self.addCleanup(front.close)
+        self._late_client(front.port)
+        deadline = time.monotonic() + 5.0
+        while not seen and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(seen, [b"LATE"])
+
+
+class _ScriptedSocket:
+    """Gives out prepared pieces and records what had been delivered to `out` before each receive."""
+
+    def __init__(self, pieces: list[bytes], out: "_RecordingSocket") -> None:
+        self.pieces = list(pieces)
+        self.out = out
+        self.delivered_before_recv: list[int] = []
+
+    def recv_into(self, buf, nbytes: int = 0) -> int:
+        self.delivered_before_recv.append(len(b"".join(self.out.sends)))
+        if not self.pieces:
+            return 0
+        piece = self.pieces.pop(0)
+        n = min(len(piece), nbytes or len(buf))
+        buf[:n] = piece[:n]
+        if piece[n:]:
+            self.pieces.insert(0, piece[n:])
+        return n
+
+
+class _RecordingSocket:
+    def __init__(self) -> None:
+        self.sends: list[bytes] = []
+
+    def sendall(self, data) -> None:
+        self.sends.append(bytes(data))
+
+
+class TestHostnameStreaming(unittest.TestCase):
+    def _stream(self, pieces: list[bytes], initial: bytes = b""):
+        out = _RecordingSocket()
+        src = _ScriptedSocket(pieces, out)
+        writer = hostname_mod._CoalescingWriter(out)
+        reader = hostname_mod._BufferedSocketReader(src, initial, writer=writer)
+        return out, src, writer, reader
+
+    def test_small_chunks_are_joined_and_nothing_waits_for_later_data(self) -> None:
+        events = [b"5\r\nhello\r\n", b"3;ext=1\r\nabc\r\n" * 100, b"0\r\nX-T: 1\r\n\r\n"]
+        out, src, writer, reader = self._stream(events)
+        total = hostname_mod._stream_chunked_body(reader, writer)
+        writer.flush()
+        body = b"".join(events)
+        self.assertEqual(b"".join(out.sends), body)
+        self.assertEqual(total, len(body))
+        self.assertEqual(len(out.sends), 3)  # one per receive, not one per framing line
+        self.assertEqual(src.delivered_before_recv, [0, len(events[0]), len(events[0]) + len(events[1])])
+
+    def test_any_split_gives_the_same_bytes(self) -> None:
+        body = b"".join(b"%x\r\n%s\r\n" % (n, b"z" * n) for n in (1, 9000, 70000, 200000, 16)) + b"0\r\n\r\n"
+        for size in (1000, 8191, 65536, 300000):
+            for cut in (0, 7):
+                pieces = [body[i:i + size] for i in range(cut, len(body), size)]
+                out, _src, writer, reader = self._stream(pieces, body[:cut])
+                self.assertEqual(hostname_mod._stream_chunked_body(reader, writer), len(body))
+                writer.flush()
+                self.assertTrue(b"".join(out.sends) == body, (size, cut))
+
+    def test_fixed_length_keeps_the_bytes_after_the_body(self) -> None:
+        out, _src, writer, reader = self._stream([b"a" * 70000, b"b" * 30000 + b"NEXT"], b"xyz")
+        writer.sendall(b"HEAD")
+        self.assertEqual(reader.stream_exact_to(100003, writer), 100003)
+        writer.flush()
+        self.assertTrue(b"".join(out.sends) == b"HEADxyz" + b"a" * 70000 + b"b" * 30000)
+        self.assertEqual(reader.remaining_buffered(), b"")  # never read past the declared length
+
+    def test_bad_framing_is_still_refused(self) -> None:
+        for bad in (b"zz\r\n", b"-1\r\n", b"3\r\nabcXX", b"5\r\nab", b"1" * 5000, b"1" * 4500 + b"\r\n"):
+            _out, _src, writer, reader = self._stream([bad])
+            with self.subTest(bad=bad[:12]), self.assertRaises(hostname_mod._HttpProtocolError):
+                hostname_mod._stream_chunked_body(reader, writer)
+
+    def test_header_character_checks(self) -> None:
+        def head(target: str, value: str) -> bytes:
+            return f"GET {target} HTTP/1.1\r\nA: {value}\r\n\r\n".encode("latin-1")
+
+        for code in range(256):
+            char = chr(code)
+            allowed_value = code >= 32 and code != 127 or char == "\t"
+            allowed_target = 32 < code < 127
+            for raw, allowed in ((head("/", f"x{char}y"), allowed_value), (head(f"/x{char}y", "v"), allowed_target)):
+                try:
+                    hostname_mod._parse_request_head(raw)
+                    ok = True
+                except hostname_mod._HttpProtocolError:
+                    ok = False
+                self.assertEqual(ok, allowed, (code, raw))
+
+
+class TestWebsocketRelay(unittest.TestCase):
+    def _relay(self, **kw):
+        client, a = socket.socketpair()
+        b, upstream = socket.socketpair()
+        for s in (client, a, b, upstream):
+            s.settimeout(5.0)
+            self.addCleanup(s.close)
+        result: list[tuple[int, int]] = []
+
+        def run() -> None:
+            result.append(hostname_mod._relay_bidirectional(a, b, **kw))
+            a.close()
+            b.close()
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return client, upstream, a, b, t, result
+
+    def test_slow_reader_gets_everything_and_half_close_works(self) -> None:
+        client, upstream, _a, _b, t, result = self._relay(initial_to_client=b"first")
+        sender = threading.Thread(target=lambda: (upstream.sendall(_BULK), upstream.shutdown(socket.SHUT_WR)))
+        sender.start()
+        sender.join(timeout=0.2)
+        self.assertTrue(sender.is_alive(), "the relay must stop reading while the client does not read")
+        got = bytearray()
+        while len(got) < 5 + len(_BULK):
+            got += client.recv(65536)
+        self.assertEqual(client.recv(1), b"")
+        self.assertTrue(got == b"first" + _BULK)
+        client.sendall(b"late")
+        client.shutdown(socket.SHUT_WR)
+        self.assertEqual(upstream.recv(64), b"late")
+        self.assertEqual(upstream.recv(64), b"")
+        t.join(timeout=5.0)
+        sender.join(timeout=5.0)
+        self.assertEqual(result, [(5 + len(_BULK), 4)])
+
+    def test_client_disconnect_mid_transfer_ends_the_relay(self) -> None:
+        client, upstream, _a, _b, t, _result = self._relay()
+        client.close()
+        with self.assertRaises(OSError):
+            for _ in range(100):
+                upstream.sendall(b"x" * 65536)
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+
+    def test_idle_relay_does_not_poll_and_shutdown_wakes_it(self) -> None:
+        stop = threading.Event()
+        timeouts: list[float] = []
+
+        class Spy(selectors.DefaultSelector):
+            def select(self, timeout=None):
+                timeouts.append(timeout)
+                return super().select(timeout)
+
+        with mock.patch.object(selectors, "DefaultSelector", Spy):
+            client, upstream, a, _b, t, _result = self._relay(idle_timeout_sec=30.0, stop_event=stop)
+            client.sendall(b"ping")
+            self.assertEqual(upstream.recv(64), b"ping")
+            stop.set()
+            a.shutdown(socket.SHUT_RDWR)
+            t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertGreater(min(timeouts), 20.0)
 
 
 if __name__ == "__main__":
