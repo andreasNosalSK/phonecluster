@@ -129,7 +129,7 @@ How it works in practice:
 - **Per-Phone USB Proxy Endpoint:** Each Layer-3 `/30` worker reaches Master's proxy at **`10.77.<idx>.1:8888`** (e.g. `usb1` on `10.77.1.2` connects to `10.77.1.1:8888`) using its unique per-node derived proxy password.
 - **Automated Wiring:** Passing `--airgap-apt` during Path 3 onboarding enables the `debian_apt` allowlist preset and writes the phone's `/etc/apt/apt.conf.d/` proxy config automatically.
 - **Live Dashboard Auto-Reload:** When `pc dashboard` (or `phonecluster-master.service`) is running, its `ConfigAutoReloader` detects CLI changes to `config/cluster.json` automatically and starts or reloads the `:8888` Network Guard proxy live — **no manual Dashboard restart required**.
-- **Clock Sync Reminder:** On isolated USB hubs, run `sudo pc usb-hub isolate --apply --allow-ntp` so air-gapped phones never drift >30s and invalidate APT or pinned-TLS certificate timestamps.
+- **Clock Sync Reminder:** On isolated USB hubs, run `pc usb-hub isolate --apply --allow-ntp` so air-gapped phones never drift >30s and invalidate APT or pinned-TLS certificate timestamps.
 
 ---
 

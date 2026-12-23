@@ -1380,7 +1380,7 @@ class TestRemoveClusterNodeAndWrapper(unittest.TestCase):
             # Must NOT crash, MUST save cluster.json, MUST pass --now to 99-phonecluster-usb.sh, MUST return ok=False!
             self.assertFalse(res["ok"])
             self.assertTrue(res["stages"]["stage4_transport"]["udev_pin"]["permission_denied"])
-            self.assertTrue(any("sudo pc usb-hub pin-udev --apply" in w for w in res["warnings"]))
+            self.assertTrue(any("pc usb-hub pin-udev --apply" in w for w in res["warnings"]))
             self.assertTrue(any("99-phonecluster-usb.sh --now" in c for c in root_cmds))
             self.assertIn("pc sync failed", res.get("error", ""))
             self.assertIn("usb1", [n.id for n in load_config(cfg_path).nodes])

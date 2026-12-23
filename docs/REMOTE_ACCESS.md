@@ -29,7 +29,7 @@ Then publish the dashboard inside your tailnet:
 
 ```bash
 pc remote setup tailscale            # shows what it will run
-sudo pc remote setup tailscale --apply
+pc remote setup tailscale --apply
 ```
 
 This runs `tailscale serve --bg --https=443 http://127.0.0.1:8080`. Only devices logged in to your tailnet can open it.
@@ -43,7 +43,7 @@ changes your IP.
 
 ```bash
 pc remote setup wireguard --endpoint myhome.duckdns.org
-sudo pc remote setup wireguard --apply      # needs: sudo apt install wireguard-tools nftables
+pc remote setup wireguard --apply      # needs: sudo apt install wireguard-tools nftables
 ```
 
 `--apply` does the following:
@@ -104,7 +104,7 @@ bookmarked.
 
 ```bash
 pc remote off               # shows the commands
-sudo pc remote off --apply  # stops the tunnel, the sync service and the tailnet publishing; devices are kept
+pc remote off --apply  # stops the tunnel, the sync service and the tailnet publishing; devices are kept
 ```
 
 ## Troubleshooting

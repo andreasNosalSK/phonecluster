@@ -591,6 +591,7 @@ def sync_unit(*, pc_path: str | list[str], config_path: str, state_file: str) ->
         "Wants=network-online.target",
         "",
         "[Service]",
+        "Environment=PYTHONDONTWRITEBYTECODE=1",  # runs as root: leave no files of root in the user's folder
         f"ExecStart={' '.join(command)} --config {config_path} remote sync --state {state_file}",
         "Restart=always",
         "RestartSec=5",

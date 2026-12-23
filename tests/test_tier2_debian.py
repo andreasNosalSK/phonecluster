@@ -752,7 +752,7 @@ class TestConfigureAirgapAptProxy(unittest.TestCase):
             )
             self.assertFalse(res["ok"])
             self.assertTrue(res["usb_isolation"]["permission_denied"])
-            self.assertIn("sudo", res["usb_isolation"]["sudo_note"])
+            self.assertIn("pc usb-hub isolate --apply", res["usb_isolation"]["sudo_note"])
             self.assertFalse(res["clock_sync"]["synced"])  # skew <= 60s -> not synced
             self.assertFalse(res["apt_update"]["verified"])
             self.assertTrue(res["apt_update"]["proxy_auth_error_407"])

@@ -331,7 +331,7 @@ class TestCli(unittest.TestCase):
         save_config(cfg, self.cfg_path)
         code, out = self.run_pc("remote", "setup", "wireguard", "--endpoint", "myhome.duckdns.org")
         self.assertEqual(code, 0, out)
-        self.assertIn("sudo pc remote setup wireguard --apply", out)
+        self.assertIn("pc remote setup wireguard --apply", out)
         conf_file = self.root / "phone.conf"
         code, out = self.run_pc("remote", "add", "phone", "--out", str(conf_file))
         self.assertEqual(code, 0, out)

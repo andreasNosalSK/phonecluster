@@ -9591,12 +9591,12 @@ function renderRemotePanel(v) {
         _makeCopyable(pill, srv.url, 'Copied ' + srv.url);
         chips.appendChild(pill);
       });
-      if (!(ts.serve || []).length) chips.appendChild(copyPill('warn', 'Dashboard not published in the tailnet yet', 'sudo pc remote setup tailscale --apply'));
+      if (!(ts.serve || []).length) chips.appendChild(copyPill('warn', 'Dashboard not published in the tailnet yet', 'pc remote setup tailscale --apply'));
     }
     (ts.funnel || []).forEach(hp => chips.appendChild(copyPill('bad', 'Funnel is ON for ' + hp + ': that is public on the internet. Turn it off', 'sudo tailscale funnel reset')));
   }
   if (!wg) return;
-  if (!svc.running) chips.appendChild(copyPill('warn', 'WireGuard sync service not running: run once on the Master', 'sudo pc remote setup wireguard --apply'));
+  if (!svc.running) chips.appendChild(copyPill('warn', 'WireGuard sync service not running: run once on the Master', 'pc remote setup wireguard --apply'));
   else if (!svc.interface_up) chips.appendChild(_usbhPill('bad', 'Tunnel ' + wg.interface + ' is down (journalctl -u wg-quick@' + wg.interface + ')'));
   else chips.appendChild(_usbhPill('ok', 'WireGuard on UDP ' + wg.listen_port));
   chips.appendChild(_usbhPill('neutral', 'Devices dial ' + wg.endpoint));
@@ -9721,9 +9721,9 @@ function renderRadiosPanel(v) {
     chips.appendChild(_usbhPill(svc.running ? 'ok' : (bridges.length ? 'bad' : 'neutral'),
       'Bridge service: ' + (svc.running ? 'running' : 'not running')));
     if (!svc.running && bridges.length) {
-      const pill = _usbhPill('warn', 'Start it once on the Master: sudo pc serial-bridge service --apply');
+      const pill = _usbhPill('warn', 'Start it once on the Master: pc serial-bridge service --apply');
       pill.title = 'Click or press Enter to copy';
-      _makeCopyable(pill, 'sudo pc serial-bridge service --apply', 'Command copied');
+      _makeCopyable(pill, 'pc serial-bridge service --apply', 'Command copied');
       chips.appendChild(pill);
     }
     if ((v.master_hosts || []).length) chips.appendChild(_usbhPill('neutral', 'Phones reach the Master at ' + v.master_hosts.join(', ')));

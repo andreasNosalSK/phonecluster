@@ -21,7 +21,7 @@ Commands run on the Master unless the step says otherwise.
 | A1 | `pc update --sync`, then `sudo systemctl restart phonecluster-dashboard` (or stop and start `pc dashboard` if you run it by hand) | It reports the new version or "already up to date", with no signature error. Until there is a signed release it warns that the code is unsigned. Without the restart the dashboard keeps running the old version. |
 | A2 | `pc doctor` | Mostly green. Note every red or yellow line, even if you know why. |
 | A3 | `pc dashboard-login on`, then `pc dashboard-login show` | Login is on and the token is printed. |
-| A4 | `sudo pc dashboard install-service --apply` (skip if the dashboard already runs as a service) | The service is installed and started. Backups, failover and alerts run inside it, so it must stay running. |
+| A4 | `pc dashboard install-service --apply` (skip if the dashboard already runs as a service) | The service is installed and started. Backups, failover and alerts run inside it, so it must stay running. |
 | A5 | Open `http://<master-ip>:8080` on a laptop and log in with the token | The Overview tab, with **Needs attention** and **Get set up** at the top. |
 | A6 | `pc sync --node node0` (without sudo; use your Master's own name if it differs), then restart the Pi, wait two minutes and run `pc status` | The sync says "It starts again after a reboot", or gives one `sudo loginctl` command to run first. After the restart the Master's own node is online without you starting anything. Skip this if the Master should not run jobs itself. |
 
@@ -86,7 +86,7 @@ Do **one** of these. Tailscale is easier; WireGuard needs a router port and a pu
 
 | # | Do | You should see |
 |---|----|----------------|
-| G1 | On the Master: install Tailscale, `sudo tailscale up`, then `sudo pc remote setup tailscale --apply` | It prints `https://<master>.<tailnet>.ts.net/`. |
+| G1 | On the Master: install Tailscale, `sudo tailscale up`, then `pc remote setup tailscale --apply` | It prints `https://<master>.<tailnet>.ts.net/`. |
 | G2 | On your phone: install Tailscale, log in, **turn Wi-Fi off** (mobile data), open that address | The dashboard, over HTTPS. |
 | G3 | `pc remote status` | No Funnel warning. |
 
@@ -94,7 +94,7 @@ Do **one** of these. Tailscale is easier; WireGuard needs a router port and a pu
 
 | # | Do | You should see |
 |---|----|----------------|
-| G1 | `pc remote setup wireguard --endpoint <your public address or dynamic-DNS name>`, then `sudo pc remote setup wireguard --apply` | It names the UDP port to forward. |
+| G1 | `pc remote setup wireguard --endpoint <your public address or dynamic-DNS name>`, then `pc remote setup wireguard --apply` | It names the UDP port to forward. |
 | G2 | Forward that UDP port on the router to the Master | |
 | G3 | `pc remote add phone`, scan the QR code with the WireGuard app | The tunnel imports. |
 | G4 | Turn Wi-Fi off on your phone, enable the tunnel, open `http://10.77.0.1:8080` | The dashboard. `pc remote status` shows the phone online. |
@@ -115,7 +115,7 @@ Do **one** of these. Tailscale is easier; WireGuard needs a router port and a pu
 | # | Do | You should see |
 |---|----|----------------|
 | I1 | Plug the stick into the Master's hub: `pc serial-bridge list` | It appears with a `/dev/serial/by-id/…` name. |
-| I2 | `pc serial-bridge add zigbee <that name>`, then `sudo pc serial-bridge service --apply` | The Apps tab's USB radios card shows it ready. |
+| I2 | `pc serial-bridge add zigbee <that name>`, then `pc serial-bridge service --apply` | The Apps tab's USB radios card shows it ready. |
 | I3 | Point Zigbee2MQTT or Home Assistant ZHA on a phone at `tcp://<master-ip>:6638` / `socket://<master-ip>:6638` | It talks to the stick; pairing a device works. |
 | I4 | Unplug the stick for 10 seconds, plug it back | Needs attention shows it unplugged, then clears; the app reconnects by itself. |
 

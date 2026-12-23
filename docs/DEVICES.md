@@ -21,8 +21,8 @@ Field-tested device profiles, quirks, power/thermal policies, and recovery tips 
   - **Zigbee or Z-Wave stick:** share it once with `pc serial-bridge add`; the Zigbee templates look for it on port 6638 of the Master.
 - **USB 3.0 Hub Hardening:**
   - Use an externally powered USB 3.0 hub (**12V/3A–5A PSU**, non-backfeeding).
-  - Run `sudo pc usb-hub pin-udev --apply` (`75-phonecluster-usb.rules` emits both `ACTION=="add"` and `ACTION=="move"` plus `systemctl daemon-reload` + `udevadm trigger` so `pcusb*` links recover reliably across phone reboots and cable replugs).
-  - Always enable NTP on USB isolation (`sudo pc usb-hub isolate --apply --allow-ntp`) so air-gapped USB phones never drift >30s and break pinned TLS or ±300s HMAC anti-replay windows.
+  - Run `pc usb-hub pin-udev --apply` (`75-phonecluster-usb.rules` emits both `ACTION=="add"` and `ACTION=="move"` plus `systemctl daemon-reload` + `udevadm trigger` so `pcusb*` links recover reliably across phone reboots and cable replugs).
+  - Always enable NTP on USB isolation (`pc usb-hub isolate --apply --allow-ntp`) so air-gapped USB phones never drift >30s and break pinned TLS or ±300s HMAC anti-replay windows.
 - **Bonus:** Pi 5's xHCI USB controller avoids AMD Ryzen Fastboot issues — install `sudo apt install -y android-tools-fastboot` to flash phones reliably straight from the Pi.
 
 ### Orange Pi Zero 3 (1 GB RAM, Allwinner H618) — Ultra-Budget Master

@@ -169,7 +169,7 @@ USB network interface names (`usb0`, `usb1`, `enp0s...`) can shuffle on hub reco
 pc usb-hub pin-udev --dry-run
 
 # Apply /etc/udev/rules.d/75-phonecluster-usb.rules + phonecluster-usb@.service:
-sudo pc usb-hub pin-udev --apply
+pc usb-hub pin-udev --apply
 ```
 
 **How it works safely:**
@@ -204,7 +204,7 @@ By default, Linux assigns IPv6 link-local (`fe80::/64`) addresses to every `pcus
 pc usb-hub isolate --dry-run --allow-ntp
 
 # Apply IPv4 + IPv6 isolation (recommended for air-gapped USB phones — includes NTP):
-sudo pc usb-hub isolate --apply --allow-ntp
+pc usb-hub isolate --apply --allow-ntp
 
 # Optional allowances:
 #   --allow-ntp        Master UDP/123 (CRITICAL on air-gapped USB phones for TLS/HMAC clock sync!)
@@ -212,8 +212,8 @@ sudo pc usb-hub isolate --apply --allow-ntp
 #   --allow-mqtt       Master TCP/1883 (if Master hosts Mosquitto broker)
 #   --allow-discovery  Master UDP/8766
 #   --allow-swarm      Allow lateral pcusb* <-> pcusb* Docker Swarm ports (2377/7946/4789)
-sudo pc usb-hub isolate --status
-sudo pc usb-hub isolate --remove
+pc usb-hub isolate --status
+pc usb-hub isolate --remove
 ```
 - Lives in its own dedicated **`table inet phonecluster_usb`** — never flushes host, `ufw`, or Docker tables, and never touches `eth0`, `wlan0`, `docker0`, or VPN interfaces.
 - Drops **all IPv6** traffic on `pcusb*` (`meta nfproto ipv6 ... drop`).
@@ -235,7 +235,7 @@ pc usb-hub usbguard generate --dry-run
 pc usb-hub usbguard audit
 
 # Apply with mandatory lockout-safe timed rollback (auto-reverts after 60s unless confirmed):
-sudo pc usb-hub usbguard generate --apply --test-seconds 60
+pc usb-hub usbguard generate --apply --test-seconds 60
 ```
 **Strict Rule Precedence:**
 1. **Top-priority BadUSB rejects** for every enrolled phone serial: explicitly rejects `03:*:*` (HID keyboards/mice) and `08:*:*` (Mass Storage) *before* any allow rule.
@@ -298,8 +298,8 @@ connects to it.
 ```bash
 pc serial-bridge list                                  # adapters on the Master, e.g. /dev/serial/by-id/usb-ITead_Sonoff_...
 pc serial-bridge add zigbee /dev/serial/by-id/usb-ITead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_...-if00-port0
-sudo pc serial-bridge service --apply                  # keeps it running, also after reboots and re-plugs
-sudo pc usb-hub isolate --apply                        # only if you use USB isolation: opens the bridge port to the phones
+pc serial-bridge service --apply                  # keeps it running, also after reboots and re-plugs
+pc usb-hub isolate --apply                        # only if you use USB isolation: opens the bridge port to the phones
 ```
 
 Then point the app at the Master's address as the phones see it (`10.77.<k>.1` in RNDIS mode, the

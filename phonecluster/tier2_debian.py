@@ -1162,21 +1162,21 @@ def configure_airgap_apt_proxy(
             "applied": False,
             "permission_denied": True,
             "error": str(exc),
-            "sudo_note": "Run with elevated privileges: sudo pc usb-hub isolate --apply --allow-ntp",
+            "sudo_note": "Run: pc usb-hub isolate --apply --allow-ntp",
         }
         warnings.append(
             f"Host USB isolation (--allow-ntp) skipped due to permissions ({exc}). "
-            "Run: sudo pc usb-hub isolate --apply --allow-ntp"
+            "Run: pc usb-hub isolate --apply --allow-ntp"
         )
     else:
         if not dry_run and not iso_result.get("applied", False):
             err_txt = str(iso_result.get("error") or "")
             if _is_permission_error_text(err_txt):
                 iso_result["permission_denied"] = True
-                iso_result["sudo_note"] = "Run with elevated privileges: sudo pc usb-hub isolate --apply --allow-ntp"
+                iso_result["sudo_note"] = "Run: pc usb-hub isolate --apply --allow-ntp"
             warnings.append(
                 f"Host USB isolation (--allow-ntp) was not applied ({err_txt or 'requires root'}). "
-                "Run: sudo pc usb-hub isolate --apply --allow-ntp"
+                "Run: pc usb-hub isolate --apply --allow-ntp"
             )
 
     # 3. Check phone clock skew and sync if > 60s

@@ -209,13 +209,12 @@ Did you install into another folder (`--dir`, or a git checkout)? Delete that on
 
 ### 5. Undo the extras you used
 
-Only needed if you switched these on. Run them **before** deleting `pc`. (`"$(command -v pc)"` is there because `sudo`
-does not find programs in your home folder.)
+Only needed if you switched these on. Run them **before** deleting `pc`. It asks for your `sudo` password when it needs it.
 
 | You used | Undo it with |
 | :--- | :--- |
-| Remote access (`pc remote`) | `sudo "$(command -v pc)" remote off --apply`, then `sudo rm -f /etc/wireguard/pcwg0.conf`. Remove the port forwarding in your router |
-| USB network names and isolation (`pc usb-hub`) | `sudo "$(command -v pc)" usb-hub isolate --remove`, `sudo bash ~/phonecluster/scripts/07_usb_hub_router.sh teardown`, then `sudo rm -f /etc/udev/rules.d/75-phonecluster-usb.rules /etc/udev/rules.d/85-phonecluster-phone-usb.rules /usr/local/libexec/phonecluster-usb-*` and `sudo udevadm control --reload` |
+| Remote access (`pc remote`) | `pc remote off --apply`, then `sudo rm -f /etc/wireguard/pcwg0.conf`. Remove the port forwarding in your router |
+| USB network names and isolation (`pc usb-hub`) | `pc usb-hub isolate --remove`, `sudo bash ~/phonecluster/scripts/07_usb_hub_router.sh teardown`, then `sudo rm -f /etc/udev/rules.d/75-phonecluster-usb.rules /etc/udev/rules.d/85-phonecluster-phone-usb.rules /usr/local/libexec/phonecluster-usb-*` and `sudo udevadm control --reload` |
 | Update after `apt upgrade` (APT hook) | `sudo bash ~/phonecluster/scripts/install_apt_hook.sh --uninstall` |
 | Internet through the Master (`pc gateway`) | on each phone that used it: `sudo rm -f /etc/apt/apt.conf.d/99-phonecluster-proxy` |
 | App ports below 1024 | `sudo rm -f /etc/sysctl.d/99-phonecluster-ports.conf`, then restart |

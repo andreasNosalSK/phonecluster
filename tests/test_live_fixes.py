@@ -819,7 +819,7 @@ class TestDoctorAndContainerAuditFixes(unittest.TestCase):
             # 3. Clock skew -> warn recommending --allow-ntp
             self.assertEqual(by_name["Cluster Clock Skew"]["status"], "warn")
             self.assertIn("usb1", by_name["Cluster Clock Skew"]["detail"])
-            self.assertIn("sudo pc usb-hub isolate --apply --allow-ntp", by_name["Cluster Clock Skew"]["fix_hint"])
+            self.assertIn("pc usb-hub isolate --apply --allow-ntp", by_name["Cluster Clock Skew"]["fix_hint"])
 
             # 4. Tier vs. Runtime Mismatch -> warn recommending pc onboard --upgrade-tier2
             self.assertEqual(by_name["Tier vs. Runtime Mismatch"]["status"], "warn")

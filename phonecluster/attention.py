@@ -152,7 +152,7 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
     if bridges and not svc.get("running"):
         items.append(_item("radios-service", "warn", "Shared USB radios are not being served",
                            "The serial bridge service is not running, so apps can't reach the sticks.",
-                           command="sudo pc serial-bridge service --apply", tab="apps"))
+                           command="pc serial-bridge service --apply", tab="apps"))
     for b in bridges:
         name = str(b.get("name") or "?")
         st = b.get("status") or {}
@@ -170,7 +170,7 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         if not rs.get("running"):
             items.append(_item("remote-service", "warn", "WireGuard remote access is not running",
                                "Devices can't connect until the sync service runs on the Master.",
-                               command="sudo pc remote setup wireguard --apply", tab="network"))
+                               command="pc remote setup wireguard --apply", tab="network"))
         elif not rs.get("interface_up"):
             items.append(_item("remote-down", "bad", "The WireGuard tunnel is down",
                                "Remote devices can't connect.",

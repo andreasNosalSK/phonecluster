@@ -3576,14 +3576,14 @@ def run_onboard(
                 "applied": False,
                 "permission_denied": True,
                 "error": str(exc),
-                "manual_command": "sudo pc usb-hub pin-udev --apply",
+                "manual_command": "pc usb-hub pin-udev --apply",
             }
             stage4["requires_root_host_apply"] = True
             stage4["ok"] = False
             warnings.append(
                 f"Host udev pinning requires root privileges ({exc}). "
                 "After onboarding finishes saving config/cluster.json, run: "
-                "sudo pc usb-hub pin-udev --apply && sudo pc usb-hub isolate --apply --allow-ntp"
+                "pc usb-hub pin-udev --apply && pc usb-hub isolate --apply --allow-ntp"
             )
         iso_spec = generate_usb_isolation_rules(staged_cfg, allow_ntp=True)
         iso_apply_kwargs: dict[str, Any] = {
@@ -3600,14 +3600,14 @@ def run_onboard(
                 "applied": False,
                 "permission_denied": True,
                 "error": str(exc),
-                "manual_command": "sudo pc usb-hub isolate --apply --allow-ntp",
+                "manual_command": "pc usb-hub isolate --apply --allow-ntp",
             }
         if not is_dry_run and not iso_apply.get("applied", True):
             stage4["requires_root_host_apply"] = True
             warnings.append(
                 "Host nftables USB isolation (--allow-ntp) was not applied "
                 f"({iso_apply.get('error') or 'requires root'}). Run: "
-                "sudo pc usb-hub isolate --apply --allow-ntp"
+                "pc usb-hub isolate --apply --allow-ntp"
             )
 
         stage4["udev_pin"] = udev_apply
@@ -4160,7 +4160,7 @@ def run_onboard(
         if not stage4.get("ok", True):
             if (stage4.get("udev_pin") or {}).get("permission_denied"):
                 failure_reasons.append(
-                    "host udev/nftables apply requires root (run: sudo pc usb-hub pin-udev --apply && sudo pc usb-hub isolate --apply --allow-ntp)"
+                    "host udev/nftables apply requires root (run: pc usb-hub pin-udev --apply && pc usb-hub isolate --apply --allow-ntp)"
                 )
             else:
                 failure_reasons.append("Stage 4 transport/Magisk setup failed")

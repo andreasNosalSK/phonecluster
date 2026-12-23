@@ -150,7 +150,7 @@ Once `pc onboard usb` finishes:
    pc doctor
    ```
 3. Watch one natural **55% -> 60%** `vr-25/acc` battery cycle in `pc status --watch` (or the Web Dashboard at `http://<master-ip>:8080`) and confirm charging automatically pauses at 60%.
-4. Only **after** `pc usb-hub verify-reboot usb1` passes all 5 layers should you optionally lock down ADB (`pc usb-hub disable-adb usb1`) or apply `USBGuard` (always test first with `sudo pc usb-hub usbguard generate --apply --test-seconds 60`).
+4. Only **after** `pc usb-hub verify-reboot usb1` passes all 5 layers should you optionally lock down ADB (`pc usb-hub disable-adb usb1`) or apply `USBGuard` (always test first with `pc usb-hub usbguard generate --apply --test-seconds 60`).
 
 ### 5.3 Power-Outage Auto-Boot (Offline Charging Caveat)
 If a prolonged blackout drains a phone battery all the way to **0%**, restoring wall power normally boots Android into the **offline battery charging screen** instead of Android:
@@ -171,6 +171,6 @@ If a prolonged blackout drains a phone battery all the way to **0%**, restoring 
 | Worker stuck in `PAUSED (telemetry unavailable)` on Termux | Android Python lacks `os.getloadavg()` (raises `AttributeError`) | Sync latest code (`pc sync`) — `read_load_average()` now catches `(OSError, AttributeError)` and reads `/proc/loadavg` |
 | `BAT N/A` on Android 13+ | Missing `Termux:API` app/package or F-Droid vs. GitHub signature mismatch | Reinstall matching-signature `Termux` + `Termux:API` + `Termux:Boot` from the same source (`pc onboard --repair <node>`) |
 | `acc -t` prints `Terminated` or phone charges past 60% on MediaTek | `vr-25/acc` `v2023.10.16` kills ADB shell on `-t` and misreads negative MediaTek charging current | Run `pc onboard --repair <node>` to set `batt_status_workaround=false`, `discharge_polarity=+`, `mcv=3900`, `mcc=500`, and probe sysfs switch safely |
-| `pcusb1` stays `UNKNOWN` with no `10.77.1.1/30` after reboot | Debian interface rename (`usb0 -> pcusb1`) fires udev `ACTION=="move"`, missed by `ACTION=="add"` alone | Re-apply `sudo pc usb-hub pin-udev --apply` (now emits both `add` + `move` + `systemctl daemon-reload` + `udevadm trigger`) |
+| `pcusb1` stays `UNKNOWN` with no `10.77.1.1/30` after reboot | Debian interface rename (`usb0 -> pcusb1`) fires udev `ACTION=="move"`, missed by `ACTION=="add"` alone | Re-apply `pc usb-hub pin-udev --apply` (now emits both `add` + `move` + `systemctl daemon-reload` + `udevadm trigger`) |
 | `HTTP 403` during Dual-Plane USB <-> Wi-Fi failover | Worker's `allowed_master_ips` only had Master's USB IP (missing Master's LAN IP) | Run `pc onboard --repair <node>` or add both Master USB IP (`10.77.x.1`) and Master LAN IP to `network.allowed_master_ips` + `pc push-config` |
 | `node0 PAUSED (overheated 46.0C >= 40.0C)` on Pi 5 Master | Battery-less SBC Master inherited the 40 °C Li-Po phone thermal gate | Set SBC override: `pc thermal set --node node0 --block 65 --resume 60 --pause-running 70` (auto-applied on new `init-config` / `pc onboard`) |

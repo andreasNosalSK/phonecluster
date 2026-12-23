@@ -905,7 +905,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                                 "USB Serial Pinning (75-udev)",
                                 "warn",
                                 f"Layer-3 USB nodes not deterministically pinned ({u_why})",
-                                "Run `pc usb-hub pin-udev --dry-run` then `sudo pc usb-hub pin-udev --apply`.",
+                                "Run `pc usb-hub pin-udev --dry-run` then `pc usb-hub pin-udev --apply`.",
                             )
                         )
 
@@ -948,7 +948,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                                     "warn",
                                     f"{iso_a['backend']} isolation active (IPv6 blocked, Master :8080/:22 protected), "
                                     "but NTP (123/udp) is blocked for air-gapped USB phones — clock drift can break pinned TLS & ±300s HMAC",
-                                    "Re-apply with `sudo pc usb-hub isolate --apply --allow-ntp`.",
+                                    "Re-apply with `pc usb-hub isolate --apply --allow-ntp`.",
                                 )
                             )
                         else:
@@ -973,7 +973,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                                 "USB IPv4/IPv6 Isolation",
                                 "warn",
                                 "Dedicated `table inet phonecluster_usb` IPv4/IPv6 isolation is not active — USB workers may reach Master :8080/:22 or IPv6 fe80::",
-                                "Run `pc usb-hub isolate --allow-ntp --dry-run` then `sudo pc usb-hub isolate --apply --allow-ntp`.",
+                                "Run `pc usb-hub isolate --allow-ntp --dry-run` then `pc usb-hub isolate --apply --allow-ntp`.",
                             )
                         )
 
@@ -993,7 +993,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                             "USBGuard BadUSB Policy",
                             "warn",
                             "USBGuard is not active or missing top-priority HID (03:*:*) / Mass-Storage (08:*:*) BadUSB reject rules",
-                            "Generate & test safely: `pc usb-hub usbguard generate --dry-run` then `sudo pc usb-hub usbguard generate --apply --test-seconds 60`. "
+                            "Generate & test safely: `pc usb-hub usbguard generate --dry-run` then `pc usb-hub usbguard generate --apply --test-seconds 60`. "
                             "Enroll all phones and pass `pc usb-hub verify-reboot <node>` before disabling ADB or applying USBGuard (always test USBGuard with `--test-seconds 60`).",
                         )
                     )
@@ -1294,7 +1294,7 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
                     "Cluster Clock Skew",
                     "warn",
                     f"Clock skew > 30s detected on: {', '.join(skew_nodes)} (can break pinned TLS & ±300s HMAC signatures)",
-                    "Sync NTP on affected nodes; for air-gapped USB phones run `sudo pc usb-hub isolate --apply --allow-ntp`.",
+                    "Sync NTP on affected nodes; for air-gapped USB phones run `pc usb-hub isolate --apply --allow-ntp`.",
                 )
             )
 

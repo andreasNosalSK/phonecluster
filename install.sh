@@ -761,7 +761,7 @@ if [[ "${ROLE}" == "master" && "${IS_TERMUX}" -eq 0 && "${IS_UBUNTU_TOUCH}" -eq 
       fi
     fi
     if [[ "${DASHBOARD_SERVICE}" -ne 1 ]]; then
-      echo "Warning: the dashboard service was not installed. Later, run: sudo pc dashboard install-service --apply" >&2
+      echo "Warning: the dashboard service was not installed. Later, run: pc dashboard install-service --apply" >&2
     fi
   fi
 fi
@@ -817,7 +817,7 @@ PYIP
   else
     echo "  1. Start the dashboard:  pc dashboard   then open http://${PC_IP}:8080   (unlock code: pc token)"
     if [[ "${PC_CAN_SERVICE}" -eq 1 ]]; then
-      echo "     To keep it running after reboots: sudo pc dashboard install-service --apply"
+      echo "     To keep it running after reboots: pc dashboard install-service --apply"
     fi
   fi
   if [[ "${IS_TERMUX}" -eq 0 && "${IS_UBUNTU_TOUCH}" -eq 0 ]]; then

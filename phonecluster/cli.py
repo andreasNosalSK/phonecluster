@@ -1255,7 +1255,7 @@ def _cmd_usb_hub(args: argparse.Namespace) -> int:
             print(json.dumps(res, indent=2))
             return 0
         if not do_apply:
-            print(f"=== {artifacts['udev_rules_path']} (preview — pass --apply as root to install) ===")
+            print(f"=== {artifacts['udev_rules_path']} (preview — pass --apply to install) ===")
             print(artifacts["udev_rules"])
             print(f"=== {artifacts['systemd_unit_path']} ===")
             print(artifacts["systemd_unit"])
@@ -2113,13 +2113,13 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
             else:
                 print(f"Error: {exc}", file=sys.stderr)
                 if isinstance(exc, PermissionError):
-                    print("Tip: Re-run with sudo: sudo pc dashboard install-service --apply", file=sys.stderr)
+                    print("Tip: run it in a terminal, and pc asks for the sudo password: pc dashboard install-service --apply", file=sys.stderr)
             return 1 if isinstance(exc, PermissionError) else 2
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
         if res.get("dry_run"):
-            print(f"# Preview systemd unit ({res['unit_path']}) — pass --apply (as root/sudo) to install:\n")
+            print(f"# Preview systemd unit ({res['unit_path']}) — pass --apply to install:\n")
             print(res["unit_content"])
             return 0
         if not res.get("ok"):
@@ -5052,7 +5052,7 @@ def _cmd_serial_bridge(args: argparse.Namespace) -> int:
                 print(f"  {b.name:<12} {b.device} -> tcp port {b.port} ({b.baud} baud{', RTS/CTS' if b.rtscts else ''}; {state}{extra})")
                 st = live["bridges"].get(b.name) or {}
                 if not live["running"]:
-                    print("      bridge service: not running (sudo pc serial-bridge service --apply)")
+                    print("      bridge service: not running (pc serial-bridge service --apply)")
                 elif st.get("client"):
                     print(f"      in use by {st['client']}; {st.get('bytes_to_serial', 0)} B to the radio, {st.get('bytes_to_client', 0)} B back")
                 else:
@@ -5071,9 +5071,9 @@ def _cmd_serial_bridge(args: argparse.Namespace) -> int:
                 print(json.dumps({"saved": str(path), "bridge": new.__dict__}, indent=2))
                 return 0
             print(f"Saved bridge '{new.name}': {new.device} -> tcp port {new.port} ({path}).")
-            print("A running bridge service starts it within a few seconds. Not running yet? sudo pc serial-bridge service --apply")
+            print("A running bridge service starts it within a few seconds. Not running yet? pc serial-bridge service --apply")
             print(f"Then point the app at the Master: Zigbee2MQTT tcp://<master-ip>:{new.port}, Home Assistant ZHA socket://<master-ip>:{new.port}")
-            print("Using USB isolation on the hub? Re-apply it so phones can reach the port: sudo pc usb-hub isolate --apply")
+            print("Using USB isolation on the hub? Re-apply it so phones can reach the port: pc usb-hub isolate --apply")
             return 0
 
         if action == "remove":
@@ -5110,20 +5110,18 @@ def _cmd_serial_bridge(args: argparse.Namespace) -> int:
 
         # service
         import getpass
-        import shutil as _shutil
 
         user = os.environ.get("SUDO_USER") or getpass.getuser()
-        found = _shutil.which("pc")
-        pc_path: str | list[str] = found if found else [sys.executable, "-m", "phonecluster.cli"]
+        pc_path = _pc_command()
         cfg_path = str(resolve_config_path(args.config).resolve())
         unit = sb.systemd_unit(pc_path=pc_path, user=user, config_path=cfg_path)
         unit_path = Path("/etc/systemd/system/phonecluster-serial-bridge.service")
         if not args.apply:
-            print(f"# {unit_path}  (preview; add --apply under sudo to install and start it)")
+            print(f"# {unit_path}  (preview; add --apply to install and start it)")
             print(unit)
             return 0
         if os.geteuid() != 0:
-            print("Error: installing the service needs root: run the same command with sudo", file=sys.stderr)
+            print("Error: installing the service needs root. In a terminal, run: pc serial-bridge service --apply", file=sys.stderr)
             return 2
         tmp = unit_path.with_suffix(".tmp")
         tmp.write_text(unit, encoding="utf-8")
@@ -5200,7 +5198,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
                 print(f"WireGuard: {wg['endpoint']} -> {ra.INTERFACE} {wg['server_ip']} (UDP {wg['listen_port']})")
                 print(f"  dashboard over the VPN: {wg['dashboard_url']}")
                 if not svc["running"]:
-                    print("  sync service: not running (sudo pc remote setup wireguard --apply)")
+                    print("  sync service: not running (pc remote setup wireguard --apply)")
                 elif not svc["interface_up"]:
                     print(f"  tunnel {ra.INTERFACE} is down; see journalctl -u wg-quick@{ra.INTERFACE}")
                 print("  devices:" if view["devices"] else "  devices: none yet. Add one: pc remote add <name>")
@@ -5222,7 +5220,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
                     for srv in ts["serve"]:
                         print(f"  serving {srv['url']} -> {srv['proxy']} (tailnet only)")
                     if not ts["serve"]:
-                        print("  dashboard not published yet: sudo pc remote setup tailscale --apply")
+                        print("  dashboard not published yet: pc remote setup tailscale --apply")
                 for hp in ts.get("funnel") or []:
                     print(f"  WARNING: Funnel is ON for {hp}: that makes it public on the internet. "
                           "Turn it off: sudo tailscale funnel reset")
@@ -5283,18 +5281,17 @@ def _cmd_remote(args: argparse.Namespace) -> int:
                       "Use your public IP or a dynamic-DNS name.")
             if not args.apply:
                 print(f"Saved WireGuard server ({wg['endpoint']}, VPN {wg['subnet']}) to {state_file}.")
-                print("Next: sudo pc remote setup wireguard --apply   (installs the tunnel and its sync service)")
+                print("Next: pc remote setup wireguard --apply   (installs the tunnel and its sync service)")
                 return 0
             if os.geteuid() != 0:
-                print("Error: --apply needs root: run the same command with sudo", file=sys.stderr)
+                print(f"Error: this needs root. In a terminal, run: pc remote {action} ... --apply", file=sys.stderr)
                 return 2
             missing = [t for t in ("wg", "wg-quick", "nft") if not _shutil.which(t)]
             if missing:
                 print(f"Error: {', '.join(missing)} not found. Install: sudo apt install wireguard-tools nftables",
                       file=sys.stderr)
                 return 1
-            found = _shutil.which("pc")
-            pc_path: str | list[str] = found if found else [sys.executable, "-m", "phonecluster.cli"]
+            pc_path = _pc_command()
             unit = ra.sync_unit(pc_path=pc_path, config_path=str(cfg_path), state_file=str(state_file))
             ra.apply_wireguard(state, cfg)
             tmp = ra.SYNC_UNIT_PATH.with_suffix(".tmp")
@@ -5350,7 +5347,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
                 print(conf)
             if not ra.read_status()["running"]:
                 print("The sync service isn't running, so the Master doesn't know this device yet: "
-                      "sudo pc remote setup wireguard --apply")
+                      "pc remote setup wireguard --apply")
             return 0
 
         if action == "remove":
@@ -5389,10 +5386,10 @@ def _cmd_remote(args: argparse.Namespace) -> int:
                 print("Turns remote access off (devices and keys are kept; setup --apply turns it back on):")
                 for argv in steps:
                     print("  sudo " + " ".join(argv))
-                print("Run with --apply under sudo to do it.")
+                print("Run with --apply to do it.")
                 return 0
             if os.geteuid() != 0:
-                print("Error: --apply needs root: run the same command with sudo", file=sys.stderr)
+                print(f"Error: this needs root. In a terminal, run: pc remote {action} ... --apply", file=sys.stderr)
                 return 2
             failed = False
             for argv in steps:
@@ -8096,7 +8093,7 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_sb_run = sb_sub.add_parser("run", help="Run the bridges in the foreground")
     p_sb_run.add_argument("names", nargs="*", help="Only these bridges (default: all)")
     p_sb_svc = sb_sub.add_parser("service", help="systemd service that keeps the bridges running (preview; --apply under sudo)")
-    p_sb_svc.add_argument("--apply", action="store_true", help="Install, enable and start it (needs root)")
+    p_sb_svc.add_argument("--apply", action="store_true", help="Install, enable and start it (asks for sudo)")
     p_sb.set_defaults(func=_cmd_serial_bridge)
 
     # remote: reach the cluster from outside home (WireGuard on the Master, or Tailscale)
@@ -8109,7 +8106,7 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_rm_setup.add_argument("--endpoint", default="", help="WireGuard: your home's public address, e.g. myhome.duckdns.org[:51820]")
     p_rm_setup.add_argument("--subnet", default="", help="WireGuard: VPN address range (default: 10.77.0.0/24)")
     p_rm_setup.add_argument("--listen-port", type=int, default=0, help="WireGuard: UDP port to forward on the router (default: 51820)")
-    p_rm_setup.add_argument("--apply", action="store_true", help="Install and start it (needs root)")
+    p_rm_setup.add_argument("--apply", action="store_true", help="Install and start it (asks for sudo)")
     p_rm_add = rm_sub.add_parser("add", help="Add a device; prints a QR code for the WireGuard app")
     p_rm_add.add_argument("name", help="Device name, e.g. phone or laptop")
     p_rm_add.add_argument("--out", default="", help="Also save the config to this file (mode 600)")
@@ -8118,7 +8115,7 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     p_rm_rm = rm_sub.add_parser("remove", help="Revoke a device")
     p_rm_rm.add_argument("name")
     p_rm_off = rm_sub.add_parser("off", help="Turn remote access off (keeps devices; preview, --apply under sudo)")
-    p_rm_off.add_argument("--apply", action="store_true", help="Do it (needs root)")
+    p_rm_off.add_argument("--apply", action="store_true", help="Do it (asks for sudo)")
     p_rm_sync = rm_sub.add_parser("sync", help=argparse.SUPPRESS)
     for sp in (p_rm_st, p_rm_setup, p_rm_add, p_rm_rm, p_rm_off, p_rm_sync):
         sp.add_argument("--state", default="", help=argparse.SUPPRESS)
@@ -8750,6 +8747,59 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     return parser
 
 
+def _pc_command() -> str | list[str]:
+    """How a system service starts `pc`. Under sudo, `pc` in the user's ~/.local/bin is not on the PATH."""
+    found = shutil.which("pc")
+    if found:
+        return found
+    script = REPO_ROOT / "phonecluster_cli.py"
+    return [sys.executable, str(script)] if script.is_file() else [sys.executable, "-m", "phonecluster.cli"]
+
+
+def _changes_the_system(args: argparse.Namespace) -> bool:
+    """True for the few commands that write to /etc, or read the firewall, and so need root."""
+    if getattr(args, "dry_run", False):
+        return False
+    sub, action = getattr(args, "subcommand", ""), str(getattr(args, "action", "") or "")
+    apply = bool(getattr(args, "apply", False))
+    if sub == "dashboard":
+        unit = str(getattr(args, "unit_path", "") or "/etc/")
+        return getattr(args, "dash_action", "") == "install-service" and apply and unit.startswith("/etc/")
+    if sub == "serial-bridge":
+        return getattr(args, "sb_action", action) == "service" and apply
+    if sub == "remote":
+        return getattr(args, "remote_action", action) in {"setup", "off"} and apply
+    if sub == "usb-hub":
+        if action == "isolate":
+            return apply or bool(getattr(args, "remove", False)) or bool(getattr(args, "status", False))
+        return action in {"pin-udev", "usbguard"} and apply
+    return False
+
+
+def _run_again_as_root(args: argparse.Namespace, arg_list: list[str]) -> int:
+    """Start this command again through sudo.
+
+    `sudo pc` fails with "command not found" on Debian: sudo only looks in system folders, and the installer puts
+    `pc` into the user's home. sudo also drops the variable that says where the cluster config is.
+    """
+    script = REPO_ROOT / "phonecluster_cli.py"
+    program = [str(script)] if script.is_file() else ["-m", "phonecluster.cli"]
+    command = ["sudo", "env", f"PHONECLUSTER_CONFIG={resolve_config_path(getattr(args, 'config', None)).absolute()}",
+               "PYTHONDONTWRITEBYTECODE=1",  # no root-owned files in the user's folder
+               *([] if script.is_file() else [f"PYTHONPATH={REPO_ROOT}"]), sys.executable, *program, *arg_list]
+    if shutil.which("sudo") and sys.stdin.isatty():
+        print("This needs administrator rights, so it runs with sudo, which may ask for your password.", file=sys.stderr)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execvp(command[0], command)
+    error = "This needs root. Run it in a terminal, or as root: " + shlex.join(command[1:])
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": False, "error": error}, indent=2))
+    else:
+        print(f"Error: {error}", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     arg_list = list(sys.argv[1:] if argv is None else argv)
     if arg_list == ["--version"]:
@@ -8775,6 +8825,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
     try:
+        # Only for the program itself, never for code (or a test) that calls main() with its own arguments.
+        if argv is None and hasattr(os, "geteuid") and os.geteuid() != 0 and _changes_the_system(args):
+            return _run_again_as_root(args, arg_list)
         return int(args.func(args))
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)

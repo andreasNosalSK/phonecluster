@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/in
 It ends by showing the dashboard address and the next steps. `--service` keeps the dashboard running 24/7, also after a
 reboot (it asks for your sudo password once); leave it out to start it yourself with `pc dashboard`.
 
-<sub>Raspberry Pi OS: `sudo apt install -y adb git python3` first. Windows: install the tools (`winget install Google.PlatformTools`, `winget install Git.Git`, `winget install Python.Python.3.12`), run `git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster"` and use `py -3 "$HOME\phonecluster\phonecluster_cli.py"` wherever this README says `pc`. To add the 24/7 service later on Linux: `sudo pc dashboard install-service --apply`.</sub>
+<sub>Raspberry Pi OS: `sudo apt install -y adb git python3` first. Windows: install the tools (`winget install Google.PlatformTools`, `winget install Git.Git`, `winget install Python.Python.3.12`), run `git clone https://github.com/andreasNosalSK/phonecluster.git "$HOME\phonecluster"` and use `py -3 "$HOME\phonecluster\phonecluster_cli.py"` wherever this README says `pc`. To add the 24/7 service later on Linux: `pc dashboard install-service --apply`.</sub>
 
 **2. Each phone.** On the Master, run:
 
@@ -62,7 +62,7 @@ pc                                    # Interactive menu
 pc add                                # Add a phone: USB / Wireless debugging, SSH (pc add user@host) or Wi-Fi pairing
 pc dashboard                          # Web dashboard + mobile PWA on :8080
 pc dashboard-login on                 # Require a login for every dashboard page (see "Dashboard Login")
-sudo pc dashboard install-service --apply  # Keep the dashboard running 24/7 (systemd service)
+pc dashboard install-service --apply  # Keep the dashboard running 24/7 (systemd service)
 pc gateway preset debian_apt          # Allowlist Debian APT for air-gapped USB workers (:8888)
 pc btop                               # btop for all phones: per-core CPU, memory, disk, net, temps, processes
 pc apps search mqtt                   # Find an app or stack profile (see "Apps & Stacks")
@@ -155,7 +155,7 @@ A Zigbee or Z-Wave stick plugged into the Master's USB hub can serve Home Assist
 
 ```bash
 pc serial-bridge add zigbee /dev/serial/by-id/usb-...     # see pc serial-bridge list
-sudo pc serial-bridge service --apply
+pc serial-bridge service --apply
 # Home Assistant ZHA: socket://<master-ip>:6638    Zigbee2MQTT: tcp://<master-ip>:6638
 ```
 
@@ -174,9 +174,9 @@ Or **Settings → Notify my phone** in the dashboard. Offline phones, failed bac
 Reach the dashboard from outside home without opening it to the internet (needs `pc dashboard-login on`):
 
 ```bash
-sudo pc remote setup tailscale --apply                          # easiest: HTTPS inside your tailnet
+pc remote setup tailscale --apply                          # easiest: HTTPS inside your tailnet
 pc remote setup wireguard --endpoint myhome.duckdns.org         # or WireGuard, one router port
-sudo pc remote setup wireguard --apply
+pc remote setup wireguard --apply
 pc remote add phone                                             # QR code for the WireGuard app
 ```
 
