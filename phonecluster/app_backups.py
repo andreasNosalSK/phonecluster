@@ -624,8 +624,9 @@ class AppBackupManager:
                 raise RuntimeError(f"{node_id} returned no data for '{app}'. Is it still registered there? Check `pc apps ps`")
             _require_complete(manifest, app, resp.get("warnings"))
             raw = base64.b64decode(str(resp.get("archive_b64") or ""), validate=True)
+            raw_sha = sha256_bytes(raw)
             sent_sha = str(resp.get("archive_sha256") or "")
-            if sent_sha and sha256_bytes(raw) != sent_sha.lower():
+            if sent_sha and raw_sha != sent_sha.lower():
                 raise RuntimeError("The archive was damaged in transit (checksum mismatch). It was not saved")
             # Check the embedded report and file hashes before deduplication or retention.
             embedded, entries = _read_complete_archive(raw, app)
@@ -667,7 +668,7 @@ class AppBackupManager:
                 dest = dest_dir / f"{snap_id}-{node_id}{ext}"
                 _atomic_write_bytes(dest, stored, mode=0o600)
                 arc = {
-                    "snapshot_id": snap_id, "path": str(dest), "sha256": sha256_bytes(stored),
+                    "snapshot_id": snap_id, "path": str(dest), "sha256": raw_sha if stored is raw else sha256_bytes(stored),
                     "size_bytes": len(stored), "created_at": int(now), "node_id": node_id,
                     "installation_id": installation_id,
                     "adapter": str(rec.get("adapter") or ""), "tier": rec.get("tier"),
@@ -1100,9 +1101,9 @@ def verify_archive_by_restore(
             with open(dest, "wb") as fh:
                 fh.write(blob)
             total += len(blob)
-        for rel, blob in sorted(mine.items()):
+        for rel in sorted(mine):
             dest = root.joinpath(*PurePosixPath(rel).parts)
-            if sha256_file(dest) != sha256_bytes(blob):
+            if sha256_file(dest) != str(manifest["files"][prefix + rel]).lower():
                 raise ValueError(f"Restored file {rel!r} does not read back correctly")
             if rel.endswith((".db", ".sqlite", ".sqlite3")):
                 ok, msgs = _check_sqlite_integrity(dest)
