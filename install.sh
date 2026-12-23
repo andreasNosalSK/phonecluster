@@ -23,6 +23,7 @@ WITH_COMPUTE=0
 WITH_SERVICE=0
 NON_INTERACTIVE=0
 DIR_EXPLICIT=0
+TERMUX_INDEX_FRESH=0
 INSTALL_DIR="${PHONECLUSTER_DIR:-${HOME}/phonecluster}"
 REPO_URL="${PHONECLUSTER_REPO_URL:-https://github.com/andreasNosalSK/phonecluster.git}"
 RELEASE_REF="${PHONECLUSTER_REF:-}"
@@ -488,6 +489,7 @@ elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
       echo "Installing git in Termux..."
       DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && \
         DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" git
+      TERMUX_INDEX_FRESH=1
     else
       echo "Error: 'git' is required to download PhoneCluster from ${REPO_URL}." >&2
       exit 1
@@ -605,7 +607,9 @@ pc_guard_master_overwrite
 # 1. Install OS packages cleanly
 if [[ "${IS_TERMUX}" -eq 1 ]]; then
   echo "[1/4] Installing Termux packages (openssh, termux-api, python, jq, tmux, git, openssl-tool)..."
-  DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+  if [[ "${TERMUX_INDEX_FRESH}" -eq 0 ]]; then
+    DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+  fi
   DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" openssh termux-api python jq tmux git openssl-tool
   if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
     echo "[1b/4] Installing native ARM64 compute & compiler tools..."

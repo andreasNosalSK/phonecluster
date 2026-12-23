@@ -67,17 +67,23 @@ if [[ "${PREFIX:-}" != *"com.termux"* ]]; then
   echo "Warning: This script is intended for Termux on Android (PREFIX does not look like Termux)." >&2
 fi
 
+# install.sh has normally installed these moments ago, and `pkg install` is slow on a phone even with nothing to do.
+install_missing() {
+  local installed
+  installed="$(dpkg-query -W -f='${db:Status-Status}\n' "$@" 2>/dev/null | grep -cx installed || true)"
+  [[ "${installed}" -eq $# ]] || pkg install -y "$@"
+}
+
 if [[ "${BOOT_ONLY}" -eq 0 ]]; then
   echo "[1/4] Updating Termux packages and installing core cluster dependencies..."
   export DEBIAN_FRONTEND=noninteractive
-  pkg update -y
-  pkg upgrade -y -o Dpkg::Options::="--force-confold"
+  pkg upgrade -y -o Dpkg::Options::="--force-confold"  # refreshes the package index itself, like `pkg update`
   # openssl-tool provides the `openssl` command the worker uses to create its pinned TLS certificate
-  pkg install -y openssh termux-api python jq tmux git openssl-tool
+  install_missing openssh termux-api python jq tmux git openssl-tool
 
   if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
     echo "[1b/4] Installing native ARM64 compute & compiler toolchain..."
-    pkg install -y clang cmake make distcc openmpi htop
+    install_missing clang cmake make distcc openmpi htop
   fi
 
   echo "[2/4] Ensuring SSH daemon (port 8022) is ready..."
