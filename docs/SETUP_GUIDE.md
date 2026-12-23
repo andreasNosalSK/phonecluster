@@ -17,7 +17,7 @@ up the phones plugged in over USB or Wireless debugging, or opens Wi-Fi pairing;
 by hand. Reserve a fixed DHCP address for the Master and every phone in your router.
 
 On a new unattended installation, add `--node-id pi-main` to choose a custom Master ID.
-Reinstalling keeps the existing config and token. Run `pc add --no-pair` for instructions
+Reinstalling keeps the existing config and token. To remove PhoneCluster again, see [Uninstall PhoneCluster](UNINSTALL.md). Run `pc add --no-pair` for instructions
 only. This preview skips discovery, device setup and pairing, even with an explicit target.
 Native workers choose CPUs from their allowed affinity mask. When the OS cannot report
 the mask they inherit the current affinity. Pinning limits placement, not CPU time.

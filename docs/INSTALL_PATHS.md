@@ -177,4 +177,5 @@ pc node remove usb1 --purge-udev                        # Cleanly retire a phone
 - [Tested Hardware Playbook](DEVICES.md) — verified Raspberry Pi 5 + Redmi Note 10 5G (`camellia`) Tier 2 notes
 - [Debian 13 & Docker Deep Dive](DEBIAN13_AND_DOCKER.md) — manual chroot details & Tier 3 Docker
 - [USB 3.0 Hub Routing Guide](USB_HUB_ROUTING.md) — powered hubs, `/30` subnets & USBGuard lockdown
+- [Uninstall PhoneCluster](UNINSTALL.md) — remove one phone, or everything
 - [Security Architecture](SECURITY.md) — pinned TLS, Network Guard SSRF protection & threat model

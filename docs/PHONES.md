@@ -248,6 +248,7 @@ worker to start at boot.
 - **Keep them cool:** stand phones upright with gaps between them; never stack them flat.
 - **Updating:** `pc update` on the Master, then `pc sync` to update every phone.
 - **Removing a phone:** `pc node drain <name>` moves its apps away, then `pc node remove <name>`.
+  To clean the phone itself, or remove everything: [Uninstall PhoneCluster](UNINSTALL.md).
 - **Try it all on real hardware:** the [field test checklist](FIELD_TEST.md).
 
 ## Phones without a battery

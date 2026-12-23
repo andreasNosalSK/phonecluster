@@ -50,6 +50,8 @@ pc doctor        # every phone, with a fix for anything that is wrong
 pc help          # the most used commands, grouped
 ```
 
+Changed your mind? **[Uninstall PhoneCluster](docs/UNINSTALL.md)** removes it from the phones and the Master again.
+
 ---
 
 ## Everyday Commands
@@ -292,6 +294,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 | **Tier 2 Debian 13 & Tier 3 Docker** | [Debian 13 & Docker Guide](docs/DEBIAN13_AND_DOCKER.md) · [Ubuntu Touch Docker Guide](docs/UBUNTU_TOUCH_DOCKER.md) |
 | **Set up a phone (every phone type)** | [Set Up a Phone](docs/PHONES.md) |
 | **Console emulators (PS1, PSP, PS2, Wii, PS3)** | [Console Emulators](docs/EMULATORS.md) |
+| **Remove a phone, or uninstall everything** | [Uninstall PhoneCluster](docs/UNINSTALL.md) |
 | **Test everything on your own hardware** | [Field Test Checklist](docs/FIELD_TEST.md) |
 | **Reach the cluster from outside home** | [Remote Access (WireGuard & Tailscale)](docs/REMOTE_ACCESS.md) |
 | **Threat model, pairing crypto & pinned TLS** | [Security Architecture](docs/SECURITY.md) |
