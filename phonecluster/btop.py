@@ -53,6 +53,7 @@ METER_CHAR = "■"
 MIN_W, MIN_H = 36, 10
 HISTORY_LEN = 600  # a braille cell shows two samples
 MIN_INTERVAL, MAX_INTERVAL = 0.1, 10.0  # seconds, like btop's 100 ms .. 10 s
+IDLE_SEC = 10.0  # new data, a resize and a finished action wake the screen; without them nothing on it changes
 BOXES = ("cpu", "mem", "net", "proc")
 BOX_NUM = {"cpu": "¹", "mem": "²", "net": "³", "proc": "⁴"}
 PROC_VIEWS = ("procs", "services", "jobs")
@@ -252,6 +253,7 @@ def _shown(text: str, style: str, mode: str, glyphs: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=8192, typed=True)  # most of a frame repeats the one before it
 def _cell_text(text: str) -> str:
     """One printable, single-width character per cell (wide/combining/control chars become '?')."""
     out = []
@@ -283,12 +285,12 @@ class Canvas:
         clean = _cell_text(text)
         if max_w is not None:
             clean = clean[: max(0, max_w)]
-        for ch in clean:
-            if 0 <= x < self.w:
-                self._chars[y][x] = ch
-                self._styles[y][x] = style
-            x += 1
-        return x
+        end = x + len(clean)
+        start, stop = max(0, x), min(self.w, end)
+        if start < stop:
+            self._chars[y][start:stop] = clean[start - x:stop - x]
+            self._styles[y][start:stop] = [style] * (stop - start)
+        return end
 
     def fill(self, y: int, x: int, w: int, ch: str = " ", style: str = "default") -> None:
         self.put(y, x, ch * max(0, w), style)
@@ -1933,6 +1935,17 @@ def parse_keys(data: str) -> tuple[list[Any], str]:
     return keys, ""
 
 
+def _spans(columns: list[int], gap: int = 4) -> list[tuple[int, int]]:
+    """Group changed columns into (start, end) pieces; a few unchanged cells cost less than moving the cursor."""
+    spans: list[tuple[int, int]] = []
+    for x in columns:
+        if spans and x - spans[-1][1] < gap:
+            spans[-1] = (spans[-1][0], x + 1)
+        else:
+            spans.append((x, x + 1))
+    return spans
+
+
 class _StderrTail(io.TextIOBase):
     """Stands in for stderr while the screen is ours; keeps the last messages for after the exit."""
 
@@ -2094,17 +2107,23 @@ class Terminal:
     def paint(self, cv: Canvas) -> None:
         """Show a frame, sending only the cells that differ from the last one."""
         prev = self._prev if self._prev is not None and (self._prev.w, self._prev.h) == (cv.w, cv.h) else None
-        out = [] if prev else [sgr("default", self.mode, True) + "\033[2J"]
+        pen = "" if prev else sgr("default", self.mode, True)  # the colours the terminal writes in now
+        out = [] if prev else [pen + "\033[2J"]
         for y in range(cv.h):
-            start, end = 0, cv.w
+            spans = [(0, cv.w)]
             if prev:
-                new, old = list(zip(cv._chars[y], cv._styles[y])), list(zip(prev._chars[y], prev._styles[y]))
-                if new == old:
+                chars, styles, old_chars, old_styles = cv._chars[y], cv._styles[y], prev._chars[y], prev._styles[y]
+                if chars == old_chars and styles == old_styles:
                     continue
-                start = next(i for i in range(cv.w) if new[i] != old[i])
-                end = next(i for i in range(cv.w, 0, -1) if new[i - 1] != old[i - 1])
-            out.append(f"\033[{y + 1};{start + 1}H")
-            out += [sgr(style, self.mode, True) + _shown(text, style, self.mode, self.glyphs) for _x, text, style in cv.runs(y, start, end)]
+                spans = _spans([x for x in range(cv.w) if chars[x] != old_chars[x] or styles[x] != old_styles[x]])
+            for start, end in spans:
+                out.append(f"\033[{y + 1};{start + 1}H")
+                for _x, text, style in cv.runs(y, start, end):
+                    colours = sgr(style, self.mode, True)
+                    if colours != pen:
+                        out.append(colours)
+                        pen = colours
+                    out.append(_shown(text, style, self.mode, self.glyphs))
         self._prev = cv
         if out:
             self._write("\033[?2026h\033[?7l" + "".join(out) + "\033[?7h\033[?2026l")  # one tearing-free update
@@ -2188,7 +2207,7 @@ class BtopApp:
             while True:
                 if not self.term.queue:  # keys that came in together need one new frame, not one each
                     self.draw()
-                if self.press(self.term.read_key(1.0)):
+                if self.press(self.term.read_key(IDLE_SEC)):
                     return 0
         except EOFError:
             return 0
@@ -2228,7 +2247,7 @@ class BtopApp:
                     ui.proc_filter = ui.prompt_text
                 if not self.term.queue:
                     self.draw()
-                key = self.term.read_key(1.0)
+                key = self.term.read_key(IDLE_SEC)
                 if key in ("\n", "\r"):
                     return ui.prompt_text.strip()
                 if key == "\x1b":

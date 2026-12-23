@@ -194,6 +194,72 @@ class TestBtopTerminals(unittest.TestCase):
                 btop.Terminal()
 
 
+class _Screen:
+    """What a real terminal shows after the output of `Terminal.paint()`: a (character, colours) pair per cell."""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.width, self.height = width, height
+        self.cells: dict[tuple[int, int], tuple[str, str]] = {}
+
+    def feed(self, data: str) -> None:
+        y, x, pen = 0, 0, ""
+        for seq, char in re.findall(r"\x1b\[([\d;?]*[a-zA-Z])|([^\x1b])", data):
+            if char:
+                self.cells[y, x] = (char, pen)
+                x += 1
+            elif seq.endswith("H"):
+                y, x = (int(v) - 1 for v in seq[:-1].split(";"))
+            elif seq.endswith("m"):
+                pen = f"\x1b[{seq}"
+            elif seq == "2J":
+                self.cells = {(r, c): (" ", pen) for r in range(self.height) for c in range(self.width)}
+
+
+class TestBtopPainting(unittest.TestCase):
+    def _terminal(self, mode: str) -> tuple[btop.Terminal, list[str]]:
+        term = btop.Terminal.__new__(btop.Terminal)
+        term.mode, term.glyphs, term._prev = mode, "braille", None
+        sent: list[str] = []
+        term._write = sent.append  # type: ignore[method-assign]
+        return term, sent
+
+    def test_every_frame_ends_up_on_the_screen_exactly(self) -> None:
+        for mode in ("true", "256", "16", "mono"):
+            term, sent = self._terminal(mode)
+            screen = _Screen(100, 30)
+            for step in range(12):
+                m = _model(_phone("phone-a", cpu=(step * 37) % 90, procs=step), _phone("phone-b", cpu=step, cores=4), samples=step + 1)
+                cv = render_screen(m, UIState(proc_sel=step % 3, show_help=step == 5, proc_filter="proc" if step > 8 else ""), 100, 30)
+                sent.clear()
+                term.paint(cv)
+                screen.feed("".join(sent))
+                for y in range(cv.h):
+                    want = [(btop._shown(ch, style, mode, "braille"), sgr(style, mode, True)) for ch, style in zip(cv._chars[y], cv._styles[y])]
+                    self.assertEqual([screen.cells[y, x] for x in range(cv.w)], want, (mode, step, y))
+
+    def test_an_unchanged_frame_sends_nothing_and_a_small_change_only_itself(self) -> None:
+        term, sent = self._terminal("256")
+        for text in ("cpu 10%", "cpu 10%", "cpu 12%"):
+            cv = Canvas(80, 3)
+            cv.put(1, 0, text)
+            cv.put(1, 70, text)
+            sent.clear()
+            term.paint(cv)
+            if text == "cpu 12%":
+                self.assertEqual(re.findall(r"\x1b\[(\d+;\d+)H", sent[0]), ["2;6", "2;76"])  # not the 70 cells in between
+                self.assertEqual(sent[0].count("38;5;"), 1)  # both pieces have the same colours
+        sent.clear()
+        term.paint(cv)
+        self.assertEqual(sent, [])
+
+    def test_text_is_clipped_at_every_edge(self) -> None:
+        cv = Canvas(5, 1)
+        self.assertEqual(cv.put(0, -2, "abcdefghij", "title"), 8)
+        self.assertEqual((cv.text(), cv.style_at(0, 0), cv.style_at(0, 4)), ("cdefg", "title", "title"))
+        self.assertEqual((cv.put(0, 5, "xy"), cv.put(0, -4, "xy"), cv.put(1, 0, "xy")), (7, -2, 0))
+        self.assertEqual((cv.text(), cv.w, len(cv._chars[0]), len(cv._styles[0])), ("cdefg", 5, 5, 5))
+
+
 _APP = """
 import sys, logging, threading, time
 sys.path[:0] = [{root!r}, {tests!r}]
