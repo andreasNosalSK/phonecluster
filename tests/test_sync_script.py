@@ -1,19 +1,22 @@
-"""scripts/03_sync_cluster.sh: one SSH connection and one compressed archive per phone."""
+"""scripts/03_sync_cluster.sh: one SSH connection and one compressed archive per phone, several phones at once."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from phonecluster.config import create_default_config, save_config
+from phonecluster.config import create_default_config, load_config, save_config
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -79,6 +82,117 @@ class TestSyncConnections(unittest.TestCase):
             code, calls = self._sync(Path(tmp), tmp_name="t" * 90)
             self.assertEqual(code, 0)
             self.assertEqual([c["path"] for c in calls], ["none"] * 8)
+
+
+# Each phone reports its own certificate and refuses, fails or hangs as PC_TEST_PHONES says.
+FAKE_SSH = """
+import fcntl, hashlib, json, os, pathlib, socket, sys, time
+root = pathlib.Path(os.environ["PC_TEST_ROOT"])
+argv = sys.argv[1:]
+path = pathlib.Path(next(a for a in argv if a.startswith("ControlPath="))[len("ControlPath="):])
+closing = "-O" in argv
+host = "" if closing else argv[argv.index("--") + 1]
+batch = "BatchMode=yes" in argv
+with open(root / "calls", "a") as fh:
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    fh.write(json.dumps({"host": host, "path": str(path), "batch": batch, "command": argv[-1]}) + chr(10))
+if closing:
+    path.unlink()
+    sys.exit(0)
+does = json.loads(os.environ["PC_TEST_PHONES"]).get(host, "")
+if does == "password" and batch:
+    sys.exit(255)
+if not path.exists():
+    s = socket.socket(socket.AF_UNIX); s.bind(str(path)); s.close()
+sys.stdin.buffer.read()
+if does == "full":
+    sys.exit("No space left on " + host)
+if does == "hang":
+    while path.exists():
+        time.sleep(0.02)
+    sys.exit(255)
+if "workertls ensure" in argv[-1]:
+    print(json.dumps({"available": True, "fingerprint": hashlib.sha256(host.encode()).hexdigest()}))
+if argv[-1].startswith("bash -s"):
+    print("restarted " + host)
+"""
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("tar") and shutil.which("gzip"), "needs bash, tar and gzip")
+class TestSeveralPhonesAtOnce(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg = self.root / "cluster.json"
+        (self.root / "bin").mkdir()
+        (self.root / "t").mkdir()
+        ssh = self.root / "bin" / "ssh"
+        ssh.write_text(f"#!{sys.executable}\n{FAKE_SSH}", encoding="utf-8")
+        ssh.chmod(0o700)
+
+    def _start(self, count: int, phones: dict[str, str]) -> subprocess.Popen:
+        self.hosts = [f"192.0.2.{20 + i}" for i in range(count)]
+        save_config(create_default_config(master_host="192.0.2.10", worker_hosts=self.hosts), self.cfg)
+        env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.root / "t"),
+               "PC_TEST_ROOT": str(self.root), "PC_TEST_PHONES": json.dumps(phones)}
+        return subprocess.Popen(["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(self.cfg),
+                                 "--skip-node", "node0"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def _sync(self, count: int, phones: dict[str, str] | None = None) -> tuple[int, list[str], str]:
+        proc = self._start(count, phones or {})
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(list((self.root / "t").iterdir()), [], "temporary files or sockets were left behind")
+        return proc.returncode, [ln for ln in out.splitlines() if ln.startswith(("===", "restarted"))], err
+
+    def _calls(self) -> list[dict]:
+        return [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+
+    def _report(self, *numbers: int) -> list[str]:
+        return [line for i in numbers for line in (f"=== Syncing 'node{i}' (worker) -> 192.0.2.{19 + i}:8022 ===",
+                                                   f"restarted 192.0.2.{19 + i}")]
+
+    def test_output_is_in_order_and_every_certificate_is_pinned(self) -> None:
+        code, lines, err = self._sync(6)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(lines, self._report(1, 2, 3, 4, 5, 6))
+        self.assertEqual([n.tls_fingerprint for n in load_config(self.cfg).nodes if n.role == "worker"],
+                         [hashlib.sha256(h.encode()).hexdigest() for h in self.hosts])
+
+    def test_new_code_is_compiled_before_the_old_worker_is_stopped(self) -> None:
+        self._sync(1)
+        commands = [c["command"] for c in self._calls() if c["host"]]
+        compiled = next(i for i, c in enumerate(commands) if "import phonecluster.cli, phonecluster.worker" in c)
+        restarted = next(i for i, c in enumerate(commands) if c.startswith("bash -s"))
+        self.assertLess(compiled, restarted)
+
+    def test_a_phone_that_needs_a_password_is_done_where_ssh_can_ask(self) -> None:
+        code, lines, _ = self._sync(3, {"192.0.2.21": "password"})
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, self._report(1, 2, 3))
+        calls = self._calls()
+        self.assertEqual([c["batch"] for c in calls if c["host"] == "192.0.2.21"], [True] + [False] * 4)
+        # A socket belongs to one phone: sharing it would send one phone's config to another.
+        for path in {c["path"] for c in calls}:
+            self.assertEqual(len({c["host"] for c in calls if c["path"] == path and c["host"]}), 1)
+
+    def test_after_a_failure_no_further_phone_is_started(self) -> None:
+        code, lines, err = self._sync(7, {"192.0.2.20": "full"})
+        self.assertEqual(code, 1)
+        self.assertIn("No space left on 192.0.2.20", err)
+        self.assertEqual(lines, self._report(1)[:1] + self._report(2, 3, 4))
+        self.assertEqual({c["host"] for c in self._calls()} - {""}, set(self.hosts[:4]))
+
+    def test_an_interrupted_sync_closes_every_connection(self) -> None:
+        proc = self._start(3, dict.fromkeys(("192.0.2.20", "192.0.2.21", "192.0.2.22"), "hang"))
+        end = time.monotonic() + 30
+        while len(list((self.root / "t").glob("pcs.*/[0-9]"))) < 3 and time.monotonic() < end:
+            time.sleep(0.02)
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(sum(not c["host"] for c in self._calls()), 3)
+        self.assertEqual(list((self.root / "t").iterdir()), [])
 
 
 if __name__ == "__main__":
