@@ -94,12 +94,20 @@ chmod 0644 "${PKG_ROOT}/DEBIAN/control"
 cat > "${PKG_ROOT}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# The user running pc cannot write here, so without this Python compiles the code again for every command.
+python3 -m compileall -q /opt/phonecluster/phonecluster >/dev/null 2>&1 || true
 chmod 0755 /usr/local/bin/pc /opt/phonecluster/phonecluster_cli.py /opt/phonecluster/scripts/phonecluster-usb-recover.py 2>/dev/null || true
 echo "PhoneCluster installed into /opt/phonecluster (CLI wrapper: /usr/local/bin/pc)."
 echo "Existing configs, custom profiles, and backups were preserved untouched."
 exit 0
 EOF
-chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"
+cat > "${PKG_ROOT}/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+rm -rf /opt/phonecluster/phonecluster/__pycache__
+exit 0
+EOF
+chmod 0755 "${PKG_ROOT}/DEBIAN/postinst" "${PKG_ROOT}/DEBIAN/prerm"
 
 DEB_NAME="phonecluster_${VERSION}_all.deb"
 DEB_PATH="${OUT_DIR}/${DEB_NAME}"

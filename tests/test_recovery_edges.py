@@ -291,6 +291,7 @@ class WorkerRecoveryEdges(unittest.TestCase):
             return self.ctrl.apps._worker_request(target, "POST", "/services/deploy-if-absent", payload=payload)
 
         with mock.patch.object(sup, "_start_service_internal", side_effect=start) as started, \
+                mock.patch.object(sup, "_fetch_image", return_value=""), \
                 mock.patch.object(sup, "_stop_service_internal") as stopped:
             self.assertEqual(request({**deploy, "move_id": ""})[0], 400)
             code, reply = request(deploy)

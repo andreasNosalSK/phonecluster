@@ -1451,6 +1451,45 @@ class AppManager:
             raise ValueError("This template keeps all its apps on one device, and none has room. " + "; ".join(why)[:600])
         return max(fits)[1]
 
+    def _prefetch_stack_images(
+        self, steps: list[dict[str, Any]], *, target_node: str | None, target_tier: int | None,
+        exclude_nodes: set[str] | None,
+    ) -> None:
+        """Let a phone download the later images of a template while the first apps start.
+
+        Only for apps with one possible phone: a guess could fill another phone with images it never uses.
+        Best effort. Without it (an older worker, say) each app downloads its image when its turn comes.
+        """
+        try:
+            snapshots = [s for s in self.controller.poll_health() if s.online]
+            wanted: dict[str, list[str]] = {}
+            nodes: dict[str, NodeConfig] = {}
+            for idx, step in enumerate(steps):
+                member = self.catalog.get_profile(step["app"])
+                if member["type"] != "app":
+                    continue
+                places: list[tuple[NodeConfig, str]] = []
+                for snap in snapshots:
+                    try:
+                        with self.controller.config_lock:
+                            _, adapter, _ = select_node_for_app(
+                                {**member, "min_ram_mb": 0}, [snap], self.controller.config,
+                                target_node=step.get("node") or target_node,
+                                target_tier=step.get("tier") or target_tier, exclude_nodes=exclude_nodes,
+                            )
+                    except ValueError:
+                        continue
+                    places.append((snap.node, adapter))
+                if idx and len(places) == 1 and places[0][1] == "tier3_docker":  # the first one starts right away
+                    node = places[0][0]
+                    nodes[node.id] = node
+                    wanted.setdefault(node.id, []).append(str(member["adapters"]["tier3_docker"]["image"]))
+            for node_id, images in wanted.items():
+                self._worker_request(nodes[node_id], "POST", "/services/prefetch",
+                                     payload={"images": list(dict.fromkeys(images))[:32]}, timeout_sec=5.0, max_attempts=1)
+        except Exception as exc:  # noqa: BLE001 - only a head start; the deploys below report real problems
+            LOG.debug("No early image download: %s", exc)
+
     def _ingress_relay_sources(self, node: NodeConfig) -> tuple[list[str], list[str]]:
         """Addresses the Master's ingress relay may connect to `node` from, as allow_from entries.
 
@@ -1611,6 +1650,9 @@ class AppManager:
             one_node = bool(profile.get("same_node")) and not target_node
             if one_node:
                 target_node = self._one_node_for_stack(ordered_services, target_tier=target_tier, exclude_nodes=exclude_nodes)
+            if not create_only:
+                self._prefetch_stack_images(ordered_services, target_node=target_node, target_tier=target_tier,
+                                            exclude_nodes=exclude_nodes)
             step_results: list[dict[str, Any]] = []
             stack_services: dict[str, str] = dict(_stack_services or {})
             deployed_endpoints: dict[str, tuple[str, int]] = {}

@@ -1082,11 +1082,59 @@ def _is_proc_addr_loopback(addr_hex: str, is_v6: bool) -> bool:
         return False
 
 
+_PROC_TCP, _PROC_TCP6 = Path("/proc/net/tcp"), Path("/proc/net/tcp6")
+_sock_diag_works = True
+
+
+def _listening_tcp_from_kernel() -> dict[int, bool]:
+    """`{port: exposed}` from the kernel's sock_diag interface (what `ss -ltn` uses). OSError if not available.
+
+    It walks only the listening sockets. Reading /proc/net/tcp walks the whole connection table, which was
+    a third of the CPU time of a health sample.
+    """
+    listen, dump_request, dcr_bytes = 1 << 10, 0x301, 48
+    done, error = 3, 2  # NLMSG_DONE, NLMSG_ERROR
+    ports: dict[int, bool] = {}
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, 4) as sock:  # 4: NETLINK_SOCK_DIAG
+        sock.settimeout(1.0)
+        for family in (socket.AF_INET, socket.AF_INET6):
+            body = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 0, 0, listen) + bytes(dcr_bytes)
+            sock.send(struct.pack("=IHHII", 16 + len(body), 20, dump_request, family, 0) + body)
+            finished = False
+            while not finished:
+                buf, off = sock.recv(65536), 0
+                while off + 16 <= len(buf):
+                    length, kind = struct.unpack_from("=IH", buf, off)
+                    if kind == done:
+                        finished = True
+                        break
+                    if kind == error or length < 16 + 24 or off + length > len(buf):
+                        raise OSError("sock_diag is not available")
+                    port = int.from_bytes(buf[off + 20:off + 22], "big")
+                    addr = buf[off + 24:off + 40]
+                    if family == socket.AF_INET:
+                        loopback = addr[0] == 127
+                    else:
+                        loopback = addr == bytes(15) + b"\x01" or (addr[:12] == bytes(10) + b"\xff\xff" and addr[12] == 127)
+                    if port:
+                        ports[port] = ports.get(port, False) or not loopback
+                    off += (length + 3) & ~3
+    return ports
+
+
 def _read_listening_tcp_map(
-    tcp_path: Path = Path("/proc/net/tcp"),
-    tcp6_path: Path = Path("/proc/net/tcp6"),
+    tcp_path: Path = _PROC_TCP,
+    tcp6_path: Path = _PROC_TCP6,
 ) -> dict[int, bool] | None:
-    """Parse `/proc/net/tcp*` into `{port: exposed}`. Returns `None` if unreadable."""
+    """Listening TCP ports as `{port: exposed}`. Returns `None` if the phone lets nobody read them."""
+    global _sock_diag_works
+    if _sock_diag_works and tcp_path is _PROC_TCP and tcp6_path is _PROC_TCP6:
+        try:
+            found = _listening_tcp_from_kernel()
+            if found:
+                return found
+        except (OSError, AttributeError, struct.error):
+            _sock_diag_works = False  # Android apps may not use it, and that does not change while we run
     ports: dict[int, bool] = {}
     read_any = False
     for path, is_v6 in ((tcp_path, False), (tcp6_path, True)):
@@ -1117,8 +1165,8 @@ def _read_listening_tcp_map(
 
 
 def read_listening_tcp_ports(
-    tcp_path: Path = Path("/proc/net/tcp"),
-    tcp6_path: Path = Path("/proc/net/tcp6"),
+    tcp_path: Path = _PROC_TCP,
+    tcp6_path: Path = _PROC_TCP6,
 ) -> list[dict[str, Any]]:
     """List listening TCP ports from `/proc/net/tcp*` (zero deps, works unrooted on Linux/Termux).
 

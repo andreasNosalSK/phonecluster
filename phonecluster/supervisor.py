@@ -1034,6 +1034,16 @@ def _start_rank(svc: ManagedService) -> tuple[bool, str]:
     return (manifest.get("category") != "databases" and svc.name not in {"mosquitto"}, svc.name)
 
 
+IMAGE_PULL_TIMEOUT_SEC = 3600.0  # a large image on a slow line
+IMAGE_WAIT_SEC = 270.0  # the Master waits 320 s for a deploy, and the app still has to start after this
+
+
+class _ImagePull:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.error = ""
+
+
 class ServiceSupervisor:
     """Manages long-running Tier 1/2/3 services on a worker phone with auto-restart, logs & thermal pause."""
 
@@ -1085,6 +1095,9 @@ class ServiceSupervisor:
         self._guard_caveats: dict[str, list[str]] = {}
         self._monitor_stop = threading.Event()
         self._monitor_thread: threading.Thread | None = None
+        self._pulls: dict[str, _ImagePull] = {}
+        self._prefetch_queue: list[str] = []
+        self._prefetch_thread: threading.Thread | None = None
 
         if load_persisted:
             self._load_persisted_thermal()
@@ -1760,12 +1773,18 @@ class ServiceSupervisor:
         )
 
         with self._service_op_lock(name):
-            # Stop any prior version of this service before re-deploying
             with self._lock:
                 existing = self._services.get(name)
+            if existing is not None and (create_only or require_absent):
+                return 409, {"error": f"Service '{name}' already exists on {self.worker_state.node_id}"}
+            if adapter == "tier3_docker" and not create_only:
+                # Download first, so a running version stays up meanwhile, and stays if the download fails.
+                problem = self._fetch_image(str(adapter_cfg["image"]).strip())
+                if problem:
+                    kept = f" The installed version of '{name}' was not changed." if existing is not None else ""
+                    return 500, {"error": problem + kept}
+            # Stop any prior version of this service before re-deploying
             if existing is not None:
-                if create_only or require_absent:
-                    return 409, {"error": f"Service '{name}' already exists on {self.worker_state.node_id}"}
                 self._stop_service_internal(name)
 
             if create_only:
@@ -2183,6 +2202,81 @@ class ServiceSupervisor:
 
         return resolve_container_engine(chroot_path=self._default_chroot_path, data_root=self.docker_data_root,
                                         find=find_executable)
+
+    def _image_present(self, eng: Any, image: str) -> bool:
+        try:
+            res = self._cmd_runner(eng.argv(["image", "inspect", "--format", "{{.Id}}", image]),
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
+        except (OSError, subprocess.SubprocessError):
+            return True  # cannot tell: let `docker run` find out, as it always did
+        return res.returncode == 0
+
+    def _pull(self, eng: Any, image: str) -> "_ImagePull":
+        """Start downloading `image`, or join the download that is already running."""
+        with self._lock:
+            pull = self._pulls.get(image)
+            if pull is not None:
+                return pull
+            pull = self._pulls[image] = _ImagePull()
+
+        def run() -> None:
+            try:
+                res = self._cmd_runner(eng.argv(["pull", "-q", image]), stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, errors="replace", timeout=IMAGE_PULL_TIMEOUT_SEC)
+                if res.returncode != 0:
+                    pull.error = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()[-300:]
+            except (OSError, subprocess.SubprocessError) as exc:
+                pull.error = str(exc)[:300]
+            finally:
+                with self._lock:
+                    self._pulls.pop(image, None)
+                pull.done.set()
+
+        threading.Thread(target=run, name="image-pull", daemon=True).start()
+        return pull
+
+    def _fetch_image(self, image: str) -> str:
+        """Have `image` on this phone before a deploy goes on. Returns what went wrong ('' = it is here)."""
+        eng = self._container_engine()
+        if eng is None or self._image_present(eng, image):
+            return ""  # without an engine the start below explains what is missing
+        pull = self._pull(eng, image)
+        if not pull.done.wait(IMAGE_WAIT_SEC):
+            return f"{image} is still downloading and goes on in the background. Deploy again in a few minutes."
+        return f"Could not download {image}: {pull.error.rstrip('.')}." if pull.error else ""
+
+    def prefetch_images(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        """Download images that a template needs next, one after another, in the background."""
+        images = payload.get("images") if isinstance(payload, dict) else None
+        if not isinstance(images, list) or len(images) > 32:
+            return 400, {"error": "'images' must be a list of at most 32 image names"}
+        for image in images:
+            if not isinstance(image, str) or not _SAFE_DOCKER_IMAGE_RE.fullmatch(image):
+                return 400, {"error": f"Invalid image name: {str(image)[:80]!r}"}
+        if self._container_engine() is None or getattr(self.worker_state, "on_battery", False) is True:
+            return 200, {"ok": True, "queued": 0}
+        with self._lock:
+            fresh = [i for i in dict.fromkeys(images) if i not in self._prefetch_queue and i not in self._pulls]
+            self._prefetch_queue.extend(fresh)
+            if fresh and self._prefetch_thread is None:
+                self._prefetch_thread = threading.Thread(target=self._prefetch_loop, name="image-prefetch", daemon=True)
+                self._prefetch_thread.start()
+        return 200, {"ok": True, "queued": len(fresh)}
+
+    def _prefetch_loop(self) -> None:
+        while True:
+            with self._lock:
+                if not self._prefetch_queue or self._monitor_stop.is_set():
+                    self._prefetch_queue.clear()
+                    self._prefetch_thread = None
+                    return
+                image = self._prefetch_queue.pop(0)
+            eng = self._container_engine()
+            if eng is not None and not self._image_present(eng, image):
+                pull = self._pull(eng, image)
+                pull.done.wait()
+                if pull.error:
+                    LOG.info("Downloading %s ahead of time failed; its deploy will try again: %s", image, pull.error)
 
     def _choose_default_adapter(self, adapters: dict[str, Any]) -> str:
         os_env = detect_os_environment()

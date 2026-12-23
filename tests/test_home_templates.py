@@ -99,6 +99,8 @@ class DeployTests(unittest.TestCase):
             NodeSnapshot(node=n, online=True, health={"mem_available_mb": self.free[n.id], "tools": {"docker": True}})
             for n in self.cfg.nodes])
         self.sent: list[tuple[str, dict]] = []
+        self.prefetched: list[tuple[str, list[str]]] = []
+        self.prefetch_answer: tuple[int, dict] = (200, {"ok": True})
         self.patch(self.apps, "_worker_request", side_effect=self.worker)
 
     def patch(self, obj: object, attr: str, **kwargs: object) -> mock.Mock:
@@ -109,6 +111,9 @@ class DeployTests(unittest.TestCase):
     def worker(self, node, method, path, payload=None, **_):
         if method == "GET":
             return 200, {"services": []}
+        if path == "/services/prefetch":
+            self.prefetched.append((node.id, payload["images"]))
+            return self.prefetch_answer
         self.sent.append((node.id, payload))
         return 200, {"deployed": True, "service": {"name": payload.get("name"), "status": "running", "ports": payload.get("ports")}}
 
@@ -120,6 +125,21 @@ class DeployTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual([n for n, _ in self.sent], ["big", "big"])
         self.assertEqual([p["max_ram_mb"] for _, p in self.sent], [512, 1024])
+
+    def test_the_later_images_are_downloaded_ahead(self) -> None:
+        self.deploy()
+        self.assertEqual(self.prefetched, [("big", ["example:1"])])
+
+    def test_an_older_worker_without_early_downloads_still_works(self) -> None:
+        self.prefetch_answer = (404, {"error": "not found"})
+        self.assertTrue(self.deploy()["ok"])
+
+    def test_no_early_download_when_the_phone_is_not_decided_yet(self) -> None:
+        steps = [{"app": "broker"}, {"app": "flows"}]
+        self.apps._prefetch_stack_images(steps, target_node=None, target_tier=None, exclude_nodes=None)
+        self.assertEqual(self.prefetched, [])
+        self.apps._prefetch_stack_images(steps, target_node=None, target_tier=None, exclude_nodes={"small"})
+        self.assertEqual(self.prefetched, [("big", ["example:1"])])
 
     def test_the_second_app_gets_the_first_one_s_address(self) -> None:
         self.deploy()

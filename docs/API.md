@@ -86,6 +86,11 @@ Validates and deploys a supervised service using `tier3_docker` (Snap-confined u
 
 A port may carry a source allowlist, `"ports": [{"proto": "tcp", "internal": 10200, "expose": 10200, "allow_from": ["192.168.1.20"]}]`, plus the top-level `"ingress_relay_from"` (the Master's addresses, admitted on ports that have `expose`). Only `tier3_docker` with bridge networking accepts it: the container is published on `127.0.0.1` and a guard opens the real port. `tier2_debian`, `tier1_termux` and `network_mode: "host"` answer `400` with the reason ([details](SECURITY.md#source-allowlists-for-ports-without-a-login-allow_from)).
 
+For `tier3_docker` the worker downloads the image before it stops the running version. If the download fails or takes longer than 270 seconds, it answers HTTP 500 and leaves the installed version alone. A slow download goes on in the background, so a later deploy continues from there.
+
+### `POST /services/prefetch` *(Auth required)*
+Downloads up to 32 images in the background, one after another: `{ "images": ["docker.io/library/redis:7-alpine"] }`. The Master sends this for the later apps of a template while the first ones start. It answers at once with `queued`. On battery the worker queues nothing.
+
 ### `POST /services/<name>/action` *(Auth required)*
 Controls a deployed supervised service:
 ```json
