@@ -786,7 +786,7 @@ class HostnameHTTPSRouter:
 
 
 # ---------------------------------------------------------------------------
-# Streaming HTTP/1.1 & WebSocket helpers (bounded RAM, 16 KiB chunks)
+# Streaming HTTP/1.1 & WebSocket helpers (bounded RAM, 64 KiB chunks)
 # ---------------------------------------------------------------------------
 
 class _HttpProtocolError(Exception):
