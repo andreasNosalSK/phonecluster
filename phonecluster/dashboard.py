@@ -582,9 +582,12 @@ DASHBOARD_HTML = r"""<!doctype html>
   .brand h1 { margin: 0; font-size: 1.22rem; line-height: 1.2; display: flex; align-items: center; gap: 8px; }
   #cluster-title { overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; }
   .brand .sub { color: var(--muted); font-size: 0.83rem; margin-top: 2px; }
-  .live-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); flex: none; animation: pulse 2.4s infinite; }
-  .live-dot.paused { background: var(--warn); animation: none; }
-  @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent); } 60%, 100% { box-shadow: 0 0 0 7px transparent; } }
+  .live-dot { position: relative; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); flex: none; }
+  /* It runs all day, so only transform and opacity change: those need no style, layout or paint work per frame. */
+  .live-dot::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: var(--ok); opacity: 0; animation: pulse 2.4s infinite; }
+  .live-dot.paused { background: var(--warn); }
+  .live-dot.paused::after { display: none; }
+  @keyframes pulse { 0% { opacity: 0.55; } 60%, 100% { opacity: 0; transform: scale(2.55); } }
   .controls { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
   .controls select { padding: 5px 8px; font-size: 0.84rem; background: var(--surface-2); }
   .login-chip { cursor: pointer; font-family: inherit; box-shadow: none; }
@@ -688,8 +691,6 @@ DASHBOARD_HTML = r"""<!doctype html>
   .bar.ok > span { background: var(--ok); }
   .bar.warn > span { background: var(--warn); }
   .bar.bad > span { background: var(--bad); }
-  .metric-row { margin: 8px 0; font-size: 0.85rem; }
-  .metric-head { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
 
   /* ---- Pills ---- */
   .pill {
@@ -811,8 +812,10 @@ DASHBOARD_HTML = r"""<!doctype html>
   .nodes-grid > .card { grid-column: 1 / -1; margin: 0; }
   .node-card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 16px 12px; min-width: 0;
-    box-shadow: var(--shadow); transition: border-color .25s;
+    box-shadow: var(--shadow); transition: border-color .25s; contain-intrinsic-size: auto 385px;
   }
+  /* Cards out of view cost nothing once they were all drawn, so that their real heights are known and jumps land right. */
+  .nodes-grid.drawn > .node-card { content-visibility: auto; }
   .node-card:hover { border-color: var(--border-hi); }
   .node-card.hot { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
   .node-card.offline { background: color-mix(in srgb, var(--surface) 55%, var(--bg)); border-style: dashed; }
@@ -859,7 +862,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
   .shelf-phone {
     display: grid; grid-template-rows: 176px 11px minmax(0, 1fr); justify-items: center; min-width: 0; padding: 0; border: none; border-radius: 0;
-    background: none; box-shadow: none; font-weight: 400; text-align: center;
+    background: none; box-shadow: none; font-weight: 400; text-align: center; content-visibility: auto; contain-intrinsic-size: auto 260px;
   }
   .shelf-phone:active:not(:disabled) { transform: none; box-shadow: none; }
   .shelf-phone:focus-visible { outline-offset: -4px; border-radius: 16px; }
@@ -881,15 +884,14 @@ DASHBOARD_HTML = r"""<!doctype html>
   .hs-num .px { margin: 0 auto; }
   .hs-cap { text-align: center; font-size: 10px; font-weight: 700; line-height: 1.2; margin-top: 5px; }
   .core-grid { display: flex; align-items: flex-end; gap: 2px; flex: 1; min-height: 0; margin-top: 6px; }
-  .core-col { flex: 1; height: 100%; display: flex; align-items: flex-end; min-width: 1px; }
-  .core-col > span { width: 100%; display: block; background: var(--lcd-ink); transition: height .7s var(--ease); }
+  .core-col { flex: 1; height: 100%; min-width: 1px; }
+  .core-col > span { height: 100%; display: block; background: var(--lcd-ink); transform-origin: bottom; transition: transform .7s var(--ease); }
   .meters { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 5px 10px; align-items: center; font-size: 0.84rem; }
   .mini-chart { display: contents; }
   .meters .k { color: var(--muted); }
   .meters .v { text-align: right; font-weight: 600; white-space: nowrap; font-size: 0.82rem; min-width: 5.6em; }
   .meters .v.warn { color: var(--warn); } .meters .v.bad { color: var(--bad); }
   .mini-chart-box { height: 22px; min-width: 0; }
-  .mini-chart-empty { color: var(--muted); font-size: 0.78rem; line-height: 22px; }
   .job-line { margin-top: 10px; padding: 6px 10px; border-radius: 9px; background: var(--surface-3); font-size: 0.8rem; display: flex; gap: 8px; }
   .job-line > span:first-child { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .job-line > span:last-child { color: var(--muted); }
@@ -3049,6 +3051,7 @@ pc usb-hub verify</pre>
 let pollMs = 3000;
 let refreshTimer = null;
 let lastLive = null;
+let overviewStale = false;  // new data came in while another tab was open
 let lastMapData = null;
 let toastTimer = null;
 let boardView = 'tasks';
@@ -3102,11 +3105,17 @@ function confirmAction(message) {
   return typeof confirm === 'function' ? confirm(message) : true;
 }
 
+function parseJsonSafe(txt) {
+  try {
+    return txt ? JSON.parse(txt) : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
 async function readJsonSafe(resp) {
   try {
-    const txt = await resp.text();
-    if (!txt) return null;
-    return JSON.parse(txt);
+    return parseJsonSafe(await resp.text());
   } catch (_e) {
     return null;
   }
@@ -3141,6 +3150,11 @@ async function withBusyAction(key, btnOrId, busyText, fn) {
   }
 }
 
+// Runs fn after the next frame, so that what is on the page already is shown first.
+function afterPaint(fn) {
+  requestAnimationFrame(() => setTimeout(fn, 0));
+}
+
 /* ---------------- Updating in place ---------------- */
 // The screens refresh every few seconds. New markup is compared with the page and only what differs is changed, so
 // focus, scroll position, open sections, half-typed text and a click in progress all survive a refresh.
@@ -3150,7 +3164,9 @@ function _patchKey(el) {
   return el.nodeType === 1 ? (el.dataset.key || el.dataset.nodeId || el.dataset.phoneFocus || el.id || '') : '';
 }
 
-function patchNode(have, want) {
+// asText: `want` was parsed from markup, so its attributes say everything there is to know about it.
+function patchNode(have, want, asText) {
+  if (asText && have.isEqualNode(want)) return;
   if (have.nodeType !== 1) {
     if (have.nodeValue !== want.nodeValue) have.nodeValue = want.nodeValue;
     return;
@@ -3169,10 +3185,10 @@ function patchNode(have, want) {
   }
   if (have.type === 'checkbox' && have.checked !== want.checked) have.checked = want.checked;
   if (have.nodeName === 'TEXTAREA' || have.nodeName === 'SELECT') return;
-  patchChildren(have, want);
+  patchChildren(have, want, asText);
 }
 
-function patchChildren(parent, src) {
+function patchChildren(parent, src, asText) {
   const keyed = new Map();
   for (const el of parent.children) { const k = _patchKey(el); if (k) keyed.set(k, el); }
   let cur = parent.firstChild;
@@ -3183,9 +3199,9 @@ function patchChildren(parent, src) {
     if (have && have.nodeName === want.nodeName) {
       if (k) keyed.delete(k);
       if (have === cur) cur = cur.nextSibling; else parent.insertBefore(have, cur);
-      patchNode(have, want);
+      patchNode(have, want, asText);
     } else {
-      parent.insertBefore(want, cur);
+      parent.insertBefore(asText ? document.importNode(want, true) : want, cur);
     }
   }
   while (cur) {
@@ -3195,9 +3211,9 @@ function patchChildren(parent, src) {
   }
 }
 
-function patchInto(el, src) {
+function patchInto(el, src, asText) {
   const active = el.contains(document.activeElement) ? document.activeElement : null;
-  patchChildren(el, src);
+  patchChildren(el, src, asText);
   if (active && active.isConnected && document.activeElement !== active) active.focus({ preventScroll: true });
 }
 
@@ -3205,7 +3221,7 @@ function patchHtml(el, html) {
   if (!el) return;
   const t = document.createElement('template');
   t.innerHTML = html;
-  patchInto(el, document.importNode(t.content, true));
+  patchInto(el, t.content, true);
 }
 
 /* ---------------- LCD numerals ---------------- */
@@ -3780,7 +3796,6 @@ function renderLcdStatus(d, nodes) {
   batt.hidden = avg == null;
   patchHtml(batt, _segHtml(avg == null ? 0 : Math.round(avg / 20), 5, false));
   document.getElementById('lcd-batt-text').textContent = avg == null ? '' : Math.round(avg) + '% average charge';
-  document.getElementById('lcd-clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 function renderClusterGraphs(cHist, d, tempLimit) {
@@ -4158,6 +4173,7 @@ function scrubSensitiveDom(scrubFleet) {
   const appDep = document.getElementById('apps-deployed-table');
   if (appDep) appDep.innerHTML = '<p class="hint">Log in (top of the page) to manage supervised services.</p>';
   appCatalogCache = [];
+  _catalogEtag = '';
   deployedServicesCache = [];
   renderAppsHome([]);
   populateLogsPicker();
@@ -4317,6 +4333,12 @@ function clearToken(silent) {
   }
 }
 
+// For repeating work: what falls due while the page is hidden runs once, when it is shown again.
+const _dueWhenShown = new Set();
+function whenShown(fn) {
+  if (document.hidden) _dueWhenShown.add(fn); else fn();
+}
+
 function scheduleRefresh() {
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
   const dot = document.getElementById('live-dot');
@@ -4378,14 +4400,17 @@ function initPreferences() {
     _restoreSelect('node-status-filter', view.status);
     _restoreSelect('node-sort', view.sort);
   } catch (_e) { /* private mode or an old saved value */ }
-  setInterval(renderLastUpdated, 1000);
+  setInterval(() => { if (!document.hidden) renderLastUpdated(); }, 1000);
 
   // Pause background polling when browser tab is hidden to save battery & Master CPU
   document.addEventListener('visibilitychange', () => {
     scheduleRefresh();
-    if (!document.hidden && pollMs > 0 && !authLockedByServer) {
-      refreshLive({ fresh: false });
-    }
+    if (document.hidden) return;
+    renderLastUpdated();
+    if (pollMs > 0 && !authLockedByServer) refreshLive({ fresh: false });
+    const due = Array.from(_dueWhenShown);
+    _dueWhenShown.clear();
+    due.forEach(fn => fn());
   });
 
   // Enter submits auth token
@@ -4769,6 +4794,7 @@ function selectTab(name, opts) {
     if (advFirst) advFirst.tabIndex = 0;
   }
   document.body.dataset.tab = name;
+  if (name === 'overview' && overviewStale && lastLive) renderOverview(lastLive);
   if (ADVANCED_TABS.includes(name)) toggleAdvancedTabs(true);
   else if (opts && opts.fromUser) toggleAdvancedTabs(false);
   if (from !== name) window.scrollTo(0, _tabScroll[name] || 0);
@@ -4935,8 +4961,106 @@ async function apiFetch(url, opts) {
   return await fetch(url, { headers });
 }
 
+function renderOverview(live) {
+  overviewStale = false;
+  const d = live.summary;
+  const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
+  const hist = live.history || { cluster: [], nodes: {} };
+  const safety = d.safety || {};
+  const maxTemp = safety.max_temp_c ?? 40;
+  const resTemp = safety.resume_temp_c ?? 37;
+  const batHigh = safety.battery_high_pct ?? 60;
+
+  // The lit panel
+  const cHist = Array.isArray(hist.cluster) ? hist.cluster : [];
+  const num = v => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const memTot = Number(d.mem_total_mb || 0);
+  const gbFmt = mb => { const g = Math.max(0, mb) / 1024; return g >= 100 ? g.toFixed(0) : g.toFixed(1); };
+  setPx('k-cpu', num(d.cluster_cpu_pct).toFixed(1) + '%');
+  document.getElementById('k-cores').textContent = (d.total_cores ?? 0) + ' cores';
+  setPx('k-ram-pct', num(d.cluster_ram_pct).toFixed(1) + '%');
+  document.getElementById('k-ram').textContent = gbFmt(memTot - Number(d.mem_available_mb || 0)) + '/' + gbFmt(memTot) + ' GB';
+  setPx('k-net', '↓' + fmtRateShort(d.total_net_rx_kbps));
+  document.getElementById('k-net-up').textContent = '↑ ' + fmtKbps(d.total_net_tx_kbps);
+
+  const peakT = d.max_temp_c;
+  const hasPeakT = typeof peakT === 'number' && Number.isFinite(peakT);
+  setPx('k-temp', hasPeakT ? peakT.toFixed(1) + '°C' : 'N/A');
+  let anyNodeHot = false;
+  let anyNodeWarm = false;
+  for (const nd of nodesArr) {
+    if (!nd || !nd.online || !nd.health) continue;
+    const nt = nd.health.temp_c;
+    if (typeof nt !== 'number' || !Number.isFinite(nt)) continue;
+    const npol = nd.effective_thermal_policy || {};
+    const nBlk = typeof npol.block_temp_c === 'number' ? npol.block_temp_c : (nd.health.has_battery === false ? 65 : maxTemp);
+    const nRes = typeof npol.resume_temp_c === 'number' ? npol.resume_temp_c : (nd.health.has_battery === false ? 60 : resTemp);
+    if (nd.overheated || nt >= nBlk) anyNodeHot = true;
+    else if (nt >= nRes) anyNodeWarm = true;
+  }
+  const tp = document.getElementById('k-temp-pill');
+  if (!hasPeakT) { tp.textContent = 'No sensor'; tp.className = 'pill neutral'; }
+  else if (anyNodeHot) { tp.textContent = '⚠ Too hot'; tp.className = 'pill bad'; }
+  else if (anyNodeWarm) { tp.textContent = 'Warm'; tp.className = 'pill warn'; }
+  else { tp.textContent = '✓ Cool'; tp.className = 'pill ok'; }
+  renderClusterGraphs(cHist, d, maxTemp);
+  renderLcdStatus(d, nodesArr);
+
+  const jobsNow = Number(d.total_active_jobs) || 0;
+  document.getElementById('k-tasks').textContent = String(jobsNow);
+  document.getElementById('k-tasks-sub').textContent = jobsNow === 1 ? 'job running' : 'jobs running';
+  document.getElementById('k-nodes').textContent = (d.nodes_ready ?? 0) + ' of ' + (d.nodes_total ?? nodesArr.length);
+  document.getElementById('k-nodes-sub').textContent = (d.nodes_online ?? 0) + ' connected';
+  document.getElementById('k-ping').textContent = 'reply in ' + (d.avg_latency_ms ?? 0) + ' ms';
+
+  renderPoolStrip(d);
+  const ovTr = document.getElementById('overview-transport-pill');
+  if (ovTr) {
+    const tSum = (d.transport && typeof d.transport === 'object') ? d.transport : null;
+    const dpCnt = Number(tSum?.dual_plane_nodes || 0);
+    const foCnt = Number(tSum?.failover_nodes || 0);
+    const tMode = String(tSum?.mode || 'auto');
+    if (dpCnt > 0 || tMode !== 'auto') {
+      ovTr.style.display = '';
+      ovTr.textContent = foCnt > 0
+        ? ('⚠ Transport: ' + foCnt + ' Failover (' + tMode.toUpperCase() + ')')
+        : ('⚡ Transport: ' + tMode.toUpperCase() + (dpCnt ? (' · ' + dpCnt + ' Dual-Plane') : ''));
+      ovTr.style.borderColor = foCnt > 0 ? 'var(--warn)' : 'var(--accent)';
+    } else {
+      ovTr.style.display = 'none';
+    }
+  }
+  renderNodesGrid(live);
+
+  const batWarnings = [];
+  for (const n of nodesArr) {
+    const h = n.health || {};
+    if (n.online && h.has_battery !== false && h.battery_pct != null && h.battery_pct >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL')) {
+      batWarnings.push({ id: n.id, pct: h.battery_pct });
+    }
+  }
+
+  const banner = document.getElementById('battery-banner');
+  const batKey = batWarnings.map(w => w.id).sort().join(',');
+  let batDismissed = '';
+  try { batDismissed = sessionStorage.getItem('pc_bat_dismissed') || ''; } catch (_e) { /* private mode */ }
+  if (batWarnings.length && batKey !== batDismissed) {
+    const who = batWarnings.map(w => w.id + ' ' + w.pct + '%').join(', ');
+    patchHtml(document.getElementById('battery-banner-text'), esc((batWarnings.length === 1 ? '1 phone is' : batWarnings.length + ' phones are')
+      + ' charging above ' + batHigh + '% (' + who + ').')
+      + '<span class="bat-why"> Keeping Li-Po batteries full all the time wears them out; a smart plug or a charge limit helps.</span>');
+    banner.dataset.key = batKey;
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+
+  renderTasksBoard(live);
+}
+
 let liveInFlight = false;
 let liveFreshQueued = false;
+let liveText = '';  // the last answer: the phones are sampled less often than the page asks
 
 async function refreshLive(opts) {
   const wantFresh = !(opts && opts.fresh === false);
@@ -4971,6 +5095,8 @@ async function refreshLive(opts) {
       const tasks = document.getElementById('tasks-board-wrap');
       if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
       document.body.classList.add('locked');
+      overviewStale = false;  // keep the message until new data arrives
+      liveText = '';
       return;
     }
     if (r.status === 503 && !lastLive) {
@@ -4982,8 +5108,10 @@ async function refreshLive(opts) {
       if (r.status >= 500) noteLiveResult(false, 'Telemetry unavailable (HTTP ' + r.status + ')');
       return;
     }
-    const live = await readJsonSafe(r);
+    const text = await r.text().catch(() => '');
     if (!current()) return;
+    const sameSample = !wantFresh && Boolean(lastLive) && text === liveText;
+    const live = sameSample ? lastLive : parseJsonSafe(text);
     if (!live || typeof live !== 'object' || !live.summary) {
       document.getElementById('last-updated').textContent = 'Invalid telemetry payload from Master.';
       noteLiveResult(false, 'Invalid telemetry from the Master');
@@ -5001,11 +5129,6 @@ async function refreshLive(opts) {
     if (document.getElementById('panel-overview')?.classList.contains('active')) { loadAttentionPanel(false); loadSetupChecklist(false); }
     const d = live.summary;
     const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
-    const hist = live.history || { cluster: [], nodes: {} };
-    const safety = d.safety || {};
-    const maxTemp = safety.max_temp_c ?? 40;
-    const resTemp = safety.resume_temp_c ?? 37;
-    const batHigh = safety.battery_high_pct ?? 60;
 
     document.getElementById('cluster-title').textContent = d.cluster_name || 'PhoneCluster';
     const serverNow = Date.parse(r.headers.get('Date') || '') / 1000;
@@ -5021,50 +5144,16 @@ async function refreshLive(opts) {
     _lastSampleNote = (d.nodes_online ?? 0) + '/' + (d.nodes_total ?? nodesArr.length) + ' phones connected';
     const luEl = document.getElementById('last-updated');
     luEl.textContent = ageAtReceipt == null ? 'Sample age unknown · ' + _lastSampleNote : '';
-    luEl.title = Number.isFinite(sampledAt) && sampledAt > 0 ? 'Sampled ' + new Date(sampledAt * 1000).toLocaleString() : '';
     renderLastUpdated();
+    // The browser's first date formatting is slow (some 100 ms on an old phone), so the numbers go first.
+    afterPaint(() => {
+      luEl.title = Number.isFinite(sampledAt) && sampledAt > 0 ? 'Sampled ' + new Date(sampledAt * 1000).toLocaleString() : '';
+      document.getElementById('lcd-clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    });
+    if (sameSample) return;
 
-    // The lit panel
-    const cHist = Array.isArray(hist.cluster) ? hist.cluster : [];
-    const num = v => (Number.isFinite(Number(v)) ? Number(v) : 0);
-    const memTot = Number(d.mem_total_mb || 0);
-    const gbFmt = mb => { const g = Math.max(0, mb) / 1024; return g >= 100 ? g.toFixed(0) : g.toFixed(1); };
-    setPx('k-cpu', num(d.cluster_cpu_pct).toFixed(1) + '%');
-    document.getElementById('k-cores').textContent = (d.total_cores ?? 0) + ' cores';
-    setPx('k-ram-pct', num(d.cluster_ram_pct).toFixed(1) + '%');
-    document.getElementById('k-ram').textContent = gbFmt(memTot - Number(d.mem_available_mb || 0)) + '/' + gbFmt(memTot) + ' GB';
-    setPx('k-net', '↓' + fmtRateShort(d.total_net_rx_kbps));
-    document.getElementById('k-net-up').textContent = '↑ ' + fmtKbps(d.total_net_tx_kbps);
-
-    const peakT = d.max_temp_c;
-    const hasPeakT = typeof peakT === 'number' && Number.isFinite(peakT);
-    setPx('k-temp', hasPeakT ? peakT.toFixed(1) + '°C' : 'N/A');
-    let anyNodeHot = false;
-    let anyNodeWarm = false;
-    for (const nd of nodesArr) {
-      if (!nd || !nd.online || !nd.health) continue;
-      const nt = nd.health.temp_c;
-      if (typeof nt !== 'number' || !Number.isFinite(nt)) continue;
-      const npol = nd.effective_thermal_policy || {};
-      const nBlk = typeof npol.block_temp_c === 'number' ? npol.block_temp_c : (nd.health.has_battery === false ? 65 : maxTemp);
-      const nRes = typeof npol.resume_temp_c === 'number' ? npol.resume_temp_c : (nd.health.has_battery === false ? 60 : resTemp);
-      if (nd.overheated || nt >= nBlk) anyNodeHot = true;
-      else if (nt >= nRes) anyNodeWarm = true;
-    }
-    const tp = document.getElementById('k-temp-pill');
-    if (!hasPeakT) { tp.textContent = 'No sensor'; tp.className = 'pill neutral'; }
-    else if (anyNodeHot) { tp.textContent = '⚠ Too hot'; tp.className = 'pill bad'; }
-    else if (anyNodeWarm) { tp.textContent = 'Warm'; tp.className = 'pill warn'; }
-    else { tp.textContent = '✓ Cool'; tp.className = 'pill ok'; }
-    renderClusterGraphs(cHist, d, maxTemp);
-    renderLcdStatus(d, nodesArr);
-
-    const jobsNow = Number(d.total_active_jobs) || 0;
-    document.getElementById('k-tasks').textContent = String(jobsNow);
-    document.getElementById('k-tasks-sub').textContent = jobsNow === 1 ? 'job running' : 'jobs running';
-    document.getElementById('k-nodes').textContent = (d.nodes_ready ?? 0) + ' of ' + (d.nodes_total ?? nodesArr.length);
-    document.getElementById('k-nodes-sub').textContent = (d.nodes_online ?? 0) + ' connected';
-    document.getElementById('k-ping').textContent = 'reply in ' + (d.avg_latency_ms ?? 0) + ' ms';
+    if (document.getElementById('panel-overview').classList.contains('active')) renderOverview(live);
+    else overviewStale = true;
 
     // Update Terminal Target Dropdown dynamically only when options change and select is not open/focused
     const termSel = document.getElementById('term-target');
@@ -5175,50 +5264,7 @@ async function refreshLive(opts) {
       ingNodeSel.dataset.sig = termSig;
       if (Array.from(ingNodeSel.options).some(o => o.value === prevI)) ingNodeSel.value = prevI;
     }
-
-    renderPoolStrip(d);
-    const ovTr = document.getElementById('overview-transport-pill');
-    if (ovTr) {
-      const tSum = (d.transport && typeof d.transport === 'object') ? d.transport : null;
-      const dpCnt = Number(tSum?.dual_plane_nodes || 0);
-      const foCnt = Number(tSum?.failover_nodes || 0);
-      const tMode = String(tSum?.mode || 'auto');
-      if (dpCnt > 0 || tMode !== 'auto') {
-        ovTr.style.display = '';
-        ovTr.textContent = foCnt > 0
-          ? ('⚠ Transport: ' + foCnt + ' Failover (' + tMode.toUpperCase() + ')')
-          : ('⚡ Transport: ' + tMode.toUpperCase() + (dpCnt ? (' · ' + dpCnt + ' Dual-Plane') : ''));
-        ovTr.style.borderColor = foCnt > 0 ? 'var(--warn)' : 'var(--accent)';
-      } else {
-        ovTr.style.display = 'none';
-      }
-    }
-    renderNodesGrid(live);
-
-    const batWarnings = [];
-    for (const n of nodesArr) {
-      const h = n.health || {};
-      if (n.online && h.has_battery !== false && h.battery_pct != null && h.battery_pct >= batHigh && (h.battery_status === 'CHARGING' || h.battery_status === 'FULL')) {
-        batWarnings.push({ id: n.id, pct: h.battery_pct });
-      }
-    }
-
-    const banner = document.getElementById('battery-banner');
-    const batKey = batWarnings.map(w => w.id).sort().join(',');
-    let batDismissed = '';
-    try { batDismissed = sessionStorage.getItem('pc_bat_dismissed') || ''; } catch (_e) { /* private mode */ }
-    if (batWarnings.length && batKey !== batDismissed) {
-      const who = batWarnings.map(w => w.id + ' ' + w.pct + '%').join(', ');
-      patchHtml(document.getElementById('battery-banner-text'), esc((batWarnings.length === 1 ? '1 phone is' : batWarnings.length + ' phones are')
-        + ' charging above ' + batHigh + '% (' + who + ').')
-        + '<span class="bat-why"> Keeping Li-Po batteries full all the time wears them out; a smart plug or a charge limit helps.</span>');
-      banner.dataset.key = batKey;
-      banner.classList.remove('hidden');
-    } else {
-      banner.classList.add('hidden');
-    }
-
-    renderTasksBoard(live);
+    liveText = text;
   } catch (e) {
     if (!current()) return;
     const isAbort = e && e.name === 'AbortError';
@@ -5301,8 +5347,8 @@ function handsetHtml(n, info, plain) {
   const bat = Number(h.battery_pct);
   const batt = on && !board && h.battery_pct != null && Number.isFinite(bat)
     ? '<span class="hs-bat"><span style="width:' + Math.max(0, Math.min(100, bat)) + '%"></span></span>' : '';
-  const cores = on && Array.isArray(h.per_core_pct) ? h.per_core_pct.slice(0, 16).map(p => '<span class="core-col"><span style="height:'
-    + Math.max(6, Math.min(100, Math.round(Number(p) || 0))) + '%"></span></span>').join('') : '';
+  const cores = on && Array.isArray(h.per_core_pct) ? h.per_core_pct.slice(0, 16).map(p => '<span class="core-col"><span style="transform:scaleY('
+    + Math.max(6, Math.min(100, Math.round(Number(p) || 0))) / 100 + ')"></span></span>').join('') : '';
   return '<div class="handset' + cls + (board ? ' board' : '') + '" aria-hidden="true"'
     + (plain ? '' : ' onclick="zoomToPhone(' + jsArg(n.id) + ', this)"') + '><div class="screen">'
     + '<div class="hs-top"><span class="hs-sig">' + sig + '</span>' + batt + '</div>'
@@ -5370,6 +5416,46 @@ function _wireNodeDetails() {
 }
 _wireNodeDetails();
 
+function _nodeFilters() {
+  return {
+    searchQ: (document.getElementById('node-search')?.value || '').trim().toLowerCase(),
+    statusFilter: document.getElementById('node-status-filter')?.value || 'all',
+    sortBy: document.getElementById('node-sort')?.value || 'default',
+  };
+}
+
+// The phones that pass the pool, search and status filters, in the chosen order.
+function _shownNodes(allNodes, { searchQ, statusFilter, sortBy }) {
+  let visibleNodes = allNodes.filter(n => {
+    if (activePoolFilter !== 'all' && activePoolFilter.startsWith('pool:')) {
+      if (('pool:' + (n.pool || 'compute')) !== activePoolFilter) return false;
+    }
+    if (statusFilter === 'ready' && !(n.online && n.ready_for_jobs && !n.quarantined)) return false;
+    if (statusFilter === 'attention' && (n.online && n.ready_for_jobs && !n.quarantined)) return false;
+    if (statusFilter === 'usb' && !_isUsbNode(n)) return false;
+    if (statusFilter === 'dual_plane' && !(n.transport && n.transport.has_dual_plane)) return false;
+    if (searchQ) {
+      const h = n.health || {};
+      const svcsObj = (h.services && typeof h.services === 'object' && !Array.isArray(h.services)) ? h.services : {};
+      const svcNames = Object.entries(svcsObj).filter(([, v]) => v).map(([k]) => k).join(' ');
+      const hay = [n.id, n.host, n.usb_host, n.wifi_host, n.role, n.pool, n.notes, h.os_env, (n.tags || []).join(' '), svcNames].join(' ').toLowerCase();
+      if (!hay.includes(searchQ)) return false;
+    }
+    return true;
+  });
+
+  if (sortBy === 'cpu') {
+    visibleNodes = visibleNodes.slice().sort((a, b) => (b.online ? _nodeCpuPct(b) : -1) - (a.online ? _nodeCpuPct(a) : -1));
+  } else if (sortBy === 'temp') {
+    visibleNodes = visibleNodes.slice().sort((a, b) => Number(b.health?.temp_c ?? -1) - Number(a.health?.temp_c ?? -1));
+  } else if (sortBy === 'ram') {
+    visibleNodes = visibleNodes.slice().sort((a, b) => (b.online ? _nodeRamPct(b) : -1) - (a.online ? _nodeRamPct(a) : -1));
+  } else if (sortBy === 'name') {
+    visibleNodes = visibleNodes.slice().sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+  }
+  return visibleNodes;
+}
+
 function renderNodesGrid(live) {
     const d = live.summary;
     const hist = live.history || { cluster: [], nodes: {} };
@@ -5382,37 +5468,9 @@ function renderNodesGrid(live) {
     const grid = document.getElementById('nodes-grid');
 
     const allNodes = Array.isArray(d.nodes) ? d.nodes : [];
-    const searchQ = (document.getElementById('node-search')?.value || '').trim().toLowerCase();
-    const statusFilter = document.getElementById('node-status-filter')?.value || 'all';
-    const sortBy = document.getElementById('node-sort')?.value || 'default';
-
-    let visibleNodes = allNodes.filter(n => {
-      if (activePoolFilter !== 'all' && activePoolFilter.startsWith('pool:')) {
-        if (('pool:' + (n.pool || 'compute')) !== activePoolFilter) return false;
-      }
-      if (statusFilter === 'ready' && !(n.online && n.ready_for_jobs && !n.quarantined)) return false;
-      if (statusFilter === 'attention' && (n.online && n.ready_for_jobs && !n.quarantined)) return false;
-      if (statusFilter === 'usb' && !_isUsbNode(n)) return false;
-      if (statusFilter === 'dual_plane' && !(n.transport && n.transport.has_dual_plane)) return false;
-      if (searchQ) {
-        const h = n.health || {};
-        const svcsObj = (h.services && typeof h.services === 'object' && !Array.isArray(h.services)) ? h.services : {};
-        const svcNames = Object.entries(svcsObj).filter(([, v]) => v).map(([k]) => k).join(' ');
-        const hay = [n.id, n.host, n.usb_host, n.wifi_host, n.role, n.pool, n.notes, h.os_env, (n.tags || []).join(' '), svcNames].join(' ').toLowerCase();
-        if (!hay.includes(searchQ)) return false;
-      }
-      return true;
-    });
-
-    if (sortBy === 'cpu') {
-      visibleNodes = visibleNodes.slice().sort((a, b) => (b.online ? _nodeCpuPct(b) : -1) - (a.online ? _nodeCpuPct(a) : -1));
-    } else if (sortBy === 'temp') {
-      visibleNodes = visibleNodes.slice().sort((a, b) => Number(b.health?.temp_c ?? -1) - Number(a.health?.temp_c ?? -1));
-    } else if (sortBy === 'ram') {
-      visibleNodes = visibleNodes.slice().sort((a, b) => (b.online ? _nodeRamPct(b) : -1) - (a.online ? _nodeRamPct(a) : -1));
-    } else if (sortBy === 'name') {
-      visibleNodes = visibleNodes.slice().sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
-    }
+    const filters = _nodeFilters();
+    const { searchQ, statusFilter, sortBy } = filters;
+    const visibleNodes = _shownNodes(allNodes, filters);
 
     const fewPhones = allNodes.length <= 4 && !searchQ && statusFilter === 'all' && sortBy === 'default' && activePoolFilter === 'all';
     const filterBar = document.getElementById('fleet-filter-bar');
@@ -5426,6 +5484,9 @@ function renderNodesGrid(live) {
       viewBox.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String((b.dataset.view === 'shelf') === shelf)));
     }
     grid.classList.toggle('shelf', shelf && visibleNodes.length > 0);
+    const cardSet = shelf ? '' : window.innerWidth + ' ' + visibleNodes.map(n => n.id).sort().join(' ');
+    grid.classList.toggle('drawn', Boolean(cardSet) && grid.dataset.cards === cardSet);
+    grid.dataset.cards = cardSet;
     const cntEl = document.getElementById('node-filter-count');
     if (cntEl) {
       cntEl.textContent = allNodes.length ? ('Showing ' + visibleNodes.length + '/' + allNodes.length) : '';
@@ -6919,7 +6980,7 @@ function renderPairingState(st) {
   document.getElementById('pair-timer').textContent = st.expires_in_sec + 's left';
 
   if (!pairPollTimer) {
-    pairPollTimer = setInterval(pollPairingStatus, 1500);
+    pairPollTimer = setInterval(() => whenShown(pollPairingStatus), 1500);
   }
 
   _checkNewlyPaired(st.recent_paired || []);
@@ -8269,20 +8330,8 @@ function parseEnvOverridesInput(raw) {
   return out;
 }
 
-async function loadAppsTab() {
-  if (!getToken()) {
-    const cg = document.getElementById('apps-catalog-grid');
-    if (cg) cg.innerHTML = '<div class="card"><p class="hint">Log in (top of the page) to browse &amp; deploy apps.</p></div>';
-    const dt = document.getElementById('apps-deployed-table');
-    if (dt) dt.innerHTML = '<p class="hint">Log in (top of the page) to manage supervised services.</p>';
-    const it = document.getElementById('ingress-routes-table');
-    if (it) it.innerHTML = '<p class="hint">Log in (top of the page) to manage Master Ingress routes.</p>';
-    return;
-  }
-  await Promise.all([loadAppCatalog(), loadDeployedServices(), loadIngressRoutes()]);
-}
-
 let appCatalogCache = [];
+let _catalogEtag = '';
 let activeAppCategory = 'all';
 let activeAppCollection = 'all';
 let _appDetailReqSeq = 0;
@@ -8484,8 +8533,6 @@ function appCardEl(p, isInstalled) {
   };
   const card = el('div', 'app-card');
   card.dataset.app = p.name || '';
-  // The whole card opens the details; the button is the same thing for keyboards and screen readers.
-  card.addEventListener('click', e => { if (!e.target.closest('button')) openAppDetail(p.name); });
   const tile = appTile(p.name);
   const icon = el('span', 'app-icon', tile.text);
   icon.setAttribute('aria-hidden', 'true');
@@ -8496,7 +8543,6 @@ function appCardEl(p, isInstalled) {
   const infoBtn = el('button', 'small', kind === 'toolchain' ? 'Install…' : 'Deploy…');
   infoBtn.title = 'Shows what will happen first; nothing is deployed until you confirm';
   infoBtn.setAttribute('aria-label', infoBtn.textContent + ' ' + (p.name || ''));
-  infoBtn.addEventListener('click', () => openAppDetail(p.name));
   get.appendChild(infoBtn);
 
   const desc = el('p', 'desc');
@@ -8518,9 +8564,7 @@ function appCardEl(p, isInstalled) {
   if (_isBrowserGuiProfile(p)) badges.appendChild(_mkPill('Browser GUI', 'purple'));
   if (_isGamepadProfile(p)) badges.appendChild(_mkPill('Gamepad', 'ok'));
   if (isCustom) {
-    const delBtn = el('button', 'small danger', 'Delete Profile');
-    delBtn.addEventListener('click', () => deleteCustomProfileUi(p.name));
-    badges.appendChild(delBtn);
+    badges.appendChild(el('button', 'small danger', 'Delete Profile'));
   }
 
   const facts = el('div', 'facts mono');
@@ -8537,6 +8581,13 @@ function appCardEl(p, isInstalled) {
   _appCards.set(p, { card, installed: isInstalled });
   return card;
 }
+
+// The whole card opens the details; its button is the same thing for keyboards and screen readers.
+document.getElementById('apps-catalog-grid').addEventListener('click', e => {
+  const card = e.target.closest('.app-card');
+  if (!card) return;
+  if (e.target.closest('button.danger')) deleteCustomProfileUi(card.dataset.app); else openAppDetail(card.dataset.app);
+});
 
 const _appCards = new WeakMap();  // catalog entry -> its finished card, so filtering only moves cards around
 
@@ -8630,7 +8681,7 @@ function renderAppCatalog() {
   const catOf = p => p.source === 'custom' ? 'custom' : (p.category || 'other');
   const perCat = {};
   for (const p of filtered) perCat[catOf(p)] = (perCat[catOf(p)] || 0) + 1;
-  const out = [];
+  const items = [];  // [category heading] or [profile, installed]
   let lastCat = null;
   for (const p of filtered.slice().sort((a, b) => grouped
       ? (catOrder(a) - catOrder(b) || roleRank(a) - roleRank(b) || String(a.name).localeCompare(String(b.name)))
@@ -8638,21 +8689,54 @@ function renderAppCatalog() {
     const cat = catOf(p);
     if (grouped && cat !== lastCat) {
       lastCat = cat;
+      items.push([cat, perCat[cat]]);
+    }
+    items.push([p, deployedNames.has(String(p.name || ''))]);
+  }
+  const was = _catalogItems;
+  if (_catalogLast && _catalogLast.parentNode === grid && was.length === items.length
+      && items.every((it, i) => it[0] === was[i][0] && it[1] === was[i][1])) return;  // it is on the page already
+  _catalogItems = items;
+  const focused = grid.contains(document.activeElement) ? document.activeElement : null;
+  // The first screens at once and the rest right after, so an old phone shows them without a long wait. Someone who
+  // has scrolled down gets everything at once: a shorter page would throw them back up.
+  const first = window.scrollY > window.innerHeight || (focused && focused.closest('.app-card')) ? items.length : CATALOG_FIRST;
+  grid.replaceChildren(..._catalogNodes(items.slice(0, first)));
+  _catalogLast = grid.lastChild;
+  if (focused && focused.isConnected) focused.focus({ preventScroll: true });
+  _addCatalogRest(grid, items, first);
+}
+
+const CATALOG_FIRST = 48;
+const CATALOG_CHUNK = 80;
+let _catalogItems = [];
+let _catalogLast = null;  // the last card put on the page
+
+function _catalogNodes(items) {
+  return items.map(([p, extra]) => {
+    if (typeof p === 'string') {
       const head = document.createElement('div');
       head.className = 'cat-head';
       const count = document.createElement('span');
       count.className = 'hint mono';
-      count.textContent = String(perCat[cat]);
-      head.append((APP_CAT_ICONS[cat] || '📦') + ' ' + (APP_CAT_LABELS[cat] || cat), count);
-      out.push(head);
+      count.textContent = String(extra);
+      head.append((APP_CAT_ICONS[p] || '📦') + ' ' + (APP_CAT_LABELS[p] || p), count);
+      return head;
     }
-    const card = appCardEl(p, deployedNames.has(String(p.name || '')));
+    const card = appCardEl(p, extra);
     card.classList.toggle('selected', p.name === activeAppDetail);
-    out.push(card);
-  }
-  const focused = grid.contains(document.activeElement) ? document.activeElement : null;
-  grid.replaceChildren(...out);
-  if (focused && focused.isConnected) focused.focus({ preventScroll: true });
+    return card;
+  });
+}
+
+function _addCatalogRest(grid, items, from) {
+  if (from >= items.length) return;
+  afterPaint(() => {
+    if (items !== _catalogItems || _catalogLast.parentNode !== grid) return;  // another list or a message took its place
+    grid.append(..._catalogNodes(items.slice(from, from + CATALOG_CHUNK)));
+    _catalogLast = grid.lastChild;
+    _addCatalogRest(grid, items, from + CATALOG_CHUNK);
+  });
 }
 
 let activeAppDetail = '';
@@ -9056,8 +9140,14 @@ async function loadAppCatalog() {
   const current = appRequestGuard();
   try {
     const r = await apiFetch('/api/apps/catalog', { timeoutMs: 12000 });
-    const d = await readJsonSafe(r);
+    const text = await r.text().catch(() => '');
     if (!current()) return;
+    const etag = r.headers.get('ETag') || '';
+    if (r.ok && etag && etag === _catalogEtag && appCatalogCache.length) {
+      renderAppCatalog();  // the same profiles; only what is installed may have changed
+      return;
+    }
+    const d = parseJsonSafe(text);
     if (r.status === 401 || r.status === 429) {
       handleAuthFailure(r.status, d && d.retry_after_sec);
       return;
@@ -9066,6 +9156,7 @@ async function loadAppCatalog() {
       throw new Error((d && d.error) || ('HTTP ' + r.status));
     }
     appCatalogCache = Array.isArray(d.profiles) ? d.profiles : [];
+    _catalogEtag = etag;
     renderAppCatalog();
   } catch (e) {
     if (!current()) return;
@@ -9689,7 +9780,7 @@ async function loadRemotePanel() {
     renderRemotePanel(d);
     clearTimeout(_remotePollTimer);
     if ((d.devices || []).length && document.getElementById('panel-network')?.classList.contains('active')) {
-      _remotePollTimer = setTimeout(loadRemotePanel, 20000);
+      _remotePollTimer = setTimeout(() => whenShown(loadRemotePanel), 20000);
     }
   } catch (_e) {
     /* keep existing state */
@@ -9899,7 +9990,7 @@ async function loadRadiosPanel() {
     renderRadiosPanel(d);
     clearTimeout(_radioPollTimer);
     if ((d.bridges || []).length && document.getElementById('panel-apps')?.classList.contains('active')) {
-      _radioPollTimer = setTimeout(loadRadiosPanel, 15000);
+      _radioPollTimer = setTimeout(() => whenShown(loadRadiosPanel), 15000);
     }
   } catch (_e) {
     /* keep existing state */
@@ -9923,7 +10014,7 @@ async function loadReliabilityPanel() {
     clearTimeout(_relPollTimer);
     const busy = Array.isArray(d.jobs) && d.jobs.some(j => j && j.state === 'running');
     if (busy && document.getElementById('panel-apps')?.classList.contains('active')) {
-      _relPollTimer = setTimeout(loadReliabilityPanel, 3000);
+      _relPollTimer = setTimeout(() => whenShown(loadReliabilityPanel), 3000);
     }
   } catch (_e) {
     /* keep existing state */
@@ -10125,7 +10216,7 @@ async function loadDeployedServices() {
       });
     }
     renderDeployedServices();
-    if (appCatalogCache.length) renderAppCatalog();
+    if (appCatalogCache.length && document.getElementById('panel-deploy').classList.contains('active')) renderAppCatalog();
   } catch (e) {
     if (!current()) return;
     tbl.innerHTML = '<p class="hint">Services error: ' + esc(e && e.message ? e.message : String(e)) + '</p>';
@@ -12248,9 +12339,9 @@ function openPhonePage(nodeId, opts) {
 
 // The order on screen (filtered and sorted); every phone when this one is not among them.
 function _phoneOrder() {
-  const shown = Array.from(document.querySelectorAll('#nodes-grid > [data-node-id]')).map(el => el.dataset.nodeId);
-  if (shown.includes(_phonePageId)) return shown;
-  return ((lastLive && lastLive.summary && lastLive.summary.nodes) || []).map(n => String(n.id));
+  const all = (lastLive && lastLive.summary && lastLive.summary.nodes) || [];
+  const shown = _shownNodes(all, _nodeFilters()).map(n => String(n.id));
+  return shown.includes(_phonePageId) ? shown : all.map(n => String(n.id));
 }
 
 function stepPhone(dir) {
@@ -13037,12 +13128,11 @@ function refreshAll() {
 initPreferences();
 updateAuthBadge();
 onTermTargetChange();
-renderPipeBuilder();
 try {
   if (localStorage.getItem('pc_advanced_open') === '1') toggleAdvancedTabs(true);
 } catch (_e) { /* private mode */ }
 loadLoginStatus();
-setInterval(loadLoginStatus, 60000);
+setInterval(() => whenShown(loadLoginStatus), 60000);
 (function restoreTab() {
   let saved = '';
   try { saved = sessionStorage.getItem('pc_tab') || ''; } catch (_e) { saved = ''; }
