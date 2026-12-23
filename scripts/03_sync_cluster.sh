@@ -436,6 +436,8 @@ while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; d
   close_ssh
   SSH_SOCKET="${SSH_DIR}/$((++NODE_COUNT))"
   SSH_SHARED=(-o ControlMaster=auto -o ControlPath="${SSH_SOCKET}" -o ControlPersist=60)
+  # ssh refuses a socket path that is too long (it adds 17 characters): use separate connections then.
+  if (( ${#SSH_SOCKET} > 80 )); then SSH_SHARED=(-o ControlPath=none); fi
 
   # POSIX-safe single-quote escaping via Python shlex.quote (immune to spaces/metacharacters/quotes)
   SQ_RDIR="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${REMOTE_DIR}")"
