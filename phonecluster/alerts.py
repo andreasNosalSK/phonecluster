@@ -322,13 +322,14 @@ class AlertManager:
                 t.join(timeout=2.0)
 
     def _worker_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                item = self._queue.get(timeout=0.5)
-            except queue.Empty:
+        def current() -> bool:
+            with self._lock:
+                return self._worker_thread is threading.current_thread()
+
+        while not self._stop_event.is_set() and current():
+            item = self._queue.get()
+            if item is None:  # only wakes the thread to look at the conditions above
                 continue
-            if item is None:
-                return
             try:
                 self._deliver_item(item)
             except Exception as exc:  # pragma: no cover - thread resilience
