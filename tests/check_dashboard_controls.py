@@ -565,7 +565,7 @@ class DashboardControls(unittest.TestCase):
         command.fill("hostname")
         self.nodes = []
         self.page.get_by_role("button", name="Refresh", exact=True).click()
-        expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(0)
+        expect(self.page.locator("#last-updated")).to_contain_text("0/0 phones connected")
         command.press("Enter")
         self.page.wait_for_function("!activeTermJob")
         self.assertEqual(self.calls, [])
@@ -576,6 +576,8 @@ class DashboardControls(unittest.TestCase):
         command.press("Enter")
         self.page.wait_for_function("!activeTermJob")
         self.assertEqual(self.calls[0][1]["target"], "auto")
+        self.page.locator("#tab-overview").click()
+        expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(0)
 
     def test_unreachable_job_feed_keeps_available_rows(self):
         self.jobs = [{"node_id": "phone-a", "online": False, "active": [], "recent": []}]
@@ -823,6 +825,96 @@ class DashboardControls(unittest.TestCase):
         self.page.go_back()  # one Back closes the page, however many phones were looked at
         expect(self.page.locator("#phone-modal")).to_be_hidden()
         expect(opener).to_be_focused()
+
+    def test_only_the_open_tab_is_drawn_and_only_for_new_data(self):
+        self.page.evaluate("() => { window.drawn = 0; const draw = renderOverview; renderOverview = live => { window.drawn++; draw(live); }; }")
+        sample = {"summary": {"timestamp": 100000, "nodes": self.nodes, "nodes_online": 0}, "jobs": []}
+        self.page.route("**/api/live*", lambda route: route.fulfill(json=sample))
+        poll = "refreshLive({fresh: false})"
+        for _ in range(3):
+            self.page.evaluate(poll)
+        self.assertEqual(self.page.evaluate("window.drawn"), 1)  # the Master sent the same sample three times
+        self.page.locator("#tab-settings").click()
+        self.nodes[0]["id"] = "phone-z"
+        self.page.evaluate(poll)
+        self.assertEqual(self.page.evaluate("window.drawn"), 1)
+        self.page.evaluate("openPhonePage('phone-z')")  # the phone page does not depend on the hidden cards
+        expect(self.page.locator("#phone-title")).to_have_text("phone-z")
+        self.page.locator("#phone-close").click()
+        self.page.locator("#tab-overview").click()
+        expect(self.page.locator("article[data-node-id='phone-z']")).to_be_visible()
+        expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(0)
+        self.assertEqual(self.page.evaluate("window.drawn"), 2)
+
+    def test_locking_while_another_tab_is_open_leaves_no_phones_behind(self):
+        self.page.locator("#tab-settings").click()
+        self.nodes[0]["notes"] = "changed"
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.page.route("**/api/live*", lambda route: route.fulfill(status=401, json={"error": "locked"}))
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.page.locator("#tab-overview").click()
+        expect(self.page.locator("#nodes-grid")).to_contain_text("Log in to see your cluster")
+        expect(self.page.locator("article[data-node-id]")).to_have_count(0)
+
+    def test_a_hidden_page_waits_until_it_is_shown(self):
+        self.page.evaluate("""() => {
+            window.hiddenNow = true;
+            Object.defineProperty(document, 'hidden', { get: () => window.hiddenNow });
+            window.ran = 0;
+            const job = () => { window.ran++; };
+            whenShown(job);
+            whenShown(job);
+        }""")
+        self.assertEqual(self.page.evaluate("window.ran"), 0)
+        self.page.evaluate("window.hiddenNow = false; document.dispatchEvent(new Event('visibilitychange'))")
+        self.assertEqual(self.page.evaluate("window.ran"), 1)
+
+    def test_the_endless_animation_needs_no_layout_or_paint(self):
+        self.page.locator("#poll-select").select_option("10000")
+        changed = self.page.evaluate("""() => document.getAnimations().filter(a => a.effect.getTiming().iterations === Infinity)
+            .flatMap(a => a.effect.getKeyframes()).flatMap(Object.keys)""")
+        self.assertIn("transform", changed)
+        self.assertLessEqual(set(changed), {"transform", "opacity", "offset", "computedOffset", "easing", "composite"})
+
+    def catalog_fixture(self, count):
+        self.page.route("**/api/apps/catalog", lambda route: route.fulfill(headers={"ETag": f'"{count}"'}, json={"profiles": [
+            {"name": f"app-{i:03d}", "category": "media", "description": "<b>x</b>",
+             "source": "custom" if i == 1 else "builtin"} for i in range(count)]}))
+
+    def test_a_long_catalog_arrives_whole_and_in_order(self):
+        self.catalog_fixture(300)
+        self.get_json["/api/apps/info"] = {"name": "app-299"}
+        self.page.locator("#tab-deploy").click()
+        cards = self.page.locator(".app-card")
+        expect(cards).to_have_count(300)
+        names = [f"app-{i:03d}" for i in range(300) if i != 1] + ["app-001"]  # your own profiles come last
+        self.assertEqual(self.page.evaluate("Array.from(document.querySelectorAll('.app-card'), c => c.dataset.app)"), names)
+        expect(cards.first.locator(".desc")).to_have_text("<b>x</b>")
+        self.page.evaluate("document.querySelector('.app-card').mark = true")
+        with self.page.expect_response("**/api/apps/catalog"):
+            self.page.get_by_role("button", name="Refresh catalog").click()
+        self.page.locator("#apps-catalog-search").fill("app-299")
+        expect(cards).to_have_count(1)
+        self.page.locator("#apps-catalog-search").fill("")
+        expect(cards).to_have_count(300)
+        self.assertTrue(self.page.evaluate("document.querySelector('.app-card').mark"))  # unchanged cards are kept
+        cards.nth(298).locator(".desc").click()
+        expect(self.page.locator("#app-detail-title")).to_have_text("app-299")
+        expect(cards.nth(298)).to_have_class(re.compile("selected"))
+        self.page.evaluate("closeAppDetail()")
+        self.responses["/api/apps/profile/delete"] = {"deleted": True}
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        cards.last.get_by_role("button", name="Delete Profile").click()
+        expect(self.page.locator("#toast-msg")).to_contain_text('Deleted custom profile "app-001"')
+        self.assertEqual(self.calls, [("/api/apps/profile/delete", {"name": "app-001"})])
+        expect(self.page.locator("#app-detail")).to_be_hidden()
+
+    def test_locking_stops_a_catalog_that_is_still_arriving(self):
+        self.catalog_fixture(300)
+        self.page.evaluate("async () => { afterPaint = fn => { window.later = fn; }; selectTab('deploy'); await loadAppCatalog(); }")
+        self.assertEqual(self.page.locator(".app-card").count(), 48 - 1)  # and one heading
+        self.page.evaluate("clearToken(true); window.later()")
+        expect(self.page.locator(".app-card")).to_have_count(0)
 
     def test_backlight_choice_is_kept(self):
         html = self.page.locator("html")
