@@ -49,12 +49,14 @@ MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024
 MAX_HTTP_CHUNKS = 65536
 MAX_TRAILER_BYTES = 16 * 1024
 MAX_TRAILER_LINES = 64
-RELAY_CHUNK_BYTES = 16 * 1024
+RELAY_CHUNK_BYTES = 64 * 1024
+_COALESCE_BYTES = 8 * 1024  # smaller writes are joined with their neighbours
 _HTTP_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _ASCII_UINT_RE = re.compile(r"^[0-9]{1,10}$")
 _ASCII_PORT_RE = re.compile(r"^[0-9]{1,5}$")
 _ASCII_HEX_RE = re.compile(rb"^[0-9A-Fa-f]{1,8}$")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+BAD_HEADER_CHAR_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # control characters except tab
 _PROTECTED_END_TO_END_HEADERS = frozenset({"host", "content-length", "transfer-encoding"})
 
 
@@ -657,6 +659,37 @@ class GatewayAuditLog:
             }
 
 
+class CoalescingWriter:
+    """Joins small writes (heads, chunk sizes, chunk ends) into one send.
+
+    Call `flush()` before anything that can block on the other side, so no byte waits for later ones.
+    """
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        self._buf = bytearray()
+
+    def sendall(self, data: bytes | bytearray | memoryview) -> None:
+        if len(self._buf) + len(data) > RELAY_CHUNK_BYTES:
+            self.flush()
+        if not self._buf and len(data) >= _COALESCE_BYTES:
+            self._sock.sendall(data)
+        else:
+            self._buf += data
+
+    def flush(self) -> None:
+        if self._buf:
+            data, self._buf = self._buf, bytearray()
+            self._sock.sendall(data)
+
+
+def _no_delay(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
 def _read_http_head(conn: socket.socket, timeout_sec: float = 10.0) -> bytes | None:
     """Read an HTTP request head up to `\\r\\n\\r\\n` with strict header-byte limit and total deadline."""
     deadline = time.monotonic() + max(0.5, timeout_sec)
@@ -730,11 +763,31 @@ def _relay_bidirectional(
     eof_from = {client_sock: False, upstream_sock: False}
     shut_wr_sent = {client_sock: False, upstream_sock: False}
 
+    def _flush(dst: socket.socket) -> bool:
+        """Send what `dst` accepts right now. Returns True when the connection must end."""
+        nonlocal bytes_in, bytes_out
+        try:
+            sent = dst.send(out_buf[dst])
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+        del out_buf[dst][:sent]
+        if dst is upstream_sock:
+            bytes_out += sent
+        else:
+            bytes_in += sent
+        if not out_buf[dst] and eof_from[peer[dst]] and not shut_wr_sent[dst]:
+            shut_wr_sent[dst] = True
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        return False
+
     sel = selectors.DefaultSelector()
     try:
         while not stop_event.is_set():
-            if abort_check is not None and abort_check():
-                break
             done_c2u = eof_from[client_sock] and not out_buf[upstream_sock]
             done_u2c = eof_from[upstream_sock] and not out_buf[client_sock]
             if done_c2u and done_u2c:
@@ -765,6 +818,7 @@ def _relay_bidirectional(
                 events = sel.select(timeout=0.5)
             except (OSError, ValueError):
                 break
+            # Checked after every wait, before any byte moves.
             if abort_check is not None and abort_check():
                 break
             if not events:
@@ -778,25 +832,9 @@ def _relay_bidirectional(
                 sock: socket.socket = key.fileobj  # type: ignore[assignment]
                 other = peer[sock]
                 if mask & selectors.EVENT_WRITE and out_buf[sock]:
-                    try:
-                        sent = sock.send(out_buf[sock])
-                    except (BlockingIOError, InterruptedError):
-                        sent = 0
-                    except OSError:
+                    if _flush(sock):
                         abort = True
                         break
-                    if sent > 0:
-                        del out_buf[sock][:sent]
-                        if sock is upstream_sock:
-                            bytes_out += sent
-                        else:
-                            bytes_in += sent
-                    if not out_buf[sock] and eof_from[other] and not shut_wr_sent[sock]:
-                        shut_wr_sent[sock] = True
-                        try:
-                            sock.shutdown(socket.SHUT_WR)
-                        except OSError:
-                            pass
 
                 if mask & selectors.EVENT_READ and not eof_from[sock]:
                     try:
@@ -815,7 +853,11 @@ def _relay_bidirectional(
                             except OSError:
                                 pass
                     else:
+                        was_empty = not out_buf[other]
                         out_buf[other].extend(data)
+                        if was_empty and _flush(other):
+                            abort = True
+                            break
             if abort:
                 break
     finally:
@@ -833,11 +875,26 @@ def _relay_http_response(
     abort_check: Any | None = None,
 ) -> tuple[int, bool]:
     """Parse upstream HTTP response head(s), sanitize hop-by-hop headers, force `Connection: close`, and stream framed body."""
+    conn.settimeout(idle_timeout)
+    upstream.settimeout(idle_timeout)
+    out = CoalescingWriter(conn)
+    try:
+        return _relay_http_response_to(out, upstream, method_u, req_version, stop_event, abort_check)
+    finally:
+        out.flush()  # also after an error: everything before it was valid
+
+
+def _relay_http_response_to(
+    conn: CoalescingWriter,
+    upstream: socket.socket,
+    method_u: str,
+    req_version: str,
+    stop_event: threading.Event,
+    abort_check: Any | None,
+) -> tuple[int, bool]:
     bytes_in = 0
     response_started = False
     buf = bytearray()
-    conn.settimeout(idle_timeout)
-    upstream.settimeout(idle_timeout)
 
     def _check_abort() -> None:
         if stop_event.is_set():
@@ -846,14 +903,15 @@ def _relay_http_response(
             raise OSError("node quarantined during response relay")
 
     def _recv_more(limit: int = RELAY_CHUNK_BYTES) -> bytes:
+        conn.flush()
         _check_abort()
         return upstream.recv(limit)
 
     def _fill_until(needle: bytes, max_buf: int = 65536) -> bool:
-        while needle not in buf:
+        while buf.find(needle, 0, max_buf + len(needle)) == -1:
             if len(buf) > max_buf:
                 return False
-            chunk = _recv_more(4096)
+            chunk = _recv_more()
             if not chunk:
                 return False
             buf.extend(chunk)
@@ -871,7 +929,7 @@ def _relay_http_response(
 
         lines = head_bytes.decode("iso-8859-1", errors="replace").split("\r\n")
         status_line = lines[0]
-        if "\r" in status_line or "\n" in status_line or any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in status_line):
+        if "\r" in status_line or "\n" in status_line or BAD_HEADER_CHAR_RE.search(status_line):
             raise OSError("invalid control character in upstream HTTP status line")
         sparts = status_line.split(" ", 2)
         if len(sparts) < 2 or not sparts[0].upper().startswith("HTTP/") or len(sparts[1]) != 3 or not sparts[1].isascii() or not sparts[1].isdigit():
@@ -887,7 +945,7 @@ def _relay_http_response(
             rk, rv = hline.split(":", 1)
             if not rk or not _HTTP_TOKEN_RE.fullmatch(rk):
                 raise OSError("invalid upstream HTTP response header name")
-            if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in rv):
+            if BAD_HEADER_CHAR_RE.search(rv):
                 raise OSError("invalid control character in upstream HTTP response header")
             resp_pairs.append((rk, rv.strip()))
 
@@ -1007,7 +1065,7 @@ def _relay_http_response(
                     tr_k, tr_v = tr_text.split(":", 1)
                     if not tr_k or not _HTTP_TOKEN_RE.fullmatch(tr_k):
                         raise OSError("invalid upstream chunked trailer name")
-                    if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in tr_v):
+                    if BAD_HEADER_CHAR_RE.search(tr_v):
                         raise OSError("invalid control char in upstream chunked trailer")
                     tr_kl = tr_k.lower()
                     if tr_kl.startswith("proxy-") or tr_kl in {"content-length", "transfer-encoding", "connection", "keep-alive"}:
@@ -1018,15 +1076,17 @@ def _relay_http_response(
             need = chunk_sz
             while need > 0 and not stop_event.is_set():
                 _check_abort()
-                if not buf:
+                if buf:
+                    take = min(len(buf), need)
+                    with memoryview(buf) as view, view[:take] as piece:
+                        conn.sendall(piece)
+                    del buf[:take]
+                else:
                     more = _recv_more(min(RELAY_CHUNK_BYTES, need))
                     if not more:
                         raise OSError("unexpected EOF in upstream chunked body")
-                    buf.extend(more)
-                take = min(len(buf), need)
-                piece = bytes(buf[:take])
-                del buf[:take]
-                conn.sendall(piece)
+                    take = len(more)
+                    conn.sendall(more)
                 bytes_in += take
                 need -= take
             # Verify exact 2-byte CRLF after chunk payload
@@ -1097,6 +1157,7 @@ def _relay_chunked_request_body(
     saw_final_chunk = False
     conn.settimeout(idle_timeout)
     upstream.settimeout(idle_timeout)
+    out = CoalescingWriter(upstream)
 
     def _add_sent(n: int) -> None:
         nonlocal bytes_forwarded
@@ -1108,12 +1169,16 @@ def _relay_chunked_request_body(
         if abort_check is not None and abort_check():
             raise OSError("node quarantined during request relay")
 
+    def _recv(limit: int = RELAY_CHUNK_BYTES) -> bytes:
+        out.flush()
+        return conn.recv(limit)
+
     def _fill_until(needle: bytes, max_line: int = 8192) -> bool:
-        while needle not in buf:
+        while buf.find(needle, 0, max_line + len(needle)) == -1:
             _check_abort()
             if len(buf) > max_line or stop_event.is_set():
                 return False
-            more = conn.recv(4096)
+            more = _recv()
             if not more:
                 return False
             buf.extend(more)
@@ -1139,7 +1204,7 @@ def _relay_chunked_request_body(
 
         # Forward canonical hex chunk size without unvalidated extensions (RFC 9112 §7.1.1 smuggling defense)
         canon_size_line = f"{chunk_size:x}\r\n".encode("ascii")
-        upstream.sendall(canon_size_line)
+        out.sendall(canon_size_line)
         _add_sent(len(canon_size_line))
 
         if chunk_size == 0:
@@ -1157,7 +1222,7 @@ def _relay_chunked_request_body(
                 if trailer_lines > MAX_TRAILER_LINES or trailer_bytes > MAX_TRAILER_BYTES:
                     raise ValueError("chunked trailers exceed limit")
                 if tr_line == b"\r\n":
-                    upstream.sendall(tr_line)
+                    out.sendall(tr_line)
                     _add_sent(len(tr_line))
                     saw_final_chunk = True
                     break
@@ -1167,7 +1232,7 @@ def _relay_chunked_request_body(
                 tr_k, tr_v = tr_text.split(":", 1)
                 if not tr_k or not _HTTP_TOKEN_RE.fullmatch(tr_k):
                     raise ValueError("invalid chunked trailer name")
-                if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in tr_v):
+                if BAD_HEADER_CHAR_RE.search(tr_v):
                     raise ValueError("invalid control character in chunked trailer")
                 # Never forward forbidden framing or proxy-credential headers inside chunked trailers
                 tr_kl = tr_k.lower()
@@ -1175,7 +1240,7 @@ def _relay_chunked_request_body(
                     _PROTECTED_END_TO_END_HEADERS | {"connection", "authorization", "cookie", "te"}
                 ):
                     continue
-                upstream.sendall(tr_line)
+                out.sendall(tr_line)
                 _add_sent(len(tr_line))
             break
 
@@ -1183,22 +1248,24 @@ def _relay_chunked_request_body(
         total_body += chunk_size
         while need > 0 and not stop_event.is_set():
             _check_abort()
-            if not buf:
-                more = conn.recv(min(RELAY_CHUNK_BYTES, need))
+            if buf:
+                take = min(len(buf), need)
+                with memoryview(buf) as view, view[:take] as piece:
+                    out.sendall(piece)
+                del buf[:take]
+            else:
+                more = _recv(min(RELAY_CHUNK_BYTES, need))
                 if not more:
                     raise OSError("unexpected EOF in chunked body")
-                buf.extend(more)
-            take = min(len(buf), need)
-            piece = bytes(buf[:take])
-            del buf[:take]
-            upstream.sendall(piece)
+                take = len(more)
+                out.sendall(more)
             _add_sent(take)
             need -= take
 
         # Strictly verify the 2-byte CRLF terminator after chunk payload (blocks chunk framing desync)
         while len(buf) < 2 and not stop_event.is_set():
             _check_abort()
-            more = conn.recv(2 - len(buf))
+            more = _recv(2 - len(buf))
             if not more:
                 raise OSError("unexpected EOF before chunk CRLF")
             buf.extend(more)
@@ -1207,11 +1274,12 @@ def _relay_chunked_request_body(
         if bytes(buf[:2]) != b"\r\n":
             raise ValueError("malformed chunk terminator (expected CRLF)")
         del buf[:2]
-        upstream.sendall(b"\r\n")
+        out.sendall(b"\r\n")
         _add_sent(2)
 
     if not saw_final_chunk:
         raise OSError("incomplete chunked request body")
+    out.flush()
     return bytes_forwarded
 
 
@@ -1359,6 +1427,9 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
 
     def is_quarantined_source_ip(self, client_ip: str) -> str | None:
         """If non-loopback `client_ip` matches a quarantined worker's IP, return that node's ID."""
+        q_ids = set(self.cluster_config.gateway.quarantined_nodes)
+        if not q_ids:  # checked while relaying, so the usual case must be cheap
+            return None
         norm_c = normalize_host(client_ip)
         if not norm_c or is_loopback_or_unspecified_host(norm_c):
             return None
@@ -1367,9 +1438,6 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
             if isinstance(c_addr, ipaddress.IPv6Address) and c_addr.ipv4_mapped is not None:
                 c_addr = c_addr.ipv4_mapped
         except ValueError:
-            return None
-        q_ids = set(self.cluster_config.gateway.quarantined_nodes)
-        if not q_ids:
             return None
         for node in list(self.cluster_config.nodes):
             if node.id not in q_ids or node.role == "master":
@@ -1484,7 +1552,7 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
                 _send_proxy_error(conn, 400, "Bad Request", "invalid HTTP header name")
                 return
             v_clean = raw_v.strip()
-            if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in v_clean):
+            if BAD_HEADER_CHAR_RE.search(v_clean):
                 _send_proxy_error(conn, 400, "Bad Request", "invalid control character in HTTP header value")
                 return
             header_pairs.append((raw_k, v_clean))
@@ -1624,7 +1692,7 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
             forward_path = parsed.path or "/"
             if parsed.query:
                 forward_path = f"{forward_path}?{parsed.query}"
-            if not forward_path.startswith("/") or any(ord(c) < 32 or c == "\x7f" for c in forward_path):
+            if not forward_path.startswith("/") or _CTRL_CHAR_RE.search(forward_path):
                 _send_proxy_error(conn, 400, "Bad Request", "invalid request path")
                 return
 
@@ -1822,6 +1890,8 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
                 return
             conn.settimeout(gw.idle_timeout_sec)
             upstream.settimeout(gw.idle_timeout_sec)
+            _no_delay(conn)
+            _no_delay(upstream)
             if method_u == "CONNECT":
                 conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 response_started = True

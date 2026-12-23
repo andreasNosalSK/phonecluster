@@ -66,6 +66,7 @@ from .tls_ca import (
     resolve_ca_dir,
     validate_san,
 )
+from .gateway import BAD_HEADER_CHAR_RE, CoalescingWriter
 from .ingress import _LISTEN_POLL_SEC, _shutdown
 from .workertls import (
     INSTALL_OPENSSL_HINT,
@@ -82,7 +83,6 @@ ALLOWED_LOCAL_TLDS: tuple[str, ...] = ("home.arpa", "lan", "local", "internal")
 
 MAX_HTTP_HEADER_BYTES = 64 * 1024
 STREAM_CHUNK_BYTES = 64 * 1024
-_COALESCE_BYTES = 8 * 1024  # smaller writes are joined with their neighbours
 DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
 DEFAULT_UPSTREAM_TIMEOUT_SEC = 10.0
 DEFAULT_IDLE_TIMEOUT_SEC = 60.0
@@ -97,7 +97,6 @@ _ROUTE_HOSTNAME_RE = re.compile(
 _HTTP_METHOD_RE = re.compile(r"^[A-Z!#$%&'*+\-.^_`|~0-9]{1,24}$")
 _HTTP_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]{1,128}$")
 _BAD_TARGET_CHAR_RE = re.compile(r"[^\x21-\x7e]")
-_BAD_HEADER_CHAR_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 _ASCII_UINT_RE = re.compile(r"^[0-9]{1,18}$")
 _ASCII_PORT_RE = re.compile(r"^[0-9]{1,5}$")
 _HEX_CHUNK_RE = re.compile(rb"^[0-9A-Fa-f]{1,16}$")
@@ -798,38 +797,13 @@ class _HttpProtocolError(Exception):
         self.detail = detail or reason
 
 
-class _CoalescingWriter:
-    """Joins small writes (heads, chunk sizes, chunk ends) into one send.
-
-    `flush()` must run before anything that can block on the other side; `_BufferedSocketReader`
-    does that before every receive, so no byte ever waits for later ones.
-    """
-
-    def __init__(self, sock: socket.socket) -> None:
-        self._sock = sock
-        self._buf = bytearray()
-
-    def sendall(self, data: bytes | memoryview) -> None:
-        if len(self._buf) + len(data) > STREAM_CHUNK_BYTES:
-            self.flush()
-        if not self._buf and len(data) >= _COALESCE_BYTES:
-            self._sock.sendall(data)
-        else:
-            self._buf += data
-
-    def flush(self) -> None:
-        if self._buf:
-            data, self._buf = self._buf, bytearray()
-            self._sock.sendall(data)
-
-
 class _BufferedSocketReader:
     """Bounded streaming reader over a blocking socket with leftover bytes from header parsing.
 
     `writer` is the destination of the streamed bytes, flushed before each blocking receive.
     """
 
-    def __init__(self, sock: socket.socket, initial: bytes = b"", *, writer: _CoalescingWriter | None = None) -> None:
+    def __init__(self, sock: socket.socket, initial: bytes = b"", *, writer: CoalescingWriter | None = None) -> None:
         self._sock = sock
         self._buf = bytearray(initial)
         self._writer = writer
@@ -873,7 +847,7 @@ class _BufferedSocketReader:
         del self._buf[:n]
         return out
 
-    def stream_exact_to(self, n: int, dst: socket.socket | _CoalescingWriter) -> int:
+    def stream_exact_to(self, n: int, dst: socket.socket | CoalescingWriter) -> int:
         remaining = int(n)
         while remaining > 0:
             if self._buf:
@@ -890,7 +864,7 @@ class _BufferedSocketReader:
             remaining -= take
         return int(n)
 
-    def stream_until_eof_to(self, dst: socket.socket | _CoalescingWriter) -> int:
+    def stream_until_eof_to(self, dst: socket.socket | CoalescingWriter) -> int:
         sent_total = 0
         if self._buf:
             sent_total = self.stream_exact_to(len(self._buf), dst)
@@ -981,7 +955,7 @@ def _parse_request_head(head_bytes: bytes) -> tuple[str, str, str, list[tuple[st
             raise _HttpProtocolError(400, "Bad Request", "Invalid header name encoding") from exc
         if not _HTTP_HEADER_NAME_RE.fullmatch(name):
             raise _HttpProtocolError(400, "Bad Request", "Invalid HTTP header name")
-        if _BAD_HEADER_CHAR_RE.search(val):
+        if BAD_HEADER_CHAR_RE.search(val):
             raise _HttpProtocolError(400, "Bad Request", "Control character in HTTP header value")
         headers.append((name, val))
     return method, target, version, headers
@@ -1059,7 +1033,7 @@ def _parse_body_framing(
     return (0 if is_request else None), False
 
 
-def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket | _CoalescingWriter) -> int:
+def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket | CoalescingWriter) -> int:
     """Stream an RFC 9112 chunked body in <= 64 KiB slices without buffering whole chunks."""
     total = 0
     while True:
@@ -1590,7 +1564,7 @@ class HostnameHTTPSServer:
         tls_sock: socket.socket | None = None
         upstream: socket.socket | None = None
         negotiated_sni = ""
-        resp_out: _CoalescingWriter | None = None
+        resp_out: CoalescingWriter | None = None
         response_started = False
         try:
             client.settimeout(self._tls_handshake_timeout)
@@ -1726,7 +1700,7 @@ class HostnameHTTPSServer:
                 is_websocket=is_ws,
                 strip_auth_cookie=route.require_cluster_login,
             )
-            req_out = _CoalescingWriter(upstream)
+            req_out = CoalescingWriter(upstream)
             req_out.sendall(fwd_req_head)
             req_bytes_sent = len(fwd_req_head)
 
@@ -1789,7 +1763,7 @@ class HostnameHTTPSServer:
             # Standard HTTP response streaming (64 KiB chunks, zero full-body RAM buffering)
             fwd_resp_head = _build_forwarded_response_head(resp_ver, resp_status, resp_reason, resp_headers)
             response_started = True
-            resp_out = _CoalescingWriter(tls_sock)
+            resp_out = CoalescingWriter(tls_sock)
             resp_out.sendall(fwd_resp_head)
             resp_bytes_sent = len(fwd_resp_head)
 

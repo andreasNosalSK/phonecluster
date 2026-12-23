@@ -823,7 +823,7 @@ class TestHostnameStreaming(unittest.TestCase):
     def _stream(self, pieces: list[bytes], initial: bytes = b""):
         out = _RecordingSocket()
         src = _ScriptedSocket(pieces, out)
-        writer = hostname_mod._CoalescingWriter(out)
+        writer = hostname_mod.CoalescingWriter(out)
         reader = hostname_mod._BufferedSocketReader(src, initial, writer=writer)
         return out, src, writer, reader
 
