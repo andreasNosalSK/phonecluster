@@ -132,9 +132,8 @@ class FakePhones:
         return AdbClient(str(self.adb_bin))
 
     def close(self) -> None:
-        for dev in self.devices.values():
-            fake_adb.stop_phone(Path(dev["root"]))
-        time.sleep(0.2)
+        if any([fake_adb.stop_phone(Path(dev["root"])) for dev in self.devices.values()]):
+            time.sleep(0.2)  # let them exit before their folders go away
         self._env.stop()
         self._tmp.cleanup()
 
@@ -330,7 +329,7 @@ class SetupFailurePathsTest(unittest.TestCase):
         # Termux whose terminal swallows input: replace bash with `cat > /dev/null` by breaking PATH.
         (root / "home").chmod(0o500)  # setup script cannot even be saved
         try:
-            res = setup_phones(self.w.options(termux_timeout=1.0), say=lambda _m: None, sleep=_fast_sleep)
+            res = setup_phones(self.w.options(termux_timeout=0.5), say=lambda _m: None, sleep=_fast_sleep)
         finally:
             (root / "home").chmod(0o700)
         r = res["results"][0]

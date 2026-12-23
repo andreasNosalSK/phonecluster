@@ -302,7 +302,9 @@ class TestDashboardPortInUse(unittest.TestCase):
             msg = _dashboard_port_help(ctx.exception, port, Path("/tmp/cluster.json"))
         self.assertIn("A PhoneCluster dashboard is already running", msg)
         self.assertIn("systemctl restart phonecluster-dashboard", msg)
-        with tempfile.TemporaryDirectory() as tmp:
+        # The silent program above already took the full 1.5 s wait for an answer; don't sit it out twice.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("phonecluster.cli._phonecluster_dashboard_answers", return_value=False):
             cfg_path = Path(tmp) / "cluster.json"
             save_config(cfg, cfg_path)
             rc, out, err = _run_cli(["--config", str(cfg_path), "dashboard", "--bind", "127.0.0.1", "--port", str(port),

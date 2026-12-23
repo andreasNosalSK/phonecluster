@@ -291,8 +291,8 @@ def install_fake_termux_prefix(root: Path) -> None:
     (root / "home").mkdir(parents=True, exist_ok=True)
 
 
-def stop_phone(root: Path) -> None:
-    """Called by tests: kill the fake terminal and any worker the phone started."""
+def stop_phone(root: Path) -> bool:
+    """Called by tests: kill the fake terminal and any worker the phone started. False when nothing ever ran."""
     pids: list[int] = []
     for pid_file in list(root.rglob("worker-*.pid")) + [root / "term.pid"]:
         try:
@@ -307,6 +307,7 @@ def stop_phone(root: Path) -> None:
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
+    return bool(pids)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ name: Container tests
 # folder, and that its generated logins work while default logins and setup wizards stay closed.
 # Pull requests test the apps they change; the weekly run tests every app with checks, on Tier 3
 # (Docker) and Tier 2 (a Debian 13 chroot). See tests/container_apps.py.
+# The ARM64 apps are divided over up to six runners; "ARM64 containers" passes when all of them did.
 
 on:
   workflow_call: # release.yml requests every registered app/tier before publishing
@@ -39,10 +40,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  containers:
-    name: ARM64 containers
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 240
+  pick-arm64:
+    name: Pick ARM64 apps
+    runs-on: ubuntu-24.04-arm  # filter-arch keeps the apps that run on this machine
+    timeout-minutes: 15
+    outputs:
+      tiers: ${{ steps.pick.outputs.tiers }}
+      shards: ${{ steps.pick.outputs.shards }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -51,13 +55,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Log in to ghcr.io for higher pull rate limits
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ -n "${GITHUB_TOKEN:-}" ]; then
-            printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin || true
-          fi
       - name: Pick the apps to test
         id: pick
         env:
@@ -83,24 +80,74 @@ jobs:
             *[!a-z0-9,_-]*) echo "::error::apps and tiers may only list app names and tier numbers"; exit 1 ;;
           esac
           echo "ARM64 apps: ${apps:-none affected}; tiers: $tiers"
+          shards="[]"
+          if [ -n "$apps" ]; then
+            shards="$(python3 tests/container_apps.py shards "$apps" "$tiers")"
+          fi
           {
-            echo "apps=$apps"
             echo "tiers=$tiers"
+            echo "shards=$shards"
           } >> "$GITHUB_OUTPUT"
           if [ -z "$apps" ]; then
             echo "No affected ARM64 app has a real-container check." >> "$GITHUB_STEP_SUMMARY"
           else
             printf 'Selected ARM64 apps: %s. Requested tiers: %s.\n' "$apps" "$tiers" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  shards-arm64:
+    name: ARM64 containers, part ${{ matrix.shard.part }} of ${{ strategy.job-total }}
+    needs: pick-arm64
+    if: needs.pick-arm64.outputs.shards != '[]'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.pick-arm64.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Log in to ghcr.io for higher pull rate limits
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin || true
+          fi
       - name: Run the container tests
-        if: steps.pick.outputs.apps != ''
         env:
           PHONECLUSTER_CONTAINER_TESTS: "1"
           PHONECLUSTER_CONTAINER_ENGINE: docker
           PHONECLUSTER_CONTAINER_PRUNE: "1"
-          PHONECLUSTER_CONTAINER_APPS: ${{ steps.pick.outputs.apps }}
-          PHONECLUSTER_CONTAINER_TIERS: ${{ steps.pick.outputs.tiers }}
+          PHONECLUSTER_CONTAINER_APPS: ${{ matrix.shard.apps }}
+          PHONECLUSTER_CONTAINER_TIERS: ${{ needs.pick-arm64.outputs.tiers }}
         run: python3 -m unittest discover -s tests -p test_container_apps.py -v
+
+  # One result for all parts, under the name the single job had. It must run even when a part failed or was
+  # cancelled: a skipped check counts as passed in branch protection.
+  containers:
+    name: ARM64 containers
+    needs: [pick-arm64, shards-arm64]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that every part passed
+        env:
+          PICKED: ${{ needs.pick-arm64.result }}
+          SHARDS: ${{ needs.pick-arm64.outputs.shards }}
+          TESTED: ${{ needs.shards-arm64.result }}
+        run: |
+          echo "Picking the apps: $PICKED; testing them: $TESTED"
+          case "$PICKED/$TESTED" in
+            success/success) ;;
+            success/skipped) [ "$SHARDS" = "[]" ] || { echo "::error::apps were picked but not tested"; exit 1; } ;;
+            *) echo "::error::not every ARM64 container test passed"; exit 1 ;;
+          esac
 
   containers-amd64:
     name: AMD64-only containers

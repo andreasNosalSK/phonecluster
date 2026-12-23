@@ -60,6 +60,14 @@ def _cp(argv: list[str], rc: int = 0, stdout: str = "", stderr: str = "") -> sub
     return subprocess.CompletedProcess(args=list(argv), returncode=rc, stdout=stdout, stderr=stderr)
 
 
+def setUpModule() -> None:
+    # The gateway reload looks for a dashboard on this computer's real ports: never touch one that runs here,
+    # and don't wait for one that doesn't.
+    patcher = mock.patch("phonecluster.cli._poll_local_tcp_port", return_value=False)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 def _decode_installed_root_file(stdin_script: str) -> tuple[str, str, str, str]:
     """Extract `(dest_path, owner, mode, decoded_content)` from an `adb_install_root_file` stdin script."""
     m_dest = re.search(r"^DEST=(.+)$", stdin_script, re.MULTILINE)

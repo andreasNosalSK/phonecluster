@@ -828,7 +828,10 @@ class TestAdGuardStart(_LauncherCase):
             f'cp "$body" "{posted}"\n'
             f'exit {0 if configure_ok else 1}\n',
         )
-        server = self.fake("AdGuardHome", f'echo "SERVER $*" >> "{server_log}"\nexec sleep 3\n')
+        # A rejected setup must stop the server while it still runs. Otherwise it can end at once: the launcher's
+        # background setup holds the output pipes, so `run_launcher` waits for it anyway.
+        seconds = 0.2 if configure_ok else 3
+        server = self.fake("AdGuardHome", f'echo "SERVER $*" >> "{server_log}"\nexec sleep {seconds}\n')
         return posted, server
 
     def _start(self, server: Path, **env: str) -> subprocess.CompletedProcess:
