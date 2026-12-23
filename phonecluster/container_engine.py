@@ -21,11 +21,13 @@ import gzip
 import json
 import os
 import shlex
+import socket
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+DOCKER_SOCKET = "/var/run/docker.sock"
 READY_MARKER_REL = "etc/phonecluster/podman-ready.json"
 
 # Kernel options Podman needs, and what each is for (shown when one is missing).
@@ -207,6 +209,61 @@ class ContainerEngine:
         inner = "exec podman " + " ".join(shlex.quote(str(a)) for a in args)
         return build_chroot_argv(self.chroot_path, inner, bind_paths=list(self.bind_paths), mount_cgroup=True)
 
+    @property
+    def socket_path(self) -> str:
+        """The socket the Docker CLI would talk to, or "" when it is not the usual one (or not Docker)."""
+        if self.kind != "docker" or os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
+            return ""
+        try:
+            cfg_dir = Path(os.environ.get("DOCKER_CONFIG") or Path.home() / ".docker")
+            context = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8")).get("currentContext")
+        except FileNotFoundError:
+            context = ""
+        except (OSError, ValueError, AttributeError, RuntimeError):
+            return ""
+        return DOCKER_SOCKET if context in (None, "", "default") and os.path.exists(DOCKER_SOCKET) else ""
+
+
+def inspect_over_socket(socket_path: str, containers: list[str], timeout_sec: float) -> dict[str, str]:
+    """`{container: "status|restart count|id"}` from the engine itself, without starting its CLI.
+
+    A container the engine does not know is left out. Raises OSError (socket.timeout when the engine
+    hangs) or ValueError when it cannot be asked this way.
+    """
+    import http.client
+
+    class Connection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(socket_path)
+
+    deadline = time.monotonic() + timeout_sec
+    out: dict[str, str] = {}
+    conn = Connection("localhost")
+    try:
+        for name in containers:
+            conn.timeout = max(0.05, deadline - time.monotonic())
+            if conn.sock is not None:
+                conn.sock.settimeout(conn.timeout)
+            conn.request("GET", f"/containers/{name}/json")
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 404:
+                continue
+            if resp.status != 200:
+                raise ValueError(f"the container engine answered HTTP {resp.status}")
+            try:
+                info = json.loads(body)
+                out[name] = f"{info['State']['Status']}|{int(info['RestartCount'])}|{info['Id']}"
+            except (KeyError, TypeError) as exc:
+                raise ValueError("unexpected answer from the container engine") from exc
+    except http.client.HTTPException as exc:
+        raise ValueError(f"unexpected answer from the container engine: {exc!r}") from exc
+    finally:
+        conn.close()
+    return out
+
 
 def resolve_container_engine(*, chroot_path: str = "", data_root: Path | str | None = None,
                              find: Any = None) -> ContainerEngine | None:
@@ -239,6 +296,7 @@ __all__ = [
     "REQUIRED_KERNEL_OPTIONS",
     "clear_cache",
     "describe_missing",
+    "inspect_over_socket",
     "kernel_container_report",
     "resolve_container_engine",
     "tier2_podman_status",

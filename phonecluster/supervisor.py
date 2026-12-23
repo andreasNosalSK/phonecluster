@@ -24,6 +24,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -834,7 +835,7 @@ class RollingLogFile:
             return
         with self._lock:
             try:
-                cur_sz = self.path.stat().st_size if self.path.exists() else 0
+                cur_sz = self.path.stat().st_size
             except OSError:
                 cur_sz = 0
             if cur_sz + len(data) > self.max_bytes:
@@ -1146,8 +1147,10 @@ class ServiceSupervisor:
     # Persistence: services.json & thermal.json
     # ------------------------------------------------------------------
     def _atomic_write_json(self, path: Path, data: Any) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
         raw = json.dumps(data, indent=2) + "\n"
+        if self._already_saved(path, raw):
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1166,6 +1169,15 @@ class ServiceSupervisor:
             except OSError:
                 pass
             raise
+
+    @staticmethod
+    def _already_saved(path: Path, raw: str) -> bool:
+        """Starting an app saves the list again although nothing in it changed: spare the flash and two fsyncs."""
+        try:
+            st = path.lstat()
+            return stat.S_ISREG(st.st_mode) and not st.st_mode & 0o077 and path.read_bytes() == raw.encode("utf-8")
+        except OSError:
+            return False
 
     def _save_services_locked(self, *, strict: bool = False) -> None:
         persisted_rows: list[dict[str, Any]] = []
@@ -1599,9 +1611,9 @@ class ServiceSupervisor:
                     if svc.adapter == "tier3_docker" and not svc.bootstrap_pending
                 ]
             deadline = time.monotonic() + max(0.5, float(total_budget_sec))
-            # One engine process for all containers: starting `docker` costs far more than what it reports,
-            # and this runs every few seconds on a phone that may be on battery.
-            samples = self._inspect_together(docker_names, float(per_service_timeout_sec)) if len(docker_names) > 1 else {}
+            # Ask the engine directly, or with one process for all containers: starting `docker` costs far more
+            # than what it reports, and this runs every few seconds on a phone that may be on battery.
+            samples = self._inspect_together(docker_names, float(per_service_timeout_sec)) if docker_names else {}
             for name in docker_names:
                 if self._monitor_stop.is_set() and not force:
                     break
@@ -2754,6 +2766,19 @@ class ServiceSupervisor:
                 n: (self._service_generations.get(n, 0), str(self._services[n].manifest.get("_deployment_id", "")))
                 for n in names if n in self._services
             }
+        if self._cmd_runner is subprocess.run and getattr(eng, "socket_path", ""):
+            from .container_engine import inspect_over_socket
+
+            try:
+                lines = inspect_over_socket(eng.socket_path, [f"pc-app-{n}" for n in gens], max(0.5, timeout_sec))
+            except socket.timeout:
+                return {}  # the engine hangs: its CLI would too
+            except (OSError, ValueError):
+                lines = {}
+            if len(lines) == len(gens):
+                return {n: (lines[f"pc-app-{n}"], *gens[n]) for n in gens}
+        if len(names) < 2:
+            return {}
         try:
             res = self._cmd_runner(
                 eng.argv(["inspect", "--format", "{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}",
@@ -3176,13 +3201,20 @@ class ServiceSupervisor:
                         pass
                 return
 
-            # Stream bounded chunks into rolling log file (prevents OOM on newline-less floods)
+            # Stream bounded chunks into rolling log file (prevents OOM on newline-less floods). All
+            # complete lines that are waiting go out in one write; the start of a line waits for its end.
             try:
                 if proc.stdout is not None:
-                    for raw_chunk in iter(lambda: proc.stdout.readline(8192), b""):
+                    while True:
+                        raw_chunk = proc.stdout.read1(65536)
                         if not raw_chunk:
                             break
-                        logger.write_bytes(raw_chunk)
+                        cut = raw_chunk.rfind(b"\n") + 1
+                        logger.write_bytes(raw_chunk[:cut])
+                        rest = raw_chunk[cut:]
+                        if 0 < len(rest) < 8192:
+                            rest += proc.stdout.readline(8192 - len(rest))
+                        logger.write_bytes(rest)
             except OSError:
                 pass
             finally:
@@ -3231,7 +3263,6 @@ class ServiceSupervisor:
         Returns `(entries_dict, truncated, warning_str)`. Keys are under `appdata/<name>/...`.
         An optional report distinguishes intentional exclusions from missing required data.
         """
-        import stat
 
         clean = validate_app_name(name)
         reasons: dict[str, int] = {}
