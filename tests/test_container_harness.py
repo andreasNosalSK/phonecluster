@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -79,6 +80,71 @@ class TestSelection(unittest.TestCase):
         with mock.patch.dict(os.environ, {ca.APPS_ENV: "homebox", ca.TIERS_ENV: "2"}):
             with self.assertRaisesRegex(ValueError, "No container checks match"):
                 ca.selected_cases()
+
+
+class TestShards(unittest.TestCase):
+    """The ARM64 job is split into shards; together they must run exactly what one job would."""
+
+    def assert_same_cases(self, apps: str, tiers: str) -> list[list[str]]:
+        want = ca.pick_cases(apps, tiers)
+        shards = ca.split_into_shards(want)
+        # Read each shard back the way its CI job does.
+        got = [case for shard in shards for case in ca.pick_cases(",".join(shard), tiers)]
+        self.assertEqual(sorted(got), sorted(want))
+        self.assertEqual(len(got), len(set(got)), "no app may be tested twice")
+        self.assertEqual(shards, ca.split_into_shards(want), "the split must not change between runs")
+        return shards
+
+    def test_shards_cover_every_app_exactly_once(self) -> None:
+        arm64 = ",".join(ca.filter_apps_for_arch(sorted(ca.SPECS), arch="arm64"))
+        for apps in ("all", arm64):
+            for tiers in ("3,2", "3", "2"):
+                with self.subTest(apps=apps[:20], tiers=tiers):
+                    self.assert_same_cases(apps, tiers)
+        self.assertEqual(len(self.assert_same_cases(arm64, "3,2")), ca.MAX_SHARDS)
+
+    def test_small_selections_use_one_shard(self) -> None:
+        for apps in ("grafana", "filebrowser,homebox,grafana"):
+            for tiers in ("3,2", "3"):
+                with self.subTest(apps=apps, tiers=tiers):
+                    self.assertEqual(len(self.assert_same_cases(apps, tiers)), 1)
+        self.assertEqual(self.assert_same_cases("filebrowser,homebox", "2"), [["filebrowser"]])
+
+    def test_shards_take_about_equally_long(self) -> None:
+        cases = ca.pick_cases("all", "3,2")
+        seconds = ca.expected_seconds(cases)
+        self.assertEqual(set(seconds), {app for app, _tier in cases})
+        loads = [sum(seconds[app] for app in shard) for shard in ca.split_into_shards(cases)]
+        self.assertLessEqual(max(loads) - min(loads), max(seconds.values()))
+
+    def test_slow_apps_exist(self) -> None:
+        self.assertEqual(set(ca.SLOW_APP_SEC) - set(ca.SPECS), set())
+
+    def test_command_prints_the_matrix_and_refuses_what_a_test_run_would(self) -> None:
+        def shards(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(REPO / "tests" / "container_apps.py"), "shards", *args],
+                                  capture_output=True, text=True)
+
+        self.assertEqual(json.loads(shards("homebox,grafana", "3").stdout), [{"part": 1, "apps": "grafana,homebox"}])
+        for args in (("no-such-app", "3"), ("homebox", "2"), ("homebox", "1")):
+            with self.subTest(args=args):
+                res = shards(*args)
+                self.assertEqual((res.returncode, res.stdout), (1, ""))
+
+
+    @unittest.skipIf(os.name != "posix", "the workflow step is a POSIX shell script")
+    def test_the_summary_job_passes_only_when_every_shard_passed(self) -> None:
+        workflow = (REPO / ".github" / "workflows" / "container-tests.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  containers:\n", 1)[1].split("\n  containers-amd64:\n", 1)[0]
+        self.assertIn("    name: ARM64 containers\n", job, "branch protection may refer to this name")
+        self.assertIn("    needs: [pick-arm64, shards-arm64]\n    if: always()\n", job)
+        script = textwrap.dedent(job.split("        run: |\n", 1)[1])
+        results = ("success", "failure", "cancelled", "skipped", "")
+        passed = {(picked, tested, shards) for picked in results for tested in results for shards in ("[]", "[{}]", "")
+                  if subprocess.run(["bash", "-e", "-c", script], capture_output=True,
+                                    env={**os.environ, "PICKED": picked, "TESTED": tested, "SHARDS": shards}).returncode == 0}
+        self.assertEqual({case for case in passed if case[1] != "success"}, {("success", "skipped", "[]")})
+        self.assertEqual({case[0] for case in passed}, {"success"})
 
 
 @unittest.skipIf(os.name != "posix", "the shim is a POSIX shell script")

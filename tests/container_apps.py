@@ -25,6 +25,7 @@ Opt-in, because it pulls images and takes a while:
 
     python3 tests/container_apps.py list                list the apps with checks
     python3 tests/container_apps.py changed <git ref>   apps a change since <git ref> affects (CI)
+    python3 tests/container_apps.py shards <apps|all> <tiers>   the apps split into equally long CI jobs, as JSON
     python3 tests/container_apps.py run <app> [--tier 2] deploy one app and print its checks (any profile in
                                                     apps/ or apps/custom/; apps without SPECS get the common checks)
     python3 tests/container_apps.py stack <name>        deploy a whole template with its apps connected, and check it
@@ -4553,11 +4554,16 @@ SPECS: dict[str, AppSpec] = {
 
 def selected_cases() -> list[tuple[str, int]]:
     """(app, tier) pairs picked by PHONECLUSTER_CONTAINER_APPS and PHONECLUSTER_CONTAINER_TIERS."""
-    raw_tiers = [t.strip() for t in os.environ.get(TIERS_ENV, "3").split(",") if t.strip()]
+    return pick_cases(os.environ.get(APPS_ENV, ""), os.environ.get(TIERS_ENV, "3"))
+
+
+def pick_cases(raw_apps: str, wanted_tiers: str) -> list[tuple[str, int]]:
+    """(app, tier) pairs for a comma-separated app list (or "all") and tier list."""
+    raw_tiers = [t.strip() for t in wanted_tiers.split(",") if t.strip()]
     if not raw_tiers or any(t not in ("2", "3") for t in raw_tiers):
-        raise ValueError(f"{TIERS_ENV} must list tiers 3 and/or 2, not {os.environ.get(TIERS_ENV)!r}")
+        raise ValueError(f"{TIERS_ENV} must list tiers 3 and/or 2, not {wanted_tiers!r}")
     tiers = sorted({int(t) for t in raw_tiers}, reverse=True)
-    raw_apps = os.environ.get(APPS_ENV, "").strip()
+    raw_apps = raw_apps.strip()
     if not raw_apps or raw_apps == "all":
         apps = sorted(SPECS)
     else:
@@ -4569,6 +4575,51 @@ def selected_cases() -> list[tuple[str, int]]:
     if not cases:
         raise ValueError(f"No container checks match apps {raw_apps!r} and tiers {raw_tiers!r}")
     return cases
+
+
+# Seconds one app took on GitHub's ARM64 runner, pull included, in the full run of 2026-12-23. Only the slow
+# ones are listed. The numbers just balance the CI shards: a wrong or missing one makes a shard longer, and
+# never changes what is tested.
+USUAL_APP_SEC = 20
+SLOW_APP_SEC = {
+    "big-agi": 41, "blender": 51, "calibre": 54, "convertx": 67, "crafty-controller": 56, "darktable": 69,
+    "devops-forgejo": 46, "directus": 43, "duckstation": 45, "engineering-jupyter-lab": 82, "etherpad": 47,
+    "firefox": 48, "flowise": 134, "freecad-web": 66, "ghost-blog": 53, "homeassistant": 79, "inkscape": 42,
+    "jellyseerr": 51, "karakeep": 41, "kdenlive": 76, "keycloak": 45, "kicad": 71, "kitchenowl": 44,
+    "kokoro-tts": 60, "kroki": 52, "libreoffice": 51, "libretranslate": 42, "litellm": 70, "mame": 50,
+    "manyfold": 59, "melonds": 47, "minecraft-bedrock": 40, "minecraft-fabric": 43, "minecraft-modrinth-pack": 53,
+    "minecraft-neoforge": 55, "minecraft-paper": 47, "minecraft-purpur": 51, "mongo-express": 52, "n8n": 74,
+    "nextcloud": 54, "obsidian": 50, "open-webui": 85, "openhab": 42, "orcaslicer": 60, "paperless-ngx": 96,
+    "pgadmin": 41, "photoprism": 42, "phpmyadmin": 40, "pyroscope": 74, "retroarch": 51, "romm": 57, "rpcs3": 45,
+    "rstudio": 41, "sabnzbd": 186, "stirling-pdf": 47, "tasks-md": 51, "terraria-tshock": 123, "vhdl-fpga-lab": 65,
+    "webtop-desktop": 51, "xemu": 46, "yamtrack": 52,
+}
+MAX_SHARDS = 6  # more would only hit registry rate limits and take the runners other workflows need
+MIN_SHARD_SEC = 600  # below this, one more runner costs more than it saves
+
+
+def expected_seconds(cases: list[tuple[str, int]]) -> dict[str, int]:
+    """About how long each app in `cases` takes: all its tiers, plus the template tested along with it."""
+    seconds: dict[str, int] = {}
+    for app, tier in cases:
+        seconds[app] = seconds.get(app, 0) + SLOW_APP_SEC.get(app, USUAL_APP_SEC)
+    for stack, trigger in STACK_TRIGGERS.items():
+        if (trigger, 3) in cases:
+            seconds[trigger] += USUAL_APP_SEC * len(load_profile(stack)["services"])
+    return seconds
+
+
+def split_into_shards(cases: list[tuple[str, int]], max_shards: int = MAX_SHARDS) -> list[list[str]]:
+    """Divide the apps in `cases` into lists that take about equally long; every app is in exactly one."""
+    seconds = expected_seconds(cases)
+    count = max(1, min(max_shards, len(seconds), math.ceil(sum(seconds.values()) / MIN_SHARD_SEC)))
+    shards: list[list[str]] = [[] for _ in range(count)]
+    load = [0] * count
+    for app in sorted(seconds, key=lambda a: (-seconds[a], a)):  # longest first, each to the emptiest shard
+        idx = load.index(min(load))
+        shards[idx].append(app)
+        load[idx] += seconds[app]
+    return [sorted(shard) for shard in shards]
 
 
 def install_scripts(app: str) -> set[str]:
@@ -4916,6 +4967,14 @@ def main(argv: list[str]) -> int:
             return 0
         apps = sorted(SPECS) if raw_apps == "all" else [a.strip() for a in raw_apps.split(",") if a.strip()]
         print(",".join(filter_apps_for_arch(apps, exclusive=exclusive, skip_steam=skip_steam)))
+        return 0
+    if cmd == "shards" and len(rest) == 2:
+        try:
+            shards = split_into_shards(pick_cases(rest[0], rest[1]))
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        print(json.dumps([{"part": idx, "apps": ",".join(apps)} for idx, apps in enumerate(shards, 1)]))
         return 0
     if cmd == "run" and rest:
         tier = 3
