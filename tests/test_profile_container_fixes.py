@@ -1,0 +1,115 @@
+"""Mistakes the container checks found in older profiles, pinned so they cannot come back."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from phonecluster.appsecrets import SECRET_REF_RE
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "tests"))
+
+import container_apps as ca  # noqa: E402
+
+PROFILES = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted((REPO / "apps").glob("*.json"))}
+
+
+class TestCatalogRules(unittest.TestCase):
+    def test_every_app_has_a_container_check(self) -> None:
+        apps = {name for name, raw in PROFILES.items() if raw.get("adapters")}
+        self.assertEqual(sorted(apps - set(ca.SPECS)), [], "add an AppSpec in tests/container_apps.py")
+        self.assertEqual(sorted(set(ca.SPECS) - apps), [], "a check without a profile")
+
+    def test_known_issues_are_documented(self) -> None:
+        text = (REPO / "docs" / "SECURITY.md").read_text(encoding="utf-8").lower()
+        for name, spec in ca.SPECS.items():
+            if spec.known_issue:
+                with self.subTest(name):
+                    self.assertIn(name.split("-")[0], text.split("### known limitations", 1)[1])
+
+    def test_a_secret_placeholder_is_the_whole_value(self) -> None:
+        # Only a value that is nothing but {{secret:...}} is filled in; "user:{{secret:x}}" reaches the app as is.
+        for name, raw in PROFILES.items():
+            envs = [raw.get("env_defaults") or {}]
+            envs += [(adapter or {}).get("env") or {} for adapter in (raw.get("adapters") or {}).values()]
+            for env in envs:
+                for key, value in env.items():
+                    if "{{secret:" in str(value):
+                        with self.subTest(app=name, key=key):
+                            self.assertRegex(str(value), SECRET_REF_RE.pattern)
+                            self.assertTrue(str(value).startswith("{{secret:") and str(value).endswith("}}"))
+
+
+class TestGeneratedLoginsAreUsed(unittest.TestCase):
+    def _launch(self, app: str, env: dict[str, str], stubs: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        """Run an app's start command with stand-ins for its programs."""
+        adapter = PROFILES[app]["adapters"]["tier3_docker"]
+        self.assertEqual(adapter["entrypoint"], "/bin/sh")
+        flag, script = adapter["command"]
+        self.assertEqual(flag, "-c")
+        with tempfile.TemporaryDirectory() as td:
+            for path, body in stubs.items():
+                stub = Path(td) / Path(path).name
+                stub.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+                stub.chmod(0o755)
+                script = script.replace(path, str(stub))
+            return subprocess.run(["/bin/sh", "-c", script], env={"PATH": f"{td}:{os.environ['PATH']}", **env},
+                                  capture_output=True, text=True, timeout=30)
+
+    def test_owncast_never_starts_with_its_public_default_login(self) -> None:
+        stub = {"/app/owncast": 'echo "$@"'}
+        good = self._launch("owncast", {"OWNCAST_ADMIN_PASSWORD": "adm1n", "OWNCAST_STREAM_KEY": "k3y"}, stub)
+        self.assertEqual(good.stdout.split(), ["-adminpassword", "adm1n", "-streamkey", "k3y"])
+        for env in ({}, {"OWNCAST_ADMIN_PASSWORD": "{{secret:owncast-admin}}", "OWNCAST_STREAM_KEY": "k3y"}):
+            with self.subTest(env=env):
+                bad = self._launch("owncast", env, stub)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("refusing", bad.stderr)
+
+    def test_logins_come_from_generated_secrets(self) -> None:
+        for app, key in (("owncast", "OWNCAST_ADMIN_PASSWORD"), ("owncast", "OWNCAST_STREAM_KEY"), ("tinyauth", "LOGIN_PASSWORD"),
+                         ("minecraft-paper", "RCON_PASSWORD")):
+            with self.subTest(app=app, key=key):
+                self.assertRegex(PROFILES[app]["env_defaults"][key], SECRET_REF_RE.pattern)
+
+    def test_victoria_metrics_and_radicale_set_their_login_at_start(self) -> None:
+        for app, needle in (("victoria-metrics", "httpAuth"), ("radicale", "htpasswd")):
+            with self.subTest(app):
+                self.assertIn(needle, " ".join(PROFILES[app]["adapters"]["tier3_docker"]["command"]))
+
+
+class TestImagesAndFolders(unittest.TestCase):
+    def test_apps_with_saved_data_run_as_the_worker_account(self) -> None:
+        # The worker owns the data folder; with every right dropped, any other account cannot write to it.
+        for app in ("actual-budget", "audiobookshelf", "changedetection", "engineering-jupyter-lab", "grafana", "homepage-portal", "mealie", "nocodb",
+                    "nodered-plc-lab", "obsidian-livesync", "pocket-id", "pocketbase", "prometheus", "radicale", "searxng", "spoolman", "tinyauth",
+                    "unbound-dns", "victoria-metrics", "vikunja", "woodpecker-agent"):
+            with self.subTest(app):
+                self.assertIs(PROFILES[app]["adapters"]["tier3_docker"].get("run_as_worker_user"), True)
+
+    def test_debian_13_packages_that_do_not_exist_stay_out(self) -> None:
+        for app, raw in PROFILES.items():
+            packages = ((raw.get("adapters") or {}).get("tier2_debian") or {}).get("apt") or []
+            with self.subTest(app):
+                self.assertFalse({"calculix-ccx", "kicad-cli"} & set(packages))
+
+    def test_vhdl_lab_installs_a_compiler_for_cocotb(self) -> None:
+        # cocotb publishes no ARM64 wheel, so pip compiles it on the phone (PCs get a wheel, which hides a missing compiler).
+        self.assertLessEqual({"g++", "python3-dev"}, set(PROFILES["vhdl-fpga-lab"]["adapters"]["tier2_debian"]["apt"]))
+
+    def test_calculix_download_is_pinned_and_verified(self) -> None:
+        text = (REPO / "scripts" / "apps" / "install_calculix.sh").read_text(encoding="utf-8")
+        self.assertRegex(text, r'MICROMAMBA_VERSION="[0-9.]+-[0-9]+"')
+        self.assertEqual(len(set(re.findall(r'MM_SHA256="([0-9a-f]{64})"', text))), 2)
+        self.assertLess(text.index("sha256sum -c"), text.index('"${TMP}" create'), "checked before it runs")
+
+
+if __name__ == "__main__":
+    unittest.main()

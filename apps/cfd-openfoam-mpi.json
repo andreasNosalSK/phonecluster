@@ -18,7 +18,8 @@
   "adapters": {
     "tier2_debian": {
       "apt": ["openfoam", "openmpi-bin"],
-      "workdir": "/srv/phonecluster/cfd-openfoam-mpi"
+      "workdir": "/srv/phonecluster/cfd-openfoam-mpi",
+      "install_cmd": "[ -e \"$HOME/.OpenFOAM\" ] || ln -s /usr/share/openfoam/etc \"$HOME/.OpenFOAM\""
     }
   }
 }

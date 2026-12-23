@@ -34,7 +34,8 @@
       "mounts": [
         { "subpath": "data", "container": "/usr/app/data" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true
     }
   }
 }

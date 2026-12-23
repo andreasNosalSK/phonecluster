@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "home",
   "tags": ["vikunja", "tasks", "todo", "kanban", "productivity"],
-  "hardware_notes": "Self-hosted to-do & Kanban task manager (3456/tcp, SQLite). Registration is disabled by default (VIKUNJA_SERVICE_ENABLEREGISTRATION=false) with persistent DB & file storage.",
+  "hardware_notes": "Self-hosted to-do & Kanban task manager (3456/tcp, SQLite). Registration is disabled by default (VIKUNJA_SERVICE_ENABLEREGISTRATION=false) with persistent DB & file storage. Create the first user inside the container: `vikunja user create -u <name> -e <email> -p <password>`.",
   "description": "Vikunja Self-Hosted To-Do, Kanban & Project Task Manager (3456/tcp, Tier 3 & Tier 2)",
   "arch": "arm64",
   "arches": ["arm64", "amd64"],
@@ -36,7 +36,8 @@
         { "subpath": "db", "container": "/db" },
         { "subpath": "files", "container": "/app/vikunja/files" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true
     },
     "tier2_debian": {
       "apt": ["ca-certificates"],

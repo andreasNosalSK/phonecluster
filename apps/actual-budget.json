@@ -31,7 +31,8 @@
       "mounts": [
         { "subpath": "data", "container": "/data" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true
     }
   }
 }

@@ -33,7 +33,7 @@ NEW_APPS: dict[str, tuple[str, ...]] = {
     "karakeep": ("NEXTAUTH_SECRET",),
     "silverbullet": (),
     "copyparty": ("COPYPARTY_ADMIN_PASSWORD",),
-    "owncast": ("OWNCAST_ADMIN_PASSWORD",),
+    "owncast": ("OWNCAST_ADMIN_PASSWORD", "OWNCAST_STREAM_KEY"),
     "owntracks-recorder": (),
     "myspeed": (),
     "wakapi": ("WAKAPI_PASSWORD_SALT",),

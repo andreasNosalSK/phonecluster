@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "engineering",
   "tags": ["jupyter", "scipy", "control", "sympy", "matplotlib", "notebooks", "mechatronics"],
-  "hardware_notes": "Jupyter listens on internal 8888/tcp and exposes on Master 8889/tcp (avoids reserved Network Guard proxy :8888); thermal auto-pause enabled.",
+  "hardware_notes": "Jupyter listens on internal 8888/tcp and exposes on Master 8889/tcp (avoids reserved Network Guard proxy :8888); thermal auto-pause enabled. Notebooks are saved in the app's notebooks folder.",
   "description": "Engineering JupyterLab (NumPy, SciPy, SymPy, Matplotlib & Python Control Systems)",
   "arch": "arm64",
   "min_ram_mb": 1024,
@@ -30,8 +30,12 @@
     "tier3_docker": {
       "image": "quay.io/jupyter/scipy-notebook:latest",
       "network_mode": "bridge",
-      "mounts": [{ "subpath": "notebooks", "container": "/home/jovyan/work" }],
-      "env": {}
+      "mounts": [{ "subpath": "notebooks", "container": "/notebooks" }],
+      "env": {
+        "HOME": "/notebooks"
+      },
+      "run_as_worker_user": true,
+      "command": ["start-notebook.py", "--ServerApp.root_dir=/notebooks"]
     }
   }
 }

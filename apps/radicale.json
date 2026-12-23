@@ -27,7 +27,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/kozea/radicale:3.5.0",
+      "image": "ghcr.io/kozea/radicale:3.9.4",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,
@@ -36,7 +36,13 @@
         { "subpath": "data", "container": "/data" },
         { "subpath": "config", "container": "/config" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "case \"${RADICALE_PASSWORD:-}\" in ''|'{{'*) echo 'Error: RADICALE_PASSWORD is not set; refusing open Radicale.' >&2; exit 1;; esac; umask 077; mkdir -p /data/collections; printf '%s' \"$RADICALE_PASSWORD\" | htpasswd -i -B -c /config/users \"${RADICALE_USER:-phonecluster}\" && printf '[server]\\nhosts = 0.0.0.0:5232\\n[auth]\\ntype = htpasswd\\nhtpasswd_filename = /config/users\\nhtpasswd_encryption = bcrypt\\n[storage]\\nfilesystem_folder = /data/collections\\n' > /config/config && exec /app/bin/python /app/bin/radicale --config /config/config"
+      ]
     },
     "tier2_debian": {
       "apt": ["radicale", "apache2-utils"],

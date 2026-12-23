@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "monitoring",
   "tags": ["metrics", "timeseries", "prometheus", "monitoring", "observability"],
-  "hardware_notes": "Low-RAM Prometheus-compatible TSDB (8428/tcp) with LAN allow_from, cluster login, and VM_HTTP_AUTH_PASSWORD (`pc apps credentials victoria-metrics`). 30d retention limits MicroSD writes.",
+  "hardware_notes": "Low-RAM Prometheus-compatible TSDB (8428/tcp) with LAN allow_from, cluster login, and its own login (`pc apps credentials victoria-metrics`). 30d retention limits MicroSD writes.",
   "description": "VictoriaMetrics Fast Low-Memory Time-Series Database & PromQL Engine (8428/tcp)",
   "arch": "any",
   "arches": ["arm64", "amd64"],
@@ -37,14 +37,15 @@
       "no_new_privileges": true,
       "pids_limit": 128,
       "command": [
-        "-storageDataPath=/victoria-metrics-data",
-        "-httpListenAddr=:8428",
-        "-retentionPeriod=30d"
+        "-c",
+        "case \"${VM_HTTP_AUTH_PASSWORD:-}\" in ''|'{{'*) echo 'Error: VM_HTTP_AUTH_PASSWORD is not set' >&2; exit 1;; esac; export VM_httpAuth_username=\"${VM_HTTP_AUTH_USERNAME:-phonecluster}\" VM_httpAuth_password=\"$VM_HTTP_AUTH_PASSWORD\"; exec /victoria-metrics-prod -envflag.enable -envflag.prefix=VM_ -storageDataPath=/victoria-metrics-data -httpListenAddr=:8428 -retentionPeriod=30d"
       ],
       "mounts": [
         { "subpath": "data", "container": "/victoria-metrics-data" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/sh"
     },
     "tier2_debian": {
       "apt": ["ca-certificates"],

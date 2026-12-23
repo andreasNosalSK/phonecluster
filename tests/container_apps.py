@@ -36,6 +36,7 @@ import contextlib
 import hashlib
 import http.client
 import json
+import math
 import os
 import platform
 import re
@@ -60,7 +61,7 @@ if str(REPO) not in sys.path:
 
 from phonecluster.apps import validate_profile  # noqa: E402
 from phonecluster.appsecrets import resolve_secret_refs  # noqa: E402
-from phonecluster.supervisor import ServiceSupervisor  # noqa: E402
+from phonecluster.supervisor import ServiceSupervisor, chroot_exec, resolve_snap_safe_data_dir  # noqa: E402
 
 ENABLE_ENV = "PHONECLUSTER_CONTAINER_TESTS"
 APPS_ENV = "PHONECLUSTER_CONTAINER_APPS"
@@ -341,7 +342,9 @@ _BENIGN_PERMISSION_LINE_RE = re.compile(
     r"sudo:\s+unable to send audit message:\s+operation not permitted"
     # Selkies tries a kernel joystick node first; without MKNOD it uses its userspace gamepads instead.
     r"|mknod:\s+/dev/input/js\d+:\s+operation not permitted"
-    r"|^mknod:\s+operation not permitted \(os error 1\)$",
+    r"|^mknod:\s+operation not permitted \(os error 1\)$"
+    # Home Assistant's optional device discovery needs raw sockets, which rootless Podman does not give.
+    r"|aiodhcpwatcher\] Cannot watch for dhcp packets: \[Errno 1\] operation not permitted",
     re.IGNORECASE,
 )
 
@@ -662,6 +665,7 @@ class AppSpec:
     stays_up: bool = True
     needs: str = ""  # another app to deploy first; `prepare` turns its Ctx into extra env for this one
     prepare: Callable[[Ctx], dict[str, str]] | None = None
+    seed: Callable[[Path], None] | None = None  # puts files the user must supply into the app's data folder first
     known_issue: str = ""  # expected to fail until fixed; docs/SECURITY.md "Known limitations" lists these
     # Tier 2 installers that need operator-supplied input (a pinned package and its checksum) must refuse
     # without it; the Tier 2 check then expects the deploy to fail with this message.
@@ -1205,6 +1209,8 @@ def minecraft_check(loader: str) -> Callable[[Ctx], None]:
         version = str((status or {}).get("version", {}).get("name", ""))
         ctx.expect("answers a Minecraft status ping", bool(status), version or "no answer")
         ctx.expect(f"log shows {loader}", bool(ctx.wait_for_log((loader,), 30)), loader)
+        if ctx.engine is None:
+            return  # the Debian installs have no RCON
 
         def rcon(password: str) -> subprocess.CompletedProcess[str]:
             # test-only: the throwaway password goes in argv inside the container
@@ -2492,6 +2498,1024 @@ def check_arangodb(ctx: Ctx) -> None:
                f"HTTP {code} -> {location}")
 
 
+class WebSession:
+    """A cookie-keeping browser stand-in for apps that only offer a login form."""
+
+    def __init__(self, base: str) -> None:
+        from http.cookiejar import CookieJar  # `import http.cookiejar` would hide this module's http() helper
+
+        self.base = base
+        self.jar = CookieJar()
+        self._follow = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(self.jar))
+        self._stay = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(self.jar), _NoRedirect)
+
+    def call(self, method: str, path: str, *, form: dict[str, str] | None = None, body: Any = None,
+             headers: dict[str, str] | None = None, follow: bool = True, timeout: float = 30.0) -> tuple[int, str, str]:
+        """Returns (status, body, final URL or redirect target)."""
+        hdrs = {"Referer": self.base + "/", **(headers or {})}
+        data: bytes | None = body if isinstance(body, bytes) else None
+        if form is not None:
+            data = urllib.parse.urlencode(form).encode()
+        elif body is not None and data is None:
+            data = json.dumps(body).encode()
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(urllib.parse.urljoin(self.base + "/", path), data=data, headers=hdrs, method=method)
+        try:
+            with (self._follow if follow else self._stay).open(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace"), resp.url
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, exc.read().decode("utf-8", "replace"), (exc.headers or {}).get("Location") or exc.url or ""
+            finally:
+                exc.close()
+        except (urllib.error.URLError, OSError, ValueError, _HTTPException) as exc:
+            return 0, str(exc), ""
+
+
+def _json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {}
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _csrf_field(page: str) -> str:
+    found = re.search(r"""name=["']?csrfmiddlewaretoken["']?\s+value=["']?([^"' >]+)""", page)
+    return found.group(1) if found else ""
+
+
+def django_login(base: str, path: str, user: str, password: str, field_name: str = "username") -> tuple[WebSession, int]:
+    """Fill in a Django login form; the status is 302 only when the login was accepted."""
+    web = WebSession(base)
+    code = web.call("POST", path, follow=False, form={
+        "csrfmiddlewaretoken": _csrf_field(web.call("GET", path)[1]), field_name: user, "password": password, "next": "/"})[0]
+    return web, code
+
+
+def _write_api_checks(ctx: Ctx, url: str, payload: Any, token: str) -> None:
+    """The project's own services: reading is open on the LAN, writing needs the generated token."""
+    # {}: a refusal comes before the body is read, and closing on a large unread one can reset the connection
+    code = http("POST", url, {})[0]
+    ctx.expect("writing without the token is refused", code == 401, f"HTTP {code}")
+    code = http("POST", url, {}, headers=_bearer("wrong-token"))[0]
+    ctx.expect("a wrong token is refused", code == 401, f"HTTP {code}")
+    code, body, _ = http("POST", url, payload, headers=_bearer(token))
+    ctx.expect("the generated token can write", code == 200, f"HTTP {code} {body[:160]}")
+
+
+def page_check(internal: int, *needles: str, path: str = "/") -> Callable[[Ctx], None]:
+    """For sites that are only static files: the right page is served, and its script too."""
+    def check(ctx: Ctx) -> None:
+        base = ctx.base(internal)
+        code, body, _ = poll(lambda: http("GET", base + path), lambda r: r[0] == 200, 90)
+        ctx.expect("serves its page", code == 200 and all(n.lower() in body.lower() for n in needles),
+                   f"HTTP {code}, looking for {', '.join(needles)}")
+        script = re.search(r"""<script[^>]+src=["']?([^"' >]+\.js[^"' >]*)""", body)
+        code, js, _ = http("GET", urllib.parse.urljoin(base + path, script.group(1)), timeout=60) if script else (0, "", [])
+        ctx.expect("serves the page's script", code == 200 and len(js) > 200, f"HTTP {code}, {len(js)} characters")
+    return check
+
+
+def check_actual_budget(ctx: Ctx) -> None:
+    base = ctx.base(5006)
+    code, body, _ = poll(lambda: http("GET", base + "/account/needs-bootstrap"), lambda r: r[0] == 200, 60)
+    ctx.expect("fresh server waits for its password", code == 200 and '"bootstrapped":false' in body, f"HTTP {code} {body[:120]}")
+    code, body, _ = http("POST", base + "/account/bootstrap", {"password": "check-password-1"})
+    ctx.expect("first visit sets the password", code == 200 and _json(body).get("status") == "ok", f"HTTP {code} {body[:120]}")
+    code, body, _ = http("POST", base + "/account/bootstrap", {"password": "someone-else"})
+    ctx.expect("a second visitor cannot set it again", code == 400, f"HTTP {code} {body[:120]}")
+    code = http("POST", base + "/account/login", {"password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code == 400, f"HTTP {code}")
+    token = ((_json(http("POST", base + "/account/login", {"password": "check-password-1"})[1]) or {}).get("data") or {}).get("token") or ""
+    code, body, _ = http("GET", base + "/sync/list-user-files", headers={"X-ACTUAL-TOKEN": token})
+    ctx.expect("the password opens the budget list", bool(token) and code == 200 and '"data":[]' in body, f"HTTP {code} {body[:120]}")
+    code = http("GET", base + "/sync/list-user-files")[0]
+    ctx.expect("the budget list needs the login", code == 401, f"HTTP {code}")
+
+
+def prepare_adminer(postgres: Ctx) -> dict[str, str]:
+    assert postgres.engine is not None
+    return {"ADMINER_DEFAULT_SERVER": f"{postgres.engine.host_alias()}:{postgres.ports[5432]}",
+            "CHECK_DB_PASSWORD": postgres.env["POSTGRES_PASSWORD"]}  # only the check reads this one
+
+
+def check_adminer(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+
+    def login(password: str) -> str:
+        web = WebSession(base)
+        token = re.search(r"""name=['"]token['"] value=['"]([^'"]+)""", web.call("GET", "/")[1])
+        return web.call("POST", "/", form={
+            "token": token.group(1) if token else "",
+            "auth[driver]": "pgsql", "auth[server]": ctx.env["ADMINER_DEFAULT_SERVER"], "auth[username]": "phonecluster",
+            "auth[password]": password, "auth[db]": "labdb"})[1]
+
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves the login page", code == 200 and "auth[password]" in body, f"HTTP {code}")
+    body = login(ctx.env["CHECK_DB_PASSWORD"])
+    ctx.expect("opens the cluster's PostgreSQL with its generated login", "labdb" in body and "auth[password]" not in body and "PostgreSQL" in body,
+               re.sub(r"<[^>]+>|\s+", " ", body)[:200])
+    body = login("wrong-password")
+    ctx.expect("wrong password is refused", "auth[password]" in body, re.sub(r"<[^>]+>|\s+", " ", body)[:160])
+
+
+def check_air_quality(ctx: Ctx) -> None:
+    base = ctx.base(8182)
+    ctx.expect("dashboard answers", wait_http(base + "/", 60) == 200)
+    _write_api_checks(ctx, base + "/api/ingest", {"zone": "checkzone", "pm25": 12.5}, ctx.env["APP_API_TOKEN"])
+    code, body, _ = http("GET", base + "/api/status")
+    ctx.expect("the reading shows up in its status", code == 200 and "checkzone" in body, f"HTTP {code}")
+    code, body, _ = http("GET", base + "/metrics")
+    ctx.expect("exports Prometheus metrics", code == 200 and "# TYPE" in body, f"HTTP {code}")
+    ctx.expect("its TCP port answers", tcp_ready(ctx.ports[8183]))
+
+
+def check_audiobookshelf(ctx: Ctx) -> None:
+    base = ctx.base(13378)
+    code, body, _ = poll(lambda: http("GET", base + "/status"), lambda r: r[0] == 200, 120)
+    ctx.expect("fresh server waits for its admin", code == 200 and _json(body).get("isInit") is False, f"HTTP {code} {body[:120]}")
+    root = {"newRoot": {"username": "root", "password": "check-password-1"}}
+    code, body, _ = http("POST", base + "/init", root)
+    ctx.expect("first visit creates the admin", code == 200, f"HTTP {code} {body[:120]}")
+    code = http("POST", base + "/init", root)[0]
+    ctx.expect("a second visitor cannot", code >= 400, f"HTTP {code}")
+    code = http("POST", base + "/login", {"username": "root", "password": "wrong"})[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/login", {"username": "root", "password": "check-password-1"})
+    token = (_json(body).get("user") or {}).get("token") or ""
+    ctx.expect("the admin signs in", code == 200 and bool(token), f"HTTP {code}")
+    code = http("GET", base + "/api/libraries")[0]
+    ctx.expect("the library needs a login", code == 401, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/libraries", {"name": "Books", "folders": [{"fullPath": "/audiobooks"}], "mediaType": "book"},
+                         headers=_bearer(token))
+    ctx.expect("creates a library on the audiobooks folder", code == 200 and "/audiobooks" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_canbus(ctx: Ctx) -> None:
+    base = ctx.base(8186)
+    ctx.expect("dashboard answers", wait_http(base + "/", 60) == 200)
+    _write_api_checks(ctx, base + "/api/ingest", {"lines": ["(1700000000.000000) can0 123#DEADBEEF"]}, ctx.env["APP_API_TOKEN"])
+    code, body, _ = http("GET", base + "/api/frames")
+    ctx.expect("decodes the frame", code == 200 and "deadbeef" in body.lower().replace(" ", ""), f"HTTP {code} {body[:200]}")
+
+
+def check_changedetection(ctx: Ctx) -> None:
+    base = ctx.base(5000)
+    code, body, _ = poll(lambda: http("GET", base + "/"), lambda r: r[0] == 200, 90)
+    ctx.expect("web UI answers", code == 200 and "changedetection" in body.lower(), f"HTTP {code}")
+    res = ctx.exec(["python3", "-c", "import json;print(json.load(open('/datastore/url-watches.json'))['settings']['application']['api_access_token'])"])
+    key = res.stdout.strip()
+    _key_checks(ctx, base + "/api/v1/watch", "x-api-key", key)
+    code, body, _ = http("POST", base + "/api/v1/watch", {"url": "http://127.0.0.1:5000/", "title": "phonecluster-check"}, headers={"x-api-key": key})
+    ctx.expect("adds a page to watch", code == 201 and "uuid" in body, f"HTTP {code} {body[:160]}")
+    code, body, _ = http("GET", base + "/api/v1/watch", headers={"x-api-key": key})
+    ctx.expect("lists it", "phonecluster-check" in body, f"HTTP {code}")
+
+
+def check_code_server(ctx: Ctx) -> None:
+    base = ctx.base(8443)
+    code = poll(lambda: http("GET", base + "/healthz")[0], lambda c: c == 200, 120)
+    ctx.expect("editor answers", code == 200, f"HTTP {code}")
+    code, _, where = WebSession(base).call("GET", "/", follow=False)
+    ctx.expect("the editor needs a login", code == 302 and "login" in where, f"HTTP {code} -> {where}")
+    code = WebSession(base).call("POST", "/login", form={"password": "wrong-password"}, follow=False)[0]
+    ctx.expect("wrong password is refused", code in (200, 401), f"HTTP {code}")
+    web = WebSession(base)
+    code = web.call("POST", "/login", form={"password": ctx.env["PASSWORD"]}, follow=False)[0]
+    ctx.expect("generated password is accepted", code == 302, f"HTTP {code}")
+    code, body, _ = web.call("GET", "/")
+    ctx.expect("opens the editor", code == 200 and "workbench" in body, f"HTTP {code}")
+
+
+def check_copyparty(ctx: Ctx) -> None:
+    base = ctx.base(3923)
+    auth = basic(ctx.env["COPYPARTY_ADMIN_USER"], ctx.env["COPYPARTY_ADMIN_PASSWORD"])
+    ctx.expect("file server answers", poll(lambda: http("GET", base + "/")[0], lambda c: c in (200, 401, 403), 60) in (200, 401, 403))
+    code = http("PUT", base + "/anon.txt", b"x")[0]
+    ctx.expect("anonymous upload is refused", code in (401, 403), f"HTTP {code}")
+    code = http("PUT", base + "/hello.txt", b"hello phonecluster", headers=auth)[0]
+    ctx.expect("generated login uploads a file", code in (200, 201), f"HTTP {code}")
+    code, body, _ = http("GET", base + "/hello.txt", headers=auth)
+    ctx.expect("and reads it back", code == 200 and body == "hello phonecluster", f"HTTP {code}")
+    code, body, _ = http("GET", base + "/hello.txt")
+    ctx.expect("anonymous download is refused", "hello phonecluster" not in body and code in (401, 403, 404), f"HTTP {code}")
+
+
+def check_donetick(ctx: Ctx) -> None:
+    base = ctx.base(2021)
+    ctx.expect("web app answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("POST", base + "/api/v1/auth/", {"username": "checker", "password": "check-password-1", "displayName": "Checker",
+                                                          "email": "checker@example.com"})
+    ctx.expect("creates an account on the first visit", code in (200, 201), f"HTTP {code} {body[:160]}")
+    code = http("POST", base + "/api/v1/auth/login", {"username": "checker", "password": "wrong"})[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/v1/auth/login", {"username": "checker", "password": "check-password-1"})
+    data = _json(body)
+    token = data.get("token") or data.get("access_token") or ""
+    ctx.expect("the account signs in", code == 200 and bool(token), f"HTTP {code} {body[:120]}")
+    code = http("GET", base + "/api/v1/chores/")[0]
+    ctx.expect("chores need a login", code == 401, f"HTTP {code}")
+    code, body, _ = http("GET", base + "/api/v1/chores/", headers=_bearer(token))
+    ctx.expect("the login opens the chore list", code == 200, f"HTTP {code} {body[:120]}")
+
+
+def check_dsp(ctx: Ctx) -> None:
+    base = ctx.base(8188)
+    ctx.expect("workbench answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("POST", base + "/api/design", {"type": "lowpass", "sample_rate": 48000, "cutoff": 1000, "order": 2})
+    ctx.expect("designs a filter", code == 200 and bool(_json(body)), f"HTTP {code} {body[:200]}")
+    code = http("POST", base + "/api/design", b"not json")[0]
+    ctx.expect("refuses a broken request", code == 400, f"HTTP {code}")
+
+
+def check_jupyter(ctx: Ctx) -> None:
+    base = ctx.base(8888)
+    code = poll(lambda: http("GET", base + "/api")[0], lambda c: c == 200, 120)
+    ctx.expect("server answers", code == 200, f"HTTP {code}")
+    _key_checks(ctx, base + "/api/contents/", "Authorization", ctx.env["JUPYTER_TOKEN"], "token ")
+    hdr = {"Authorization": "token " + ctx.env["JUPYTER_TOKEN"]}
+    code, body, _ = http("PUT", base + "/api/contents/check.txt", {"type": "file", "format": "text", "content": "hello"}, headers=hdr)
+    ctx.expect("saves a file in the notebooks folder", code == 201, f"HTTP {code} {body[:200]}")
+    res = ctx.exec(["python3", "-c", "import numpy, scipy, matplotlib; print(numpy.arange(5).sum())"])
+    ctx.expect("numpy, scipy and matplotlib load", res.stdout.strip() == "10", (res.stdout + res.stderr)[-200:])
+
+
+def _rtsp(port: int, method: str, user: str = "", password: str = "") -> str:
+    """First line of the answer to one RTSP request."""
+    auth = "Authorization: " + basic(user, password)["Authorization"] + "\r\n" if user else ""
+    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(f"{method} rtsp://127.0.0.1:{port}/none RTSP/1.0\r\nCSeq: 1\r\n{auth}\r\n".encode())
+        return sock.recv(2048).decode("utf-8", "replace").split("\r\n", 1)[0]
+    return ""
+
+
+def check_go2rtc(ctx: Ctx) -> None:
+    base = ctx.base(1984)
+    user, password = ctx.env["GO2RTC_USERNAME"], ctx.env["GO2RTC_PASSWORD"]
+    code = poll(lambda: http("GET", base + "/api")[0], lambda c: c == 401, 60)
+    ctx.expect("API answers", code == 401, f"HTTP {code}")
+    _login_checks(ctx, base + "/api", (200,), user, password)
+    code = http("PUT", base + "/api/streams?name=cam&src=rtsp://127.0.0.1:1/none", b"", headers=basic(user, password))[0]
+    ctx.expect("adds a camera", code == 200, f"HTTP {code}")
+    code, body, _ = http("GET", base + "/api/streams", headers=basic(user, password))
+    ctx.expect("lists it", code == 200 and '"cam"' in body, f"HTTP {code} {body[:120]}")
+    line = _rtsp(ctx.ports[8554], "DESCRIBE")
+    ctx.expect("RTSP needs the login too", " 401 " in line, line or "no answer")
+
+
+def check_grafana(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    user, password = ctx.env["GF_SECURITY_ADMIN_USER"], ctx.env["GF_SECURITY_ADMIN_PASSWORD"]
+    code, body, _ = poll(lambda: http("GET", base + "/api/health"), lambda r: r[0] == 200, 120)
+    ctx.expect("health endpoint answers, database is fine", code == 200 and '"ok"' in body, f"HTTP {code} {body[:120]}")
+    _login_checks(ctx, base + "/api/org", (200,), user, password)
+    code = http("GET", base + "/api/org", headers=basic("admin", "admin"))[0]
+    ctx.expect("the well-known default login is refused", code == 401, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/dashboards/db", {"dashboard": {"title": "phonecluster-check", "panels": []}}, headers=basic(user, password))
+    ctx.expect("saves a dashboard", code == 200 and "success" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_grist(ctx: Ctx) -> None:
+    base = ctx.base(8484)
+    code, body, _ = poll(lambda: http("GET", base + "/status"), lambda r: r[0] == 200, 120)
+    ctx.expect("server is alive", code == 200 and "alive" in body, f"HTTP {code} {body[:100]}")
+    web = WebSession(base)
+    code, body, _ = web.call("GET", "/")
+    ctx.expect("serves the app", code == 200 and "grist" in body.lower(), f"HTTP {code}")
+    code, body, _ = web.call("GET", "/api/orgs")
+    ctx.expect("answers for the homelab team", code == 200 and "homelab" in body.lower(), f"HTTP {code} {body[:200]}")
+
+
+def check_homeassistant(ctx: Ctx) -> None:
+    base = ctx.base(8123)
+    code, body, _ = poll(lambda: http("GET", base + "/api/onboarding"), lambda r: r[0] == 200, 240, 3)
+    steps = {s.get("step"): s.get("done") for s in _json(body)} if code == 200 else {}
+    ctx.expect("first visit starts the setup", steps.get("user") is False, f"HTTP {code} {body[:160]}")
+    code = http("GET", base + "/api/states")[0]
+    ctx.expect("the API needs a login", code == 401, f"HTTP {code}")
+    account = {"client_id": base + "/", "name": "Checker", "username": "checker", "password": "check-password-1", "language": "en"}
+    code, body, _ = http("POST", base + "/api/onboarding/users", account, timeout=60)
+    ctx.expect("creates the owner account", code == 200 and "auth_code" in body, f"HTTP {code} {body[:160]}")
+    code = http("POST", base + "/api/onboarding/users", account)[0]
+    ctx.expect("a second visitor cannot", code == 403, f"HTTP {code}")
+    code, answer, _ = WebSession(base).call("POST", "/auth/token", form={
+        "grant_type": "authorization_code", "code": _json(body).get("auth_code") or "", "client_id": base + "/"})
+    token = _json(answer).get("access_token") or ""
+    code, body, _ = http("GET", base + "/api/config", headers=_bearer(token))
+    ctx.expect("the owner reads the configuration", code == 200 and '"version"' in body, f"HTTP {code} {body[:120]}")
+
+
+def check_homepage(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    code = poll(lambda: http("GET", base + "/api/healthcheck")[0], lambda c: c == 200, 90)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves the portal", code == 200 and "homepage" in body.lower(), f"HTTP {code}")
+    code, _, _ = http("GET", base + "/api/services")
+    ctx.expect("reads its list of services", code == 200, f"HTTP {code}")
+    res = ctx.exec(["ls", "/app/config"])  # each file is copied when it is first needed
+    ctx.expect("wrote its starter config into the mounted folder", "services.yaml" in res.stdout and "settings.yaml" in res.stdout,
+               (res.stdout + res.stderr)[-200:])
+
+
+def check_karakeep(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    code = poll(lambda: http("GET", base + "/api/health")[0], lambda c: c == 200, 180, 3)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/api/v1/bookmarks")[0]
+    ctx.expect("bookmarks need a login", code == 401, f"HTTP {code}")
+    account = {"name": "Checker", "email": "checker@example.com", "password": "check-password-1"}
+    # From the phone's own address, like a browser on the LAN, not the NEXTAUTH_URL default
+    code, body, _ = http("POST", base + "/api/auth/sign-up/email", account, headers={"Origin": base}, timeout=30)
+    ctx.expect("the first visitor creates an account", code == 200 and "checker@example.com" in body, f"HTTP {code} {body[:200]}")
+
+    def key(password: str) -> tuple[int, str]:
+        code, body, _ = http("POST", base + "/api/trpc/apiKeys.exchange", {"json": {"keyName": "check", "email": account["email"], "password": password}})
+        return code, str((((_json(body).get("result") or {}).get("data") or {}).get("json") or {}).get("key") or "")
+
+    code, _ = key("wrong-password")
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code, token = key(account["password"])
+    code, body, _ = http("POST", base + "/api/v1/bookmarks", {"type": "text", "text": "phonecluster-check"}, headers=_bearer(token))
+    ctx.expect("saves a note", code == 201 and "phonecluster-check" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_linkding(ctx: Ctx) -> None:
+    base = ctx.base(9090)
+    code = poll(lambda: http("GET", base + "/health")[0], lambda c: c == 200, 120)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    user, password = ctx.env["LD_SUPERUSER_NAME"], ctx.env["LD_SUPERUSER_PASSWORD"]
+    code = django_login(base, "/login/", user, "wrong-password")[1]
+    ctx.expect("wrong password is refused", code in (200, 401), f"HTTP {code}")
+    web, code = django_login(base, "/login/", user, password)
+    ctx.expect("generated login is accepted", code == 302, f"HTTP {code}")
+    code, body, _ = web.call("GET", "/bookmarks")
+    ctx.expect("opens the bookmarks", code == 200 and "bookmark" in body.lower() and "id_password" not in body, f"HTTP {code}")
+    code = http("GET", base + "/api/bookmarks/")[0]
+    ctx.expect("the API needs a key", code in (401, 403), f"HTTP {code}")
+
+
+STORY_MODEL_URL = "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf"  # 1.2 MB
+
+
+def seed_llama_model(data_dir: Path) -> None:
+    """The profile expects your own model at models/model.gguf: use a tiny one."""
+    target = data_dir / "models" / "model.gguf"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with urllib.request.urlopen(STORY_MODEL_URL, timeout=60) as resp:
+        target.write_bytes(resp.read())
+
+
+def check_llama_server(ctx: Ctx) -> None:
+    base = ctx.base(8081)
+    code = poll(lambda: http("GET", base + "/health")[0], lambda c: c == 200, 120)
+    ctx.expect("the model is loaded", code == 200, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/v1/completions", {"prompt": "Once upon a time", "max_tokens": 12}, timeout=90)
+    text = str(((_json(body).get("choices") or [{}])[0]).get("text") or "")
+    ctx.expect("writes text through the OpenAI-style API", code == 200 and len(text) > 5, f"HTTP {code} {text[:80]!r}")
+
+
+def check_luanti(ctx: Ctx) -> None:
+    """The connect handshake every Luanti/Minetest client starts with; the server answers with our peer id."""
+    def ping() -> bytes:
+        with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(3)
+            sock.sendto(bytes.fromhex("4f457403" "0000" "00" "03" "ffdc" "01"), ("127.0.0.1", ctx.ports[30000]))
+            return sock.recv(1024)
+        return b""
+
+    answer = poll(ping, bool, 120)
+    ctx.expect("answers a player's connect packet", answer.startswith(bytes.fromhex("4f457403")), answer[:16].hex() or "no answer")
+    res = ctx.exec(["sh", "-c", "find /config/.minetest -name map.sqlite -o -name world.mt | head -n 1"])
+    ctx.expect("keeps its world in the mounted folder", bool(res.stdout.strip()), (res.stdout + res.stderr)[-160:])
+
+
+def check_mealie(ctx: Ctx) -> None:
+    base = ctx.base(9000)
+    code, body, _ = poll(lambda: http("GET", base + "/api/app/about"), lambda r: r[0] == 200, 120)
+    ctx.expect("API answers; sign-up is off", code == 200 and _json(body).get("allowSignup") is False, f"HTTP {code} {body[:200]}")
+    code = http("GET", base + "/api/recipes")[0]
+    ctx.expect("recipes need a login", code == 401, f"HTTP {code}")
+
+    def token(password: str) -> tuple[int, str]:
+        code, body, _ = WebSession(base).call("POST", "/api/auth/token", form={"username": "changeme@example.com", "password": password})
+        return code, str(_json(body).get("access_token") or "")
+
+    code, _ = token("wrong-password")
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code, key = token("MyPassword")
+    ctx.expect("the first-setup login works (Mealie's own default: change it on first launch)", code == 200 and bool(key), f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/recipes", {"name": "Phonecluster soup"}, headers=_bearer(key))
+    ctx.expect("saves a recipe", code == 201 and "phonecluster-soup" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_mediamtx(ctx: Ctx) -> None:
+    user, password = ctx.env["MTX_AUTHINTERNALUSERS_0_USER"], ctx.env["MTX_AUTHINTERNALUSERS_0_PASS"]
+    line = poll(lambda: _rtsp(ctx.ports[8554], "DESCRIBE"), bool, 60)
+    ctx.expect("RTSP viewers need a login", " 401 " in line, line or "no answer")
+    line = _rtsp(ctx.ports[8554], "DESCRIBE", user, "wrong-password")
+    ctx.expect("wrong password is refused", " 401 " in line, line or "no answer")
+    line = _rtsp(ctx.ports[8554], "DESCRIBE", user, password)
+    ctx.expect("generated login gets through (no such stream yet)", " 404 " in line, line or "no answer")
+    code = http("GET", ctx.base(8888) + "/none/index.m3u8")[0]
+    ctx.expect("HLS needs the login too", code == 401, f"HTTP {code}")
+    code = http("POST", ctx.base(8889) + "/none/whep", b"v=0\r\n", headers={"Content-Type": "application/sdp"})[0]
+    ctx.expect("WebRTC needs the login too", code == 401, f"HTTP {code}")
+
+
+def prepare_miniflux(postgres: Ctx) -> dict[str, str]:
+    assert postgres.engine is not None
+    return {"DATABASE_URL": f"postgres://phonecluster:{postgres.env['POSTGRES_PASSWORD']}@{postgres.engine.host_alias()}:"
+                            f"{postgres.ports[5432]}/labdb?sslmode=disable"}
+
+
+def check_miniflux(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/healthcheck")[0], lambda c: c == 200, 90)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    user, password = ctx.env["ADMIN_USERNAME"], ctx.env["ADMIN_PASSWORD"]
+    _login_checks(ctx, base + "/v1/me", (200,), user, password)
+    code, body, _ = http("POST", base + "/v1/categories", {"title": "phonecluster-check"}, headers=basic(user, password))
+    ctx.expect("saves a category in PostgreSQL", code == 201 and "phonecluster-check" in body, f"HTTP {code} {body[:120]}")
+
+
+def check_myspeed(ctx: Ctx) -> None:
+    base = ctx.base(5216)
+    code, body, _ = poll(lambda: http("GET", base + "/"), lambda r: r[0] == 200, 90)
+    ctx.expect("web UI answers", code == 200 and "myspeed" in body.lower(), f"HTTP {code}")
+    code, body, _ = http("GET", base + "/api/config")
+    ctx.expect("its settings are readable", code == 200 and isinstance(_json(body), dict) and bool(_json(body)), f"HTTP {code} {body[:160]}")
+    res = ctx.exec(["ls", "/myspeed/data"])
+    ctx.expect("keeps its database in the mounted folder", ".db" in res.stdout, (res.stdout + res.stderr)[-160:])
+
+
+def check_iperf(ctx: Ctx) -> None:
+    assert ctx.engine is not None
+    image = load_profile(ctx.app)["adapters"]["tier3_docker"]["image"]
+    for label, extra in (("TCP", []), ("UDP", ["-u", "-b", "20M"])):
+        res = ctx.engine.cli("run", "--rm", ctx.engine.qualified(image), "-c", ctx.engine.host_alias(), "-p", str(ctx.ports[5201]),
+                             "-t", "1", "-J", *extra, timeout=60)
+        end = _json(res.stdout).get("end") or {}
+        total = end.get("sum_received") or end.get("sum") or {}
+        ctx.expect(f"another container measures {label} speed", res.returncode == 0 and total.get("bits_per_second", 0) > 1e6,
+                   f"{total.get('bits_per_second', 0) / 1e6:.0f} Mbit/s {(res.stderr or _json(res.stdout).get('error', ''))[-160:]}")
+
+
+def check_nocodb(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/api/v1/health")[0], lambda c: c == 200, 120)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    account = {"email": "checker@example.com", "password": "Check-password-1"}
+    code, body, _ = http("POST", base + "/api/v1/auth/user/signup", account)
+    token = _json(body).get("token") or ""
+    ctx.expect("the first visitor creates the admin", code == 200 and bool(token), f"HTTP {code} {body[:120]}")
+    code = http("POST", base + "/api/v1/auth/user/signin", {**account, "password": "wrong"})[0]
+    ctx.expect("wrong password is refused", code in (400, 401), f"HTTP {code}")
+    code = http("GET", base + "/api/v1/db/meta/projects/")[0]
+    ctx.expect("the bases need a login", code in (401, 403), f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/v1/db/meta/projects/", {"title": "phonecluster-check"}, headers={"xc-auth": token}, timeout=60)
+    ctx.expect("creates a base", code == 200 and "phonecluster-check" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_nodered(ctx: Ctx) -> None:
+    base = ctx.base(1880)
+    code = poll(lambda: http("GET", base + "/auth/login")[0], lambda c: c == 200, 90)
+    ctx.expect("editor answers", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/flows")[0]
+    ctx.expect("the flows need a login", code == 401, f"HTTP {code}")
+
+    def token(password: str) -> str:
+        return str(_json(WebSession(base).call("POST", "/auth/token", form={
+            "client_id": "node-red-admin", "grant_type": "password", "scope": "*",
+            "username": ctx.env["NODE_RED_USERNAME"], "password": password})[1]).get("access_token") or "")
+
+    ctx.expect("wrong password is refused", not token("wrong-password"))
+    key = token(ctx.env["NODE_RED_PASSWORD"])
+    ctx.expect("generated login is accepted", bool(key))
+    flow = [{"id": "tab1", "type": "tab", "label": "check"},
+            {"id": "in1", "type": "http in", "z": "tab1", "url": "/check", "method": "get", "wires": [["out1"]]},
+            {"id": "out1", "type": "http response", "z": "tab1", "statusCode": "200", "wires": []}]
+    code = http("POST", base + "/flows", flow, headers=_bearer(key))[0]
+    ctx.expect("deploys a flow", code in (200, 204), f"HTTP {code}")
+    code = poll(lambda: http("GET", base + "/check")[0], lambda c: c == 200, 20, 1)
+    ctx.expect("and the flow runs", code == 200, f"HTTP {code}")
+
+
+def check_obsidian_livesync(ctx: Ctx) -> None:
+    base = ctx.base(5984)
+    user, password = ctx.env["COUCHDB_USER"], ctx.env["COUCHDB_PASSWORD"]
+    auth = basic(user, password)
+    code = poll(lambda: http("GET", base + "/_up", headers=auth)[0], lambda c: c == 200, 90)
+    ctx.expect("database is up", code == 200, f"HTTP {code}")
+    _login_checks(ctx, base + "/_all_dbs", (200,), user, password)
+    body = poll(lambda: http("GET", base + "/_all_dbs", headers=auth)[1], lambda b: "_users" in b and "_replicator" in b, 40)
+    ctx.expect("system databases were created", "_users" in body and "_replicator" in body, body[:160])
+    code = http("PUT", base + "/vault", headers=auth)[0]
+    saved = http("PUT", base + "/vault/note", {"text": "hello"}, headers=auth)[0]
+    ctx.expect("saves a note in a new vault", code == 201 and saved == 201, f"HTTP {code}, {saved}")
+    code, _, headers = http("GET", base + "/vault/note", headers={**auth, "Origin": "app://obsidian.md"})
+    allowed = next((v for k, v in headers if k.lower() == "access-control-allow-origin"), "")
+    ctx.expect("the Obsidian app may connect (CORS)", allowed == "app://obsidian.md", f"HTTP {code} allow-origin={allowed!r}")
+
+
+def check_open_webui(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/health")[0], lambda c: c == 200, 300, 3)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    email, password = ctx.env["WEBUI_ADMIN_EMAIL"], ctx.env["WEBUI_ADMIN_PASSWORD"]
+    code = http("POST", base + "/api/v1/auths/signin", {"email": email, "password": "wrong-password"}, timeout=60)[0]
+    ctx.expect("wrong password is refused", code in (400, 401, 403), f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/v1/auths/signin", {"email": email, "password": password}, timeout=60)
+    ctx.expect("generated login is the admin", code == 200 and _json(body).get("role") == "admin", f"HTTP {code} {body[:120]}")
+    token = str(_json(body).get("token") or "")
+    code = http("GET", base + "/api/v1/chats/")[0]
+    ctx.expect("chats need a login", code in (401, 403), f"HTTP {code}")
+    code = http("GET", base + "/api/v1/chats/", headers=_bearer(token))[0]
+    ctx.expect("the admin opens the chats", code == 200, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/v1/auths/signup", {"name": "visitor", "email": "visitor@example.com", "password": "visitor-password-1"}, timeout=60)
+    ctx.expect("a visitor cannot sign themselves up", code in (400, 401, 403) or _json(body).get("role") == "pending", f"HTTP {code} {body[:120]}")
+
+
+def check_owncast(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code, body, _ = poll(lambda: http("GET", base + "/api/status"), lambda r: r[0] == 200, 90)
+    ctx.expect("stream page is up and offline", code == 200 and _json(body).get("online") is False, f"HTTP {code} {body[:120]}")
+    _login_checks(ctx, base + "/api/admin/serverconfig", (200,), "admin", ctx.env["OWNCAST_ADMIN_PASSWORD"])
+    code = http("GET", base + "/api/admin/serverconfig", headers=basic("admin", "abc123"))[0]
+    ctx.expect("the well-known default password is refused", code == 401, f"HTTP {code}")
+
+    def stream(key: str) -> bool:
+        """Send a short test picture; True when the page goes live."""
+        assert ctx.engine is not None
+        ctx.engine.cli("exec", "-d", ctx.container, "ffmpeg", "-re", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
+                       "-f", "lavfi", "-i", "sine", "-t", "20", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-f", "flv", f"rtmp://127.0.0.1:1935/live/{key}")
+        return bool(poll(lambda: _json(http("GET", base + "/api/status")[1]).get("online"), bool, 10, 1))
+
+    ctx.expect("the well-known default stream key is refused", not stream("abc123"))
+    ctx.expect("the generated stream key goes live", stream(ctx.env["OWNCAST_STREAM_KEY"]))
+
+
+def check_owntracks(ctx: Ctx) -> None:
+    base = ctx.base(8083)
+    ctx.expect("map page answers", wait_http(base + "/", 60) == 200)
+    now = int(time.time())
+    code, body, _ = http("POST", base + "/pub?u=checker&d=phone", {"_type": "location", "tid": "ch", "lat": 48.15, "lon": 17.11, "tst": now})
+    ctx.expect("a phone can report its position", code == 200, f"HTTP {code} {body[:120]}")
+    code, body, _ = http("GET", base + "/api/0/last?user=checker&device=phone")
+    ctx.expect("the position is stored", code == 200 and str(now) in body, f"HTTP {code} {body[:160]}")
+
+
+def prepare_valkey_client(valkey: Ctx) -> dict[str, str]:
+    assert valkey.engine is not None
+    return {"VALKEY_HOST": valkey.engine.host_alias(), "VALKEY_PORT": str(next(iter(valkey.ports.values())))}
+
+
+def check_paperless(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    code = poll(lambda: http("GET", base + "/accounts/login/")[0], lambda c: c == 200, 300, 3)
+    ctx.expect("login page answers", code == 200, f"HTTP {code}")
+    user, password = ctx.env["PAPERLESS_ADMIN_USER"], ctx.env["PAPERLESS_ADMIN_PASSWORD"]
+    code = http("POST", base + "/api/token/", {"username": user, "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code in (400, 401), f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/token/", {"username": user, "password": password}, timeout=30)
+    hdr = {"Authorization": "Token " + str(_json(body).get("token") or "")}
+    ctx.expect("generated admin signs in", code == 200 and len(hdr["Authorization"]) > 20, f"HTTP {code}")
+    code = http("GET", base + "/api/documents/")[0]
+    ctx.expect("documents need a login", code in (401, 403), f"HTTP {code}")
+    form = (b'--pc\r\nContent-Disposition: form-data; name="document"; filename="check.txt"\r\nContent-Type: text/plain\r\n\r\n'
+            b"phonecluster check document\r\n--pc--\r\n")
+    code, body, _ = http("POST", base + "/api/documents/post_document/", form,
+                         headers={**hdr, "Content-Type": "multipart/form-data; boundary=pc"}, timeout=60)
+    ctx.expect("takes a document", code == 200, f"HTTP {code} {body[:160]}")
+    code, body, _ = poll(lambda: http("GET", base + "/api/documents/?query=phonecluster", headers=hdr, timeout=30),
+                         lambda r: bool(_json(r[1]).get("count")), 180, 4)
+    ctx.expect("files it and finds it by its text (worker and Valkey)", bool(_json(body).get("count")), f"HTTP {code} {body[:160]}")
+
+
+def check_pocket_id(ctx: Ctx) -> None:
+    base = ctx.base(1411)
+    code = poll(lambda: http("GET", base + "/healthz")[0], lambda c: c in (200, 204), 60)
+    ctx.expect("health endpoint answers", code in (200, 204), f"HTTP {code}")
+    code, body, _ = http("GET", base + "/.well-known/openid-configuration")
+    ctx.expect("announces its login service", code == 200 and _json(body).get("issuer") == ctx.env["APP_URL"], f"HTTP {code} {body[:160]}")
+    code, body, _ = http("GET", base + "/.well-known/jwks.json")
+    ctx.expect("has a signing key", code == 200 and bool(_json(body).get("keys")), f"HTTP {code}")
+    code = http("GET", base + "/api/users")[0]
+    ctx.expect("the user list needs a login", code in (401, 403), f"HTTP {code}")
+    account = {"username": "checker", "firstName": "Check", "lastName": "Er", "email": "checker@example.com"}
+    code, body, _ = http("POST", base + "/api/signup/setup", account)
+    ctx.expect("first visit creates the admin", code in (200, 201), f"HTTP {code} {body[:160]}")
+    code = http("POST", base + "/api/signup/setup", {**account, "username": "visitor", "email": "visitor@example.com"})[0]
+    ctx.expect("a second visitor cannot", code >= 400, f"HTTP {code}")
+
+
+def check_pocketbase(ctx: Ctx) -> None:
+    base = ctx.base(8090)
+    code = poll(lambda: http("GET", base + "/api/health")[0], lambda c: c == 200, 60)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    login = base + "/api/collections/_superusers/auth-with-password"
+    code = http("POST", login, {"identity": ctx.env["PB_ADMIN_EMAIL"], "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code == 400, f"HTTP {code}")
+    code, body, _ = http("POST", login, {"identity": ctx.env["PB_ADMIN_EMAIL"], "password": ctx.env["PB_ADMIN_PASSWORD"]})
+    token = str(_json(body).get("token") or "")
+    ctx.expect("generated superuser signs in", code == 200 and bool(token), f"HTTP {code} {body[:120]}")
+    code = http("GET", base + "/api/collections")[0]
+    ctx.expect("the admin API needs the login", code in (401, 403), f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/collections", {"name": "checks", "type": "base", "fields": [{"name": "title", "type": "text"}]},
+                         headers={"Authorization": token})
+    ctx.expect("creates a collection", code == 200, f"HTTP {code} {body[:160]}")
+    code, body, _ = http("POST", base + "/api/collections/checks/records", {"title": "hello"}, headers={"Authorization": token})
+    ctx.expect("saves a record", code == 200 and "hello" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_postgres(ctx: Ctx) -> None:
+    def sql(password: str, query: str) -> subprocess.CompletedProcess[str]:
+        # by the container's own address: PostgreSQL's image trusts 127.0.0.1 without a password
+        return ctx.exec(["sh", "-c", 'PGPASSWORD="$1" psql -h "$(hostname -i | cut -d" " -f1)" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$2"',
+                         "sh", password, query], timeout=60)
+
+    password = ctx.env["POSTGRES_PASSWORD"]
+    res = poll(lambda: sql(password, "SELECT 40 + 2"), lambda r: r.returncode == 0, 90)
+    ctx.expect("generated login works", res.stdout.strip() == "42", (res.stdout + res.stderr)[-200:])
+    res = sql("wrong-password", "SELECT 1")
+    ctx.expect("wrong password is refused", res.returncode != 0 and "authentication failed" in res.stderr, res.stderr[-200:])
+    res = sql(password, "CREATE TABLE checks (t text); INSERT INTO checks VALUES ('hello'); SELECT t FROM checks")
+    ctx.expect("stores and reads a row", "hello" in res.stdout, (res.stdout + res.stderr)[-200:])
+
+
+def check_printfarm_ai(ctx: Ctx) -> None:
+    base = ctx.base(8180)
+    ctx.expect("dashboard answers", wait_http(base + "/", 60) == 200)
+    _write_api_checks(ctx, base + "/api/materials/usage", {"material": "PLA", "grams": 12.5}, ctx.env["APP_API_TOKEN"])
+    code, body, _ = http("GET", base + "/api/status")
+    ctx.expect("counts the used filament", code == 200 and "12.5" in body, f"HTTP {code} {body[:200]}")
+
+
+def check_prometheus(ctx: Ctx) -> None:
+    base = ctx.base(9090)
+    code = poll(lambda: http("GET", base + "/-/ready")[0], lambda c: c == 200, 60)
+    ctx.expect("server is ready", code == 200, f"HTTP {code}")
+    code, body, _ = poll(lambda: http("GET", base + "/api/v1/query?query=up"), lambda r: '"1"]' in r[1], 60)
+    ctx.expect("collects and answers with its own metrics", '"1"]' in body, f"HTTP {code} {body[:200]}")
+
+
+def check_radicale(ctx: Ctx) -> None:
+    base = ctx.base(5232)
+    user, password = ctx.env["RADICALE_USER"], ctx.env["RADICALE_PASSWORD"]
+    auth = basic(user, password)
+    ctx.expect("server answers", wait_http(base + "/.web/", 60) in (200, 302))
+    _login_checks(ctx, base + f"/{user}/", (207,), user, password, method="PROPFIND")
+    calendar = (b'<?xml version="1.0"?><C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop>'
+                b"<D:displayname>check</D:displayname></D:prop></D:set></C:mkcalendar>")
+    code = http("MKCALENDAR", f"{base}/{user}/check/", calendar, headers=auth)[0]
+    ctx.expect("creates a calendar", code == 201, f"HTTP {code}")
+    event = (b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//check//EN\r\nBEGIN:VEVENT\r\nUID:check-1\r\nDTSTAMP:20260101T000000Z\r\n"
+             b"DTSTART:20260102T100000Z\r\nSUMMARY:phonecluster-check\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    code = http("PUT", f"{base}/{user}/check/check-1.ics", event, headers={**auth, "Content-Type": "text/calendar"})[0]
+    got = http("GET", f"{base}/{user}/check/check-1.ics", headers=auth)[1]
+    ctx.expect("saves an event and reads it back", code == 201 and "phonecluster-check" in got, f"HTTP {code}")
+
+
+def check_ros2(ctx: Ctx) -> None:
+    """Foxglove connects with a WebSocket upgrade."""
+    def upgrade() -> str:
+        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", ctx.ports[8768]), timeout=10) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                         b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: foxglove.sdk.v1, foxglove.websocket.v1\r\n\r\n")
+            return sock.recv(1024).decode("latin-1")
+        return ""
+
+    answer = poll(upgrade, lambda a: " 101 " in a, 60)
+    ctx.expect("Foxglove can connect", " 101 " in answer.split("\r\n", 1)[0] and "foxglove." in answer, answer[:200] or "no answer")
+
+
+def check_searxng(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/healthz")[0], lambda c: c == 200, 120)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    code, body, _ = http("GET", base + "/")
+    ctx.expect("serves the search page", code == 200 and "searxng" in body.lower(), f"HTTP {code}")
+    code, body, _ = http("GET", base + "/search?q=phonecluster&format=json", timeout=60)
+    ctx.expect("answers as JSON (what Open WebUI's web search asks for)", code == 200 and "results" in _json(body), f"HTTP {code} {body[:120]}")
+
+
+def check_silverbullet(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    code, body, _ = poll(lambda: http("GET", base + "/"), lambda r: r[0] == 200, 60)
+    ctx.expect("first visit opens SilverBullet", code == 200 and "silverbullet" in body.lower(), f"HTTP {code}")
+    res = ctx.exec(["sh", "-c", "touch /data/.w && rm /data/.w && echo ok"])
+    ctx.expect("the notes folder is writable", res.stdout.strip() == "ok", (res.stdout + res.stderr)[-160:])
+
+
+def check_spoolman(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    code, body, _ = poll(lambda: http("GET", base + "/api/v1/health"), lambda r: r[0] == 200, 90)
+    ctx.expect("health endpoint answers", code == 200 and "healthy" in body, f"HTTP {code} {body[:120]}")
+    code, body, _ = http("POST", base + "/api/v1/vendor", {"name": "phonecluster-check"})
+    ctx.expect("saves a vendor", code in (200, 201), f"HTTP {code} {body[:160]}")
+    res = ctx.exec(["sh", "-c", "ls /home/app/.local/share/spoolman"])
+    ctx.expect("keeps its database in the mounted folder", "spoolman.db" in res.stdout, (res.stdout + res.stderr)[-160:])
+
+
+def check_stirling(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    code = poll(lambda: http("GET", base + "/api/v1/info/status")[0], lambda c: c in (200, 401), 300, 3)
+    ctx.expect("server answers", code in (200, 401), f"HTTP {code}")
+    user, password = ctx.env["SECURITY_INITIALLOGIN_USERNAME"], ctx.env["SECURITY_INITIALLOGIN_PASSWORD"]
+
+    def login(name: str, secret: str) -> tuple[int, str]:
+        code, body, _ = http("POST", base + "/api/v1/auth/login", {"username": name, "password": secret}, timeout=60)
+        return code, body
+
+    code, _ = login(user, "wrong-password")
+    ctx.expect("wrong password is refused", code in (400, 401, 403), f"HTTP {code}")
+    code, _ = login("admin", "stirling")
+    ctx.expect("the well-known default login is refused", code in (400, 401, 403), f"HTTP {code}")
+    code, body = login(user, password)
+    ctx.expect("generated login is accepted", code == 200, f"HTTP {code} {body[:160]}")
+    code = http("GET", base + "/api/v1/user/admin/getUsers", follow=False)[0]
+    ctx.expect("the API needs a login", code in (302, 401, 403), f"HTTP {code}")
+
+
+def check_terraria(ctx: Ctx) -> None:
+    """The server answers a player's first packet (type 1, the client version)."""
+    def hello() -> bytes:
+        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", ctx.ports[7777]), timeout=10) as sock:
+            text = b"Terraria279"
+            body = b"\x01" + bytes([len(text)]) + text
+            sock.sendall((len(body) + 2).to_bytes(2, "little") + body)
+            return sock.recv(256)
+        return b""
+
+    answer = poll(hello, lambda a: len(a) >= 3, 120, 4)
+    ctx.expect("answers a player's first packet", len(answer) >= 3 and answer[2] in (2, 3, 37), answer[:24].hex() or "no answer")
+    res = ctx.exec(["sh", "-c", 'ls "/root/.local/share/Terraria/Worlds"'])
+    ctx.expect("keeps its world in the mounted folder", ".wld" in res.stdout, (res.stdout + res.stderr)[-160:])
+
+
+def check_tinyauth(ctx: Ctx) -> None:
+    base = ctx.base(3012)
+    code = poll(lambda: http("GET", base + "/api/healthz")[0], lambda c: c == 200, 60)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    code = http("GET", base + "/api/auth/traefik", headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "app.phone.home.arpa",
+                                                            "X-Forwarded-Uri": "/"}, follow=False)[0]
+    ctx.expect("a protected app is closed without a login", code in (302, 307, 401), f"HTTP {code}")
+    user, password = ctx.env["LOGIN_USERNAME"], ctx.env["LOGIN_PASSWORD"]
+    code = http("POST", base + "/api/user/login", {"username": user, "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code, body, headers = http("POST", base + "/api/user/login", {"username": user, "password": password})
+    cookie = next((v for k, v in headers if k.lower() == "set-cookie"), "")
+    ctx.expect("generated login is accepted", code == 200 and "secure" in cookie.lower(), f"HTTP {code} {body[:120]}")
+
+
+def check_tuya_bridge(ctx: Ctx) -> None:
+    base = ctx.base(8196)
+    ctx.expect("page answers", wait_http(base + "/", 60) == 200)
+    device = {"id": "checkdevice01", "ip": "192.168.1.50", "local_key": "0123456789abcdef", "name": "Check plug"}
+    _write_api_checks(ctx, base + "/devices", device, ctx.env["TUYA_BRIDGE_TOKEN"])
+    code, body, _ = http("GET", base + "/devices")
+    ctx.expect("lists the device without its key", code == 200 and "checkdevice01" in body and "0123456789abcdef" not in body, f"HTTP {code}")
+    res = ctx.exec(["python3", "-c", "import tinytuya; print('ok')"])
+    ctx.expect("the Tuya library is installed", res.stdout.strip() == "ok", (res.stdout + res.stderr)[-200:])
+
+
+def dns_query(port: int, name: str, *, dnssec: bool = False, timeout: float = 10.0) -> tuple[int, bool, int]:
+    """One UDP A query; returns (response code, authenticated flag, number of answers), code -1 without an answer."""
+    question = b"".join(bytes([len(p)]) + p.encode() for p in name.strip(".").split(".")) + b"\0" + b"\0\x01\0\x01"
+    extra = b"\0\0\x29\x04\xd0\0\0\x80\0\0\0" if dnssec else b""
+    packet = b"\x12\x34" + b"\x01\x20" + b"\0\x01\0\0\0\0" + (b"\0\x01" if dnssec else b"\0\0") + question + extra
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        sock.sendto(packet, ("127.0.0.1", port))
+        reply = sock.recv(4096)
+        if len(reply) >= 12 and reply[:2] == b"\x12\x34":
+            return reply[3] & 0x0F, bool(reply[3] & 0x20), int.from_bytes(reply[6:8], "big")
+    return -1, False, 0
+
+
+def check_unbound(ctx: Ctx) -> None:
+    port = ctx.ports[5335]
+    rcode, signed, answers = poll(lambda: dns_query(port, "iana.org", dnssec=True), lambda r: r[0] == 0 and r[2] > 0, 60)
+    ctx.expect("looks up a name", rcode == 0 and answers > 0, f"rcode={rcode} answers={answers}")
+    ctx.expect("checks its DNSSEC signature", signed, f"authenticated={signed}")
+    rcode, _, _ = poll(lambda: dns_query(port, "fail01.dnssec.works", timeout=20), lambda r: r[0] >= 0, 60)
+    ctx.expect("refuses a name with a broken signature", rcode == 2, f"rcode={rcode}")
+
+
+def check_sds011(ctx: Ctx) -> None:
+    """No sensor here: the bridge must say so and keep running."""
+    base = ctx.base(8194)
+    ctx.expect("page answers", wait_http(base + "/", 60) == 200)
+    code, body, _ = http("GET", base + "/api/status")
+    ctx.expect("status names its zone", code == 200 and '"sds011"' in body, f"HTTP {code} {body[:200]}")
+
+
+def check_velocity(ctx: Ctx) -> None:
+    status = poll(lambda: minecraft_status(ctx.ports[25577]), bool, 180, 4)
+    version = str((status or {}).get("version", {}).get("name", ""))
+    ctx.expect("answers a Minecraft status ping as Velocity", "velocity" in version.lower(), version or "no answer")
+    res = ctx.exec(["ls", "/server"])
+    ctx.expect("keeps its settings in the mounted folder", "velocity.toml" in res.stdout, (res.stdout + res.stderr)[-160:])
+
+
+def check_vibration(ctx: Ctx) -> None:
+    base = ctx.base(8184)
+    ctx.expect("dashboard answers", wait_http(base + "/", 60) == 200)
+    wave = [math.sin(2 * math.pi * 50 * i / 1024) for i in range(1024)]
+    _write_api_checks(ctx, base + "/api/ingest", {"x": wave, "sample_rate_hz": 1024}, ctx.env["APP_API_TOKEN"])
+    code, body, _ = http("GET", base + "/api/latest")
+    peak = re.search(r'"(?:peak_hz|dominant_hz|peak_freq_hz|dominant_freq_hz|freq_hz|hz)": ?([0-9.]+)', body)
+    ctx.expect("finds the 50 Hz vibration", bool(peak) and abs(float(peak.group(1)) - 50) < 2, f"HTTP {code} {body[:240]}")  # type: ignore[union-attr]
+
+
+def check_victoria_metrics(ctx: Ctx) -> None:
+    base = ctx.base(8428)
+    user, password = ctx.env["VM_HTTP_AUTH_USERNAME"], ctx.env["VM_HTTP_AUTH_PASSWORD"]
+    auth = basic(user, password)
+    code = poll(lambda: http("GET", base + "/health", headers=auth)[0], lambda c: c == 200, 60)
+    ctx.expect("health endpoint answers", code == 200, f"HTTP {code}")
+    _login_checks(ctx, base + "/api/v1/query?query=1", (200,), user, password)
+    code = http("POST", base + "/api/v1/import/prometheus", b'phonecluster_check{app="vm"} 42\n', headers=auth)[0]
+    ctx.expect("takes a metric", code == 204, f"HTTP {code}")
+    http("GET", base + "/internal/force_flush", headers=auth)
+    code, body, _ = poll(lambda: http("GET", base + "/api/v1/series?match%5B%5D=phonecluster_check", headers=auth),
+                         lambda r: "phonecluster_check" in r[1], 45)
+    ctx.expect("and finds it again", "phonecluster_check" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_vikunja(ctx: Ctx) -> None:
+    base = ctx.base(3456)
+    code, body, _ = poll(lambda: http("GET", base + "/api/v1/info"), lambda r: r[0] == 200, 60)
+    enabled = ((_json(body).get("auth") or {}).get("local") or {}).get("registration_enabled", _json(body).get("registration_enabled"))
+    ctx.expect("API answers; sign-up is off", code == 200 and enabled is False, f"HTTP {code} {body[:200]}")
+    account = {"username": "checker", "password": "check-password-1", "email": "checker@example.com"}
+    code = http("POST", base + "/api/v1/register", account)[0]
+    ctx.expect("a visitor cannot sign themselves up", code >= 400, f"HTTP {code}")
+    # The documented way to add people: Vikunja's own command inside the container
+    res = ctx.exec(["/app/vikunja/vikunja", "user", "create", "-u", account["username"], "-e", account["email"], "-p", account["password"]])
+    ctx.expect("the owner adds a user from the command line", res.returncode == 0, (res.stdout + res.stderr)[-200:])
+    code = http("POST", base + "/api/v1/login", {**account, "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code >= 400, f"HTTP {code}")
+    code, body, _ = http("POST", base + "/api/v1/login", account)
+    token = str(_json(body).get("token") or "")
+    ctx.expect("the user signs in", code == 200 and bool(token), f"HTTP {code} {body[:120]}")
+    code, body, _ = http("PUT", base + "/api/v1/projects", {"title": "phonecluster-check"}, headers=_bearer(token))
+    ctx.expect("saves a project", code == 201 and "phonecluster-check" in body, f"HTTP {code} {body[:160]}")
+
+
+def check_wakapi(ctx: Ctx) -> None:
+    base = ctx.base(3000)
+    code, body, _ = poll(lambda: http("GET", base + "/api/health"), lambda r: r[0] == 200, 60)
+    ctx.expect("health endpoint answers, database is up", code == 200 and "db=1" in body, f"HTTP {code} {body[:120]}")
+    web = WebSession(base)
+    web.call("GET", "/signup")
+    account = {"username": "checker", "email": "", "password": "check-password-1", "password_repeat": "check-password-1", "location": "UTC"}
+    code, body, _ = web.call("POST", "/signup", form=account)
+    ctx.expect("creates an account on the first visit", code in (200, 201), f"HTTP {code}")
+    code = WebSession(base).call("POST", "/login", form={"username": "checker", "password": "wrong-password"})[0]
+    ctx.expect("wrong password is refused", code == 401, f"HTTP {code}")
+    code = web.call("POST", "/login", form={"username": "checker", "password": "check-password-1"}, follow=False)[0]
+    ctx.expect("the account signs in", code == 302, f"HTTP {code}")
+    code = http("GET", base + "/api/summary?interval=today")[0]
+    ctx.expect("the statistics need a login", code == 401, f"HTTP {code}")
+
+
+def check_wallos(ctx: Ctx) -> None:
+    base = ctx.base(80)
+    code, body, where = poll(lambda: WebSession(base).call("GET", "/"), lambda r: r[0] == 200, 120)
+    ctx.expect("first visit leads to the registration", code == 200 and "registration" in where, f"HTTP {code} -> {where}")
+    web = WebSession(base)
+    web.call("GET", "/registration.php")
+    code, body, where = web.call("POST", "/registration.php", form={
+        "username": "checker", "email": "checker@example.com", "password": "check-password-1", "confirm_password": "check-password-1",
+        "main_currency": "EUR", "language": "en"})
+    ctx.expect("creates the admin account", code == 200 and "login" in where, f"HTTP {code} -> {where}")
+    _, _, where = WebSession(base).call("GET", "/registration.php")
+    ctx.expect("a second visitor cannot register", "registration" not in where, where)
+    bad, good = WebSession(base), WebSession(base)
+    _, _, where = bad.call("POST", "/login.php", form={"username": "checker", "password": "wrong"})
+    ctx.expect("wrong password is refused", "login" in where, where)
+    code, _, where = good.call("POST", "/login.php", form={"username": "checker", "password": "check-password-1"})
+    ctx.expect("the admin signs in", code == 200 and "login" not in where, f"HTTP {code} -> {where}")
+
+
+def check_woodpecker_agent(ctx: Ctx) -> None:
+    """No Woodpecker server here: the agent must read its settings and try the configured address."""
+    found = ctx.wait_for_log(("cannot connect to server, retrying",), 60)
+    ctx.expect("tries to reach the configured server", bool(found), found or ctx.logs()[-200:])
+
+
+def check_yamtrack(ctx: Ctx) -> None:
+    base = ctx.base(8000)
+    code = poll(lambda: http("GET", base + "/accounts/login/")[0], lambda c: c == 200, 180, 3)
+    ctx.expect("login page answers", code == 200, f"HTTP {code}")
+    web = WebSession(base)
+    code = web.call("POST", "/accounts/signup/", follow=False, form={
+        "csrfmiddlewaretoken": _csrf_field(web.call("GET", "/accounts/signup/")[1]), "username": "checker", "password1": "Check-password-1", "password2": "Check-password-1"})[0]
+    ctx.expect("creates an account on the first visit", code == 302, f"HTTP {code}")
+    code = django_login(base, "/accounts/login/", "checker", "wrong-password", "login")[1]
+    ctx.expect("wrong password is refused", code == 200, f"HTTP {code}")
+    web, code = django_login(base, "/accounts/login/", "checker", "Check-password-1", "login")
+    ctx.expect("the account signs in", code == 302, f"HTTP {code}")
+    code, body, where = web.call("GET", "/")
+    ctx.expect("opens the tracker", code == 200 and "login" not in where, f"HTTP {code} -> {where}")
+
+
+# Debian (Tier 2) toolchains have no service to talk to: they install, then `pc run` / `pc map` use them.
+
+
+def _debian(command: str, timeout: float = 300.0) -> subprocess.CompletedProcess[str]:
+    """Run a command the way a worker runs `pc run --chroot` jobs. Only inside the Tier 2 test container."""
+    return chroot_exec(command, chroot_path=TIER2_CHROOT, timeout_sec=timeout)
+
+
+def _tail(res: subprocess.CompletedProcess[str]) -> str:
+    return f"exit {res.returncode} {(res.stdout + res.stderr)[-300:]}"
+
+
+def example_check(script: str, *args: str) -> Callable[[Ctx], None]:
+    """Runs one of the repo's own example jobs for this toolchain."""
+    def check(ctx: Ctx) -> None:
+        res = _debian(f"python3 {REPO}/examples/simulations/{script} " + " ".join(args))
+        ctx.expect(f"runs the {script} example", res.returncode == 0 and _json(res.stdout).get("ok") is True, _tail(res))
+    return check
+
+
+def commands_check(*steps: tuple[str, str, str]) -> Callable[[Ctx], None]:
+    """(label, shell command, text its output must contain) triples, run in order in one scratch folder."""
+    def check(ctx: Ctx) -> None:
+        for label, command, needle in steps:
+            res = _debian(f"mkdir -p /tmp/pc-check && cd /tmp/pc-check && {command}")
+            ctx.expect(label, res.returncode == 0 and needle in res.stdout + res.stderr, _tail(res))
+    return check
+
+
+def _foam(kind: str, body: str) -> str:
+    return f"FoamFile {{ version 2.0; format ascii; class dictionary; object {kind}; }}\n{body}\n"
+
+
+def check_openfoam(ctx: Ctx) -> None:
+    case = {
+        "system/controlDict": _foam("controlDict", "application blockMesh; startFrom startTime; startTime 0; stopAt endTime; endTime 1; deltaT 1;"
+                                    " writeControl timeStep; writeInterval 1;"),
+        "system/fvSchemes": _foam("fvSchemes", "ddtSchemes { default steadyState; } gradSchemes { default Gauss linear; }"
+                                  " divSchemes { default none; } laplacianSchemes { default Gauss linear corrected; }"),
+        "system/fvSolution": _foam("fvSolution", "solvers { }"),
+        "system/blockMeshDict": _foam("blockMeshDict", "scale 1; vertices ((0 0 0)(1 0 0)(1 1 0)(0 1 0)(0 0 1)(1 0 1)(1 1 1)(0 1 1));"
+                                      " blocks (hex (0 1 2 3 4 5 6 7) (10 10 10) simpleGrading (1 1 1)); edges (); boundary (); mergePatchPairs ();"),
+    }
+    for name, text in case.items():
+        target = Path("/tmp/pc-foam") / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    res = _debian("cd /tmp/pc-foam && blockMesh && checkMesh")
+    ctx.expect("builds and checks a 1000-cell mesh", res.returncode == 0 and "Mesh OK" in res.stdout, _tail(res))
+    res = _debian("mpirun --allow-run-as-root --oversubscribe -n 2 echo rank-ready")
+    ctx.expect("MPI starts two ranks", res.stdout.count("rank-ready") == 2, _tail(res))
+
+
+CUBE_STL = "solid c\n" + "".join(
+    "facet normal 0 0 0\nouter loop\n" + "".join(f"vertex {x * 10} {y * 10} {z * 10}\n" for x, y, z in tri) + "endloop\nendfacet\n"
+    for tri in (((0, 0, 0), (0, 1, 0), (1, 1, 0)), ((0, 0, 0), (1, 1, 0), (1, 0, 0)), ((0, 0, 1), (1, 0, 1), (1, 1, 1)), ((0, 0, 1), (1, 1, 1), (0, 1, 1)),
+                ((0, 0, 0), (1, 0, 0), (1, 0, 1)), ((0, 0, 0), (1, 0, 1), (0, 0, 1)), ((0, 1, 0), (0, 1, 1), (1, 1, 1)), ((0, 1, 0), (1, 1, 1), (1, 1, 0)),
+                ((0, 0, 0), (0, 0, 1), (0, 1, 1)), ((0, 0, 0), (0, 1, 1), (0, 1, 0)), ((1, 0, 0), (1, 1, 0), (1, 1, 1)), ((1, 0, 0), (1, 1, 1), (1, 0, 1)))
+) + "endsolid c\n"
+
+
+def check_slicer(ctx: Ctx) -> None:
+    Path("/tmp/cube.stl").write_text(CUBE_STL, encoding="utf-8")
+    res = _debian("prusa-slicer --export-gcode --output /tmp/cube.gcode /tmp/cube.stl && grep -c '^G1' /tmp/cube.gcode")
+    moves = re.findall(r"^\d+$", res.stdout, re.MULTILINE)
+    ctx.expect("slices a cube into G-code", res.returncode == 0 and bool(moves) and int(moves[-1]) > 100, _tail(res))
+
+
+def check_spice(ctx: Ctx) -> None:
+    example_check("spice_monte_carlo.py")(ctx)
+    commands_check(("KiCad's command line works", "kicad-cli version", "9."))(ctx)
+
+
+def check_vhdl(ctx: Ctx) -> None:
+    example_check("vhdl_regression_sweep.py")(ctx)
+    commands_check(
+        ("Yosys and nextpnr build a bitstream layout",
+         "printf 'module top(input a, output b); assign b = ~a; endmodule\\n' > t.v && yosys -q -p 'read_verilog t.v; synth_ice40 -top top -json t.json'"
+         " && nextpnr-ice40 --hx1k --json t.json --asc t.asc 2>&1 && test -s t.asc && echo layout-ok", "layout-ok"),
+        ("cocotb is installed", "/srv/phonecluster/vhdl-fpga-lab/venv/bin/python3 -c 'import cocotb; print(cocotb.__name__)'", "cocotb"))(ctx)
+
+
+def check_compute_worker(ctx: Ctx) -> None:
+    busy = []
+    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+        with contextlib.suppress(OSError):
+            if b"hashlib.sha256(str(i)" in cmdline.read_bytes():
+                busy.append(cmdline.parent.name)
+    ctx.expect("the compute loop is running", bool(busy), f"processes {busy}")
+
+
 SPECS: dict[str, AppSpec] = {
     "adguard-home": AppSpec(tiers=(3, 2), check=check_adguard),
     "beszel-hub": AppSpec(tiers=(3, 2), check=check_beszel),
@@ -2705,6 +3729,107 @@ SPECS: dict[str, AppSpec] = {
     "audacity": AppSpec(check=selkies_web_check("Audacity"), settle=300),
     "jotty": AppSpec(check=check_jotty),
     "arangodb": AppSpec(check=check_arangodb),
+    "actual-budget": AppSpec(check=check_actual_budget),
+    "adminer-ui": AppSpec(check=check_adminer, needs="postgres-db", prepare=prepare_adminer),
+    "air-quality-ai-guardian": AppSpec(check=check_air_quality),
+    "audiobookshelf": AppSpec(check=check_audiobookshelf),
+    "canbus-automotive-lab": AppSpec(check=check_canbus),
+    "changedetection": AppSpec(check=check_changedetection),
+    "code-server": AppSpec(check=check_code_server, settle=300),
+    "copyparty": AppSpec(check=check_copyparty),
+    "cyberchef-offline": AppSpec(check=page_check(8080, "cyberchef")),
+    "donetick": AppSpec(check=check_donetick),
+    "dsp-signal-workbench": AppSpec(check=check_dsp),
+    "engineering-jupyter-lab": AppSpec(check=check_jupyter),
+    "excalidraw": AppSpec(check=page_check(80, "excalidraw")),
+    "go2rtc-camera-hub": AppSpec(check=check_go2rtc),
+    "grafana": AppSpec(check=check_grafana),
+    "grist": AppSpec(check=check_grist),
+    "homeassistant": AppSpec(check=check_homeassistant, settle=300),
+    "homepage-portal": AppSpec(check=check_homepage),
+    "it-tools": AppSpec(check=page_check(80, "it tools")),
+    "karakeep": AppSpec(check=check_karakeep, settle=300),
+    "linkding-bookmarks": AppSpec(check=check_linkding),
+    "llama-server": AppSpec(check=check_llama_server, seed=seed_llama_model),
+    "luanti": AppSpec(check=check_luanti, settle=300),
+    "mealie": AppSpec(check=check_mealie, settle=300),
+    "mediamtx-cam-hub": AppSpec(check=check_mediamtx),
+    "minecraft-paper": AppSpec(tiers=(3, 2), check=minecraft_check("Paper"), settle=900),
+    "miniflux": AppSpec(check=check_miniflux, needs="postgres-db", prepare=prepare_miniflux),
+    "myspeed": AppSpec(check=check_myspeed),
+    "netlab-packet-bench": AppSpec(check=check_iperf),
+    "nocodb": AppSpec(check=check_nocodb, settle=300),
+    "nodered-plc-lab": AppSpec(check=check_nodered),
+    "obsidian-livesync": AppSpec(check=check_obsidian_livesync),
+    "open-webui": AppSpec(check=check_open_webui, settle=900),
+    "owncast": AppSpec(check=check_owncast),
+    "owntracks-recorder": AppSpec(check=check_owntracks),
+    "pairdrop": AppSpec(check=page_check(3000, "pairdrop"), settle=300),
+    "paperless-ngx": AppSpec(check=check_paperless, settle=600, needs="valkey", prepare=prepare_valkey_client),
+    "pocket-id": AppSpec(check=check_pocket_id),
+    "pocketbase": AppSpec(check=check_pocketbase),
+    "postgres-db": AppSpec(check=check_postgres),
+    "printfarm-ai-watcher": AppSpec(check=check_printfarm_ai),
+    "prometheus": AppSpec(check=check_prometheus),
+    "radicale": AppSpec(check=check_radicale),
+    "ros2-foxglove-edge": AppSpec(check=check_ros2, settle=900),
+    "searxng": AppSpec(check=check_searxng),
+    "silverbullet": AppSpec(check=check_silverbullet),
+    "spoolman": AppSpec(check=check_spoolman),
+    "stirling-pdf": AppSpec(check=check_stirling, settle=600),
+    "terraria-tshock": AppSpec(check=check_terraria, settle=600),
+    "tinyauth": AppSpec(check=check_tinyauth),
+    "tuya-local-bridge": AppSpec(check=check_tuya_bridge, settle=300),
+    "unbound-dns": AppSpec(tiers=(3, 2), check=check_unbound),
+    "usb-pm-sds011-bridge": AppSpec(check=check_sds011),
+    "velocity-proxy": AppSpec(check=check_velocity, settle=300),
+    "vibration-fft-analyzer": AppSpec(check=check_vibration),
+    "victoria-metrics": AppSpec(check=check_victoria_metrics),
+    "vikunja": AppSpec(check=check_vikunja),
+    "wakapi": AppSpec(check=check_wakapi),
+    "wallos": AppSpec(check=check_wallos),
+    "webtop-desktop": AppSpec(check=selkies_web_check("Webtop"), settle=300),
+    "woodpecker-agent": AppSpec(check=check_woodpecker_agent),
+    "yamtrack": AppSpec(check=check_yamtrack, settle=300, needs="valkey", prepare=prepare_valkey_client),
+    "cfd-openfoam-mpi": AppSpec(tiers=(2,), stays_up=False, check=check_openfoam),
+    "cpp-distcc-sanitizer-farm": AppSpec(tiers=(2,), stays_up=False, check=commands_check(
+        ("CMake and Ninja build a program with the address sanitizer",
+         "printf '#include <cstdio>\\nint main(){int a[2]={40,2};std::printf(\"%%d\\\\n\",a[0]+a[1]);}\\n' > a.cpp"
+         " && printf 'cmake_minimum_required(VERSION 3.20)\\nproject(a CXX)\\nadd_compile_options(-fsanitize=address)\\nadd_link_options(-fsanitize=address)\\n"
+         "add_executable(a a.cpp)\\n' > CMakeLists.txt && cmake -G Ninja -B b . && cmake --build b && ./b/a", "42"),
+        ("distcc hands a file to the compiler", "DISTCC_HOSTS=localhost distcc g++ -c a.cpp -o a.o && test -s a.o && echo built", "built"),
+        ("clang-tidy and Valgrind work", "clang-tidy a.cpp -- && g++ -g a.cpp -o plain && valgrind --error-exitcode=9 ./plain", "0 errors"))),
+    "cpu-compute-worker": AppSpec(tiers=(2,), check=check_compute_worker),
+    "embedded-arm-ci-lab": AppSpec(tiers=(2,), stays_up=False, check=commands_check(
+        ("compiles firmware for a Cortex-M3 and runs it in QEMU",
+         "printf 'extern int _e; __attribute__((section(\".v\"))) void *v[2]={(void*)0x20001000,0};\\n"
+         "static void sh(int op,const void*p){register int r0 __asm__(\"r0\")=op;register const void*r1 __asm__(\"r1\")=p;"
+         "__asm__ volatile(\"bkpt 0xAB\"::\"r\"(r0),\"r\"(r1):\"memory\");}\\n"
+         "void _start(void){sh(4,\"firmware-ran\\\\n\");sh(0x18,(void*)0x20026);for(;;);}\\n' > f.c"
+         " && printf 'ENTRY(_start) SECTIONS{ . = 0; .text : { LONG(0x20001000) LONG(_start | 1) *(.text*) *(.rodata*) } /DISCARD/ : { *(.v) *(.ARM*) } }\\n' > f.ld"
+         " && arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -Os -nostdlib -T f.ld f.c -o f.elf"
+         " && timeout 20 qemu-system-arm -M lm3s6965evb -nographic -semihosting -kernel f.elf 2>&1", "firmware-ran"),
+        ("OpenOCD and the ARM debugger start", "openocd --version 2>&1 && gdb-multiarch --version", "GNU gdb"))),
+    "fea-calculix-solver": AppSpec(tiers=(2,), stays_up=False, check=example_check("fea_cantilever_sweep.py")),
+    "gcode-slicer-farm": AppSpec(tiers=(2,), stays_up=False, check=check_slicer),
+    "materials-lammps-mpi": AppSpec(tiers=(2,), stays_up=False, check=example_check("lammps_sweep.py")),
+    "netalertx": AppSpec(tiers=(2,), known_issue="Debian has no NetAlertX package, and the official image needs NET_ADMIN, which PhoneCluster blocks"),
+    "openscad-render-farm": AppSpec(tiers=(2,), stays_up=False, check=commands_check(
+        ("renders a part to STL", "printf 'difference(){cube(10);sphere(4);}\\n' > p.scad && openscad -o p.stl p.scad && head -c 5 p.stl", "solid"))),
+    "powergrid-pandapower": AppSpec(tiers=(2,), stays_up=False, check=commands_check(
+        ("solves a small power grid", "/srv/phonecluster/powergrid-pandapower/venv/bin/python3 -c 'import pandapower as pp, pandapower.networks as n;"
+         " g=n.example_simple(); pp.runpp(g); print(\"converged\", g.converged)'", "converged True"))),
+    "reliability-sim-lab": AppSpec(tiers=(2,), stays_up=False, check=commands_check(
+        ("Octave calculates", "octave-cli --eval 'printf(\"%d\\n\", sum(1:8))'", "36"),
+        ("runs the reliability example", f"python3 {REPO}/examples/simulations/reliability_tmr_mc.py", "{"))),
+    "spice-circuit-lab": AppSpec(tiers=(2,), stays_up=False, check=check_spice),
+    "verilog-fpga-sim": AppSpec(tiers=(2,), stays_up=False, check=commands_check(
+        ("Icarus Verilog simulates a counter",
+         "printf 'module t; reg [3:0] c=0; initial begin repeat(5) #1 c=c+1; $display(\"count=%%0d\",c); $finish; end endmodule\\n' > t.v"
+         " && iverilog -g2012 -o t t.v && vvp t", "count=5"),
+        ("Verilator and Yosys read it", "printf 'module g(input a, output b); assign b=~a; endmodule\\n' > g.v && verilator --lint-only g.v"
+         " && yosys -p 'read_verilog g.v; synth'", "End of script"))),
+    "vhdl-fpga-lab": AppSpec(tiers=(2,), stays_up=False, check=check_vhdl),
 }
 
 
@@ -2797,9 +3922,15 @@ def _deploy_tier3(app: str, engine: Engine, workdir: Path, extra_env: dict[str, 
     for port in profile.get("ports") or []:
         host_ports.setdefault(int(port["internal"]), free_port())
     payload = master_payload(profile, "tier3_docker", extra_env)
+    if payload["adapters"]["tier3_docker"].get("network_mode") == "host":
+        # Host networking would take fixed ports (and scan the LAN and Bluetooth) of the machine running the test
+        payload["adapters"] = {"tier3_docker": {**payload["adapters"]["tier3_docker"], "network_mode": "bridge"}}
     payload["ports"] = [{**p, "expose": host_ports[int(p["internal"])]} for p in profile.get("ports") or []]
     supervisor = ServiceSupervisor(_TestWorker(), state_dir=workdir / "state" / app, docker_data_root=workdir / "docker-data",
                                    load_persisted=False)
+    seed = spec_for(app).seed
+    if seed is not None:
+        seed(resolve_snap_safe_data_dir(str(profile.get("persistent_dir") or app), base_root=workdir / "docker-data", create=True))
     started.append((f"pc-app-{app}", image))
     with engine.as_docker(image):
         code, resp = supervisor.deploy_service(payload)
@@ -2810,7 +3941,8 @@ def _deploy_tier3(app: str, engine: Engine, workdir: Path, extra_env: dict[str, 
 
 def run_tier3(app: str, engine: Engine) -> Outcome:
     spec = spec_for(app)
-    workdir = Path(tempfile.mkdtemp(prefix=f"pc-ct-{app}-"))
+    # On a disk like on a phone: /tmp is often a RAM disk, and Copyparty then turns uploads off
+    workdir = Path(tempfile.mkdtemp(prefix=f"pc-ct-{app}-", dir=os.environ.get("TMPDIR") or "/var/tmp"))
     started: list[tuple[str, str]] = []
     try:
         extra_env: dict[str, str] = {}

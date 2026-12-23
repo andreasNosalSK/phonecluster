@@ -4,7 +4,7 @@
   "mode": "toolchain",
   "category": "engineering",
   "tags": ["fea", "calculix", "gmsh", "structural", "thermal", "materials"],
-  "hardware_notes": "Tier 2 Debian headless CalculiX + Gmsh structural/thermal FEA solver for `pc map` parametric sweeps.",
+  "hardware_notes": "Tier 2 Debian headless CalculiX + Gmsh structural/thermal FEA solver for `pc map` parametric sweeps. The solver (`ccx`) comes from conda-forge, because Debian 13 no longer packages it.",
   "description": "Headless Structural & Thermal Finite-Element Analysis Toolchain (CalculiX CCX + Gmsh)",
   "arch": "arm64",
   "min_ram_mb": 1024,
@@ -17,8 +17,10 @@
   "env_defaults": {},
   "adapters": {
     "tier2_debian": {
-      "apt": ["calculix-ccx", "gmsh", "python3-numpy"],
-      "workdir": "/srv/phonecluster/fea-calculix-solver"
+      "apt": ["gmsh", "python3-numpy", "curl", "ca-certificates"],
+      "workdir": "/srv/phonecluster/fea-calculix-solver",
+      "install_script": "scripts/apps/install_calculix.sh",
+      "install_cmd": "bash /srv/phonecluster/fea-calculix-solver/install_calculix.sh"
     }
   }
 }

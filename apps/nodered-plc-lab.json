@@ -35,7 +35,9 @@
       "install_script": "scripts/apps/nodered_settings.js",
       "mounts": [{ "subpath": "data", "container": "/data" }],
       "command": ["--settings", "/data/nodered_settings.js"],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true,
+      "cap_drop": ["ALL"]
     },
     "tier2_debian": {
       "apt": ["nodejs", "npm"],

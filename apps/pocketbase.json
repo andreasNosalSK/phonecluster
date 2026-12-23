@@ -38,7 +38,8 @@
       "mounts": [
         { "subpath": "data", "container": "/pb_data" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true
     },
     "tier2_debian": {
       "apt": ["ca-certificates", "unzip"],

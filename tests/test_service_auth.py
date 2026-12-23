@@ -414,7 +414,7 @@ class TestGo2rtcLauncher(_LauncherCase):
         self.assertIn('rtsp:\n  username: "phonecluster"', auth)
         self.assertIn("allow_paths: [ffmpeg]", auth)
         self.assertEqual((conf / "phonecluster-auth.yaml").stat().st_mode & 0o077, 0)
-        self.assertEqual((conf / "go2rtc.yaml").read_text(encoding="utf-8"), "streams: {}\n")
+        self.assertEqual((conf / "go2rtc.yaml").read_text(encoding="utf-8"), "streams:\n")
 
     def test_refuses_to_start_without_a_safe_password(self) -> None:
         self.fake("go2rtc", 'echo "STARTED"\n')

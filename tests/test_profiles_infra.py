@@ -186,7 +186,7 @@ class TestIndividualInfraProfileContracts(unittest.TestCase):
         env = ta["env_defaults"]
         for req_key in (
             "TINYAUTH_APPURL",
-            "TINYAUTH_AUTH_USERS",
+            "LOGIN_USERNAME",
             "TINYAUTH_SERVER_PORT",
             "TINYAUTH_AUTH_SECURECOOKIE",
             "TINYAUTH_DATABASE_PATH",
@@ -195,7 +195,10 @@ class TestIndividualInfraProfileContracts(unittest.TestCase):
         for legacy_key in ("APP_URL", "USERS", "PORT", "SECURE_COOKIE"):
             self.assertNotIn(legacy_key, env)
         self.assertEqual(env["TINYAUTH_SERVER_PORT"], "3012")
-        self.assertEqual(env["TINYAUTH_AUTH_USERS"], "phonecluster:{{secret:tinyauth}}")
+        # A secret is only filled in when it is the whole value, and Tinyauth wants a password hash:
+        # the start command builds TINYAUTH_AUTH_USERS from the generated login.
+        self.assertEqual(env["LOGIN_PASSWORD"], "{{secret:tinyauth}}")
+        self.assertIn("TINYAUTH_AUTH_USERS", " ".join(ta["adapters"]["tier3_docker"]["command"]))
 
     def test_pocket_id_v2_and_webauthn_https_note(self) -> None:
         pid = validate_profile(_load_raw("pocket-id"))

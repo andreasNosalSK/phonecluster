@@ -30,14 +30,17 @@
       "no_new_privileges": true,
       "pids_limit": 64,
       "mounts": [
-        { "subpath": "config", "container": "/etc/unbound" }
+        { "subpath": "config", "container": "/config" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true,
+      "install_script": "scripts/apps/unbound.conf",
+      "command": ["-d", "-c", "/config/unbound.conf"]
     },
     "tier2_debian": {
-      "apt": ["unbound"],
+      "apt": ["unbound", "dns-root-data"],
       "workdir": "/srv/phonecluster/unbound-dns",
-      "install_cmd": "mkdir -p /srv/phonecluster/unbound-dns/config && [ -f /srv/phonecluster/unbound-dns/config/unbound.conf ] || printf 'server:\\n    interface: 0.0.0.0\\n    port: 5335\\n    do-ip4: yes\\n    do-udp: yes\\n    do-tcp: yes\\n    do-daemonize: no\\n    access-control: 127.0.0.0/8 allow\\n    access-control: 10.0.0.0/8 allow\\n    access-control: 172.16.0.0/12 allow\\n    access-control: 192.168.0.0/16 allow\\n' > /srv/phonecluster/unbound-dns/config/unbound.conf",
+      "install_cmd": "mkdir -p /srv/phonecluster/unbound-dns/config && [ -f /srv/phonecluster/unbound-dns/config/unbound.conf ] || printf 'server:\\n    interface: 0.0.0.0\\n    port: 5335\\n    do-ip4: yes\\n    do-ip6: no\\n    do-udp: yes\\n    do-tcp: yes\\n    do-daemonize: no\\n    access-control: 127.0.0.0/8 allow\\n    access-control: 10.0.0.0/8 allow\\n    access-control: 172.16.0.0/12 allow\\n    access-control: 192.168.0.0/16 allow\\n    trust-anchor-file: /usr/share/dns/root.key\\n' > /srv/phonecluster/unbound-dns/config/unbound.conf",
       "start_cmd": "exec unbound -d -p -c /srv/phonecluster/unbound-dns/config/unbound.conf"
     }
   }

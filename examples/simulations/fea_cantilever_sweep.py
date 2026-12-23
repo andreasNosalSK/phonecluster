@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# pc-requires: apt=calculix-ccx
+# Needs `ccx` from the `fea-calculix-solver` toolchain (Debian 13 has no calculix-ccx package).
 """Parameterized Cantilever Beam FEA Sweep using CalculiX CCX (`pc map` ready).
 
 Generates a compact hex-element cantilever deck (thickness, tip load, Young's modulus),

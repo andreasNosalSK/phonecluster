@@ -17,7 +17,7 @@
   "env_defaults": {},
   "adapters": {
     "tier2_debian": {
-      "apt": ["ghdl", "yosys", "nextpnr-ice40", "python3-venv"],
+      "apt": ["ghdl", "yosys", "nextpnr-ice40", "python3-venv", "python3-dev", "g++"],
       "install_cmd": "python3 -m venv /srv/phonecluster/vhdl-fpga-lab/venv && /srv/phonecluster/vhdl-fpga-lab/venv/bin/pip install --no-cache-dir cocotb",
       "workdir": "/srv/phonecluster/vhdl-fpga-lab"
     }

@@ -38,7 +38,8 @@
       "mounts": [
         { "subpath": "config", "container": "/app/config" }
       ],
-      "env": {}
+      "env": {},
+      "run_as_worker_user": true
     }
   }
 }
