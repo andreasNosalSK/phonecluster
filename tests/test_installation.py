@@ -72,7 +72,8 @@ class SyncRolloutTests(unittest.TestCase):
             trace = root / "ssh.log"
             ssh = root / "ssh"
             ssh.write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$4" >> "$PC_TEST_SSH_LOG"\ncat >/dev/null\n',
+                '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done\n'
+                'printf "%s\\n" "$2" >> "$PC_TEST_SSH_LOG"\ncat >/dev/null\n',
                 encoding="utf-8",
             )
             ssh.chmod(0o755)

@@ -659,15 +659,18 @@ def generate_snapshot_id(from_ref: str = "", to_ref: str = "") -> str:
     return f"snap-{ts}-{safe_from}-to-{safe_to}"
 
 
-def _write_tar_gz_atomically(
-    dest_file: Path,
+def _build_tar_gz(
     entries: dict[str, bytes],
     manifest: dict[str, Any],
     *,
-    key_bytes: bytes | None = None,
-) -> dict[str, Any]:
-    """Create a mode `0600` `.tar.gz` (or Encrypt-then-MAC `.tar.gz.pcenc` when `key_bytes` set)."""
-    ensure_secure_dir(dest_file.parent)
+    encrypted: bool = False,
+    max_bytes: int | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Build a snapshot archive in memory. Returns `(tar_gz_bytes, full_manifest)`.
+
+    Level 9 (Python's default before 3.15) costs a phone much more CPU for about 1 % less data, so it
+    is only used when the archive would otherwise be larger than `max_bytes`.
+    """
     file_hashes: dict[str, str] = {}
     for rel, raw in sorted(entries.items()):
         norm = normalize_relpath(rel)
@@ -678,31 +681,48 @@ def _write_tar_gz_atomically(
     full_manifest = {
         **manifest,
         "schema_version": 1,
-        "encrypted": bool(key_bytes is not None),
+        "encrypted": encrypted,
         "files": file_hashes,
         "file_count": len(file_hashes),
         "total_uncompressed_bytes": sum(len(b) for b in entries.values()),
     }
     manifest_bytes = (json.dumps(full_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
-    tar_buf = io.BytesIO()
-    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
-        def _add_bytes(arcname: str, data: bytes) -> None:
-            ti = tarfile.TarInfo(name=arcname)
-            ti.size = len(data)
-            ti.mtime = int(time.time())
-            ti.mode = 0o600
-            ti.uid = 0
-            ti.gid = 0
-            ti.uname = ""
-            ti.gname = ""
-            tf.addfile(ti, io.BytesIO(data))
+    def _pack(level: int) -> bytes:
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz", compresslevel=level) as tf:
+            def _add_bytes(arcname: str, data: bytes) -> None:
+                ti = tarfile.TarInfo(name=arcname)
+                ti.size = len(data)
+                ti.mtime = int(time.time())
+                ti.mode = 0o600
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                tf.addfile(ti, io.BytesIO(data))
 
-        _add_bytes("manifest.json", manifest_bytes)
-        for rel, raw in sorted(entries.items()):
-            _add_bytes(normalize_relpath(rel), raw)
+            _add_bytes("manifest.json", manifest_bytes)
+            for rel, raw in sorted(entries.items()):
+                _add_bytes(normalize_relpath(rel), raw)
+        return tar_buf.getvalue()
 
-    final_bytes = tar_buf.getvalue()
+    packed = _pack(6)
+    if max_bytes is not None and len(packed) > max_bytes:
+        packed = _pack(9)
+    return packed, full_manifest
+
+
+def _write_tar_gz_atomically(
+    dest_file: Path,
+    entries: dict[str, bytes],
+    manifest: dict[str, Any],
+    *,
+    key_bytes: bytes | None = None,
+) -> dict[str, Any]:
+    """Create a mode `0600` `.tar.gz` (or Encrypt-then-MAC `.tar.gz.pcenc` when `key_bytes` set)."""
+    ensure_secure_dir(dest_file.parent)
+    final_bytes, full_manifest = _build_tar_gz(entries, manifest, encrypted=key_bytes is not None)
     if key_bytes is not None:
         final_bytes = encrypt_vault_bytes(final_bytes, key_bytes)
 
@@ -821,10 +841,10 @@ def read_and_verify_snapshot_bytes(
     extracted: dict[str, bytes] = {}
     total_read = 0
     with tarfile.open(fileobj=io.BytesIO(plain_tar), mode="r:gz") as tf:
-        members = tf.getmembers()
-        if len(members) > 5000:
-            raise ValueError(f"Snapshot archive has too many entries ({len(members)})")
-        for m in members:
+        # Reading members in order decompresses the archive once. Listing them first would do it twice.
+        for count, m in enumerate(tf, start=1):
+            if count > 5000:
+                raise ValueError("Snapshot archive has too many entries (more than 5000)")
             # Strict member type defense: reject symlinks, hardlinks, FIFOs, devices
             if m.issym() or m.islnk() or m.isdev() or m.isfifo() or m.ischr() or m.isblk():
                 raise ValueError(f"Unsafe tar member type rejected: {m.name!r}")
@@ -921,6 +941,9 @@ def prune_old_snapshots(
     kept = 0
     for grp_id, files in ordered_groups:
         stems = {_archive_stem_and_group(f.name)[0] for f in files}
+        if kept < keep:
+            kept += 1
+            continue
         is_protected = (grp_id in prot_groups) or bool(stems & prot_ids)
         if not is_protected and prot_refs:
             for arc in files:
@@ -928,7 +951,9 @@ def prune_old_snapshots(
                     continue
                 try:
                     with tarfile.open(str(arc), mode="r:gz") as tf:
-                        m_info = tf.getmember("manifest.json")
+                        m_info = tf.next()  # written first, so the rest need not be decompressed
+                        if m_info is None or m_info.name != "manifest.json":
+                            m_info = tf.getmember("manifest.json")
                         mf = tf.extractfile(m_info)
                         if mf is not None:
                             meta = json.loads(mf.read(65536).decode("utf-8"))
@@ -937,9 +962,6 @@ def prune_old_snapshots(
                                 break
                 except Exception:
                     pass
-        if kept < keep:
-            kept += 1
-            continue
         if is_protected:
             # Never delete protected/rollback snapshots even beyond `keep_backups`
             continue
@@ -1168,21 +1190,24 @@ def create_worker_state_snapshot(
         result["warnings"] = warnings
         return result
 
-    # Not storing locally on worker — build in temp dir and return base64 to Master
-    with tempfile.TemporaryDirectory(prefix="pc-wbak-") as td:
-        tmp_arc = Path(td) / f"{clean_id}-{node_id}.tar.gz"
-        result = _write_tar_gz_atomically(tmp_arc, entries, manifest=manifest_meta)
-        raw_bytes = tmp_arc.read_bytes()
-        if len(raw_bytes) > MAX_REMOTE_ARCHIVE_BYTES:
-            raise ValueError(
-                f"Worker snapshot for '{node_id}' ({len(raw_bytes)} bytes) exceeds {MAX_REMOTE_ARCHIVE_BYTES} byte transfer limit; "
-                "lower auto_update.max_app_backup_mb or use backup_target='worker'/'both'."
-            )
-        result["archive_path"] = ""
-        result["stored_local"] = False
-        result["archive_b64"] = base64.b64encode(raw_bytes).decode("ascii")
-        result["warnings"] = warnings
-        return result
+    # Not storing locally on worker: the archive goes to the Master without touching the phone's flash
+    raw_bytes, full_manifest = _build_tar_gz(entries, manifest_meta, max_bytes=MAX_REMOTE_ARCHIVE_BYTES)
+    if len(raw_bytes) > MAX_REMOTE_ARCHIVE_BYTES:
+        raise ValueError(
+            f"Worker snapshot for '{node_id}' ({len(raw_bytes)} bytes) exceeds {MAX_REMOTE_ARCHIVE_BYTES} byte transfer limit; "
+            "lower auto_update.max_app_backup_mb or use backup_target='worker'/'both'."
+        )
+    entries.clear()  # frees the uncompressed copy before the base64 text is built
+    return {
+        "archive_path": "",
+        "archive_sha256": sha256_bytes(raw_bytes),
+        "size_bytes": len(raw_bytes),
+        "encrypted": False,
+        "manifest": full_manifest,
+        "stored_local": False,
+        "archive_b64": base64.b64encode(raw_bytes).decode("ascii"),
+        "warnings": warnings,
+    }
 
 
 def restore_worker_state_snapshot(

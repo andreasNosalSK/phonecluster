@@ -16,7 +16,7 @@ Design invariants:
 - Enforces per-route `allow_from` IP allowlists via `phonecluster.allowfrom.SourceAllowlist`
   (including `::ffff:` IPv4-mapped IPv6 canonicalization) and optional per-host forward-auth
   via `phonecluster.forward_auth.ForwardAuthManager`.
-- Streams HTTP/1.1 request and response bodies in `16 KiB` chunks without buffering full bodies
+- Streams HTTP/1.1 request and response bodies in `64 KiB` chunks without buffering full bodies
   in RAM, and switches to bidirectional raw `selectors` tunneling after upstream `101` WebSocket
   upgrades.
 """
@@ -66,6 +66,8 @@ from .tls_ca import (
     resolve_ca_dir,
     validate_san,
 )
+from .gateway import BAD_HEADER_CHAR_RE, CoalescingWriter
+from .ingress import _LISTEN_POLL_SEC, _shutdown
 from .workertls import (
     INSTALL_OPENSSL_HINT,
     find_openssl,
@@ -80,7 +82,7 @@ DEFAULT_CLUSTER_DOMAIN = "home.arpa"  # RFC 8375 local home network zone
 ALLOWED_LOCAL_TLDS: tuple[str, ...] = ("home.arpa", "lan", "local", "internal")
 
 MAX_HTTP_HEADER_BYTES = 64 * 1024
-STREAM_CHUNK_BYTES = 16 * 1024
+STREAM_CHUNK_BYTES = 64 * 1024
 DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
 DEFAULT_UPSTREAM_TIMEOUT_SEC = 10.0
 DEFAULT_IDLE_TIMEOUT_SEC = 60.0
@@ -94,6 +96,7 @@ _ROUTE_HOSTNAME_RE = re.compile(
 )
 _HTTP_METHOD_RE = re.compile(r"^[A-Z!#$%&'*+\-.^_`|~0-9]{1,24}$")
 _HTTP_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]{1,128}$")
+_BAD_TARGET_CHAR_RE = re.compile(r"[^\x21-\x7e]")
 _ASCII_UINT_RE = re.compile(r"^[0-9]{1,18}$")
 _ASCII_PORT_RE = re.compile(r"^[0-9]{1,5}$")
 _HEX_CHUNK_RE = re.compile(rb"^[0-9A-Fa-f]{1,16}$")
@@ -783,7 +786,7 @@ class HostnameHTTPSRouter:
 
 
 # ---------------------------------------------------------------------------
-# Streaming HTTP/1.1 & WebSocket helpers (bounded RAM, 16 KiB chunks)
+# Streaming HTTP/1.1 & WebSocket helpers (bounded RAM, 64 KiB chunks)
 # ---------------------------------------------------------------------------
 
 class _HttpProtocolError(Exception):
@@ -795,75 +798,81 @@ class _HttpProtocolError(Exception):
 
 
 class _BufferedSocketReader:
-    """Bounded streaming reader over a blocking socket with leftover bytes from header parsing."""
+    """Bounded streaming reader over a blocking socket with leftover bytes from header parsing.
 
-    def __init__(self, sock: socket.socket, initial: bytes = b"") -> None:
+    `writer` is the destination of the streamed bytes, flushed before each blocking receive.
+    """
+
+    def __init__(self, sock: socket.socket, initial: bytes = b"", *, writer: CoalescingWriter | None = None) -> None:
         self._sock = sock
         self._buf = bytearray(initial)
+        self._writer = writer
+        self._scratch: memoryview | None = None
 
     def remaining_buffered(self) -> bytes:
         data = bytes(self._buf)
         self._buf.clear()
         return data
 
+    def _recv(self, limit: int = STREAM_CHUNK_BYTES) -> memoryview:
+        """Receive up to `limit` bytes. The view is only valid until the next call."""
+        if self._writer is not None:
+            self._writer.flush()
+        limit = min(limit, STREAM_CHUNK_BYTES)
+        if self._scratch is None or len(self._scratch) < limit:
+            self._scratch = memoryview(bytearray(limit))
+        return self._scratch[: self._sock.recv_into(self._scratch, limit)]
+
     def read_line(self, *, max_len: int = 8192) -> bytes:
         while True:
-            idx = self._buf.find(b"\r\n")
+            idx = self._buf.find(b"\r\n", 0, max_len + 2)
             if idx != -1:
                 line = bytes(self._buf[: idx + 2])
                 del self._buf[: idx + 2]
                 return line
-            if len(self._buf) > max_len:
+            if len(self._buf) > max_len + 1:
                 raise _HttpProtocolError(400, "Bad Request", "HTTP framing line exceeds limit")
-            chunk = self._sock.recv(min(STREAM_CHUNK_BYTES, max(256, max_len - len(self._buf) + 2)))
+            chunk = self._recv()
             if not chunk:
                 return b""
-            self._buf.extend(chunk)
+            self._buf += chunk
 
     def read_exact(self, n: int) -> bytes:
-        out = bytearray()
-        while len(out) < n:
-            if self._buf:
-                take = min(n - len(out), len(self._buf))
-                out.extend(self._buf[:take])
-                del self._buf[:take]
-                continue
-            chunk = self._sock.recv(min(STREAM_CHUNK_BYTES, n - len(out)))
+        while len(self._buf) < n:
+            chunk = self._recv(n - len(self._buf))
             if not chunk:
                 break
-            out.extend(chunk)
-        return bytes(out)
+            self._buf += chunk
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
 
-    def stream_exact_to(self, n: int, dst_sock: socket.socket) -> int:
+    def stream_exact_to(self, n: int, dst: socket.socket | CoalescingWriter) -> int:
         remaining = int(n)
-        sent_total = 0
         while remaining > 0:
             if self._buf:
                 take = min(remaining, STREAM_CHUNK_BYTES, len(self._buf))
-                piece = bytes(self._buf[:take])
+                with memoryview(self._buf) as view, view[:take] as piece:
+                    dst.sendall(piece)
                 del self._buf[:take]
             else:
-                piece = self._sock.recv(min(remaining, STREAM_CHUNK_BYTES))
-                if not piece:
+                piece = self._recv(remaining)
+                take = len(piece)
+                if not take:
                     raise _HttpProtocolError(400, "Bad Request", "Unexpected EOF in HTTP body")
-            dst_sock.sendall(piece)
-            sent_total += len(piece)
-            remaining -= len(piece)
-        return sent_total
+                dst.sendall(piece)
+            remaining -= take
+        return int(n)
 
-    def stream_until_eof_to(self, dst_sock: socket.socket) -> int:
+    def stream_until_eof_to(self, dst: socket.socket | CoalescingWriter) -> int:
         sent_total = 0
-        while self._buf:
-            take = min(STREAM_CHUNK_BYTES, len(self._buf))
-            piece = bytes(self._buf[:take])
-            del self._buf[:take]
-            dst_sock.sendall(piece)
-            sent_total += len(piece)
+        if self._buf:
+            sent_total = self.stream_exact_to(len(self._buf), dst)
         while True:
-            chunk = self._sock.recv(STREAM_CHUNK_BYTES)
+            chunk = self._recv()
             if not chunk:
                 return sent_total
-            dst_sock.sendall(chunk)
+            dst.sendall(chunk)
             sent_total += len(chunk)
 
 
@@ -927,7 +936,7 @@ def _parse_request_head(head_bytes: bytes) -> tuple[str, str, str, list[tuple[st
         raise _HttpProtocolError(505, "HTTP Version Not Supported")
     if not target or (not target.startswith("/") and not (method == "OPTIONS" and target == "*")):
         raise _HttpProtocolError(400, "Bad Request", "Only origin-form request targets are allowed")
-    if any(c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in target):
+    if _BAD_TARGET_CHAR_RE.search(target):
         raise _HttpProtocolError(400, "Bad Request", "Invalid characters in request target")
 
     headers: list[tuple[str, str]] = []
@@ -946,7 +955,7 @@ def _parse_request_head(head_bytes: bytes) -> tuple[str, str, str, list[tuple[st
             raise _HttpProtocolError(400, "Bad Request", "Invalid header name encoding") from exc
         if not _HTTP_HEADER_NAME_RE.fullmatch(name):
             raise _HttpProtocolError(400, "Bad Request", "Invalid HTTP header name")
-        if any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in val):
+        if BAD_HEADER_CHAR_RE.search(val):
             raise _HttpProtocolError(400, "Bad Request", "Control character in HTTP header value")
         headers.append((name, val))
     return method, target, version, headers
@@ -1024,8 +1033,8 @@ def _parse_body_framing(
     return (0 if is_request else None), False
 
 
-def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket) -> int:
-    """Stream an RFC 9112 chunked body in <= 16 KiB slices without buffering whole chunks."""
+def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket | CoalescingWriter) -> int:
+    """Stream an RFC 9112 chunked body in <= 64 KiB slices without buffering whole chunks."""
     total = 0
     while True:
         size_line = reader.read_line(max_len=4096)
@@ -1201,7 +1210,10 @@ def _relay_bidirectional(
     idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
     stop_event: threading.Event | None = None,
 ) -> tuple[int, int]:
-    """Bidirectional non-blocking `selectors` relay (16 KiB chunks) safe for `ssl.SSLSocket`."""
+    """Bidirectional non-blocking `selectors` relay safe for `ssl.SSLSocket`.
+
+    It waits without polling: after setting `stop_event`, shut both sockets down to wake it.
+    """
     client_sock.setblocking(False)
     upstream_sock.setblocking(False)
     sel = selectors.DefaultSelector()
@@ -1232,8 +1244,40 @@ def _relay_bidirectional(
         other_s = peer[src]
         if not out_buf[other_s] and not shut_wr[other_s]:
             shut_wr[other_s] = True
-            with contextlib.suppress(OSError):
-                other_s.shutdown(socket.SHUT_WR)
+            _shutdown(other_s, socket.SHUT_WR)
+
+    def _flush(dst: socket.socket) -> bool:
+        """Send what `dst` accepts right now. Returns True when the connection must end."""
+        nonlocal bytes_in, bytes_out
+        try:
+            sent = dst.send(out_buf[dst])
+        except ssl_want_write:
+            ssl_write_needs_read[dst] = False
+            return False
+        except ssl_want_read:
+            ssl_write_needs_read[dst] = True
+            return False
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+        if sent > 0:
+            ssl_write_needs_read[dst] = False
+            del out_buf[dst][:sent]
+            if dst is upstream_sock:
+                bytes_out += sent
+            else:
+                bytes_in += sent
+        if not out_buf[dst] and eof_from[peer[dst]] and not shut_wr[dst]:
+            shut_wr[dst] = True
+            _shutdown(dst, socket.SHUT_WR)
+        return False
+
+    def _forward(dst: socket.socket, chunk: bytes) -> bool:
+        """Queue `chunk`, and send it at once when nothing older is waiting."""
+        was_empty = not out_buf[dst]
+        out_buf[dst].extend(chunk)
+        return was_empty and _flush(dst)
 
     try:
         while stop_event is None or not stop_event.is_set():
@@ -1276,8 +1320,10 @@ def _relay_bidirectional(
                             _mark_eof(s)
                             break
                         ssl_read_needs_write[s] = False
-                        out_buf[peer[s]].extend(chunk)
                         last_act = time.monotonic()
+                        if _forward(peer[s], chunk):
+                            abort = True
+                            break
             if abort:
                 break
 
@@ -1301,10 +1347,11 @@ def _relay_bidirectional(
             if not sel.get_map():
                 break
 
-            events = sel.select(timeout=0.5)
+            rem_idle = idle_to - (time.monotonic() - last_act)
+            if rem_idle <= 0.0:
+                break
+            events = sel.select(timeout=rem_idle)
             if not events:
-                if time.monotonic() - last_act >= idle_to:
-                    break
                 continue
             last_act = time.monotonic()
 
@@ -1316,31 +1363,9 @@ def _relay_bidirectional(
                     if ssl_write_needs_read[s]
                     else bool(mask & selectors.EVENT_WRITE)
                 )
-                if write_ready:
-                    try:
-                        sent = s.send(out_buf[s])
-                    except ssl_want_write:
-                        ssl_write_needs_read[s] = False
-                        sent = 0
-                    except ssl_want_read:
-                        ssl_write_needs_read[s] = True
-                        sent = 0
-                    except (BlockingIOError, InterruptedError):
-                        sent = 0
-                    except OSError:
-                        abort = True
-                        break
-                    if sent > 0:
-                        ssl_write_needs_read[s] = False
-                        del out_buf[s][:sent]
-                        if s is upstream_sock:
-                            bytes_out += sent
-                        else:
-                            bytes_in += sent
-                    if not out_buf[s] and eof_from[other] and not shut_wr[s]:
-                        shut_wr[s] = True
-                        with contextlib.suppress(OSError):
-                            s.shutdown(socket.SHUT_WR)
+                if write_ready and _flush(s):
+                    abort = True
+                    break
 
                 read_ready = (
                     not eof_from[s]
@@ -1372,7 +1397,9 @@ def _relay_bidirectional(
                         _mark_eof(s)
                     else:
                         ssl_read_needs_write[s] = False
-                        out_buf[other].extend(chunk)
+                        if _forward(other, chunk):
+                            abort = True
+                            break
             if abort:
                 break
     finally:
@@ -1420,6 +1447,7 @@ class HostnameHTTPSServer:
         self._sock: socket.socket | None = None
         self._ssl_ctx: Any = None
         self._accept_thread: threading.Thread | None = None
+        self._tunnels: set[socket.socket] = set()  # sockets of open websocket relays
 
         self.bound_port = self.listen_port
         self.active_connections = 0
@@ -1448,7 +1476,7 @@ class HostnameHTTPSServer:
         try:
             sock.bind((self.bind_host, self.listen_port))
             sock.listen(min(128, max(16, self._max_connections)))
-            sock.settimeout(0.5)
+            sock.settimeout(_LISTEN_POLL_SEC)
         except OSError:
             sock.close()
             raise
@@ -1464,11 +1492,17 @@ class HostnameHTTPSServer:
 
     def stop(self) -> None:
         self._stop.set()
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            _shutdown(sock, socket.SHUT_RDWR)  # wakes accept()
+        with self._lock:
+            tunnels = list(self._tunnels)
+        for s in tunnels:
+            _shutdown(s, socket.SHUT_RDWR)
         t = self._accept_thread
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
-        sock = self._sock
-        self._sock = None
         if sock is not None:
             with contextlib.suppress(OSError):
                 sock.close()
@@ -1530,9 +1564,12 @@ class HostnameHTTPSServer:
         tls_sock: socket.socket | None = None
         upstream: socket.socket | None = None
         negotiated_sni = ""
+        resp_out: CoalescingWriter | None = None
         response_started = False
         try:
             client.settimeout(self._tls_handshake_timeout)
+            with contextlib.suppress(OSError):
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             tls_sock = self._ssl_ctx.wrap_socket(
                 client, server_side=True, do_handshake_on_connect=False
             )
@@ -1663,14 +1700,20 @@ class HostnameHTTPSServer:
                 is_websocket=is_ws,
                 strip_auth_cookie=route.require_cluster_login,
             )
-            upstream.sendall(fwd_req_head)
+            req_out = CoalescingWriter(upstream)
+            req_out.sendall(fwd_req_head)
             req_bytes_sent = len(fwd_req_head)
 
-            req_reader = _BufferedSocketReader(tls_sock, req_leftover)
+            req_reader = _BufferedSocketReader(tls_sock, req_leftover, writer=req_out)
             if req_chunked:
-                req_bytes_sent += _stream_chunked_body(req_reader, upstream)
+                req_bytes_sent += _stream_chunked_body(req_reader, req_out)
             elif req_cl and req_cl > 0:
-                req_bytes_sent += req_reader.stream_exact_to(req_cl, upstream)
+                req_bytes_sent += req_reader.stream_exact_to(req_cl, req_out)
+            req_out.flush()
+            # Set only now: it sends the end of the request at once, while a large upload still
+            # travels in full packets. Websocket messages need it too.
+            with contextlib.suppress(OSError):
+                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
             with self._lock:
                 self.bytes_out += req_bytes_sent
@@ -1699,36 +1742,43 @@ class HostnameHTTPSServer:
                 with self._lock:
                     self.websocket_upgrades += 1
                     self.bytes_in += len(resp_head_bytes)
-                b_in, b_out = _relay_bidirectional(
-                    tls_sock,
-                    upstream,
-                    initial_to_upstream=req_reader.remaining_buffered(),
-                    initial_to_client=resp_leftover,
-                    idle_timeout_sec=self._idle_timeout,
-                    stop_event=self._stop,
-                )
+                    self._tunnels.update((tls_sock, upstream))
+                try:
+                    b_in, b_out = _relay_bidirectional(
+                        tls_sock,
+                        upstream,
+                        initial_to_upstream=req_reader.remaining_buffered(),
+                        initial_to_client=resp_leftover,
+                        idle_timeout_sec=self._idle_timeout,
+                        stop_event=self._stop,
+                    )
+                finally:
+                    with self._lock:
+                        self._tunnels.difference_update((tls_sock, upstream))
                 with self._lock:
                     self.bytes_in += b_in
                     self.bytes_out += b_out
                 return
 
-            # Standard HTTP response streaming (16 KiB chunks, zero full-body RAM buffering)
+            # Standard HTTP response streaming (64 KiB chunks, zero full-body RAM buffering)
             fwd_resp_head = _build_forwarded_response_head(resp_ver, resp_status, resp_reason, resp_headers)
             response_started = True
-            tls_sock.sendall(fwd_resp_head)
+            resp_out = CoalescingWriter(tls_sock)
+            resp_out.sendall(fwd_resp_head)
             resp_bytes_sent = len(fwd_resp_head)
 
             has_body = method.upper() != "HEAD" and not (100 <= resp_status < 200 or resp_status in {204, 304})
             if has_body:
                 resp_cl, resp_chunked = _parse_body_framing(resp_headers, is_request=False)
-                resp_reader = _BufferedSocketReader(upstream, resp_leftover)
+                resp_reader = _BufferedSocketReader(upstream, resp_leftover, writer=resp_out)
                 if resp_chunked:
-                    resp_bytes_sent += _stream_chunked_body(resp_reader, tls_sock)
+                    resp_bytes_sent += _stream_chunked_body(resp_reader, resp_out)
                 elif resp_cl is not None:
                     if resp_cl > 0:
-                        resp_bytes_sent += resp_reader.stream_exact_to(resp_cl, tls_sock)
+                        resp_bytes_sent += resp_reader.stream_exact_to(resp_cl, resp_out)
                 else:
-                    resp_bytes_sent += resp_reader.stream_until_eof_to(tls_sock)
+                    resp_bytes_sent += resp_reader.stream_until_eof_to(resp_out)
+            resp_out.flush()
 
             with self._lock:
                 self.bytes_in += resp_bytes_sent
@@ -1754,6 +1804,9 @@ class HostnameHTTPSServer:
                 except OSError:
                     pass
             else:
+                if resp_out is not None:  # everything valid before the bad part still goes out
+                    with contextlib.suppress(OSError):
+                        resp_out.flush()
                 with self._lock:
                     self.last_error = str(exc)[:180]
         except OSError as exc:
@@ -1790,7 +1843,7 @@ class HostnameHTTPSServer:
                 "bytes_in": self.bytes_in,
                 "bytes_out": self.bytes_out,
                 "last_error": self.last_error,
-                "route_count": len(self.router.list_routes()),
+                "route_count": len(self.router.hostnames()),
             }
 
 

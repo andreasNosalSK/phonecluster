@@ -161,6 +161,14 @@ if [[ -z "${NODES_PSV}" ]]; then
   exit 0
 fi
 
+# Ends the shared SSH connection of the current node, if there is one.
+close_ssh() {
+  if [[ -n "${SSH_SOCKET}" && -S "${SSH_SOCKET}" ]]; then
+    ssh -o ControlPath="${SSH_SOCKET}" -O exit -- phone < /dev/null > /dev/null 2>&1 || true
+  fi
+  SSH_SOCKET=""
+}
+
 ARCHIVE_HASH_CODE='import hashlib, sys
 digest = hashlib.sha256()
 with open(sys.argv[1], "rb") as archive:
@@ -169,7 +177,11 @@ with open(sys.argv[1], "rb") as archive:
 print(digest.hexdigest())'
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   SYNC_ARCHIVE="$(mktemp "${TMPDIR:-/tmp}/phonecluster-sync.XXXXXX")"
-  trap 'rm -f -- "${SYNC_ARCHIVE}"' EXIT
+  # The steps of one node share a single SSH connection. The names are short because socket paths may
+  # have at most about 100 characters, and Termux uses a long temporary directory.
+  SSH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pcs.XXXXXX")"
+  SSH_SOCKET=""
+  trap 'close_ssh; rm -f -- "${SYNC_ARCHIVE}"; rmdir -- "${SSH_DIR}" 2>/dev/null || true' EXIT
   # Debian packages carry the code-only payload. Checkouts and wheels also ship examples.
   RESOURCE_PATHS=(phonecluster_cli.py scripts)
   if [[ -d "${REPO_ROOT}/examples" ]]; then
@@ -185,7 +197,7 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
     --exclude='config' --exclude='config/*' \
     --exclude='__pycache__' --exclude='*.pyc' \
     --exclude='apps/custom' --exclude='apps/custom/*' \
-    -cf "${SYNC_ARCHIVE}" -C "${MODULE_ROOT}" phonecluster \
+    -czf "${SYNC_ARCHIVE}" -C "${MODULE_ROOT}" phonecluster \
     -C "${REPO_ROOT}" "${RESOURCE_PATHS[@]}"
   ARCHIVE_SHA="$(python3 -c "${ARCHIVE_HASH_CODE}" "${SYNC_ARCHIVE}")"
 fi
@@ -314,6 +326,7 @@ restart_system_worker() {
   return 1
 }
 
+NODE_COUNT=0
 while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; do
   [[ -z "${NODE_ID}" ]] && continue
   TARGET="${HOST}"
@@ -420,6 +433,12 @@ while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; d
     ssh-copy-id -p "${SSH_PORT}" -- "${TARGET}"
   fi
 
+  close_ssh
+  SSH_SOCKET="${SSH_DIR}/$((++NODE_COUNT))"
+  SSH_SHARED=(-o ControlMaster=auto -o ControlPath="${SSH_SOCKET}" -o ControlPersist=60)
+  # ssh refuses a socket path that is too long (it adds 17 characters): use separate connections then.
+  if (( ${#SSH_SOCKET} > 80 )); then SSH_SHARED=(-o ControlPath=none); fi
+
   # POSIX-safe single-quote escaping via Python shlex.quote (immune to spaces/metacharacters/quotes)
   SQ_RDIR="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${REMOTE_DIR}")"
   SQ_NID="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${NODE_ID}")"
@@ -449,7 +468,7 @@ fi
 cd \"\$RDIR\"
 python3 -m phonecluster.config_transfer config/cluster.json"
   REMOTE_REVISION="$(
-    ssh -p "${SSH_PORT}" -- "${TARGET}" "${REMOTE_UNPACK}" < "${SYNC_ARCHIVE}"
+    ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" "${REMOTE_UNPACK}" < "${SYNC_ARCHIVE}"
   )"
   if [[ -n "${REMOTE_REVISION}" && ! "${REMOTE_REVISION}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "Error: Invalid config revision returned by '${NODE_ID}'." >&2
@@ -460,7 +479,7 @@ python3 -m phonecluster.config_transfer config/cluster.json"
   # cluster.json. SSH host-key checking authenticates this channel; the worker restarted below serves that
   # certificate on its port. A phone without openssl keeps working only as an explicit legacy HTTP node.
   TLS_JSON="$(
-    ssh -p "${SSH_PORT}" -- "${TARGET}" \
+    ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" \
       "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.workertls ensure --node-id ${SQ_NID}" < /dev/null || true
   )"
   pin_node_tls_from_json "${NODE_ID}" "${TLS_JSON}"
@@ -536,11 +555,11 @@ PY
     exit 1
   fi
   printf '%s\n' "${SCOPED_CFG}" \
-    | ssh -p "${SSH_PORT}" -- "${TARGET}" \
+    | ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" \
       "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.config_transfer config/cluster.json --expect '${REMOTE_REVISION}'"
 
   # Restart worker daemon cleanly on remote node (arguments pre-quoted via shlex.quote so spaces/metachars stay literal)
-  ssh -p "${SSH_PORT}" -- "${TARGET}" "bash -s -- ${SQ_NID} ${SQ_RDIR}" <<'REMOTE'
+  ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" "bash -s -- ${SQ_NID} ${SQ_RDIR}" <<'REMOTE'
 set -euo pipefail
 NODE_ID="$1"
 case "$2" in
