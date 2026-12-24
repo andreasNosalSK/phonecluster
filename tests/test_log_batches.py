@@ -1,4 +1,4 @@
-"""One log request per phone for all its apps, and Podman's own log files instead of `podman logs`."""
+"""One log request per phone for all its apps, and a log view that covers more than 128 of them."""
 
 from __future__ import annotations
 
@@ -6,13 +6,15 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from phonecluster import supervisor
+from phonecluster import log_stream, supervisor
 from phonecluster.config import SafetyConfig
 from phonecluster.container_engine import ContainerEngine, read_podman_log
+from phonecluster.log_stream import ClusterLogStream
 from phonecluster.supervisor import ManagedService, ServiceSupervisor
 
 
@@ -112,6 +114,106 @@ class PodmanLogFileTests(unittest.TestCase):
             phone.sup._mark_service_mutated_locked("web")
         self.assertEqual(phone.sup.get_service_logs("web")[1]["logs"], "again")
         self.assertEqual(calls, ["inspect", "logs", "inspect"])
+
+
+class FollowTests(unittest.TestCase):
+    def follow(self, phone: Phone, *, old_worker: bool = False) -> ClusterLogStream:
+        self.requests: list[str] = []
+        self.listed = 0
+
+        def send(_node, method, path, payload=None, timeout_sec=15.0):
+            self.requests.append(method)
+            if method == "POST":
+                return (404, {"error": "Not found"}) if old_worker else phone.sup.get_many_service_logs(payload)
+            return phone.sup.get_service_logs(path.split("/")[2], tail=200)
+
+        def rows(**_kw):
+            self.listed += 1
+            return [{"name": s.name, "node_id": "n1", "adapter": s.adapter} for s in phone.sup._services.values()]
+
+        apps = SimpleNamespace(
+            _worker_request=send, list_deployed=rows,
+            service_logs=lambda name, node_id=None, tail=200: send(None, "GET", f"/services/{name}/logs")[1],
+        )
+        controller = SimpleNamespace(
+            apps=apps, config_lock=nullcontext(), config=SimpleNamespace(get_node=lambda nid: SimpleNamespace(id=nid)))
+        return ClusterLogStream(controller)
+
+    @staticmethod
+    def messages(entries: list[dict]) -> list[str]:
+        return [e["message"] for e in entries]
+
+    def test_one_request_per_round(self) -> None:
+        phone = Phone(self, ["a", "b", "c"])
+        stream = self.follow(phone)
+        self.assertEqual(self.messages(stream.poll_once()), ["a started", "b started", "c started"])
+        self.assertEqual(stream.poll_once(), [])
+        phone.write("b", "x\nx\n")
+        self.assertEqual(self.messages(stream.poll_once()), ["x", "x"])
+        self.assertEqual(self.requests, ["POST"] * 3)
+
+    def test_a_recreated_app_is_shown_from_its_start(self) -> None:
+        phone = Phone(self, ["a"])
+        stream = self.follow(phone)
+        self.assertEqual(self.messages(stream.poll_once()), ["a started"])
+        phone.sup._services["a"].manifest["_deployment_id"] = "second"
+        self.assertEqual(stream.poll_once(), [])  # its log is still the same
+        phone.write("a", "x\n")
+        self.assertEqual(self.messages(stream.poll_once()), ["a started", "x"])
+
+    def test_the_service_list_is_reused_while_answers_name_their_container(self) -> None:
+        phone = Phone(self, ["a"])
+        for old_worker, lists in ((False, 0), (True, 2)):
+            stream = self.follow(phone, old_worker=old_worker)
+            stream.poll_once()
+            self.listed = 0
+            with mock.patch.object(log_stream, "_SERVICE_LIST_SEC", 60.0):
+                for _ in range(2):
+                    log_stream.time.sleep(0.02)
+                    stream.poll_once(min_interval_sec=0.01)
+            self.assertEqual(self.listed, lists)
+
+    def test_an_older_worker_is_asked_for_each_app(self) -> None:
+        phone = Phone(self, ["a", "b"])
+        stream = self.follow(phone, old_worker=True)
+        self.assertEqual(self.messages(stream.poll_once()), ["a started", "b started"])
+        phone.write("b", "x\n")
+        self.assertEqual(self.messages(stream.poll_once()), ["x"])
+        self.assertEqual(self.requests, ["POST", "GET", "GET", "GET", "GET"])
+
+    def test_more_apps_than_fit_into_one_round(self) -> None:
+        names = [f"app{i:03d}" for i in range(300)]
+        phone = Phone(self, names)
+        stream = self.follow(phone)
+        self.assertEqual(sorted(self.messages(stream.poll_once())), [f"{n} started" for n in names])
+        phone.write("app299", "last\n")
+        self.assertEqual(self.messages(stream.poll_once()), ["last"])
+
+    def test_a_poll_that_runs_out_of_time_starts_with_the_others_next_time(self) -> None:
+        phone = Phone(self, ["a", "b", "c", "d"])
+        stream = self.follow(phone)
+        now = [100.0]
+        poll = stream._poll_targets
+
+        def slow_round(*args, **kwargs):
+            out = poll(*args, **kwargs)
+            now[0] += 60.0
+            return out
+
+        with mock.patch.object(log_stream, "_MAX_TARGETS_PER_ROUND", 2), \
+                mock.patch.object(stream, "_poll_targets", slow_round), \
+                mock.patch.object(log_stream.time, "monotonic", lambda: now[0]):
+            self.assertEqual(self.messages(stream.poll_once()), ["a started", "b started"])
+            self.assertEqual(self.messages(stream.poll_once()), ["c started", "d started"])
+
+    def test_only_lines_that_stay_in_the_buffer_are_redacted(self) -> None:
+        phone = Phone(self, ["a"])
+        phone.write("a", "".join(f"line {i}\n" for i in range(150)))
+        stream = self.follow(phone)
+        stream._buffer = type(stream._buffer)(maxlen=20)
+        with mock.patch.object(log_stream, "redact_log_line", wraps=log_stream.redact_log_line) as redact:
+            self.assertEqual(self.messages(stream.poll_once())[-1], "line 149")
+        self.assertLessEqual(redact.call_count, 40)
 
 
 if __name__ == "__main__":

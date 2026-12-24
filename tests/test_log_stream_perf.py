@@ -9,7 +9,9 @@ from typing import Any
 
 from phonecluster.log_stream import (
     ClusterLogStream,
+    _Fetched,
     _InFlightFetch,
+    _Target,
     SSEClientLimiter,
     stream_sse_response,
 )
@@ -142,7 +144,7 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
             stale_seq = cur.last_seq - 1
             prev_hashes = list(cur.hashes)
         stale_emitted = stream._commit_fetched_batch(
-            [(0, "w1", "app", ident, stale_seq, ["A", "B"])],
+            [_Fetched(_Target(0, ("w1", "app"), ident, {}, stale_seq), ident, ["A", "B"])],
             poll_ts=time.time(),
             safe_tail=2,
             allowed_apps=None,
