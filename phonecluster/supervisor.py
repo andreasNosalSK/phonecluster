@@ -533,28 +533,31 @@ def build_chroot_shell_command(
         env_assigns.append(f"{k}={v}")
     env_part = " ".join(shlex.quote(pair) for pair in env_assigns)
 
+    # Nearly always everything is mounted already, and then one look at /proc/mounts says so, where asking `mountpoint`
+    # and `mkdir` for each folder starts up to a dozen processes. What it does not list is checked and mounted as ever.
+    def mounted(target: str, mount: str) -> str:
+        return f'case "$M" in *" "{target}" "*) ;; *) mkdir -p {target}; mountpoint -q {target} 2>/dev/null || {mount};; esac; '
+
     extra = ""
     for raw_bind in bind_paths or []:
         bpath = str(raw_bind)
         if not bpath.startswith("/") or ".." in bpath.split("/") or any(c in bpath for c in "\x00\n\r"):
             raise ValueError(f"Invalid chroot bind path: {raw_bind!r}")
         q_b = shlex.quote(bpath.rstrip("/") or "/")
-        extra += f'mkdir -p "$R"{q_b}; mountpoint -q "$R"{q_b} 2>/dev/null || mount --bind {q_b} "$R"{q_b}; '
+        extra += mounted(f'"$R"{q_b}', f'mount --bind {q_b} "$R"{q_b}')
     if mount_cgroup:
-        extra += ('mkdir -p "$R/sys/fs/cgroup"; mountpoint -q "$R/sys/fs/cgroup" 2>/dev/null || '
-                  'mount -t cgroup2 none "$R/sys/fs/cgroup" 2>/dev/null || true; ')
+        extra += mounted('"$R/sys/fs/cgroup"', 'mount -t cgroup2 none "$R/sys/fs/cgroup" 2>/dev/null || true')
 
     return (
         f"set -e; "
         f"R={q_root}; "
-        f'mkdir -p "$R/proc" "$R/sys" "$R/dev"; '
-        f'mountpoint -q "$R/proc" 2>/dev/null || mount -t proc proc "$R/proc"; '
-        f'mountpoint -q "$R/sys" 2>/dev/null || mount -t sysfs sysfs "$R/sys"; '
-        f'mountpoint -q "$R/dev" 2>/dev/null || mount -o bind /dev "$R/dev"; '
-        f'mkdir -p "$R/dev/pts" "$R/dev/shm"; '
-        f'mountpoint -q "$R/dev/pts" 2>/dev/null || mount -t devpts devpts "$R/dev/pts"; '
-        f'mountpoint -q "$R/dev/shm" 2>/dev/null || mount -t tmpfs -o size=256M tmpfs "$R/dev/shm" 2>/dev/null || true; '
-        f"{extra}"
+        "M=$(cat /proc/mounts 2>/dev/null) || M=; "
+        + mounted('"$R/proc"', 'mount -t proc proc "$R/proc"')
+        + mounted('"$R/sys"', 'mount -t sysfs sysfs "$R/sys"')
+        + mounted('"$R/dev"', 'mount -o bind /dev "$R/dev"')
+        + mounted('"$R/dev/pts"', 'mount -t devpts devpts "$R/dev/pts"')
+        + mounted('"$R/dev/shm"', 'mount -t tmpfs -o size=256M tmpfs "$R/dev/shm" 2>/dev/null || true')
+        + f"{extra}"
         f'exec chroot "$R" /usr/bin/env -i {env_part} /bin/bash -lc {shlex.quote(inner)}'
     )
 
