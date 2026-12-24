@@ -1841,7 +1841,10 @@ class AppManager:
                     exclude_nodes=eff_exclude or None,
                 )
 
-        snapshots = self._poll_reachable(off or [])
+        if target_node and failover_check is None:  # the other phones have no say in this
+            snapshots, off = self.controller.poll_health(node_ids=[target_node]), None
+        else:
+            snapshots = self._poll_reachable(off or [])
         try:
             snap, adapter, reason = place(snapshots)
         except ValueError:

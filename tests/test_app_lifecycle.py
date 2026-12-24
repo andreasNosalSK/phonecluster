@@ -321,6 +321,13 @@ class TemplateTests(unittest.TestCase):
                 200, {"deployed": True, "service": {}})), self.assertRaisesRegex(ValueError, "off: offline"):
             self.ctrl.apps.deploy("abc-stack", expose=False)
 
+    def test_an_app_for_one_phone_does_not_wait_for_the_others(self) -> None:
+        self.assertTrue(self.ctrl.apps.deploy("a", expose=False, target_node="on")["ok"])
+        self.assertEqual(set(self.polled), {"on"})
+        with self.assertRaisesRegex(ValueError, "off: offline"):
+            self.online["off"] = False
+            self.ctrl.apps.deploy("a", expose=False, target_node="off")
+
 
 class UnchangedBackupTests(ClusterFixture):
     """The phone need not send an archive the Master already has. Any doubt means a full backup."""
