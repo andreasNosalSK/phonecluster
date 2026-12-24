@@ -76,6 +76,8 @@ _MAX_HEALTH_RESP_BYTES = 256 * 1024
 # still runs at least every UNREACHABLE_FULL_RECHECK_SEC.
 QUICK_CONNECT_SEC = 0.75
 UNREACHABLE_FULL_RECHECK_SEC = 30.0
+# How long a job waits for a phone that was off at the last poll to accept a connection.
+DISPATCH_GRACE_SEC = 0.2
 _MAX_JOBS_RESP_BYTES = 512 * 1024
 _MAX_HEALTH_JOBS_RESP_BYTES = _MAX_HEALTH_RESP_BYTES + _MAX_JOBS_RESP_BYTES + (16 * 1024)
 _MAX_CTRL_RESP_BYTES = 64 * 1024
@@ -555,15 +557,26 @@ class MasterController:
 
         Returns why it is still unreachable, or "" to go on with the normal request.
         """
+        now = time.monotonic()
         with self._unreachable_lock:
             last_full = self._unreachable.get(node.id)
-        if last_full is None or time.monotonic() - last_full >= UNREACHABLE_FULL_RECHECK_SEC:
-            return ""
-        try:
-            with socket.create_connection((host, int(port)), timeout=QUICK_CONNECT_SEC):
+            if last_full is None:
                 return ""
+            if now - last_full >= UNREACHABLE_FULL_RECHECK_SEC:
+                self._unreachable[node.id] = now  # this caller does the full poll, others need not
+                return ""
+        return self._connect_error(node, host, port, QUICK_CONNECT_SEC)
+
+    def _connect_error(self, node: NodeConfig, host: str, port: int, timeout: float) -> str:
+        """Why a phone that is noted as unreachable does not accept a TCP connection, or "" if it does."""
+        try:
+            with socket.create_connection((host, int(port)), timeout=timeout):
+                pass
         except OSError as exc:
             return str(exc) or "unreachable"
+        with self._unreachable_lock:
+            self._unreachable.pop(node.id, None)
+        return ""
 
     def quick_unreachable(self, node: NodeConfig) -> str:
         """Why a phone that missed its last poll still can't be reached (short TCP check), or ""."""
@@ -773,17 +786,67 @@ class MasterController:
                 jobs_out[idx] = job_rec
         return [s for s in snaps_out if s is not None], [j for j in jobs_out if j is not None]
 
-    def poll_health(self, tags: list[str] | None = None) -> list[NodeSnapshot]:
-        """Poll all configured nodes in parallel and preserve config ordering."""
-        nodes = self._filter_nodes(tags)
+    def poll_health(
+        self, tags: list[str] | None = None, on_snapshot: Callable[[NodeSnapshot], None] | None = None
+    ) -> list[NodeSnapshot]:
+        """Poll all configured nodes in parallel and preserve config ordering.
+
+        `on_snapshot` gets each answer as it arrives, before the slowest phone has answered.
+        """
+        return self._poll_nodes(self._filter_nodes(tags), on_snapshot)
+
+    def _poll_nodes(
+        self, nodes: list[NodeConfig], on_snapshot: Callable[[NodeSnapshot], None] | None = None
+    ) -> list[NodeSnapshot]:
         if not nodes:
             return []
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
             futures = {pool.submit(self.check_node_health, n): idx for idx, n in enumerate(nodes)}
             results: list[NodeSnapshot | None] = [None] * len(nodes)
             for fut in concurrent.futures.as_completed(futures):
-                results[futures[fut]] = fut.result()
+                snap = fut.result()
+                results[futures[fut]] = snap
+                if on_snapshot is not None:
+                    on_snapshot(snap)
         return [r for r in results if r is not None]
+
+    def _poll_for_dispatch(self, target: str = "") -> tuple[list[NodeSnapshot], bool]:
+        """Poll before sending a job, without waiting long for phones that were off at the last poll.
+
+        Every phone is still checked. One that was off and does not accept a connection within
+        `DISPATCH_GRACE_SEC` counts as off, and its check ends in the background. `target` is always
+        waited for. Returns the snapshots and whether any phone was given up on early.
+        """
+        nodes = self._filter_nodes()
+        with self._unreachable_lock:
+            off = [n for n in nodes if n.id in self._unreachable and n.id != target]
+        if not off or len(off) == len(nodes):
+            return self.poll_health(), False
+        answers: dict[str, NodeSnapshot] = {}
+
+        def check(node: NodeConfig) -> None:
+            try:
+                answers[node.id] = self.check_node_health(node)
+            except Exception:
+                LOG.exception("Health check of '%s' failed", node.id)
+
+        started = time.monotonic()
+        checks = {n.id: threading.Thread(target=check, args=(n,), name="late-health", daemon=True) for n in off}
+        for thread in checks.values():
+            thread.start()
+        polled = {s.node.id: s for s in self._poll_nodes([n for n in nodes if n.id not in checks])}
+        for node_id, thread in checks.items():
+            thread.join(max(0.0, started + DISPATCH_GRACE_SEC - time.monotonic()))
+            with self._unreachable_lock:
+                accepted = node_id not in self._unreachable
+            if accepted:  # it is back, so wait for its answer like for any other phone
+                thread.join()
+        polled.update(answers)
+        gave_up = any(n.id not in polled for n in nodes)
+        return [
+            polled.get(n.id) or NodeSnapshot(node=n, online=False, error="unreachable", unreachable=True)
+            for n in nodes
+        ], gave_up
 
     def exec_on_node(
         self, node: NodeConfig, spec: JobSpec
@@ -817,6 +880,17 @@ class MasterController:
         for _attempt in range(2):
             ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
             tried.add((ctl_host, ctl_port))
+            with self._unreachable_lock:
+                was_off = node.id in self._unreachable
+            if was_off:
+                # The request below may wait as long as the job may run, also for the connection.
+                off = self._connect_error(node, ctl_host, ctl_port, max(0.5, float(self.config.health_timeout_sec)))
+                if off:
+                    self.transport.record_probe(node.id, ctl_plane, False, error=off)
+                    next_h, next_p, _ = self.transport.control_endpoint(node)
+                    if (next_h, next_p) not in tried:
+                        continue
+                    return "retryable", {"error": f"{node.id} is unreachable, so the job was not sent ({off})"}
             req = worker_request(
                 node, ctl_host, ctl_port, "/exec", data=body, headers=self._headers_for(node, "POST", "/exec", body), method="POST"
             )
@@ -929,12 +1003,14 @@ class MasterController:
         into every job so Tier 1/2/3 workloads seamlessly communicate as one system.
         """
         # Poll all nodes for complete cross-tier service discovery, then filter eligible targets by `tags`
-        all_snapshots = self.poll_health()
-        if tags:
-            want_tags = set(tags)
-            snapshots = [s for s in all_snapshots if want_tags.issubset(set(s.node.tags))]
-        else:
-            snapshots = all_snapshots
+        want_tags = set(tags or ())
+
+        def _tagged(snaps: list[NodeSnapshot]) -> list[NodeSnapshot]:
+            return [s for s in snaps if want_tags.issubset(set(s.node.tags))] if want_tags else snaps
+
+        # A broadcast goes to every phone that is on, so it waits for all of them.
+        all_snapshots, gave_up = (self.poll_health(), False) if target == "all" else self._poll_for_dispatch(target)
+        snapshots = _tagged(all_snapshots)
         master_lan = self._resolve_master_lan_host_unlocked()
         with self.config_lock:
             quarantined = set(self.config.gateway.quarantined_nodes)
@@ -1008,13 +1084,22 @@ class MasterController:
                 else None
             )
             unsched = self._unschedulable_ids()
-            candidates, reason = select_snapshots_for_target(
-                snapshots,
-                target=target,
-                route=route,
-                force=spec.force,
-                excluded_node_ids=unsched,
-            )
+
+            def _select() -> tuple[list[NodeSnapshot], str]:
+                return select_snapshots_for_target(
+                    snapshots,
+                    target=target,
+                    route=route,
+                    force=spec.force,
+                    excluded_node_ids=unsched,
+                )
+
+            candidates, reason = _select()
+            if not candidates and gave_up:
+                # Only a phone that was off can take it: check those in full before giving up.
+                all_snapshots = self.poll_health()
+                snapshots = _tagged(all_snapshots)
+                candidates, reason = _select()
             if not candidates:
                 return [
                     JobOutcome(
@@ -1287,21 +1372,77 @@ class MasterController:
                     getattr(self.transport, "generation", None),
                 )
 
-        def _refresh_health() -> None:
-            nonlocal all_snaps, snapshots, cross_env_epoch, m_lan, last_poll
-            all_snaps = self.poll_health()
+        def _use_snapshots(snaps: list[NodeSnapshot]) -> None:
+            nonlocal all_snaps, snapshots
+            all_snaps = snaps
             if tags:
                 want_tags = set(tags)
                 snapshots = [s for s in all_snaps if want_tags.issubset(set(s.node.tags))]
             else:
                 snapshots = all_snaps
+
+        def _count_external(snap: NodeSnapshot) -> None:
+            # Account for jobs already running on this phone outside this map_jobs() batch
+            external_active[snap.node.id] = max(0, snap.active_jobs - in_flight_at_poll.get(snap.node.id, 0))
+
+        def _finish_poll(snaps: list[NodeSnapshot]) -> None:
+            nonlocal cross_env_epoch, m_lan, last_poll, polling
+            _use_snapshots(snaps)
+            for s in snapshots:
+                _count_external(s)
             m_lan = self._resolve_master_lan_host_unlocked()
             cross_envs.clear()
             cross_env_epoch = _cross_env_token()
+            awaiting.clear()
+            polling = False
             last_poll = time.monotonic()
-            for s in snapshots:
-                # Account for jobs already running on this phone outside this map_jobs() batch
-                external_active[s.node.id] = max(0, s.active_jobs - in_flight_per_node[s.node.id])
+
+        # The refresh runs beside the dispatch loop. A phone gets no new job from the start of a
+        # refresh until its own answer is in, so a slow or dead phone holds up only itself.
+        wake = threading.Event()
+        arrived: collections.deque[NodeSnapshot] = collections.deque()
+        finished: collections.deque[list[NodeSnapshot] | Exception] = collections.deque()
+        in_flight_at_poll: dict[str, int] = {}
+        awaiting: set[str] = set()
+        recheck: set[str] = set()  # phones that rejected or lost a job after the last refresh began
+        polling = False
+
+        def _start_poll() -> None:
+            nonlocal polling
+            polling = True
+            in_flight_at_poll.clear()
+            in_flight_at_poll.update(in_flight_per_node)
+            awaiting.update(s.node.id for s in all_snaps)
+            recheck.clear()
+
+            def _answered(snap: NodeSnapshot) -> None:
+                arrived.append(snap)
+                wake.set()
+
+            def _poll() -> None:
+                try:
+                    finished.append(self.poll_health(on_snapshot=_answered))
+                except Exception as exc:
+                    finished.append(exc)
+                wake.set()
+
+            threading.Thread(target=_poll, name="map-health", daemon=True).start()
+
+        def _take_answers() -> bool:
+            """Use the answers that came in. True when that completed a refresh."""
+            result = finished.popleft() if finished else None  # looked at first: all its answers are in `arrived`
+            while arrived:
+                snap = arrived.popleft()
+                _use_snapshots([snap if s.node.id == snap.node.id else s for s in all_snaps])
+                _count_external(snap)
+                cross_envs.pop(snap.node.id, None)
+                awaiting.discard(snap.node.id)
+            if isinstance(result, Exception):
+                raise result
+            if result is None:
+                return False
+            _finish_poll(result)
+            return True
 
         def _map_job_for(spec: JobSpec, node: NodeConfig) -> JobSpec:
             nonlocal cross_env_epoch, m_lan
@@ -1323,7 +1464,7 @@ class MasterController:
                 cross_envs[node.id] = cached
             return self._with_node_env(spec, node, cached, master_lan_host=m_lan)
 
-        _refresh_health()
+        _finish_poll(self._poll_for_dispatch(target)[0] if wait_for_ready_sec > 0 else self.poll_health())
         no_ready_since: float | None = None
 
         max_workers = min(
@@ -1338,9 +1479,12 @@ class MasterController:
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
             while pending or unclassified or running_futures:
-                now = time.monotonic()
-                if now - last_poll >= health_refresh_sec:
-                    _refresh_health()
+                refreshed = _take_answers() if polling else False
+                if not polling:
+                    # Without waiting jobs there is nothing to place, so the phones are left alone.
+                    due = not refreshed and time.monotonic() - last_poll >= health_refresh_sec
+                    if recheck or (due and (pending or unclassified)):
+                        _start_poll()
 
                 dispatched_any = False
                 quarantined = self._unschedulable_ids()
@@ -1351,7 +1495,7 @@ class MasterController:
                     s.node.id
                     for s in snapshots
                     if (external_active[s.node.id] + in_flight_per_node[s.node.id]) >= s.max_concurrency
-                }
+                } | awaiting | recheck
 
                 def _defer_run(run_to_defer: _PendingRun) -> None:
                     if (
@@ -1369,7 +1513,7 @@ class MasterController:
                         deferred.append(run_to_defer)
 
                 while pending or unclassified:
-                    if running_futures and all(not s.online or s.node.id in busy_ids for s in snapshots):
+                    if (running_futures or polling) and all(not s.online or s.node.id in busy_ids for s in snapshots):
                         break
                     from_pending = bool(pending)
                     if from_pending:
@@ -1481,24 +1625,21 @@ class MasterController:
                     enriched = _map_job_for(spec, chosen_snap.node)
                     fut = pool.submit(self.exec_on_node, chosen_snap.node, enriched)
                     running_futures[fut] = (slot_idx, spec, route, chosen_snap, attempt + 1, failed_nodes, reason)
+                    fut.add_done_callback(lambda _fut: wake.set())
                     dispatched_any = True
                     no_ready_since = None
 
                 for item in reversed(deferred):
                     pending.appendleft(item)
 
-                if running_futures:
+                if running_futures or polling:
                     wait_sec = 0.25
-                    if health_refresh_sec > 0:
+                    if not polling and (pending or unclassified):
                         until_poll = last_poll + health_refresh_sec - time.monotonic()
                         wait_sec = min(wait_sec, max(0.0, until_poll))
-                    done, _ = concurrent.futures.wait(
-                        running_futures.keys(),
-                        timeout=wait_sec,
-                        return_when=concurrent.futures.FIRST_COMPLETED,
-                    )
-                    needs_refresh = False
-                    for fut in done:
+                    wake.wait(wait_sec)
+                    wake.clear()
+                    for fut in [f for f in running_futures if f.done()]:
                         slot_idx, spec, route, snap, attempt, failed_nodes, reason = running_futures.pop(fut)
                         in_flight_per_node[snap.node.id] = max(
                             0, in_flight_per_node[snap.node.id] - 1
@@ -1512,7 +1653,8 @@ class MasterController:
                             retry = _PendingRun(route, attempt=attempt, failed_nodes=failed_nodes | {snap.node.id})
                             retry.jobs.append((slot_idx, spec))
                             pending.appendleft(retry)
-                            needs_refresh = True
+                            # It throttled or dropped: ask it again before it gets another job
+                            recheck.add(snap.node.id)
                             continue
 
                         tier, pool_name = resolve_node_tier_and_pool(snap.node, snap.health)
@@ -1531,9 +1673,6 @@ class MasterController:
                         completed_count += 1
                         if on_result is not None:
                             on_result(outcome, completed_count, total_jobs)
-                    if needs_refresh:
-                        # Refresh health once per completed batch since a node throttled or dropped
-                        _refresh_health()
                 elif (pending or unclassified) and not dispatched_any:
                     # No jobs running and no compatible node currently ready (all hot/offline)
                     if no_ready_since is None:
@@ -1573,7 +1712,7 @@ class MasterController:
                                 on_result(outcome, completed_count, total_jobs)
                         break
                     time.sleep(min(1.0, max(0.1, wait_for_ready_sec - elapsed_wait)))
-                    _refresh_health()
+                    _start_poll()
 
         return [outcomes_by_slot[i] for i in range(total_jobs)]
 

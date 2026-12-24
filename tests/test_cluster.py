@@ -2929,7 +2929,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                         raise AssertionError("Health did not refresh while the first job was in flight")
                 return orig_exec(node, spec)
 
-            def _poll_track_busy(tags: list[str] | None = None) -> list[NodeSnapshot]:
+            def _poll_track_busy(tags: list[str] | None = None, on_snapshot=None) -> list[NodeSnapshot]:
                 snaps = orig_poll(tags=tags)
                 if first_dispatched.is_set() and not busy_observed.is_set():
                     snaps = [snap_busy if s.node.id == "fast1" else s for s in snaps]
