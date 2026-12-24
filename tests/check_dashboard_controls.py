@@ -13,7 +13,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from phonecluster.dashboard import DASHBOARD_HTML
+from phonecluster.dashboard import _DASHBOARD_UTF8, _split_dashboard_page
+
+PAGE_FILES = _split_dashboard_page(_DASHBOARD_UTF8)  # what a browser really gets
 
 
 class DashboardControls(unittest.TestCase):
@@ -69,8 +71,8 @@ class DashboardControls(unittest.TestCase):
 
     def handle(self, route):
         path = urlsplit(route.request.url).path
-        if path == "/":
-            route.fulfill(content_type="text/html", body=DASHBOARD_HTML)
+        if path in PAGE_FILES:
+            route.fulfill(content_type=PAGE_FILES[path][0], body=PAGE_FILES[path][1])
         elif path == "/api/live":
             route.fulfill(headers={"Date": formatdate(100000, usegmt=True)},
                           json={"summary": {"cluster_name": "fixture", "timestamp": 100000.5,
@@ -100,6 +102,44 @@ class DashboardControls(unittest.TestCase):
         expect(toggle).to_have_attribute("aria-expanded", "true")
         self.page.locator(f"#tab-{name}").click()
         expect(self.page.locator(f"#panel-{name}")).to_be_visible()
+
+    def test_page_comes_back_when_its_script_did_not_arrive(self):
+        script = next(path for path in PAGE_FILES if path != "/")
+        asked = []
+
+        def first_time_missing(route):
+            asked.append(route.request.url)
+            if len(asked) == 1:
+                route.fulfill(status=404, json={"error": "not found"})
+            else:
+                route.fallback()
+
+        self.page.route(f"**{script}", first_time_missing)
+        self.page.goto("http://dashboard.test/")
+        expect(self.page.locator("#last-updated")).to_contain_text("trying again")
+        expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(1, timeout=8000)
+        self.assertEqual(len(asked), 2)
+
+    def test_first_live_data_is_asked_for_once_and_before_the_script(self):
+        asked = []
+        script = next(path for path in PAGE_FILES if path != "/")
+
+        def slow_script(route):
+            self.page.wait_for_timeout(1500)
+            asked.append("script answered")
+            route.fallback()
+
+        def live(route):
+            asked.append(route.request.headers.get("authorization"))
+            route.fallback()
+
+        self.page.route(f"**{script}", slow_script)
+        self.page.route("**/api/live*", live)
+        self.page.goto("http://dashboard.test/")
+        expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(1)
+        self.assertEqual(asked, ["Bearer fixture", "script answered"])
+        age = self.page.evaluate("(performance.now() - _sampleMonotonicMs) / 1000")
+        self.assertGreater(age, 1.0, "the wait for the script counts as age of the numbers")
 
     def test_phone_apps_retry_restart_and_lock(self):
         requests = []

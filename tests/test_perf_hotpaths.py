@@ -26,7 +26,7 @@ from phonecluster import cli, sysinfo, telemetry
 from phonecluster.apps import AppCatalog, default_apps_dir
 from phonecluster.auth import build_auth_headers
 from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig, save_config
-from phonecluster.dashboard import DASHBOARD_HTML, DashboardHTTPServer, _accepts_gzip
+from phonecluster.dashboard import DashboardHTTPServer, _accepts_gzip, _dashboard_file
 from phonecluster.master import MasterController
 from phonecluster.worker import WorkerState
 
@@ -201,7 +201,7 @@ class TestDashboardGzip(unittest.TestCase):
                 self.assertEqual(h.get("content-encoding"), "gzip")
                 self.assertEqual(h.get("vary"), "Accept-Encoding")
                 self.assertEqual(int(h["content-length"]), len(body))
-                self.assertEqual(gzip.decompress(body).decode("utf-8"), DASHBOARD_HTML)
+                self.assertEqual(gzip.decompress(body), _dashboard_file("/")[1])
                 self.assertIn("Content-Security-Policy".lower(), h)
                 self.assertEqual(h.get("cache-control"), "private, no-cache")
 
@@ -211,7 +211,7 @@ class TestDashboardGzip(unittest.TestCase):
 
                 h, body = get("/", None)  # urllib sends `Accept-Encoding: identity`
                 self.assertNotIn("content-encoding", h)
-                self.assertEqual(body.decode("utf-8"), DASHBOARD_HTML)
+                self.assertEqual(body, _dashboard_file("/")[1])
                 h, body = get("/", "gzip;q=0")
                 self.assertNotIn("content-encoding", h)
 
