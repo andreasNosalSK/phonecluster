@@ -333,6 +333,43 @@ def logs_over_socket(socket_path: str, container: str, tail: int, timeout_sec: f
         conn.close()
 
 
+def read_podman_log(path: Path, tail: int, max_bytes: int) -> str:
+    """The last `tail` lines of a log file Podman keeps (`<time> stdout|stderr F|P <text>`; P = the line goes on).
+
+    Raises OSError or ValueError when the file cannot be read or is not of this kind.
+    """
+    with open(path, "rb") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        window = 64 * 1024
+        while True:  # usually the last piece holds enough lines; a chatty app with long ones needs more
+            start = max(0, size - window)
+            fh.seek(start)
+            raw = fh.read(size - start)
+            if start == 0 or window >= 2 * max_bytes or raw.count(b" stdout F ") + raw.count(b" stderr F ") > tail:
+                break
+            window *= 4
+    rows = raw.split(b"\n")
+    if start:
+        rows = rows[1:]
+    lines: list[bytes] = []
+    open_lines: dict[bytes, bytes] = {}
+    for row in rows:
+        if not row:
+            continue
+        parts = row.split(b" ", 3)
+        if len(parts) != 4 or parts[1] not in (b"stdout", b"stderr") or parts[2] not in (b"F", b"P"):
+            if row is rows[-1]:
+                break  # still being written
+            raise ValueError("not a Podman log file")
+        text = open_lines.pop(parts[1], b"") + parts[3]
+        if parts[2] == b"P":
+            open_lines[parts[1]] = text
+        else:
+            lines.append(text)
+    lines += open_lines.values()
+    return b"\n".join(lines[-tail:])[-max_bytes:].decode("utf-8", errors="replace")
+
+
 def resolve_container_engine(*, chroot_path: str = "", data_root: Path | str | None = None,
                              find: Any = None) -> ContainerEngine | None:
     """Docker if installed; else Podman on PATH; else Podman in the Tier 2 chroot once it is ready."""
@@ -367,6 +404,7 @@ __all__ = [
     "inspect_over_socket",
     "kernel_container_report",
     "logs_over_socket",
+    "read_podman_log",
     "request_over_socket",
     "resolve_container_engine",
     "tier2_podman_status",

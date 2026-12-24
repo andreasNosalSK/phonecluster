@@ -69,6 +69,9 @@ MAX_LOG_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per file
 MAX_LOG_BACKUPS = 3
 MAX_LOG_TAIL_LINES = 1000
 MAX_LOG_TAIL_BYTES = 256 * 1024  # 256 KiB DoS cap
+MAX_LOG_APPS_PER_REQUEST = 128
+MAX_LOG_REPLY_BYTES = 900 * 1024  # the Master reads at most 1 MiB
+LOG_REPLY_SEC = 4.0  # apps not read by then are asked for again; a log view waits 10 s for a round
 
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_SCRIPT_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -1123,6 +1126,7 @@ class ServiceSupervisor:
         self._refresh_inflight: threading.Event | None = None
         self._refresh_wake = threading.Event()
         self._refresh_thread: threading.Thread | None = None
+        self._log_files: dict[str, tuple[int, Path | None]] = {}  # see `_podman_log_file`
         self._stop_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
@@ -1146,6 +1150,7 @@ class ServiceSupervisor:
             self._service_generations[name] = self._service_generations.get(name, 0) + 1
             self._last_inspect_ok.pop(name, None)
             self._container_procs.pop(name, None)
+            self._log_files.pop(name, None)
         self._snapshot_generation += 1
         self._status_refreshed_mono = 0.0
         self._refresh_wake.set()
@@ -2094,19 +2099,128 @@ class ServiceSupervisor:
         if svc is None:
             return 404, {"error": f"Managed service '{clean_name}' not found"}
 
-        if svc.adapter == "tier3_docker":
-            eng = self._container_engine()
-            if eng is None:
-                return 200, {"name": clean_name, "logs": "", "warning": "no container engine found (Docker or Podman)"}
-            cname = f"pc-app-{clean_name}"
-            try:
-                combined = self._container_logs(eng, cname, n_lines)
-            except (OSError, subprocess.SubprocessError) as exc:
-                return 500, {"error": f"docker logs failed: {exc}"}
-            return 200, {"name": clean_name, "adapter": svc.adapter, "logs": combined}
+        if svc.adapter == "tier3_docker" and self._container_engine() is None:
+            return 200, {"name": clean_name, "logs": "", "warning": "no container engine found (Docker or Podman)"}
+        try:
+            _mark, text = self._read_service_logs(svc, n_lines)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return 500, {"error": f"docker logs failed: {exc}"}
+        return 200, {"name": clean_name, "adapter": svc.adapter, "logs": text}
 
-        log_path = self.logs_dir / f"{clean_name}.log"
-        return 200, {"name": clean_name, "adapter": svc.adapter, "logs": read_tail_bounded(log_path, tail=n_lines)}
+    def get_many_service_logs(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        """The logs of several apps in one answer, for a viewer who follows them all.
+
+        `apps` lists `{name, tail, mark}`. An app whose log did not change since the answer that carried `mark`
+        is only reported as `same`. Apps that no longer fit into this answer or its time are named in `later`.
+        """
+        rows = payload.get("apps") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or len(rows) > MAX_LOG_APPS_PER_REQUEST:
+            return 400, {"error": f"'apps' must be a list of at most {MAX_LOG_APPS_PER_REQUEST} apps"}
+        apps: dict[str, dict[str, Any]] = {}
+        later: list[str] = []
+        left = MAX_LOG_REPLY_BYTES
+        deadline = time.monotonic() + LOG_REPLY_SEC
+        for row in rows:
+            try:
+                name = validate_app_name(str(row["name"]))
+                tail = max(1, min(MAX_LOG_TAIL_LINES, int(row.get("tail") or 200)))
+                known = str(row.get("mark") or "")
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                return 400, {"error": "Each app needs a valid name and tail"}
+            if apps and time.monotonic() >= deadline:
+                later.append(name)
+                continue
+            with self._lock:
+                svc = self._services.get(name)
+            if svc is None:
+                apps[name] = {"error": f"Managed service '{name}' not found"}
+                continue
+            try:
+                mark, text = self._read_service_logs(svc, tail, known)
+            except (OSError, subprocess.SubprocessError) as exc:
+                apps[name] = {"error": f"logs failed: {exc}"[:300]}
+                continue
+            entry: dict[str, Any] = {"mark": mark, "adapter": svc.adapter, "pid_or_id": svc.pid_or_id,
+                                     "deployment_id": svc.manifest.get("_deployment_id", "")}
+            if text is None:
+                entry["same"] = True
+            else:
+                size = len(json.dumps(text))
+                if size > left and apps:
+                    later.append(name)
+                    continue
+                while size > MAX_LOG_REPLY_BYTES:  # control characters grow sixfold in JSON
+                    text = text[len(text) // 2:]
+                    size = len(json.dumps(text))
+                left -= size
+                entry["logs"] = text
+            apps[name] = entry
+        return 200, {"node_id": self.worker_state.node_id, "apps": apps, "later": later}
+
+    def _read_service_logs(self, svc: ManagedService, n_lines: int, known: str = "") -> tuple[str, str | None]:
+        """`(mark, last lines)` of an app's log; None instead of the lines when `known` is still its mark."""
+
+        def file_mark(path: Path) -> str:
+            st = path.stat()
+            return f"{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}-{n_lines}"
+
+        if svc.adapter != "tier3_docker":
+            path = self.logs_dir / f"{svc.name}.log"
+            try:
+                mark = file_mark(path)
+            except OSError:
+                mark = ""
+            return mark, None if mark and mark == known else read_tail_bounded(path, tail=n_lines)
+
+        eng = self._container_engine()
+        if eng is None:
+            return "", ""
+        log_file = self._podman_log_file(eng, svc.name)
+        if log_file is not None:
+            from .container_engine import read_podman_log
+
+            try:
+                mark = file_mark(log_file)
+                return mark, None if mark == known else read_podman_log(log_file, n_lines, MAX_LOG_TAIL_BYTES).strip()
+            except (OSError, ValueError):
+                with self._lock:
+                    self._log_files.pop(svc.name, None)
+        text = self._container_logs(eng, f"pc-app-{svc.name}", n_lines)
+        seen = [svc.manifest.get("_deployment_id", ""), svc.pid_or_id[:12], n_lines, text]
+        mark = hashlib.sha256(json.dumps(seen).encode("utf-8")).hexdigest()[:32]
+        return mark, None if mark == known else text
+
+    def _podman_log_file(self, eng: Any, name: str) -> Path | None:
+        """Where Podman writes this container's log, if this worker may read it there.
+
+        A follower asks every 1.5 s for every app: too often to start `podman logs` each time.
+        """
+        if eng.kind == "docker":
+            return None
+        with self._lock:
+            generation = self._service_generations.get(name, 0)
+            cached = self._log_files.get(name)
+        if cached is not None and cached[0] == generation:
+            return cached[1]
+        try:
+            res = self._cmd_runner(
+                eng.argv(["inspect", "--type", "container", "--format",
+                          "{{.HostConfig.LogConfig.Type}}|{{.HostConfig.LogConfig.Path}}", f"pc-app-{name}"]),
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        kind, _, raw = (res.stdout or "").strip().partition("|")
+        if res.returncode != 0:
+            return None
+        path: Path | None = None
+        if kind in {"json-file", "k8s-file"} and raw.startswith("/"):
+            path = Path(eng.chroot_path or "/") / raw.lstrip("/")
+            if not os.access(path, os.R_OK):
+                path = None
+        with self._lock:
+            self._log_files[name] = (generation, path)
+        return path
 
     def _engine_socket(self, eng: Any) -> str:
         """The engine's socket when it can be asked directly instead of by starting its CLI, else ""."""
