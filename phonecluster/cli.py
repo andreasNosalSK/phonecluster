@@ -11,14 +11,12 @@ import importlib
 import ipaddress
 import itertools
 import json
-import logging
 import math
 import os
 import re
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -216,6 +214,8 @@ def _controller(cfg: Any, saved_state_only: bool) -> Any:
 
 
 def _configure_logging(verbose: bool, is_daemon: bool = False) -> None:
+    import logging  # not at the top: help and --version end before this
+
     if verbose:
         level = logging.DEBUG
     elif is_daemon:
@@ -1658,6 +1658,8 @@ _SYSTEMD_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
 
 def _poll_local_tcp_port(port: int, *, timeout_sec: float = 3.0, interval_sec: float = 0.2) -> bool:
     """Poll `127.0.0.1:<port>` until accepting connections or `timeout_sec` elapses."""
+    import socket
+
     if port <= 0 or port > 65535:
         return False
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
@@ -8873,6 +8875,9 @@ def main(argv: list[str] | None = None) -> int:
         print(QUICK_HELP, end="")  # the grouped overview; `pc help all` prints every command
         raise SystemExit(0)
     args = _parse_args(arg_list)
+    if argv is None:
+        gc.freeze()  # what is loaded by now stays until the end: no need to search it again and again
+        gc.enable()
     subcmd = getattr(args, "subcommand", None)
     _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway", "ingress"})
     if not subcmd:
