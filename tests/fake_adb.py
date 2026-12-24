@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -134,6 +135,8 @@ def probe_output(dev: dict) -> str:
             f"sdk={dev.get('sdk', 33)}", f"release={dev.get('release', '13')}", f"model={dev.get('model', '')}",
             "abi=arm64-v8a", f"hwserial={dev.get('hwserial', '')}", "uid=2000", f"wifi={dev.get('wifi', '')}",
         ]
+        for pkg in ("com.termux", "com.termux.boot", "com.termux.api"):
+            lines.append(f"pkg_{pkg}=" + (f"package:/data/app/{pkg}/base.apk" if pkg in dev.get("packages", []) else ""))
     return "\n".join(lines) + "\n"
 
 
@@ -142,12 +145,15 @@ def android_shell(serial: str, dev: dict, cmd: str) -> int:
     if "getprop ro.build.version.sdk" in cmd:
         sys.stdout.write(probe_output(dev))
         return 0
-    if cmd.startswith("pm path "):
-        pkg = cmd.split()[-1]
-        if pkg in dev.get("packages", []):
-            print(f"package:/data/app/{pkg}/base.apk")
+    steps = re.findall(r"(?:^|; )(.*?) </dev/null 2>&1; echo \"@@pc-rc (\d+) \$\?\"", cmd)
+    if steps:
+        for part, idx in steps:
+            rc = 1 if any(bad in part for bad in dev.get("refuses", [])) else android_shell(serial, dev, part)
+            print(f"@@pc-rc {idx} {rc}")
         return 0
-    if cmd == "dumpsys window":
+    if cmd.startswith("input ") and "; " in cmd:
+        return [android_shell(serial, dev, part) for part in cmd.split("; ")][-1]
+    if cmd.split(" | ")[0] == "dumpsys window":
         print("  mDreamingLockscreen=true" if dev.get("locked") else "  mDreamingLockscreen=false")
         return 0
     if cmd.startswith("input keyevent 66"):
@@ -242,13 +248,16 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["reverse"]:
         return 0
     if argv[:1] == ["push"]:
-        dest = Path(str(root) + argv[2])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(argv[1], dest)
-        if dev["kind"] == "ut" and dest.suffix == ".sh":
-            # The phone's /tmp/pc-setup lives inside its fake root folder.
-            dest.write_text(dest.read_text().replace("/tmp/pc-setup", str(root / "tmp/pc-setup")))
-        print(f"{argv[1]}: 1 file pushed")
+        for src in argv[1:-1]:
+            dest = Path(str(root) + argv[-1])
+            if argv[-1].endswith("/"):
+                dest = dest / Path(src).name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+            if dev["kind"] == "ut" and dest.suffix == ".sh":
+                # The phone's /tmp/pc-setup lives inside its fake root folder.
+                dest.write_text(dest.read_text().replace("/tmp/pc-setup", str(root / "tmp/pc-setup")))
+            print(f"{src}: 1 file pushed")
         return 0
     if argv[:1] == ["install"]:
         name = Path(argv[-1]).name

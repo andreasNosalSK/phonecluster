@@ -493,6 +493,7 @@ class PairingSession:
     paired_nodes: list[dict[str, Any]] = field(default_factory=list)
     used_peer_pubs: set[int] = field(default_factory=set)
     used_proofs: set[str] = field(default_factory=set)
+    on_paired: Callable[[dict[str, Any]], None] | None = None
 
 
 def _validate_ssh_pubkey(pubkey: str) -> str | None:
@@ -579,8 +580,13 @@ class PairingManager:
         ttl_sec: int = 120,
         max_devices: int = 1,
         pair_port: int | None = None,
+        on_paired: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Open a fresh, time-limited pairing window with a random 6-digit PIN."""
+        """Open a fresh, time-limited pairing window with a random 6-digit PIN.
+
+        `on_paired` is called with the new node's record once a phone has proved the PIN and is saved,
+        just before that phone gets its answer.
+        """
         ttl = max(30, min(600, int(ttl_sec)))
         slots = max(1, min(10, int(max_devices)))
         if pair_port is not None:
@@ -598,6 +604,7 @@ class PairingManager:
             expires_at=time.monotonic() + ttl,
             attempts_left=5,
             remaining_slots=slots,
+            on_paired=on_paired,
         )
 
         with self._lock:
@@ -976,6 +983,7 @@ class PairingManager:
             self._recent_paired.append(paired_rec)
             if len(self._recent_paired) > 50:
                 self._recent_paired = self._recent_paired[-50:]
+            on_paired = self._session.on_paired
             self._session.remaining_slots -= 1
             if self._session.remaining_slots <= 0:
                 self._stop_beacon_locked()
@@ -987,6 +995,11 @@ class PairingManager:
             client_ip,
             "TLS certificate pinned" if tls_fingerprint else "NO TLS certificate: Master will refuse it until pinned",
         )
+        if on_paired is not None:
+            try:
+                on_paired(dict(paired_rec))
+            except Exception as exc:  # noqa: BLE001 - the phone is paired and saved; it must get its answer
+                LOG.warning("Follow-up after pairing %s failed: %s", assigned_node.id, exc)
         return HTTPStatus.OK, {
             "session_id": session_id,
             "node_id": assigned_node.id,

@@ -39,12 +39,12 @@ run_adb() {
 
 run_adb get-state >/dev/null
 
-DEVICE="$(run_adb shell getprop ro.product.device | tr -d '\r')"
-MODEL="$(run_adb shell getprop ro.product.model | tr -d '\r')"
-ANDROID_VER="$(run_adb shell getprop ro.build.version.release | tr -d '\r')"
-SDK_INT="$(run_adb shell getprop ro.build.version.sdk | tr -d '\r')"
-MIUI_VER="$(run_adb shell getprop ro.miui.ui.version.name | tr -d '\r' || true)"
-MEM_INFO="$(run_adb shell "head -n 3 /proc/meminfo" | tr -d '\r')"
+# One adb call: five properties, one per line, then the memory lines.
+AUDIT="$(run_adb shell "for p in product.device product.model build.version.release build.version.sdk miui.ui.version.name; do echo \"\$(getprop ro.\$p)\"; done; head -n 3 /proc/meminfo" | tr -d '\r')"
+{
+  read -r DEVICE; read -r MODEL; read -r ANDROID_VER; read -r SDK_INT; read -r MIUI_VER
+  MEM_INFO="$(cat)"
+} <<< "${AUDIT}"
 
 echo "=== Android Phone Hardware Audit ==="
 echo "Model          : ${MODEL}"

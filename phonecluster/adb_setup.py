@@ -23,6 +23,9 @@ Security properties:
 * Every phone fails closed: a wrong fingerprint, a failed proof or an unhealthy worker is
   reported as a failure, and nothing is half-registered without a TLS pin.
 
+Several phones are set up at the same time (`PHONES_AT_ONCE`), but they pair one after the other, so
+there is never more than one PIN and one open pairing window. A phone that fails does not stop the rest.
+
 Running it again is safe. Phones whose node answers are skipped, others are repaired in place
 (their node keeps its ID because pairing matches it by address).
 """
@@ -48,6 +51,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import __version__
+from .android_helpers import adb_steps_script, parse_adb_steps
 from .config import (
     ClusterConfig,
     NodeConfig,
@@ -67,6 +71,7 @@ TERMUX_APPS = {
     "termux-api": "com.termux.api",
 }
 HW_TAG_PREFIX = "hw-serial:"
+PHONES_AT_ONCE = 4  # like `pc sync`: enough to hide the slow downloads, light enough for a small Master
 
 # adb serials: USB serials, `host:port` for wireless debugging, mDNS names like
 # `adb-XXXX-yyyy._adb-tls-connect._tcp`. Never let one start with '-' (argv injection).
@@ -88,7 +93,7 @@ STEP_LABELS = {
     "done": "worker started, auto-start on boot configured",
 }
 
-ProgressFn = Callable[[str], None]
+ProgressFn = Callable[..., None]
 
 
 class AdbSetupError(RuntimeError):
@@ -252,6 +257,9 @@ _PROBE_SCRIPT = (
     "if [ -r /etc/machine-id ]; then echo machine_id=$(cat /etc/machine-id); fi; "
     "command -v su >/dev/null 2>&1 && echo su=1; "
     "command -v python3 >/dev/null 2>&1 && echo python3=1; "
+    # stdout only: Android 7-9 adb can return 0 even when `pm path` fails.
+    "if command -v pm >/dev/null 2>&1; then for p in com.termux com.termux.boot com.termux.api; do "
+    "echo \"pkg_$p=$(pm path $p 2>/dev/null | head -n1)\"; done; fi; "
     "echo wifi=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
 )
 
@@ -301,7 +309,7 @@ def _parse_kv(text: str) -> dict[str, str]:
 
 
 def probe_phone(adb: AdbClient, serial: str) -> PhoneInfo:
-    res = adb.shell(serial, _PROBE_SCRIPT, timeout=20.0)
+    res = adb.shell(serial, _PROBE_SCRIPT, timeout=45.0)
     if res.returncode != 0 and not res.stdout:
         raise AdbSetupError(
             f"adb shell failed on {serial}: {(res.stderr or '').strip()[:160]}",
@@ -333,10 +341,7 @@ def probe_phone(adb: AdbClient, serial: str) -> PhoneInfo:
     if not info.model:
         info.model = kv.get("os_name", "").replace("_", " ")[:64]
     if info.os == "android":
-        for kind, pkg in TERMUX_APPS.items():
-            r = adb.shell(serial, f"pm path {pkg}", timeout=15.0)
-            # Android 7-9 adb can return 0 even on failure: trust stdout only.
-            info.packages[kind] = "package:" in (r.stdout or "")
+        info.packages = {kind: "package:" in kv.get(f"pkg_{pkg}", "") for kind, pkg in TERMUX_APPS.items()}
     return info
 
 
@@ -501,9 +506,10 @@ if [ "$CHANNEL" = termux ]; then
   for c in python3 openssl sshd curl tar termux-wake-lock; do command -v "$c" >/dev/null 2>&1 || NEED=1; done
   if [ "$NEED" = 1 ] || [ "$UPGRADE" = 1 ]; then
     echo "Installing Termux packages (python, openssl-tool, openssh, termux-api)..."
-    pkg update -y </dev/null || fail packages "pkg update failed (check Wi-Fi, or run termux-change-repo)"
-    if [ "$UPGRADE" = 1 ]; then
-      pkg upgrade -y -o Dpkg::Options::=--force-confold </dev/null || fail packages "pkg upgrade failed"
+    if [ "$UPGRADE" = 1 ]; then  # refreshes the package index itself, like `pkg update`
+      pkg upgrade -y -o Dpkg::Options::=--force-confold </dev/null || fail packages "pkg upgrade failed (check Wi-Fi, or run termux-change-repo)"
+    else
+      pkg update -y </dev/null || fail packages "pkg update failed (check Wi-Fi, or run termux-change-repo)"
     fi
     pkg install -y python openssl-tool openssh termux-api curl tar </dev/null || fail packages "pkg install failed"
   fi
@@ -569,10 +575,15 @@ if [ "$CHANNEL" = termux ] && [ -t 0 ]; then stty -echo 2>/dev/null && STTY_OFF=
 step pin
 FINGERPRINT=""
 if [ "$CHANNEL" = termux ]; then
-  for _ in $(seq 1 60); do
+  # The Master answers as soon as it is this phone's turn (one phone pairs at a time), or "wait".
+  LOST=0
+  while [ "$LOST" -lt 60 ]; do
     FINGERPRINT="$(curl -fsS "$HUB/fp/$RUN_KEY" </dev/null 2>/dev/null || true)"
-    [ -n "$FINGERPRINT" ] && break
-    sleep 1
+    case "$FINGERPRINT" in
+      wait) FINGERPRINT="" ;;
+      "") LOST=$((LOST + 1)); sleep 1 ;;
+      *) break ;;
+    esac
   done
 else
   IFS= read -r FINGERPRINT || true
@@ -636,13 +647,27 @@ chroot "$CHROOT" /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:
 # ---------------------------------------------------------------------------
 
 
+FINGERPRINT_POLL_SEC = 20.0  # how long one question of the phone for its turn may stay open
+
+
 class _Run:
     def __init__(self, script: str, bundle: bytes) -> None:
         self.script = script.encode("utf-8")
         self.bundle = bundle
         self.steps: list[str] = []
         self.fingerprint = ""
+        self.cancelled = False
         self.cond = threading.Condition()
+
+    def set_fingerprint(self, fingerprint: str) -> None:
+        with self.cond:
+            self.fingerprint = fingerprint
+            self.cond.notify_all()
+
+    def cancel(self) -> None:
+        with self.cond:
+            self.cancelled = True
+            self.cond.notify_all()
 
     def add_step(self, step: str) -> None:
         with self.cond:
@@ -654,10 +679,16 @@ class _Run:
         with self.cond:
             while not predicate(self.steps):
                 left = deadline - time.monotonic()
-                if left <= 0:
+                if left <= 0 or self.cancelled:
                     return False
-                self.cond.wait(timeout=min(left, 0.5))
+                self.cond.wait(timeout=left)
             return True
+
+    def wait_fingerprint(self, timeout: float) -> str:
+        """The fingerprint once it is this phone's turn to pair, "wait" while it is not, "" when the run is over."""
+        with self.cond:
+            self.cond.wait_for(lambda: self.fingerprint or self.cancelled, timeout)
+            return "" if self.cancelled else self.fingerprint or "wait"
 
 
 class SetupHub:
@@ -687,7 +718,7 @@ class SetupHub:
                 elif parts[0] == "bundle" and len(parts) == 2:
                     self._send(HTTPStatus.OK, run.bundle, "application/gzip")
                 elif parts[0] == "fp" and len(parts) == 2:
-                    fp = run.fingerprint.encode("ascii")
+                    fp = run.wait_fingerprint(FINGERPRINT_POLL_SEC).encode("ascii")
                     self._send(HTTPStatus.OK if fp else HTTPStatus.NOT_FOUND, fp, "text/plain")
                 elif parts[0] == "step" and len(parts) == 3 and _STEP_RE.fullmatch(parts[2]):
                     run.add_step(parts[2])
@@ -722,9 +753,15 @@ class SetupHub:
 
     def drop_run(self, key: str) -> None:
         with self._lock:
-            self._runs.pop(key, None)
+            run = self._runs.pop(key, None)
+        if run is not None:
+            run.cancel()
 
     def close(self) -> None:
+        with self._lock:
+            runs = list(self._runs.values())
+        for run in runs:
+            run.cancel()
         self.server.shutdown()
         self.server.server_close()
 
@@ -810,10 +847,14 @@ def _choose_method(info: PhoneInfo, opts: AdbSetupOptions, adb: AdbClient) -> tu
         return "termux", ""
     if info.has_su and (explicit or opts.tier in {0, 2}):
         candidates = (_validate_android_path(opts.use_chroot),) if explicit else DEFAULT_CHROOT_CANDIDATES
-        for ch in candidates:
-            r = adb.shell(info.serial, f"su -c 'test -x {ch}/bin/bash && echo yes'", timeout=20.0)
-            if "yes" in (r.stdout or ""):
-                return "chroot", ch
+        r = adb.shell(
+            info.serial,
+            f"su -c 'for c in {' '.join(candidates)}; do test -x $c/bin/bash && echo chroot=$c && break; done'",
+            timeout=30.0,
+        )
+        found = _parse_kv(r.stdout).get("chroot", "")
+        if found in candidates:
+            return "chroot", found
     if explicit or opts.tier == 2:
         raise AdbSetupError(
             "No Debian chroot found on this phone (it needs root).",
@@ -832,16 +873,18 @@ _HARDENING_COMMANDS = (
 )
 
 
-def harden_android(adb: AdbClient, info: PhoneInfo) -> list[str]:
-    """Keep Android from killing the worker. Returns the names of steps that failed."""
-    failed: list[str] = []
-    for name, cmd in _HARDENING_COMMANDS:
-        if "device_config" in cmd and info.sdk and info.sdk < 31:
-            continue
-        r = adb.shell(info.serial, cmd, timeout=20.0)
-        if r.returncode != 0 and name not in failed:
-            failed.append(name)
-    return failed
+def harden_android(adb: AdbClient, info: PhoneInfo) -> tuple[list[str], bool]:
+    """Keep Android from killing the worker, and open Termux:Boot once so it may start the worker at boot.
+
+    Returns the names of the tweaks that failed, and whether Termux:Boot opened.
+    """
+    steps = [(n, c) for n, c in _HARDENING_COMMANDS if not ("device_config" in c and info.sdk and info.sdk < 31)]
+    steps.append(("Termux:Boot", "am start -n com.termux.boot/.BootActivity"))
+    r = adb.shell(info.serial, adb_steps_script([c for _, c in steps]), timeout=90.0)
+    outcome = parse_adb_steps(r.stdout, r.returncode, len(steps))
+    boot_rc, boot_out = outcome.pop()
+    failed = list(dict.fromkeys(name for (name, _), (rc, _out) in zip(steps, outcome) if rc != 0))
+    return failed, boot_rc == 0 and "Error" not in boot_out
 
 
 def _ensure_termux_apps(adb: AdbClient, info: PhoneInfo, opts: AdbSetupOptions, say: ProgressFn) -> None:
@@ -858,7 +901,8 @@ def _ensure_termux_apps(adb: AdbClient, info: PhoneInfo, opts: AdbSetupOptions, 
     for kind in missing:
         say(f"installing {kind} APK (verified F-Droid/GitHub build)")
         try:
-            res = resolve_cached_apk(kind, abi=info.abi or "arm64-v8a", apk_dir=opts.apk_dir or None)
+            with _APK_LOCK:
+                res = resolve_cached_apk(kind, abi=info.abi or "arm64-v8a", apk_dir=opts.apk_dir or None)
         except (ValueError, OSError) as exc:
             res = {"ok": False, "error": str(exc)}
         path = str(res.get("path") or "")
@@ -877,18 +921,17 @@ def _ensure_termux_apps(adb: AdbClient, info: PhoneInfo, opts: AdbSetupOptions, 
 
 
 def _screen_ready(adb: AdbClient, serial: str) -> bool:
-    adb.shell(serial, "input keyevent KEYCODE_WAKEUP", timeout=10.0)
-    r = adb.shell(serial, "dumpsys window", timeout=15.0)
-    locked = re.search(r"(mDreamingLockscreen|mShowingLockscreen|isKeyguardShowing|mKeyguardShowing)=true", r.stdout or "")
-    if locked:
-        adb.shell(serial, "input keyevent 82", timeout=10.0)  # dismiss a swipe-only lock screen
-        r = adb.shell(serial, "dumpsys window", timeout=15.0)
-        locked = re.search(r"(mDreamingLockscreen|mShowingLockscreen|isKeyguardShowing|mKeyguardShowing)=true", r.stdout or "")
-    return not locked
+    # `dumpsys window` prints hundreds of KB; the phone picks out the few lines that matter.
+    lock_state = "dumpsys window | grep -E 'mDreamingLockscreen|mShowingLockscreen|isKeyguardShowing|mKeyguardShowing'"
+    for key in ("KEYCODE_WAKEUP", "82"):  # 82 dismisses a swipe-only lock screen
+        r = adb.shell(serial, f"input keyevent {key}; {lock_state}", timeout=25.0)
+        if not re.search(r"(mDreamingLockscreen|mShowingLockscreen|isKeyguardShowing|mKeyguardShowing)=true", r.stdout or ""):
+            return True
+    return False
 
 
 class _PairingWindow:
-    """Master-side pairing server reused for every phone in one run (one PIN per phone)."""
+    """Master-side pairing server reused for every phone in one run (one PIN per phone, one phone at a time)."""
 
     def __init__(self, cfg_path: Path, port: int) -> None:
         from .pairing import DEFAULT_PAIR_PORT, PairingManager, StandalonePairingServer
@@ -898,12 +941,13 @@ class _PairingWindow:
         self.server = StandalonePairingServer(("0.0.0.0", port or DEFAULT_PAIR_PORT), self.manager)
         self.port = int(self.server.server_address[1])
         self.manager.pair_port = self.port
+        self.turn = threading.Lock()  # held by the phone that is pairing; also guards changes to the config
         self._thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
         self._thread.start()
 
-    def open(self, ttl: int) -> dict[str, Any]:
+    def open(self, ttl: int, on_paired: Optional[Callable[[dict[str, Any]], None]] = None) -> dict[str, Any]:
         self.manager.config = load_config(self.cfg_path)
-        info = self.manager.open_session(ttl_sec=ttl, max_devices=1, pair_port=self.port)
+        info = self.manager.open_session(ttl_sec=ttl, max_devices=1, pair_port=self.port, on_paired=on_paired)
         info["pin_raw"] = re.sub(r"\D", "", str(info.get("pin") or ""))
         return info
 
@@ -918,6 +962,121 @@ class _PairingWindow:
         self.server.shutdown()
         self.server.wait_active_requests(timeout=5.0)
         self.server.server_close()
+
+
+class _PairingTurn:
+    """One phone's turn at the pairing window, however many phones are being set up.
+
+    The window stays what it always was: one PIN for one phone, then closed. `open()` waits until the
+    phone before has paired or given up; the turn ends the moment this phone has paired.
+    """
+
+    def __init__(self, window: _PairingWindow, before: Callable[[], None], after: Callable[[str], None]) -> None:
+        self._window = window
+        self._before = before  # both run while it is this phone's turn, so they may change the config
+        self._after = after
+        self._lock = threading.Lock()
+        self._mine = False
+        self._expiry: Optional[threading.Timer] = None
+        self.node_id = ""
+
+    def open(self, ttl: int) -> dict[str, Any]:
+        self._window.turn.acquire()
+        with self._lock:
+            self._mine = True
+            # A phone that never answers must not hold up the others longer than its PIN is valid.
+            self._expiry = threading.Timer(ttl, self.close)
+            self._expiry.daemon = True
+            self._expiry.start()
+        self._before()
+        return self._window.open(ttl, on_paired=self._paired)
+
+    def _paired(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            if not self._mine:
+                return  # gave up a moment ago; another phone may be pairing now
+            self.node_id = str(record["id"])
+            try:
+                self._after(self.node_id)
+            finally:
+                self._end()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._mine:
+                self._window.close_session()
+                self._end()
+
+    def _end(self) -> None:
+        self._mine = False
+        if self._expiry is not None:
+            self._expiry.cancel()
+        self._window.turn.release()
+
+
+class _SharedSetup:
+    """What the phones of one run share: the pairing window, the hub and the code bundle (built on first use)."""
+
+    def __init__(self, cfg_path: Path, master_host: str, pair_port: int) -> None:
+        self.cfg_path = cfg_path
+        self.window = _PairingWindow(cfg_path, pair_port)
+        self.hub = SetupHub()
+        self.master_addr = f"{master_host}:{self.window.port}" if ":" not in master_host else f"[{master_host}]:{self.window.port}"
+        self._lock = threading.Lock()
+        self._bundle = b""
+        self._bundle_sha = ""
+        self._phones: dict[str, threading.Lock] = {}
+
+    def bundle(self) -> tuple[bytes, str]:
+        with self._lock:
+            if not self._bundle:
+                self._bundle = build_code_bundle()
+                self._bundle_sha = hashlib.sha256(self._bundle).hexdigest()
+            return self._bundle, self._bundle_sha
+
+    def phone_lock(self, hw_serial: str) -> threading.Lock:
+        """The same phone can be attached twice, by cable and by wireless debugging."""
+        with self._lock:
+            return self._phones.setdefault(hw_serial, threading.Lock())
+
+    def close(self) -> None:
+        self.hub.close()
+        self.window.close()
+
+
+_APK_LOCK = threading.Lock()  # phones that miss the same app share one download
+
+
+def _for_each_phone(work: Callable[[int], None], count: int, on_abort: Callable[[], None]) -> None:
+    """Run `work(0..count-1)`, up to `PHONES_AT_ONCE` together. Ctrl+C stops all of them."""
+    if count == 1:
+        work(0)
+        return
+    todo = iter(range(count))
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def _worker() -> None:
+        while not stop.is_set():
+            with lock:
+                idx = next(todo, None)
+            if idx is None:
+                return
+            work(idx)
+
+    threads = [threading.Thread(target=_worker, name=f"phone-setup-{i}", daemon=True) for i in range(min(count, PHONES_AT_ONCE))]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    except BaseException:
+        stop.set()
+        on_abort()
+        for t in threads:  # let them undo `adb reverse`
+            if t.ident is not None:
+                t.join(timeout=2.0)
+        raise
 
 
 def setup_phones(
@@ -989,47 +1148,46 @@ def setup_phones(
             master_host = detect_local_ip()
         master_host = validate_host(normalize_host(master_host))
 
-    bundle = build_code_bundle() if ready and not opts.dry_run else b""
-    bundle_sha = hashlib.sha256(bundle).hexdigest() if bundle else ""
-    hub: Optional[SetupHub] = None
-    window: Optional[_PairingWindow] = None
+    shared: Optional[_SharedSetup] = None
+    if ready and not opts.dry_run:
+        try:
+            shared = _SharedSetup(cfg_path, master_host, opts.pair_port)
+        except OSError as exc:
+            raise AdbSetupError(
+                f"Cannot open the pairing port on the Master: {exc}",
+                fix="Another `pc pair` may be running; stop it or pass --pair-port <free port>.",
+            ) from exc
+    total = len(ready)
+    if total > 1:
+        say(f"Setting up {total} phones, up to {PHONES_AT_ONCE} at a time. Each line starts with the number of its phone.")
+    phones = [PhoneResult(serial=serial) for serial in ready]
+    say_lock = threading.Lock()  # whole lines, and a failure together with its fix
+
+    def _one(idx: int) -> None:
+        res = phones[idx]
+        prefix = f"[{idx + 1}/{total}]"
+
+        def note(msg: str, fix: str = "") -> None:
+            res.steps.append(msg)
+            with say_lock:
+                say(f"{prefix} {res.label or res.serial}: {msg}")
+                if fix:
+                    say(f"{prefix}   fix: {fix}")
+
+        try:
+            _setup_one(res.serial, opts, adb, cfg_path, shared, res, note, sleep)
+        except Exception as exc:  # noqa: BLE001 - one phone's problem must not stop the others
+            res.status = "failed"
+            res.message = str(exc) or type(exc).__name__
+            res.fix = getattr(exc, "fix", "")
+            note(f"FAILED: {res.message}", res.fix)
+
     try:
-        if ready and not opts.dry_run:
-            hub = SetupHub()
-            try:
-                window = _PairingWindow(cfg_path, opts.pair_port)
-            except OSError as exc:
-                raise AdbSetupError(
-                    f"Cannot open the pairing port on the Master: {exc}",
-                    fix="Another `pc pair` may be running; stop it or pass --pair-port <free port>.",
-                ) from exc
-        total = len(ready)
-        for idx, serial in enumerate(ready, start=1):
-            res = PhoneResult(serial=serial)
-            prefix = f"[{idx}/{total}]"
-
-            def note(msg: str, _p: str = prefix, _r: PhoneResult = res) -> None:
-                _r.steps.append(msg)
-                say(f"{_p} {_r.label or _r.serial}: {msg}")
-
-            try:
-                _setup_one(serial, opts, adb, cfg_path, master_host, bundle, bundle_sha, hub, window, res, note, sleep)
-            except AdbSetupError as exc:
-                res.status = "failed"
-                res.message = str(exc)
-                res.fix = exc.fix
-                note(f"FAILED: {exc}")
-                if exc.fix:
-                    say(f"{prefix}   fix: {exc.fix}")
-            finally:
-                if window is not None:
-                    window.close_session()
-            results.append(res)
+        _for_each_phone(_one, total, on_abort=shared.hub.close if shared is not None else lambda: None)
     finally:
-        if window is not None:
-            window.close()
-        if hub is not None:
-            hub.close()
+        if shared is not None:
+            shared.close()
+    results += phones
 
     ok_count = sum(1 for r in results if r.status in {"ok", "skipped", "planned"})
     return {
@@ -1046,11 +1204,7 @@ def _setup_one(
     opts: AdbSetupOptions,
     adb: AdbClient,
     cfg_path: Path,
-    master_host: str,
-    bundle: bytes,
-    bundle_sha: str,
-    hub: Optional[SetupHub],
-    window: Optional[_PairingWindow],
+    shared: Optional[_SharedSetup],
     res: PhoneResult,
     note: ProgressFn,
     sleep: Callable[[float], None],
@@ -1060,6 +1214,24 @@ def _setup_one(
     res.os = info.os
     detail = f"Android {info.release} (API {info.sdk})" if info.os == "android" else info.os
     note(f"identified: {detail}, Wi-Fi {info.wifi_ip or 'not connected'}")
+    if shared is None or not info.hw_serial:
+        _setup_identified(info, opts, adb, cfg_path, shared, res, note, sleep)
+        return
+    with shared.phone_lock(info.hw_serial):
+        _setup_identified(info, opts, adb, cfg_path, shared, res, note, sleep)
+
+
+def _setup_identified(
+    info: PhoneInfo,
+    opts: AdbSetupOptions,
+    adb: AdbClient,
+    cfg_path: Path,
+    shared: Optional[_SharedSetup],
+    res: PhoneResult,
+    note: ProgressFn,
+    sleep: Callable[[float], None],
+) -> None:
+    serial = info.serial
     method, chroot = _choose_method(info, opts, adb)
     res.method = method if not chroot else f"chroot {chroot}"
 
@@ -1091,44 +1263,55 @@ def _setup_one(
         note(f"plan: {plan}")
         return
 
-    assert hub is not None and window is not None
-    if existing is not None and info.wifi_ip and normalize_host(existing.host) != info.wifi_ip:
+    assert shared is not None
+
+    def _follow_address() -> None:
         # Pairing matches the node by address: point the existing node at the new IP so it is re-used.
-        assert cfg is not None
-        existing.host = info.wifi_ip
-        save_config(cfg, cfg_path)
-        note(f"updated {existing.id} to the phone's new address {info.wifi_ip}")
+        now = load_config(cfg_path)
+        node = _node_for_phone(now, info)
+        if node is not None and info.wifi_ip and normalize_host(node.host) != info.wifi_ip:
+            node.host = info.wifi_ip
+            save_config(now, cfg_path)
+            note(f"updated {node.id} to the phone's new address {info.wifi_ip}")
+
+    def _label_node(node_id: str) -> None:
+        now = load_config(cfg_path)
+        node = now.get_node(node_id)
+        if not node.tls_fingerprint:
+            return  # refused below
+        tags = [t for t in (node.tags or []) if not t.startswith(HW_TAG_PREFIX) and t not in {"adb-setup"}]
+        if info.hw_serial:
+            tags.append(HW_TAG_PREFIX + info.hw_serial)
+        tags.append("adb-setup")
+        node.tags = tags
+        node.notes = f"{info.model or info.os} via pc adb setup ({res.method})"[:200]
+        save_config(now, cfg_path)
 
     if method == "termux":
         _ensure_termux_apps(adb, info, opts, note)
-        failed = harden_android(adb, info)
+        failed, boot_opened = harden_android(adb, info)
         if failed:
             note(f"WARNING: some Android tweaks failed ({', '.join(failed)}); on MIUI enable 'USB debugging (Security settings)'")
         else:
             note("Android hardening applied (Phantom Process Killer off, Doze whitelist)")
         if info.sdk >= 34:
             note("Android 14+: also enable Developer options > 'Disable child process restrictions' once")
-        r = adb.shell(serial, "am start -n com.termux.boot/.BootActivity", timeout=15.0)
-        if r.returncode == 0 and "Error" not in (r.stdout or ""):
+        if boot_opened:
             note("Termux:Boot opened once so Android lets it start the worker on boot")
 
     key = secrets.token_hex(8)
-    master_addr = f"{master_host}:{window.port}" if ":" not in master_host else f"[{master_host}]:{window.port}"
-    paired_before = len(window.paired())
+    turn = _PairingTurn(shared.window, before=_follow_address, after=_label_node)
     try:
         if method == "termux":
-            _run_termux(serial, opts, adb, hub, key, master_addr, window, bundle, bundle_sha, note, sleep)
+            _run_termux(serial, opts, adb, shared, key, turn, note, sleep)
         else:
-            _run_shell(info, method, chroot, opts, adb, key, master_addr, window, bundle, bundle_sha, note)
+            _run_shell(info, method, chroot, opts, adb, shared, key, turn, note)
     finally:
-        hub.drop_run(key)
-        window.close_session()
+        shared.hub.drop_run(key)
+        turn.close()
 
-    paired = window.paired()[paired_before:]
     cfg = load_config(cfg_path)
-    node = None
-    if paired:
-        node = next((n for n in cfg.nodes if n.id == paired[-1]["id"]), None)
+    node = next((n for n in cfg.nodes if n.id == turn.node_id), None)
     if node is None:
         raise AdbSetupError("The phone did not finish pairing.", fix="Re-run `pc adb setup`; it is safe to repeat.")
     res.node_id = node.id
@@ -1137,14 +1320,6 @@ def _setup_one(
             f"{node.id} paired without a TLS certificate, so the Master will refuse it.",
             fix="Install openssl on the phone (Termux: pkg install openssl-tool), then re-run.",
         )
-
-    tags = [t for t in (node.tags or []) if not t.startswith(HW_TAG_PREFIX) and t not in {"adb-setup"}]
-    if info.hw_serial:
-        tags.append(HW_TAG_PREFIX + info.hw_serial)
-    tags.append("adb-setup")
-    node.tags = tags
-    node.notes = f"{info.model or info.os} via pc adb setup ({res.method})"[:200]
-    save_config(cfg, cfg_path)
 
     if method == "chroot":
         hook = render_magisk_worker_hook(chroot, node.id)
@@ -1180,15 +1355,14 @@ def _run_termux(
     serial: str,
     opts: AdbSetupOptions,
     adb: AdbClient,
-    hub: SetupHub,
+    shared: _SharedSetup,
     key: str,
-    master_addr: str,
-    window: _PairingWindow,
-    bundle: bytes,
-    bundle_sha: str,
+    turn: _PairingTurn,
     note: ProgressFn,
     sleep: Callable[[float], None],
 ) -> None:
+    hub = shared.hub
+    bundle, bundle_sha = shared.bundle()
     rev = adb.run(["reverse", f"tcp:{hub.port}", f"tcp:{hub.port}"], serial=serial, timeout=15.0)
     if rev.returncode != 0:
         raise AdbSetupError(
@@ -1198,7 +1372,7 @@ def _run_termux(
     script = render_phone_setup_script(
         run_key=key,
         channel="termux",
-        master=master_addr,
+        master=shared.master_addr,
         bundle_sha256=bundle_sha,
         hub_url=hub.url,
         worker_port=opts.worker_port,
@@ -1214,8 +1388,7 @@ def _run_termux(
         for attempt in range(3):
             adb.shell(serial, "am start -n com.termux/.app.TermuxActivity", timeout=15.0)
             sleep(3.0 if attempt == 0 else 6.0)
-            adb.shell(serial, f"input text {encode_input_text(typed)}", timeout=20.0)
-            adb.shell(serial, "input keyevent 66", timeout=10.0)
+            adb.shell(serial, f"input text {encode_input_text(typed)}; input keyevent 66", timeout=30.0)
             if run.wait_for(lambda s: "started" in s, opts.termux_timeout):
                 started = True
                 break
@@ -1227,8 +1400,8 @@ def _run_termux(
             )
         note(STEP_LABELS["started"])
         def _on_pin() -> None:
-            pairing = window.open(ttl=180)
-            run.fingerprint = str(pairing["fingerprint"])
+            pairing = turn.open(ttl=180)
+            run.set_fingerprint(str(pairing["fingerprint"]))
             _type_pin(adb, serial, pairing["pin_raw"])
 
         _follow_steps(run, opts.setup_timeout, note, on_pin=_on_pin)
@@ -1251,7 +1424,9 @@ def _follow_steps(run: _Run, timeout: float, note: ProgressFn, on_pin: Callable[
         left = deadline - time.monotonic()
         if left <= 0:
             raise AdbSetupError("Setup on the phone timed out.", fix="Look at the Termux screen for the error, then re-run.")
-        run.wait_for(lambda s, n=seen: len(s) > n, min(left, 5.0))
+        run.wait_for(lambda s, n=seen: len(s) > n, left)
+        if run.cancelled:
+            raise AdbSetupError("Setup was stopped.", fix="Run `pc adb setup` again; it is safe to repeat.")
         with run.cond:
             new = run.steps[seen:]
             seen = len(run.steps)
@@ -1276,14 +1451,14 @@ def _run_shell(
     chroot: str,
     opts: AdbSetupOptions,
     adb: AdbClient,
+    shared: _SharedSetup,
     key: str,
-    master_addr: str,
-    window: _PairingWindow,
-    bundle: bytes,
-    bundle_sha: str,
+    turn: _PairingTurn,
     note: ProgressFn,
 ) -> None:
     import tempfile
+
+    bundle, bundle_sha = shared.bundle()
 
     serial = info.serial
     stage = "/data/local/tmp/pc-setup" if info.os == "android" else "/tmp/pc-setup"
@@ -1291,7 +1466,7 @@ def _run_shell(
     script = render_phone_setup_script(
         run_key=key,
         channel="shell",
-        master=master_addr,
+        master=shared.master_addr,
         bundle_sha256=bundle_sha,
         bundle_path=f"{inner}/phonecluster.tar.gz",
         worker_port=opts.worker_port,
@@ -1303,10 +1478,10 @@ def _run_shell(
         (tdir / "phonecluster.tar.gz").write_bytes(bundle)
         (tdir / "setup.sh").write_text(script, encoding="utf-8")
         adb.shell(serial, f"rm -rf {stage} && mkdir -p {stage}", timeout=15.0)
-        for name in ("phonecluster.tar.gz", "setup.sh"):
-            r = adb.run(["push", str(tdir / name), f"{stage}/{name}"], serial=serial, timeout=180.0)
-            if r.returncode != 0:
-                raise AdbSetupError(f"adb push failed: {(r.stderr or r.stdout or '').strip()[:160]}")
+        files = [str(tdir / name) for name in ("phonecluster.tar.gz", "setup.sh")]
+        r = adb.run(["push", *files, f"{stage}/"], serial=serial, timeout=240.0)
+        if r.returncode != 0:
+            raise AdbSetupError(f"adb push failed: {(r.stderr or r.stdout or '').strip()[:160]}")
     note("code and setup script copied to the phone")
     if method == "chroot":
         cmd = (
@@ -1317,12 +1492,12 @@ def _run_shell(
     else:
         cmd = f"bash {stage}/setup.sh; rc=$?; rm -rf {stage}; exit $rc"
     proc = adb.popen_shell(serial, cmd)
-    drive_shell_setup(proc, window, opts.setup_timeout, note, rerun="pc adb setup")
+    drive_shell_setup(proc, turn, opts.setup_timeout, note, rerun="pc adb setup")
 
 
 def drive_shell_setup(
     proc: subprocess.Popen,
-    window: "_PairingWindow",
+    window: "_PairingWindow | _PairingTurn",
     timeout: float,
     note: ProgressFn,
     *,
@@ -1381,19 +1556,33 @@ def list_phones(opts: AdbSetupOptions, adb: Optional[AdbClient] = None) -> list[
     adb = adb or AdbClient(opts.adb_binary)
     cfg_path = resolve_config_path(opts.config_path)
     cfg = load_config(cfg_path) if cfg_path.exists() else None
+    devices = adb.devices()
     rows: list[dict[str, Any]] = []
-    for dev in adb.devices():
+    for dev, info in zip(devices, _probe_ready(adb, devices)):
         row: dict[str, Any] = {"serial": dev["serial"], "state": dev["state"], "model": dev.get("model", "")}
-        if dev["state"] == "device":
-            try:
-                info = probe_phone(adb, dev["serial"])
-                row.update(info.to_dict())
-                node = _node_for_phone(cfg, info) if cfg is not None else None
-                row["node_id"] = node.id if node is not None else ""
-            except AdbSetupError as exc:
-                row["error"] = str(exc)
+        if isinstance(info, PhoneInfo):
+            row.update(info.to_dict())
+            node = _node_for_phone(cfg, info) if cfg is not None else None
+            row["node_id"] = node.id if node is not None else ""
+        elif info is not None:
+            row["error"] = str(info)
         rows.append(row)
     return rows
+
+
+def _probe_ready(adb: AdbClient, devices: list[dict[str, str]]) -> "list[PhoneInfo | AdbSetupError | None]":
+    """What each phone says about itself, asked together: its answer, the problem, or None if adb cannot use it yet."""
+    found: "list[PhoneInfo | AdbSetupError | None]" = [None] * len(devices)
+
+    def _ask(idx: int) -> None:
+        if devices[idx]["state"] == "device":
+            try:
+                found[idx] = probe_phone(adb, devices[idx]["serial"])
+            except AdbSetupError as exc:
+                found[idx] = exc
+
+    _for_each_phone(_ask, len(devices), on_abort=lambda: None)
+    return found
 
 
 def unenrolled_adb_phones(cfg: ClusterConfig, adb_binary: str = "") -> list[dict[str, Any]]:
@@ -1402,16 +1591,12 @@ def unenrolled_adb_phones(cfg: ClusterConfig, adb_binary: str = "") -> list[dict
         adb = AdbClient(adb_binary, timeout=10.0)
     except AdbSetupError:
         return []
+    devices = adb.devices()
     out: list[dict[str, Any]] = []
-    for dev in adb.devices():
-        if dev["state"] != "device":
+    for dev, info in zip(devices, _probe_ready(adb, devices)):
+        if info is None:
             out.append({"serial": dev["serial"], "state": dev["state"]})
-            continue
-        try:
-            info = probe_phone(adb, dev["serial"])
-        except AdbSetupError:
-            continue
-        if _node_for_phone(cfg, info) is None:
+        elif isinstance(info, PhoneInfo) and _node_for_phone(cfg, info) is None:
             out.append({"serial": dev["serial"], "state": "device", "model": info.model, "os": info.os})
     return out
 

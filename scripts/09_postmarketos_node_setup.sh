@@ -530,7 +530,12 @@ else
         *)
           if [ -r "/proc/${_old_pid}/cmdline" ] && tr '\000' ' ' < "/proc/${_old_pid}/cmdline" | grep -q phonecluster; then
             kill "${_old_pid}" 2>/dev/null || true
-            sleep 2
+            # Usually gone at once; a busy phone may need longer than the 2 seconds this once waited.
+            _waited=0
+            while [ "${_waited}" -lt 10 ] && kill -0 "${_old_pid}" 2>/dev/null; do
+              sleep 1
+              _waited=$((_waited + 1))
+            done
           fi
           ;;
       esac

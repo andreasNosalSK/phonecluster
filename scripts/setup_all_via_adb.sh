@@ -70,17 +70,26 @@ echo
 TMP_TSV="$(mktemp)"
 trap 'rm -f "${TMP_TSV}"' EXIT
 
+# One adb call per phone: model, codename, Android version, RAM in kB and Wi-Fi address, one per line.
+# shellcheck disable=SC2016 # expanded on the phone
+AUDIT_CMD='for p in product.model product.device build.version.release; do echo "$(getprop ro.$p)"; done
+while read -r k v _; do [ "$k" = MemTotal: ] && echo "$v" && break; done < /proc/meminfo || echo 0
+ip -4 addr show wlan0 2>/dev/null | while read -r k v _; do [ "$k" = inet ] && echo "${v%%/*}" && break; done'
+# Prints the Termux apps that are missing and exempts the others from battery saving (works on most unrooted builds).
+# shellcheck disable=SC2016
+APPS_CMD='for p in com.termux com.termux.boot com.termux.api; do
+if [ -n "$(pm path $p 2>/dev/null)" ]; then dumpsys deviceidle whitelist +$p >/dev/null 2>&1; else echo "missing=$p"; fi; done; echo checked'
+
 for SER in "${SERIALS[@]}"; do
-  MODEL="$(adb -s "${SER}" shell getprop ro.product.model 2>/dev/null | tr -d '\r\n\t' || true)"
-  DEVICE="$(adb -s "${SER}" shell getprop ro.product.device 2>/dev/null | tr -d '\r\n\t' || true)"
-  VER="$(adb -s "${SER}" shell getprop ro.build.version.release 2>/dev/null | tr -d '\r\n\t' || true)"
+  MODEL="" DEVICE="" VER="" MEM_KB="" WIFI_IP=""
+  {
+    read -r MODEL; read -r DEVICE; read -r VER; read -r MEM_KB; read -r WIFI_IP
+  } < <(adb -s "${SER}" shell "${AUDIT_CMD}" 2>/dev/null </dev/null | tr -d '\r\t') || true
   MODEL="${MODEL:-Linux/Unknown}"
   DEVICE="${DEVICE:-usb}"
   VER="${VER:-n/a}"
-  MEM_KB="$(adb -s "${SER}" shell cat /proc/meminfo 2>/dev/null | awk '/MemTotal/{print $2; exit}' | tr -d '\r\n\t ' || true)"
   [[ "${MEM_KB}" =~ ^[0-9]+$ ]] || MEM_KB=0
   MEM_MB="$(( MEM_KB / 1024 ))"
-  WIFI_IP="$(adb -s "${SER}" shell ip -4 addr show wlan0 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1 | tr -d '\r\n\t ' || true)"
 
   echo ">>> Device ${SER}: ${MODEL} (${DEVICE}) | Android ${VER} | ${MEM_MB} MB RAM | Wi-Fi IP: ${WIFI_IP:-NOT CONNECTED}"
 
@@ -96,13 +105,11 @@ for SER in "${SERIALS[@]}"; do
 
   # Check Termux apps (inspect stdout instead of exit code — Android 7-9 ADB protocol v1 always returns 0!)
   MISSING_APPS=()
+  APPS_OUT="$(adb -s "${SER}" shell "${APPS_CMD}" 2>/dev/null </dev/null | tr -d '\r' || true)"
   for PKG in com.termux com.termux.boot com.termux.api; do
-    PKG_PATH="$(adb -s "${SER}" shell pm path "${PKG}" 2>/dev/null | tr -d '\r\n' || true)"
-    if [[ -z "${PKG_PATH}" ]]; then
+    # No "checked" at the end means that the phone did not answer: nothing is known to be installed.
+    if [[ "${APPS_OUT}" != *checked || $'\n'"${APPS_OUT}"$'\n' == *$'\n'"missing=${PKG}"$'\n'* ]]; then
       MISSING_APPS+=("${PKG}")
-    else
-      # Best-effort Doze whitelist (works on most unrooted Android builds)
-      adb -s "${SER}" shell "dumpsys deviceidle whitelist +${PKG}" >/dev/null 2>&1 || true
     fi
   done
   if [[ "${#MISSING_APPS[@]}" -gt 0 ]]; then

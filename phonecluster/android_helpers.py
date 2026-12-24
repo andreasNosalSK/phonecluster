@@ -303,6 +303,29 @@ def adb_run(
     raise TypeError(f"argv_or_cmd must be list[str] or str (got {type(argv_or_cmd).__name__})")
 
 
+_STEP_MARK_RE = re.compile(r"@@pc-rc ([0-9]{1,3}) ([0-9]{1,3})")
+
+
+def adb_steps_script(commands: list[str]) -> str:
+    """One shell line that runs every command, also after one fails, and reports each exit code."""
+    return "; ".join(f"{cmd} </dev/null 2>&1; echo \"@@pc-rc {i} $?\"" for i, cmd in enumerate(commands))
+
+
+def parse_adb_steps(stdout: str, returncode: int, count: int) -> list[tuple[int, str]]:
+    """`(exit code, output)` of each command of `adb_steps_script`.
+
+    A command without a report (the phone went away half-way) gets adb's own exit code, never 0 when
+    other commands did report.
+    """
+    found: dict[int, tuple[int, str]] = {}
+    pos = 0
+    for m in _STEP_MARK_RE.finditer(stdout or ""):
+        found[int(m.group(1))] = (int(m.group(2)), stdout[pos:m.start()].strip())
+        pos = m.end()
+    missing = (returncode or (1 if found else 0), "" if not returncode else "no answer from the phone")
+    return [found.get(i, missing) for i in range(count)]
+
+
 def adb_run_root(
     serial: str,
     script_text: str,

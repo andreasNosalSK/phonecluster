@@ -465,7 +465,8 @@ class TestStage2AndroidPreflightAndHardening(unittest.TestCase):
 
         live = apply_android_adb_hardening("SER9999", sdk_int=33, cmd_runner=fake_runner, dry_run=False)
         self.assertTrue(live["ok"])
-        self.assertEqual(len(invoked), 7)
+        self.assertEqual(len(live["results"]), 7)
+        self.assertEqual(len(invoked), 1)  # one adb call for all of them
         joined = [" ".join(c) for c in invoked]
         self.assertTrue(any("max_phantom_processes 2147483647" in s for s in joined))
         self.assertTrue(any("settings_enable_monitor_phantom_procs false" in s for s in joined))
