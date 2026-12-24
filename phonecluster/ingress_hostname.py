@@ -1467,6 +1467,10 @@ class HostnameHTTPSServer:
     def is_running(self) -> bool:
         return self._sock is not None and not self._stop.is_set()
 
+    def set_forward_auth(self, forward_auth: ForwardAuthManager) -> None:
+        """Use another login manager from the next request on."""
+        self._forward_auth = forward_auth
+
     def register_route(self, route: HostnameRoute, *, force_cert: bool = False) -> dict[str, Any]:
         return self.router.register_route(route, force_cert=force_cert)
 

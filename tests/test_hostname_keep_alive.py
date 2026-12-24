@@ -9,9 +9,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from phonecluster import ingress_hostname as mod
+from phonecluster.config import ClusterConfig, NodeConfig
 from phonecluster.forward_auth import ForwardAuthManager
+from phonecluster.ingress import IngressManager
 
 HOST = "app.home.arpa"
 OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
@@ -292,6 +295,30 @@ class KeepAliveTests(unittest.TestCase):
         self.assertTrue(got.startswith(b"HTTP/1.1 101") and got.endswith(b"hello"), got)
         sock.close()
         self._wait_idle(srv)
+
+    def test_a_replaced_cluster_token_ends_old_logins(self) -> None:
+        old, new = "o" * 40, "n" * 40
+        cfg = ClusterConfig(cluster_name="t", auth_token=old,
+                            nodes=[NodeConfig(id="master", host="127.0.0.1", role="master")])
+        cfg.hostname_routes = [self._route(require_cluster_login=True).to_dict()]
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            cfg.hostname_https_port = free.getsockname()[1]
+        controller = SimpleNamespace(config=cfg, config_lock=threading.RLock(), transport=None)
+        manager = IngressManager(controller, ca_dir=self.ca)
+        self.addCleanup(manager.stop_all)
+        manager.start_hostname_listener(bind_host="127.0.0.1")
+        srv = manager._hostname_server
+        cookie = "Cookie: " + ForwardAuthManager(old).issue_host_cookie(HOST)[1].split(";")[0]
+        sock = self._open(srv)
+        self.assertEqual(self._ask(sock, "GET / HTTP/1.1", cookie)[1], b"hi")
+        manager.sync_with_config()
+        self.assertEqual(self._ask(sock, "GET / HTTP/1.1", cookie)[1], b"hi")  # other changes keep logins
+        cfg.auth_token = new
+        manager.sync_with_config()
+        self.assertIs(manager._hostname_server, srv)
+        self.assertTrue(self._ask(sock, "GET / HTTP/1.1", cookie)[0].startswith(b"HTTP/1.1 302"))
+        self.assertFalse(srv._forward_auth.verify_master_token(old))
+        self.assertTrue(srv._forward_auth.verify_master_token(new))
 
 
 if __name__ == "__main__":
