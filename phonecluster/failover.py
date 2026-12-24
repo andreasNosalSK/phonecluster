@@ -391,8 +391,11 @@ class FailoverManager:
         except Exception as exc:
             LOG.warning("Failover alert dispatch failed: %s", exc)
 
+    def _new_event(self, kind: str, message: str, **fields: Any) -> dict[str, Any]:
+        return {"at": int(self._now()), "kind": kind, "message": message, **{k: v for k, v in fields.items() if v is not None}}
+
     def _event(self, kind: str, message: str, **fields: Any) -> dict[str, Any]:
-        ev = {"at": int(self._now()), "kind": kind, "message": message, **{k: v for k, v in fields.items() if v is not None}}
+        ev = self._new_event(kind, message, **fields)
         with self.store().edit() as st:
             st["events"].append(ev)
         LOG.info("Failover: %s", message)
@@ -575,55 +578,75 @@ class FailoverManager:
             self._event("skipped", f"{nid} was switched off on purpose by the charge loop; its apps were left alone", node_id=nid)
             return []
         planned: list[tuple[str, str]] = []
+        offers: list[dict[str, Any]] = []
         apps = self._apps_on(nid)
         if not apps:
             self._event("no_apps", f"{nid} is down but runs no managed apps", node_id=nid)
             return []
-        for app, rec in apps.items():
-            if rec.get("pending_move"):
-                self._event("skipped", f"'{app}' has a move in progress; left alone", app=app, node_id=nid)
-                continue
-            stateful = self._is_stateful(app)
-            mode = pol.mode_for(app, stateful=stateful)
-            if mode == "pinned":
-                msg = f"'{app}' is pinned to {nid} and stays down until that phone returns"
-                self._event("pinned", msg, app=app, node_id=nid)
-                self._alert(f"failover:{app}:pinned", f"'{app}' is down (pinned)", msg, severity="critical", node_id=nid)
-                continue
-            job = {"app": app, "from_node": nid, "generation": record_generation(rec)}
-            if mode == "auto":
-                planned += self._enqueue("redeploy", app, job)
-                continue
-            arc = self.backups.latest_archive(app, verified_only=True) if self.backups is not None else None
-            age_h = (now - float(arc.get("created_at") or 0)) / 3600 if arc else None
-            unfenced = mode == "auto_restore" and stateful and not pol.fenced_by_operator(app)
-            if (mode == "auto_restore" and not unfenced and arc and age_h is not None
-                    and age_h <= pol.auto_restore_max_age_hours):
-                planned += self._enqueue("restore", app, job)
-                continue
-            reason = ""
-            if unfenced:
-                reason = NO_FENCING_REASON
-            elif mode == "auto_restore":
-                reason = ("no verified backup exists" if not arc else
-                          f"the newest verified backup is {age_h:.0f} h old (limit {pol.auto_restore_max_age_hours:g} h)")
-            self._offer_restore(app, nid, arc, now, reason=reason)
+        try:
+            for app, rec in apps.items():
+                if rec.get("pending_move"):
+                    self._event("skipped", f"'{app}' has a move in progress; left alone", app=app, node_id=nid)
+                    continue
+                stateful = self._is_stateful(app)
+                mode = pol.mode_for(app, stateful=stateful)
+                if mode == "pinned":
+                    msg = f"'{app}' is pinned to {nid} and stays down until that phone returns"
+                    self._event("pinned", msg, app=app, node_id=nid)
+                    self._alert(f"failover:{app}:pinned", f"'{app}' is down (pinned)", msg, severity="critical", node_id=nid)
+                    continue
+                job = {"app": app, "from_node": nid, "generation": record_generation(rec)}
+                if mode == "auto":
+                    planned += self._enqueue("redeploy", app, job)
+                    continue
+                arc = self.backups.latest_archive(app, verified_only=True) if self.backups is not None else None
+                age_h = (now - float(arc.get("created_at") or 0)) / 3600 if arc else None
+                unfenced = mode == "auto_restore" and stateful and not pol.fenced_by_operator(app)
+                if (mode == "auto_restore" and not unfenced and arc and age_h is not None
+                        and age_h <= pol.auto_restore_max_age_hours):
+                    planned += self._enqueue("restore", app, job)
+                    continue
+                reason = ""
+                if unfenced:
+                    reason = NO_FENCING_REASON
+                elif mode == "auto_restore":
+                    reason = ("no verified backup exists" if not arc else
+                              f"the newest verified backup is {age_h:.0f} h old (limit {pol.auto_restore_max_age_hours:g} h)")
+                offers.append(self._restore_offer(app, nid, rec, arc, now, reason=reason))
+        finally:
+            self._save_offers(offers)  # also when a later app failed
         return planned
 
-    def _offer_restore(self, app: str, nid: str, arc: dict[str, Any] | None, now: float, *, reason: str = "") -> None:
-        suggestion = self._suggest_node(app, nid)
-        rec = self._apps_on(nid).get(app, {})
+    def _save_offers(self, offers: list[dict[str, Any]]) -> None:
+        """Record the offers of one round with a single write: the health loop waits for the SD card here."""
+        if not offers:
+            return
+        saved = []
         with self.store().edit() as st:
-            if st["pending"].get(app, {}).get("uncertain_target"):
-                return  # Keep the more urgent possible duplicate visible.
-            st["pending"][app] = {
-                "app": app, "from_node": nid, "since": int(now), "suggested_node": suggestion or "",
-                "expected_deployment_id": rec.get("deployment_id") or self._known_deployments.get((nid, app), ""),
-                "generation": record_generation(rec),
-                "backup_snapshot_id": (arc or {}).get("snapshot_id") or "",
-                "backup_created_at": (arc or {}).get("created_at"),
-                "note": reason,
-            }
+            for offer in offers:
+                app = offer["row"]["app"]
+                if st["pending"].get(app, {}).get("uncertain_target"):
+                    continue  # Keep the more urgent possible duplicate visible.
+                st["pending"][app] = offer["row"]
+                st["events"].append(offer["event"])
+                saved.append(offer)
+        for offer in saved:
+            app, msg = offer["row"]["app"], offer["event"]["message"]
+            LOG.info("Failover: %s", msg)
+            self._alert(f"failover:{app}:down", f"'{app}' is down", msg, severity="critical", node_id=offer["row"]["from_node"])
+
+    def _restore_offer(self, app: str, nid: str, rec: dict[str, Any], arc: dict[str, Any] | None, now: float, *,
+                       reason: str = "") -> dict[str, Any]:
+        """The journal row and event that tell the user how to bring `app` back by hand."""
+        suggestion = self._suggest_node(app, nid)
+        row = {
+            "app": app, "from_node": nid, "since": int(now), "suggested_node": suggestion or "",
+            "expected_deployment_id": rec.get("deployment_id") or self._known_deployments.get((nid, app), ""),
+            "generation": record_generation(rec),
+            "backup_snapshot_id": (arc or {}).get("snapshot_id") or "",
+            "backup_created_at": (arc or {}).get("created_at"),
+            "note": reason,
+        }
         if arc:
             from .app_backups import describe_age
 
@@ -636,8 +659,7 @@ class FailoverManager:
                    f"so it cannot be restored elsewhere; it stays down until {nid} returns.")
         if reason:
             msg += f" (Automatic restore skipped: {reason}.)"
-        self._event("restore_offered" if arc else "no_backup", msg, app=app, node_id=nid)
-        self._alert(f"failover:{app}:down", f"'{app}' is down", msg, severity="critical", node_id=nid)
+        return {"row": row, "event": self._new_event("restore_offered" if arc else "no_backup", msg, app=app, node_id=nid)}
 
     def _suggest_node(self, app: str, exclude: str) -> str:
         try:
@@ -693,9 +715,10 @@ class FailoverManager:
                     # The inventory read or operation lock can span a newer poll or incident.
                     if self._last_snapshots is not snapshots or st["pending"].get(app) != incident:
                         continue
+                    msg = f"{nid} reports '{app}' running again. No restore needed."
                     del st["pending"][app]
-            msg = f"{nid} reports '{app}' running again. No restore needed."
-            self._event("resolved", msg, app=app, node_id=nid)
+                    st["events"].append(self._new_event("resolved", msg, app=app, node_id=nid))
+            LOG.info("Failover: %s", msg)
             self._alert(f"failover:{app}:resolved", f"'{app}' is back", msg, severity="info", node_id=nid)
 
     # -- actions ----------------------------------------------------------
@@ -839,7 +862,8 @@ class FailoverManager:
         self._release_move(app, from_node)
         if not res.get("ok"):
             arc = self.backups.latest_archive(app, verified_only=True) if self.backups is not None else None
-            self._offer_restore(app, from_node, arc, float(self._now()), reason=f"automatic restore failed: {res.get('error')}")
+            self._save_offers([self._restore_offer(app, from_node, self._apps_on(from_node).get(app, {}), arc, float(self._now()),
+                                                   reason=f"automatic restore failed: {res.get('error')}")])
         return res
 
     def _undo_unrecorded(self, app: str, rec: dict[str, Any], res: dict[str, Any]) -> None:
