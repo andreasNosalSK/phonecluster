@@ -132,7 +132,8 @@ HEALTH_SAMPLE_QUIET_INTERVAL_SEC = 10.0  # ... and so should one that nobody is 
 HEALTH_WATCHED_GAP_SEC = 10.0  # health requests closer together than this mean somebody is watching
 HEALTH_SAMPLE_MAX_AGE_SEC = 20.0
 # The process table costs more than the rest of a sample together, and only people look at it.
-PROCESS_TABLE_QUIET_INTERVAL_SEC = 30.0
+# Its numbers are averages over the life of each process, and a new viewer gets a fresh one within seconds.
+PROCESS_TABLE_QUIET_INTERVAL_SEC = 120.0
 HOST_FACTS_MAX_AGE_SEC = 60.0
 
 
