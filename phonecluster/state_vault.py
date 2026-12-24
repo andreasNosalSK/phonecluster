@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import gzip
 import hashlib
 import hmac
@@ -204,6 +205,9 @@ def init_vault_keyfile(raw_path: str, *, repo_root: Path | None = None, overwrit
     return resolved
 
 
+# The Master reads the same secrets vault again and again, and half a second of a Pi's processor time each time is a lot.
+# Only keys are remembered, and only in memory: whoever can read that can read the keyfile. Every read still checks the HMAC.
+@functools.lru_cache(maxsize=4)
 def _derive_vault_keys(key_bytes: bytes, salt: bytes) -> tuple[bytes, bytes]:
     derived = hashlib.pbkdf2_hmac("sha256", key_bytes, salt, _VAULT_ENC_PBKDF2_ITERS, dklen=64)
     return derived[:32], derived[32:]
