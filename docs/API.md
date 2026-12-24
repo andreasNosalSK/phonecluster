@@ -152,7 +152,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
-| `GET /` | None | Accessible btop-inspired HTML/CSS/JS Control Center + Web Terminal. Has an `ETag`; answers `304` to a matching `If-None-Match`, as does the full `GET /api/apps/catalog` |
+| `GET /` | None | Accessible btop-inspired HTML/CSS/JS Control Center + Web Terminal. Has an `ETag`; answers `304` to a matching `If-None-Match`, as does the full `GET /api/apps/catalog`. The page loads its script from `/pwa/app-<hash>.js`, which browsers keep and which gets a new name with every update |
 | `GET /api/live` | None | Single-request combined `summary`, `jobs`, and `history` (sparklines) payload, gzipped if the client accepts it. Sampled every 4 s while somebody asks for it or something is happening, otherwise every 15 s; `X-PhoneCluster-Sample-Age` gives its age |
 | `GET /api/metrics` | None | Time-series ring buffer (last 60 samples) for cluster & per-node CPU/RAM/Temp/Net |
 | `GET /api/status` | None | From the live sample, at most 8 s old. Unified cluster summary + per-node health + non-secret safety thresholds + per-node Master→worker transport (`worker_tls`, see [Master→worker TLS controls](#masterworker-tls-controls)) |
@@ -331,7 +331,7 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 - `POST /services/<name>/hydrate-secrets` *(Signed/Pinned TLS)* — Injects transient resolved `secret://` env values (via bare `-e KEY` + subprocess `env=` on Tier 3 Snap Docker or ephemeral `0600` tmpfs on Tier 2) without persisting plaintext values to `services.json`.
 
 ### Dashboard Read Endpoints *(Bearer auth required; `/pwa/*` static shell is public)*
-- `GET /pwa/{manifest.json,icon.svg,mobile.css,sw.js,register.js}` — 100% offline LAN mobile PWA assets (Service Worker is strictly network-only for `/api/*`, non-`GET`, and `Authorization` requests).
+- `GET /pwa/{manifest.json,icon.svg,mobile.css,sw.js,register.js,app-<hash>.js}` — 100% offline LAN mobile PWA assets (Service Worker is strictly network-only for `/api/*`, non-`GET`, and `Authorization` requests).
 - `GET /api/logs/recent` & `GET /api/logs/stream` — Bounded RAM merged cluster log snapshot and SSE stream (max 4 concurrent clients, exits immediately on server shutdown, secret-redacted).
 - `GET /api/power` — Live cluster wattage (reusing `battery_guard.extract_battery_details()` + optional LAN-SSRF-validated smart plug), rolling Wh/day, and estimated monthly energy cost.
 - `GET /api/phone-native/status` — Status for `ups_guard`, `charge_loop`, `wan_failover`, and `phone_sensors`.
