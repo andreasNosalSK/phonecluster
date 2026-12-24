@@ -298,6 +298,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 | **Test everything on your own hardware** | [Field Test Checklist](docs/FIELD_TEST.md) |
 | **Reach the cluster from outside home** | [Remote Access (WireGuard & Tailscale)](docs/REMOTE_ACCESS.md) |
 | **Threat model, pairing crypto & pinned TLS** | [Security Architecture](docs/SECURITY.md) |
+| **Why there is no Rust or other native code** | [Native Code: Measurements & Decision](docs/NATIVE_CODE.md) |
 | **Parallel jobs, `distcc`, `llama.cpp` & API** | [Workloads Cookbook](docs/WORKLOADS.md) · [REST & Discovery API](docs/API.md) |
 | **Contributing & release history** | [Contributing Guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) |
 
