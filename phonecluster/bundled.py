@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import os
 import re
 import stat
@@ -37,6 +36,8 @@ def bundled_script(name: str) -> Path | None:
         checkout = scripts_dir / name
         if _is_trusted_script_file(checkout, scripts_dir):
             return checkout
+
+    import importlib.metadata  # only an installed wheel gets here
 
     target = ("share", "phonecluster", "scripts", name)
     try:

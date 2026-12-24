@@ -247,7 +247,7 @@ pc token
 pc dashboard
 ```
 
-The preview lists the selected endpoints and planned restart. Sync stages and verifies the received code archive before extracting it. Verify the canary's health and run a small job before syncing more workers. Repeat `--node-id` to select several nodes or use `--skip-node` with the local controller ID for a fleet sync.
+The preview lists the selected endpoints and planned restart. Sync stages and verifies the received code archive before extracting it. It works on up to four phones at once and reports them one after another; if one fails, the phones already started are finished and no more are started. Verify the canary's health and run a small job before syncing more workers. Repeat `--node-id` to select several nodes or use `--skip-node` with the local controller ID for a fleet sync.
 
 Open `http://<master-phone-ip>:8080` in any browser on your Wi-Fi! Paste your token from `pc token` into the top bar and click **Unlock** (check **Remember** if you're on your own personal device).
 

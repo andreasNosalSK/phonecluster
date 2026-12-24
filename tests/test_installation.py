@@ -61,6 +61,48 @@ class MobileInstallationTests(unittest.TestCase):
             self.assertIn("--node-id node1", (unit_dir / "phonecluster-worker.service").read_text())
 
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_fresh_termux_phone_refreshes_the_package_index_no_more_than_needed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / "origin"
+            shutil.copytree(REPO, origin, ignore=shutil.ignore_patterns(".git", ".claude", "__pycache__", "logs", "cluster.json"))
+            git = ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+            for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "code"]):
+                subprocess.run([*git, *args], check=True, capture_output=True)
+            # A Termux without git: `pkg` notes each call, and installing git makes the command appear.
+            prefix = root / "com.termux" / "files" / "usr"
+            bin_dir = prefix / "bin"
+            bin_dir.mkdir(parents=True)
+            for folder in ("/bin", "/usr/bin"):
+                for tool in Path(folder).iterdir():
+                    if not tool.name.startswith(("git", "pkg", "dpkg", "termux", "sshd")) and not (bin_dir / tool.name).is_symlink():
+                        (bin_dir / tool.name).symlink_to(tool)
+            (bin_dir / "python3").unlink(missing_ok=True)
+            (bin_dir / "python3").symlink_to(sys.executable)
+            fakes = {
+                "pkg": f'echo "$*" >> {root}/pkg.log; case "$1 $*" in install*git*) ln -sf {shutil.which("git")} {bin_dir}/git ;; esac',
+                "dpkg-query": f'shift 2; for p; do grep -qs "install.* $p" {root}/pkg.log && echo installed; done',
+                "sshd": "exit 0", "termux-wake-lock": "exit 0", "pgrep": "exit 0",
+            }
+            for name, body in fakes.items():
+                (bin_dir / name).unlink(missing_ok=True)
+                (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                (bin_dir / name).chmod(0o755)
+            home = root / "home"
+            home.mkdir()
+            env = {"HOME": str(home), "PATH": str(bin_dir), "PREFIX": str(prefix), "TERMUX_VERSION": "0.118",
+                   "PHONECLUSTER_REPO_URL": f"file://{origin}", "PHONECLUSTER_NO_BOOT_SETUP": "1"}
+            (root / "install.sh").write_bytes((REPO / "install.sh").read_bytes())
+            result = subprocess.run(["bash", str(root / "install.sh"), "--worker", "--non-interactive"], env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((home / ".termux/boot/00-start-cluster.sh").is_file())
+            # `pkg upgrade` refreshes the index itself; the last script finds every package already there.
+            self.assertEqual([line.split()[0] for line in (root / "pkg.log").read_text().splitlines()],
+                             ["update", "install", "install", "upgrade"])
+
+
 class SyncRolloutTests(unittest.TestCase):
     def test_sync_runs_only_for_selected_workers_and_preview_does_not_use_ssh(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -65,6 +65,14 @@ class TestCliLazyImports(unittest.TestCase):
             res = subprocess.run([sys.executable, "-c", code, td], capture_output=True, text=True, check=True, timeout=60)
         self.assertEqual(json.loads(res.stdout.splitlines()[-1]), {"rcs": [0] * 5, "loaded": []})
 
+    def test_services_do_not_load_the_package_metadata_reader(self) -> None:
+        """It brings zipfile and email parsing with it, and only an installed wheel needs it to find a script."""
+        code = ("import sys, phonecluster.worker, phonecluster.dashboard\n"
+                "from phonecluster.bundled import bundled_script\n"
+                "print(bundled_script('03_sync_cluster.sh') is not None, 'importlib.metadata' in sys.modules)\n")
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
+        self.assertEqual(res.stdout.split(), ["True", "False"])
+
     def test_plain_pc_prints_the_full_help_without_a_terminal(self) -> None:
         full = io.StringIO()
         with redirect_stdout(full):

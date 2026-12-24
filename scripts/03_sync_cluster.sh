@@ -169,6 +169,79 @@ close_ssh() {
   SSH_SOCKET=""
 }
 
+# Phones are synced side by side, at most this many at once. The output still appears phone by phone, in the
+# order of the list. Jobs JOB_FIRST to JOB_NEXT-1 have been started and not reported yet.
+SYNC_JOBS=4
+JOB_FIRST=0
+JOB_NEXT=0
+JOB_PIDS=()
+JOB_NODES=()
+SYNC_RC=0
+FAILED_NODES=""
+
+# Ends the jobs that still run when the sync itself is interrupted. Each one closes its own SSH connection.
+stop_jobs() {
+  local i
+  for (( i = JOB_FIRST; i < JOB_NEXT; i++ )); do kill "${JOB_PIDS[i]}" 2>/dev/null || true; done
+  for (( i = JOB_FIRST; i < JOB_NEXT; i++ )); do wait "${JOB_PIDS[i]}" 2>/dev/null || true; done
+}
+
+# Syncs the current node in a subshell, so a failure ends that node only. The status goes to SYNC_RC.
+sync_node_here() {
+  set +e
+  ( set -e; trap close_ssh EXIT; sync_remote_node )
+  SYNC_RC=$?
+  set -e
+}
+
+# Syncs the current node in the background. Nobody can answer a question there, so ssh must not ask one.
+start_job() {
+  JOB_NODES[JOB_NEXT]="${NODE_ID}|${HOST}|${SSH_PORT}|${SSH_USER}|${ROLE}"
+  (
+    trap close_ssh EXIT
+    SSH_ASK=(-o BatchMode=yes -o ConnectTimeout=10)
+    sync_remote_node
+  ) > "${SSH_DIR}/${JOB_NEXT}.out" 2> "${SSH_DIR}/${JOB_NEXT}.err" < /dev/null 3<&- &
+  JOB_PIDS[JOB_NEXT]=$!
+  JOB_NEXT=$((JOB_NEXT + 1))
+}
+
+# Waits for the oldest job and prints what it did.
+report_oldest_job() {
+  local job="${JOB_FIRST}" rc=0 NODE_ID HOST SSH_PORT SSH_USER ROLE TARGET
+  local SOCKET_NAME="again${JOB_FIRST}"  # never the socket of a job that still runs: that is another phone
+  IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE <<< "${JOB_NODES[job]}"
+  TARGET="${SSH_USER:+${SSH_USER}@}${HOST}"
+  echo "=== Syncing '${NODE_ID}' (${ROLE}) -> ${TARGET}:${SSH_PORT} ==="
+  wait "${JOB_PIDS[job]}" || rc=$?
+  JOB_FIRST=$((job + 1))
+  # 255 is ssh's own error: it needs a password or a yes to a new host key, or cannot reach the phone.
+  # Do this phone again where ssh can ask, unless another phone already failed.
+  if [[ "${rc}" -eq 255 && "${SYNC_RC}" -eq 0 ]]; then
+    sync_node_here
+    rc="${SYNC_RC}"
+  else
+    cat "${SSH_DIR}/${job}.out"
+    cat "${SSH_DIR}/${job}.err" >&2
+  fi
+  if [[ "${rc}" -ne 0 ]]; then
+    FAILED_NODES+=" ${NODE_ID}"
+    if [[ "${SYNC_RC}" -eq 0 ]]; then SYNC_RC="${rc}"; fi
+  fi
+}
+
+# Reports jobs until at most $1 are left. After a failure, waits for every started job and ends the sync.
+report_jobs() {
+  while (( JOB_NEXT - JOB_FIRST > $1 )); do
+    report_oldest_job
+    if [[ "${SYNC_RC}" -ne 0 ]]; then
+      while (( JOB_NEXT > JOB_FIRST )); do report_oldest_job; done
+      echo "Error: sync failed for:${FAILED_NODES} (see the messages above). Phones not listed above were not synced." >&2
+      exit "${SYNC_RC}"
+    fi
+  done
+}
+
 ARCHIVE_HASH_CODE='import hashlib, sys
 digest = hashlib.sha256()
 with open(sys.argv[1], "rb") as archive:
@@ -181,7 +254,7 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   # have at most about 100 characters, and Termux uses a long temporary directory.
   SSH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pcs.XXXXXX")"
   SSH_SOCKET=""
-  trap 'close_ssh; rm -f -- "${SYNC_ARCHIVE}"; rmdir -- "${SSH_DIR}" 2>/dev/null || true' EXIT
+  trap 'stop_jobs; close_ssh; rm -f -- "${SYNC_ARCHIVE}"; rm -rf -- "${SSH_DIR}"' EXIT
   # Debian packages carry the code-only payload. Checkouts and wheels also ship examples.
   RESOURCE_PATHS=(phonecluster_cli.py scripts)
   if [[ -d "${REPO_ROOT}/examples" ]]; then
@@ -217,10 +290,12 @@ fi
 pin_node_tls_from_json() {
   local node_id="$1"
   local raw_json="$2"
-  python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${node_id}" "${raw_json}" <<'PY'
+  python3 - "${CONFIG_PATH}" "${MODULE_ROOT}" "${node_id}" "${raw_json}" "${SSH_DIR}/pin.lock" <<'PY'
 import json, sys
-cfg_path, module_root, node_id, raw = sys.argv[1:]
+from pathlib import Path
+cfg_path, module_root, node_id, raw, lock_path = sys.argv[1:]
 sys.path.insert(0, module_root)
+from phonecluster.config import exclusive_file_lock
 from phonecluster.workertls import format_fingerprint, pin_node_fingerprint, short_fingerprint
 
 lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith("{")]
@@ -234,7 +309,8 @@ if not isinstance(info, dict) or not info.get("available") or not info.get("fing
     print(f"       The Master refuses it unless you allow legacy HTTP: pc tls allow-http {node_id}", file=sys.stderr)
     raise SystemExit(0)
 try:
-    res = pin_node_fingerprint(cfg_path, node_id, info["fingerprint"])
+    with exclusive_file_lock(Path(lock_path)):  # several phones may be pinned at the same moment
+        res = pin_node_fingerprint(cfg_path, node_id, info["fingerprint"])
 except Exception as exc:
     print(f"  TLS: ERROR: could not persist certificate pin for '{node_id}': {exc}", file=sys.stderr)
     raise SystemExit(1)
@@ -299,8 +375,7 @@ stop_plain_local_worker() {
   rm -f -- "${LOCAL_PID_FILE}"
   if command -v pkill >/dev/null 2>&1; then
     NODE_ID_RE="${NODE_ID//./\\.}"
-    pkill -f "phonecluster_cli\.py.*worker --node-id ${NODE_ID_RE}(\$| )" 2>/dev/null || true
-    sleep 0.2
+    pkill -f "phonecluster_cli\.py.*worker --node-id ${NODE_ID_RE}(\$| )" 2>/dev/null && sleep 0.2 || true
   fi
 }
 
@@ -326,122 +401,15 @@ restart_system_worker() {
   return 1
 }
 
-NODE_COUNT=0
-while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; do
-  [[ -z "${NODE_ID}" ]] && continue
-  TARGET="${HOST}"
-  [[ -n "${SSH_USER}" ]] && TARGET="${SSH_USER}@${HOST}"
-
-  if [[ "${IS_LOCAL_MASTER}" == "1" ]]; then
-    if [[ "${DRY_RUN}" -eq 1 ]]; then
-      echo "Would ensure/pin local TLS certificate and restart local Master worker '${NODE_ID}' (${ROLE}) directly (no SSH)"
-      continue
-    fi
-
-    echo "=== Syncing local Master '${NODE_ID}' (${ROLE}) locally (no SSH) ==="
-    LOCAL_RUN_DIR="${REPO_ROOT}"
-    if [[ "${REMOTE_DIR_EXPLICIT}" -eq 1 ]]; then
-      case "${REMOTE_DIR}" in
-        '~') EXPANDED_RDIR="${HOME}" ;;
-        '~/'*) EXPANDED_RDIR="${HOME}/${REMOTE_DIR#??}" ;;
-        *) EXPANDED_RDIR="${REMOTE_DIR}" ;;
-      esac
-      SAME_AS_REPO="$(python3 -c 'import os, sys; print("1" if os.path.realpath(sys.argv[1]) == os.path.realpath(sys.argv[2]) else "0")' "${EXPANDED_RDIR}" "${REPO_ROOT}")"
-      if [[ "${SAME_AS_REPO}" != "1" ]]; then
-        LOCAL_RUN_DIR="${EXPANDED_RDIR}"
-        mkdir -p "${LOCAL_RUN_DIR}/config" "${LOCAL_RUN_DIR}/logs"
-        python3 -c "${ARCHIVE_SAFE_CHECK}" "${SYNC_ARCHIVE}" "${LOCAL_RUN_DIR}"
-        if tar --help 2>&1 | grep -q -- '--warning'; then
-          tar --warning=no-timestamp -xf "${SYNC_ARCHIVE}" -C "${LOCAL_RUN_DIR}"
-        else
-          tar -xf "${SYNC_ARCHIVE}" -C "${LOCAL_RUN_DIR}"
-        fi
-      fi
-    fi
-
-    TLS_JSON="$(
-      PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
-        python3 -m phonecluster.workertls ensure --node-id "${NODE_ID}" || true
-    )"
-    pin_node_tls_from_json "${NODE_ID}" "${TLS_JSON}"
-
-    LOCAL_LOG_DIR="${LOCAL_RUN_DIR}/logs"
-    LOCAL_PID_FILE="${LOCAL_LOG_DIR}/worker-${NODE_ID}.pid"
-    mkdir -p "${LOCAL_LOG_DIR}"
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    LOCAL_UT_UNIT="${HOME}/.config/systemd/user/phonecluster-worker.service"
-    LOCAL_RESTARTED_SYSTEMD=0
-    if [[ -f "${LOCAL_UT_UNIT}" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-      if grep -Fq -- "--node-id ${NODE_ID}" "${LOCAL_UT_UNIT}" 2>/dev/null; then
-        if systemctl --user is-active --quiet phonecluster-worker.service 2>/dev/null || systemctl --user is-enabled --quiet phonecluster-worker.service 2>/dev/null; then
-          systemctl --user daemon-reload >/dev/null 2>&1 || true
-          systemctl --user restart phonecluster-worker.service
-          echo "Restarted local systemd --user phonecluster-worker.service for '${NODE_ID}'"
-          PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m phonecluster.autostart linger || true
-          LOCAL_RESTARTED_SYSTEMD=1
-        fi
-      fi
-    fi
-    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 \
-        && systemctl is-enabled --quiet phonecluster-worker.service 2>/dev/null \
-        && systemctl cat phonecluster-worker.service 2>/dev/null | grep -Eq -- "--node-id ${NODE_ID//./\\.}( |\$)"; then
-      if ! restart_system_worker; then
-        echo "ERROR: could not restart the Master worker service. Run: sudo systemctl restart phonecluster-worker" >&2
-        exit 1
-      fi
-      echo "Restarted the system service phonecluster-worker for '${NODE_ID}'"
-      LOCAL_RESTARTED_SYSTEMD=1
-    fi
-    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]]; then
-      stop_plain_local_worker
-      # A plain background process would be gone after a reboot: let systemd run the worker where it can.
-      if PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m phonecluster.autostart ensure \
-          --node-id "${NODE_ID}" --repo-dir "${LOCAL_RUN_DIR}" --config "${ABS_CONFIG_PATH}"; then
-        echo "Started local Master worker '${NODE_ID}' as a service (phonecluster-worker)"
-        LOCAL_RESTARTED_SYSTEMD=1
-      fi
-    fi
-    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]]; then
-      (
-        cd "${LOCAL_RUN_DIR}"
-        nohup python3 "${LOCAL_RUN_DIR}/phonecluster_cli.py" \
-          --config "${ABS_CONFIG_PATH}" \
-          worker --node-id "${NODE_ID}" \
-          >> "${LOCAL_LOG_DIR}/worker-${NODE_ID}.log" 2>&1 < /dev/null &
-        echo "$!" > "${LOCAL_PID_FILE}"
-      )
-      NEW_PID="$(cat "${LOCAL_PID_FILE}" 2>/dev/null || true)"
-      sleep 0.4
-      if [[ -z "${NEW_PID}" ]] || ! kill -0 "${NEW_PID}" 2>/dev/null; then
-        echo "ERROR: Local Master worker '${NODE_ID}' exited immediately! Recent log:" >&2
-        tail -n 12 "${LOCAL_LOG_DIR}/worker-${NODE_ID}.log" >&2 || true
-        exit 1
-      fi
-      echo "Started local Master worker '${NODE_ID}' (PID ${NEW_PID})"
-    fi
-    continue
-  fi
-
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "Would transfer code and config, pin the TLS certificate, then restart '${NODE_ID}' (${ROLE}) at ${TARGET}:${SSH_PORT}"
-    continue
-  fi
-
-  echo "=== Syncing '${NODE_ID}' (${ROLE}) -> ${TARGET}:${SSH_PORT} ==="
-
-  if [[ "${SETUP_KEYS}" -eq 1 ]]; then
-    ssh-copy-id -p "${SSH_PORT}" -- "${TARGET}"
-  fi
-
-  close_ssh
-  SSH_SOCKET="${SSH_DIR}/$((++NODE_COUNT))"
+# Transfers code and config to the current remote node, pins its certificate and restarts its worker.
+sync_remote_node() {
+  SSH_SOCKET="${SSH_DIR}/${SOCKET_NAME}"
   SSH_SHARED=(-o ControlMaster=auto -o ControlPath="${SSH_SOCKET}" -o ControlPersist=60)
   # ssh refuses a socket path that is too long (it adds 17 characters): use separate connections then.
   if (( ${#SSH_SOCKET} > 80 )); then SSH_SHARED=(-o ControlPath=none); fi
+  SSH_SHARED+=(${SSH_ASK[@]+"${SSH_ASK[@]}"})
 
-  # POSIX-safe single-quote escaping via Python shlex.quote (immune to spaces/metacharacters/quotes)
-  SQ_RDIR="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${REMOTE_DIR}")"
-  SQ_NID="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${NODE_ID}")"
+  local SQ_NID="'${NODE_ID}'"  # load_config allows only letters, digits, dot, dash and underscore
 
   # Use POSIX shell syntax for the remote command, including Termux and Ubuntu Touch shells.
   REMOTE_PATH="set -eu; RDIR=${SQ_RDIR}; case \"\$RDIR\" in '~') RDIR=\"\$HOME\" ;; '~/'*) RDIR=\"\$HOME/\${RDIR#??}\" ;; esac"
@@ -556,7 +524,9 @@ PY
   fi
   printf '%s\n' "${SCOPED_CFG}" \
     | ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" \
-      "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.config_transfer config/cluster.json --expect '${REMOTE_REVISION}'"
+      "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.config_transfer config/cluster.json --expect '${REMOTE_REVISION}'
+# Compile the new code while the old worker still runs: on a phone that takes seconds.
+python3 -c '${WARM_UP_CODE}' >/dev/null 2>&1 || true"
 
   # Restart worker daemon cleanly on remote node (arguments pre-quoted via shlex.quote so spaces/metachars stay literal)
   ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" "bash -s -- ${SQ_NID} ${SQ_RDIR}" <<'REMOTE'
@@ -620,8 +590,7 @@ fi
 # Also clean up any orphaned worker for the same node_id started outside PID file
 if command -v pkill >/dev/null 2>&1; then
   NODE_ID_RE="${NODE_ID//./\\.}"
-  pkill -f "phonecluster_cli\.py.*worker --node-id ${NODE_ID_RE}(\$| )" 2>/dev/null || true
-  sleep 0.2
+  pkill -f "phonecluster_cli\.py.*worker --node-id ${NODE_ID_RE}(\$| )" 2>/dev/null && sleep 0.2 || true
 fi
 
 cd "${REMOTE_DIR}"
@@ -639,7 +608,140 @@ if ! kill -0 "${NEW_PID}" 2>/dev/null; then
 fi
 echo "Started worker '${NODE_ID}' (PID ${NEW_PID})"
 REMOTE
+}
+
+# Python code that makes Python load, and therefore compile and save, all the code a worker starts with.
+WARM_UP_CODE='import phonecluster.cli, phonecluster.worker'
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  # POSIX-safe single-quote escaping via Python shlex.quote (immune to spaces/metacharacters/quotes)
+  SQ_RDIR="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "${REMOTE_DIR}")"
+fi
+
+PARALLEL=0
+if [[ "${SETUP_KEYS}" -eq 0 ]] && (( $(printf '%s\n' "${NODES_PSV}" | grep -vcE '\|master\|[01]$') > 1 )); then
+  PARALLEL=1
+fi
+
+NODE_COUNT=0
+while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; do
+  [[ -z "${NODE_ID}" ]] && continue
+  TARGET="${HOST}"
+  [[ -n "${SSH_USER}" ]] && TARGET="${SSH_USER}@${HOST}"
+  NODE_COUNT=$((NODE_COUNT + 1))
+  SOCKET_NAME="${NODE_COUNT}"
+
+  if [[ "${IS_LOCAL_MASTER}" == "1" ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "Would ensure/pin local TLS certificate and restart local Master worker '${NODE_ID}' (${ROLE}) directly (no SSH)"
+      continue
+    fi
+
+    report_jobs 0
+    echo "=== Syncing local Master '${NODE_ID}' (${ROLE}) locally (no SSH) ==="
+    LOCAL_RUN_DIR="${REPO_ROOT}"
+    if [[ "${REMOTE_DIR_EXPLICIT}" -eq 1 ]]; then
+      case "${REMOTE_DIR}" in
+        '~') EXPANDED_RDIR="${HOME}" ;;
+        '~/'*) EXPANDED_RDIR="${HOME}/${REMOTE_DIR#??}" ;;
+        *) EXPANDED_RDIR="${REMOTE_DIR}" ;;
+      esac
+      SAME_AS_REPO="$(python3 -c 'import os, sys; print("1" if os.path.realpath(sys.argv[1]) == os.path.realpath(sys.argv[2]) else "0")' "${EXPANDED_RDIR}" "${REPO_ROOT}")"
+      if [[ "${SAME_AS_REPO}" != "1" ]]; then
+        LOCAL_RUN_DIR="${EXPANDED_RDIR}"
+        mkdir -p "${LOCAL_RUN_DIR}/config" "${LOCAL_RUN_DIR}/logs"
+        python3 -c "${ARCHIVE_SAFE_CHECK}" "${SYNC_ARCHIVE}" "${LOCAL_RUN_DIR}"
+        if tar --help 2>&1 | grep -q -- '--warning'; then
+          tar --warning=no-timestamp -xf "${SYNC_ARCHIVE}" -C "${LOCAL_RUN_DIR}"
+        else
+          tar -xf "${SYNC_ARCHIVE}" -C "${LOCAL_RUN_DIR}"
+        fi
+      fi
+    fi
+
+    TLS_JSON="$(
+      PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+        python3 -m phonecluster.workertls ensure --node-id "${NODE_ID}" || true
+    )"
+    pin_node_tls_from_json "${NODE_ID}" "${TLS_JSON}"
+
+    (cd "${LOCAL_RUN_DIR}" && python3 -c "${WARM_UP_CODE}") > /dev/null 2>&1 || true  # compile before the restart
+
+    LOCAL_LOG_DIR="${LOCAL_RUN_DIR}/logs"
+    LOCAL_PID_FILE="${LOCAL_LOG_DIR}/worker-${NODE_ID}.pid"
+    mkdir -p "${LOCAL_LOG_DIR}"
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    LOCAL_UT_UNIT="${HOME}/.config/systemd/user/phonecluster-worker.service"
+    LOCAL_RESTARTED_SYSTEMD=0
+    if [[ -f "${LOCAL_UT_UNIT}" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+      if grep -Fq -- "--node-id ${NODE_ID}" "${LOCAL_UT_UNIT}" 2>/dev/null; then
+        if systemctl --user is-active --quiet phonecluster-worker.service 2>/dev/null || systemctl --user is-enabled --quiet phonecluster-worker.service 2>/dev/null; then
+          systemctl --user daemon-reload >/dev/null 2>&1 || true
+          systemctl --user restart phonecluster-worker.service
+          echo "Restarted local systemd --user phonecluster-worker.service for '${NODE_ID}'"
+          PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m phonecluster.autostart linger || true
+          LOCAL_RESTARTED_SYSTEMD=1
+        fi
+      fi
+    fi
+    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 \
+        && systemctl is-enabled --quiet phonecluster-worker.service 2>/dev/null \
+        && systemctl cat phonecluster-worker.service 2>/dev/null | grep -Eq -- "--node-id ${NODE_ID//./\\.}( |\$)"; then
+      if ! restart_system_worker; then
+        echo "ERROR: could not restart the Master worker service. Run: sudo systemctl restart phonecluster-worker" >&2
+        exit 1
+      fi
+      echo "Restarted the system service phonecluster-worker for '${NODE_ID}'"
+      LOCAL_RESTARTED_SYSTEMD=1
+    fi
+    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]]; then
+      stop_plain_local_worker
+      # A plain background process would be gone after a reboot: let systemd run the worker where it can.
+      if PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m phonecluster.autostart ensure \
+          --node-id "${NODE_ID}" --repo-dir "${LOCAL_RUN_DIR}" --config "${ABS_CONFIG_PATH}"; then
+        echo "Started local Master worker '${NODE_ID}' as a service (phonecluster-worker)"
+        LOCAL_RESTARTED_SYSTEMD=1
+      fi
+    fi
+    if [[ "${LOCAL_RESTARTED_SYSTEMD}" -eq 0 ]]; then
+      (
+        cd "${LOCAL_RUN_DIR}"
+        nohup python3 "${LOCAL_RUN_DIR}/phonecluster_cli.py" \
+          --config "${ABS_CONFIG_PATH}" \
+          worker --node-id "${NODE_ID}" \
+          >> "${LOCAL_LOG_DIR}/worker-${NODE_ID}.log" 2>&1 < /dev/null &
+        echo "$!" > "${LOCAL_PID_FILE}"
+      )
+      NEW_PID="$(cat "${LOCAL_PID_FILE}" 2>/dev/null || true)"
+      sleep 0.4
+      if [[ -z "${NEW_PID}" ]] || ! kill -0 "${NEW_PID}" 2>/dev/null; then
+        echo "ERROR: Local Master worker '${NODE_ID}' exited immediately! Recent log:" >&2
+        tail -n 12 "${LOCAL_LOG_DIR}/worker-${NODE_ID}.log" >&2 || true
+        exit 1
+      fi
+      echo "Started local Master worker '${NODE_ID}' (PID ${NEW_PID})"
+    fi
+    continue
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "Would transfer code and config, pin the TLS certificate, then restart '${NODE_ID}' (${ROLE}) at ${TARGET}:${SSH_PORT}"
+    continue
+  fi
+
+  if [[ "${PARALLEL}" -eq 1 && "${ROLE}" != "master" ]]; then
+    start_job
+    report_jobs $((SYNC_JOBS - 1))
+    continue
+  fi
+  report_jobs 0
+  echo "=== Syncing '${NODE_ID}' (${ROLE}) -> ${TARGET}:${SSH_PORT} ==="
+  if [[ "${SETUP_KEYS}" -eq 1 ]]; then
+    ssh-copy-id -p "${SSH_PORT}" -- "${TARGET}"
+  fi
+  sync_node_here
+  [[ "${SYNC_RC}" -eq 0 ]] || exit "${SYNC_RC}"
 done 3<<< "${NODES_PSV}"
+report_jobs 0
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   exit 0
