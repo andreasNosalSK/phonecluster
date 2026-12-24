@@ -113,6 +113,23 @@ class PhoneCallsTest(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(log.read_text().split(), wanted)
 
+    def test_a_fresh_debian_gets_its_package_lists_first(self) -> None:
+        for update_works in (True, False):
+            with self.subTest(update_works=update_works), tempfile.TemporaryDirectory() as tmp:
+                script = adb_setup.render_phone_setup_script(
+                    run_key="0" * 16, channel="shell", master="127.0.0.1:1", bundle_sha256="0" * 64,
+                    bundle_path="/tmp/pc-setup/phonecluster.tar.gz")
+                part = script.split("# 1. Packages\n", 1)[1].split("step packages", 1)[0]
+                log = Path(tmp, "log")
+                prelude = (
+                    "CHANNEL=shell; UPGRADE=0; id() { echo 0; }; fail() { exit 9; }\n"
+                    'command() { [ "$2" = apt-get ]; }\n'  # neither python3 nor openssl is there yet
+                    f'apt-get() {{ echo "$1" >> {log}; [ "$1" != update ] || {str(update_works).lower()}; }}\n'
+                )
+                res = subprocess.run(["bash", "-c", prelude + part], capture_output=True, text=True, timeout=20)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(log.read_text().split(), ["update", "install"])
+
 
 if __name__ == "__main__":
     unittest.main()

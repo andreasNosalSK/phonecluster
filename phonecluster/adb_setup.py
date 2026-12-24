@@ -516,6 +516,7 @@ if [ "$CHANNEL" = termux ]; then
 else
   if ! command -v python3 >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
     if [ "$(id -u)" = 0 ] && command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq </dev/null || true  # a fresh Debian has no package lists; what is installed may still do
       DEBIAN_FRONTEND=noninteractive apt-get install -y python3 openssl ca-certificates </dev/null \\
         || fail packages "apt-get install python3 openssl failed"
     else
