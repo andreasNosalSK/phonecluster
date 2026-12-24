@@ -13,9 +13,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from phonecluster.dashboard import DASHBOARD_HTML, _split_dashboard_page
+from phonecluster.dashboard import _DASHBOARD_UTF8, _split_dashboard_page
 
-PAGE_FILES = _split_dashboard_page(DASHBOARD_HTML)  # what a browser really gets
+PAGE_FILES = _split_dashboard_page(_DASHBOARD_UTF8)  # what a browser really gets
 
 
 class DashboardControls(unittest.TestCase):

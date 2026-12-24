@@ -13297,15 +13297,24 @@ def _with_app_categories(page: str) -> str:
     return page
 
 
-DASHBOARD_HTML = _with_app_categories(DASHBOARD_HTML)
+# Kept as UTF-8: a few emoji make Python store the text with 4 bytes for every character (2.8 MB instead of 0.7).
+_DASHBOARD_UTF8 = _with_app_categories(DASHBOARD_HTML).encode("utf-8")
+del DASHBOARD_HTML
+
+
+def __getattr__(name: str) -> Any:
+    """`DASHBOARD_HTML` as text, for the few who read it (tests); see `_DASHBOARD_UTF8`."""
+    if name == "DASHBOARD_HTML":
+        return _DASHBOARD_UTF8.decode("utf-8")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _DASHBOARD_FILES_LOCK = threading.Lock()
 _DASHBOARD_FILES: dict[str, tuple[str, bytes, bytes]] | None = None
 
 
-def _split_dashboard_page(page: str) -> dict[str, tuple[str, bytes]]:
-    """DASHBOARD_HTML as the files a browser loads: {path: (content type, body)} for the page and its script.
+def _split_dashboard_page(page: bytes) -> dict[str, tuple[str, bytes]]:
+    """The dashboard page as the files a browser loads: {path: (content type, body)} for the page and its script.
 
     A browser keeps a script file together with its compiled form, which it cannot do for a script inside a page.
     The file is named after its content, so it never has to be asked for again and an update gives it a new name.
@@ -13313,20 +13322,20 @@ def _split_dashboard_page(page: str) -> dict[str, tuple[str, bytes]]:
     """
     from .pwa_assets import MOBILE_PWA_CSS, PWA_CSS_PATH
 
-    head, _, rest = page.partition("\n<script>\n")
-    script, _, tail = rest.partition("</script>\n")
-    css_link = f'<link rel="stylesheet" href="{PWA_CSS_PATH}" />\n'
-    title_end = "</title>\n"
-    if not script or "<script" in tail or head.count(css_link) != 1 or head.count(title_end) != 1:
+    head, _, rest = page.partition(b"\n<script>\n")
+    script, _, tail = rest.partition(b"</script>\n")
+    css_link = f'<link rel="stylesheet" href="{PWA_CSS_PATH}" />\n'.encode("ascii")
+    title_end = b"</title>\n"
+    if not script or b"<script" in tail or head.count(css_link) != 1 or head.count(title_end) != 1:
         raise RuntimeError("the dashboard page changed: its script or its mobile styles are not where they should be")
-    body = script.encode("utf-8")
-    path = f"/pwa/app-{_body_digest(body)}.js"
-    head = head.replace(css_link, f"<style>\n{MOBILE_PWA_CSS}</style>\n")
+    path = f"/pwa/app-{_body_digest(script)}.js"
+    head = head.replace(css_link, f"<style>\n{MOBILE_PWA_CSS}</style>\n".encode("utf-8"))
     # `defer`: fetched while the page is read, and run after it, as when it stood at the end of the page.
-    head = head.replace(title_end, f'{title_end}<script defer src="{path}" onerror="scriptMissing()"></script>\n')
+    tag = f'<script defer src="{path}" onerror="scriptMissing()"></script>\n'.encode("ascii")
+    head = head.replace(title_end, title_end + tag)
     return {
-        "/": ("text/html; charset=utf-8", f"{head}\n{tail}".encode("utf-8")),
-        path: ("application/javascript; charset=utf-8", body),
+        "/": ("text/html; charset=utf-8", head + b"\n" + tail),
+        path: ("application/javascript; charset=utf-8", script),
     }
 
 
@@ -13344,7 +13353,7 @@ def _dashboard_file(path: str) -> tuple[str, bytes, bytes] | None:
             if files is None:
                 files = _DASHBOARD_FILES = {
                     name: (ctype, raw, gzip.compress(raw, compresslevel=9, mtime=0))
-                    for name, (ctype, raw) in _split_dashboard_page(DASHBOARD_HTML).items()
+                    for name, (ctype, raw) in _split_dashboard_page(_DASHBOARD_UTF8).items()
                 }
     return files.get("/" if path == "/index.html" else path)
 

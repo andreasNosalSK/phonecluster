@@ -10,8 +10,9 @@ import threading
 import unittest
 from pathlib import Path
 
+from phonecluster import dashboard
 from phonecluster.config import ClusterConfig, NodeConfig, save_config
-from phonecluster.dashboard import DASHBOARD_HTML, DashboardHTTPServer, _split_dashboard_page
+from phonecluster.dashboard import DASHBOARD_HTML, _DASHBOARD_UTF8, DashboardHTTPServer, _split_dashboard_page
 from phonecluster.master import MasterController
 from phonecluster.pwa_assets import MOBILE_PWA_CSS
 
@@ -81,7 +82,7 @@ class TestKeptByTheBrowser(PageServer):
 
 class TestSplitPage(unittest.TestCase):
     def test_nothing_of_the_page_is_lost(self) -> None:
-        files = _split_dashboard_page(DASHBOARD_HTML)
+        files = _split_dashboard_page(_DASHBOARD_UTF8)
         (page_path, (_type, page)), (script_path, (_type, script)) = files.items()
         self.assertEqual(page_path, "/")
         text = page.decode("utf-8")
@@ -93,20 +94,26 @@ class TestSplitPage(unittest.TestCase):
         self.assertEqual(len(text) + len(big), len(DASHBOARD_HTML))
         self.assertEqual(DASHBOARD_HTML.replace(big, ""), text)
 
+    def test_text_form_is_the_same_page_and_is_not_kept(self) -> None:
+        self.assertEqual(DASHBOARD_HTML.encode("utf-8"), _DASHBOARD_UTF8)
+        self.assertNotIn("DASHBOARD_HTML", vars(dashboard), "4 bytes per character: 2.8 MB")
+        with self.assertRaises(AttributeError):
+            dashboard.no_such_name  # noqa: B018
+
     def test_page_waits_for_no_other_file(self) -> None:
-        page = _split_dashboard_page(DASHBOARD_HTML)["/"][1].decode("utf-8")
+        page = _split_dashboard_page(_DASHBOARD_UTF8)["/"][1].decode("utf-8")
         self.assertNotIn('rel="stylesheet"', page)
         self.assertLess(page.index("overflow-x: hidden;"), page.index("--font-size: 16px"), "same order of styles")
         self.assertEqual(re.findall(r"<script[^>]*src=", page), ["<script defer src="])
         self.assertIn("function scriptMissing()", page)
 
     def test_a_changed_script_gets_a_new_name(self) -> None:
-        old = list(_split_dashboard_page(DASHBOARD_HTML))
-        new = list(_split_dashboard_page(DASHBOARD_HTML.replace("let pollMs = 3000;", "let pollMs = 4000;")))
+        old = list(_split_dashboard_page(_DASHBOARD_UTF8))
+        new = list(_split_dashboard_page(_DASHBOARD_UTF8.replace(b"let pollMs = 3000;", b"let pollMs = 4000;")))
         self.assertNotEqual(old[1], new[1])
 
     def test_a_page_that_cannot_be_split_is_an_error(self) -> None:
-        for broken in (DASHBOARD_HTML.replace("\n<script>\n", "\n<script>"), DASHBOARD_HTML.replace("</title>", "")):
+        for broken in (_DASHBOARD_UTF8.replace(b"\n<script>\n", b"\n<script>"), _DASHBOARD_UTF8.replace(b"</title>", b"")):
             with self.assertRaises(RuntimeError):
                 _split_dashboard_page(broken)
 
