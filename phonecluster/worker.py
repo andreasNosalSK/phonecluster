@@ -2776,6 +2776,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         elif path == "/services/prefetch":
             status, body = self.server.state.supervisor.prefetch_images(payload)
             self._send_json(status, body)
+        elif path == "/services/logs":
+            status, body = self.server.state.supervisor.get_many_service_logs(payload)
+            self._send_json(status, body)
         elif path.startswith("/services/") and path.endswith(("/action", "/action-if-current")):
             svc_name, _, action_route = path[len("/services/"):].rpartition("/")
             if action_route == "action-if-current" and not isinstance(payload.get("if_deployment_id"), str):

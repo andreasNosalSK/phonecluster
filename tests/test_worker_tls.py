@@ -362,6 +362,9 @@ class TestPinnedTLSEndToEnd(unittest.TestCase):
             self.assertEqual(kind, "ok", data)
             self.assertIn("pinned-ok", data["stdout"])
             self.assertEqual(ctrl.apps._worker_request(node, "GET", "/services")[0], 200)
+            code, body = ctrl.apps._worker_request(node, "POST", "/services/logs", payload={"apps": [{"name": "gone", "tail": 5}]})
+            self.assertEqual((code, body["later"]), (200, []))
+            self.assertIn("not found", body["apps"]["gone"]["error"])
             self.assertEqual(workertls.probe_worker_certificate("127.0.0.1", port), self.id_a.fingerprint)
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5)
