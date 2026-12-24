@@ -3502,16 +3502,20 @@ class ServiceSupervisor:
     # Persistent Profile Vault Helpers & Non-Destructive Reload Reconcile
     # ------------------------------------------------------------------
 
+    collects_into = True  # `collect_app_backup_entries` takes `into`
+
     def collect_app_backup_entries(
         self,
         name: str,
         *,
         max_bytes: int = 256 * 1024 * 1024,
         report: dict[str, Any] | None = None,
+        into: Any = None,
     ) -> tuple[dict[str, bytes], bool, str]:
         """Collect bounded persistent config/data for a registered service without stopping it.
 
         Returns `(entries_dict, truncated, warning_str)`. Keys are under `appdata/<name>/...`.
+        With `into`, each file goes to `into[key]` as soon as it was read, and is not kept here.
         An optional report distinguishes intentional exclusions from missing required data.
         """
 
@@ -3544,7 +3548,7 @@ class ServiceSupervisor:
             persistent_dir = svc.persistent_dir
 
         cap = max(64 * 1024, int(max_bytes))
-        entries: dict[str, bytes] = {}
+        entries: Any = {} if into is None else into
         meta_bytes = (json.dumps(meta_dict, indent=2) + "\n").encode("utf-8")
         entries[f"appdata/{clean}/meta.json"] = meta_bytes
         used = len(meta_bytes)
@@ -3613,7 +3617,7 @@ class ServiceSupervisor:
         if reasons.keys() - {"size_limit", "metadata_over_limit"}:
             details = ", ".join(f"{n} {reason.replace('_', ' ')}" for reason, n in sorted(reasons.items()))
             warning = f"App '{clean}' collection failed ({details})."
-        return entries, truncated, warning
+        return (entries if into is None else {}), truncated, warning
 
     def restore_new_app(self, app: str, entries: dict[str, bytes]) -> int:
         """Publish one complete, unregistered volume. Never merge with a previous installation."""
