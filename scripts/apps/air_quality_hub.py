@@ -45,9 +45,11 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -67,6 +69,10 @@ MAX_SSE_CLIENTS = 32
 MAX_ZONES = 64
 MAX_DEVICES = 128
 RETENTION_SEC = 7 * 86400
+ANALYTICS_ROWS = 120  # readings behind the averages, the forecast and the graph
+DB_FLUSH_SEC = 300.0  # readings go to the database in one write per 5 minutes, to spare the phone's flash
+HA_STATE_REPEAT_SEC = 300.0  # an unchanged state goes to MQTT again after this long (the broker may have restarted)
+HA_STATE_RETRY_SEC = 10.0
 REDACTED_VALUE = "***REDACTED***"
 
 _DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -421,6 +427,38 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
         raise
 
 
+def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes, *, retain: bool = False) -> None:
+    """One MQTT 3.1.1 message at QoS 0, without starting `mosquitto_pub` for each one."""
+
+    def text(value: str) -> bytes:
+        raw = value.encode("utf-8")
+        return len(raw).to_bytes(2, "big") + raw
+
+    def packet(kind: int, body: bytes) -> bytes:
+        size, head = len(body), bytearray([kind])
+        while True:
+            size, digit = divmod(size, 128)
+            head.append(digit | (0x80 if size else 0))
+            if not size:
+                return bytes(head) + body
+
+    login = bool(username and password)
+    hello = text("MQTT") + bytes([4, 0xC2 if login else 0x02]) + (30).to_bytes(2, "big") + text(f"pc-{os.getpid()}-{time.time_ns() % 10**9}")
+    if login:
+        hello += text(username) + text(password)
+    with socket.create_connection((host, port), timeout=4.0) as sock:
+        sock.sendall(packet(0x10, hello))
+        reply = b""
+        while len(reply) < 4:
+            chunk = sock.recv(4 - len(reply))
+            if not chunk:
+                raise OSError("the MQTT broker closed the connection")
+            reply += chunk
+        if reply[0] != 0x20 or reply[3] != 0:
+            raise OSError(f"the MQTT broker refused the login (code {reply[3]})")
+        sock.sendall(packet(0x31 if retain else 0x30, text(topic) + payload) + b"\xe0\x00")
+
+
 def compute_aqi(pm25: float, voc_index: float, co2_ppm: float) -> int:
     """Compute composite indoor AQI (0..500) combining PM2.5 EPA scale, VOC index, and CO2."""
     p = max(0.0, float(pm25))
@@ -686,7 +724,13 @@ class AirQualityHub:
 
         # Live runtime state
         self._zones: dict[str, dict[str, Any]] = {}
-        self._ram_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=2000)
+        # The newest readings: (ts, source, voc_index, pm25, co2_ppm, temp_c, humidity_pct, aqi)
+        self._recent_rows: collections.deque[tuple[Any, ...]] = collections.deque(maxlen=ANALYTICS_ROWS)
+        self._unsaved_rows: list[tuple[Any, ...]] = []
+        self._last_flush = 0.0
+        self._last_ha_state = ""
+        self._next_ha_state_at = 0.0
+        self._ha_state_lock = threading.Lock()
         self._current_target_pct: int = 0
         self._last_fan_duty: int = -1
         self._last_dispatched_sig: dict[str, str] = {}
@@ -721,7 +765,7 @@ class AirQualityHub:
         # SSE / TCP stream subscribers
         self._stream_subscribers: list[Callable[[dict[str, Any]], None]] = []
 
-        # SQLite connection (disk when logging_enabled, else in-memory)
+        # SQLite connection (only when logging_enabled; the newest readings are always in memory)
         self._conn: sqlite3.Connection | None = None
         self._init_db()
 
@@ -773,12 +817,15 @@ class AirQualityHub:
     def _init_db(self) -> None:
         with self._lock:
             if self._conn is not None:
+                self._flush_readings_locked()
                 try:
                     self._conn.close()
                 except sqlite3.Error:
                     pass
-            target = str(self.db_path) if self.logging_enabled else ":memory:"
-            self._conn = sqlite3.connect(target, check_same_thread=False)
+                self._conn = None
+            if not self.logging_enabled:
+                return
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS readings (
@@ -801,6 +848,36 @@ class AirQualityHub:
                 self._conn.execute("ALTER TABLE readings ADD COLUMN metrics_json TEXT DEFAULT '{}'")
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_readings_ts ON readings(ts)")
             self._conn.commit()
+            if not self._recent_rows:
+                rows = self._conn.execute(
+                    "SELECT ts, source, voc_index, pm25, co2_ppm, temp_c, humidity_pct, aqi "
+                    "FROM readings ORDER BY id DESC LIMIT ?",
+                    (ANALYTICS_ROWS,),
+                ).fetchall()
+                self._recent_rows.extend(reversed(rows))
+
+    def _flush_readings_locked(self) -> None:
+        """Write the collected readings in one transaction. A full or read-only disk loses history, not control."""
+        self._last_flush = time.monotonic()
+        rows, self._unsaved_rows = self._unsaved_rows, []
+        if self._conn is None or not rows:
+            return
+        try:
+            with self._conn:
+                self._conn.executemany(
+                    "INSERT INTO readings (ts, source, voc_index, pm25, co2_ppm, temp_c, humidity_pct, aqi, metrics_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                # Never later than the server clock, so a future-dated packet cannot wipe history
+                cutoff_ts = min(self._clock(), *(row[0] for row in rows)) - RETENTION_SEC
+                self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff_ts,))
+        except sqlite3.Error as exc:
+            print(f"WARN: could not save {len(rows)} readings: {exc}", flush=True)
+
+    def _flush_if_due_locked(self) -> None:
+        if self._unsaved_rows and time.monotonic() - self._last_flush >= DB_FLUSH_SEC:
+            self._flush_readings_locked()
 
     def set_logging_enabled(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
@@ -861,6 +938,7 @@ class AirQualityHub:
             except OSError:
                 pass
         with self._lock:
+            self._flush_readings_locked()
             if self._conn is not None:
                 try:
                     self._conn.close()
@@ -897,7 +975,7 @@ class AirQualityHub:
     # ------------------------------------------------------------------
 
     def _mqtt_auth_args(self) -> list[str]:
-        """mosquitto_pub/sub login flags for the cluster broker (password auth since PhoneCluster's MQTT hardening)."""
+        """mosquitto_sub login flags for the cluster broker (password auth since PhoneCluster's MQTT hardening)."""
         if self.mqtt_username and self.mqtt_password:
             return ["-u", self.mqtt_username, "-P", self.mqtt_password]
         return []
@@ -910,25 +988,13 @@ class AirQualityHub:
         if self._mqtt_publish_override is not None:
             self._mqtt_publish_override(clean_topic, payload, retain)
             return True
-        if not self.mqtt_host or not shutil.which("mosquitto_pub"):
+        if not self.mqtt_host:
             return False
-        cmd = [
-            "mosquitto_pub",
-            "-h",
-            self.mqtt_host,
-            "-p",
-            str(self.mqtt_port),
-            *self._mqtt_auth_args(),
-            "-t",
-            clean_topic,
-            "-s",
-        ]
-        if retain:
-            cmd.append("-r")
         try:
-            res = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, timeout=4.0)
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
+            mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
+                                clean_topic, payload.encode("utf-8"), retain=retain)
+            return True
+        except (OSError, ValueError):
             return False
 
     def _http_call(
@@ -1338,7 +1404,7 @@ class AirQualityHub:
             item: tuple[dict[str, Any], dict[str, Any], str] | None = None
             with self._dispatch_cond:
                 while not self._dispatch_queue and not self._stop.is_set():
-                    self._dispatch_cond.wait(timeout=1.0)
+                    self._dispatch_cond.wait()
                 if self._stop.is_set():
                     break
                 if self._dispatch_queue:
@@ -1690,28 +1756,11 @@ class AirQualityHub:
             hum_val = parsed_metrics.get("humidity_pct", z["metrics"].get("humidity_pct", 45.0))
             aqi = compute_aqi(pm25_val, voc_val, co2_val)
 
-            row_dict = {
-                "ts": ts,
-                "source": source,
-                "voc_index": voc_val,
-                "pm25": pm25_val,
-                "co2_ppm": co2_val,
-                "temp_c": temp_val,
-                "humidity_pct": hum_val,
-                "aqi": aqi,
-                "metrics": dict(parsed_metrics),
-            }
-            self._ram_history.append(row_dict)
+            row = (ts, source, voc_val, pm25_val, co2_val, temp_val, hum_val, aqi)
+            self._recent_rows.append(row)
             if self._conn is not None:
-                self._conn.execute(
-                    "INSERT INTO readings (ts, source, voc_index, pm25, co2_ppm, temp_c, humidity_pct, aqi, metrics_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (ts, source, voc_val, pm25_val, co2_val, temp_val, hum_val, aqi, json.dumps(parsed_metrics)),
-                )
-                # Use server clock (not untrusted client ts) so a future-dated packet cannot wipe history
-                cutoff_ts = min(ts, now_clock) - RETENTION_SEC
-                self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff_ts,))
-                self._conn.commit()
+                self._unsaved_rows.append((*row, json.dumps(parsed_metrics)))
+                self._flush_if_due_locked()
 
             # Track PCB thermal delta heat-soak per zone (never mixes temp_c from zone A with pcb_temp from zone B!)
             z_derived = compute_derived_metrics(z["metrics"])
@@ -1768,18 +1817,7 @@ class AirQualityHub:
         return fused, zones_view, stale_sources
 
     def _compute_legacy_analytics_locked(self) -> dict[str, Any]:
-        if self._conn is not None:
-            cur = self._conn.execute(
-                "SELECT ts, source, voc_index, pm25, co2_ppm, temp_c, humidity_pct, aqi "
-                "FROM readings ORDER BY id DESC LIMIT 120"
-            )
-            rows = list(reversed(cur.fetchall()))
-        else:
-            rows = [
-                (r["ts"], r["source"], r["voc_index"], r["pm25"], r["co2_ppm"], r["temp_c"], r["humidity_pct"], r["aqi"])
-                for r in list(self._ram_history)[-120:]
-            ]
-
+        rows = list(self._recent_rows)
         if not rows:
             return {
                 "latest": None,
@@ -1996,6 +2034,7 @@ class AirQualityHub:
     def tick(self) -> dict[str, Any]:
         """Advance time-based watchdogs (staleness, sanitizer timers, override expiry) and dispatch changes."""
         with self._lock:
+            self._flush_if_due_locked()
             snap = self._evaluate_locked(self._clock(), dispatch=True)
         self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
@@ -2144,7 +2183,17 @@ class AirQualityHub:
             "derived": snapshot["derived"],
             "thresholds": snapshot["thresholds"],
         }
-        self._mqtt_publish("phonecluster/aq/state", json.dumps(compact), retain=True)
+        state = json.dumps(compact)
+        with self._ha_state_lock:
+            # The topic is retained, so sending the same state again tells nobody anything new.
+            # `_last_ha_state` is "" after a failure: then every state waits, so that an absent broker
+            # does not hold up each sensor reading for the length of a connection timeout.
+            waiting = time.monotonic() < self._next_ha_state_at
+            if waiting and self._last_ha_state in ("", state):
+                return
+            sent = self._mqtt_publish("phonecluster/aq/state", state, retain=True)
+            self._last_ha_state = state if sent else ""
+            self._next_ha_state_at = time.monotonic() + (HA_STATE_REPEAT_SEC if sent else HA_STATE_RETRY_SEC)
 
     # ------------------------------------------------------------------
     # MQTT Listener & Prometheus / Report Exports
@@ -2636,13 +2685,17 @@ class AirQualityTcpServer:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((self.host, self.port))
         sock.listen(16)
-        sock.settimeout(0.5)
         self._sock = sock
         self._thread = threading.Thread(target=self._accept_loop, name="airq-tcp", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)  # wakes the thread waiting in accept()
+            except OSError:
+                pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         if self._sock is not None:
@@ -2657,10 +2710,11 @@ class AirQualityTcpServer:
         while not self._stop.is_set():
             try:
                 conn, _addr = self._sock.accept()
-            except socket.timeout:
-                continue
             except OSError:
-                break
+                if self._stop.is_set():
+                    break
+                self._stop.wait(0.5)  # out of file handles, or a client that already left
+                continue
             if not self._sem.acquire(blocking=False):
                 try:
                     conn.sendall(b'{"error":"too many clients"}\n')
@@ -2773,6 +2827,8 @@ class AirQualityTcpServer:
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8182"))
     tcp_port = int(os.environ.get("TCP_PORT", "8183"))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
@@ -2817,7 +2873,7 @@ def main() -> None:
         flush=True,
     )
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:
