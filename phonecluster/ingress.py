@@ -59,11 +59,12 @@ _RELAY_MAX_BURST_READS = 4
 # websockets stay small.
 _RELAY_FIRST_CHUNK_BYTES = 8 * 1024
 # Bulk transfers between two plain sockets go through a kernel pipe (splice), without copying the
-# bytes into Python. Small and idle connections never take this path. Not used on Android, where a
-# forbidden system call can kill the process instead of failing.
+# bytes into Python. Small and idle connections never take this path. On Android a forbidden system
+# call can kill the process instead of failing, so there it stays off until _AndroidSplice tried it.
 _SPLICE_AFTER_BYTES = 1024 * 1024
 _SPLICE_PIPE_BYTES = 1024 * 1024
-_HAS_SPLICE = hasattr(os, "splice") and sys.platform == "linux" and not hasattr(sys, "getandroidapilevel")
+_ON_ANDROID = hasattr(sys, "getandroidapilevel")
+_HAS_SPLICE = hasattr(os, "splice") and sys.platform == "linux" and not _ON_ANDROID
 _SPLICE_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOSYS, errno.EPERM, errno.EACCES, errno.EOPNOTSUPP})
 _SPLICE_SLOTS = threading.BoundedSemaphore(32)  # each slot holds two file descriptors
 # Linux wakes accept() and select() when another thread shuts the socket down, so idle listeners need
@@ -108,9 +109,98 @@ def _shutdown(sock: Any, how: int) -> None:
         pass
 
 
+_SPLICE_PROBE_DATA = bytes(range(256)) * 32
+_SPLICE_PROBE_TIMEOUT_SEC = 20.0  # an old phone under load needs a few seconds to start Python
+# Moves the test data the way the relay does (same flags, non-blocking sockets), then prints what arrived.
+_SPLICE_PROBE_CODE = """
+import fcntl, os, select, socket, sys
+def pair():
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        a = socket.create_connection(srv.getsockname())
+        b = srv.accept()[0]
+    a.setblocking(False)
+    b.setblocking(False)
+    return a, b
+data = bytes(range(256)) * 32
+source, relay_in = pair()
+relay_out, sink = pair()
+r, w = os.pipe()
+try:
+    fcntl.fcntl(w, getattr(fcntl, "F_SETPIPE_SZ", 1031), 1048576)
+except OSError:
+    pass
+flags = os.SPLICE_F_MOVE | os.SPLICE_F_NONBLOCK
+source.sendall(data)
+got = b""
+while len(got) < len(data):
+    select.select([relay_in], [], [])
+    n = os.splice(relay_in.fileno(), w, 1048576, flags=flags)
+    if not n:
+        sys.exit(1)
+    while n:
+        select.select([], [relay_out], [])
+        n -= os.splice(r, relay_out.fileno(), n, flags=flags)
+    select.select([sink], [], [])
+    got += sink.recv(65536)
+sys.stdout.buffer.write(got)
+"""
+
+
+def _splice_works_in_child() -> bool:
+    """Try splice in a separate Python process, which a system call filter may kill without harm."""
+    import subprocess
+
+    if not sys.executable:
+        return False
+    try:
+        done = subprocess.run([sys.executable, "-I", "-S", "-c", _SPLICE_PROBE_CODE], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=_SPLICE_PROBE_TIMEOUT_SEC)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and done.stdout == _SPLICE_PROBE_DATA
+
+
+class _AndroidSplice:
+    """Turns splice on for later transfers once a child process proved that it works on this phone.
+
+    Asked at most once per process, by the first transfer that is large enough. That transfer does not
+    wait for the answer and is copied as before.
+    """
+
+    def __init__(self, possible: bool) -> None:
+        self.unasked = possible
+        self._lock = threading.Lock()
+
+    def ask(self) -> None:
+        with self._lock:
+            if not self.unasked:
+                return
+            self.unasked = False
+        try:
+            threading.Thread(target=self._run, name="splice-probe", daemon=True).start()
+        except RuntimeError:
+            pass  # no thread to spare: keep copying
+
+    @staticmethod
+    def _run() -> None:
+        global _HAS_SPLICE
+        works = _splice_works_in_child()
+        LOG.info("Kernel relaying (splice) %s on this phone", "works" if works else "is not available")
+        if works:
+            _HAS_SPLICE = True
+
+
+_ANDROID_SPLICE = _AndroidSplice(_ON_ANDROID and hasattr(os, "splice"))
+
+
 def _open_splice_pipe() -> tuple[int, int] | None:
     """A pipe for one bulk direction, or None when splice is unavailable or too many are open."""
-    if not _HAS_SPLICE or not _SPLICE_SLOTS.acquire(blocking=False):
+    if not _HAS_SPLICE:
+        _ANDROID_SPLICE.ask()
+        return None
+    if not _SPLICE_SLOTS.acquire(blocking=False):
         return None
     try:
         r_fd, w_fd = os.pipe()
@@ -449,7 +539,11 @@ class TcpIngressProxy:
             }
             scratch_max = min(chunk_size, max_buf)
             scratch_mv = memoryview(bytearray(min(scratch_max, _RELAY_FIRST_CHUNK_BYTES)))
-            can_splice = _HAS_SPLICE and type(active_client) is socket.socket and type(upstream) is socket.socket
+            can_splice = (
+                (_HAS_SPLICE or _ANDROID_SPLICE.unasked)
+                and type(active_client) is socket.socket
+                and type(upstream) is socket.socket
+            )
             piped = {active_client: 0, upstream: 0}  # bytes waiting in the pipe towards each socket
             idle_to = max(self._MIN_IDLE_TIMEOUT_SEC, float(self.route.idle_timeout_sec))
             last_act = time.monotonic()
