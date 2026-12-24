@@ -318,7 +318,7 @@ class AutoUpdateEngine:
         return {
             "min_allowed_version": cur_ver,
             "current_version": cur_ver,
-            "current_sha": self._git_head_sha(),
+            "current_sha": "",
             "blocked_refs": [],
             "last_run": None,
             "history": [],
@@ -328,10 +328,12 @@ class AutoUpdateEngine:
     def load_state(self) -> dict[str, Any]:
         p = self._state_path()
         base = self._default_state()
+        saved: dict[str, Any] = {}
         if p.is_file() and not p.is_symlink():
             try:
                 raw = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
+                    saved = raw
                     base.update(raw)
                 else:
                     LOG.error("Auto-update state %s is not a JSON object; preserving corrupt flag", p)
@@ -339,6 +341,8 @@ class AutoUpdateEngine:
             except (OSError, ValueError) as exc:
                 LOG.error("Failed reading auto-update state %s (%s); refusing silent downgrade-floor reset", p, exc)
                 base["state_corrupt"] = True
+        if "current_sha" not in saved:  # starts git, and the dashboard asks for the state often
+            base["current_sha"] = self._git_head_sha()
         if not isinstance(base.get("blocked_refs"), list):
             base["blocked_refs"] = []
         if not isinstance(base.get("history"), list):
@@ -762,6 +766,15 @@ class AutoUpdateEngine:
         )
         return True, hresp, running, ""
 
+    def _probe_baselines(self, nodes: list[NodeConfig]) -> list[tuple[bool, dict[str, Any], list[str], str]]:
+        """Ask all workers at the same time, so that each phone that is off does not add its timeout."""
+        if len(nodes) < 2:
+            return [self._probe_worker_baseline(node) for node in nodes]
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+            return list(pool.map(self._probe_worker_baseline, nodes))
+
     def _wait_worker_healthy_and_profiles_intact(
         self,
         node: NodeConfig,
@@ -1015,8 +1028,7 @@ class AutoUpdateEngine:
             baseline_profiles: dict[str, list[str]] = {}
             active_jobs_total = 0
 
-            for node in worker_nodes:
-                ok_p, health, running_profs, err = self._probe_worker_baseline(node)
+            for node, (ok_p, health, running_profs, err) in zip(worker_nodes, self._probe_baselines(worker_nodes)):
                 if ok_p:
                     online_workers.append(node)
                     baseline_profiles[node.id] = running_profs
