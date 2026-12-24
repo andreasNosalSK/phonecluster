@@ -76,6 +76,11 @@ _MAX_HEALTH_RESP_BYTES = 256 * 1024
 # still runs at least every UNREACHABLE_FULL_RECHECK_SEC.
 QUICK_CONNECT_SEC = 0.75
 UNREACHABLE_FULL_RECHECK_SEC = 30.0
+# This many phones are asked at a time. When some keep a round waiting this long, e.g. because the Wi-Fi
+# router lost its power, the rest are asked by extra threads instead of queueing behind them.
+POLL_THREADS = 16
+POLL_SPREAD_SEC = 0.5
+POLL_EXTRA_THREADS = 48
 # How long a job waits for a phone that was off at the last poll to accept a connection.
 DISPATCH_GRACE_SEC = 0.2
 _MAX_JOBS_RESP_BYTES = 512 * 1024
@@ -775,16 +780,8 @@ class MasterController:
             nodes = list(self.config.nodes)
         if not nodes:
             return [], []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
-            futures = {pool.submit(self.check_node_health_and_jobs, n): idx for idx, n in enumerate(nodes)}
-            snaps_out: list[NodeSnapshot | None] = [None] * len(nodes)
-            jobs_out: list[dict[str, Any] | None] = [None] * len(nodes)
-            for fut in concurrent.futures.as_completed(futures):
-                idx = futures[fut]
-                snap, job_rec = fut.result()
-                snaps_out[idx] = snap
-                jobs_out[idx] = job_rec
-        return [s for s in snaps_out if s is not None], [j for j in jobs_out if j is not None]
+        answers = self._ask_each(nodes, self.check_node_health_and_jobs)
+        return [snap for snap, _jobs in answers], [jobs for _snap, jobs in answers]
 
     def poll_health(
         self, tags: list[str] | None = None, on_snapshot: Callable[[NodeSnapshot], None] | None = None
@@ -795,20 +792,39 @@ class MasterController:
         """
         return self._poll_nodes(self._filter_nodes(tags), on_snapshot)
 
+    @staticmethod
+    def _ask_each(
+        nodes: list[NodeConfig], ask: Callable[[NodeConfig], Any], on_answer: Callable[[Any], None] | None = None
+    ) -> list[Any]:
+        """Call `ask` for all nodes side by side. Returns the answers in the order of `nodes`."""
+        answers: list[Any] = [None] * len(nodes)
+        if not nodes:
+            return answers
+        futures: dict[concurrent.futures.Future[Any], int] = {}
+
+        def collect(timeout: float | None) -> None:
+            for fut in concurrent.futures.as_completed(list(futures), timeout=timeout):
+                answer = answers[futures[fut]] = fut.result()  # on an error `fut` stays in `futures`
+                del futures[fut]
+                if on_answer is not None:
+                    on_answer(answer)
+
+        with concurrent.futures.ThreadPoolExecutor(min(POLL_THREADS, len(nodes))) as pool, \
+                concurrent.futures.ThreadPoolExecutor(POLL_EXTRA_THREADS) as extra:  # starts no thread until it is used
+            futures.update((pool.submit(ask, node), idx) for idx, node in enumerate(nodes))
+            try:
+                collect(POLL_SPREAD_SEC if len(nodes) > POLL_THREADS else None)
+            except concurrent.futures.TimeoutError:
+                for fut in [f for f in futures if f.cancel()]:  # only those that have not begun
+                    idx = futures.pop(fut)
+                    futures[extra.submit(ask, nodes[idx])] = idx
+                collect(None)
+        return answers
+
     def _poll_nodes(
         self, nodes: list[NodeConfig], on_snapshot: Callable[[NodeSnapshot], None] | None = None
     ) -> list[NodeSnapshot]:
-        if not nodes:
-            return []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
-            futures = {pool.submit(self.check_node_health, n): idx for idx, n in enumerate(nodes)}
-            results: list[NodeSnapshot | None] = [None] * len(nodes)
-            for fut in concurrent.futures.as_completed(futures):
-                snap = fut.result()
-                results[futures[fut]] = snap
-                if on_snapshot is not None:
-                    on_snapshot(snap)
-        return [r for r in results if r is not None]
+        return self._ask_each(nodes, self.check_node_health, on_snapshot)
 
     def _poll_for_dispatch(self, target: str = "") -> tuple[list[NodeSnapshot], bool]:
         """Poll before sending a job, without waiting long for phones that were off at the last poll.
