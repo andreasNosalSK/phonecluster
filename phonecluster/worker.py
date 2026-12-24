@@ -16,6 +16,7 @@ import selectors
 import shlex
 import signal
 import socket
+import socketserver
 import stat
 import subprocess
 import tempfile
@@ -2019,6 +2020,12 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
         if ":" in clean_host:
             self.address_family = socket.AF_INET6
         super().__init__((clean_host, server_address[1]), WorkerRequestHandler)
+
+    def server_bind(self) -> None:
+        # HTTPServer would look up this computer's name in DNS here, for a value nothing uses. After a power
+        # cut the router is often still starting, and the worker would hang until that lookup times out.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
 
     def shutdown(self) -> None:
         # Wakes `serve_forever` right away, so an idle worker need not wake up twice a second to look for this.

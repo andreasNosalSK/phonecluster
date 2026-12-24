@@ -1,9 +1,16 @@
 """What keeps the worker small and quick to start on an old phone. Loopback and fakes only."""
 
+import socket
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from phonecluster import auth
+from phonecluster import auth, worker
+from phonecluster.config import SafetyConfig
+
+TOKEN = "footprint-test-token-0123456789"
+
 
 class ReplayCacheTests(unittest.TestCase):
     def setUp(self):
@@ -31,6 +38,25 @@ class ReplayCacheTests(unittest.TestCase):
             self.assertTrue(cache.check_and_record(f"flood-{i}"))
             self.assertLessEqual(len(cache._seen), 64)
         self.assertFalse(cache.check_and_record("flood-499"))
+
+
+class WorkerServerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="pc-footprint-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.state = worker.WorkerState(
+            node_id="n1", role="worker", auth_token=TOKEN, safety=SafetyConfig(), workdir=root,
+            supervisor_dir=root / "state", home_dir=root, health_provider=lambda: {"ready_for_jobs": True},
+        )
+
+    def test_starting_never_waits_for_a_dns_answer(self):
+        slow = AssertionError("the worker asked DNS for its own name")
+        with mock.patch.object(socket, "getfqdn", side_effect=slow), \
+                mock.patch.object(socket, "gethostbyaddr", side_effect=slow):
+            server, _guard, _stop = worker.create_worker_server("127.0.0.1", 0, self.state)
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.server_port, server.server_address[1])
 
 
 if __name__ == "__main__":
