@@ -9,15 +9,14 @@ import functools
 import gc
 import importlib
 import ipaddress
+import itertools
 import json
-import logging
 import math
 import os
 import re
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -174,7 +173,49 @@ def __getattr__(name: str) -> Any:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+class _SavedStateController:
+    """Stands in for MasterController where a command only shows settings and saved state.
+
+    The real one loads every part of the Master, networking and TLS included, which takes longer than the rest
+    of such a command. This one loads a part when it is used, and has nothing that could reach a phone.
+    """
+
+    _PARTS = {
+        "alerts": ("alerts", "AlertManager"),
+        "app_backups": ("app_backups", "AppBackupManager"),
+        "apps": ("apps", "AppManager"),
+        "charge_loop": ("charge_loop", "ChargeLoopController"),
+        "cron": ("cluster_cron", "ClusterCronScheduler"),
+        "phone_sensors": ("phone_sensors", "PhoneSensorManager"),
+        "ups_guard": ("ups_guard", "ClusterUpsGuard"),
+        "wan_failover": ("wan_failover", "WanFailoverController"),
+    }
+
+    def __init__(self, config: Any) -> None:
+        self.config = config
+        self.config_lock = threading.RLock()
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self._PARTS:
+            raise AttributeError(name)
+        mod_name, cls_name = self._PARTS[name]
+        source = getattr(self.config, "_source", None)
+        extra = {"config_dir": source[0].parent if source else None} if name == "cron" else {}
+        part = getattr(importlib.import_module(f".{mod_name}", __package__), cls_name)(self, **extra)
+        setattr(self, name, part)
+        return part
+
+
+def _controller(cfg: Any, saved_state_only: bool) -> Any:
+    if saved_state_only:
+        return _SavedStateController(cfg)
+    _load_modules("master")
+    return MasterController(cfg)
+
+
 def _configure_logging(verbose: bool, is_daemon: bool = False) -> None:
+    import logging  # not at the top: help and --version end before this
+
     if verbose:
         level = logging.DEBUG
     elif is_daemon:
@@ -1617,6 +1658,8 @@ _SYSTEMD_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
 
 def _poll_local_tcp_port(port: int, *, timeout_sec: float = 3.0, interval_sec: float = 0.2) -> bool:
     """Poll `127.0.0.1:<port>` until accepting connections or `timeout_sec` elapses."""
+    import socket
+
     if port <= 0 or port > 65535:
         return False
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
@@ -5589,15 +5632,14 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
     return 2
 
 
-@_needs("master")
 def _cmd_alerts(args: argparse.Namespace) -> int:
     from .alerts import redact_alerts_config, validate_alert_url
     from .config import VALID_ALERT_SEVERITIES
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "alerts_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action in {"status", "history"})
 
     if action == "phone":
         from . import notify_phone as npm
@@ -6419,12 +6461,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
-def _reliability_ctrl(args: argparse.Namespace) -> tuple[Any, Path]:
+def _reliability_ctrl(args: argparse.Namespace, saved_state_only: bool = False) -> tuple[Any, Path]:
     cfg_path = resolve_config_path(getattr(args, "config", None))
-    ctrl = MasterController(load_config(cfg_path))
+    ctrl = _controller(load_config(cfg_path), saved_state_only)
     ctrl.app_backups._config_path = cfg_path
-    ctrl.failover._config_path = cfg_path
+    if not saved_state_only:
+        ctrl.failover._config_path = cfg_path
     return ctrl, cfg_path
 
 
@@ -6461,11 +6503,10 @@ def _print_verify_result(res: dict[str, Any]) -> None:
         print(f"{app}: FAILED - {res.get('error')}")
 
 
-@_needs("master")
 def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
     from .app_backups import describe_size
 
-    ctrl, _cfg_path = _reliability_ctrl(args)
+    ctrl, _cfg_path = _reliability_ctrl(args, saved_state_only=action == "status")
     mgr = ctrl.app_backups
     as_json = bool(getattr(args, "json", False))
     if action == "status":
@@ -6531,12 +6572,12 @@ def _looks_like_archive(target: str) -> bool:
 
 
 def _cmd_backup(args: argparse.Namespace) -> int:
-    from .backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups
-    from .state_vault import validate_vault_keyfile
-
     action = getattr(args, "backup_action", None) or "status"
     if action in {"status", "run"}:
         return _cmd_app_backups(args, action)
+    from .backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups
+    from .state_vault import validate_vault_keyfile
+
     if action == "verify":
         target = str(getattr(args, "archive", "") or "").strip()
         explicit_vault = bool(getattr(args, "vault_dir", "") or getattr(args, "sha256", "") or getattr(args, "key_file", ""))
@@ -6585,14 +6626,13 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     return 2
 
 
-@_needs("master")
 def _cmd_ups(args: argparse.Namespace) -> int:
     from .ups_guard import UpsGuardConfig
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "ups_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action in {"status", "config"})
     if action == "config":
         merged = dict(getattr(cfg, "ups_guard", {}) or {})
         changes: dict[str, Any] = {}
@@ -6675,14 +6715,13 @@ def _cmd_ups(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
 def _cmd_charge_loop(args: argparse.Namespace) -> int:
     from .charge_loop import ChargeLoopConfig
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "charge_loop_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action in {"status", "config"})
     if action in {"on", "off"}:
         node_id = str(getattr(args, "node", "") or "").strip()
         if not node_id:
@@ -6855,14 +6894,13 @@ def _cmd_failover(args: argparse.Namespace) -> int:
     return 2
 
 
-@_needs("master")
 def _cmd_wan_failover(args: argparse.Namespace) -> int:
     from .wan_failover import WanFailoverConfig, generate_wan_failover_setup_script
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "wan_failover_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action in {"status", "config", "setup-script"})
     if action == "setup-script":
         from .usb_hardening import node_pinned_iface, node_usb_subnet_info
 
@@ -6900,11 +6938,10 @@ def _cmd_wan_failover(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
 def _cmd_sensors(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    ctrl = MasterController(cfg)
     action = getattr(args, "sensors_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action == "status")
     if action == "start":
         res = ctrl.phone_sensors.start_bridge(
             node_id=str(args.node),
@@ -7000,12 +7037,11 @@ def _cmd_secrets(args: argparse.Namespace) -> int:
     return 2
 
 
-@_needs("master")
 def _cmd_cron(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "cron_action", None) or "list"
+    ctrl = _controller(cfg, saved_state_only=action == "list")
     if action == "add":
         job_spec: dict[str, Any] = {
             "job_id": str(args.id),
@@ -7044,7 +7080,6 @@ def _cmd_cron(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
 def _cmd_master(args: argparse.Namespace) -> int:
     from .master_standby import StandbyConfig, init_standby_key, load_standby_key, promote_standby, standby_status, sync_to_standby
 
@@ -7075,12 +7110,11 @@ def _cmd_master(args: argparse.Namespace) -> int:
         return 0
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     sb_cfg = StandbyConfig.from_dict(dict(getattr(cfg, "standby", {}) or {}))
     if sb_action == "sync":
         kp = Path(getattr(args, "key_file", "") or sb_cfg.keyfile_path)
         key_bytes = load_standby_key(kp)
-        res = sync_to_standby(ctrl, sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes)
+        res = sync_to_standby(_controller(cfg, saved_state_only=False), sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes)
         print(json.dumps(res, indent=2) if getattr(args, "json", False) else f"Standby sync: {'OK' if res.get('ok') else res.get('error', 'FAILED')}")
         return 0 if res.get("ok") else 1
     st = standby_status(sb_cfg)
@@ -7146,6 +7180,15 @@ _CHOICE_ERROR_RE = re.compile(
 
 class _PcArgumentParser(argparse.ArgumentParser):
     """argparse with a short "did you mean" line instead of a wall of every possible choice."""
+
+    pc_wanted: tuple[str, ...] = ()  # the words after this parser's own name; () builds everything below it
+
+    def add_subparsers(self, **kwargs: Any) -> Any:  # type: ignore[override]
+        if not self.pc_wanted:
+            return super().add_subparsers(**kwargs)
+        sub = super().add_subparsers(action=_LazySubParsersAction, **kwargs)
+        sub._pc_wanted = self.pc_wanted
+        return sub
 
     def error(self, message: str) -> Any:  # type: ignore[override]
         m = _CHOICE_ERROR_RE.match(message)
@@ -7239,19 +7282,21 @@ def _cmd_add(args: argparse.Namespace) -> int:
 
 
 class _LazySubParsersAction(argparse._SubParsersAction):
-    """Builds only the parser of the subcommand being run.
+    """Builds only the parser of the subcommand being run, at every level (`pc apps`, then `deploy`).
 
     Constructing all ~175 (sub)parsers costs more than the rest of `pc` startup on a phone (argparse
     resolves gettext translations for every parser). Skipped commands keep their names, so usage
     and "invalid choice" errors list every command exactly as the full parser would.
     """
 
-    _pc_wanted = ""
+    _pc_wanted: tuple[str, ...] = ("",)
 
     def add_parser(self, name: str, **kwargs: Any) -> Any:  # type: ignore[override]
         names = (name, *kwargs.get("aliases", ()))
-        if self._pc_wanted in names:
-            return super().add_parser(name, **kwargs)
+        if self._pc_wanted[0] in names:
+            parser = super().add_parser(name, **kwargs)
+            parser.pc_wanted = self._pc_wanted[1:]
+            return parser
         skipped = _SkippedParser()
         for alias in names:
             self._name_parser_map[alias] = skipped  # type: ignore[assignment]
@@ -7262,8 +7307,12 @@ _GLOBAL_FLAGS = {"-v", "--verbose"}
 _GLOBAL_VALUE_OPTS = {"-c", "--config"}
 
 
-def _subcommand_from_argv(argv: list[str]) -> str:
-    """The subcommand argparse will pick, or "" when a full parser is needed (help, odd global flags)."""
+def _subcommand_from_argv(argv: list[str]) -> tuple[str, ...]:
+    """The subcommand words argparse will pick, or () when a full parser is needed (help, odd global flags).
+
+    Stops at the first option after the subcommand. A wrong guess costs time, not correctness: argparse then
+    reaches a skipped parser, and `_parse_args` starts again with all of them.
+    """
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -7274,14 +7323,21 @@ def _subcommand_from_argv(argv: list[str]) -> str:
         elif tok.startswith("--config=") or (tok.startswith("-c") and len(tok) > 2 and not tok.startswith("--")):
             i += 1
         elif tok.startswith("-") or not tok:
-            return ""  # -h, --version, abbreviations, `--`, combined flags: build everything
+            return ()  # -h, --version, abbreviations, `--`, combined flags: build everything
         else:
-            return tok
-    return ""
+            return tuple(itertools.takewhile(lambda t: t and not t.startswith("-"), argv[i:i + 3]))
+    return ()
 
 
-def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
-    """Build the CLI parser; with `only_subcommand`, the other subcommands get cheap stand-ins."""
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    try:
+        return build_parser(_subcommand_from_argv(argv) or ("menu",) * (not argv)).parse_args(argv)
+    except _NeedFullParser:  # argparse chose a different subcommand than predicted: be exact
+        return build_parser().parse_args(argv)
+
+
+def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentParser:
+    """Build the CLI parser; with `only_subcommand` ("apps", "deploy"), the other ones get cheap stand-ins."""
     parser = _PcArgumentParser(
         prog="phonecluster",
         description="Unified Master-Worker toolkit for Android (Termux / Debian 13) phone clusters.",
@@ -7296,11 +7352,8 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
 
-    if only_subcommand:
-        sub = parser.add_subparsers(dest="subcommand", required=False, action=_LazySubParsersAction)
-        sub._pc_wanted = only_subcommand  # type: ignore[attr-defined]
-    else:
-        sub = parser.add_subparsers(dest="subcommand", required=False)
+    parser.pc_wanted = only_subcommand
+    sub = parser.add_subparsers(dest="subcommand", required=False)
 
     p_add = sub.add_parser(
         "add",
@@ -8821,13 +8874,10 @@ def main(argv: list[str] | None = None) -> int:
     if arg_list in (["-h"], ["--help"]):
         print(QUICK_HELP, end="")  # the grouped overview; `pc help all` prints every command
         raise SystemExit(0)
-    wanted = _subcommand_from_argv(arg_list) if arg_list else "menu"  # plain `pc` opens the menu
-    parser = build_parser(only_subcommand=wanted)
-    try:
-        args = parser.parse_args(arg_list)
-    except _NeedFullParser:  # argparse chose a different subcommand than predicted: be exact
-        parser = build_parser()
-        args = parser.parse_args(arg_list)
+    args = _parse_args(arg_list)
+    if argv is None:
+        gc.freeze()  # what is loaded by now stays until the end: no need to search it again and again
+        gc.enable()
     subcmd = getattr(args, "subcommand", None)
     _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway", "ingress"})
     if not subcmd:

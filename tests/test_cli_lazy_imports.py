@@ -90,6 +90,16 @@ class TestCliLazyImports(unittest.TestCase):
                 cli.main()
             register.assert_called_once_with(gc.freeze)
 
+    def test_the_launcher_collects_garbage_again_before_the_command_runs(self) -> None:
+        code = ("import gc, runpy, sys\n"
+                "from phonecluster import cli\n"
+                "cli._cmd_token = lambda _args: print(gc.isenabled()) or 0\n"
+                "sys.argv = ['pc', 'token']\n"
+                "runpy.run_path('phonecluster_cli.py', run_name='__main__')\n")
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                             cwd=Path(cli.__file__).resolve().parent.parent)
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, "True"), res.stderr)
+
     def test_every_cli_function_referencing_deferred_symbols_declares_needs(self) -> None:
         src = Path(cli.__file__).read_text(encoding="utf-8")
         tree = ast.parse(src)

@@ -355,7 +355,7 @@ class TestLazyCliParser(unittest.TestCase):
             names = list(full_sub._name_parser_map)
             self.assertIn("app", names)  # aliases are selectable too
             for name in names:
-                lazy_sub = self._sub_action(cli.build_parser(only_subcommand=name))
+                lazy_sub = self._sub_action(cli.build_parser(only_subcommand=(name,)))
                 self.assertEqual(list(lazy_sub._name_parser_map), names)
                 self.assertEqual(self._all_help(lazy_sub._name_parser_map[name]),
                                  self._all_help(full_sub._name_parser_map[name]), name)
@@ -365,6 +365,8 @@ class TestLazyCliParser(unittest.TestCase):
             ["-v", "-c", "/tmp/x.json", "status"],
             ["--config=/tmp/x.json", "apps", "list"],
             ["app", "list"],
+            ["apps", "deploy", "mosquitto", "--dry-run"],
+            ["ingress", "tls", "init"],
             ["-c/tmp/x.json", "run", "--target", "node1", "--", "echo", "hi"],
         ]
         for argv in cases:
@@ -380,16 +382,18 @@ class TestLazyCliParser(unittest.TestCase):
             return err.getvalue()
 
         with mock.patch.dict(os.environ, {"COLUMNS": "100"}):
-            for argv in (["status", "--bogus"], ["no-such-command"], ["apps", "no-such-action"]):
+            for argv in (["status", "--bogus"], ["no-such-command"], ["apps", "no-such-action"],
+                         ["apps", "deploy", "--bogus"], ["apps", "deploy", "x", "y", "z"], ["ingress", "tls", "no-such-action"]):
                 self.assertEqual(stderr_of(cli.build_parser(cli._subcommand_from_argv(argv)), argv),
                                  stderr_of(cli.build_parser(), argv), argv)
 
     def test_unpredictable_argv_uses_the_full_parser(self) -> None:
         for argv in ([], ["-h"], ["--version"], ["--conf", "x.json", "status"], ["-vc", "x.json", "status"], ["--", "status"]):
-            self.assertEqual(cli._subcommand_from_argv(argv), "", argv)
+            self.assertEqual(cli._subcommand_from_argv(argv), (), argv)
+        self.assertEqual(cli._subcommand_from_argv(["-v", "apps", "deploy", "--dry-run", "x"]), ("apps", "deploy"))
         # If argparse ever picks a skipped command, main() rebuilds the full parser instead of misparsing
         with self.assertRaises(cli._NeedFullParser):
-            cli.build_parser(only_subcommand="status").parse_args(["jobs"])
+            cli.build_parser(only_subcommand=("status",)).parse_args(["jobs"])
 
 
 if __name__ == "__main__":

@@ -43,7 +43,10 @@ _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 def _clean_term_text(val: Any, max_len: int = 120) -> str:
     """Strip 7-bit/8-bit ANSI/OSC/DCS/APC escapes, C0/C1 control chars, and BiDi overrides."""
-    s = _TERM_ESCAPE_RE.sub("", str(val if val is not None else ""))
+    s = str(val if val is not None else "")
+    if s.isprintable():  # none of the characters below are, and this is most text: ten times cheaper
+        return s[:max_len]
+    s = _TERM_ESCAPE_RE.sub("", s)
     return _CTRL_CHARS_RE.sub("", s)[:max_len]
 
 
