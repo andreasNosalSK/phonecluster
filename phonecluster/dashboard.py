@@ -15005,7 +15005,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     ),
                 )
             elif path == "/api/doctor":
-                report = run_doctor(config_path=self.server.config_path, check_remote=True)
+                report = run_doctor(
+                    config_path=self.server.config_path, check_remote=True, controller=self.server.controller
+                )
                 self._send_json(HTTPStatus.OK, report)
             elif path == "/api/usb-hub":
                 topo = detect_usb_hub_topology()
