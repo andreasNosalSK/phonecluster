@@ -51,6 +51,8 @@ class TestVibration(unittest.TestCase):
             result = mod.analyze_vibration_burst(burst)
         self.assertEqual(result["klipper_suggestion"]["shaper_freq_x"], 50.0)
         self.assertEqual(result["klipper_suggestion"]["shaper_freq_y"], 75.0)
+        # The graph has fewer points than the spectrum, but must still show the peak.
+        self.assertAlmostEqual(max(result["spectrum"]["magnitudes"]), result["top_peaks"][0]["magnitude"], places=4)
 
 
 class TestFilters(unittest.TestCase):

@@ -181,7 +181,7 @@ def analyze_vibration_burst(payload: dict[str, Any]) -> dict[str, Any]:
     shaper_y = per_axis.get("y", {}).get("dominant_hz") or shaper_x
     shaper_type = "ei" if (len(top_peaks) >= 2 and abs(top_peaks[0]["freq_hz"] - top_peaks[1]["freq_hz"]) < 8.0) else "mzv"
 
-    # Downsample spectrum to <= 200 bins for compact JSON/SVG rendering
+    # Downsample to about 200 bins for compact JSON/SVG; each keeps its highest value, or the peaks go missing
     step = max(1, len(combined_freqs) // 200)
     return {
         "ts": int(time.time()),
@@ -196,7 +196,7 @@ def analyze_vibration_burst(payload: dict[str, Any]) -> dict[str, Any]:
         },
         "spectrum": {
             "freqs_hz": combined_freqs[::step],
-            "magnitudes": combined_mags[::step],
+            "magnitudes": [max(combined_mags[i : i + step]) for i in range(0, len(combined_mags), step)],
         },
     }
 
