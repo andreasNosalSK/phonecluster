@@ -2937,6 +2937,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     store_local=store_local,
                     return_archive_b64=bool(payload.get("return_archive_b64", False)),
                     app_filter=str(payload.get("app_filter") or ""),
+                    known_fingerprint=str(payload.get("known_fingerprint") or ""),
                 )
                 res["ok"] = True
                 res["node_id"] = self.server.state.node_id

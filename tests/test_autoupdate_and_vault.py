@@ -40,7 +40,9 @@ from phonecluster.config import (
 from phonecluster.dashboard import DashboardHTTPServer
 from phonecluster.master import MasterController
 from phonecluster.state_vault import (
+    MAX_REMOTE_ARCHIVE_BYTES,
     build_signed_update_manifest,
+    content_fingerprint,
     create_master_state_snapshot,
     is_code_only_relpath,
     is_protected_relpath,
@@ -707,6 +709,26 @@ class EndToEndCanaryAutoUpdateTests(unittest.TestCase):
             "-c", f"user.signingkey={self.priv_key}",
             "tag", "-s", tag, "-m", msg,
         )
+
+    def test_a_worker_does_not_send_an_app_backup_the_master_already_has(self) -> None:
+        node = self.ctrl.config.get_node("node1")
+
+        def ask(known: str) -> dict:
+            code, res = self.ctrl.apps._worker_request(node, "POST", "/backup/snapshot", {
+                "snapshot_id": "snap-known", "store_local": False, "return_archive_b64": True, "tier": 3,
+                "app_filter": "homestack", "known_fingerprint": known}, max_response_bytes=MAX_REMOTE_ARCHIVE_BYTES)
+            self.assertEqual((code, res.get("ok")), (200, True), res)
+            return res
+
+        first = ask("")
+        self.assertTrue(first["archive_b64"])
+        known = content_fingerprint(first["manifest"]["files"], "homestack")
+        again = ask(known)
+        self.assertTrue(again["unchanged"])
+        self.assertNotIn("archive_b64", again)
+        data = self.workers["node1"]["state"].supervisor.docker_data_root / "homestack" / "configuration.yaml"
+        data.write_text("homeassistant:\n  name: changed\n", encoding="utf-8")
+        self.assertTrue(ask(known)["archive_b64"])
 
     def test_allowed_signers_security_and_tls_refusal(self) -> None:
         # Reject allowed_signers inside repo
