@@ -34,8 +34,10 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1259,6 +1261,8 @@ def make_handler(watcher: PrintFarmFleetAI, api_token: str | None = None) -> typ
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8180"))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     watcher = PrintFarmFleetAI(
@@ -1294,7 +1298,7 @@ def main() -> None:
         flush=True,
     )
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

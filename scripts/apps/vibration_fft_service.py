@@ -20,6 +20,8 @@ import html
 import json
 import math
 import os
+import signal
+import sys
 import threading
 import time
 from http import HTTPStatus
@@ -347,6 +349,8 @@ def make_handler(state: VibrationAnalyzerState, api_token: str | None = None) ->
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8184"))
     state = VibrationAnalyzerState()
     if not resolve_api_token():
@@ -354,7 +358,7 @@ def main() -> None:
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(state))
     print(f"vibration_fft_service listening on 0.0.0.0:{port}", flush=True)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

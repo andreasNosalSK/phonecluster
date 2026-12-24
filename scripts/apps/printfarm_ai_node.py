@@ -37,7 +37,9 @@ import json
 import math
 import os
 import re
+import signal
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -1810,6 +1812,8 @@ def _env_float(name: str, default: float) -> float:
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = max(1, min(65535, int(_env_float("PORT", 8181))))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     engine = PrintVisionEngine(
@@ -1833,7 +1837,7 @@ def main() -> None:
         flush=True,
     )
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

@@ -29,8 +29,10 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -593,6 +595,8 @@ def make_handler(bridge: TuyaLocalBridge) -> type[BaseHTTPRequestHandler]:
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8196"))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     mqtt_host = os.environ.get("MQTT_HOST") or os.environ.get("PHONECLUSTER_MQTT_HOST", "")
@@ -610,7 +614,7 @@ def main() -> None:
     if not bridge.api_token:
         print("WARN: TUYA_BRIDGE_TOKEN is not set; device control API is disabled.", flush=True)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

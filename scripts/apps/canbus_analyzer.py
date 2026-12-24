@@ -22,6 +22,8 @@ import json
 import math
 import os
 import re
+import signal
+import sys
 import threading
 import time
 from http import HTTPStatus
@@ -402,6 +404,8 @@ def make_handler(analyzer: CanBusAnalyzer, api_token: str | None = None) -> type
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8186"))
     analyzer = CanBusAnalyzer()
     if not resolve_api_token():
@@ -409,7 +413,7 @@ def main() -> None:
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(analyzer))
     print(f"canbus_analyzer listening on 0.0.0.0:{port}", flush=True)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

@@ -36,10 +36,12 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -6874,6 +6876,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     hub = PrintFarmHub(
@@ -6913,7 +6917,7 @@ def main() -> None:
         flush=True,
     )
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

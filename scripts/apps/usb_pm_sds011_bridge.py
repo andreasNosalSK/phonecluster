@@ -21,9 +21,11 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -271,6 +273,7 @@ class Sds011Bridge:
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
         self.last_reading: dict[str, Any] | None = None
         self.laser_state: str = "sleeping"
         self.last_error: str = ""
@@ -479,10 +482,13 @@ class Sds011Bridge:
                 sleep_sec = max(10.0, self.poll_interval_sec - self.warmup_sec)
                 self._stop.wait(sleep_sec)
 
-        threading.Thread(target=_loop, name="sds011-loop", daemon=True).start()
+        self._thread = threading.Thread(target=_loop, name="sds011-loop", daemon=True)
+        self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)  # a measurement under way still switches the laser off
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -562,6 +568,8 @@ def make_handler(bridge: Sds011Bridge) -> type[BaseHTTPRequestHandler]:
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8194"))
     bridge = Sds011Bridge(
         serial_port=os.environ.get("SDS011_PORT", "/dev/ttyUSB0"),
@@ -582,7 +590,7 @@ def main() -> None:
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(bridge))
     print(f"usb_pm_sds011_bridge listening on 0.0.0.0:{port} (port={bridge.serial_port}, warmup={bridge.warmup_sec}s)", flush=True)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

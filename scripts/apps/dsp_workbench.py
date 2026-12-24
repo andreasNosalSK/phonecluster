@@ -16,6 +16,8 @@ import html
 import json
 import math
 import os
+import signal
+import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -321,11 +323,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8188"))
     srv = _HardenedHTTPServer(("0.0.0.0", port), Handler)
     print(f"dsp_workbench listening on 0.0.0.0:{port}", flush=True)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:
