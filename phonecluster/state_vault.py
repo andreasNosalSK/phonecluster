@@ -659,6 +659,32 @@ def generate_snapshot_id(from_ref: str = "", to_ref: str = "") -> str:
     return f"snap-{ts}-{safe_from}-to-{safe_to}"
 
 
+def content_fingerprint(manifest_files: dict[str, str], app: str) -> str:
+    """Hash of the app's own files only (other apps' and node-wide files change independently)."""
+    prefix = f"appdata/{app}/"
+    mine = {k: v for k, v in sorted(manifest_files.items()) if k.startswith(prefix)}
+    return hashlib.sha256(json.dumps(mine, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _full_manifest(entries: dict[str, bytes], manifest: dict[str, Any], *, encrypted: bool = False) -> dict[str, Any]:
+    """`manifest` plus the SHA-256 of every entry."""
+    file_hashes: dict[str, str] = {}
+    for rel, raw in sorted(entries.items()):
+        norm = normalize_relpath(rel)
+        if norm == "manifest.json":
+            raise ValueError("Archive entry cannot overwrite manifest.json")
+        file_hashes[norm] = sha256_bytes(raw)
+
+    return {
+        **manifest,
+        "schema_version": 1,
+        "encrypted": encrypted,
+        "files": file_hashes,
+        "file_count": len(file_hashes),
+        "total_uncompressed_bytes": sum(len(b) for b in entries.values()),
+    }
+
+
 def _build_tar_gz(
     entries: dict[str, bytes],
     manifest: dict[str, Any],
@@ -668,24 +694,12 @@ def _build_tar_gz(
 ) -> tuple[bytes, dict[str, Any]]:
     """Build a snapshot archive in memory. Returns `(tar_gz_bytes, full_manifest)`.
 
+    A `manifest` that already lists the files (from `_full_manifest`) is used as it is.
+
     Level 9 (Python's default before 3.15) costs a phone much more CPU for about 1 % less data, so it
     is only used when the archive would otherwise be larger than `max_bytes`.
     """
-    file_hashes: dict[str, str] = {}
-    for rel, raw in sorted(entries.items()):
-        norm = normalize_relpath(rel)
-        if norm == "manifest.json":
-            raise ValueError("Archive entry cannot overwrite manifest.json")
-        file_hashes[norm] = sha256_bytes(raw)
-
-    full_manifest = {
-        **manifest,
-        "schema_version": 1,
-        "encrypted": encrypted,
-        "files": file_hashes,
-        "file_count": len(file_hashes),
-        "total_uncompressed_bytes": sum(len(b) for b in entries.values()),
-    }
+    full_manifest = manifest if "files" in manifest else _full_manifest(entries, manifest, encrypted=encrypted)
     manifest_bytes = (json.dumps(full_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     def _pack(level: int) -> bytes:
@@ -1110,11 +1124,16 @@ def create_worker_state_snapshot(
     store_local: bool = True,
     return_archive_b64: bool = False,
     app_filter: str = "",
+    known_fingerprint: str = "",
 ) -> dict[str, Any]:
     """Create a worker-side running-profile & app-data backup archive.
 
     Captures `~/.phonecluster/services.json`, `~/.phonecluster/thermal.json`, active profile
     manifests, and (when `backup_app_data=True`) bounded persistent config/data for each active app.
+
+    `known_fingerprint` is the `content_fingerprint` of the archive the Master already holds for
+    `app_filter`. When every file, read and hashed as always, still gives that fingerprint and nothing
+    was left out, the reply says `unchanged` and carries the manifest without packing the archive.
     """
     clean_id = validate_snapshot_id(snapshot_id)
     entries: dict[str, bytes] = {}
@@ -1191,7 +1210,21 @@ def create_worker_state_snapshot(
         return result
 
     # Not storing locally on worker: the archive goes to the Master without touching the phone's flash
-    raw_bytes, full_manifest = _build_tar_gz(entries, manifest_meta, max_bytes=MAX_REMOTE_ARCHIVE_BYTES)
+    full_manifest = _full_manifest(entries, manifest_meta)
+    meta = entries.get(f"appdata/{app_filter}/meta.json")
+    if (known_fingerprint and app_filter and meta is not None and not warnings
+            and app_collection.get(app_filter, {}).get("complete") is True
+            and content_fingerprint(full_manifest["files"], app_filter) == known_fingerprint):
+        return {
+            "archive_path": "",
+            "encrypted": False,
+            "manifest": full_manifest,
+            "stored_local": False,
+            "unchanged": True,
+            "app_meta_b64": base64.b64encode(meta).decode("ascii"),
+            "warnings": warnings,
+        }
+    raw_bytes, _ = _build_tar_gz(entries, full_manifest, max_bytes=MAX_REMOTE_ARCHIVE_BYTES)
     if len(raw_bytes) > MAX_REMOTE_ARCHIVE_BYTES:
         raise ValueError(
             f"Worker snapshot for '{node_id}' ({len(raw_bytes)} bytes) exceeds {MAX_REMOTE_ARCHIVE_BYTES} byte transfer limit; "

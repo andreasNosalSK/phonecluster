@@ -1447,13 +1447,15 @@ class AppManager:
 
     def _one_node_for_stack(
         self, steps: list[dict[str, Any]], *, target_tier: int | None = None, exclude_nodes: set[str] | None = None,
+        snapshots: list[Any] | None = None,
     ) -> str:
         """Pick one device with room for every app of a `same_node` template, before any of them is started."""
         members = [apply_limits(self.catalog.get_profile(s["app"]), s.get("limits")) for s in steps]
         if any(m["type"] != "app" for m in members):
             raise ValueError("A same_node template cannot contain another template")
         names = {m["name"] for m in members}
-        snapshots = self.controller.poll_health()
+        if snapshots is None:
+            snapshots = self.controller.poll_health()
         why: list[str] = []
         fits: list[tuple[int, str]] = []
         for snap in snapshots:
@@ -1487,7 +1489,7 @@ class AppManager:
 
     def _prefetch_stack_images(
         self, steps: list[dict[str, Any]], *, target_node: str | None, target_tier: int | None,
-        exclude_nodes: set[str] | None,
+        exclude_nodes: set[str] | None, snapshots: list[Any] | None = None,
     ) -> None:
         """Let a phone download the later images of a template while the first apps start.
 
@@ -1495,7 +1497,7 @@ class AppManager:
         Best effort. Without it (an older worker, say) each app downloads its image when its turn comes.
         """
         try:
-            snapshots = [s for s in self.controller.poll_health() if s.online]
+            snapshots = [s for s in (self.controller.poll_health() if snapshots is None else snapshots) if s.online]
             wanted: dict[str, list[str]] = {}
             nodes: dict[str, NodeConfig] = {}
             for idx, step in enumerate(steps):
@@ -1523,6 +1525,18 @@ class AppManager:
                                      payload={"images": list(dict.fromkeys(images))[:32]}, timeout_sec=5.0, max_attempts=1)
         except Exception as exc:  # noqa: BLE001 - only a head start; the deploys below report real problems
             LOG.debug("No early image download: %s", exc)
+
+    def _poll_reachable(self, off: list[Any]) -> list[Any]:
+        """A health poll that takes the phones in `off` as still off, instead of waiting for each of them again."""
+        if not off:
+            return self.controller.poll_health()
+        skip = {s.node.id for s in off}
+        with self.controller.config_lock:
+            nodes = [n for n in self.controller.config.nodes if n.id not in skip]
+        if not nodes:
+            return list(off)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+            return [*pool.map(self.controller.check_node_health, nodes), *off]
 
     def _ingress_relay_sources(self, node: NodeConfig) -> tuple[list[str], list[str]]:
         """Addresses the Master's ingress relay may connect to `node` from, as allow_from entries.
@@ -1638,6 +1652,7 @@ class AppManager:
         _visited_stacks: frozenset[str] | None = None,
         _failover_check: Callable[[list[Any], str, str, str], str] | None = None,
         _room_checked: bool = False,
+        _off: list[Any] | None = None,
     ) -> dict[str, Any]:
         """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure.
 
@@ -1682,11 +1697,16 @@ class AppManager:
             if clean_allow and not step_allow:
                 raise ValueError(f"allow_from was given, but no service in stack '{profile['name']}' publishes a port")
             one_node = bool(profile.get("same_node")) and not target_node
+            snapshots = self._poll_reachable(_off or [])
+            # Every app below polls again, because the free memory changes. A phone that is off now would make
+            # each of those polls wait for its timeout.
+            off = [s for s in snapshots if not s.online and s.unreachable]
             if one_node:
-                target_node = self._one_node_for_stack(ordered_services, target_tier=target_tier, exclude_nodes=exclude_nodes)
+                target_node = self._one_node_for_stack(ordered_services, target_tier=target_tier,
+                                                       exclude_nodes=exclude_nodes, snapshots=snapshots)
             if not create_only:
                 self._prefetch_stack_images(ordered_services, target_node=target_node, target_tier=target_tier,
-                                            exclude_nodes=exclude_nodes)
+                                            exclude_nodes=exclude_nodes, snapshots=snapshots)
             step_results: list[dict[str, Any]] = []
             stack_services: dict[str, str] = dict(_stack_services or {})
             deployed_endpoints: dict[str, tuple[str, int]] = {}
@@ -1736,6 +1756,7 @@ class AppManager:
                     _stack_services=stack_services,
                     _visited_stacks=next_visited,
                     _room_checked=one_node,
+                    _off=off,
                 )
                 step_results.append(res)
                 if not res.get("ok"):
@@ -1773,7 +1794,7 @@ class AppManager:
                 expose=expose, ingress_manager=ingress_manager, save_config_fn=save_config_fn,
                 start_ingress_listener=start_ingress_listener, config_path=config_path, stack_services=_stack_services,
                 create_only=create_only, move_id=_move_id, relay_ingress=_relay_ingress,
-                failover_check=_failover_check, limits=clean_limits, room_checked=_room_checked,
+                failover_check=_failover_check, limits=clean_limits, room_checked=_room_checked, off=_off,
             )
 
     def _deploy_one(
@@ -1785,6 +1806,7 @@ class AppManager:
         failover_check: Callable[[list[Any], str, str, str], str] | None = None,
         limits: dict[str, Any] | None = None,
         room_checked: bool = False,
+        off: list[Any] | None = None,
     ) -> dict[str, Any]:
         guarded = ports_need_guard(profile.get("ports"))
         if config_path is not None:
@@ -1805,19 +1827,30 @@ class AppManager:
                 apps_state_snapshot,
             )
             eff_exclude.update(aa_excl)
-        snapshots = self.controller.poll_health()
+
+        def place(found: list[Any]) -> tuple[Any, str, str]:
+            with self.controller.config_lock:
+                return select_node_for_app(
+                    # A one-device template was checked as a whole. Its first apps now count twice: as used
+                    # memory and as reserved memory.
+                    {**profile, "min_ram_mb": 0} if room_checked else profile,
+                    found,
+                    self.controller.config,
+                    target_node=target_node,
+                    target_tier=target_tier,
+                    exclude_nodes=eff_exclude or None,
+                )
+
+        snapshots = self._poll_reachable(off or [])
+        try:
+            snap, adapter, reason = place(snapshots)
+        except ValueError:
+            if not off:
+                raise
+            snapshots = self.controller.poll_health()  # perhaps the phone it needs is back by now
+            snap, adapter, reason = place(snapshots)
+        node = snap.node
         with self.controller.config_lock:
-            snap, adapter, reason = select_node_for_app(
-                # A one-device template was checked as a whole. Its first apps now count twice: as used
-                # memory and as reserved memory.
-                {**profile, "min_ram_mb": 0} if room_checked else profile,
-                snapshots,
-                self.controller.config,
-                target_node=target_node,
-                target_tier=target_tier,
-                exclude_nodes=eff_exclude or None,
-            )
-            node = snap.node
             # Include Gateway proxy env vars automatically when Network Guard is ON
             from .gateway import build_worker_proxy_env
             proxy_env = build_worker_proxy_env(
