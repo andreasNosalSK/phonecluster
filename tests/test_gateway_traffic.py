@@ -281,6 +281,35 @@ class TestNameCache(_ProxyCase):
                     cache.lookup("c.example", 80)
             self.assertEqual(answers.call_count, 7)
 
+    def test_dns_rebinding_gets_nothing_from_the_cache(self) -> None:
+        """The checked addresses are the ones handed to connect(); a remembered answer is checked again."""
+        def answer(*ips):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in ips]
+
+        clock = [0.0]
+        cache = gateway.NameCache()
+        dns = mock.Mock(return_value=answer("93.184.216.34"))
+
+        def check(block: bool = True):
+            return gateway.resolve_and_validate_target("evil.example", 443, block, lookup=cache.lookup)
+
+        with mock.patch.object(gateway.socket, "getaddrinfo", dns), \
+                mock.patch.object(gateway.time, "monotonic", lambda: clock[0]):
+            public = [(socket.AF_INET, ("93.184.216.34", 443))]
+            self.assertEqual(check()[0], public)
+            dns.return_value = answer("192.168.1.1")  # the attacker changes the name now
+            clock[0] = 19.9
+            self.assertEqual(check()[0], public)  # still only the address that was checked
+            self.assertEqual(dns.call_count, 1)
+            clock[0] = 20.0  # use does not prolong an entry
+            self.assertIsNone(check()[0])
+            self.assertIsNotNone(check(block=False)[0])  # remembered while the check is off ...
+            self.assertIsNone(check()[0])  # ... and refused again as soon as it is on
+            self.assertEqual(dns.call_count, 2)
+            clock[0] = 40.0
+            dns.return_value = answer("93.184.216.34", "127.0.0.1")
+            self.assertIsNone(check()[0])  # one private address refuses the whole name
+
     def test_a_dead_address_is_looked_up_again(self) -> None:
         self.assertEqual(self._status(self._connect_request()), 200)
         self.upstream.close()
