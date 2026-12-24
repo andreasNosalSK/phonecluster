@@ -4049,6 +4049,7 @@ function scrubSensitiveDom(scrubFleet) {
   _clusterLogEntries = [];
   _clusterLogPaused = false;
   _clusterLogQueue = [];
+  _clusterLogBehind = false;
   const logBtn = document.getElementById('btn-logs-stream');
   if (logBtn) logBtn.textContent = 'Start Live Stream';
   const logPauseBtn = document.getElementById('btn-ops-log-pause');
@@ -4838,7 +4839,7 @@ function selectTab(name, opts) {
     if (appCatalogCache.length && !_catalogLast) renderAppCatalog();  // the cards trimAppCatalog() took off
     loadAppCatalog();
   }
-  if (name === 'logs') loadLogsTab();
+  if (name === 'logs') { drawNewClusterLogs(); loadLogsTab(); }
   if (name === 'ingress') loadIngressRoutes();
   if (name === 'settings') {
     loadLoginStatus();
@@ -11767,17 +11768,32 @@ async function loadWave1OpsSection() {
 let _clusterLogEntries = [];
 let _clusterLogPaused = false;
 let _clusterLogQueue = [];
+let _clusterLogFrame = 0;  // set while a drawing of new lines is due
+let _clusterLogBehind = false;  // lines came in that the page does not show yet
+
+// One formatter for all lines: making a new one takes longer than drawing the line. It is tied to a time zone.
+let _logClock = null;
+let _logClockZone = null;
+function _logTimeOfDay(date) {
+  if (Number.isNaN(date.getTime())) return String(date);
+  const zone = new Date().getTimezoneOffset();
+  if (!_logClock || _logClockZone !== zone) {
+    _logClock = new Intl.DateTimeFormat([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    _logClockZone = zone;
+  }
+  return _logClock.format(date);
+}
 
 function _fmtLogTime(e) {
   const rawTs = e && (e.timestamp || e.ts);
   if (!rawTs) return '';
   if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
     const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
-    return new Date(ms).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return _logTimeOfDay(new Date(ms));
   }
   const parsed = Date.parse(String(rawTs));
   if (Number.isFinite(parsed)) {
-    return new Date(parsed).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return _logTimeOfDay(new Date(parsed));
   }
   return String(rawTs).slice(11, 19) || String(rawTs);
 }
@@ -11806,30 +11822,52 @@ function _filteredClusterLogs() {
   return _clusterLogEntries.filter(it => it.plain.toLowerCase().includes(q));
 }
 
+// The line on the page for one log entry. It is made once and stays with its entry.
+function _clusterLogLine(it) {
+  if (it.el) return it.el;
+  const cls = it.lvl === 'error' || it.lvl === 'critical' ? 'error' : (it.lvl === 'warn' || it.lvl === 'warning' ? 'warn' : (it.lvl === 'debug' ? 'debug' : ''));
+  const lineEl = _usbhEl('span', 'log-line' + (cls ? (' ' + cls) : ''));
+  if (it.time) lineEl.appendChild(_usbhEl('span', 'log-ts', '[' + it.time + '] '));
+  lineEl.appendChild(_usbhEl('span', '', '[' + it.lvl.toUpperCase() + '] '));
+  lineEl.appendChild(_usbhEl('span', 'log-src', '[' + it.node + '/' + it.app + '] '));
+  lineEl.appendChild(document.createTextNode(it.msg + '\n'));
+  it.el = lineEl;
+  return lineEl;
+}
+
 function renderClusterLogLines(forceScroll) {
   const box = document.getElementById('ops-live-logs-box');
   if (!box) return;
+  _clusterLogBehind = false;
   const nearBottom = forceScroll || (box.scrollHeight - box.scrollTop - box.clientHeight < 48);
   const shown = _filteredClusterLogs();
-  box.replaceChildren();
   if (!shown.length) {
     box.textContent = _clusterLogEntries.length
       ? 'No log lines match your search filter.'
       : (_wave1LogAbort ? 'Connected — waiting for new cluster log events…' : 'No matching log entries found.');
     return;
   }
-  const frag = document.createDocumentFragment();
-  for (const it of shown) {
-    const cls = it.lvl === 'error' || it.lvl === 'critical' ? 'error' : (it.lvl === 'warn' || it.lvl === 'warning' ? 'warn' : (it.lvl === 'debug' ? 'debug' : ''));
-    const lineEl = _usbhEl('span', 'log-line' + (cls ? (' ' + cls) : ''));
-    if (it.time) lineEl.appendChild(_usbhEl('span', 'log-ts', '[' + it.time + '] '));
-    lineEl.appendChild(_usbhEl('span', '', '[' + it.lvl.toUpperCase() + '] '));
-    lineEl.appendChild(_usbhEl('span', 'log-src', '[' + it.node + '/' + it.app + '] '));
-    lineEl.appendChild(document.createTextNode(it.msg + '\n'));
-    frag.appendChild(lineEl);
-  }
-  box.appendChild(frag);
+  // A stream drops old lines at the top and adds new ones at the bottom: everything between stays as it is.
+  while (box.firstChild && box.firstChild !== shown[0].el) box.firstChild.remove();
+  let same = 0;
+  let cur = box.firstChild;
+  while (cur && same < shown.length && cur === shown[same].el) { cur = cur.nextSibling; same++; }
+  while (cur) { const next = cur.nextSibling; cur.remove(); cur = next; }
+  box.append(...shown.slice(same).map(_clusterLogLine));
   if (nearBottom && !_clusterLogPaused) box.scrollTop = box.scrollHeight;
+}
+
+// A busy cluster sends many lines at once: they are drawn together, and only while someone can see them.
+function clusterLogArrived() {
+  _clusterLogBehind = true;
+  if (!_clusterLogFrame) _clusterLogFrame = requestAnimationFrame(() => { _clusterLogFrame = 0; drawNewClusterLogs(); });
+}
+
+function drawNewClusterLogs() {
+  if (!_clusterLogBehind || !document.getElementById('panel-logs').classList.contains('active')) return;
+  if (_clusterLogPaused) _updateClusterLogStatus('Paused (+' + _clusterLogQueue.length + ' queued)', 'warn');
+  else if (_wave1LogAbort) _updateClusterLogStatus('Streaming · ' + _clusterLogEntries.length + ' lines', 'ok');
+  renderClusterLogLines(false);
 }
 
 function toggleClusterLogPause() {
@@ -11970,7 +12008,7 @@ async function toggleClusterLogStream() {
     let buf = '';
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || ctrl.signal.aborted) break;  // what was on its way when you locked or stopped stays out
       buf += dec.decode(value, { stream: true });
       const parts = buf.split('\n');
       buf = parts.pop() || '';
@@ -11982,13 +12020,11 @@ async function toggleClusterLogStream() {
           if (_clusterLogPaused) {
             _clusterLogQueue.push(norm);
             while (_clusterLogQueue.length > 500) _clusterLogQueue.shift();
-            _updateClusterLogStatus('Paused (+' + _clusterLogQueue.length + ' queued)', 'warn');
           } else {
             _clusterLogEntries.push(norm);
             while (_clusterLogEntries.length > 500) _clusterLogEntries.shift();
-            _updateClusterLogStatus('Streaming · ' + _clusterLogEntries.length + ' lines', 'ok');
-            renderClusterLogLines(false);
           }
+          clusterLogArrived();
         } catch (_parseErr) { /* ignore keepalive */ }
       }
     }

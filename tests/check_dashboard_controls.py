@@ -876,6 +876,100 @@ class DashboardControls(unittest.TestCase):
         self.assertIn("transform", changed)
         self.assertLessEqual(set(changed), {"transform", "opacity", "offset", "computedOffset", "easing", "composite"})
 
+    def start_log_stream(self):
+        """Opens Logs and streams from the test: window.sendLogs(from, to) sends those lines in one piece."""
+        self.page.evaluate("""() => {
+            const real = window.fetch;
+            window.fetch = (url, opts) => {
+                if (!String(url).startsWith('/api/logs/stream')) return real(url, opts);
+                const body = new ReadableStream({ start(out) {
+                    window.sendLogs = (from, to) => {
+                        let text = '';
+                        for (let i = from; i < to; i++) text += 'data: ' + JSON.stringify({ timestamp: 1000 + i,
+                            level: i % 2 ? 'info' : 'error', node_id: 'phone-a', app: 'web', message: 'line <b>' + i + '</b>' }) + '\\n\\n';
+                        out.enqueue(new TextEncoder().encode(text));
+                    };
+                    opts.signal.addEventListener('abort', () => out.error(new DOMException('stopped', 'AbortError')));
+                } });
+                return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }));
+            };
+        }""")
+        self.page.locator("#tab-logs").click()
+        self.page.evaluate("() => { toggleClusterLogStream(); }")
+        self.page.wait_for_function("() => window.sendLogs")
+
+    def test_streamed_logs_are_drawn_together_and_lines_already_shown_stay(self):
+        self.start_log_stream()
+        box = self.page.locator("#ops-live-logs-box")
+        lines = box.locator(".log-line")
+        status = self.page.locator("#ops-log-status")
+        self.page.evaluate("""() => {
+            const draw = renderClusterLogLines;
+            window.draws = 0;
+            renderClusterLogLines = force => { window.draws++; draw(force); };
+            sendLogs(0, 300);
+        }""")
+        expect(lines).to_have_count(300)
+        expect(status).to_have_text("Streaming · 300 lines")
+        self.assertLessEqual(self.page.evaluate("window.draws"), 3)
+        expect(lines.first).to_contain_text("[ERROR] [phone-a/web] line <b>0</b>")
+        expect(lines.first).to_have_class("log-line error")
+        self.assertEqual(box.locator("b").count(), 0)
+        self.assertTrue(box.evaluate("box => box.scrollTop + box.clientHeight >= box.scrollHeight - 2"))
+        self.page.evaluate("document.querySelectorAll('.log-line')[250].mark = true; sendLogs(300, 700)")
+        expect(status).to_have_text("Streaming · 500 lines")
+        expect(lines).to_have_count(500)  # the oldest make room
+        expect(lines.first).to_contain_text("line <b>200</b>")
+        expect(lines.last).to_contain_text("line <b>699</b>")
+        self.assertTrue(lines.nth(50).evaluate("line => line.mark"))
+        box.evaluate("box => { box.scrollTop = 0; }")
+        self.page.evaluate("sendLogs(700, 701)")
+        expect(lines.last).to_contain_text("line <b>700</b>")
+        self.assertLess(box.evaluate("box => box.scrollTop"), 200)  # someone reading further up is left alone
+        self.page.locator("#ops-log-search").fill("<b>69")
+        expect(lines).to_have_count(10)
+        self.page.evaluate("sendLogs(701, 702)")
+        expect(status).to_have_text("Streaming · 500 lines")
+        expect(lines).to_have_count(10)
+        self.page.locator("#ops-log-search").fill("")
+        expect(lines).to_have_count(500)
+        self.assertEqual(lines.evaluate_all("els => els.map(e => Number(/<b>(\\d+)/.exec(e.textContent)[1]))"),
+                         list(range(202, 702)))
+
+    def test_streamed_logs_wait_while_paused_or_out_of_sight_and_lock_drops_them(self):
+        self.start_log_stream()
+        box = self.page.locator("#ops-live-logs-box")
+        lines = box.locator(".log-line")
+        status = self.page.locator("#ops-log-status")
+        self.page.evaluate("sendLogs(0, 5)")
+        expect(lines).to_have_count(5)
+        self.page.locator("#btn-ops-log-pause").click()
+        self.page.evaluate("sendLogs(5, 8)")
+        expect(status).to_have_text("Paused (+3 queued)")
+        expect(lines).to_have_count(5)
+        self.page.locator("#btn-ops-log-pause").click()
+        expect(lines).to_have_count(8)
+        self.page.evaluate("selectTab('overview')")
+        self.page.evaluate("sendLogs(8, 20)")
+        self.page.wait_for_function("() => _clusterLogEntries.length === 20")
+        expect(lines).to_have_count(8)  # nobody looks: nothing is drawn
+        self.page.evaluate("selectTab('logs')")
+        expect(lines).to_have_count(20)
+        expect(status).to_have_text("Streaming · 20 lines")
+        self.page.evaluate("sendLogs(20, 40); clearToken(true)")
+        self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(box).to_have_text("Log in to view merged cluster logs.")
+        expect(status).to_have_text("Locked")
+        self.assertEqual(self.page.evaluate("_clusterLogEntries.length"), 0)
+
+    def test_log_times_match_the_browsers_own_format(self):
+        self.assertEqual(*self.page.evaluate("""() => {
+            const at = [0, 1700000000.5, 1700000000500, '2026-01-01T00:00:05Z', 'not a time', 9e15, undefined];
+            const opts = { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' };
+            const own = [1700000000500, 1700000000500, Date.parse('2026-01-01T00:00:05Z')].map(t => new Date(t).toLocaleTimeString([], opts));
+            return [at.map(ts => _fmtLogTime({ ts })), ['', own[0], own[1], own[2], 'not a time', 'Invalid Date', '']];
+        }"""))
+
     def catalog_fixture(self, count):
         self.page.route("**/api/apps/catalog", lambda route: route.fulfill(headers={"ETag": f'"{count}"'}, json={"profiles": [
             {"name": f"app-{i:03d}", "category": "media", "description": "<b>x</b>",
