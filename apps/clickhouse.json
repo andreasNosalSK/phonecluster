@@ -68,7 +68,12 @@
       "cap_drop": [
         "ALL"
       ],
-      "run_as_worker_user": true
+      "run_as_worker_user": true,
+      "entrypoint": "/bin/bash",
+      "command": [
+        "-c",
+        "# Upstream's advice for less than 16 GB RAM: no tables of the server's own metrics, which it writes every second even when idle\ncat > /etc/clickhouse-server/config.d/small-server.xml <<'XML'\n<clickhouse>\n  <asynchronous_metric_log remove=\"1\"/>\n  <metric_log remove=\"1\"/>\n  <text_log remove=\"1\"/>\n  <trace_log remove=\"1\"/>\n</clickhouse>\nXML\nexec /entrypoint.sh"
+      ]
     }
   }
 }
