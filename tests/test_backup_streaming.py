@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import random
+import sqlite3
 import tempfile
 import tracemalloc
 import unittest
@@ -92,6 +93,20 @@ class TestRestoreCheck(unittest.TestCase):
         result = verify_archive_by_restore(raw, "db", stateful=True, container_check=look)
         self.assertEqual(seen, [{"meta.json", "docker-data/a"}])
         self.assertIn("all 3 files match the manifest", result["checks"][1])
+
+    def test_copy_of_a_database_in_use_passes(self) -> None:
+        # Checking a database merges and deletes its -wal and -shm files, which are in the backup too.
+        with tempfile.TemporaryDirectory() as td:
+            con = sqlite3.connect(str(Path(td) / "x.db"))
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("CREATE TABLE t (v)")
+            con.commit()
+            files = {p.name: p.read_bytes() for p in Path(td).iterdir()}
+            con.close()
+        self.assertIn("x.db-wal", files)
+        result = verify_archive_by_restore(_archive(files), "db", stateful=True)
+        self.assertEqual(result["sqlite_checked"], ["docker-data/x.db"])
+        self.assertEqual(result["files_restored"], len(files) + 1)
 
     def test_unreadable_settings_are_refused(self) -> None:
         for meta in (b"\xff", b"[]", json.dumps({"name": "other"}).encode()):

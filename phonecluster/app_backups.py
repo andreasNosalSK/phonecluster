@@ -1156,6 +1156,9 @@ def verify_archive_by_restore(
             total += dest.stat().st_size
             if sha256_file(dest) != sha:
                 raise ValueError(f"Restored file {rel!r} does not read back correctly")
+        # Only now: opening a database merges and deletes the -wal and -shm files of a copy made while in use.
+        for rel in sorted(mine):
+            dest = root.joinpath(*PurePosixPath(rel).parts)
             if rel.endswith((".db", ".sqlite", ".sqlite3")):
                 ok, msgs = _check_sqlite_integrity(dest)
                 if not ok:
