@@ -2071,6 +2071,15 @@ def _assert_no_symlink_components(root: Path, relpath: str) -> Path:
     return target
 
 
+def _holds(path: Path, sha256: str, mode: int) -> bool:
+    """Whether `path` is a regular file with exactly these contents and permissions."""
+    try:
+        st = path.lstat()
+        return stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == mode and sha256_file(path) == sha256
+    except OSError:
+        return False
+
+
 def verify_and_apply_update_manifest(
     payload: dict[str, Any],
     *,
@@ -2182,10 +2191,17 @@ def verify_and_apply_update_manifest(
     prev_backup_dir = sdir / "backups" / "prev-code"
     ensure_secure_dir(prev_backup_dir)
 
-    applied: list[str] = []
     try:
+        # Verify destination paths contain no symlinks BEFORE mutating anything
+        dest_map = {rel: _assert_no_symlink_components(root, rel) for rel in sorted(decoded_files)}
+
+        # Most files are the same in the next version. Writing them again would only wear the phone's flash.
+        in_place = {rel for rel, (_raw, mode, exp_sha) in decoded_files.items() if _holds(dest_map[rel], exp_sha, mode)}
+
         staged_paths: dict[str, tuple[Path, int]] = {}
         for rel, (raw_bytes, mode, exp_sha) in sorted(decoded_files.items()):
+            if rel in in_place:
+                continue
             staged = stage_dir / rel
             staged.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_bytes(staged, raw_bytes, mode=mode)
@@ -2193,15 +2209,12 @@ def verify_and_apply_update_manifest(
                 raise OSError(f"Staged file integrity check failed for '{rel}'")
             staged_paths[rel] = (staged, mode)
 
-        # Verify destination paths contain no symlinks BEFORE mutating anything
-        dest_map: dict[str, Path] = {}
-        for rel in sorted(staged_paths.keys()):
-            dest_map[rel] = _assert_no_symlink_components(root, rel)
-
         # Backup previous code files into ~/.phonecluster/backups/prev-code/
         for rel, dest in sorted(dest_map.items()):
             if dest.is_file() and not dest.is_symlink():
                 bak = prev_backup_dir / rel
+                if rel in in_place and _holds(bak, decoded_files[rel][2], 0o600):
+                    continue
                 bak.parent.mkdir(parents=True, exist_ok=True)
                 _atomic_write_bytes(bak, dest.read_bytes(), mode=0o600)
 
@@ -2210,7 +2223,7 @@ def verify_and_apply_update_manifest(
             dest = dest_map[rel]
             dest.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_bytes(dest, staged.read_bytes(), mode=mode)
-            applied.append(rel)
+        applied = sorted(decoded_files)
 
         meta = {
             "version": version,
