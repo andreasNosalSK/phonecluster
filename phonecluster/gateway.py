@@ -1371,6 +1371,19 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
                     if not ip_bucket:
                         self._active_ip_sockets.pop(ip_key, None)
 
+    def service_actions(self) -> None:
+        """Cut open tunnels of quarantined or removed workers (called at least every `poll_interval`).
+
+        The dashboard also calls `disconnect_node` at once; this covers changes made by the `pc` command.
+        """
+        with self._active_conns_lock:
+            active = set(self._active_node_sockets)
+        if not active:
+            return
+        cfg = self.cluster_config
+        for node_id in active.difference(n.id for n in cfg.nodes).union(cfg.gateway.quarantined_nodes):
+            self.disconnect_node(node_id)
+
     def disconnect_node(self, node_id: str) -> int:
         """Immediately sever all active proxy/CONNECT tunnels belonging to `node_id` or its non-loopback IP."""
         target_ips: set[str] = set()
@@ -2136,6 +2149,9 @@ class GatewayManager:
                 self.stop()
                 return True, "disabled"
             with self._lock:
+                if self._server is not None:
+                    # A reloaded config is a new object: the running proxy must follow its rules too.
+                    self._server.cluster_config = self.config
                 needs_rebind = (
                     self._server is not None
                     and (
