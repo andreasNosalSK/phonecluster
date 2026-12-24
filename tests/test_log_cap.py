@@ -94,6 +94,14 @@ class LogCapTests(unittest.TestCase):
                              stderr=subprocess.STDOUT, text=True, timeout=60).stdout
         self.assertIn("handlers 1", out)
 
+    def test_warnings_are_still_written_without_configured_logging(self) -> None:
+        script = WRITER.replace('logging.basicConfig(level=logging.INFO, format="%(message)s")\n', "").replace(
+            "logging.info(", "logging.warning(")
+        proc = subprocess.run(["/bin/sh", "-c", 'exec "$0" -c "$1" 100000 5 a >> "$2" 2>&1', sys.executable, script, str(self.log)],
+                              cwd=ROOT, timeout=60)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("a-00004", self.log.read_text())
+
     def test_a_log_somebody_else_replaced_is_left_to_them(self) -> None:
         script = WRITER.replace('print("ready", flush=True)', 'os.rename(sys.argv[4], sys.argv[4] + ".mine")')
         proc = subprocess.run(["/bin/sh", "-c", 'exec "$0" -c "$1" 1000 500 a "$2" >> "$2" 2>&1', sys.executable, script, str(self.log)],

@@ -91,4 +91,7 @@ def cap_own_log() -> None:
     """Limit the size of the file(s) this process writes its output to, if any."""
     cap = LogCap()
     if cap._files:
-        logging.getLogger().addHandler(cap)
+        root = logging.getLogger()
+        if not root.handlers:  # Python prints warnings itself only while there is no handler at all
+            root.addHandler(logging.StreamHandler())
+        root.addHandler(cap)
