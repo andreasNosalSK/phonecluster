@@ -914,7 +914,7 @@ class CliTests(ClusterFixture):
         ctrl = self.ctrl
         ctrl.app_backups = self.backups
         ctrl.failover = self.fo
-        with mock.patch.object(cli, "MasterController", return_value=ctrl, create=True), \
+        with mock.patch.object(cli, "_controller", return_value=ctrl), \
                 mock.patch.object(cli, "load_config", return_value=ctrl.config), redirect_stdout(buf), \
                 redirect_stderr(io.StringIO()):
             rc = cli.main(["--config", str(self.cfg_path), *argv])

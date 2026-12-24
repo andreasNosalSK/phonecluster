@@ -174,6 +174,46 @@ def __getattr__(name: str) -> Any:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+class _SavedStateController:
+    """Stands in for MasterController where a command only shows settings and saved state.
+
+    The real one loads every part of the Master, networking and TLS included, which takes longer than the rest
+    of such a command. This one loads a part when it is used, and has nothing that could reach a phone.
+    """
+
+    _PARTS = {
+        "alerts": ("alerts", "AlertManager"),
+        "app_backups": ("app_backups", "AppBackupManager"),
+        "apps": ("apps", "AppManager"),
+        "charge_loop": ("charge_loop", "ChargeLoopController"),
+        "cron": ("cluster_cron", "ClusterCronScheduler"),
+        "phone_sensors": ("phone_sensors", "PhoneSensorManager"),
+        "ups_guard": ("ups_guard", "ClusterUpsGuard"),
+        "wan_failover": ("wan_failover", "WanFailoverController"),
+    }
+
+    def __init__(self, config: Any) -> None:
+        self.config = config
+        self.config_lock = threading.RLock()
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self._PARTS:
+            raise AttributeError(name)
+        mod_name, cls_name = self._PARTS[name]
+        source = getattr(self.config, "_source", None)
+        extra = {"config_dir": source[0].parent if source else None} if name == "cron" else {}
+        part = getattr(importlib.import_module(f".{mod_name}", __package__), cls_name)(self, **extra)
+        setattr(self, name, part)
+        return part
+
+
+def _controller(cfg: Any, saved_state_only: bool) -> Any:
+    if saved_state_only:
+        return _SavedStateController(cfg)
+    _load_modules("master")
+    return MasterController(cfg)
+
+
 def _configure_logging(verbose: bool, is_daemon: bool = False) -> None:
     if verbose:
         level = logging.DEBUG
@@ -5589,15 +5629,14 @@ def _cmd_thermal(args: argparse.Namespace) -> int:
     return 2
 
 
-@_needs("master")
 def _cmd_alerts(args: argparse.Namespace) -> int:
     from .alerts import redact_alerts_config, validate_alert_url
     from .config import VALID_ALERT_SEVERITIES
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "alerts_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action in {"status", "history"})
 
     if action == "phone":
         from . import notify_phone as npm
@@ -6419,12 +6458,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
-def _reliability_ctrl(args: argparse.Namespace) -> tuple[Any, Path]:
+def _reliability_ctrl(args: argparse.Namespace, saved_state_only: bool = False) -> tuple[Any, Path]:
     cfg_path = resolve_config_path(getattr(args, "config", None))
-    ctrl = MasterController(load_config(cfg_path))
+    ctrl = _controller(load_config(cfg_path), saved_state_only)
     ctrl.app_backups._config_path = cfg_path
-    ctrl.failover._config_path = cfg_path
+    if not saved_state_only:
+        ctrl.failover._config_path = cfg_path
     return ctrl, cfg_path
 
 
@@ -6461,11 +6500,10 @@ def _print_verify_result(res: dict[str, Any]) -> None:
         print(f"{app}: FAILED - {res.get('error')}")
 
 
-@_needs("master")
 def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
     from .app_backups import describe_size
 
-    ctrl, _cfg_path = _reliability_ctrl(args)
+    ctrl, _cfg_path = _reliability_ctrl(args, saved_state_only=action == "status")
     mgr = ctrl.app_backups
     as_json = bool(getattr(args, "json", False))
     if action == "status":
@@ -6531,12 +6569,12 @@ def _looks_like_archive(target: str) -> bool:
 
 
 def _cmd_backup(args: argparse.Namespace) -> int:
-    from .backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups
-    from .state_vault import validate_vault_keyfile
-
     action = getattr(args, "backup_action", None) or "status"
     if action in {"status", "run"}:
         return _cmd_app_backups(args, action)
+    from .backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups
+    from .state_vault import validate_vault_keyfile
+
     if action == "verify":
         target = str(getattr(args, "archive", "") or "").strip()
         explicit_vault = bool(getattr(args, "vault_dir", "") or getattr(args, "sha256", "") or getattr(args, "key_file", ""))
@@ -6585,14 +6623,13 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     return 2
 
 
-@_needs("master")
 def _cmd_ups(args: argparse.Namespace) -> int:
     from .ups_guard import UpsGuardConfig
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "ups_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action in {"status", "config"})
     if action == "config":
         merged = dict(getattr(cfg, "ups_guard", {}) or {})
         changes: dict[str, Any] = {}
@@ -6675,14 +6712,13 @@ def _cmd_ups(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
 def _cmd_charge_loop(args: argparse.Namespace) -> int:
     from .charge_loop import ChargeLoopConfig
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "charge_loop_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action in {"status", "config"})
     if action in {"on", "off"}:
         node_id = str(getattr(args, "node", "") or "").strip()
         if not node_id:
@@ -6855,14 +6891,13 @@ def _cmd_failover(args: argparse.Namespace) -> int:
     return 2
 
 
-@_needs("master")
 def _cmd_wan_failover(args: argparse.Namespace) -> int:
     from .wan_failover import WanFailoverConfig, generate_wan_failover_setup_script
 
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "wan_failover_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action in {"status", "config", "setup-script"})
     if action == "setup-script":
         from .usb_hardening import node_pinned_iface, node_usb_subnet_info
 
@@ -6900,11 +6935,10 @@ def _cmd_wan_failover(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
 def _cmd_sensors(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    ctrl = MasterController(cfg)
     action = getattr(args, "sensors_action", None) or "status"
+    ctrl = _controller(cfg, saved_state_only=action == "status")
     if action == "start":
         res = ctrl.phone_sensors.start_bridge(
             node_id=str(args.node),
@@ -7000,12 +7034,11 @@ def _cmd_secrets(args: argparse.Namespace) -> int:
     return 2
 
 
-@_needs("master")
 def _cmd_cron(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     action = getattr(args, "cron_action", None) or "list"
+    ctrl = _controller(cfg, saved_state_only=action == "list")
     if action == "add":
         job_spec: dict[str, Any] = {
             "job_id": str(args.id),
@@ -7044,7 +7077,6 @@ def _cmd_cron(args: argparse.Namespace) -> int:
     return 0
 
 
-@_needs("master")
 def _cmd_master(args: argparse.Namespace) -> int:
     from .master_standby import StandbyConfig, init_standby_key, load_standby_key, promote_standby, standby_status, sync_to_standby
 
@@ -7075,12 +7107,11 @@ def _cmd_master(args: argparse.Namespace) -> int:
         return 0
     cfg_path = resolve_config_path(args.config).resolve()
     cfg = load_config(cfg_path)
-    ctrl = MasterController(cfg)
     sb_cfg = StandbyConfig.from_dict(dict(getattr(cfg, "standby", {}) or {}))
     if sb_action == "sync":
         kp = Path(getattr(args, "key_file", "") or sb_cfg.keyfile_path)
         key_bytes = load_standby_key(kp)
-        res = sync_to_standby(ctrl, sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes)
+        res = sync_to_standby(_controller(cfg, saved_state_only=False), sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes)
         print(json.dumps(res, indent=2) if getattr(args, "json", False) else f"Standby sync: {'OK' if res.get('ok') else res.get('error', 'FAILED')}")
         return 0 if res.get("ok") else 1
     st = standby_status(sb_cfg)
