@@ -977,7 +977,7 @@ class PrintFarmFleetAI:
     def evaluate_frame(self, raw_bytes: bytes, *, source: str = "upload") -> dict[str, Any]:
         with self._lock:
             prev = self._prev_bytes
-            self._prev_bytes = raw_bytes[:65536]
+            self._prev_bytes = raw_bytes[:8192]  # what _frame_diff_ratio looks at
         res = analyze_frame_bytes(
             raw_bytes,
             prev,

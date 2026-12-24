@@ -260,5 +260,26 @@ class TestPolling(unittest.TestCase):
         self.assertLessEqual(most, hub_mod.PARALLEL_POLLS)
 
 
+class TestMemory(unittest.TestCase):
+    def test_old_pictures_are_not_kept(self) -> None:
+        picture = b"\xff\xd8" + bytes(range(256)) * 200
+        hub = hub_mod.PrintFarmHub(
+            allow_loopback_urls=True, http_bytes_fn=lambda *_args: (200, picture, "image/jpeg")
+        )
+        for name in ("a", "b"):
+            hub.upsert_printer({
+                "id": name, "driver": "moonraker", "host": "127.0.0.1", "port": 9, "camera_url": "http://127.0.0.1:9/snap",
+            })
+        hub.fetch_printer_snapshot("a")
+        hub.fetch_printer_snapshot("b")
+        self.assertEqual(set(hub._snapshot_cache), {"a", "b"})
+        stored = hub._snapshot_cache["a"]
+        hub._snapshot_cache["a"] = (stored[0] - 60, *stored[1:])
+        hub.fetch_printer_snapshot("b", bypass_cache=True)
+        self.assertEqual(set(hub._snapshot_cache), {"b"})
+        hub.run_ai_check("a", image_bytes=picture)
+        self.assertEqual(len(hub._prev_frames["a"]), hub_mod.FRAME_DIFF_BYTES)
+
+
 if __name__ == "__main__":
     unittest.main()

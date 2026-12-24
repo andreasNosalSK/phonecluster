@@ -75,6 +75,7 @@ PARALLEL_POLLS = 8  # printers asked at the same time
 PARALLEL_AI_CHECKS = 2  # one picture is judged while the next is fetched
 BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
 BAMBU_MAX_PACKET_BYTES = 1024 * 1024
+FRAME_DIFF_BYTES = 8192
 SDCP_UPLOAD_CHUNK_BYTES = 1024 * 1024
 REDACTED_VALUE = "***REDACTED***"
 
@@ -3853,7 +3854,7 @@ def _edge_variation(data: bytes) -> float:
 def _frame_diff_ratio(cur: bytes, prev: bytes | None) -> float:
     if not prev or not cur:
         return 0.0
-    n = min(len(cur), len(prev), 8192)
+    n = min(len(cur), len(prev), FRAME_DIFF_BYTES)
     if n <= 0:
         return 0.0
     diff = sum(map(abs, map(operator.sub, cur[:n], prev[:n])))
@@ -5048,6 +5049,9 @@ class PrintFarmHub:
             ctype = "image/jpeg"
 
         with self._lock:
+            # Pictures too old to be served again only take memory: up to 4 MB each.
+            for old_pid in [k for k, v in self._snapshot_cache.items() if now - v[0] > SNAPSHOT_CACHE_TTL_SEC]:
+                del self._snapshot_cache[old_pid]
             self._snapshot_cache[pid] = (now, raw, ctype)
         return raw, ctype
 
@@ -5335,7 +5339,7 @@ class PrintFarmHub:
         # All remote AI phones unreachable or none configured -> deterministic local stdlib fallback
         with self._lock:
             prev = self._prev_frames.get(pid)
-            self._prev_frames[pid] = raw_bytes[:65536]
+            self._prev_frames[pid] = raw_bytes[:FRAME_DIFF_BYTES]
         return analyze_frame_local(raw_bytes, prev, threshold=self.score_threshold)
 
     def run_ai_check(self, printer_id: str, *, image_bytes: bytes | None = None) -> dict[str, Any]:
