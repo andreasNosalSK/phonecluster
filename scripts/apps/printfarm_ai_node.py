@@ -35,6 +35,7 @@ import io
 import ipaddress
 import json
 import math
+import operator
 import os
 import re
 import signal
@@ -56,6 +57,7 @@ MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
 MAX_VLM_RESP_BYTES = 64 * 1024
 MAX_PRINTERS = 64
 HISTORY_MAXLEN = 200
+STATE_SAVE_SEC = 300.0  # counters and baselines go to flash at most this often, not after every frame
 STATUS_HISTORY_LIMIT = 50
 GRID_SIZE = 4
 NUM_ZONES = GRID_SIZE * GRID_SIZE
@@ -431,7 +433,7 @@ def _edge_variation(data: bytes) -> float:
     sample = data[::step]
     if len(sample) < 2:
         return 0.0
-    diffs = sum(abs(sample[i] - sample[i - 1]) for i in range(1, len(sample)))
+    diffs = sum(map(abs, map(operator.sub, sample[1:], sample)))
     return diffs / ((len(sample) - 1) * 255.0)
 
 
@@ -448,7 +450,7 @@ def _signature_diff(cur: bytes, prev: bytes | None) -> float:
     n = min(len(cur), len(prev))
     if n <= 0:
         return 0.0
-    diff = sum(abs(cur[i] - prev[i]) for i in range(n))
+    diff = sum(map(abs, map(operator.sub, cur[:n], prev[:n])))
     return diff / (n * 255.0)
 
 
@@ -654,6 +656,8 @@ class PrintVisionEngine:
         self.onnx_fallback_reason = ""
         self.backend_counts: dict[str, int] = {}
         self.last_error = ""
+        self._state_unsaved = False
+        self._next_save_at = 0.0
 
         self._load_state()
 
@@ -713,7 +717,14 @@ class PrintVisionEngine:
         except (OSError, ValueError, TypeError):
             pass
 
+    def save_unsaved_state(self) -> None:
+        with self._lock:
+            if self._state_unsaved:
+                self._save_state_locked()
+
     def _save_state_locked(self) -> None:
+        self._state_unsaved = False
+        self._next_save_at = time.monotonic() + STATE_SAVE_SEC
         if self.data_dir is None:
             return
         payload = {
@@ -1383,7 +1394,9 @@ class PrintVisionEngine:
             if vlm_fallback_reason:
                 self.vlm_fallbacks += 1
             self.history.appendleft(hist_entry)
-            self._save_state_locked()
+            self._state_unsaved = True
+            if time.monotonic() >= self._next_save_at:
+                self._save_state_locked()
 
         return record
 
@@ -1842,6 +1855,7 @@ def main() -> None:
         pass
     finally:
         srv.server_close()
+        engine.save_unsaved_state()
 
 
 if __name__ == "__main__":

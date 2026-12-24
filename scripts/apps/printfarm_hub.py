@@ -32,6 +32,7 @@ import io
 import ipaddress
 import json
 import math
+import operator
 import os
 import re
 import secrets
@@ -3763,7 +3764,7 @@ def _edge_variation(data: bytes) -> float:
     sample = data[::step]
     if len(sample) < 2:
         return 0.0
-    diffs = sum(abs(sample[i] - sample[i - 1]) for i in range(1, len(sample)))
+    diffs = sum(map(abs, map(operator.sub, sample[1:], sample)))
     return diffs / ((len(sample) - 1) * 255.0)
 
 
@@ -3773,9 +3774,7 @@ def _frame_diff_ratio(cur: bytes, prev: bytes | None) -> float:
     n = min(len(cur), len(prev), 8192)
     if n <= 0:
         return 0.0
-    s_cur = cur[:n]
-    s_prev = prev[:n]
-    diff = sum(abs(s_cur[i] - s_prev[i]) for i in range(n))
+    diff = sum(map(abs, map(operator.sub, cur[:n], prev[:n])))
     return diff / (n * 255.0)
 
 

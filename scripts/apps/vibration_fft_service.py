@@ -15,10 +15,12 @@ PhoneCluster Master; `pc apps credentials vibration-fft-analyzer`). Without a to
 from __future__ import annotations
 
 import cmath
+import functools
 import hmac
 import html
 import json
 import math
+import operator
 import os
 import signal
 import sys
@@ -32,36 +34,45 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_SAMPLES = 16384
 
 
+@functools.lru_cache(maxsize=2)  # the three axes of a burst share them
+def _roots(n: int) -> list[complex]:
+    return [cmath.exp(-2j * math.pi * k / n) for k in range(n // 2)]
+
+
+@functools.lru_cache(maxsize=1)
+def _hann_window(n: int) -> list[float]:
+    return [0.5 - 0.5 * math.cos(2.0 * math.pi * i / max(1, n - 1)) for i in range(n)]
+
+
 def _fft_radix2(buf: list[complex]) -> list[complex]:
-    """Iterative pure-Python Cooley-Tukey radix-2 FFT (requires power-of-2 length)."""
+    """Cooley-Tukey radix-2 FFT (power-of-2 length) on whole lists, which Python does faster than an index loop."""
     n = len(buf)
-    if n <= 1:
-        return list(buf)
-    a = list(buf)
-    j = 0
-    for i in range(1, n):
-        bit = n >> 1
-        while j & bit:
-            j ^= bit
-            bit >>= 1
-        j ^= bit
-        if i < j:
-            a[i], a[j] = a[j], a[i]
-    length = 2
-    while length <= n:
-        ang = -2.0 * math.pi / length
-        wlen = complex(math.cos(ang), math.sin(ang))
-        half = length >> 1
-        for i in range(0, n, length):
-            w = 1.0 + 0.0j
-            for k in range(half):
-                u = a[i + k]
-                v = a[i + k + half] * w
-                a[i + k] = u + v
-                a[i + k + half] = u - v
-                w *= wlen
-        length <<= 1
-    return a
+    roots = _roots(n)
+
+    def transform(vals: list[complex]) -> list[complex]:
+        size = len(vals)
+        if size <= 1:
+            return list(vals)
+        if size == 2:
+            return [vals[0] + vals[1], vals[0] - vals[1]]
+        even, odd = transform(vals[::2]), transform(vals[1::2])
+        turned = list(map(operator.mul, roots[:: n // size], odd))
+        return [*map(operator.add, even, turned), *map(operator.sub, even, turned)]
+
+    return transform(buf)
+
+
+def _rfft(vals: list[float]) -> list[complex]:
+    """The `n / 2 + 1` bins of a real signal (power-of-2 length >= 2), through one FFT of half the length."""
+    half = len(vals) // 2
+    spec = _fft_radix2(list(map(complex, vals[::2], vals[1::2])))
+    spec.append(spec[0])
+    out = [
+        0.5 * (a + b - 1j * w * (a - b))
+        for a, b, w in zip(spec, map(complex.conjugate, reversed(spec)), _roots(len(vals)))
+    ]
+    out.append(complex(spec[0].real - spec[0].imag))
+    return out
 
 
 def _as_finite_float(val: Any, name: str) -> float:
@@ -86,16 +97,13 @@ def compute_rfft_magnitude(
     *,
     n_fft: int | None = None,
 ) -> tuple[list[float], list[float]]:
-    """Compute one-sided magnitude spectrum `(freqs_hz, mags)` with DC removal & Hann window."""
+    """One-sided magnitude spectrum `(freqs_hz, mags)` of finite floats, with DC removal & Hann window."""
     if len(samples) < 8:
         raise ValueError("Need at least 8 samples for FFT analysis")
     n_orig = min(len(samples), MAX_SAMPLES)
-    vals = [_as_finite_float(v, "sample") for v in samples[:n_orig]]
+    vals = samples[:n_orig]
     mean_v = sum(vals) / n_orig
-    windowed = [
-        (vals[i] - mean_v) * (0.5 - 0.5 * math.cos(2.0 * math.pi * i / max(1, n_orig - 1)))
-        for i in range(n_orig)
-    ]
+    windowed = [(v - mean_v) * w for v, w in zip(vals, _hann_window(n_orig))]
     min_fft = _next_pow2(n_orig)
     fft_len = _next_pow2(max(min_fft, int(n_fft))) if n_fft is not None else min_fft
     if fft_len > MAX_SAMPLES * 2:
@@ -109,12 +117,11 @@ def compute_rfft_magnitude(
         freqs = np.fft.rfftfreq(fft_len, d=1.0 / sample_rate_hz).tolist()
         return [round(float(f), 3) for f in freqs], [round(float(m), 6) for m in mags]
     except Exception:
-        padded = [complex(v, 0.0) for v in windowed] + [0.0j] * (fft_len - n_orig)
-        spec_c = _fft_radix2(padded)
+        spec_c = _rfft(windowed + [0.0] * (fft_len - n_orig))
         half = fft_len // 2 + 1
         scale = 2.0 / n_orig
         freqs = [round(i * sample_rate_hz / fft_len, 3) for i in range(half)]
-        mags = [round(abs(spec_c[i]) * scale, 6) for i in range(half)]
+        mags = [round(abs(c) * scale, 6) for c in spec_c]
         return freqs, mags
 
 
