@@ -14047,7 +14047,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         # The browser may keep the body, but asks every time whether it is still the current one.
         etag = f'"{_body_digest(raw)}{"-gz" if use_gz else ""}"'
         unchanged = int(status) == HTTPStatus.OK and self._client_has(etag)
+        # Chromium only asks with an ETag when the answer it kept says HTTP/1.1. One request per connection stays.
+        self.protocol_version = "HTTP/1.1"
         self.send_response(int(HTTPStatus.NOT_MODIFIED if unchanged else status))
+        self.send_header("Connection", "close")
         self.send_header("Content-Type", content_type)
         if not unchanged:
             self.send_header("Content-Length", str(len(body)))
@@ -14462,7 +14465,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self.send_response(int(HTTPStatus.OK))
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw_asset)))
-            self._write_security_headers(ctype)
+            # Icons are the same for every page load, so the browser may keep them for a day.
+            icon_cache = {"cache_control": extra_hdrs["Cache-Control"]} if ctype.startswith("image/") else {}
+            self._write_security_headers(ctype, **icon_cache)
             for hk, hv in (extra_hdrs or {}).items():
                 if hk.lower() != "cache-control":
                     self.send_header(hk, hv)
