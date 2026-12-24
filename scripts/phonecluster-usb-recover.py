@@ -24,6 +24,7 @@ import json
 import os
 import pwd
 import re
+import select
 import socket
 import stat
 import struct
@@ -111,6 +112,9 @@ from phonecluster.usb_hardening import (
 from phonecluster.usb_watchdog import usb_power_cut_refusal, verify_uhubctl_safety
 
 MAX_REQUEST_BYTES = 4096
+# Started by systemd's socket, the helper stops after this long without a request instead of keeping a root
+# process and its memory around. systemd keeps listening and starts it again for the next request.
+IDLE_EXIT_SEC = 300.0
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -516,12 +520,15 @@ def _resolve_allowed_group_gid(group_name: str) -> set[int]:
         return set()
 
 
-def _listen_socket(socket_path: Path) -> socket.socket:
-    """Adopt systemd socket-activation FD 3 (`LISTEN_FDS=1`) or bind `socket_path` directly."""
+def _listen_socket(socket_path: Path) -> tuple[socket.socket, bool]:
+    """Adopt systemd socket-activation FD 3 (`LISTEN_FDS=1`) or bind `socket_path` directly.
+
+    Also returns whether systemd owns the socket.
+    """
     listen_fds = int(os.environ.get("LISTEN_FDS") or "0")
     listen_pid = int(os.environ.get("LISTEN_PID") or "0")
     if listen_fds >= 1 and listen_pid == os.getpid():
-        return socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM)
+        return socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM), True
     socket_path.parent.mkdir(parents=True, exist_ok=True)
     if socket_path.exists():
         socket_path.unlink()
@@ -529,7 +536,7 @@ def _listen_socket(socket_path: Path) -> socket.socket:
     srv.bind(str(socket_path))
     os.chmod(str(socket_path), 0o660)
     srv.listen(8)
-    return srv
+    return srv, False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -549,9 +556,12 @@ def main(argv: list[str] | None = None) -> int:
     allowed_gids = _resolve_allowed_group_gid(args.allowed_group)
     allowed_uids = {int(u) for u in args.allowed_uid}
 
-    srv = _listen_socket(Path(args.socket))
+    srv, from_systemd = _listen_socket(Path(args.socket))
     try:
         while True:
+            # A request that arrives while the helper stops waits in systemd's socket and starts it again.
+            if from_systemd and not select.select([srv], [], [], IDLE_EXIT_SEC)[0]:
+                return 0
             conn, _ = srv.accept()
             try:
                 handle_client_connection(
