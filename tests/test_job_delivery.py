@@ -141,7 +141,7 @@ class TestJobDelivery(unittest.TestCase):
         spare.online = False
         poll_calls = {"n": 0}
 
-        def dynamic_health():
+        def dynamic_health(**_kwargs):
             poll_calls["n"] += 1
             if poll_calls["n"] >= 2:
                 spare.online = True
@@ -204,7 +204,7 @@ class TestJobDelivery(unittest.TestCase):
         self.poll.return_value[1].health.update(tier=2)
         self.poll.return_value[1].online = False
 
-        def health():
+        def health(**_kwargs):
             snapshots = self.poll.return_value
             snapshots[1].online = bool(attempts)
             return snapshots

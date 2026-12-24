@@ -184,3 +184,50 @@ class TestWorkerPipeEOF(unittest.TestCase):
                         os.kill(grandchild_pid, signal.SIGKILL)
                     except OSError:
                         pass
+
+
+class QuietJobTests(unittest.TestCase):
+    def test_quiet_job_with_open_pipes_is_looked_at_less_and_less_often(self):
+        now = [0.0]
+        waits: list[float] = []
+
+        class Selector:
+            def __init__(self):
+                self.map = {}
+
+            def register(self, stream, _events, data):
+                self.map[id(stream)] = mock.Mock(fileobj=stream, data=data)
+
+            def unregister(self, stream):
+                self.map.pop(id(stream))
+
+            def get_map(self):
+                return self.map
+
+            def select(self, timeout):
+                waits.append(timeout)
+                now[0] += timeout
+                return []
+
+            def close(self):
+                pass
+
+        proc = mock.Mock()
+        proc.poll.side_effect = lambda: 0 if now[0] >= 100 else None
+        with mock.patch.object(worker, "time", mock.Mock(monotonic=lambda: now[0])), \
+                mock.patch.object(worker.selectors, "DefaultSelector", Selector), \
+                mock.patch.object(worker.os, "set_blocking"):
+            self.assertEqual(worker._run_process_bounded(proc, timeout_sec=600)[0], 0)
+        self.assertEqual(waits[0], 0.1)
+        running = [w for w in waits if w > 0.03]  # the rest is the short drain after the exit
+        self.assertLessEqual(max(running), 1.0)
+        self.assertLess(len(running), 200)  # 1000 at a fixed 0.1 s
+
+    def test_quiet_job_still_stops_on_time(self):
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as proc:
+            started = time.monotonic()
+            _rc, _out, err, timed_out = worker._run_process_bounded(proc, timeout_sec=0.5)
+        self.assertTrue(timed_out)
+        self.assertGreaterEqual(time.monotonic() - started, 0.5)
+        self.assertIn("timed out", err)
