@@ -1038,6 +1038,7 @@ def _start_rank(svc: ManagedService) -> tuple[bool, str]:
 
 
 RUN_LABEL = "org.phonecluster.run"
+CONTAINER_RECHECK_SEC = 60.0  # how long a living main process stands for its container's status
 FIRST_RUN_SEC = 60.0  # `docker run` starts a container this soon after creating it, even on a slow phone
 
 
@@ -1055,6 +1056,16 @@ def _engine_time(raw: str) -> float | None:
 
 IMAGE_PULL_TIMEOUT_SEC = 3600.0  # a large image on a slow line
 IMAGE_WAIT_SEC = 270.0  # the Master waits 320 s for a deploy, and the app still has to start after this
+
+
+def _process_start(pid: int) -> str:
+    """Start time of a live process (tells it from a later one with the same PID), or "" when there is none."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as fh:
+            fields = fh.read().rsplit(") ", 1)[1].split()
+        return "" if fields[0] in "ZXx" else fields[19]
+    except (OSError, IndexError):
+        return ""
 
 
 class _ImagePull:
@@ -1101,6 +1112,8 @@ class ServiceSupervisor:
         self._services: dict[str, ManagedService] = {}
         self._service_generations: dict[str, int] = {}
         self._last_inspect_ok: dict[str, bool] = {}
+        # Per running container: main process, its start time, generation and deployment it belongs to, when seen.
+        self._container_procs: dict[str, tuple[int, str, int, str, float]] = {}
         self._snapshot_generation: int = 0
         self._status_refreshed_mono: float = 0.0
         self._refresh_lock = threading.Lock()
@@ -1129,6 +1142,7 @@ class ServiceSupervisor:
         if name is not None:
             self._service_generations[name] = self._service_generations.get(name, 0) + 1
             self._last_inspect_ok.pop(name, None)
+            self._container_procs.pop(name, None)
         self._snapshot_generation += 1
         self._status_refreshed_mono = 0.0
         self._refresh_wake.set()
@@ -1639,6 +1653,12 @@ class ServiceSupervisor:
                     for name, svc in self._services.items()
                     if svc.adapter == "tier3_docker" and not svc.bootstrap_pending
                 ]
+            running = [name for name in docker_names if self._container_unchanged(name)]
+            if running:
+                docker_names = [name for name in docker_names if name not in running]
+                inspected = succeeded = len(running)
+                with self._lock:
+                    self._snapshot_generation += 1
             deadline = time.monotonic() + max(0.5, float(total_budget_sec))
             # Ask the engine directly, or with one process for all containers: starting `docker` costs far more
             # than what it reports, and this runs every few seconds on a phone that may be on battery.
@@ -2950,6 +2970,36 @@ class ServiceSupervisor:
         except (OSError, subprocess.SubprocessError):
             return False
 
+    def _note_container_process(self, name: str, pid: int, cid: str, generation: int, deployment: str) -> None:
+        """Remember the main process of a container that was just seen running; see `_container_unchanged`."""
+        started = _process_start(pid)
+        try:
+            # Only if it is this container's process here: a PID from another PID namespace names some other process.
+            ours = bool(started) and len(cid) >= 12 and cid in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            ours = False
+        with self._lock:
+            if ours:
+                self._container_procs[name] = (pid, started, generation, deployment, time.monotonic())
+            else:
+                self._container_procs.pop(name, None)
+
+    def _container_unchanged(self, name: str) -> bool:
+        """Whether the container last seen running still is, told from its main process instead of by its engine.
+
+        Without a socket every question costs a `podman` start (on a Tier 2 phone also `su` and `chroot`), every few
+        seconds. A container that stops, restarts or is replaced loses its process, so as long as that one lives
+        its status, restart count and ID are what they were. The engine is still asked once a minute.
+        """
+        with self._lock:
+            svc = self._services.get(name)
+            seen = self._container_procs.get(name)
+            if (svc is None or seen is None or svc.status != "running" or self._last_inspect_ok.get(name) is not True
+                    or seen[2:4] != (self._service_generations.get(name, 0), str(svc.manifest.get("_deployment_id", "")))
+                    or time.monotonic() - seen[4] >= CONTAINER_RECHECK_SEC):
+                return False
+        return _process_start(seen[0]) == seen[1]
+
     def _inspect_together(self, names: list[str], timeout_sec: float) -> dict[str, tuple[str, int, str]]:
         """`{app: (output line, generation, deployment)}` for every container one `inspect` call could answer for."""
         eng = self._container_engine()
@@ -2976,7 +3026,7 @@ class ServiceSupervisor:
             return {}
         try:
             res = self._cmd_runner(
-                eng.argv(["inspect", "--format", "{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}",
+                eng.argv(["inspect", "--format", "{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}|{{.State.Pid}}",
                           *(f"pc-app-{n}" for n in gens)]),
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=max(0.5, timeout_sec),
             )
@@ -2987,7 +3037,7 @@ class ServiceSupervisor:
         for line in (res.stdout or "").splitlines():
             cname, sep, rest = line.strip().lstrip("/").partition("|")
             name = cname[len("pc-app-"):] if cname.startswith("pc-app-") else ""
-            if sep and name in gens and rest.count("|") == 2:
+            if sep and name in gens and rest.count("|") in (2, 3):
                 out[name] = (rest, *gens[name])
         return out
 
@@ -3024,7 +3074,7 @@ class ServiceSupervisor:
                 line = sample[0]
             else:
                 res = self._cmd_runner(
-                    eng.argv(["inspect", "--format", "{{.State.Status}}|{{.RestartCount}}|{{.Id}}", cname]),
+                    eng.argv(["inspect", "--format", "{{.State.Status}}|{{.RestartCount}}|{{.Id}}|{{.State.Pid}}", cname]),
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -3038,6 +3088,7 @@ class ServiceSupervisor:
             d_st = (parts[0] if parts else "").lower()
             r_cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
             cid = parts[2][:12] if len(parts) > 2 else ""
+            pid = int(parts[3]) if d_st == "running" and len(parts) > 3 and parts[3].isdigit() else 0
             with self._lock:
                 svc = self._services.get(name)
                 if (
@@ -3060,6 +3111,8 @@ class ServiceSupervisor:
                     svc.status = "restarting"
                 elif d_st in {"exited", "dead"}:
                     svc.status = "stopped" if svc.desired_state == "stopped" else "failed"
+            if pid > 0:  # an engine asked over its socket does not tell the PID, and is cheap to ask again
+                self._note_container_process(name, pid, parts[2], captured_gen, captured_dep_id)
             return True
         except (OSError, subprocess.SubprocessError, ValueError):
             _mark_inspect_failed()
