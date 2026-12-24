@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -14,7 +17,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from phonecluster import alerts, charge_loop, phone_sensors, usb_watchdog, usbhub, wan_failover
-from phonecluster.config import AlertsConfig, create_default_config, load_config, save_config
+from phonecluster.config import AlertsConfig, NodeConfig, create_default_config, load_config, save_config
+from phonecluster.usb_hardening import generate_phone_persist_bundle
 
 
 class UsbHubWatchdogTests(unittest.TestCase):
@@ -301,6 +305,86 @@ class AddressCheckTests(unittest.TestCase):
         connect.assert_not_called()
         self.assertFalse(ok)
         self.assertIn("non-LAN", detail)
+
+
+class PhoneSideUsbLoopTests(unittest.TestCase):
+    """The scripts that run every 5 seconds on a phone, with stand-ins for `ip`, `sysctl`, `nmcli`, /sys and /proc."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        (self.dir / "sys/class/net/usb0").mkdir(parents=True)
+        for name in ("all", "usb0"):
+            (self.dir / f"proc/sys/net/ipv4/conf/{name}").mkdir(parents=True)
+        (self.dir / "bin").mkdir()
+        fakes = {
+            "ip": 'case "$*" in "-4 -o addr show"*) cat "$FAKE/addr" ;; "addr add"*) echo "inet $3 scope" > "$FAKE/addr" ;; esac',
+            "sysctl": 'shift; for a in "$@"; do f="${a%%=*}"; echo "${a#*=}" > "$FAKE/proc/sys/$(echo "$f" | tr . /)"; done',
+            "nmcli": ":",
+            "grep": 'exec /usr/bin/env -i PATH=/usr/bin:/bin grep "$@"',
+        }
+        for name, body in fakes.items():
+            path = self.dir / "bin" / name
+            path.write_text(f'#!/bin/sh\necho "{name} $*" >> "$FAKE/calls"\n{body}\n')
+            path.chmod(0o755)
+        self.addr = self.dir / "addr"
+
+    def scripts(self, dual_plane: bool) -> dict[str, tuple[str, str]]:
+        """name -> (script, the phone's address)"""
+        node = NodeConfig(id="usb1", host="10.99.1.2", role="worker")
+        if dual_plane:
+            node.usb_host, node.wifi_host = "10.99.1.2", "192.168.7.9"
+        self.assertEqual(node.has_dual_plane(), dual_plane)
+        bundle = generate_phone_persist_bundle(node)
+        phone_ip = bundle["phone_ip"]
+        source = (Path(__file__).resolve().parent.parent / "scripts/07_usb_hub_router.sh").read_text()
+        body = re.search(r'^ *RECON_BODY="#!/bin/sh\n.*?^fi\n"$', source, re.S | re.M)
+        assert body is not None
+        made = subprocess.run(
+            ["bash", "-c", f'{body.group(0)}\nprintf %s "$RECON_BODY"'], capture_output=True, text=True, check=True,
+            env={"PATH": os.environ["PATH"], "PHONE_IP": phone_ip, "HOST_IP": "10.99.1.1", "CLUSTER_CIDR": "10.99.0.0/16",
+                 "RP_VAL": "2" if dual_plane else "1", "ROUTE_METRIC": "", "STRIP_USB_DEFAULT": ""}).stdout
+        return {"bundle": (bundle["reconciler_script"], phone_ip), "router script": (made, phone_ip)}
+
+    def run_once(self, script: str) -> list[str]:
+        for real in ("/sys/class/net", "/proc/sys/net"):
+            script = script.replace(real, f"{self.dir}{real}")
+        script = script.replace("/data/adb", f"{self.dir}/none")
+        (self.dir / "calls").write_text("")
+        res = subprocess.run([shutil.which("sh") or "/bin/sh", "-c", script], capture_output=True, text=True, timeout=30,
+                             env={"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "FAKE": str(self.dir)})
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+        return (self.dir / "calls").read_text().splitlines()
+
+    def rp_filter(self, name: str) -> Path:
+        return self.dir / f"proc/sys/net/ipv4/conf/{name}/rp_filter"
+
+    def test_repairs_a_reset_interface_and_then_only_looks(self) -> None:
+        for dual_plane in (True, False):
+            want = "2" if dual_plane else "1"
+            for name, (script, phone_ip) in self.scripts(dual_plane).items():
+                with self.subTest(name, dual_plane=dual_plane):
+                    self.addr.write_text("3: usb0 inet 10.15.19.82/24 scope global usb0\n")
+                    for conf in ("all", "usb0"):
+                        self.rp_filter(conf).write_text("0\n")
+                    calls = self.run_once(script)
+                    self.assertIn("ip addr flush dev usb0", calls)
+                    self.assertIn(f"ip addr add {phone_ip}/30 dev usb0", calls)
+                    self.assertEqual(self.rp_filter("usb0").read_text().strip(), want)
+                    quiet = self.run_once(script)
+                    self.assertEqual([c.split()[:3] for c in quiet], [["ip", "-4", "-o"], ["ip", "route", "replace"]])
+                    # The kernel starts again with its default after the phone is replugged.
+                    self.rp_filter("usb0").write_text("0\n")
+                    self.assertEqual(len(self.run_once(script)), 3)
+                    self.assertEqual(self.rp_filter("usb0").read_text().strip(), want)
+
+    def test_an_unreadable_setting_is_written_every_time(self) -> None:
+        for name, (script, phone_ip) in self.scripts(False).items():
+            with self.subTest(name):
+                self.addr.write_text(f"inet {phone_ip}/30 scope\n")
+                self.rp_filter("usb0").unlink(missing_ok=True)
+                self.assertTrue(any(c.startswith("sysctl ") for c in self.run_once(script)))
 
 
 if __name__ == "__main__":

@@ -963,10 +963,11 @@ def generate_phone_persist_bundle(
     dual_plane = node.has_dual_plane()
     cluster_cidr = f"{prefix}.0.0/16"
     route_suffix = " metric 200" if dual_plane else ""
-    rp_line = (
-        'sysctl -w net.ipv4.conf.all.rp_filter=2 "net.ipv4.conf.${IFACE}.rp_filter=2" >/dev/null 2>&1 || true'
-        if dual_plane
-        else 'sysctl -w "net.ipv4.conf.${IFACE}.rp_filter=1" >/dev/null 2>&1 || true'
+    # The kernel's file is read first: this runs every 5 seconds, and starting `sysctl` each time costs battery.
+    rp_line = "\n  ".join(
+        f'V=""; read -r V 2>/dev/null < "/proc/sys/net/ipv4/conf/{name}/rp_filter" || true\n'
+        f'  [ "$V" = {val} ] || sysctl -w "net.ipv4.conf.{name}.rp_filter={val}" >/dev/null 2>&1 || true'
+        for name, val in ([("all", 2), ("${IFACE}", 2)] if dual_plane else [("${IFACE}", 1)])
     )
 
     reconciler_script = f"""#!/bin/sh
@@ -990,12 +991,15 @@ find_iface() {{
 
 apply_once() {{
   IFACE="$(find_iface)" || return 0
-  if ! ip -4 -o addr show dev "${{IFACE}}" 2>/dev/null | grep -Fq "${{PHONE_IP}}/30"; then
-    command -v nmcli >/dev/null 2>&1 && nmcli dev set "${{IFACE}}" managed no >/dev/null 2>&1 || true
-    ip addr flush dev "${{IFACE}}" 2>/dev/null || true
-    ip addr add "${{PHONE_IP}}/30" dev "${{IFACE}}" 2>/dev/null || true
-    ip link set "${{IFACE}}" up 2>/dev/null || true
-  fi
+  case "$(ip -4 -o addr show dev "${{IFACE}}" 2>/dev/null)" in
+    *"${{PHONE_IP}}/30"*) ;;
+    *)
+      command -v nmcli >/dev/null 2>&1 && nmcli dev set "${{IFACE}}" managed no >/dev/null 2>&1 || true
+      ip addr flush dev "${{IFACE}}" 2>/dev/null || true
+      ip addr add "${{PHONE_IP}}/30" dev "${{IFACE}}" 2>/dev/null || true
+      ip link set "${{IFACE}}" up 2>/dev/null || true
+      ;;
+  esac
   {rp_line}
   ip route replace "${{CLUSTER_CIDR}}" via "${{HOST_IP}}" dev "${{IFACE}}"{route_suffix} 2>/dev/null || true
 }}
