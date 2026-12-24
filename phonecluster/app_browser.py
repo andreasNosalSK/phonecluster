@@ -316,8 +316,7 @@ def summarize_profile(
                 total_min_ram_mb += _step_min_ram(step, int(member.get("min_ram_mb") or 0))
                 if is_browser_gui(member):
                     any_gui = True
-                if has_gamepad_support(member):
-                    any_gamepad = True
+                    any_gamepad = any_gamepad or has_gamepad_support(member)
         summary.update(
             {
                 "services": service_names,

@@ -177,6 +177,14 @@ class OffPhonesTest(unittest.TestCase):
         self.get("/api/logs/recent?node_id=down")
         self.assertEqual(self.asked, ["down"])
 
+    def test_the_whole_catalog_gets_the_same_details_without_reading_files_again(self) -> None:
+        catalog = self.ctrl.apps.catalog
+        profiles = catalog.list_profiles(read_only=True)
+        enrich = self.server._enrich_catalog_profiles
+        expected = enrich(catalog, profiles)
+        with mock.patch.object(type(catalog), "get_profile", side_effect=AssertionError("read a file again")):
+            self.assertEqual(enrich(catalog, profiles, complete=True), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

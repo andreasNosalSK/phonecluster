@@ -13545,9 +13545,16 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             )
 
     @staticmethod
-    def _enrich_catalog_profiles(catalog: Any, profs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Attach normalized arches/browser_gui/gamepad/stack-RAM metadata from `app_browser.summarize_profile`."""
+    def _enrich_catalog_profiles(
+        catalog: Any, profs: list[dict[str, Any]], *, complete: bool = False
+    ) -> list[dict[str, Any]]:
+        """Attach normalized arches/browser_gui/gamepad/stack-RAM metadata from `app_browser.summarize_profile`.
+
+        `complete` says that `profs` is the whole catalog, so the apps of a stack need no second look at their files.
+        """
         from .app_browser import summarize_profile
+
+        get_profile = {p["name"]: p for p in profs}.__getitem__ if complete else catalog.get_profile
 
         enriched: list[dict[str, Any]] = []
         for p in profs:
@@ -13556,7 +13563,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 continue
             item = dict(p)
             try:
-                summary = summarize_profile(p, get_profile=catalog.get_profile)
+                summary = summarize_profile(p, get_profile=get_profile)
                 for key in ("arches", "requires_amd64", "browser_gui", "gamepad", "total_min_ram_mb", "member_arches"):
                     if key in summary:
                         item[key] = summary[key]
@@ -13575,7 +13582,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         # The page never shows these; `/api/apps/info` has the details of one app. They are 40% of the body.
         unused = {"adapters", "env_defaults", "healthcheck", "depends_on_health", "anti_affinity"}
         profs = [{k: v for k, v in p.items() if k not in unused}
-                 for p in self._enrich_catalog_profiles(catalog, catalog.list_profiles(read_only=True))]
+                 for p in self._enrich_catalog_profiles(catalog, catalog.list_profiles(read_only=True), complete=True)]
         raw = safe_json_dumps({"profiles": profs, "count": len(profs)}).encode("utf-8")
         gz = gzip.compress(raw, compresslevel=6, mtime=0)
         with self._catalog_cache_lock:
