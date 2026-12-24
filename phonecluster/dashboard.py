@@ -13433,8 +13433,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             config_path=config_path or DEFAULT_CONFIG_PATH,
         )
         from .adb_rndis_hook import AdbRndisRecoveryHook
-        from .log_stream import SSEClientLimiter
+        from .log_stream import ClusterLogStream, SSEClientLimiter
 
+        controller.log_stream = ClusterLogStream(controller, list_fn=self.deployed_services)
         self._shutdown_event = threading.Event()
         self.sse_limiter = SSEClientLimiter(max_clients=4)
         self.reliability_jobs: dict[str, dict[str, Any]] = {}  # dashboard-started backup/verify/restore per app
@@ -13690,24 +13691,45 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         """Phones the last live sample could not reach. Asking one again takes 0.75 to 3 s."""
         return {s.node.id: s for s in self._snapshots_of(self._recent_live()) or [] if s.unreachable}
 
-    def polled_phones(self) -> list[NodeSnapshot]:
+    def _ask_phones(self, ask_all: Any, ask_one: Any, when_off: Any) -> list[Any]:
         """Ask every phone now, except those the live sample could not reach a few seconds ago."""
         ctrl, down = self.controller, self._phones_down()
         if not down:
-            return ctrl.poll_health()
+            return ask_all()
         with ctrl.config_lock:
             nodes = list(ctrl.config.nodes)
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
-            return list(pool.map(lambda n: down.get(n.id) or ctrl.check_node_health(n), nodes))
+            return list(pool.map(lambda n: when_off(down[n.id]) if n.id in down else ask_one(n), nodes))
 
-    def deployed_services(self) -> list[dict[str, Any]]:
+    def polled_phones(self) -> list[NodeSnapshot]:
+        """`poll_health()` without waiting for phones that are known to be off."""
+        return self._ask_phones(self.controller.poll_health, self.controller.check_node_health, lambda snap: snap)
+
+    def polled_jobs(self) -> list[dict[str, Any]]:
+        """`get_all_jobs()` without waiting for phones that are known to be off."""
+        return self._ask_phones(
+            self.controller.get_all_jobs, self.controller.get_node_jobs,
+            lambda snap: {"node_id": snap.node.id, "online": False, "error": snap.error or "unreachable",
+                          "active": [], "recent": []},
+        )
+
+    def summary(self) -> dict[str, Any]:
+        """The cluster summary of the live sample, which is replaced first when it is old."""
+        if self.sample_live_in_background:
+            live = self._recent_live() or self.get_live_snapshot(fresh=True)
+            if live is not None:
+                return live["summary"]
+        return _cluster_summary_with_tls(self.controller)
+
+    def deployed_services(self, node_ids: list[str] | None = None) -> list[dict[str, Any]]:
         """`apps.list_deployed()` without waiting for phones that are known to be off (they list nothing anyway)."""
         ctrl, down = self.controller, self._phones_down()
-        if not down:
-            return ctrl.apps.list_deployed()
-        with ctrl.config_lock:
-            node_ids = [n.id for n in ctrl.config.nodes if n.id not in down]
-        return ctrl.apps.list_deployed(node_ids=node_ids)
+        if down:
+            if node_ids is None:
+                with ctrl.config_lock:
+                    node_ids = [n.id for n in ctrl.config.nodes]
+            node_ids = [i for i in node_ids if i not in down]
+        return ctrl.apps.list_deployed() if node_ids is None else ctrl.apps.list_deployed(node_ids=node_ids)
 
     def image_digest_report(self) -> dict[str, Any]:
         """Which catalog images are pinned. Reads every profile, so it is kept until a profile file changes."""
@@ -15062,7 +15084,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             is_authed = verify_token(self.headers, self.server.controller.config.auth_token)
             if path == "/api/status":
-                summary = _cluster_summary_with_tls(self.server.controller)
+                summary = self.server.summary()
                 if not is_authed:
                     summary = _redact_unauthenticated_summary(summary)
                 self._send_json(HTTPStatus.OK, summary)
@@ -15086,9 +15108,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         sampled_mono=sampled_mono, encoding="gzip" if use_gz else "", etag=etag,
                     )
             elif path == "/api/jobs":
-                self._send_json(HTTPStatus.OK, {"nodes": self.server.controller.get_all_jobs()})
+                self._send_json(HTTPStatus.OK, {"nodes": self.server.polled_jobs()})
             elif path == "/api/services":
-                self._send_json(HTTPStatus.OK, self.server.controller.get_services_info())
+                self._send_json(HTTPStatus.OK, self.server.controller.get_services_info(snapshots=self.server.polled_phones()))
             elif path == "/api/workloads":
                 ctrl = self.server.controller
                 snaps = self.server.polled_phones()

@@ -138,6 +138,45 @@ class OffPhonesTest(unittest.TestCase):
         self.run_doctor(controller=self.ctrl)
         self.assertEqual(self.ctrl.config.nodes, before)
 
+    # -- status API and logs ------------------------------------------------------
+
+    def test_status_comes_from_the_live_sample_until_it_is_old(self) -> None:
+        self.sample()
+        first = json.loads(self.get("/api/status")[0])
+        self.assertEqual({n["id"]: n["online"] for n in first["nodes"]}, {"up": True, "down": False, "odd": False})
+        self.assertIn("worker_tls", first)
+        self.assertEqual(self.asked, [])
+        self.assertIn(b"docker_volume_root", self.get("/api/status")[0])
+        self.assertNotIn(b"docker_volume_root", self.get("/api/status", token="")[0])
+
+        self.answers["down"] = "online"
+        self.make_sample_old()
+        again = json.loads(self.get("/api/status")[0])
+        self.assertEqual(sorted(self.asked), ["down", "odd", "up"])
+        self.assertTrue(next(n for n in again["nodes"] if n["id"] == "down")["online"])
+
+    def test_jobs_and_services_do_not_wait_for_a_phone_that_is_off(self) -> None:
+        self.sample()
+        jobs = {j["node_id"]: j for j in json.loads(self.get("/api/jobs")[0])["nodes"]}
+        self.assertEqual(sorted(self.asked), ["odd", "up"])
+        self.assertEqual(list(jobs), ["up", "down", "odd"])
+        self.assertEqual(jobs["down"], {"node_id": "down", "online": False, "error": "unreachable", "active": [],
+                                        "recent": []})
+        self.asked.clear()
+        self.assertIn("pools", json.loads(self.get("/api/services")[0]))
+        self.assertEqual(sorted(self.asked), ["odd", "up"])
+
+    def test_logs_ask_only_phones_that_may_answer(self) -> None:
+        self.sample()
+        self.get("/api/logs/recent")
+        self.assertEqual(sorted(self.asked), ["odd", "up"])
+        self.asked.clear()
+        self.get("/api/logs/recent?node_id=down")
+        self.assertEqual(self.asked, [])
+        self.make_sample_old()
+        self.get("/api/logs/recent?node_id=down")
+        self.assertEqual(self.asked, ["down"])
+
 
 if __name__ == "__main__":
     unittest.main()
