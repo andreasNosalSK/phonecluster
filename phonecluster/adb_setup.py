@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import __version__
+from .android_helpers import adb_steps_script, parse_adb_steps
 from .config import (
     ClusterConfig,
     NodeConfig,
@@ -252,6 +253,9 @@ _PROBE_SCRIPT = (
     "if [ -r /etc/machine-id ]; then echo machine_id=$(cat /etc/machine-id); fi; "
     "command -v su >/dev/null 2>&1 && echo su=1; "
     "command -v python3 >/dev/null 2>&1 && echo python3=1; "
+    # stdout only: Android 7-9 adb can return 0 even when `pm path` fails.
+    "if command -v pm >/dev/null 2>&1; then for p in com.termux com.termux.boot com.termux.api; do "
+    "echo \"pkg_$p=$(pm path $p 2>/dev/null | head -n1)\"; done; fi; "
     "echo wifi=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
 )
 
@@ -301,7 +305,7 @@ def _parse_kv(text: str) -> dict[str, str]:
 
 
 def probe_phone(adb: AdbClient, serial: str) -> PhoneInfo:
-    res = adb.shell(serial, _PROBE_SCRIPT, timeout=20.0)
+    res = adb.shell(serial, _PROBE_SCRIPT, timeout=45.0)
     if res.returncode != 0 and not res.stdout:
         raise AdbSetupError(
             f"adb shell failed on {serial}: {(res.stderr or '').strip()[:160]}",
@@ -333,10 +337,7 @@ def probe_phone(adb: AdbClient, serial: str) -> PhoneInfo:
     if not info.model:
         info.model = kv.get("os_name", "").replace("_", " ")[:64]
     if info.os == "android":
-        for kind, pkg in TERMUX_APPS.items():
-            r = adb.shell(serial, f"pm path {pkg}", timeout=15.0)
-            # Android 7-9 adb can return 0 even on failure: trust stdout only.
-            info.packages[kind] = "package:" in (r.stdout or "")
+        info.packages = {kind: "package:" in kv.get(f"pkg_{pkg}", "") for kind, pkg in TERMUX_APPS.items()}
     return info
 
 
@@ -501,9 +502,10 @@ if [ "$CHANNEL" = termux ]; then
   for c in python3 openssl sshd curl tar termux-wake-lock; do command -v "$c" >/dev/null 2>&1 || NEED=1; done
   if [ "$NEED" = 1 ] || [ "$UPGRADE" = 1 ]; then
     echo "Installing Termux packages (python, openssl-tool, openssh, termux-api)..."
-    pkg update -y </dev/null || fail packages "pkg update failed (check Wi-Fi, or run termux-change-repo)"
-    if [ "$UPGRADE" = 1 ]; then
-      pkg upgrade -y -o Dpkg::Options::=--force-confold </dev/null || fail packages "pkg upgrade failed"
+    if [ "$UPGRADE" = 1 ]; then  # refreshes the package index itself, like `pkg update`
+      pkg upgrade -y -o Dpkg::Options::=--force-confold </dev/null || fail packages "pkg upgrade failed (check Wi-Fi, or run termux-change-repo)"
+    else
+      pkg update -y </dev/null || fail packages "pkg update failed (check Wi-Fi, or run termux-change-repo)"
     fi
     pkg install -y python openssl-tool openssh termux-api curl tar </dev/null || fail packages "pkg install failed"
   fi
@@ -810,10 +812,14 @@ def _choose_method(info: PhoneInfo, opts: AdbSetupOptions, adb: AdbClient) -> tu
         return "termux", ""
     if info.has_su and (explicit or opts.tier in {0, 2}):
         candidates = (_validate_android_path(opts.use_chroot),) if explicit else DEFAULT_CHROOT_CANDIDATES
-        for ch in candidates:
-            r = adb.shell(info.serial, f"su -c 'test -x {ch}/bin/bash && echo yes'", timeout=20.0)
-            if "yes" in (r.stdout or ""):
-                return "chroot", ch
+        r = adb.shell(
+            info.serial,
+            f"su -c 'for c in {' '.join(candidates)}; do test -x $c/bin/bash && echo chroot=$c && break; done'",
+            timeout=30.0,
+        )
+        found = _parse_kv(r.stdout).get("chroot", "")
+        if found in candidates:
+            return "chroot", found
     if explicit or opts.tier == 2:
         raise AdbSetupError(
             "No Debian chroot found on this phone (it needs root).",
@@ -832,16 +838,18 @@ _HARDENING_COMMANDS = (
 )
 
 
-def harden_android(adb: AdbClient, info: PhoneInfo) -> list[str]:
-    """Keep Android from killing the worker. Returns the names of steps that failed."""
-    failed: list[str] = []
-    for name, cmd in _HARDENING_COMMANDS:
-        if "device_config" in cmd and info.sdk and info.sdk < 31:
-            continue
-        r = adb.shell(info.serial, cmd, timeout=20.0)
-        if r.returncode != 0 and name not in failed:
-            failed.append(name)
-    return failed
+def harden_android(adb: AdbClient, info: PhoneInfo) -> tuple[list[str], bool]:
+    """Keep Android from killing the worker, and open Termux:Boot once so it may start the worker at boot.
+
+    Returns the names of the tweaks that failed, and whether Termux:Boot opened.
+    """
+    steps = [(n, c) for n, c in _HARDENING_COMMANDS if not ("device_config" in c and info.sdk and info.sdk < 31)]
+    steps.append(("Termux:Boot", "am start -n com.termux.boot/.BootActivity"))
+    r = adb.shell(info.serial, adb_steps_script([c for _, c in steps]), timeout=90.0)
+    outcome = parse_adb_steps(r.stdout, r.returncode, len(steps))
+    boot_rc, boot_out = outcome.pop()
+    failed = list(dict.fromkeys(name for (name, _), (rc, _out) in zip(steps, outcome) if rc != 0))
+    return failed, boot_rc == 0 and "Error" not in boot_out
 
 
 def _ensure_termux_apps(adb: AdbClient, info: PhoneInfo, opts: AdbSetupOptions, say: ProgressFn) -> None:
@@ -877,14 +885,13 @@ def _ensure_termux_apps(adb: AdbClient, info: PhoneInfo, opts: AdbSetupOptions, 
 
 
 def _screen_ready(adb: AdbClient, serial: str) -> bool:
-    adb.shell(serial, "input keyevent KEYCODE_WAKEUP", timeout=10.0)
-    r = adb.shell(serial, "dumpsys window", timeout=15.0)
-    locked = re.search(r"(mDreamingLockscreen|mShowingLockscreen|isKeyguardShowing|mKeyguardShowing)=true", r.stdout or "")
-    if locked:
-        adb.shell(serial, "input keyevent 82", timeout=10.0)  # dismiss a swipe-only lock screen
-        r = adb.shell(serial, "dumpsys window", timeout=15.0)
-        locked = re.search(r"(mDreamingLockscreen|mShowingLockscreen|isKeyguardShowing|mKeyguardShowing)=true", r.stdout or "")
-    return not locked
+    # `dumpsys window` prints hundreds of KB; the phone picks out the few lines that matter.
+    lock_state = "dumpsys window | grep -E 'mDreamingLockscreen|mShowingLockscreen|isKeyguardShowing|mKeyguardShowing'"
+    for key in ("KEYCODE_WAKEUP", "82"):  # 82 dismisses a swipe-only lock screen
+        r = adb.shell(serial, f"input keyevent {key}; {lock_state}", timeout=25.0)
+        if not re.search(r"(mDreamingLockscreen|mShowingLockscreen|isKeyguardShowing|mKeyguardShowing)=true", r.stdout or ""):
+            return True
+    return False
 
 
 class _PairingWindow:
@@ -1101,15 +1108,14 @@ def _setup_one(
 
     if method == "termux":
         _ensure_termux_apps(adb, info, opts, note)
-        failed = harden_android(adb, info)
+        failed, boot_opened = harden_android(adb, info)
         if failed:
             note(f"WARNING: some Android tweaks failed ({', '.join(failed)}); on MIUI enable 'USB debugging (Security settings)'")
         else:
             note("Android hardening applied (Phantom Process Killer off, Doze whitelist)")
         if info.sdk >= 34:
             note("Android 14+: also enable Developer options > 'Disable child process restrictions' once")
-        r = adb.shell(serial, "am start -n com.termux.boot/.BootActivity", timeout=15.0)
-        if r.returncode == 0 and "Error" not in (r.stdout or ""):
+        if boot_opened:
             note("Termux:Boot opened once so Android lets it start the worker on boot")
 
     key = secrets.token_hex(8)
@@ -1214,8 +1220,7 @@ def _run_termux(
         for attempt in range(3):
             adb.shell(serial, "am start -n com.termux/.app.TermuxActivity", timeout=15.0)
             sleep(3.0 if attempt == 0 else 6.0)
-            adb.shell(serial, f"input text {encode_input_text(typed)}", timeout=20.0)
-            adb.shell(serial, "input keyevent 66", timeout=10.0)
+            adb.shell(serial, f"input text {encode_input_text(typed)}; input keyevent 66", timeout=30.0)
             if run.wait_for(lambda s: "started" in s, opts.termux_timeout):
                 started = True
                 break
@@ -1303,10 +1308,10 @@ def _run_shell(
         (tdir / "phonecluster.tar.gz").write_bytes(bundle)
         (tdir / "setup.sh").write_text(script, encoding="utf-8")
         adb.shell(serial, f"rm -rf {stage} && mkdir -p {stage}", timeout=15.0)
-        for name in ("phonecluster.tar.gz", "setup.sh"):
-            r = adb.run(["push", str(tdir / name), f"{stage}/{name}"], serial=serial, timeout=180.0)
-            if r.returncode != 0:
-                raise AdbSetupError(f"adb push failed: {(r.stderr or r.stdout or '').strip()[:160]}")
+        files = [str(tdir / name) for name in ("phonecluster.tar.gz", "setup.sh")]
+        r = adb.run(["push", *files, f"{stage}/"], serial=serial, timeout=240.0)
+        if r.returncode != 0:
+            raise AdbSetupError(f"adb push failed: {(r.stderr or r.stdout or '').strip()[:160]}")
     note("code and setup script copied to the phone")
     if method == "chroot":
         cmd = (
