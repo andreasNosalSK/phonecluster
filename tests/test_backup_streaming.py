@@ -67,6 +67,13 @@ class TestScan(unittest.TestCase):
                 self.assertEqual(results[0], results[1])
                 self.assertEqual(isinstance(results[1], dict), name == "good")
 
+    def test_damage_anywhere_is_reported_as_an_unreadable_backup(self) -> None:
+        raw = _archive({f"f{i}": random.Random(i).randbytes(2000) for i in range(4)})
+        second_part = raw.index(b"\x1f\x8b", 2)
+        for pos in (second_part, second_part + 2, second_part // 2, len(raw) // 2):
+            with self.subTest(pos), self.assertRaises(ValueError):
+                verify_archive_by_restore(raw[:pos] + bytes([raw[pos] ^ 0x10]) + raw[pos + 1:], "db", stateful=True)
+
     def test_returns_only_the_requested_files(self) -> None:
         raw = _archive({"a": b"1", "b": b"2"})
         self.assertEqual(scan_snapshot_bytes(raw)[1], {})

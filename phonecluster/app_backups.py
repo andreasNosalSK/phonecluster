@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import base64
 import fnmatch
+import gzip
 import hashlib
 import json
 import logging
@@ -320,7 +321,7 @@ def _scan_complete_archive(
     meta = f"appdata/{app}/meta.json"
     try:
         manifest, files = scan_snapshot_bytes(raw, keep=keep or (lambda rel: rel == meta), open_file=open_file)
-    except (tarfile.TarError, EOFError, zlib.error) as exc:
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
         raise ValueError(f"Cannot read the backup archive for '{app}'") from exc
     _require_complete(manifest, app)
     return manifest, files
