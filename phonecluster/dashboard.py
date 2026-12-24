@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import dataclasses
 import functools
@@ -27,11 +28,12 @@ import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from .alerts import redact_alerts_config, validate_alert_url
 from .allowfrom import validate_allow_from
-from .apps import MAX_PROFILE_BYTES
+from .apps import MAX_PROFILE_BYTES, AppCatalog, AppManager
 from .autoupdate import AutoUpdateEngine
 from .battery_guard import cordon_node, drain_node, uncordon_node
 from .auth import (
@@ -82,7 +84,7 @@ from .discovery import detect_local_ip, discover_lan_nodes
 from .doctor import run_doctor
 from .gateway import GATEWAY_PRESETS, GatewayManager, _rndis_master_host_for_node
 from .ingress import IngressManager
-from .master import JobSpec, MasterController
+from .master import JobSpec, MasterController, NodeSnapshot
 from .netguard import apply_security_profile, audit_cluster_network, infer_lan_subnet
 from .pairing import PairingManager
 from .routing import resolve_node_tier_and_pool
@@ -319,6 +321,7 @@ LIVE_SAMPLE_SEC = 4.0  # how often the phones are polled while a dashboard is op
 QUIET_SAMPLE_SEC = 15.0  # ... and when nobody looks and all is quiet
 LIVE_VIEWER_SEC = 60.0  # a dashboard counts as open this long after its last request
 FLEET_SETTLE_SEC = 180.0  # poll quickly this long after a phone changed (gone, back, too hot, on battery)
+SAMPLE_REUSE_SEC = 2 * LIVE_SAMPLE_SEC  # other panels may use a live sample up to this old
 
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en" data-theme="dark" data-scale="normal">
@@ -13233,6 +13236,20 @@ def _accepts_gzip(accept_encoding: str | None) -> bool:
     return False
 
 
+class _SampledFleet:
+    """The Master as seen by panels that only show numbers: `poll_health()` answers from the live sample."""
+
+    def __init__(self, server: DashboardHTTPServer) -> None:
+        self._server = server
+        self.apps = SimpleNamespace(list_deployed=server.deployed_services)
+
+    def poll_health(self) -> list[NodeSnapshot]:
+        return self._server.sampled_phones()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._server.controller, name)
+
+
 class DashboardHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -13270,6 +13287,8 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._live_sample_lock = threading.Lock()
         self._live_refresh_event = threading.Event()
         self._live_gzip_cache: dict[int, tuple[bytes, bytes]] = {}
+        self._live_etag_salt = uuid.uuid4().hex[:12]  # sample numbers start again when the Master restarts
+        self._digest_report: tuple[Any, dict[str, Any]] | None = None
         self._last_viewer_mono = float("-inf")
         self._fleet_state: tuple[Any, ...] = ()
         self._fleet_changed_mono = float("-inf")
@@ -13541,6 +13560,89 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 return self.latest_live
         return self.latest_live
 
+    def _snapshots_of(self, live: dict[str, Any] | None) -> list[NodeSnapshot] | None:
+        """The phones in a live sample, or None when it does not cover every configured phone."""
+        summary = live.get("summary") if isinstance(live, dict) else None
+        seen = {n.get("id"): n for n in (summary or {}).get("nodes") or [] if isinstance(n, dict)}
+        with self.controller.config_lock:
+            nodes = list(self.controller.config.nodes)
+        if any(n.id not in seen for n in nodes):
+            return None
+        return [
+            NodeSnapshot(
+                node=n, online=bool(d.get("online")), latency_ms=d.get("latency_ms") or 0.0,
+                health=dict(d.get("health") or {}), error=d.get("error") or "",
+                unreachable=not d.get("online") and not d.get("health_unhealthy"),
+            )
+            for n in nodes
+            for d in (seen[n.id],)
+        ]
+
+    def _recent_live(self) -> dict[str, Any] | None:
+        """The background sample, unless it is old or something changed since."""
+        if not self.sample_live_in_background:
+            return None
+        cfg_sig = self._live_config_sig()
+        with self._live_state_lock:
+            age = time.monotonic() - self._live_sampled_mono
+            if self._live_sampled_mono > 0 and age <= SAMPLE_REUSE_SEC and self._live_cached_cfg_sig == cfg_sig:
+                return self.latest_live
+        return None
+
+    def sampled_phones(self) -> list[NodeSnapshot]:
+        """The phones as the overview shows them, without asking them once more.
+
+        For panels that show readings. An old sample is replaced first, once for all pages that wait for it.
+        """
+        if self.sample_live_in_background:
+            snaps = self._snapshots_of(self._recent_live() or self.get_live_snapshot(fresh=True))
+            if snaps is not None:
+                return snaps
+        return self.controller.poll_health()
+
+    def _phones_down(self) -> dict[str, NodeSnapshot]:
+        """Phones the last live sample could not reach. Asking one again takes 0.75 to 3 s."""
+        return {s.node.id: s for s in self._snapshots_of(self._recent_live()) or [] if s.unreachable}
+
+    def polled_phones(self) -> list[NodeSnapshot]:
+        """Ask every phone now, except those the live sample could not reach a few seconds ago."""
+        ctrl, down = self.controller, self._phones_down()
+        if not down:
+            return ctrl.poll_health()
+        with ctrl.config_lock:
+            nodes = list(ctrl.config.nodes)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+            return list(pool.map(lambda n: down.get(n.id) or ctrl.check_node_health(n), nodes))
+
+    def deployed_services(self) -> list[dict[str, Any]]:
+        """`apps.list_deployed()` without waiting for phones that are known to be off (they list nothing anyway)."""
+        ctrl, down = self.controller, self._phones_down()
+        if not down:
+            return ctrl.apps.list_deployed()
+        with ctrl.config_lock:
+            node_ids = [n.id for n in ctrl.config.nodes if n.id not in down]
+        return ctrl.apps.list_deployed(node_ids=node_ids)
+
+    def image_digest_report(self) -> dict[str, Any]:
+        """Which catalog images are pinned. Reads every profile, so it is kept until a profile file changes."""
+        from .storage_guard import check_app_image_digests
+
+        token = AppCatalog().listing_token()
+        kept = self._digest_report
+        if kept is None or kept[0] != token:
+            kept = (token, check_app_image_digests())
+            if not kept[1]["parse_errors"]:  # an unreadable file may be readable next time
+                self._digest_report = kept
+        return kept[1]
+
+    def live_etag(self, raw: bytes, *, is_authed: bool, gzipped: bool) -> str:
+        """Names a `/api/live` body by its sample, or "" when `raw` is no longer the current one."""
+        with self._live_state_lock:
+            gen = self._live_sample_gen
+            if self._live_json_cache.get((gen, bool(is_authed))) is not raw:
+                return ""
+        return f'"{self._live_etag_salt}-{gen}{"-all" if is_authed else "-public"}{"-gz" if gzipped else ""}"'
+
     def get_live_json_bytes(self, *, is_authed: bool, fresh: bool = False) -> bytes | None:
         """Return strict UTF-8 JSON bytes for `/api/live`, cached by immutable sample generation and access level."""
         response = self.get_live_json_response(is_authed=is_authed, fresh=fresh)
@@ -13559,10 +13661,11 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             cfg_sig = self._live_config_sig()
         else:
             with self._live_state_lock:
-                if self.latest_live is not None and self._live_cached_cfg_sig and self._live_cached_cfg_sig != cfg_sig:
-                    needs_refresh = True
+                if self.latest_live is None:
+                    # A change just made the sample invalid: wait for the next one. Before the first one, say so.
+                    needs_refresh = self._live_sample_gen > 0
                 else:
-                    needs_refresh = False
+                    needs_refresh = bool(self._live_cached_cfg_sig) and self._live_cached_cfg_sig != cfg_sig
             if needs_refresh:
                 live_obj = self.get_live_snapshot(fresh=True)
                 if live_obj is None:
@@ -13784,7 +13887,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         # Every open dashboard asks for this every few seconds. Written to the journal, that wears out an SD card.
-        if code == HTTPStatus.OK and self.path.split("?", 1)[0] == "/api/live" and not LOG.isEnabledFor(logging.DEBUG):
+        polled = code in (HTTPStatus.OK, HTTPStatus.NOT_MODIFIED) and self.path.split("?", 1)[0] == "/api/live"
+        if polled and not LOG.isEnabledFor(logging.DEBUG):
             return
         super().log_request(code, size)
 
@@ -13840,6 +13944,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to persist cluster config: {exc}"})
             return False
 
+    def _client_has(self, etag: str) -> bool:
+        known = {t.strip().removeprefix("W/") for t in str(self.headers.get("If-None-Match") or "").split(",")}
+        return etag in known
+
     def _send_maybe_gzip(
         self, status: int, content_type: str, raw: bytes, gz: bytes, *, head_only: bool = False
     ) -> None:
@@ -13852,8 +13960,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         body = gz if use_gz else raw
         # The browser may keep the body, but asks every time whether it is still the current one.
         etag = f'"{_body_digest(raw)}{"-gz" if use_gz else ""}"'
-        known = {t.strip().removeprefix("W/") for t in str(self.headers.get("If-None-Match") or "").split(",")}
-        unchanged = int(status) == HTTPStatus.OK and etag in known
+        unchanged = int(status) == HTTPStatus.OK and self._client_has(etag)
         self.send_response(int(HTTPStatus.NOT_MODIFIED if unchanged else status))
         self.send_header("Content-Type", content_type)
         if not unchanged:
@@ -13873,17 +13980,25 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _send(
         self, status: int, content_type: str, raw: bytes, *, sampled_mono: float = 0.0, encoding: str = "",
+        etag: str = "",
     ) -> None:
-        self.send_response(int(status))
+        unchanged = bool(etag) and int(status) == HTTPStatus.OK and self._client_has(etag)
+        self.send_response(int(HTTPStatus.NOT_MODIFIED if unchanged else status))
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(raw)))
+        if not unchanged:
+            self.send_header("Content-Length", str(len(raw)))
+            if encoding:
+                self.send_header("Content-Encoding", encoding)
         if encoding:
-            self.send_header("Content-Encoding", encoding)
             self.send_header("Vary", "Accept-Encoding")
+        if etag:
+            self.send_header("ETag", etag)
         if sampled_mono > 0:
             self.send_header("X-PhoneCluster-Sample-Age", f"{max(0.0, time.monotonic() - sampled_mono):.3f}")
         self._write_security_headers(content_type)
         self.end_headers()
+        if unchanged:
+            return
         try:
             self.wfile.write(raw)
         except OSError:
@@ -14368,22 +14483,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 caddy_txt = export_caddyfile(cfg_snap, ca_dir=getattr(self.server.ingress_manager, "ca_dir", None))
                 self._send_json(HTTPStatus.OK, {"caddyfile": caddy_txt})
             elif path == "/api/storage/audit":
-                from .storage_guard import check_app_image_digests, run_storage_audit
+                from .storage_guard import run_storage_audit
 
-                st_rep = run_storage_audit(config_path=self.server.config_path)
-                dig_rep = check_app_image_digests()
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "storage": st_rep,
-                        "digests": dig_rep,
-                        "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
-                    },
-                )
+                raw = safe_json_dumps({
+                    "storage": run_storage_audit(config_path=self.server.config_path),
+                    "digests": self.server.image_digest_report(),
+                    "dashboard_require_auth": bool(self.server.controller.config.dashboard_require_auth),
+                }).encode("utf-8")
+                # Over 100 KB of public image names. No secret, and nothing from the request, is compressed with it.
+                if _accepts_gzip(self.headers.get("Accept-Encoding")):
+                    self._send(HTTPStatus.OK, "application/json", gzip.compress(raw, compresslevel=5, mtime=0),
+                               encoding="gzip")
+                else:
+                    self._send(HTTPStatus.OK, "application/json", raw)
             elif path == "/api/apps/digests":
-                from .storage_guard import check_app_image_digests
-
-                self._send_json(HTTPStatus.OK, check_app_image_digests())
+                self._send_json(HTTPStatus.OK, self.server.image_digest_report())
             elif path == "/api/logs/recent":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=False)
                 node_q = (qs.get("node_id") or [""])[0].strip() or None
@@ -14438,7 +14552,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 plug_cfg = pm_cfg.get("smart_plug") if isinstance(pm_cfg.get("smart_plug"), dict) else None
                 try:
                     rep = estimate_cluster_power(
-                        self.server.controller,
+                        _SampledFleet(self.server),
                         tracker=self.server.controller.power_tracker,
                         kwh_rate=kwh_rate,
                         smart_plug_cfg=plug_cfg,
@@ -14567,10 +14681,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
             elif path == "/api/stack/export":
-                doc = export_cluster_stack(self.server.controller, config_path=self.server.config_path)
+                doc = export_cluster_stack(self.server.controller, config_path=self.server.config_path,
+                                           live_svcs=self.server.deployed_services())
                 self._send_json(HTTPStatus.OK, doc)
             elif path == "/api/stack/plan":
-                live_svcs = self.server.controller.apps.list_deployed()
+                live_svcs = self.server.deployed_services()
                 doc = export_cluster_stack(
                     self.server.controller,
                     config_path=self.server.config_path,
@@ -14690,7 +14805,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
-                placement = self.server.controller.apps.preview_placement(
+                placement = AppManager(_SampledFleet(self.server), catalog=catalog).preview_placement(
                     profile["name"], target_node=raw_node or None, target_tier=tier
                 )
                 self._send_json(
@@ -14700,7 +14815,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
                 apps = self.server.controller.apps
                 if "node_id" not in qs:
-                    services = apps.list_deployed()
+                    services = self.server.deployed_services()
                 else:
                     try:
                         raw_node, = qs["node_id"]
@@ -14758,11 +14873,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/ingress":
                 self._send_json(HTTPStatus.OK, {"routes": self.server.ingress_manager.list_routes()})
             elif path == "/api/thermal":
-                summary = self.server.controller.cluster_summary(record_history=False)
-                safety = summary.get("safety") or {}
-                blk_c = float(safety.get("max_temp_c", 40.0))
-                res_c = float(safety.get("resume_temp_c", 37.0))
-                pau_c = float(safety.get("pause_running_at_c", 45.0))
+                snaps = self.server.polled_phones()
+                with self.server.controller.config_lock:
+                    safety = dataclasses.replace(self.server.controller.config.safety)
+                blk_c = float(safety.max_temp_c)
+                res_c = float(safety.resume_temp_c)
+                pau_c = float(safety.pause_running_at_c)
                 warn = (
                     "Li-Po safety warning: thresholds above 45°C block or 50°C auto-pause increase battery swelling risk."
                     if (blk_c > 45.0 or pau_c > 50.0)
@@ -14779,15 +14895,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "lipo_warning": warn,
                         "nodes": [
                             {
-                                "id": n["id"],
-                                "online": n["online"],
-                                "temp_c": (n.get("health") or {}).get("temp_c"),
-                                "overheated": bool((n.get("health") or {}).get("overheated")),
-                                "thermal_override": n.get("thermal_override") or {},
-                                "effective_thermal": n.get("effective_thermal") or {},
-                                "worker_reported_limits": (n.get("health") or {}).get("thermal_limits") or {},
+                                "id": s.node.id,
+                                "online": s.online,
+                                "temp_c": s.health.get("temp_c"),
+                                "overheated": bool(s.health.get("overheated")),
+                                "thermal_override": dict(s.node.thermal_override),
+                                "effective_thermal": s.node.effective_thermal_policy(safety),
+                                "worker_reported_limits": s.health.get("thermal_limits") or {},
                             }
-                            for n in summary.get("nodes") or []
+                            for s in snaps
                         ],
                     },
                 )
@@ -14799,6 +14915,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     audit_cluster_network(
                         self.server.controller,
                         gateway_manager=self.server.gateway_manager,
+                        snapshots=self.server.polled_phones(),
                     ),
                 )
             elif path == "/api/doctor":
@@ -14872,18 +14989,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 else:
                     live_bytes, sampled_mono = response
                     self.server.note_viewer()
-                    if _accepts_gzip(self.headers.get("Accept-Encoding")):
-                        self._send(HTTPStatus.OK, "application/json", self.server.gzip_live(live_bytes),
-                                   sampled_mono=sampled_mono, encoding="gzip")
-                    else:
-                        self._send(HTTPStatus.OK, "application/json", live_bytes, sampled_mono=sampled_mono)
+                    # The ETag is for clients that remember it themselves: "no-store" keeps this out of browser caches.
+                    use_gz = _accepts_gzip(self.headers.get("Accept-Encoding"))
+                    etag = self.server.live_etag(live_bytes, is_authed=is_authed, gzipped=use_gz)
+                    self._send(
+                        HTTPStatus.OK, "application/json",
+                        self.server.gzip_live(live_bytes) if use_gz else live_bytes,
+                        sampled_mono=sampled_mono, encoding="gzip" if use_gz else "", etag=etag,
+                    )
             elif path == "/api/jobs":
                 self._send_json(HTTPStatus.OK, {"nodes": self.server.controller.get_all_jobs()})
             elif path == "/api/services":
                 self._send_json(HTTPStatus.OK, self.server.controller.get_services_info())
             elif path == "/api/workloads":
                 ctrl = self.server.controller
-                snaps = ctrl.poll_health()
+                snaps = self.server.polled_phones()
                 quarantined = ctrl._quarantined_ids()
                 ha_urls: list[str] = []
                 docker_nodes: list[str] = []
