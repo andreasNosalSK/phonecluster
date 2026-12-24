@@ -120,6 +120,27 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(1, timeout=8000)
         self.assertEqual(len(asked), 2)
 
+    def test_first_live_data_is_asked_for_once_and_before_the_script(self):
+        asked = []
+        script = next(path for path in PAGE_FILES if path != "/")
+
+        def slow_script(route):
+            self.page.wait_for_timeout(1500)
+            asked.append("script answered")
+            route.fallback()
+
+        def live(route):
+            asked.append(route.request.headers.get("authorization"))
+            route.fallback()
+
+        self.page.route(f"**{script}", slow_script)
+        self.page.route("**/api/live*", live)
+        self.page.goto("http://dashboard.test/")
+        expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(1)
+        self.assertEqual(asked, ["Bearer fixture", "script answered"])
+        age = self.page.evaluate("(performance.now() - _sampleMonotonicMs) / 1000")
+        self.assertGreater(age, 1.0, "the wait for the script counts as age of the numbers")
+
     def test_phone_apps_retry_restart_and_lock(self):
         requests = []
 

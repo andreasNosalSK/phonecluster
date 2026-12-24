@@ -360,6 +360,18 @@ function safeStoreGet(storeName, key, fallback) {
   look.lcd = BACKLIGHTS.some(b => b[0] === lcd) ? lcd : 'lime';
 })();
 
+// Asks for the live data now, so that it is on its way while the big script is loaded. refreshLive() uses the answer.
+let earlyLive = null;
+(function askLiveEarly() {
+  if (!window.fetch || !window.AbortController) return;
+  const token = safeStoreGet('session', 'pc_token', '') || safeStoreGet('local', 'pc_token', '');
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 15000);
+  const early = earlyLive = { token, arrivedMs: 0 };
+  early.reply = fetch('/api/live', { headers: token ? { 'Authorization': 'Bearer ' + token } : {}, signal: ctrl.signal });
+  early.reply.then(() => { clearTimeout(tid); early.arrivedMs = performance.now(); }, () => clearTimeout(tid));
+})();
+
 // The big script did not arrive: the Wi-Fi or the Master went away, or this is a kept copy of the page from before
 // an update. Loads the page again as soon as the Master answers.
 function scriptMissing() {
@@ -5128,8 +5140,11 @@ async function refreshLive(opts) {
   let r;
   const keepTag = () => { liveTag = r.headers.get('ETag') || ''; liveTagToken = token; };  // once its sample is shown
   try {
-    r = await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live',
+    const early = !wantFresh && earlyLive && earlyLive.token === token ? earlyLive : null;
+    earlyLive = null;
+    r = early ? await early.reply : await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live',
       { timeoutMs: 15000, headers: tag ? { 'If-None-Match': tag } : {} });
+    const waitedSec = early && early.arrivedMs ? (performance.now() - early.arrivedMs) / 1000 : 0;  // here before this script was
     if (!current()) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
@@ -5190,8 +5205,8 @@ async function refreshLive(opts) {
     // The sample's monotonic age remains valid across clock changes and on a stalled sampler.
     const elapsed = Number(r.headers.get('X-PhoneCluster-Sample-Age') || NaN);
     const wallAge = serverNow - sampledAt;
-    const ageAtReceipt = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed
-      : (sampledAt > 0 && Number.isFinite(wallAge) && wallAge > -1 ? Math.max(0, wallAge) : null);
+    const ageAtReceipt = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed + waitedSec
+      : (sampledAt > 0 && Number.isFinite(wallAge) && wallAge > -1 ? Math.max(0, wallAge) + waitedSec : null);
     _lastSampleRecvMs = ageAtReceipt == null ? 0 : Date.now() - ageAtReceipt * 1000;
     _sampleMonotonicMs = performance.now() - (ageAtReceipt || 0) * 1000;
     _lastSampleNote = (d.nodes_online ?? 0) + '/' + (d.nodes_total ?? nodesArr.length) + ' phones connected';
