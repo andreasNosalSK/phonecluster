@@ -17,7 +17,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 
 from .alerts import AlertManager
 from .apps import AppManager
@@ -784,13 +784,18 @@ class MasterController:
         return [snap for snap, _jobs in answers], [jobs for _snap, jobs in answers]
 
     def poll_health(
-        self, tags: list[str] | None = None, on_snapshot: Callable[[NodeSnapshot], None] | None = None
+        self, tags: list[str] | None = None, on_snapshot: Callable[[NodeSnapshot], None] | None = None,
+        node_ids: Collection[str] | None = None,
     ) -> list[NodeSnapshot]:
         """Poll all configured nodes in parallel and preserve config ordering.
 
+        `node_ids` asks only these phones, so that one that is off does not hold up work for another.
         `on_snapshot` gets each answer as it arrives, before the slowest phone has answered.
         """
-        return self._poll_nodes(self._filter_nodes(tags), on_snapshot)
+        nodes = self._filter_nodes(tags)
+        if node_ids is not None:
+            nodes = [n for n in nodes if n.id in node_ids]
+        return self._poll_nodes(nodes, on_snapshot)
 
     @staticmethod
     def _ask_each(

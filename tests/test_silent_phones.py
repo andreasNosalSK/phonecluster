@@ -50,6 +50,18 @@ class PollTests(unittest.TestCase):
         _snaps, _arrived, most = self.poll(silent=0)
         self.assertLessEqual(most, master.POLL_THREADS)
 
+    def test_only_the_named_phones_are_asked(self) -> None:
+        asked: list[str] = []
+
+        def check(node: NodeConfig) -> NodeSnapshot:
+            asked.append(node.id)
+            return NodeSnapshot(node, online=True)
+
+        with mock.patch.object(self.ctrl, "check_node_health", check):
+            self.assertEqual([s.node.id for s in self.ctrl.poll_health(node_ids=["p07", "p03", "nobody"])], ["p03", "p07"])
+            self.assertEqual(sorted(asked), ["p03", "p07"])
+            self.assertEqual(self.ctrl.poll_health(node_ids=[]), [])
+
     def test_an_error_in_a_check_is_raised_not_swallowed(self) -> None:
         for error in (RuntimeError("bug"), TimeoutError("bug")):
             with self.subTest(error), mock.patch.object(self.ctrl, "check_node_health", side_effect=error):
