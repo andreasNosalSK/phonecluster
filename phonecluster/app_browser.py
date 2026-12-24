@@ -466,8 +466,11 @@ def build_app_info(
         order = " -> ".join(m["app"] for m in members)
         steps.append(f"Deploy {len(members)} services in order: {order}.")
         info["same_node"] = bool(profile.get("same_node"))
+        info["spread"] = bool(profile.get("spread"))
         if info["same_node"]:
             steps.append("All of them go on one device, picked up front so that every app fits.")
+        elif info["spread"]:
+            steps.append("Each app goes on another phone; with fewer phones than apps they share.")
         else:
             steps.append("Each service is placed on its own best phone (free RAM, temperature, preferred tier).")
         linked = [s["app"] for s in profile.get("services") or [] if "{{service:" in str(s.get("env") or "")]
@@ -571,6 +574,8 @@ def render_app_info(info: dict[str, Any]) -> list[str]:
         stack_needs: list[str] = []
         if info.get("same_node"):
             stack_needs.append("one device for all apps")
+        if info.get("spread"):
+            stack_needs.append(f"best with {len(info.get('services') or [])} phones, works with fewer")
         if info.get("total_min_ram_mb"):
             stack_needs.append(f"{info['total_min_ram_mb']} MB RAM total")
         if info.get("arches"):
@@ -661,7 +666,7 @@ def summarize_deploy(res: dict[str, Any], master_host: str = "") -> tuple[list[s
         head = "Deployed" if res.get("ok") else "Stack deploy stopped"
         out.append(f"{head} stack '{name}': {ok_count}/{len(services)} services running.")
         for s in services:
-            state = "ok" if s.get("ok") else f"FAILED: {s.get('error')}"
+            state = ("ok, was already running" if s.get("shared") else "ok") if s.get("ok") else f"FAILED: {s.get('error')}"
             out.append(f"  {str(s.get('name') or '?'):<24} {s.get('node_id', '?')} ({s.get('adapter', '-')}) {state}")
             for r in _routes(s):
                 out.append(f"      open {r}")

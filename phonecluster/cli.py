@@ -3880,6 +3880,7 @@ def _apps_info(
     target_node: str | None = None,
     target_tier: int | None = None,
     as_json: bool = False,
+    config_path: Path | None = None,
 ) -> int:
     """`pc apps info` / `pc apps deploy --dry-run`: describe a profile and where it would run."""
     from .app_browser import build_app_info, render_app_info
@@ -3896,7 +3897,8 @@ def _apps_info(
         return 2
     placement = None
     if ctrl is not None:
-        placement = ctrl.apps.preview_placement(profile["name"], target_node=target_node, target_tier=target_tier)
+        placement = ctrl.apps.preview_placement(
+            profile["name"], target_node=target_node, target_tier=target_tier, config_path=config_path)
     info = build_app_info(profile, get_profile=catalog.get_profile, placement=placement)
     if as_json:
         print(json.dumps(info, indent=2))
@@ -4169,6 +4171,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             target_node=(getattr(args, "node", "") or None),
             target_tier=getattr(args, "tier", None),
             as_json=bool(getattr(args, "json", False)),
+            config_path=cfg_path,
         )
 
     if action == "credentials":

@@ -8919,6 +8919,7 @@ function renderAppDetail(info) {
     }
     _detailRow(dl, 'Services', ul);
     if (info.same_node) _detailRow(dl, 'Placement', 'All apps on one device');
+    if (info.spread) _detailRow(dl, 'Placement', 'Each app on another phone, as far as there are enough');
   } else {
     _detailRow(dl, 'Runs on', (info.tiers || []).map(t => t.label + (t.preferred ? '' : ' (fallback)') + ': ' + t.detail).join('\n') || 'no tier adapters');
     let needs = (info.min_ram_mb || 0) + ' MB RAM';
@@ -9108,7 +9109,7 @@ function showDeployResult(data, name) {
     lines.push((data.ok ? 'Deployed' : 'Stopped') + ' stack ' + name + ': ' + svcs.filter(s => s && s.ok).length + '/' + svcs.length + ' services running.');
     for (const s of svcs) {
       if (!s) continue;
-      lines.push('• ' + s.name + ' on ' + (s.node_id || '?') + (s.ok ? '' : (' — FAILED: ' + (s.error || 'error'))));
+      lines.push('• ' + s.name + ' on ' + (s.node_id || '?') + (s.ok ? (s.shared ? ' (was already running)' : '') : (' — FAILED: ' + (s.error || 'error'))));
       for (const r of routes(s)) lines.push('    ' + r);
     }
   } else if (data.ok) {
@@ -14992,7 +14993,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
                 placement = AppManager(_SampledFleet(self.server), catalog=catalog).preview_placement(
-                    profile["name"], target_node=raw_node or None, target_tier=tier
+                    profile["name"], target_node=raw_node or None, target_tier=tier, config_path=self.server.config_path
                 )
                 self._send_json(
                     HTTPStatus.OK, build_app_info(profile, get_profile=catalog.get_profile, placement=placement)

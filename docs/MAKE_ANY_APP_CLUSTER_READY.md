@@ -75,6 +75,13 @@ The app you point at has to come earlier in `services`. Two more settings help o
 `same_node` puts all apps on one device and starts none of them if they do not fit. `limits` (`max_ram_mb`,
 `max_cpus`) replaces the app's own limits in this stack only.
 
+For several phones, write `"spread": true` instead: each app goes on another phone, and with fewer phones than apps they
+share. Point the apps at each other with the placeholders above, because they will not be on the same device.
+
+Stacks can have apps in common. An app that already runs is not started a second time: it stays on its phone with its data,
+login and allowlist, and does not even restart when the stack changes nothing about it. If its phone is off, the stack
+stops before it starts anything. To place it elsewhere on purpose, use `pc apps move` or name a phone with `--node`.
+
 Compose YAML is read without any extra package. The usual subset works: maps, lists, quoted strings,
 `[a, b]` lists, `- KEY=VALUE` environment lists, `|` / `>` text and comments. YAML anchors (`&`, `*`,
 `<<:`) and multiple documents are refused with the line number; run `docker compose config --format

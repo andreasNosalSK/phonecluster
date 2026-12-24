@@ -244,6 +244,11 @@ def _validate_profile_fields(raw: dict[str, Any]) -> dict[str, Any]:
         same_node = raw.get("same_node", False)
         if not isinstance(same_node, bool):
             raise ValueError("Stack 'same_node' must be true or false")
+        spread = raw.get("spread", False)
+        if not isinstance(spread, bool):
+            raise ValueError("Stack 'spread' must be true or false")
+        if spread and same_node:
+            raise ValueError("A stack is either 'spread' over devices or kept on the 'same_node', not both")
         return {
             "name": name,
             "type": "stack",
@@ -254,6 +259,7 @@ def _validate_profile_fields(raw: dict[str, Any]) -> dict[str, Any]:
             "description": desc,
             "services": clean_svcs,
             **({"same_node": True} if same_node else {}),
+            **({"spread": True} if spread else {}),
         }
 
     # Single-app profile validation
@@ -778,6 +784,12 @@ ALLOW_FROM_FEATURE = "port_allow_from"  # advertised by workers in GET /health `
 MAX_RELAY_SOURCES = 16
 
 
+def _keep_allow_from(ports: Any, saved: Any) -> list[dict[str, Any]]:
+    """`ports` with the allowlists of the saved ones: an app stays restricted when a template redeploys it."""
+    limits = {(p.get("proto"), p.get("internal")): p.get("allow_from") for p in saved or [] if isinstance(p, dict)}
+    return [{**p, "allow_from": limits[key]} if limits.get(key := (p.get("proto"), p.get("internal"))) else p for p in ports or []]
+
+
 def apply_allow_from_override(profile: dict[str, Any], allow_from: Any) -> dict[str, Any]:
     """Return an app `profile` whose every published port uses `allow_from` (replacing profile values).
 
@@ -844,6 +856,25 @@ def tier2_podman_ready(health: dict[str, Any]) -> bool:
     """True when a Tier 2 phone reports Podman in its Debian chroot with a passed test container."""
     status = health.get("tier2_podman") if isinstance(health, dict) else None
     return isinstance(status, dict) and status.get("ready") is True
+
+
+def select_spread_node(
+    profile: dict[str, Any], snapshots: list[Any], config: Any, used: list[str], **kwargs: Any
+) -> tuple[Any, str, str]:
+    """`select_node_for_app` for a `spread` template: the devices that hold the fewest of its apps come first.
+
+    `used` names the device of each app placed so far. With fewer devices than apps, they share.
+    """
+    excluded = set(kwargs.pop("exclude_nodes", None) or ())
+    counts = {s.node.id: used.count(s.node.id) for s in snapshots}
+    for level in sorted(set(counts.values())):
+        fuller = {node_id for node_id, count in counts.items() if count > level}
+        try:
+            return select_node_for_app(profile, snapshots, config, exclude_nodes=(excluded | fuller) or None, **kwargs)
+        except ValueError:
+            if not fuller:
+                raise
+    return select_node_for_app(profile, snapshots, config, exclude_nodes=excluded or None, **kwargs)
 
 
 def select_node_for_app(
@@ -1147,6 +1178,7 @@ class AppManager:
         secret_refs: dict[str, str] | None = None,
         deployment_id: str | None = None,
         limits: dict[str, Any] | None = None,
+        image: str | None = None,
         config_path: Path | str | None = None,
     ) -> None:
         from .stack_sync import sanitize_env_for_export
@@ -1169,6 +1201,8 @@ class AppManager:
                 entry["secret_refs"] = dict(secret_refs)
             if limits:
                 entry["limits"] = dict(limits)  # kept for a move or a failover
+            if image is not None:
+                entry["image"] = image  # tells a template that shares this app whether it is up to date
             cur[app_name] = entry
 
     def _ensure_installation_id(self, name: str, config_path: Path, record: dict[str, Any]) -> str:
@@ -1447,9 +1481,12 @@ class AppManager:
 
     def _one_node_for_stack(
         self, steps: list[dict[str, Any]], *, target_tier: int | None = None, exclude_nodes: set[str] | None = None,
-        snapshots: list[Any] | None = None,
+        snapshots: list[Any] | None = None, prefer: set[str] | None = None,
     ) -> str:
-        """Pick one device with room for every app of a `same_node` template, before any of them is started."""
+        """Pick one device with room for every app of a `same_node` template, before any of them is started.
+
+        `prefer`: devices that already run one of its apps.
+        """
         members = [apply_limits(self.catalog.get_profile(s["app"]), s.get("limits")) for s in steps]
         if any(m["type"] != "app" for m in members):
             raise ValueError("A same_node template cannot contain another template")
@@ -1457,7 +1494,7 @@ class AppManager:
         if snapshots is None:
             snapshots = self.controller.poll_health()
         why: list[str] = []
-        fits: list[tuple[int, str]] = []
+        fits: list[tuple[bool, int, str]] = []
         for snap in snapshots:
             health = snap.health if isinstance(snap.health, dict) else {}
             try:
@@ -1482,10 +1519,59 @@ class AppManager:
             if available > 0 and free < most:
                 why.append(f"{snap.node.id}: {free} MB of memory left, {most} MB needed")
                 continue
-            fits.append((free, snap.node.id))
+            fits.append((snap.node.id in (prefer or ()), free, snap.node.id))
         if not fits:
             raise ValueError("This template keeps all its apps on one device, and none has room. " + "; ".join(why)[:600])
-        return max(fits)[1]
+        return max(fits)[2]
+
+    def _routes_of(self, app_name: str) -> list[dict[str, Any]]:
+        """The Master ports an app has now, in the form `deploy` reports them."""
+        with self.controller.config_lock:
+            return [{"listen_port": r.listen_port, "target_node": r.target_node, "target_port": r.target_port,
+                     "proto": r.proto, "app_name": r.app_name, "allow_from": list(r.allow_from or [])}
+                    for r in self.controller.config.ingress_routes if r.app_name == app_name and not r.tls]
+
+    def _running_members(
+        self, steps: list[dict[str, Any]], snapshots: list[Any], *, config_path: Path | str | None,
+    ) -> dict[str, dict[str, Any]]:
+        """Apps of a template that are deployed already: `{app: {"node_id", "record", "untouched"}}`.
+
+        Each app exists once in the cluster, so templates share it. It stays on its phone, where its data is;
+        placing it anew could start an empty copy elsewhere. `untouched` means the template changes nothing
+        about it, so it does not even have to restart.
+        """
+        from .stack_sync import sanitize_env_for_export
+
+        if config_path is None:
+            return {}
+        records = self.load_apps_state(config_path=config_path, strict=False)
+        by_node = {s.node.id: s for s in snapshots}
+        out: dict[str, dict[str, Any]] = {}
+        for step in steps:
+            record = records.get(step["app"]) or {}
+            snap = by_node.get(str(record.get("node_id") or ""))
+            if snap is None or step.get("node"):  # new, its phone was removed from the cluster, or pinned
+                continue
+            if not snap.online:
+                raise ValueError(
+                    f"'{step['app']}' belongs to {snap.node.id}, which is not reachable now. Nothing was started. Switch "
+                    f"{snap.node.id} on, or give the app a new phone first: pc apps deploy {step['app']} --node <phone>"
+                )
+            health = snap.health if isinstance(snap.health, dict) else {}
+            services = health.get("managed_services") if isinstance(health.get("managed_services"), list) else []
+            running = any(isinstance(s, dict) and s.get("name") == step["app"] and s.get("status") == "running" for s in services)
+            wanted, saved = step.get("env") or {}, record.get("env") or {}
+            known = {**sanitize_env_for_export(wanted), **_generated_refs(wanted)}
+            adapters = self.catalog.get_profile(step["app"]).get("adapters") or {}
+            image = str((adapters.get(str(record.get("adapter") or "")) or {}).get("image") or "")
+            out[step["app"]] = {
+                "node_id": snap.node.id, "record": record,
+                "untouched": (
+                    running and set(known) == set(wanted) and all(saved.get(k) == v for k, v in known.items())
+                    and record.get("image") == image and step.get("ports") is None
+                ),
+            }
+        return out
 
     def _prefetch_stack_images(
         self, steps: list[dict[str, Any]], *, target_node: str | None, target_tier: int | None,
@@ -1653,6 +1739,7 @@ class AppManager:
         _failover_check: Callable[[list[Any], str, str, str], str] | None = None,
         _room_checked: bool = False,
         _off: list[Any] | None = None,
+        _spread_used: list[str] | None = None,
     ) -> dict[str, Any]:
         """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure.
 
@@ -1701,11 +1788,14 @@ class AppManager:
             # Every app below polls again, because the free memory changes. A phone that is off now would make
             # each of those polls wait for its timeout.
             off = [s for s in snapshots if not s.online and s.unreachable]
-            if one_node:
-                target_node = self._one_node_for_stack(ordered_services, target_tier=target_tier,
-                                                       exclude_nodes=exclude_nodes, snapshots=snapshots)
+            shared = {} if target_node or create_only else self._running_members(ordered_services, snapshots, config_path=config_path)
+            new_steps = [s for s in ordered_services if s["app"] not in shared]
+            spread_used = [m["node_id"] for m in shared.values()] if profile.get("spread") else None
+            if one_node and new_steps:
+                target_node = self._one_node_for_stack(new_steps, target_tier=target_tier, exclude_nodes=exclude_nodes,
+                                                       snapshots=snapshots, prefer={m["node_id"] for m in shared.values()})
             if not create_only:
-                self._prefetch_stack_images(ordered_services, target_node=target_node, target_tier=target_tier,
+                self._prefetch_stack_images(new_steps, target_node=target_node, target_tier=target_tier,
                                             exclude_nodes=exclude_nodes, snapshots=snapshots)
             step_results: list[dict[str, Any]] = []
             stack_services: dict[str, str] = dict(_stack_services or {})
@@ -1738,27 +1828,43 @@ class AppManager:
                         all_ok = False
                         break
                 merged_env = {**step.get("env", {}), **clean_env_ov}
-                res = self.deploy(
-                    step["app"],
-                    target_node=step.get("node") or target_node,
-                    target_tier=step.get("tier") or target_tier,
-                    env_overrides=merged_env,
-                    ports_override=step.get("ports"),
-                    allow_from=step_allow.get(idx),
-                    limits=step.get("limits"),
-                    exclude_nodes=exclude_nodes,
-                    expose=expose,
-                    ingress_manager=ingress_manager,
-                    save_config_fn=save_config_fn,
-                    start_ingress_listener=start_ingress_listener,
-                    create_only=create_only,
-                    config_path=config_path,
-                    _stack_services=stack_services,
-                    _visited_stacks=next_visited,
-                    _room_checked=one_node,
-                    _off=off,
-                )
+                member = shared.get(step["app"])
+                limits_now, ports_now = step.get("limits"), step.get("ports")
+                if member is not None:
+                    merged_env = {**(member["record"].get("env") or {}), **merged_env}
+                    limits_now = member["record"].get("limits")
+                    ports_now = _keep_allow_from(ports_now or self.catalog.get_profile(step["app"]).get("ports"),
+                                                 member["record"].get("ports"))
+                if member is not None and member["untouched"] and not clean_env_ov and idx not in step_allow:
+                    res = {"ok": True, "type": "app", "name": step["app"], "node_id": member["node_id"],
+                           "adapter": str(member["record"].get("adapter") or ""), "shared": True,
+                           "ingress_routes": self._routes_of(step["app"]),
+                           "placement_reason": "already running there; this template shares it"}
+                else:
+                    res = self.deploy(
+                        step["app"],
+                        target_node=member["node_id"] if member is not None else step.get("node") or target_node,
+                        target_tier=None if member is not None else step.get("tier") or target_tier,
+                        env_overrides=merged_env,
+                        ports_override=ports_now or None,
+                        allow_from=step_allow.get(idx),
+                        limits=limits_now,
+                        exclude_nodes=exclude_nodes,
+                        expose=expose and (member is None or member["record"].get("expose") is not False),
+                        ingress_manager=ingress_manager,
+                        save_config_fn=save_config_fn,
+                        start_ingress_listener=start_ingress_listener,
+                        create_only=create_only,
+                        config_path=config_path,
+                        _stack_services=stack_services,
+                        _visited_stacks=next_visited,
+                        _room_checked=one_node or member is not None,
+                        _off=off,
+                        _spread_used=spread_used,
+                    )
                 step_results.append(res)
+                if spread_used is not None and member is None and res.get("node_id"):
+                    spread_used.append(str(res["node_id"]))
                 if not res.get("ok"):
                     all_ok = False
                     break
@@ -1795,6 +1901,7 @@ class AppManager:
                 start_ingress_listener=start_ingress_listener, config_path=config_path, stack_services=_stack_services,
                 create_only=create_only, move_id=_move_id, relay_ingress=_relay_ingress,
                 failover_check=_failover_check, limits=clean_limits, room_checked=_room_checked, off=_off,
+                spread_used=_spread_used,
             )
 
     def _deploy_one(
@@ -1807,6 +1914,7 @@ class AppManager:
         limits: dict[str, Any] | None = None,
         room_checked: bool = False,
         off: list[Any] | None = None,
+        spread_used: list[str] | None = None,
     ) -> dict[str, Any]:
         guarded = ports_need_guard(profile.get("ports"))
         if config_path is not None:
@@ -1830,12 +1938,13 @@ class AppManager:
 
         def place(found: list[Any]) -> tuple[Any, str, str]:
             with self.controller.config_lock:
-                return select_node_for_app(
+                return select_spread_node(
                     # A one-device template was checked as a whole. Its first apps now count twice: as used
-                    # memory and as reserved memory.
+                    # memory and as reserved memory. An app that is replaced where it runs gives its memory back.
                     {**profile, "min_ram_mb": 0} if room_checked else profile,
                     found,
                     self.controller.config,
+                    spread_used or [],
                     target_node=target_node,
                     target_tier=target_tier,
                     exclude_nodes=eff_exclude or None,
@@ -2035,6 +2144,7 @@ class AppManager:
                     env_overrides=clean_env_ov, expose=expose, ports=profile.get("ports"),
                     secret_refs=secret_ref_map or None, config_path=config_path, limits=limits,
                     deployment_id=(resp.get("service") or {}).get("deployment_id"),
+                    image=str(ad_cfg.get("image") or ""),
                 )
             except (OSError, ValueError) as exc:
                 return {**result, "ok": False, "record_failed": True,
@@ -2113,6 +2223,7 @@ class AppManager:
         *,
         target_node: str | None = None,
         target_tier: int | None = None,
+        config_path: Path | str | None = None,
     ) -> list[dict[str, Any]]:
         """Where `deploy` would put the app (or each stack service) right now. Changes nothing.
 
@@ -2120,24 +2231,35 @@ class AppManager:
         the same stack are not simulated, so the real placement can differ.
         """
         profile = self.catalog.get_profile(name)
+        snapshots = self.controller.poll_health()
+        shared: dict[str, dict[str, Any]] = {}
         if profile["type"] == "stack":
             from .scheduling_rules import topological_deploy_order
 
             ordered = topological_deploy_order(profile["services"], catalog=self.catalog)
-            if profile.get("same_node") and not target_node:
-                try:
-                    target_node = self._one_node_for_stack(ordered, target_tier=target_tier)
-                except ValueError as exc:
-                    return [{"app": step["app"], "error": str(exc)} for step in ordered]
+            try:
+                if not target_node:
+                    shared = self._running_members(ordered, snapshots, config_path=config_path)
+                new_steps = [s for s in ordered if s["app"] not in shared]
+                if profile.get("same_node") and not target_node and new_steps:
+                    target_node = self._one_node_for_stack(new_steps, target_tier=target_tier, snapshots=snapshots,
+                                                           prefer={m["node_id"] for m in shared.values()})
+            except ValueError as exc:
+                return [{"app": step["app"], "error": str(exc)} for step in ordered]
             steps = [
                 (step["app"], step.get("node") or target_node, step.get("tier") or target_tier, step.get("limits"))
                 for step in ordered
             ]
         else:
             steps = [(profile["name"], target_node, target_tier, None)]
-        snapshots = self.controller.poll_health()
+        spread_used = [m["node_id"] for m in shared.values()]
         out: list[dict[str, Any]] = []
         for app_name, node_pin, tier_pin, caps in steps:
+            if app_name in shared:
+                out.append({"app": app_name, "node_id": shared[app_name]["node_id"], "shared": True,
+                            "adapter": str(shared[app_name]["record"].get("adapter") or ""),
+                            "reason": "already runs there and stays there"})
+                continue
             try:
                 member = profile if app_name == profile["name"] else self.catalog.get_profile(app_name)
                 if member["type"] == "stack":
@@ -2145,12 +2267,14 @@ class AppManager:
                     continue
                 member = apply_limits(member, caps)
                 with self.controller.config_lock:
-                    snap, adapter, reason = select_node_for_app(
-                        member, snapshots, self.controller.config, target_node=node_pin, target_tier=tier_pin
+                    snap, adapter, reason = select_spread_node(
+                        member, snapshots, self.controller.config, spread_used if profile.get("spread") else [],
+                        target_node=node_pin, target_tier=tier_pin
                     )
             except (KeyError, ValueError) as exc:
                 out.append({"app": app_name, "error": str(exc).strip("'\"")})
                 continue
+            spread_used.append(snap.node.id)
             out.append({"app": app_name, "node_id": snap.node.id, "adapter": adapter, "reason": reason})
         return out
 
