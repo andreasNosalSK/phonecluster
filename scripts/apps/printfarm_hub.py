@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import collections
 import ftplib
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -32,14 +33,17 @@ import io
 import ipaddress
 import json
 import math
+import operator
 import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -68,6 +72,11 @@ MAX_PRINTERS = 64
 MAX_QUEUE_ITEMS = 256
 MAX_AI_WORKERS = 32
 SNAPSHOT_CACHE_TTL_SEC = 2.0
+PARALLEL_POLLS = 8  # printers asked at the same time
+PARALLEL_AI_CHECKS = 2  # one picture is judged while the next is fetched
+BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
+BAMBU_MAX_PACKET_BYTES = 1024 * 1024
+FRAME_DIFF_BYTES = 8192
 SDCP_UPLOAD_CHUNK_BYTES = 1024 * 1024
 REDACTED_VALUE = "***REDACTED***"
 
@@ -1672,6 +1681,9 @@ def mqtt_encode_publish(
     return bytes([hdr_byte]) + mqtt_encode_remaining_length(len(body)) + body
 
 
+MQTT_PINGREQ = b"\xc0\x00"
+
+
 def mqtt_encode_disconnect() -> bytes:
     return b"\xe0\x00"
 
@@ -1939,119 +1951,188 @@ class _ImplicitFTPTLS(ftplib.FTP_TLS):
         return self.voidresp()
 
 
-def _bambu_mqtt_exchange_live(
-    host: str,
-    port: int,
-    serial: str,
-    access_code: str,
-    *,
-    publish_topic: str,
-    publish_payload: dict[str, Any],
-    expect_report: bool = False,
-    tls_insecure: bool = True,
-    timeout: float = 6.0,
-) -> dict[str, Any]:
-    """Minimal stdlib MQTTS 3.1.1 exchange against Bambu Lab LAN broker (:8883)."""
-    ctx = ssl.create_default_context()
-    if tls_insecure:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+class _BambuMqtt:
+    """One MQTTS 3.1.1 connection to a Bambu Lab printer's LAN broker (:8883)."""
 
-    raw_sock = socket.create_connection((host, port), timeout=timeout)
-    sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-    sock.settimeout(timeout)
-    try:
-        cid = f"phonecluster-{secrets.token_hex(4)}"
-        sock.sendall(mqtt_encode_connect(cid, username="bblp", password=access_code, keepalive=30))
-        buf = b""
-        pending_packets: collections.deque[dict[str, Any]] = collections.deque()
+    def __init__(self, host: str, port: int, access_code: str, *, tls_insecure: bool, timeout: float, keepalive: int = 30) -> None:
+        if tls_insecure:
+            # Not create_default_context(): that reads all system CA certificates, only to ignore them.
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        else:
+            ctx = ssl.create_default_context()
+        self._buf = b""
+        self._packets: collections.deque[dict[str, Any]] = collections.deque()
         deadline = time.monotonic() + timeout
-
-        def _next_packet() -> dict[str, Any]:
-            nonlocal buf
-            while not pending_packets:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise socket.timeout("Bambu MQTT exchange timed out")
-                sock.settimeout(remaining)
-                chunk = sock.recv(16384)
-                if not chunk:
-                    raise OSError("MQTT broker closed connection")
-                buf += chunk
-                pkts, buf = mqtt_decode_packets(buf)
-                pending_packets.extend(pkts)
-            return pending_packets.popleft()
-
-        # Wait for CONNACK
-        connack_ok = False
-        while time.monotonic() < deadline and not connack_ok:
-            try:
-                pkt = _next_packet()
-            except (socket.timeout, TimeoutError):
-                break
-            if pkt.get("type") == "CONNACK":
-                rc = int(pkt.get("return_code", 255))
-                if rc != 0:
-                    raise OSError(f"Bambu MQTT CONNACK rejected (code={rc})")
-                connack_ok = True
-                break
-        if not connack_ok:
-            raise OSError("Timed out waiting for Bambu MQTT CONNACK")
-
-        report_topic = f"device/{serial}/report"
-        if expect_report:
-            sock.sendall(mqtt_encode_subscribe(1, report_topic, qos=0))
-            sub_ok = False
-            deferred_publishes: list[dict[str, Any]] = []
-            while time.monotonic() < deadline and not sub_ok:
-                try:
-                    pkt = _next_packet()
-                except (socket.timeout, TimeoutError):
-                    break
-                if pkt.get("type") == "SUBACK":
-                    sub_ok = True
-                    break
-                if pkt.get("type") == "PUBLISH":
-                    deferred_publishes.append(pkt)
-            # Preserve any PUBLISH co-delivered before or alongside SUBACK
-            for dp in reversed(deferred_publishes):
-                pending_packets.appendleft(dp)
-
-        sock.sendall(mqtt_encode_publish(publish_topic, json.dumps(publish_payload), qos=0))
-
-        if not expect_report:
-            try:
-                sock.sendall(mqtt_encode_disconnect())
-            except OSError:
-                pass
-            return {"ok": True}
-
-        full_report_keys = ("gcode_state", "nozzle_temper", "bed_temper", "mc_percent")
-        while time.monotonic() < deadline or pending_packets:
-            try:
-                pkt = _next_packet()
-            except (socket.timeout, TimeoutError):
-                break
-            if pkt.get("type") == "PUBLISH" and pkt.get("topic") == report_topic:
-                raw_p = pkt.get("payload", b"")
-                try:
-                    parsed = json.loads(raw_p.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if isinstance(parsed, dict):
-                    pr = parsed.get("print")
-                    if isinstance(pr, dict) and any(k in pr for k in full_report_keys):
-                        try:
-                            sock.sendall(mqtt_encode_disconnect())
-                        except OSError:
-                            pass
-                        return parsed
-        raise OSError("Timed out waiting for Bambu status report")
-    finally:
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
         try:
-            sock.close()
-        except OSError:
+            self._sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+        except BaseException:
+            raw_sock.close()
+            raise
+        try:
+            cid = f"phonecluster-{secrets.token_hex(4)}"
+            self.send(mqtt_encode_connect(cid, username="bblp", password=access_code, keepalive=keepalive))
+            while True:
+                try:
+                    pkt = self.next_packet(deadline)
+                except (socket.timeout, TimeoutError):
+                    raise OSError("Timed out waiting for Bambu MQTT CONNACK") from None
+                if pkt.get("type") == "CONNACK":
+                    break
+            rc = int(pkt.get("return_code", 255))
+            if rc != 0:
+                raise OSError(f"Bambu MQTT CONNACK rejected (code={rc})")
+        except BaseException:
+            self._sock.close()
+            raise
+
+    def send(self, packet: bytes) -> None:
+        self._sock.sendall(packet)
+
+    def next_packet(self, deadline: float) -> dict[str, Any]:
+        while not self._packets:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("Bambu MQTT exchange timed out")
+            self._sock.settimeout(remaining)
+            chunk = self._sock.recv(16384)
+            if not chunk:
+                raise OSError("MQTT broker closed connection")
+            pkts, self._buf = mqtt_decode_packets(self._buf + chunk)
+            if len(self._buf) > BAMBU_MAX_PACKET_BYTES:
+                raise OSError("Bambu MQTT packet too large")
+            self._packets.extend(pkts)
+        return self._packets.popleft()
+
+    def close(self) -> None:
+        try:
+            self._sock.settimeout(1.0)
+            self.send(mqtt_encode_disconnect())
+        except (OSError, ValueError):
             pass
+        self._sock.close()
+
+
+def _merge_bambu_report(state: dict[str, Any], update: dict[str, Any]) -> None:
+    """Apply a report to the known state: P1 and A1 printers send only the values that changed."""
+    for key, val in update.items():
+        old = state.get(key)
+        if isinstance(val, dict) and isinstance(old, dict):
+            _merge_bambu_report(old, val)
+        elif val and isinstance(val, list) and isinstance(old, list) and all(isinstance(x, dict) and "id" in x for x in val):
+            # AMS units and their trays, one by one. A tray that consists of its id alone is empty.
+            known = {str(x["id"]): x for x in old if isinstance(x, dict) and "id" in x}
+            for item in val:
+                item_id = str(item["id"])
+                if len(item) > 1 and item_id in known:
+                    _merge_bambu_report(known[item_id], item)
+                else:
+                    known[item_id] = item
+            state[key] = list(known.values())
+        else:
+            state[key] = val
+
+
+class _BambuSession:
+    """The connection that stays open between polls, and the printer's state as reported so far.
+
+    Asking for the full state ("pushall") slows a P1 printer down when done more often than every
+    5 minutes, and each new connection costs both sides a TLS handshake. The printer reports changes
+    by itself, so a poll only has to read what has arrived since the last one.
+    """
+
+    def __init__(self, target: tuple[Any, ...], keepalive: int) -> None:
+        self.target = target
+        self._keepalive = keepalive
+        self._lock = threading.Lock()
+        self._conn: _BambuMqtt | None = None
+        self._state: dict[str, Any] = {}
+        self._next_pushall = 0.0
+        self._forgotten = False
+
+    def poll(self, timeout: float) -> dict[str, Any]:
+        """The printer's telemetry now."""
+        with self._lock:
+            try:
+                if self._conn is not None:
+                    try:
+                        self._read_news(time.monotonic() + timeout)
+                        return bambu_parse_report({"print": self._state})
+                    except (OSError, ValueError):
+                        self._disconnect()  # the printer was restarted, for example: try a new connection
+                self._connect(timeout)
+                return bambu_parse_report({"print": self._state})
+            except BaseException:
+                self._disconnect()
+                raise
+            finally:
+                if self._forgotten:
+                    self._disconnect()
+
+    def forget(self) -> None:
+        """Close the connection now, or when the poll that is using it ends."""
+        self._forgotten = True
+        if self._lock.acquire(blocking=False):
+            try:
+                self._disconnect()
+            finally:
+                self._lock.release()
+
+    def _disconnect(self) -> None:
+        conn, self._conn = self._conn, None
+        self._state = {}
+        if conn is not None:
+            conn.close()
+
+    def _connect(self, timeout: float) -> None:
+        host, port, serial, access_code, tls_insecure = self.target
+        self._state = {}
+        deadline = time.monotonic() + timeout
+        self._conn = _BambuMqtt(host, port, access_code, tls_insecure=tls_insecure, timeout=timeout, keepalive=self._keepalive)
+        self._conn.send(mqtt_encode_subscribe(1, f"device/{serial}/report", qos=0))
+        self._wait_for("SUBACK", deadline)
+        self._ask_for_everything()
+        while "gcode_state" not in self._state:
+            try:
+                self._take(self._conn.next_packet(deadline))
+            except (socket.timeout, TimeoutError):
+                if any(k in self._state for k in ("nozzle_temper", "bed_temper", "mc_percent")):
+                    return
+                raise OSError("Timed out waiting for Bambu status report") from None
+
+    def _read_news(self, deadline: float) -> None:
+        assert self._conn is not None
+        if time.monotonic() >= self._next_pushall:
+            self._ask_for_everything()
+        # The answer to a ping comes after the reports that were waiting, and shows that the printer is there.
+        self._conn.send(MQTT_PINGREQ)
+        self._wait_for("PINGRESP", deadline)
+
+    def _ask_for_everything(self) -> None:
+        assert self._conn is not None
+        topic, payload = bambu_build_mqtt_command("pushall", {}, self.target[2])
+        self._conn.send(mqtt_encode_publish(topic, json.dumps(payload), qos=0))
+        self._next_pushall = time.monotonic() + BAMBU_PUSHALL_SEC
+
+    def _wait_for(self, kind: str, deadline: float) -> None:
+        assert self._conn is not None
+        while True:
+            pkt = self._conn.next_packet(deadline)
+            if pkt.get("type") == kind:
+                return
+            self._take(pkt)
+
+    def _take(self, pkt: dict[str, Any]) -> None:
+        if pkt.get("type") != "PUBLISH" or pkt.get("topic") != f"device/{self.target[2]}/report":
+            return
+        try:
+            report = json.loads(pkt["payload"].decode("utf-8", errors="replace"))
+        except ValueError:
+            return
+        if isinstance(report, dict) and isinstance(report.get("print"), dict):
+            _merge_bambu_report(self._state, report["print"])
 
 
 # ---------------------------------------------------------------------------
@@ -2485,6 +2566,9 @@ class BaseDriver:
 
     def __init__(self, hub: PrintFarmHub) -> None:
         self.hub = hub
+
+    def forget(self, printer_id: str) -> None:
+        """Drop what is kept for a printer that was removed or changed."""
 
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
@@ -3062,24 +3146,33 @@ class BambuLanDriver(BaseDriver):
             raise ValueError("Bambu Lab printer requires 'access_code'")
         return host, port, serial, access_code
 
+    def __init__(self, hub: PrintFarmHub) -> None:
+        super().__init__(hub)
+        self._sessions: dict[str, _BambuSession] = {}
+        self._sessions_lock = threading.Lock()
+
+    def forget(self, printer_id: str) -> None:
+        with self._sessions_lock:
+            session = self._sessions.pop(printer_id, None)
+        if session is not None:
+            session.forget()
+
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         host, port, serial, access_code = self._validate_target(printer)
-        topic, payload = bambu_build_mqtt_command("pushall", {}, serial)
         if self.hub._bambu_mqtt_override is not None:
-            raw_report = self.hub._bambu_mqtt_override(printer, "poll", {"topic": topic, "payload": payload})
-        else:
-            raw_report = _bambu_mqtt_exchange_live(
-                host,
-                port,
-                serial,
-                access_code,
-                publish_topic=topic,
-                publish_payload=payload,
-                expect_report=True,
-                tls_insecure=bool(printer.get("tls_insecure", True)),
-                timeout=6.0,
-            )
-        return bambu_parse_report(raw_report)
+            topic, payload = bambu_build_mqtt_command("pushall", {}, serial)
+            return bambu_parse_report(self.hub._bambu_mqtt_override(printer, "poll", {"topic": topic, "payload": payload}))
+        target = (host, port, serial, access_code, bool(printer.get("tls_insecure", True)))
+        pid = str(printer["id"])
+        with self._sessions_lock:
+            session = self._sessions.get(pid)
+            outdated = session if session is not None and session.target != target else None
+            if session is None or outdated is not None:
+                session = _BambuSession(target, keepalive=max(60, int(self.hub.poll_interval_sec * 4)))
+                self._sessions[pid] = session
+        if outdated is not None:
+            outdated.forget()
+        return session.poll(timeout=6.0)
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         host, port, serial, access_code = self._validate_target(printer)
@@ -3090,17 +3183,11 @@ class BambuLanDriver(BaseDriver):
         if self.hub._bambu_mqtt_override is not None:
             res = self.hub._bambu_mqtt_override(printer, "command", {"topic": topic, "payload": payload})
             return {"ok": bool(res.get("ok", True)), "driver": self.name, "action": action, "topic": topic, "detail": str(res.get("detail", "ok"))[:200]}
-        _bambu_mqtt_exchange_live(
-            host,
-            port,
-            serial,
-            access_code,
-            publish_topic=topic,
-            publish_payload=payload,
-            expect_report=False,
-            tls_insecure=bool(printer.get("tls_insecure", True)),
-            timeout=6.0,
-        )
+        conn = _BambuMqtt(host, port, access_code, tls_insecure=bool(printer.get("tls_insecure", True)), timeout=6.0)
+        try:
+            conn.send(mqtt_encode_publish(topic, json.dumps(payload), qos=0))
+        finally:
+            conn.close()
         return {"ok": True, "driver": self.name, "action": action, "topic": topic, "detail": "MQTTS command published"}
 
     def upload(
@@ -3761,19 +3848,17 @@ def _edge_variation(data: bytes) -> float:
     sample = data[::step]
     if len(sample) < 2:
         return 0.0
-    diffs = sum(abs(sample[i] - sample[i - 1]) for i in range(1, len(sample)))
+    diffs = sum(map(abs, map(operator.sub, sample[1:], sample)))
     return diffs / ((len(sample) - 1) * 255.0)
 
 
 def _frame_diff_ratio(cur: bytes, prev: bytes | None) -> float:
     if not prev or not cur:
         return 0.0
-    n = min(len(cur), len(prev), 8192)
+    n = min(len(cur), len(prev), FRAME_DIFF_BYTES)
     if n <= 0:
         return 0.0
-    s_cur = cur[:n]
-    s_prev = prev[:n]
-    diff = sum(abs(s_cur[i] - s_prev[i]) for i in range(n))
+    diff = sum(map(abs, map(operator.sub, cur[:n], prev[:n])))
     return diff / (n * 255.0)
 
 
@@ -3917,6 +4002,9 @@ class PrintFarmHub:
         self.pause_triggered_count = 0
 
         self._stop = threading.Event()
+        self._poll_slots = threading.BoundedSemaphore(PARALLEL_POLLS)
+        self._ai_slots = threading.BoundedSemaphore(PARALLEL_AI_CHECKS)
+        self._ai_turn = threading.Lock()
         self._poll_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
 
@@ -4541,8 +4629,14 @@ class PrintFarmHub:
             self._save_printers_locked()
             view = self._redact_printer_view(record)
 
+        if existing and existing.get("driver") != driver:
+            self._forget_connections(pid)
         self._sync_fleet_transitions()
         return view
+
+    def _forget_connections(self, printer_id: str) -> None:
+        for driver in self.drivers.values():
+            driver.forget(printer_id)
 
     def delete_printer(self, printer_id: str) -> bool:
         pid = str(printer_id or "").strip().lower()
@@ -4553,6 +4647,7 @@ class PrintFarmHub:
             self._prev_frames.pop(pid, None)
             self._snapshot_cache.pop(pid, None)
             self._save_printers_locked()
+        self._forget_connections(pid)
         self._sync_fleet_transitions()
         return True
 
@@ -4955,6 +5050,9 @@ class PrintFarmHub:
             ctype = "image/jpeg"
 
         with self._lock:
+            # Pictures too old to be served again only take memory: up to 4 MB each.
+            for old_pid in [k for k, v in self._snapshot_cache.items() if now - v[0] > SNAPSHOT_CACHE_TTL_SEC]:
+                del self._snapshot_cache[old_pid]
             self._snapshot_cache[pid] = (now, raw, ctype)
         return raw, ctype
 
@@ -5242,7 +5340,7 @@ class PrintFarmHub:
         # All remote AI phones unreachable or none configured -> deterministic local stdlib fallback
         with self._lock:
             prev = self._prev_frames.get(pid)
-            self._prev_frames[pid] = raw_bytes[:65536]
+            self._prev_frames[pid] = raw_bytes[:FRAME_DIFF_BYTES]
         return analyze_frame_local(raw_bytes, prev, threshold=self.score_threshold)
 
     def run_ai_check(self, printer_id: str, *, image_bytes: bytes | None = None) -> dict[str, Any]:
@@ -5477,20 +5575,46 @@ class PrintFarmHub:
     def stop_background_threads(self) -> None:
         self._stop.set()
 
+    def _in_background(
+        self, printer_ids: list[str], busy: set[str], slots: threading.BoundedSemaphore, check: Callable[[str], Any]
+    ) -> None:
+        """Check each printer in its own thread, so that one that does not answer holds up no other.
+
+        A printer whose last check still runs is left out.
+        """
+
+        def run(pid: str) -> None:
+            try:
+                with slots:
+                    if not self._stop.is_set():
+                        check(pid)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    busy.discard(pid)
+
+        with self._lock:
+            due = [pid for pid in printer_ids if pid not in busy]
+            busy.update(due)
+        for pid in due:
+            threading.Thread(target=run, args=(pid,), name=f"printfarm-check-{pid}", daemon=True).start()
+
     def _poll_loop(self) -> None:
+        busy: set[str] = set()
         while not self._stop.is_set():
             with self._lock:
                 pids = list(self.printers.keys())
-            for pid in pids:
-                if self._stop.is_set():
-                    break
-                try:
-                    self.poll_printer(pid)
-                except Exception:
-                    pass
+            self._in_background(pids, busy, self._poll_slots, self.poll_printer)
             self._stop.wait(self.poll_interval_sec)
 
+    def _scheduled_ai_check(self, printer_id: str) -> None:
+        raw_bytes, _ctype = self.fetch_printer_snapshot(printer_id, bypass_cache=True)
+        with self._ai_turn:  # one picture at a time, to not flood a phone that runs a large model
+            self.run_ai_check(printer_id, image_bytes=raw_bytes)
+
     def _ai_loop(self) -> None:
+        busy: set[str] = set()
         while not self._stop.is_set():
             with self._lock:
                 active_pids = [
@@ -5498,13 +5622,7 @@ class PrintFarmHub:
                     for pid, p in self.printers.items()
                     if str((p.get("telemetry") or {}).get("state") or p.get("state") or "").lower() == "printing"
                 ]
-            for pid in active_pids:
-                if self._stop.is_set():
-                    break
-                try:
-                    self.run_ai_check(pid)
-                except Exception:
-                    pass
+            self._in_background(active_pids, busy, self._ai_slots, self._scheduled_ai_check)
             self._stop.wait(self.ai_check_interval_sec)
 
     # ------------------------------------------------------------------
@@ -5584,6 +5702,7 @@ main{padding:18px 20px;max-width:1440px;margin:0 auto;}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px;}
 .cam-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:14px;}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;}
+.card-info{display:contents;}
 .card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;}
 .card-title{font-weight:700;font-size:15px;}
 .muted{color:var(--muted);font-size:12px;}
@@ -5836,13 +5955,8 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       views[k].classList.toggle("active", views[k].id === "view-" + target);
     }
     if (state.status) {
-      if (target === "fleet") {
-        state.snapTick += 1;
-        renderFleet(state.status);
-      } else if (target === "cameras") {
-        state.snapTick += 1;
-        renderCameras(state.status);
-      }
+      state.snapTick += 1;
+      renderTab(state.status);
     }
   }
   for (var i = 0; i < navBtns.length; i++) {
@@ -5892,7 +6006,57 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
     return "pill";
   }
 
+  // Redrawing everything on each refresh swallowed taps, closed open lists and kept phones busy.
+  var drawn = {};
+  function hasChanged(name, data) {
+    var key = JSON.stringify(data);
+    if (drawn[name] === key) return false;
+    drawn[name] = key;
+    return true;
+  }
+  function withoutTimes(key, val) {
+    return (key === "updated_at" || key === "last_check_ts" || key === "latency_ms") ? undefined : val;
+  }
+  // One card per printer, made once by make(card) and filled again by card.fill(p) when the printer changed.
+  function syncCards(grid, printers, make) {
+    var old = grid._cards || Object.create(null);
+    var cards = Object.create(null);
+    printers.forEach(function(p, i){
+      var card = old[p.id];
+      if (!card) {
+        card = el("div", "card");
+        card.p = p;
+        make(card);
+      }
+      cards[p.id] = card;
+      card.p = p;
+      var key = JSON.stringify(p, withoutTimes);
+      if (card._key !== key) {
+        card._key = key;
+        card.fill(p);
+      }
+      if (grid.children[i] !== card) { grid.insertBefore(card, grid.children[i] || null); }
+      showPicture(card.img, p.id);
+    });
+    while (grid.children.length > printers.length) { grid.removeChild(grid.lastChild); }
+    grid._cards = cards;
+  }
+  function makePicture(cls) {
+    var img = el("img", cls);
+    img.loading = "lazy";
+    img.addEventListener("load", function(){ img._busy = false; img.style.opacity = ""; });
+    img.addEventListener("error", function(){ img._busy = false; img.style.opacity = "0.25"; });
+    return img;
+  }
+  function showPicture(img, pid) {
+    if (img._busy || img._tick === state.snapTick) return;  // the last one is still on its way
+    img._busy = true;
+    img._tick = state.snapTick;
+    img.src = "/api/printers/" + encodeURIComponent(pid) + "/snapshot?t=" + state.snapTick;
+  }
+
   function renderHeader(st) {
+    if (!hasChanged("header", [st.fleet, (st.printers || []).length, (st.ai_workers || []).length, st.auto_pause])) return;
     var box = document.getElementById("header-pills");
     clearNode(box);
     var fl = st.fleet || {};
@@ -5916,9 +6080,10 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
 
   function renderFleet(st) {
     var grid = document.getElementById("fleet-grid");
-    clearNode(grid);
     var printers = st.printers || [];
     if (!printers.length) {
+      clearNode(grid);
+      grid._cards = null;
       var empty = el("div", "card");
       empty.appendChild(el("div", "card-title", "No printers registered yet"));
       empty.appendChild(el("p", "muted", "Open the 'Add Printer (Presets)' tab to add your Snapmaker U1, Prusa CORE One/MK4S, Bambu X1C/P1S/A1/H2D, Elegoo Centauri Carbon, Sovol SV08, Creality K2/K1, Voron, QIDI, FlashForge, or any Klipper/OctoPrint printer."));
@@ -5926,13 +6091,14 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       return;
     }
     var origin = window.location.origin;
-    printers.forEach(function(p){
+    function fill(card, p) {
       var t = p.telemetry || {};
       var ai = p.ai || {};
       var pState = String(t.state || p.state || "offline");
-      var card = el("div", "card");
+      card.img.alt = p.name || p.id;
 
-      var head = el("div", "card-head");
+      var head = card.head;
+      clearNode(head);
       var titleCol = el("div");
       titleCol.appendChild(el("div", "card-title", p.name || p.id));
       titleCol.appendChild(el("div", "muted", (p.brand || "") + " · " + (p.model || "") + " · " + p.driver + " (" + (p.host || p.url || "") + ")"));
@@ -5941,16 +6107,9 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       badges.appendChild(el("span", statePillClass(pState), pState.toUpperCase()));
       badges.appendChild(el("span", ai.is_failure ? "pill err" : "pill", "AI " + Number(ai.score || 0).toFixed(2)));
       head.appendChild(badges);
-      card.appendChild(head);
 
-      var img = el("img", "snap");
-      img.alt = p.name || p.id;
-      if (state.activeTab === "fleet") {
-        img.src = "/api/printers/" + encodeURIComponent(p.id) + "/snapshot?t=" + state.snapTick;
-      }
-      img.addEventListener("error", function(){ img.style.opacity = "0.25"; });
-      card.appendChild(img);
-
+      var info = card.info;
+      clearNode(info);
       var metrics = el("div", "metrics");
       var m1 = el("div", "metric");
       m1.appendChild(el("div", "metric-lbl", "Nozzle"));
@@ -5962,27 +6121,39 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       m3.appendChild(el("div", "metric-lbl", "Progress"));
       m3.appendChild(el("div", "metric-val", Number(t.progress_pct || 0).toFixed(1) + "%"));
       metrics.appendChild(m1); metrics.appendChild(m2); metrics.appendChild(m3);
-      card.appendChild(metrics);
+      info.appendChild(metrics);
 
       if (Array.isArray(t.toolheads) && t.toolheads.length > 1) {
         var thTxt = t.toolheads.map(function(x){ return x.id + ": " + (x.temp != null ? x.temp + "C" : "--"); }).join("  |  ");
-        card.appendChild(el("div", "muted", "Toolheads: " + thTxt));
+        info.appendChild(el("div", "muted", "Toolheads: " + thTxt));
       }
       if (t.chamber_temp != null) {
-        card.appendChild(el("div", "muted", "Chamber: " + t.chamber_temp + "C" + (t.chamber_target != null ? " / " + t.chamber_target + "C" : "")));
+        info.appendChild(el("div", "muted", "Chamber: " + t.chamber_temp + "C" + (t.chamber_target != null ? " / " + t.chamber_target + "C" : "")));
       }
 
       var pw = el("div", "prog-wrap");
       var pb = el("div", "prog-bar");
       pb.style.width = Math.max(0, Math.min(100, Number(t.progress_pct || 0))) + "%";
       pw.appendChild(pb);
-      card.appendChild(pw);
+      info.appendChild(pw);
 
       var infoLine = (t.filename || "No active file") + (t.layer != null ? (" · Layer " + t.layer + (t.total_layers ? "/" + t.total_layers : "")) : "") + " · " + (p.material || "PLA");
-      card.appendChild(el("div", "muted", infoLine));
+      info.appendChild(el("div", "muted", infoLine));
       if (ai.worker_url) {
-        card.appendChild(el("div", "muted", "AI: " + (ai.label || "ok") + " via " + ai.worker_url + " (" + (ai.backend || "") + ", streak " + (ai.failure_streak || 0) + ")"));
+        info.appendChild(el("div", "muted", "AI: " + (ai.label || "ok") + " via " + ai.worker_url + " (" + (ai.backend || "") + ", streak " + (ai.failure_streak || 0) + ")"));
       }
+
+    }
+    syncCards(grid, printers, function(card){
+      var pid = card.p.id;
+      function label() { return card.p.name || pid; }
+      card.head = el("div", "card-head");
+      card.img = makePicture("snap");
+      card.info = el("div", "card-info");
+      card.appendChild(card.head);
+      card.appendChild(card.img);
+      card.appendChild(card.info);
+      card.fill = function(p){ fill(card, p); };
 
       var btns = el("div", "btn-row");
       function addBtn(lbl, cls, fn) {
@@ -5990,40 +6161,40 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
         b.addEventListener("click", fn);
         btns.appendChild(b);
       }
-      addBtn("Pause", "warn", function(){ sendCommand(p.id, "pause"); });
-      addBtn("Resume", "", function(){ sendCommand(p.id, "resume"); });
+      addBtn("Pause", "warn", function(){ sendCommand(pid, "pause"); });
+      addBtn("Resume", "", function(){ sendCommand(pid, "resume"); });
       addBtn("Cancel", "danger", function(){
-        if (!window.confirm("Cancel active print on " + (p.name || p.id) + "?")) return;
-        sendCommand(p.id, "cancel");
+        if (!window.confirm("Cancel active print on " + label() + "?")) return;
+        sendCommand(pid, "cancel");
       });
       addBtn("E-Stop", "danger", function(){
-        if (!window.confirm("EMERGENCY STOP " + (p.name || p.id) + "? This halts heaters and motors immediately.")) return;
-        sendCommand(p.id, "estop");
+        if (!window.confirm("EMERGENCY STOP " + label() + "? This halts heaters and motors immediately.")) return;
+        sendCommand(pid, "estop");
       });
-      addBtn("Home", "", function(){ sendCommand(p.id, "home"); });
-      addBtn("Preheat PLA", "", function(){ sendCommand(p.id, "preheat", { nozzle: 210, bed: 60 }); });
-      addBtn("Preheat PETG", "", function(){ sendCommand(p.id, "preheat", { nozzle: 240, bed: 80 }); });
-      addBtn("Cooldown", "", function(){ sendCommand(p.id, "preheat", { nozzle: 0, bed: 0 }); });
+      addBtn("Home", "", function(){ sendCommand(pid, "home"); });
+      addBtn("Preheat PLA", "", function(){ sendCommand(pid, "preheat", { nozzle: 210, bed: 60 }); });
+      addBtn("Preheat PETG", "", function(){ sendCommand(pid, "preheat", { nozzle: 240, bed: 80 }); });
+      addBtn("Cooldown", "", function(){ sendCommand(pid, "preheat", { nozzle: 0, bed: 0 }); });
       addBtn("Poll", "", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/poll", { method: "POST" })
-          .then(function(r){ toast(p.id + " polled: " + (r.ok ? "online" : r.error)); refreshAll(); })
+        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/poll", { method: "POST" })
+          .then(function(r){ toast(pid + " polled: " + (r.ok ? "online" : r.error)); refreshAll(); })
           .catch(function(e){ toast("Poll error: " + e.message); });
       });
       addBtn("AI Check", "primary", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/ai-check", { method: "POST" })
-          .then(function(r){ toast(p.id + " AI score=" + r.score + " (" + r.label + " via " + r.worker_url + ")"); refreshAll(); })
+        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/ai-check", { method: "POST" })
+          .then(function(r){ toast(pid + " AI score=" + r.score + " (" + r.label + " via " + r.worker_url + ")"); refreshAll(); })
           .catch(function(e){ toast("AI check error: " + e.message); });
       });
-      addBtn("Edit", "", function(){ openEditPrinter(p); });
+      addBtn("Edit", "", function(){ openEditPrinter(card.p); });
       addBtn("Delete", "danger", function(){
-        if (!window.confirm("Delete printer '" + (p.name || p.id) + "' from PrintFarm Hub?")) return;
-        apiFetch("/api/printers/" + encodeURIComponent(p.id), { method: "DELETE" })
-          .then(function(){ toast("Deleted " + p.id); refreshAll(); })
+        if (!window.confirm("Delete printer '" + label() + "' from PrintFarm Hub?")) return;
+        apiFetch("/api/printers/" + encodeURIComponent(pid), { method: "DELETE" })
+          .then(function(){ toast("Deleted " + pid); refreshAll(); })
           .catch(function(e){ toast("Delete error: " + e.message); });
       });
       card.appendChild(btns);
 
-      var slicerUrl = origin + "/slicer/" + p.id;
+      var slicerUrl = origin + "/slicer/" + pid;
       var sRow = el("div", "codebox");
       sRow.style.display = "flex";
       sRow.style.alignItems = "center";
@@ -6034,41 +6205,38 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       copyBtn.addEventListener("click", function(){ copyText(slicerUrl); });
       sRow.appendChild(copyBtn);
       card.appendChild(sRow);
-
-      grid.appendChild(card);
     });
   }
 
   function renderCameras(st) {
-    var grid = document.getElementById("camera-grid");
-    clearNode(grid);
-    (st.printers || []).forEach(function(p){
-      var ai = p.ai || {};
-      var card = el("div", "card");
-      var head = el("div", "card-head");
-      head.appendChild(el("div", "card-title", (p.name || p.id) + " (" + (p.brand || "") + ")"));
-      head.appendChild(el("span", ai.is_failure ? "pill err" : "pill ok", (ai.label || "ok") + " · " + Number(ai.score || 0).toFixed(2)));
-      card.appendChild(head);
-      var img = el("img", "cam-snap");
-      img.alt = p.id;
-      if (state.activeTab === "cameras") {
-        img.src = "/api/printers/" + encodeURIComponent(p.id) + "/snapshot?t=" + state.snapTick;
-      }
-      card.appendChild(img);
+    syncCards(document.getElementById("camera-grid"), st.printers || [], function(card){
+      var pid = card.p.id;
+      card.head = el("div", "card-head");
+      card.img = makePicture("cam-snap");
+      card.img.alt = pid;
+      card.fill = function(p){
+        var ai = p.ai || {};
+        clearNode(card.head);
+        card.head.appendChild(el("div", "card-title", (p.name || p.id) + " (" + (p.brand || "") + ")"));
+        card.head.appendChild(el("span", ai.is_failure ? "pill err" : "pill ok", (ai.label || "ok") + " · " + Number(ai.score || 0).toFixed(2)));
+      };
+      card.appendChild(card.head);
+      card.appendChild(card.img);
       var row = el("div", "btn-row");
       var b = el("button", "small primary", "Inspect with AI Phone");
       b.addEventListener("click", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/ai-check", { method: "POST" })
-          .then(function(r){ toast(p.id + ": score=" + r.score + " (" + r.worker_url + ")"); refreshAll(); })
+        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/ai-check", { method: "POST" })
+          .then(function(r){ toast(pid + ": score=" + r.score + " (" + r.worker_url + ")"); refreshAll(); })
           .catch(function(e){ toast("Error: " + e.message); });
       });
       row.appendChild(b);
       card.appendChild(row);
-      grid.appendChild(card);
     });
   }
 
   function renderSlicerAndQueue(st) {
+    var shown = (st.printers || []).map(function(p){ return [p.id, p.name, p.driver, p.brand, p.model]; });
+    if (!hasChanged("slicer", [shown, st.queue])) return;
     var sel = document.getElementById("up-printer");
     var prevVal = sel.value;
     clearNode(sel);
@@ -6137,6 +6305,7 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
   }
 
   function renderAIWorkers(st) {
+    if (!hasChanged("ai", [st.ai_workers, st.alerts])) return;
     var tb = document.getElementById("workers-tbody");
     clearNode(tb);
     var workers = st.ai_workers || [];
@@ -6319,18 +6488,24 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       .catch(function(e){ toast("Briefing error: " + e.message); });
   });
 
+  function renderTab(st) {
+    if (state.activeTab === "fleet") {
+      renderFleet(st);
+    } else if (state.activeTab === "cameras") {
+      renderCameras(st);
+    } else if (state.activeTab === "slicer") {
+      renderSlicerAndQueue(st);
+    } else if (state.activeTab === "ai") {
+      renderAIWorkers(st);
+    }
+  }
+
   function refreshAll() {
     state.snapTick += 1;
     apiFetch("/api/status").then(function(st){
       state.status = st;
       renderHeader(st);
-      if (state.activeTab === "fleet") {
-        renderFleet(st);
-      } else if (state.activeTab === "cameras") {
-        renderCameras(st);
-      }
-      renderSlicerAndQueue(st);
-      renderAIWorkers(st);
+      renderTab(st);
     }).catch(function(e){ toast("Status error: " + e.message); });
   }
 
@@ -6340,7 +6515,9 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
   }).catch(function(){});
 
   refreshAll();
-  setInterval(refreshAll, 5000);
+  // Nobody looks at a hidden page: rest until it is shown again.
+  setInterval(function(){ if (!document.hidden) { refreshAll(); } }, 5000);
+  document.addEventListener("visibilitychange", function(){ if (!document.hidden) { refreshAll(); } });
 })();
 </script>
 </body>
@@ -6384,6 +6561,25 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                     self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_page(self, ctype: str, raw: bytes, *, extra_headers: dict[str, str] | None = None) -> None:
+            """What browsers ask for again and again: compressed, or only "not modified"."""
+            headers = {
+                "ETag": f'W/"{hashlib.sha256(raw).hexdigest()[:24]}"',
+                "Cache-Control": "no-cache",
+                "Vary": "Accept-Encoding",
+                **(extra_headers or {}),
+            }
+            if headers["ETag"] in str(self.headers.get("If-None-Match") or ""):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                return
+            if re.search(r"\bgzip\b(?!\s*;\s*q=0(?:\.0*)?\s*(?:,|$))", str(self.headers.get("Accept-Encoding") or "")):
+                raw = gzip.compress(raw, 1)
+                headers["Content-Encoding"] = "gzip"
+            self._send(HTTPStatus.OK, ctype, raw, extra_headers=headers)
 
         def _send_json(self, code: int, obj: Any) -> None:
             self._send(code, "application/json", json.dumps(obj).encode("utf-8"))
@@ -6485,8 +6681,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
         def do_GET(self) -> None:  # noqa: N802
             path, qs = self._parse_path_and_query()
             if path == "/":
-                self._send(
-                    HTTPStatus.OK,
+                self._send_page(
                     "text/html; charset=utf-8",
                     _WEB_UI_HTML.encode("utf-8"),
                     extra_headers={"Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"},
@@ -6498,7 +6693,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.OK, {"ok": True, "service": "printfarm-hub", "printers": n})
                 return
             if path == "/api/status":
-                self._send_json(HTTPStatus.OK, hub.status())
+                self._send_page("application/json", json.dumps(hub.status()).encode("utf-8"))
                 return
             if path == "/api/presets":
                 brand_f = qs.get("brand", "").strip().lower()
@@ -6508,7 +6703,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                     items = [p for p in items if p["brand"].lower() == brand_f]
                 if driver_f:
                     items = [p for p in items if p["driver"].lower() == driver_f]
-                self._send_json(HTTPStatus.OK, {"count": len(items), "presets": items})
+                self._send_page("application/json", json.dumps({"count": len(items), "presets": items}).encode("utf-8"))
                 return
             if path == "/api/printers":
                 self._send_json(HTTPStatus.OK, {"printers": hub.list_printers()})
@@ -6874,6 +7069,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     hub = PrintFarmHub(
@@ -6913,7 +7110,7 @@ def main() -> None:
         flush=True,
     )
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

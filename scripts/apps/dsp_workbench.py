@@ -12,10 +12,14 @@ Pure-Python stdlib (or SciPy-accelerated) Digital Signal Processing lab:
 from __future__ import annotations
 
 import cmath
+import functools
 import html
 import json
 import math
+import operator
 import os
+import signal
+import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -103,6 +107,14 @@ def _design_iir_biquad(mode: str, fs: float, cutoff_hz: float, cutoff_high_hz: f
     return [round(v, 8) for v in b], [round(v, 8) for v in a]
 
 
+def _polynomial(coeffs: list[float], x: complex) -> complex:
+    """`c0 + c1*x + c2*x^2 + ...` (Horner's rule)."""
+    acc = 0j
+    for c in reversed(coeffs):
+        acc = acc * x + c
+    return acc
+
+
 def compute_freq_response(b: list[float], a: list[float], fs: float, num_points: int = 128) -> dict[str, list[float]]:
     freqs: list[float] = []
     mag_db: list[float] = []
@@ -111,8 +123,9 @@ def compute_freq_response(b: list[float], a: list[float], fs: float, num_points:
     for i in range(n_pts):
         f = (fs * 0.5) * i / (n_pts - 1)
         w = 2.0 * math.pi * f / fs
-        num = sum(bk * cmath.exp(-1j * w * k) for k, bk in enumerate(b))
-        den = sum(ak * cmath.exp(-1j * w * k) for k, ak in enumerate(a))
+        z1 = cmath.exp(-1j * w)
+        num = _polynomial(b, z1)
+        den = _polynomial(a, z1)
         h = num / den if abs(den) > 1e-15 else 0j
         mag = max(1e-9, abs(h))
         freqs.append(round(f, 3))
@@ -140,21 +153,20 @@ def _as_int(val: Any, name: str) -> int:
 
 def apply_filter(b: list[float], a: list[float], signal: list[float]) -> list[float]:
     """Direct Form I causal difference equation filter."""
-    y: list[float] = []
     a0 = a[0] if a and abs(a[0]) > 1e-12 else 1.0
+    # Zeros stand for the samples before the signal; reversed coefficients line up with a slice of it.
+    taps, feedback = b[::-1], a[:0:-1]
+    padded = [0.0] * (len(taps) - 1) + signal
+    y: list[float] = [0.0] * len(feedback)
     for n in range(len(signal)):
-        acc = 0.0
-        for k, bk in enumerate(b):
-            if n - k >= 0:
-                acc += bk * signal[n - k]
-        for k in range(1, len(a)):
-            if n - k >= 0:
-                acc -= a[k] * y[n - k]
+        acc = sum(map(operator.mul, taps, padded[n : n + len(taps)]))
+        if feedback:
+            acc -= sum(map(operator.mul, feedback, y[n:]))
         out = acc / a0
         if not math.isfinite(out):
             raise ValueError("Filter output became non-finite (unstable or overflow)")
         y.append(round(out, 6))
-    return y
+    return y[len(feedback) :]
 
 
 def design_filter(payload: dict[str, Any]) -> dict[str, Any]:
@@ -214,6 +226,7 @@ def design_filter(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@functools.lru_cache(maxsize=1)
 def render_workbench_html() -> str:
     demo = design_filter({"filter_type": "fir", "mode": "lowpass", "sample_rate_hz": 1000, "cutoff_hz": 150, "num_taps": 51})
     freqs = demo["response"]["freqs_hz"]
@@ -321,11 +334,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8188"))
     srv = _HardenedHTTPServer(("0.0.0.0", port), Handler)
     print(f"dsp_workbench listening on 0.0.0.0:{port}", flush=True)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

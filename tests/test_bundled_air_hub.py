@@ -1,0 +1,181 @@
+"""The air-quality hub writes to flash rarely, and publishes to MQTT without starting programs."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import socket
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+APPS_DIR = Path(__file__).resolve().parent.parent / "scripts" / "apps"
+
+
+def _load(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(f"{name}_bundled_test", APPS_DIR / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakeBroker:
+    """Accepts MQTT 3.1.1 logins on 127.0.0.1 and keeps what is published."""
+
+    def __init__(self) -> None:
+        self.messages: list[tuple[int, str, bytes]] = []
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _packet(stream: Any) -> tuple[int, bytes]:
+        kind, size, shift = stream.read(1), 0, 0
+        while kind:
+            digit = stream.read(1)[0]
+            size |= (digit & 127) << shift
+            shift += 7
+            if not digit & 128:
+                return kind[0], stream.read(size)
+        return 0, b""
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn, conn.makefile("rb") as stream:
+                conn.settimeout(5)
+                self._packet(stream)
+                conn.sendall(b"\x20\x02\x00\x00")
+                kind, body = self._packet(stream)
+                if kind & 0xF0 == 0x30:
+                    size = int.from_bytes(body[:2], "big")
+                    self.messages.append((kind, body[2:2 + size].decode(), body[2 + size:]))
+                self._packet(stream)
+
+    def close(self) -> None:
+        if self.sock.fileno() < 0:
+            return
+        self.sock.shutdown(socket.SHUT_RDWR)
+        self.thread.join(5)
+        self.sock.close()
+
+
+class TestAirHub(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = _load("air_quality_hub")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = Path(self.tmp.name) / "air.db"
+        self.now = 1_700_000_000.0
+
+    def _hub(self, **kwargs: Any) -> Any:
+        hub = self.mod.AirQualityHub(self.db, clock=lambda: self.now, **kwargs)
+        self.addCleanup(hub.close)
+        return hub
+
+    def _saved(self) -> list[float]:
+        conn = sqlite3.connect(self.db)
+        try:
+            return [row[0] for row in conn.execute("SELECT pm25 FROM readings ORDER BY id")]
+        finally:
+            conn.close()
+
+    def test_readings_are_saved_together_and_none_is_lost_on_a_normal_stop(self) -> None:
+        hub = self._hub()
+        with mock.patch.object(self.mod.time, "monotonic", return_value=10_000.0) as clock:
+            for pm in range(1, 6):
+                snap = hub.ingest({"pm2_5": pm, "ts": self.now})
+            self.assertEqual(snap["count"], 5)
+            self.assertEqual(self._saved(), [1.0])  # the first at once, the others wait
+            clock.return_value += self.mod.DB_FLUSH_SEC
+            hub.tick()
+            self.assertEqual(self._saved(), [1.0, 2.0, 3.0, 4.0, 5.0])
+            hub.ingest({"pm2_5": 6, "ts": self.now})
+        hub.close()
+        self.assertEqual(self._saved()[-1], 6.0)
+
+        again = self._hub()
+        self.assertEqual((again.status()["count"], again.status()["latest"]["pm25"]), (6, 6.0))
+
+    def test_old_readings_go_and_a_future_date_does_not_empty_the_history(self) -> None:
+        hub = self._hub()
+        old = self.now - self.mod.RETENTION_SEC - 60
+        hub.ingest({"pm2_5": 1, "ts": old})
+        hub.ingest({"pm2_5": 2, "ts": self.now})
+        with hub._lock:
+            hub._flush_readings_locked()
+        self.assertEqual(self._saved(), [2.0])
+        hub.ingest({"pm2_5": 3, "ts": self.now + 10 * self.mod.RETENTION_SEC})
+        hub.close()
+        self.assertEqual(self._saved(), [2.0, 3.0])
+
+    def test_a_database_error_does_not_stop_the_fan_control(self) -> None:
+        hub = self._hub()
+        hub._conn.close()
+        with mock.patch("builtins.print"):
+            snap = hub.ingest({"pm2_5": 900, "ts": self.now})
+        self.assertEqual(snap["target_pct"], 100)
+
+    def test_ram_only_mode_keeps_no_database(self) -> None:
+        hub = self._hub(logging_enabled=False)
+        for pm in range(200):
+            snap = hub.ingest({"pm2_5": pm, "ts": self.now})
+        self.assertEqual(snap["count"], self.mod.ANALYTICS_ROWS)
+        self.assertFalse(self.db.exists())
+        self.assertEqual(hub._unsaved_rows, [])
+        hub.set_logging_enabled(True)
+        hub.ingest({"pm2_5": 7, "ts": self.now})
+        hub.set_logging_enabled(False)
+        self.assertEqual(self._saved(), [7.0])
+
+    def test_home_assistant_state_is_retained_and_not_repeated(self) -> None:
+        broker = FakeBroker()
+        self.addCleanup(broker.close)
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=AssertionError("started a program")):
+            hub = self._hub(mqtt_host="127.0.0.1", mqtt_port=broker.port, ha_mqtt_discovery=True)
+            hub.ingest({"pm2_5": 4, "ts": self.now})
+            hub.tick()
+            hub.tick()
+            hub.ingest({"pm2_5": 5, "ts": self.now})
+        broker.close()
+        states = [(kind, json.loads(body)["fused_metrics"]["pm2_5"])
+                  for kind, topic, body in broker.messages if topic == "phonecluster/aq/state"]
+        self.assertEqual(states, [(0x31, 4.0), (0x31, 5.0)])
+
+    def test_an_absent_broker_is_not_tried_for_every_reading(self) -> None:
+        hub = self._hub(mqtt_host="127.0.0.1", mqtt_port=9)
+        hub.ha_mqtt_discovery = True
+        with mock.patch.object(hub, "_mqtt_publish", return_value=False) as publish:
+            for pm in range(5):
+                hub.ingest({"pm2_5": pm, "ts": self.now})
+            states = [c for c in publish.call_args_list if c.args[0] == "phonecluster/aq/state"]
+            self.assertEqual(len(states), 1)
+            hub._next_ha_state_at = 0.0
+            hub.tick()
+            states = [c for c in publish.call_args_list if c.args[0] == "phonecluster/aq/state"]
+            self.assertEqual(len(states), 2)
+
+    def test_the_tcp_server_stops_at_once_although_it_sleeps(self) -> None:
+        srv = self.mod.AirQualityTcpServer(self._hub(), "127.0.0.1", 0, api_token="t")
+        srv.start()
+        with socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5) as conn:
+            conn.sendall(b"PING\n")
+            self.assertEqual(json.loads(conn.recv(100)), {"pong": True})
+        thread = srv._thread
+        srv.stop()
+        self.assertFalse(thread.is_alive())
+
+
+if __name__ == "__main__":
+    unittest.main()

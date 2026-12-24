@@ -31,11 +31,14 @@ import http.client
 import ipaddress
 import json
 import math
+import operator
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -328,7 +331,7 @@ def _edge_variation(data: bytes) -> float:
     sample = data[::step]
     if len(sample) < 2:
         return 0.0
-    diffs = sum(abs(sample[i] - sample[i - 1]) for i in range(1, len(sample)))
+    diffs = sum(map(abs, map(operator.sub, sample[1:], sample)))
     return diffs / ((len(sample) - 1) * 255.0)
 
 
@@ -338,9 +341,7 @@ def _frame_diff_ratio(cur: bytes, prev: bytes | None) -> float:
     n = min(len(cur), len(prev), 8192)
     if n <= 0:
         return 0.0
-    s_cur = cur[:n]
-    s_prev = prev[:n]
-    diff = sum(abs(s_cur[i] - s_prev[i]) for i in range(n))
+    diff = sum(map(abs, map(operator.sub, cur[:n], prev[:n])))
     return diff / (n * 255.0)
 
 
@@ -976,7 +977,7 @@ class PrintFarmFleetAI:
     def evaluate_frame(self, raw_bytes: bytes, *, source: str = "upload") -> dict[str, Any]:
         with self._lock:
             prev = self._prev_bytes
-            self._prev_bytes = raw_bytes[:65536]
+            self._prev_bytes = raw_bytes[:8192]  # what _frame_diff_ratio looks at
         res = analyze_frame_bytes(
             raw_bytes,
             prev,
@@ -1259,6 +1260,8 @@ def make_handler(watcher: PrintFarmFleetAI, api_token: str | None = None) -> typ
 
 
 def main() -> None:
+    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8180"))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     watcher = PrintFarmFleetAI(
@@ -1294,7 +1297,7 @@ def main() -> None:
         flush=True,
     )
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
     except KeyboardInterrupt:
         pass
     finally:

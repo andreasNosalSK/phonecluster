@@ -72,7 +72,9 @@
       "command": [
         "mongod",
         "--wiredTigerCacheSizeGB",
-        "0.25"
+        "0.25",
+        "--setParameter",
+        "diagnosticDataCollectionEnabled=false"
       ],
       "run_as_worker_user": true
     }
