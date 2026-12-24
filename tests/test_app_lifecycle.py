@@ -37,6 +37,7 @@ class Engine:
         self.box: dict[str, dict] = {}
         self.calls: list[list[str]] = []
         self.inspect_fails = False
+        self.newer: set[str] = set()  # tags that name another image since the containers started
 
     def argv(self, args: list[str]) -> list[str]:
         return ["docker", *args]
@@ -52,7 +53,8 @@ class Engine:
             name = args[args.index("--name") + 1]
             labels = dict(a.split("=", 1) for flag, a in zip(args, args[1:]) if flag == "--label")
             self.box[name] = {"status": "running", "restarts": 0, "id": f"{len(self.calls):064x}", "created": T0,
-                              "started": T0 + timedelta(seconds=2), "label": labels.get(RUN_LABEL, "")}
+                              "started": T0 + timedelta(seconds=2), "label": labels.get(RUN_LABEL, ""),
+                              "image": f"sha256:{args[-1].partition(':')[0]}", "health": ""}
             out.stdout = self.box[name]["id"]
         elif args[0] == "rm":
             self.box.pop(args[-1], None)
@@ -65,7 +67,10 @@ class Engine:
                     out.returncode = 1
                     continue
                 stamp = [json.dumps(c[k].isoformat().replace("+00:00", "Z")) for k in ("created", "started")]
-                out.stdout += "|".join(["/" + name, c["status"], str(c["restarts"]), c["id"], *stamp, c["label"]]) + "\n"
+                out.stdout += "|".join(["/" + name, c["status"], str(c["restarts"]), c["id"], *stamp, c["label"],
+                                        c["image"], c["health"]]) + "\n"
+        elif args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}" and self.box:
+            out.stdout = "".join(f"sha256:{t.partition(':')[0]}{'-new' * (t in self.newer)}\n" for t in args[4:])
         return out
 
 
@@ -101,12 +106,12 @@ class WorkerRestartTests(unittest.TestCase):
         self.addCleanup(self.sup.stop)
         return [c[c.index("--name") + 1] for c in self.eng.calls if c[0] == "run"]
 
-    def test_running_apps_are_kept_with_one_question_to_the_engine(self) -> None:
+    def test_running_apps_are_kept_with_two_questions_to_the_engine(self) -> None:
         for name in ("web", "db", "mail"):
             self.deploy(name)
         ids = {n: c["id"] for n, c in self.eng.box.items()}
         self.assertEqual(self.restart(), [])
-        self.assertEqual(self.eng.verbs(), ["inspect"])
+        self.assertEqual(self.eng.verbs(), ["inspect", "image"])
         self.assertEqual({n: c["id"] for n, c in self.eng.box.items()}, ids)
         web = self.sup._services["web"]
         self.assertEqual((web.status, web.pid_or_id, web.started_at),
@@ -117,6 +122,11 @@ class WorkerRestartTests(unittest.TestCase):
             "started again after a power cut": {"started": T0 + timedelta(hours=3)},
             "crashed": {"restarts": 1},
             "stopped": {"status": "exited"},
+            "created but never started": {"status": "created", "started": datetime(1, 1, 1, tzinfo=timezone.utc)},
+            "paused": {"status": "paused"},
+            "unhealthy": {"health": "unhealthy"},
+            "still in its start-up check": {"health": "starting"},
+            "engine tells no image": {"image": ""},
             "from an older worker": {"label": ""},
             "other settings": {"label": "0" * 64},
             "clock went back": {"started": T0 - timedelta(hours=1)},
@@ -136,8 +146,26 @@ class WorkerRestartTests(unittest.TestCase):
         self.eng.inspect_fails = True
         self.assertEqual(self.restart(), ["pc-app-mail", "pc-app-web"])
 
+    def test_a_healthy_app_is_kept(self) -> None:
+        self.deploy("web")
+        self.eng.box["pc-app-web"]["health"] = "healthy"
+        self.assertEqual(self.restart(), [])
+
+    def test_a_newer_image_under_the_same_tag_is_used(self) -> None:
+        self.deploy("web")
+        self.deploy("mail")
+        self.eng.newer.add("web:1")
+        self.assertEqual(self.restart(), ["pc-app-web"])
+
+    def test_a_redeploy_always_starts_a_new_container(self) -> None:
+        self.deploy("web")
+        first = self.eng.box["pc-app-web"]["id"]
+        self.deploy("web")
+        self.assertNotEqual(self.eng.box["pc-app-web"]["id"], first)
+        self.assertEqual(self.restart(), [])
+
     def test_changed_settings_on_disk_replace_the_container(self) -> None:
-        for key, value in (("env", {"PW": "other"}), ("ram_mb_reserved", 128),
+        for key, value in (("env", {"PW": "other"}), ("ram_mb_reserved", 128), ("max_cpus", 0.5),
                            ("ports", [{"internal": 80, "expose": 8081, "proto": "tcp"}])):
             with self.subTest(key):
                 self.deploy("web")
@@ -147,6 +175,12 @@ class WorkerRestartTests(unittest.TestCase):
                 self.sup.services_file.write_text(json.dumps(data))
                 self.assertEqual(self.restart(), ["pc-app-web"])
                 self.assertEqual(self.restart(), [])
+
+    def test_another_image_in_the_saved_settings_replaces_the_container(self) -> None:
+        self.deploy("web")
+        self.sup.stop()
+        self.sup.services_file.write_text(self.sup.services_file.read_text().replace('"web:1"', '"web:2"'))
+        self.assertEqual(self.restart(), ["pc-app-web"])
 
     def test_stricter_container_options_in_an_update_reach_running_apps(self) -> None:
         self.deploy("web")

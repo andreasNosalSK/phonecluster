@@ -2750,13 +2750,15 @@ class ServiceSupervisor:
     def _keep_running_containers(self, names: list[str]) -> list[str]:
         """Take over containers that ran on while the worker restarted; returns the apps that still need a start.
 
-        Only a container in its first run, started with exactly the settings the app has now, is kept.
+        Only a healthy container in its first run, started with exactly the settings the app has now and from
+        the image its tag names now, is kept. When anything about it cannot be confirmed, it starts anew.
         One that the engine started again (after a power cut, or because the app crashed) is replaced as
         before, so databases still come up first. Apps with allow_from need a new guard and private port,
         and apps with secret:// values need those from the Master: both start anew too. So does an app whose
         files were restored from a backup, because it still has the old ones open.
         """
         wanted: dict[str, str] = {}
+        images: dict[str, str] = {}
         with self._lock:
             for name in names:
                 svc = self._services.get(name)
@@ -2769,13 +2771,14 @@ class ServiceSupervisor:
                     mounts = self._mount_args(svc.persistent_dir, cfg, create=False)
                 except (KeyError, TypeError, OSError, ValueError):
                     continue
+                images[name] = str(cfg["image"])
                 wanted[name] = self._run_fingerprint(svc, self._container_options(svc, cfg, svc.ports, {}), mounts,
                                                      {**cfg["env"], **svc.env}, self._container_tail(cfg))
         eng = self._container_engine() if wanted else None
         if eng is None:
             return names
         fmt = ('{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}|{{json .Created}}|{{json .State.StartedAt}}|'
-               '{{index .Config.Labels "' + RUN_LABEL + '"}}')
+               '{{index .Config.Labels "' + RUN_LABEL + '"}}|{{.Image}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}')
         try:
             res = self._cmd_runner(
                 eng.argv(["inspect", "--type", "container", "--format", fmt, *(f"pc-app-{n}" for n in wanted)]),
@@ -2783,21 +2786,38 @@ class ServiceSupervisor:
             )
         except (OSError, subprocess.SubprocessError):
             return names
-        kept: set[str] = set()
+        fits: dict[str, tuple[str, float, str]] = {}
         for line in (res.stdout or "").splitlines():
             parts = line.strip().lstrip("/").split("|")
             name = parts[0][len("pc-app-"):]
-            if len(parts) != 7 or parts[0] != f"pc-app-{name}" or name not in wanted:
+            if len(parts) != 9 or parts[0] != f"pc-app-{name}" or name not in wanted:
                 continue
-            _cname, status, restarts, cid, created, started, label = parts
+            _cname, status, restarts, cid, created, started, label, image_id, health = parts
             created_at, started_at = _engine_time(created), _engine_time(started)
             if (status != "running" or restarts != "0" or label != wanted[name] or created_at is None
-                    or started_at is None or not 0 <= started_at - created_at <= FIRST_RUN_SEC):
+                    or started_at is None or not 0 <= started_at - created_at <= FIRST_RUN_SEC
+                    or health not in {"", "healthy"}):  # "" = the image has no health check
+                continue
+            fits[name] = (cid[:12], started_at, image_id)
+        tags = sorted({images[n] for n in fits})
+        ids: list[str] = []
+        if tags:
+            try:
+                res = self._cmd_runner(eng.argv(["image", "inspect", "--format", "{{.Id}}", *tags]),
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
+                ids = (res.stdout or "").split() if res.returncode == 0 else []
+            except (OSError, subprocess.SubprocessError):
+                pass
+        current = dict(zip(tags, ids)) if len(ids) == len(tags) else {}
+        kept: set[str] = set()
+        for name, (cid, started_at, image_id) in fits.items():
+            # A newer image under the same tag is used from the next start on, as before.
+            if not image_id or current.get(images[name], "").split(":")[-1] != image_id.split(":")[-1]:
                 continue
             with self._lock:
                 svc = self._services[name]
                 svc.status = "running"
-                svc.pid_or_id = cid[:12]
+                svc.pid_or_id = cid
                 svc.started_at = started_at
                 svc.last_error = ""
             kept.add(name)
