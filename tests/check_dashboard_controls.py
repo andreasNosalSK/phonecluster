@@ -970,6 +970,58 @@ class DashboardControls(unittest.TestCase):
             return [at.map(ts => _fmtLogTime({ ts })), ['', own[0], own[1], own[2], 'not a time', 'Invalid Date', '']];
         }"""))
 
+    def test_an_unchanged_sample_is_named_not_sent_again_and_never_after_logout(self):
+        asked = []
+        age = ["3"]
+        sample = self.page.evaluate("lastLive")
+
+        def live(route):
+            tag = route.request.headers.get("if-none-match")
+            asked.append((urlsplit(route.request.url).query, tag, "authorization" in route.request.headers))
+            if tag == '"one"':
+                route.fulfill(status=304, headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": age[0]})
+            else:
+                route.fulfill(headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": "3"}, json=sample)
+
+        poll = "refreshLive({fresh: false})"
+        updated = self.page.locator("#last-updated")
+        self.page.route("**/api/live*", live)
+        self.page.evaluate("liveText = ''")
+        self.page.evaluate(poll)
+        self.page.evaluate("() => { window.shown = lastLive; window.draws = 0; const draw = renderOverview;"
+                           " renderOverview = live => { window.draws++; draw(live); }; }")
+        self.page.evaluate("setConnectionLost(true)")
+        age[0] = "200"
+        self.page.evaluate(poll)
+        expect(updated).to_contain_text("Updated 3 min ago")  # the age comes with the short answer
+        expect(self.page.locator("#conn-banner")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("[window.draws, lastLive === window.shown]"), [0, True])
+        self.page.evaluate("refreshLive()")
+        self.assertEqual(asked, [("", None, True), ("", '"one"', True), ("fresh=1", None, True)])
+        self.page.evaluate("lastLive = null")
+        self.page.evaluate(poll)
+        self.assertEqual(asked.pop()[1], None)
+        self.page.evaluate("sessionStorage.setItem('pc_token', 'another')")
+        self.page.evaluate(poll)
+        self.assertEqual(asked.pop()[1], None)
+        self.page.evaluate(poll)
+        self.assertEqual(asked.pop()[1], '"one"')
+        self.page.evaluate("clearToken(true)")
+        del asked[:]
+        self.page.evaluate(poll)
+        self.page.evaluate(poll)  # read-only from here on, with an answer of its own
+        self.assertEqual(asked, [("", None, False), ("", '"one"', False)])
+
+        self.page.unroute("**/api/live*")
+        self.page.route("**/api/live*", lambda route: route.fulfill(status=401, json={"error": "locked"}))
+        self.page.evaluate(poll)
+        self.assertEqual(self.page.evaluate("[liveTag, liveText]"), ["", ""])
+
+    def test_a_304_nobody_asked_for_is_an_error_not_a_sample(self):
+        self.page.route("**/api/live*", lambda route: route.fulfill(status=304))
+        self.page.evaluate("refreshLive({fresh: false})")
+        expect(self.page.locator("#last-updated")).to_contain_text("Dashboard error (HTTP 304)")
+
     def catalog_fixture(self, count):
         self.page.route("**/api/apps/catalog", lambda route: route.fulfill(headers={"ETag": f'"{count}"'}, json={"profiles": [
             {"name": f"app-{i:03d}", "category": "media", "description": "<b>x</b>",

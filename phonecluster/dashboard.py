@@ -4035,6 +4035,7 @@ function appRequestGuard(allowAnonymous = false) {
 
 function scrubSensitiveDom(scrubFleet) {
   appSession++;
+  liveTag = '';
   clearTimeout(toastTimer);
   hideToast();
   const toastMsg = document.getElementById('toast-msg');
@@ -5089,6 +5090,8 @@ function renderOverview(live) {
 let liveInFlight = false;
 let liveFreshQueued = false;
 let liveText = '';  // the last answer: the phones are sampled less often than the page asks
+let liveTag = '';  // the Master's name for that answer; sent along, so that it need not send the same one again
+let liveTagToken = '';  // the login it was given to
 
 async function refreshLive(opts) {
   const wantFresh = !(opts && opts.fresh === false);
@@ -5104,8 +5107,13 @@ async function refreshLive(opts) {
   }
   liveInFlight = true;
   const current = appRequestGuard(true);  // live telemetry also supports read-only sessions
+  const token = getToken();
+  const tag = !wantFresh && lastLive && liveTagToken === token ? liveTag : '';
+  let r;
+  const keepTag = () => { liveTag = r.headers.get('ETag') || ''; liveTagToken = token; };  // once its sample is shown
   try {
-    const r = await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live', { timeoutMs: 15000 });
+    r = await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live',
+      { timeoutMs: 15000, headers: tag ? { 'If-None-Match': tag } : {} });
     if (!current()) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
@@ -5124,21 +5132,22 @@ async function refreshLive(opts) {
       if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
       document.body.classList.add('locked');
       overviewStale = false;  // keep the message until new data arrives
-      liveText = '';
+      liveText = liveTag = '';
       return;
     }
     if (r.status === 503 && !lastLive) {
       document.getElementById('last-updated').textContent = 'Connecting to cluster (waiting for first health sample)...';
       return;
     }
-    if (!r.ok) {
+    const unchanged = r.status === 304 && Boolean(tag) && Boolean(lastLive);
+    if (!r.ok && !unchanged) {
       document.getElementById('last-updated').textContent = 'Dashboard error (HTTP ' + r.status + ')';
       if (r.status >= 500) noteLiveResult(false, 'Telemetry unavailable (HTTP ' + r.status + ')');
       return;
     }
-    const text = await r.text().catch(() => '');
+    const text = unchanged ? liveText : await r.text().catch(() => '');
     if (!current()) return;
-    const sameSample = !wantFresh && Boolean(lastLive) && text === liveText;
+    const sameSample = unchanged || (!wantFresh && Boolean(lastLive) && text === liveText);
     const live = sameSample ? lastLive : parseJsonSafe(text);
     if (!live || typeof live !== 'object' || !live.summary) {
       document.getElementById('last-updated').textContent = 'Invalid telemetry payload from Master.';
@@ -5178,7 +5187,7 @@ async function refreshLive(opts) {
       luEl.title = Number.isFinite(sampledAt) && sampledAt > 0 ? 'Sampled ' + new Date(sampledAt * 1000).toLocaleString() : '';
       document.getElementById('lcd-clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     });
-    if (sameSample) return;
+    if (sameSample) { keepTag(); return; }
 
     if (document.getElementById('panel-overview').classList.contains('active')) renderOverview(live);
     else overviewStale = true;
@@ -5293,6 +5302,7 @@ async function refreshLive(opts) {
       if (Array.from(ingNodeSel.options).some(o => o.value === prevI)) ingNodeSel.value = prevI;
     }
     liveText = text;
+    keepTag();
   } catch (e) {
     if (!current()) return;
     const isAbort = e && e.name === 'AbortError';
