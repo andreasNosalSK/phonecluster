@@ -54,7 +54,9 @@
     "SECRET_KEY": "{{secret:healthchecks-key}}",
     "REGISTRATION_OPEN": "False",
     "ALLOWED_HOSTS": "*",
-    "DEBUG": "False"
+    "DEBUG": "False",
+    "GUNICORN_WORKERS": "1",
+    "GUNICORN_CMD_ARGS": "--threads=4"
   },
   "adapters": {
     "tier3_docker": {
