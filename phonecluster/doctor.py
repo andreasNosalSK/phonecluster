@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import copy
 import math
 import os
 import shutil
@@ -15,6 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .apps import AppManager
 from .config import ClusterConfig, is_loopback_or_unspecified_host, load_config, normalize_host, resolve_config_path
 from .master import MasterController
 from .storage_guard import run_storage_audit
@@ -385,8 +387,32 @@ def _master_worker_boot_check(cfg: ClusterConfig) -> CheckResult | None:
     )
 
 
-def run_doctor(config_path: str | Path | None = None, check_remote: bool = True) -> dict[str, Any]:
-    """Run local environment, safety, and optional live cluster connectivity checks."""
+class _ReachablePhones:
+    """The Master as seen by the container audit, without phones that just missed the health poll."""
+
+    def __init__(self, controller: MasterController, snaps: list[Any]) -> None:
+        self._controller = controller
+        with controller.config_lock:
+            self.config = copy.copy(controller.config)
+        self.config.nodes = [s.node for s in snaps if not s.unreachable]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._controller, name)
+
+
+def _same_phones(controller: MasterController, cfg: ClusterConfig) -> bool:
+    with controller.config_lock:
+        return controller.config.nodes == cfg.nodes
+
+
+def run_doctor(
+    config_path: str | Path | None = None, check_remote: bool = True, controller: MasterController | None = None
+) -> dict[str, Any]:
+    """Run local environment, safety, and optional live cluster connectivity checks.
+
+    `controller` is a running Master. It knows which phones were off a few seconds ago, so those get a short
+    chance to answer instead of the full timeout. It is only used when it has the phones of `config_path`.
+    """
     checks: list[CheckResult] = []
     release_check: CheckResult | None = None
     os_env = detect_os_environment()
@@ -1134,12 +1160,16 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
 
     # 6. Live cluster connectivity & 24/7 battery safety audit
     if cfg is not None and check_remote:
-        ctrl = MasterController(cfg)
+        if controller is not None and _same_phones(controller, cfg):
+            ctrl, poll = controller, lambda: controller._poll_for_dispatch()[0]
+        else:
+            ctrl = MasterController(cfg)
+            poll = ctrl.poll_health
         # adb and git take a while and need nothing from the phones, so they run during the poll.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             adb_future = pool.submit(_adb_enrollment_check, cfg)
             release_future = pool.submit(_release_check)
-            snaps = ctrl.poll_health()
+            snaps = poll()
             adb_check, release_check = adb_future.result(), release_future.result()
         quarantined = set(cfg.gateway.quarantined_nodes)
         online = [s for s in snaps if s.online]
@@ -1385,10 +1415,9 @@ def run_doctor(config_path: str | Path | None = None, check_remote: bool = True)
         # Container security hardening audit (warns only on PhoneCluster-managed containers;
         # reports external host containers as informational only)
         try:
-            try:
-                c_audit = ctrl.apps.audit_containers(config_path=resolved_cfg)
-            except TypeError:
-                c_audit = ctrl.apps.audit_containers()
+            c_audit = AppManager(_ReachablePhones(ctrl, snaps), catalog=ctrl.apps.catalog).audit_containers(
+                config_path=resolved_cfg
+            )
             if c_audit.get("containers_checked", 0) > 0:
                 managed_checked = 0
                 bad_managed: list[str] = []
