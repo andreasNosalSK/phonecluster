@@ -909,6 +909,57 @@ class DashboardControls(unittest.TestCase):
         self.assertEqual(self.calls, [("/api/apps/profile/delete", {"name": "app-001"})])
         expect(self.page.locator("#app-detail")).to_be_hidden()
 
+    def test_a_tab_you_left_is_kept_out_of_reach_and_let_go_after_a_minute(self):
+        self.page.clock.install()
+        self.catalog_fixture(300)
+        self.page.locator("#tab-deploy").click()
+        self.page.clock.run_for(1000)  # the rest of the cards arrives in steps
+        cards = self.page.locator(".app-card")
+        expect(cards).to_have_count(300)
+        search = self.page.locator("#apps-catalog-search")
+        search.focus()
+        self.page.locator("#tab-overview").click()
+        panel = self.page.locator("#panel-deploy")
+        expect(panel).to_be_hidden()
+        expect(search).to_be_hidden()
+        expect(panel).to_have_attribute("aria-hidden", "true")
+        expect(self.page.locator("#panel-overview")).not_to_have_attribute("aria-hidden", "true")
+        self.assertEqual(self.page.evaluate("""() => {
+            const search = document.getElementById('apps-catalog-search');
+            search.focus();
+            return [document.activeElement === search, document.getElementById('panel-deploy').offsetHeight];
+        }"""), [False, 0])
+        expect(cards).to_have_count(300)
+        self.page.clock.run_for(61000)
+        self.assertEqual(panel.evaluate("panel => getComputedStyle(panel).display"), "none")
+        expect(cards).to_have_count(47)  # and one heading
+        self.page.locator("#tab-deploy").click()
+        self.page.clock.run_for(1000)
+        expect(cards).to_have_count(300)
+        self.assertEqual(self.page.evaluate("Array.from(document.querySelectorAll('.app-card'), c => c.dataset.app)"),
+                         [f"app-{i:03d}" for i in range(300) if i != 1] + ["app-001"])
+
+    def test_a_scrolled_catalog_is_where_you_left_it(self):
+        self.catalog_fixture(300)
+        self.page.locator("#tab-deploy").click()
+        cards = self.page.locator(".app-card")
+        expect(cards).to_have_count(300)
+        cards.nth(290).scroll_into_view_if_needed()
+        place = """async () => {  // cards that come into view settle to their real height first
+            const card = document.querySelectorAll('.app-card')[290];
+            let last;
+            do {
+                last = card.getBoundingClientRect().top;
+                for (let i = 0; i < 10; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+            } while (last !== card.getBoundingClientRect().top);
+            return last;
+        }"""
+        at = self.page.evaluate(place)
+        self.page.evaluate("selectTab('overview'); trimAppCatalog()")  # Playwright's own click scrolls the page
+        expect(cards).to_have_count(300)  # a shorter page would throw you back up
+        self.page.evaluate("selectTab('deploy')")
+        self.assertAlmostEqual(self.page.evaluate(place), at, delta=8)
+
     def test_locking_stops_a_catalog_that_is_still_arriving(self):
         self.catalog_fixture(300)
         self.page.evaluate("async () => { afterPaint = fn => { window.later = fn; }; selectTab('deploy'); await loadAppCatalog(); }")

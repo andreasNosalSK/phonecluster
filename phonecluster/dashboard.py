@@ -618,6 +618,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   .adv-label { color: var(--muted); font-size: 0.82rem; margin-right: 4px; }
   .panel { display: none; }
   .panel.active { display: block; animation: panel-in .2s var(--ease); }
+  /* A tab you have just left keeps its finished layout, so coming back to it (769 app cards, say) is quick. Its content
+     is as absent as with display: none: no space, no focus, no find-in-page, no painting. */
+  @supports (content-visibility: hidden) {
+    .panel.kept:not(.active) { display: block; content-visibility: hidden; }
+  }
   @keyframes panel-in { from { opacity: 0; transform: translateY(6px); } }
 
   /* ---- Banners and toast ---- */
@@ -4770,6 +4775,21 @@ window.addEventListener('scroll', () => {
 }, { passive: true });
 
 const _tabScroll = {};
+const TAB_KEPT_MS = 60000;
+const _tabKeptTimers = {};
+
+// People flip between tabs, so the layout of one you left stays for a minute. Not longer: it takes memory, and the
+// browser looks at every card on it whenever the page scrolls.
+function _keepPanel(panel, name) {
+  panel.classList.add('kept');
+  clearTimeout(_tabKeptTimers[name]);
+  _tabKeptTimers[name] = setTimeout(() => {
+    if (panel.classList.contains('active')) return;
+    panel.classList.remove('kept');
+    if (name === 'deploy') trimAppCatalog();
+  }, TAB_KEPT_MS);
+}
+
 function selectTab(name, opts) {
   const tabs = MAIN_TABS.concat(ADVANCED_TABS);
   if (!tabs.includes(name)) name = 'overview';
@@ -4783,7 +4803,11 @@ function selectTab(name, opts) {
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
       btn.tabIndex = active ? 0 : -1;
     }
-    if (panel) panel.classList.toggle('active', active);
+    if (panel) {
+      panel.classList.toggle('active', active);
+      if (active) panel.removeAttribute('aria-hidden'); else panel.setAttribute('aria-hidden', 'true');
+      if (t === from && !active) _keepPanel(panel, t);
+    }
   }
   // Keep both primary and advanced tablists keyboard-reachable even when the active tab lives in the other group.
   if (ADVANCED_TABS.includes(name)) {
@@ -4810,7 +4834,10 @@ function selectTab(name, opts) {
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
   if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); loadRadiosPanel(); }
-  if (name === 'deploy') loadAppCatalog();
+  if (name === 'deploy') {
+    if (appCatalogCache.length && !_catalogLast) renderAppCatalog();  // the cards trimAppCatalog() took off
+    loadAppCatalog();
+  }
   if (name === 'logs') loadLogsTab();
   if (name === 'ingress') loadIngressRoutes();
   if (name === 'settings') {
@@ -8732,11 +8759,19 @@ function _catalogNodes(items) {
 function _addCatalogRest(grid, items, from) {
   if (from >= items.length) return;
   afterPaint(() => {
-    if (items !== _catalogItems || _catalogLast.parentNode !== grid) return;  // another list or a message took its place
+    if (items !== _catalogItems || _catalogLast?.parentNode !== grid) return;  // another list or a message took its place
     grid.append(..._catalogNodes(items.slice(from, from + CATALOG_CHUNK)));
     _catalogLast = grid.lastChild;
     _addCatalogRest(grid, items, from + CATALOG_CHUNK);
   });
+}
+
+// The catalog tab was left a while ago: reopening it starts with the first cards again, not with all of them at once.
+function trimAppCatalog() {
+  const grid = document.getElementById('apps-catalog-grid');
+  if (!_catalogLast || _catalogLast.parentNode !== grid || (_tabScroll.deploy || 0) > window.innerHeight) return;
+  while (grid.children.length > CATALOG_FIRST) grid.lastChild.remove();
+  _catalogLast = null;
 }
 
 let activeAppDetail = '';
