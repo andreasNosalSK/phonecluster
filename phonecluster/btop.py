@@ -292,6 +292,11 @@ class Canvas:
             self._styles[y][start:stop] = [style] * (stop - start)
         return end
 
+    def dot(self, y: int, x: int, ch: str, style: str) -> None:
+        """One known single-width character of a graph or meter, without the checks `put` makes on text."""
+        if 0 <= y < self.h and 0 <= x < self.w:
+            self._chars[y][x], self._styles[y][x] = ch, style
+
     def fill(self, y: int, x: int, w: int, ch: str = " ", style: str = "default") -> None:
         self.put(y, x, ch * max(0, w), style)
 
@@ -544,6 +549,14 @@ class TopModel:
         self.net_zero: dict[str, tuple[float, float]] = {}  # totals when "zero" was pressed
         self.updated_at: float = 0.0
         self.error: str = ""
+        self._metrics: tuple[Any, list[dict[str, Any]]] = (None, [])  # a summary and its `node_metrics`
+
+    def metrics(self) -> list[dict[str, Any]]:
+        """`node_metrics` of every phone, worked out once per update: each key press draws from them again."""
+        if self._metrics[0] is not self.summary:
+            nodes = self.summary.get("nodes") or []
+            self._metrics = (self.summary, [node_metrics(n) for n in nodes if isinstance(n, dict)])
+        return self._metrics[1]
 
     def _series(self, key: str) -> Series:
         return self.cpu.setdefault(key, Series(self.maxlen))
@@ -574,10 +587,10 @@ class TopModel:
         return now
 
     def ingest(self, summary: dict[str, Any], jobs: list[dict[str, Any]] | None = None) -> None:
-        nodes = [n for n in (summary.get("nodes") or []) if isinstance(n, dict)]
-        ms = [node_metrics(n) for n in nodes]
+        ms = [node_metrics(n) for n in (summary.get("nodes") or []) if isinstance(n, dict)]
         with self.lock:
             self.summary = summary
+            self._metrics = (summary, ms)
             self.jobs = [j for j in (jobs or []) if isinstance(j, dict)]
             self.updated_at = time.time()
             self.error = ""
@@ -757,7 +770,7 @@ def draw_meter(cv: Canvas, y: int, x: int, width: int, pct: float | None, grad: 
     filled = max(1 if share > 0 else 0, round(share * width))
     for i in range(width):
         pos = round((i + 1) * 100 / width)
-        cv.put(y, x + i, METER_CHAR, "meter_empty" if i >= filled else f"{grad}:{100 - pos if reverse else pos}")
+        cv.dot(y, x + i, METER_CHAR, "meter_empty" if i >= filled else f"{grad}:{100 - pos if reverse else pos}")
 
 
 # Dots of one braille half-cell, filled 0-4 high from the bottom (or hanging from the top)
@@ -789,7 +802,7 @@ def draw_graph(
         for col in range(width):
             left, right = levels[col * 2] - row * 4, levels[col * 2 + 1] - row * 4
             if left > 0 or right > 0:
-                cv.put(cy, x + col, braille_cell(left, right, downward), style)
+                cv.dot(cy, x + col, braille_cell(left, right, downward), style)
 
 
 def draw_mini_graph(cv: Canvas, y: int, x: int, width: int, values: Iterable[float], max_val: float = 100.0, grad: str = "cpu") -> None:
@@ -801,7 +814,7 @@ def draw_mini_graph(cv: Canvas, y: int, x: int, width: int, values: Iterable[flo
     for col in range(width):
         a, b = vals[col * 2], vals[col * 2 + 1]
         peak = max(a, b)
-        cv.put(y, x + col, braille_cell(max(1, round(a / 25)), max(1, round(b / 25))), f"{grad}:{round(peak)}" if peak >= 1 else "inactive")
+        cv.dot(y, x + col, braille_cell(max(1, round(a / 25)), max(1, round(b / 25))), f"{grad}:{round(peak)}" if peak >= 1 else "inactive")
 
 
 def _lr(cv: Canvas, y: int, x: int, w: int, left: str, right: str, ls: str = "default", rs: str = "default") -> None:
@@ -1269,11 +1282,12 @@ def draw_net_box(cv: Canvas, y: int, x: int, h: int, w: int, model: TopModel, ms
 # ---------------------------------------------------------------------------
 
 
-def proc_rows(ms: list[dict[str, Any]], ui: UIState) -> list[dict[str, Any]]:
-    """Process rows of the phones in scope, filtered and sorted like btop."""
-    rows: list[dict[str, Any]] = []
-    for m in _scope(ms, ui):
+def _node_proc_rows(m: dict[str, Any], per_core: bool) -> list[dict[str, Any]]:
+    """The process rows of one phone, kept with its metrics so that scrolling does not clean them again."""
+    rows = m.setdefault("proc_rows", {}).get(per_core)
+    if rows is None:
         cores = max(1, m["cores"])
+        rows = m["proc_rows"][per_core] = []
         for p in m["processes"]:
             cpu = max(0.0, _safe_num(p.get("cpu_pct"), 0.0))
             rows.append(
@@ -1286,9 +1300,15 @@ def proc_rows(ms: list[dict[str, Any]], ui: UIState) -> list[dict[str, Any]]:
                     "user": _clean_term_text(p.get("user") or "", 16),
                     "mem_mb": _num_or_none(p.get("mem_mb"), 0, 1e9),
                     "mem_pct": max(0.0, _safe_num(p.get("mem_pct"), 0.0)),
-                    "cpu": cpu if ui.per_core else cpu / cores,
+                    "cpu": cpu if per_core else cpu / cores,
                 }
             )
+    return rows
+
+
+def proc_rows(ms: list[dict[str, Any]], ui: UIState) -> list[dict[str, Any]]:
+    """Process rows of the phones in scope, filtered and sorted like btop."""
+    rows = [r for m in _scope(ms, ui) for r in _node_proc_rows(m, ui.per_core)]
     q = ui.proc_filter.strip().lower()
     if q:
         rows = [r for r in rows if q in f"{r['node']} {r['program']} {r['command']} {r['user']} {r['pid']}".lower()]
@@ -1709,7 +1729,7 @@ def render_screen(model: TopModel, ui: UIState, width: int, height: int) -> Canv
         jobs = list(model.jobs)
         error = model.error
         updated = model.updated_at
-        ms = [node_metrics(n) for n in (summary.get("nodes") or []) if isinstance(n, dict)]
+        ms = model.metrics()
         if ui.focus and ui.focus not in {m["id"] for m in ms}:
             ui.focus = ""
         if width < MIN_W or height < MIN_H:
@@ -1781,7 +1801,7 @@ def cycle_focus(model: TopModel, ui: UIState, step: int) -> None:
 
 def cycle_net(model: TopModel, ui: UIState, step: int) -> None:
     with model.lock:
-        ms = [node_metrics(n) for n in (model.summary.get("nodes") or []) if isinstance(n, dict)]
+        ms = model.metrics()
     keys = [k for k, _ in net_options(ms, ui)]
     pos = keys.index(ui.net_sel) if ui.net_sel in keys else 0
     ui.net_sel = keys[(pos + step) % len(keys)]
