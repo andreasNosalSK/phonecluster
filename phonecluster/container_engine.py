@@ -224,12 +224,7 @@ class ContainerEngine:
         return DOCKER_SOCKET if context in (None, "", "default") and os.path.exists(DOCKER_SOCKET) else ""
 
 
-def inspect_over_socket(socket_path: str, containers: list[str], timeout_sec: float) -> dict[str, str]:
-    """`{container: "status|restart count|id"}` from the engine itself, without starting its CLI.
-
-    A container the engine does not know is left out. Raises OSError (socket.timeout when the engine
-    hangs) or ValueError when it cannot be asked this way.
-    """
+def _engine_connection(socket_path: str, timeout_sec: float) -> Any:
     import http.client
 
     class Connection(http.client.HTTPConnection):
@@ -238,9 +233,20 @@ def inspect_over_socket(socket_path: str, containers: list[str], timeout_sec: fl
             self.sock.settimeout(self.timeout)
             self.sock.connect(socket_path)
 
+    return Connection("localhost", timeout=max(0.05, timeout_sec))
+
+
+def inspect_over_socket(socket_path: str, containers: list[str], timeout_sec: float) -> dict[str, str]:
+    """`{container: "status|restart count|id"}` from the engine itself, without starting its CLI.
+
+    A container the engine does not know is left out. Raises OSError (socket.timeout when the engine
+    hangs) or ValueError when it cannot be asked this way.
+    """
+    import http.client
+
     deadline = time.monotonic() + timeout_sec
     out: dict[str, str] = {}
-    conn = Connection("localhost")
+    conn = _engine_connection(socket_path, timeout_sec)
     try:
         for name in containers:
             conn.timeout = max(0.05, deadline - time.monotonic())
@@ -263,6 +269,68 @@ def inspect_over_socket(socket_path: str, containers: list[str], timeout_sec: fl
     finally:
         conn.close()
     return out
+
+
+def request_over_socket(socket_path: str, method: str, path: str, timeout_sec: float) -> int:
+    """The HTTP status of one engine request without a body (stop, remove, does an image exist).
+
+    Raises OSError (socket.timeout when the engine hangs) or ValueError when it cannot be asked this way.
+    """
+    import http.client
+
+    conn = _engine_connection(socket_path, timeout_sec)
+    try:
+        conn.request(method, path)
+        resp = conn.getresponse()
+        resp.read()
+        return int(resp.status)
+    except http.client.HTTPException as exc:
+        raise ValueError(f"unexpected answer from the container engine: {exc!r}") from exc
+    finally:
+        conn.close()
+
+
+def logs_over_socket(socket_path: str, container: str, tail: int, timeout_sec: float, max_bytes: int) -> str:
+    """The last `tail` log lines of a container (stdout and stderr in the order they were written).
+
+    Keeps at most about `max_bytes` in memory. Raises OSError or ValueError when the engine cannot tell.
+    """
+    import http.client
+
+    conn = _engine_connection(socket_path, timeout_sec)
+    try:
+        conn.request("GET", f"/containers/{container}/logs?stdout=1&stderr=1&tail={int(tail)}")
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise ValueError(f"the container engine answered HTTP {resp.status}")
+        deadline = time.monotonic() + timeout_sec
+        out = bytearray()
+        # Our containers have no terminal, so the text comes in frames: stream number, three zeros, length.
+        while True:
+            head = resp.read(8)
+            if not head:
+                break
+            if len(head) != 8 or head[0] > 2 or head[1:4] != b"\0\0\0":
+                raise ValueError("unexpected log format from the container engine")
+            size = int.from_bytes(head[4:], "big")
+            while size > 0:
+                chunk = resp.read(min(size, 65536))
+                if not chunk:
+                    raise ValueError("the container engine cut the log short")
+                out += chunk
+                size -= len(chunk)
+                if len(out) > 4 * max_bytes:
+                    del out[:-max_bytes]
+            if time.monotonic() > deadline:
+                raise socket.timeout("the container engine sends its log too slowly")
+        start = max(0, len(out) - max_bytes)
+        while start and start < len(out) and out[start] & 0xC0 == 0x80:  # not from the middle of a character
+            start += 1
+        return bytes(out[start:]).decode("utf-8", errors="replace")
+    except http.client.HTTPException as exc:
+        raise ValueError(f"unexpected answer from the container engine: {exc!r}") from exc
+    finally:
+        conn.close()
 
 
 def resolve_container_engine(*, chroot_path: str = "", data_root: Path | str | None = None,
@@ -298,6 +366,8 @@ __all__ = [
     "describe_missing",
     "inspect_over_socket",
     "kernel_container_report",
+    "logs_over_socket",
+    "request_over_socket",
     "resolve_container_engine",
     "tier2_podman_status",
 ]

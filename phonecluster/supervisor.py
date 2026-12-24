@@ -2077,24 +2077,48 @@ class ServiceSupervisor:
                 return 200, {"name": clean_name, "logs": "", "warning": "no container engine found (Docker or Podman)"}
             cname = f"pc-app-{clean_name}"
             try:
-                res = self._cmd_runner(
-                    eng.argv(["logs", "--tail", str(n_lines), cname]),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=10.0,
-                )
-                combined = ((res.stdout or "") + (("\n" + res.stderr) if res.stderr else "")).strip()
-                raw_b = combined.encode("utf-8", errors="replace")
-                if len(raw_b) > MAX_LOG_TAIL_BYTES:
-                    combined = raw_b[-MAX_LOG_TAIL_BYTES:].decode("utf-8", errors="ignore")
-                return 200, {"name": clean_name, "adapter": svc.adapter, "logs": combined}
+                combined = self._container_logs(eng, cname, n_lines)
             except (OSError, subprocess.SubprocessError) as exc:
                 return 500, {"error": f"docker logs failed: {exc}"}
+            return 200, {"name": clean_name, "adapter": svc.adapter, "logs": combined}
 
         log_path = self.logs_dir / f"{clean_name}.log"
         return 200, {"name": clean_name, "adapter": svc.adapter, "logs": read_tail_bounded(log_path, tail=n_lines)}
+
+    def _engine_socket(self, eng: Any) -> str:
+        """The engine's socket when it can be asked directly instead of by starting its CLI, else ""."""
+        return str(getattr(eng, "socket_path", "") or "") if self._cmd_runner is subprocess.run else ""
+
+    def _container_logs(self, eng: Any, cname: str, n_lines: int) -> str:
+        """The last lines a container wrote, stdout and stderr in the order they were written.
+
+        That order matters to a viewer who follows the log: with all of stderr behind all of stdout, every new
+        line lands in the middle, and the Master would take the whole tail for new.
+        """
+        sock = self._engine_socket(eng)
+        if sock:
+            from .container_engine import logs_over_socket
+
+            try:
+                return logs_over_socket(sock, cname, n_lines, 10.0, MAX_LOG_TAIL_BYTES).strip()
+            except socket.timeout:
+                raise  # the engine hangs: its CLI would too
+            except (OSError, ValueError):
+                pass
+        res = self._cmd_runner(
+            eng.argv(["logs", "--tail", str(n_lines), cname]),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=10.0,
+        )
+        combined = (res.stdout or "").strip()
+        raw_b = combined.encode("utf-8", errors="replace")
+        if len(raw_b) > MAX_LOG_TAIL_BYTES:
+            combined = raw_b[-MAX_LOG_TAIL_BYTES:].decode("utf-8", errors="ignore")
+        return combined
 
     def audit_containers(self) -> dict[str, Any]:
         """Audit running Tier 3 Docker containers for `no-new-privileges`, memory cap, and PIDs limit."""
@@ -2257,8 +2281,28 @@ class ServiceSupervisor:
         return resolve_container_engine(chroot_path=self._default_chroot_path, data_root=self.docker_data_root,
                                         find=find_executable)
 
+    def _ask_engine(self, eng: Any, method: str, path: str, timeout_sec: float) -> int | None:
+        """HTTP status of one request to the engine's socket; None when its CLI has to do it instead.
+
+        Raises socket.timeout when the engine hangs.
+        """
+        sock = self._engine_socket(eng)
+        if not sock:
+            return None
+        from .container_engine import request_over_socket
+
+        try:
+            return request_over_socket(sock, method, path, timeout_sec)
+        except socket.timeout:
+            raise
+        except (OSError, ValueError):
+            return None
+
     def _image_present(self, eng: Any, image: str) -> bool:
         try:
+            status = self._ask_engine(eng, "GET", f"/images/{image}/json", 20.0)
+            if status in (200, 404):
+                return status == 200
             res = self._cmd_runner(eng.argv(["image", "inspect", "--format", "{{.Id}}", image]),
                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
         except (OSError, subprocess.SubprocessError):
@@ -2885,6 +2929,15 @@ class ServiceSupervisor:
                     return True
                 if not re.fullmatch(r"[a-f0-9]{64}", target):
                     return False
+            # "Already stopped" (304) is as good as stopped, and "no such container" (404) as good as removed.
+            if subcmd == "stop":
+                status = self._ask_engine(eng, "POST", f"/containers/{target}/stop", 20.0)
+                if status in (204, 304, 404):
+                    return status != 404
+            elif subcmd == "rm":
+                status = self._ask_engine(eng, "DELETE", f"/containers/{target}?force=1", 20.0)
+                if status in (204, 404):
+                    return True
             args = eng.argv(["rm", "-f", target] if subcmd == "rm" else [subcmd, target])
             res = self._cmd_runner(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
             # A retry after Docker already removed the named container can finish local cleanup.
@@ -2907,11 +2960,12 @@ class ServiceSupervisor:
                 n: (self._service_generations.get(n, 0), str(self._services[n].manifest.get("_deployment_id", "")))
                 for n in names if n in self._services
             }
-        if self._cmd_runner is subprocess.run and getattr(eng, "socket_path", ""):
+        sock = self._engine_socket(eng)
+        if sock:
             from .container_engine import inspect_over_socket
 
             try:
-                lines = inspect_over_socket(eng.socket_path, [f"pc-app-{n}" for n in gens], max(0.5, timeout_sec))
+                lines = inspect_over_socket(sock, [f"pc-app-{n}" for n in gens], max(0.5, timeout_sec))
             except socket.timeout:
                 return {}  # the engine hangs: its CLI would too
             except (OSError, ValueError):
