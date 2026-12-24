@@ -1305,7 +1305,8 @@ def _run_process_bounded(
                     if lines:
                         job.last_output = " | ".join(lines[-2:])[-320:]
 
-    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    started = time.monotonic()
+    deadline = started + max(0.05, float(timeout_sec))
     timed_out = False
     returncode = -1
     lock = job.proc_lock if job is not None else threading.Lock()
@@ -1327,7 +1328,9 @@ def _run_process_bounded(
                 break
             step = min(0.1, deadline - now)
             if sel.get_map():
-                _drain_ready(step)
+                # Output and a normal exit (which closes the pipes) end this wait at once. The time limit only
+                # matters when a leftover child still holds a pipe, so a long quiet job wakes the phone less.
+                _drain_ready(min(max(0.1, (now - started) / 20.0), 1.0, deadline - now))
             else:
                 # EOF can precede exit by a few milliseconds. Check promptly at
                 # first, then back off for processes that stay alive without pipes.
