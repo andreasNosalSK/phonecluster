@@ -9,6 +9,7 @@ import functools
 import gc
 import importlib
 import ipaddress
+import itertools
 import json
 import logging
 import math
@@ -7178,6 +7179,15 @@ _CHOICE_ERROR_RE = re.compile(
 class _PcArgumentParser(argparse.ArgumentParser):
     """argparse with a short "did you mean" line instead of a wall of every possible choice."""
 
+    pc_wanted: tuple[str, ...] = ()  # the words after this parser's own name; () builds everything below it
+
+    def add_subparsers(self, **kwargs: Any) -> Any:  # type: ignore[override]
+        if not self.pc_wanted:
+            return super().add_subparsers(**kwargs)
+        sub = super().add_subparsers(action=_LazySubParsersAction, **kwargs)
+        sub._pc_wanted = self.pc_wanted
+        return sub
+
     def error(self, message: str) -> Any:  # type: ignore[override]
         m = _CHOICE_ERROR_RE.match(message)
         if m:
@@ -7270,19 +7280,21 @@ def _cmd_add(args: argparse.Namespace) -> int:
 
 
 class _LazySubParsersAction(argparse._SubParsersAction):
-    """Builds only the parser of the subcommand being run.
+    """Builds only the parser of the subcommand being run, at every level (`pc apps`, then `deploy`).
 
     Constructing all ~175 (sub)parsers costs more than the rest of `pc` startup on a phone (argparse
     resolves gettext translations for every parser). Skipped commands keep their names, so usage
     and "invalid choice" errors list every command exactly as the full parser would.
     """
 
-    _pc_wanted = ""
+    _pc_wanted: tuple[str, ...] = ("",)
 
     def add_parser(self, name: str, **kwargs: Any) -> Any:  # type: ignore[override]
         names = (name, *kwargs.get("aliases", ()))
-        if self._pc_wanted in names:
-            return super().add_parser(name, **kwargs)
+        if self._pc_wanted[0] in names:
+            parser = super().add_parser(name, **kwargs)
+            parser.pc_wanted = self._pc_wanted[1:]
+            return parser
         skipped = _SkippedParser()
         for alias in names:
             self._name_parser_map[alias] = skipped  # type: ignore[assignment]
@@ -7293,8 +7305,12 @@ _GLOBAL_FLAGS = {"-v", "--verbose"}
 _GLOBAL_VALUE_OPTS = {"-c", "--config"}
 
 
-def _subcommand_from_argv(argv: list[str]) -> str:
-    """The subcommand argparse will pick, or "" when a full parser is needed (help, odd global flags)."""
+def _subcommand_from_argv(argv: list[str]) -> tuple[str, ...]:
+    """The subcommand words argparse will pick, or () when a full parser is needed (help, odd global flags).
+
+    Stops at the first option after the subcommand. A wrong guess costs time, not correctness: argparse then
+    reaches a skipped parser, and `_parse_args` starts again with all of them.
+    """
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -7305,14 +7321,21 @@ def _subcommand_from_argv(argv: list[str]) -> str:
         elif tok.startswith("--config=") or (tok.startswith("-c") and len(tok) > 2 and not tok.startswith("--")):
             i += 1
         elif tok.startswith("-") or not tok:
-            return ""  # -h, --version, abbreviations, `--`, combined flags: build everything
+            return ()  # -h, --version, abbreviations, `--`, combined flags: build everything
         else:
-            return tok
-    return ""
+            return tuple(itertools.takewhile(lambda t: t and not t.startswith("-"), argv[i:i + 3]))
+    return ()
 
 
-def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
-    """Build the CLI parser; with `only_subcommand`, the other subcommands get cheap stand-ins."""
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    try:
+        return build_parser(_subcommand_from_argv(argv) or ("menu",) * (not argv)).parse_args(argv)
+    except _NeedFullParser:  # argparse chose a different subcommand than predicted: be exact
+        return build_parser().parse_args(argv)
+
+
+def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentParser:
+    """Build the CLI parser; with `only_subcommand` ("apps", "deploy"), the other ones get cheap stand-ins."""
     parser = _PcArgumentParser(
         prog="phonecluster",
         description="Unified Master-Worker toolkit for Android (Termux / Debian 13) phone clusters.",
@@ -7327,11 +7350,8 @@ def build_parser(only_subcommand: str = "") -> argparse.ArgumentParser:
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
 
-    if only_subcommand:
-        sub = parser.add_subparsers(dest="subcommand", required=False, action=_LazySubParsersAction)
-        sub._pc_wanted = only_subcommand  # type: ignore[attr-defined]
-    else:
-        sub = parser.add_subparsers(dest="subcommand", required=False)
+    parser.pc_wanted = only_subcommand
+    sub = parser.add_subparsers(dest="subcommand", required=False)
 
     p_add = sub.add_parser(
         "add",
@@ -8852,13 +8872,7 @@ def main(argv: list[str] | None = None) -> int:
     if arg_list in (["-h"], ["--help"]):
         print(QUICK_HELP, end="")  # the grouped overview; `pc help all` prints every command
         raise SystemExit(0)
-    wanted = _subcommand_from_argv(arg_list) if arg_list else "menu"  # plain `pc` opens the menu
-    parser = build_parser(only_subcommand=wanted)
-    try:
-        args = parser.parse_args(arg_list)
-    except _NeedFullParser:  # argparse chose a different subcommand than predicted: be exact
-        parser = build_parser()
-        args = parser.parse_args(arg_list)
+    args = _parse_args(arg_list)
     subcmd = getattr(args, "subcommand", None)
     _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway", "ingress"})
     if not subcmd:
