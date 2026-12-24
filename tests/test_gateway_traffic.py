@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import base64
+import errno
+import os
 import socket
+import struct
 import threading
 import time
 import unittest
 from contextlib import closing
+from unittest import mock
 
-from phonecluster import gateway
+from phonecluster import gateway, ingress
 from phonecluster.config import ClusterConfig, GatewayConfig, NodeConfig
 
 
@@ -111,6 +115,177 @@ class TestLiveRules(_ProxyCase):
                 self.assertLess(time.monotonic() - started, 3.0)
                 other.sendall(b"still open")
                 self.assertEqual(other_far.recv(64), b"still open")
+
+
+class TestTunnels(_ProxyCase):
+    BULK = bytes((i * 7) % 251 for i in range(1024 * 1024)) * 6
+
+    def _assert_released(self) -> None:
+        """The tunnel must release its thread, so that a phone never runs out of connections."""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self.manager._server._active_node_sockets:
+            time.sleep(0.01)
+        self.assertEqual(self.manager._server._active_node_sockets, {})
+        self.assertEqual(self.manager._server._active_node_conns, {})
+
+    def test_bulk_data_is_exact_both_ways_at_once_with_half_close(self) -> None:
+        for splice in (True, False):
+            with self.subTest(splice=splice), mock.patch.object(ingress, "_HAS_SPLICE", splice and ingress._HAS_SPLICE):
+                client, far = self._tunnel()
+                other = self.BULK[::-1]
+                got: dict[str, bytes] = {}
+                jobs = [
+                    threading.Thread(target=lambda: (client.sendall(self.BULK), client.shutdown(socket.SHUT_WR))),
+                    threading.Thread(target=lambda: (far.sendall(other), far.shutdown(socket.SHUT_WR))),
+                    threading.Thread(target=lambda: got.update(far=_recv_all(far))),
+                    threading.Thread(target=lambda: got.update(client=_recv_all(client))),
+                ]
+                for job in jobs:
+                    job.start()
+                for job in jobs:
+                    job.join(timeout=20.0)
+                self.assertTrue(got.get("far") == self.BULK)
+                self.assertTrue(got.get("client") == other)
+                self._assert_released()
+                event = self.manager.audit_log.snapshot()["events"][0]
+                self.assertEqual((event["bytes_in"], event["bytes_out"]), (len(other), len(self.BULK)))
+
+    def test_one_side_may_finish_long_before_the_other(self) -> None:
+        client, far = self._tunnel()
+        sender = threading.Thread(target=lambda: (client.sendall(self.BULK), client.shutdown(socket.SHUT_WR)))
+        sender.start()
+        self.assertTrue(_recv_all(far) == self.BULK)
+        sender.join(timeout=5.0)
+        far.sendall(b"answer")
+        self.assertEqual(client.recv(64), b"answer")
+        far.close()
+        self.assertEqual(client.recv(64), b"")
+        self._assert_released()
+
+    def test_bulk_waits_for_a_slow_reader_and_loses_nothing(self) -> None:
+        client, far = self._tunnel()
+        data = self.BULK * 6
+        sender = threading.Thread(target=lambda: (far.sendall(data), far.close()))
+        sender.start()
+        first = b""
+        while len(first) < 3 * 1024 * 1024:  # past the switch to the kernel pipe
+            first += client.recv(65536)
+        time.sleep(0.3)
+        self.assertTrue(sender.is_alive(), "the proxy must stop reading while the phone does not read")
+        self.assertTrue(first + _recv_all(client) == data)
+        client.close()
+        sender.join(timeout=5.0)
+        self._assert_released()
+
+    def test_a_forbidden_splice_falls_back_without_losing_bytes(self) -> None:
+        real = os.splice if hasattr(os, "splice") else None
+        if real is None or not ingress._HAS_SPLICE:
+            self.skipTest("no splice here")
+        for allowed_calls in (0, 1, 4, 5):  # refused when filling the pipe, and when emptying it
+            calls = []
+
+            def limited(*args, **kwargs):
+                calls.append(1)
+                if len(calls) > allowed_calls:
+                    raise PermissionError(errno.EPERM, "blocked by a system call filter")
+                return real(*args, **kwargs)
+
+            with self.subTest(allowed_calls), mock.patch.object(os, "splice", limited):
+                client, far = self._tunnel()
+                sender = threading.Thread(target=lambda: (far.sendall(self.BULK), far.shutdown(socket.SHUT_WR)))
+                sender.start()
+                self.assertTrue(_recv_all(client) == self.BULK)
+                sender.join(timeout=5.0)
+                client.close()
+                self._assert_released()
+
+    def test_vanished_peers_free_the_tunnel_and_the_pipes(self) -> None:
+        free = ingress._SPLICE_SLOTS._value
+        for vanish in ("client", "far"):
+            client, far = self._tunnel()
+            feeder = threading.Thread(target=self._send_until_refused, args=(far if vanish == "client" else client,))
+            feeder.start()
+            gone = client if vanish == "client" else far
+            for _ in range(60):
+                gone.recv(65536)
+            gone.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # like a lost phone: RST
+            gone.close()
+            feeder.join(timeout=10.0)
+            self.assertFalse(feeder.is_alive())
+            self._assert_released()
+        self.assertEqual(ingress._SPLICE_SLOTS._value, free)
+
+    @staticmethod
+    def _send_until_refused(sock: socket.socket) -> None:
+        try:
+            while True:
+                sock.sendall(b"x" * 65536)
+        except OSError:
+            pass
+
+    def test_idle_tunnel_does_not_wake_up_and_ends_with_the_proxy(self) -> None:
+        with mock.patch.object(gateway.selectors.DefaultSelector, "select", autospec=True,
+                               side_effect=gateway.selectors.DefaultSelector.select) as select:
+            client, _far = self._tunnel()
+            time.sleep(0.3)
+            waits = select.call_count
+            time.sleep(1.2)
+            self.assertEqual((waits, select.call_count), (1, 1))
+        self.manager.stop()
+        self.assertEqual(client.recv(64), b"")
+
+    def test_idle_timeout_still_ends_a_silent_tunnel(self) -> None:
+        self._reload(self._config(idle_timeout_sec=1.0))
+        client, _far = self._tunnel()
+        started = time.monotonic()
+        client.settimeout(20.0)
+        self.assertEqual(client.recv(64), b"")
+        self.assertLess(time.monotonic() - started, 10.0)
+
+
+class TestNameCache(_ProxyCase):
+    def test_addresses_are_remembered_but_every_request_is_checked(self) -> None:
+        real = socket.getaddrinfo
+        with mock.patch.object(gateway.socket, "getaddrinfo", side_effect=real) as lookups:
+            for _ in range(3):
+                self.assertEqual(self._status(self._connect_request()), 200)
+            self.assertEqual(sum(c.args[0] == "localhost" for c in lookups.call_args_list), 1)
+            self._reload(self._config(block_private_ips=True))
+            self.assertEqual(self._status(self._connect_request()), 403)
+            self._reload(self._config(blocked_domains=["127.0.0.1", "::1"]))
+            self.assertEqual(self._status(self._connect_request()), 403)
+            self._reload(self._config(allowed_domains=["example.org"]))
+            self.assertEqual(self._status(self._connect_request()), 403)
+
+    def test_expiry_failures_size_and_forget(self) -> None:
+        cache = gateway.NameCache(ttl_sec=20.0, max_entries=2)
+        clock = [100.0]
+        answers = mock.Mock(side_effect=lambda host, port, type=0: [host, len(answers.call_args_list)])
+        with mock.patch.object(gateway.socket, "getaddrinfo", answers), \
+                mock.patch.object(gateway.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(cache.lookup("A.example", 80), cache.lookup("a.example", 80))
+            self.assertEqual(answers.call_count, 1)
+            cache.lookup("a.example", 443)
+            self.assertEqual(answers.call_count, 2)
+            clock[0] += 20.0
+            cache.lookup("a.example", 80)
+            self.assertEqual(answers.call_count, 3)
+            cache.lookup("b.example", 80)
+            self.assertEqual(len(cache._entries), 2)
+            cache.forget("b.example", 80)
+            cache.lookup("b.example", 80)
+            self.assertEqual(answers.call_count, 5)
+            answers.side_effect = OSError("no such name")
+            for _ in range(2):
+                with self.assertRaises(OSError):
+                    cache.lookup("c.example", 80)
+            self.assertEqual(answers.call_count, 7)
+
+    def test_a_dead_address_is_looked_up_again(self) -> None:
+        self.assertEqual(self._status(self._connect_request()), 200)
+        self.upstream.close()
+        self.assertEqual(self._status(self._connect_request()), 502)
+        self.assertEqual(self.manager._server.names._entries, {})
 
 
 if __name__ == "__main__":
