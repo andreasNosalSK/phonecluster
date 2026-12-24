@@ -56,7 +56,7 @@ import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from .config import exclusive_file_lock, validate_app_name
 from .state_vault import (
@@ -66,7 +66,7 @@ from .state_vault import (
     encrypt_vault_bytes,
     ensure_secure_dir,
     generate_snapshot_id,
-    read_and_verify_snapshot_bytes,
+    scan_snapshot_bytes,
     sha256_bytes,
     sha256_file,
     validate_backup_path,
@@ -308,12 +308,22 @@ def _require_complete(manifest: dict[str, Any], app: str, warnings: Any = None) 
 
 
 def _read_complete_archive(raw: bytes, app: str) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Everything in a complete archive of `app`. Large apps need a lot of memory: see `_scan_complete_archive`."""
+    return _scan_complete_archive(raw, app, keep=lambda _rel: True)
+
+
+def _scan_complete_archive(
+    raw: bytes, app: str, *, keep: Callable[[str], bool] | None = None,
+    open_file: Callable[[str], BinaryIO | None] | None = None,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Check every file in an archive of `app`. Returns the manifest and, by default, only the app's settings."""
+    meta = f"appdata/{app}/meta.json"
     try:
-        manifest, entries, _ = read_and_verify_snapshot_bytes(raw, archive_name=f"{app}.tar.gz")
+        manifest, files = scan_snapshot_bytes(raw, keep=keep or (lambda rel: rel == meta), open_file=open_file)
     except (tarfile.TarError, EOFError, zlib.error) as exc:
         raise ValueError(f"Cannot read the backup archive for '{app}'") from exc
     _require_complete(manifest, app)
-    return manifest, entries
+    return manifest, files
 
 
 def _collection_confirmed(arc: dict[str, Any]) -> bool:
@@ -653,17 +663,16 @@ class AppBackupManager:
             _require_complete(manifest, app, resp.get("warnings"))
             raw, raw_sha, meta_json = b"", "", b""
             if not unchanged:
-                raw = base64.b64decode(str(resp.get("archive_b64") or ""), validate=True)
+                raw = base64.b64decode(str(resp.pop("archive_b64", None) or ""), validate=True)
                 raw_sha = sha256_bytes(raw)
                 sent_sha = str(resp.get("archive_sha256") or "")
                 if sent_sha and raw_sha != sent_sha.lower():
                     raise RuntimeError("The archive was damaged in transit (checksum mismatch). It was not saved")
                 # Check the embedded report and file hashes before deduplication or retention.
-                embedded, entries = _read_complete_archive(raw, app)
+                embedded, kept = _scan_complete_archive(raw, app)
                 if embedded != manifest:
                     raise ValueError("The worker's reported manifest differs from the archived manifest")
-                meta_json = entries[f"appdata/{app}/meta.json"]
-                del entries
+                meta_json = kept[f"appdata/{app}/meta.json"]
             if manifest.get("node_id") != node_id or manifest.get("snapshot_id") != snap_id:
                 raise ValueError("The archive does not match the requested worker and snapshot")
             if not unchanged:  # an unchanged reply passed the same check already
@@ -1045,22 +1054,21 @@ class AppBackupManager:
         if current != arc:
             raise ValueError(f"Backup is no longer verified for this installation of '{app}'. Check the backup again")
         plain = self.read_archive_plain(arc)
-        manifest, entries = _read_complete_archive(plain, app)
+        manifest, kept = _scan_complete_archive(plain, app)
         if manifest.get("snapshot_id") != arc["snapshot_id"] or manifest.get("node_id") != arc["node_id"]:
             raise ValueError("The archived snapshot does not match the backup record")
         prefix = f"appdata/{app}/"
-        meta = json.loads(entries.get(prefix + "meta.json", b"{}"))
+        meta = json.loads(kept.get(prefix + "meta.json", b"{}"))
         if not isinstance(meta, dict) or meta.get("name") != app:
             raise ValueError("Invalid app metadata")
         if adapter and (adapter != meta.get("adapter") or
                         (adapter == "tier3_docker" and (persistent_dir or app) != (meta.get("persistent_dir") or app))):
             raise ValueError("The deployment adapter or persistent directory differs from the verified backup")
-        paths = [k[len(prefix):] for k in entries if k.startswith(prefix)]
+        paths = [k[len(prefix):] for k in manifest["files"] if k.startswith(prefix)]
         expected = sum(1 for path in paths if path.startswith(_DATA_BUCKETS))
         if expected == 0 or any(not any(fnmatch.fnmatchcase(p, pat) for p in paths)
                                 for pat in self.app_policy(app).expect_files):
             raise ValueError("The backup lacks required data files. Verify it against the current policy")
-        del entries
         checksum = sha256_bytes(plain)
         payload = {
             "app": app,
@@ -1100,35 +1108,16 @@ def verify_archive_by_restore(
     from .backup_verify import _check_sqlite_integrity
 
     checks: list[str] = []
-    manifest, entries = _read_complete_archive(plain_tar_gz, app)
-    checks.append("worker confirmed complete collection without omissions")
-    checks.append(f"archive opens and all {len(entries)} files match the manifest")
     prefix = f"appdata/{app}/"
-    mine = {k[len(prefix):]: v for k, v in entries.items() if k.startswith(prefix)}
-    if "meta.json" not in mine:
-        raise ValueError(f"The backup has no '{app}' data at all (meta.json missing)")
-    try:
-        meta = json.loads(mine["meta.json"].decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise ValueError(f"The saved settings of '{app}' (meta.json) are unreadable") from None
-    if not isinstance(meta, dict) or meta.get("name") != app:
-        raise ValueError(f"meta.json in the backup does not belong to '{app}'")
-    checks.append("app settings (meta.json) present and readable")
-    data_rel = [r for r in mine if r.startswith(_DATA_BUCKETS)]
-    if stateful and not data_rel:
-        raise ValueError(f"'{app}' keeps data, but the backup contains no data files")
-    missing = [pat for pat in expect_files if not any(fnmatch.fnmatchcase(r, pat) for r in mine)]
-    if missing:
-        raise ValueError(f"Expected files are missing from the backup: {', '.join(missing)}")
-    if expect_files:
-        checks.append(f"expected files present ({len(expect_files)} pattern(s))")
-
     sqlite_checked: list[str] = []
-    total = 0
     with tempfile.TemporaryDirectory(prefix="pc-restore-test-", dir=str(work_dir) if work_dir else None) as td:
         root = Path(td).resolve()
         os.chmod(root, 0o700)
-        for rel, blob in sorted(mine.items()):
+
+        def _create(member: str) -> BinaryIO | None:
+            if not member.startswith(prefix):
+                return None
+            rel = member[len(prefix):]
             parts = PurePosixPath(rel).parts
             if not parts or any(p in {"", ".", ".."} for p in parts) or rel.startswith("/"):
                 raise ValueError(f"Unsafe path in backup: {rel!r}")
@@ -1136,12 +1125,36 @@ def verify_archive_by_restore(
             if root not in dest.resolve().parents:
                 raise ValueError(f"Unsafe path in backup: {rel!r}")
             dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with open(dest, "wb") as fh:
-                fh.write(blob)
-            total += len(blob)
-        for rel in sorted(mine):
+            return open(dest, "wb")
+
+        # Files go straight from the archive to the folder: a large app need not fit into memory.
+        manifest, _kept = _scan_complete_archive(plain_tar_gz, app, keep=lambda _rel: False, open_file=_create)
+        checks.append("worker confirmed complete collection without omissions")
+        checks.append(f"archive opens and all {len(manifest['files'])} files match the manifest")
+        mine = {k[len(prefix):]: str(sha).lower() for k, sha in manifest["files"].items() if k.startswith(prefix)}
+        if "meta.json" not in mine:
+            raise ValueError(f"The backup has no '{app}' data at all (meta.json missing)")
+        try:
+            meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ValueError(f"The saved settings of '{app}' (meta.json) are unreadable") from None
+        if not isinstance(meta, dict) or meta.get("name") != app:
+            raise ValueError(f"meta.json in the backup does not belong to '{app}'")
+        checks.append("app settings (meta.json) present and readable")
+        data_rel = [r for r in mine if r.startswith(_DATA_BUCKETS)]
+        if stateful and not data_rel:
+            raise ValueError(f"'{app}' keeps data, but the backup contains no data files")
+        missing = [pat for pat in expect_files if not any(fnmatch.fnmatchcase(r, pat) for r in mine)]
+        if missing:
+            raise ValueError(f"Expected files are missing from the backup: {', '.join(missing)}")
+        if expect_files:
+            checks.append(f"expected files present ({len(expect_files)} pattern(s))")
+
+        total = 0
+        for rel, sha in sorted(mine.items()):
             dest = root.joinpath(*PurePosixPath(rel).parts)
-            if sha256_file(dest) != str(manifest["files"][prefix + rel]).lower():
+            total += dest.stat().st_size
+            if sha256_file(dest) != sha:
                 raise ValueError(f"Restored file {rel!r} does not read back correctly")
             if rel.endswith((".db", ".sqlite", ".sqlite3")):
                 ok, msgs = _check_sqlite_integrity(dest)

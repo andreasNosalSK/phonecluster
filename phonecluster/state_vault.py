@@ -32,7 +32,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
 try:
     import fcntl as _fcntl
@@ -837,22 +837,21 @@ def _collect_dir_files(base_dir: Path, arc_prefix: str, *, max_bytes: int) -> tu
 # Master & Worker Snapshot Builders + Retention Pruning
 # ---------------------------------------------------------------------------
 
-def read_and_verify_snapshot_bytes(
-    raw_bytes: bytes,
+def scan_snapshot_bytes(
+    plain_tar: bytes,
     *,
+    keep: Callable[[str], bool] | None = None,
+    open_file: Callable[[str], BinaryIO | None] | None = None,
     max_total_bytes: int = MAX_SNAPSHOT_EXTRACT_BYTES,
-    key_bytes: bytes | None = None,
-    archive_name: str = "snapshot.tar.gz",
-) -> tuple[dict[str, Any], dict[str, bytes], bytes]:
-    """Verify an in-memory snapshot archive (plaintext or encrypted) once, returning `(manifest, entries, plain_tar_bytes)`."""
-    if raw_bytes.startswith(VAULT_ENC_MAGIC) or archive_name.endswith(".pcenc"):
-        if key_bytes is None:
-            raise ValueError(f"Snapshot archive '{archive_name}' is encrypted; backup_key_file is required")
-        plain_tar = decrypt_vault_bytes(raw_bytes, key_bytes)
-    else:
-        plain_tar = raw_bytes
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Verify every member of an unencrypted snapshot archive, holding only a block of it in memory.
 
-    extracted: dict[str, bytes] = {}
+    Returns `(manifest, files)` with the contents of the files that `keep` accepts. `open_file` may
+    return a writable file for a member, which receives its contents and is closed. What was written
+    counts only once this returns: an error means that the archive is not to be trusted.
+    """
+    kept: dict[str, bytes] = {}
+    hashes: dict[str, str] = {}
     total_read = 0
     with tarfile.open(fileobj=io.BytesIO(plain_tar), mode="r:gz") as tf:
         # Reading members in order decompresses the archive once. Listing them first would do it twice.
@@ -870,34 +869,73 @@ def read_and_verify_snapshot_bytes(
             norm = normalize_relpath(m.name)
             if m.size < 0 or total_read + m.size > max_total_bytes:
                 raise ValueError("Snapshot archive exceeds maximum allowed extraction size")
+            if norm in hashes:
+                raise ValueError(f"Duplicate tar member rejected: {norm!r}")
             fobj = tf.extractfile(m)
             if fobj is None:
                 raise ValueError(f"Cannot read tar member: {norm!r}")
-            data = fobj.read(m.size + 1)
-            if len(data) != m.size:
+            if norm == "manifest.json" or (keep is not None and keep(norm)):
+                data = fobj.read(m.size + 1)
+                size = len(data)
+                hashes[norm] = sha256_bytes(data)
+                kept[norm] = data
+            else:
+                digest = hashlib.sha256()
+                size = 0
+                out = open_file(norm) if open_file is not None else None
+                with out if out is not None else contextlib.nullcontext():
+                    while True:
+                        chunk = fobj.read(256 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        size += len(chunk)
+                        if out is not None:
+                            out.write(chunk)
+                hashes[norm] = digest.hexdigest()
+            if size != m.size:
                 raise ValueError(f"Tar member size mismatch for {norm!r}")
-            total_read += len(data)
-            if norm in extracted:
-                raise ValueError(f"Duplicate tar member rejected: {norm!r}")
-            extracted[norm] = data
+            total_read += size
 
-    if "manifest.json" not in extracted:
+    if "manifest.json" not in kept:
         raise ValueError("Snapshot archive missing manifest.json")
     try:
-        manifest = json.loads(extracted.pop("manifest.json").decode("utf-8"))
+        manifest = json.loads(kept.pop("manifest.json").decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Corrupt manifest.json in snapshot archive: {exc}") from exc
     if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
         raise ValueError("Malformed manifest.json in snapshot archive")
 
+    del hashes["manifest.json"]
     expected_files: dict[str, str] = manifest["files"]
-    if set(expected_files.keys()) != set(extracted.keys()):
+    if set(expected_files) != set(hashes):
         raise ValueError("Snapshot archive file list does not match manifest.json")
     for rel, expected_sha in expected_files.items():
-        actual_sha = sha256_bytes(extracted[rel])
-        if actual_sha != str(expected_sha).lower():
+        if hashes[rel] != str(expected_sha).lower():
             raise ValueError(f"Snapshot SHA-256 mismatch for {rel!r} (possible corruption or tampering)")
-    return manifest, extracted, plain_tar
+    return manifest, kept
+
+
+def plain_snapshot_bytes(raw_bytes: bytes, *, key_bytes: bytes | None, archive_name: str) -> bytes:
+    """The `.tar.gz` inside a snapshot archive, decrypted (after its HMAC check) if necessary."""
+    if raw_bytes.startswith(VAULT_ENC_MAGIC) or archive_name.endswith(".pcenc"):
+        if key_bytes is None:
+            raise ValueError(f"Snapshot archive '{archive_name}' is encrypted; backup_key_file is required")
+        return decrypt_vault_bytes(raw_bytes, key_bytes)
+    return raw_bytes
+
+
+def read_and_verify_snapshot_bytes(
+    raw_bytes: bytes,
+    *,
+    max_total_bytes: int = MAX_SNAPSHOT_EXTRACT_BYTES,
+    key_bytes: bytes | None = None,
+    archive_name: str = "snapshot.tar.gz",
+) -> tuple[dict[str, Any], dict[str, bytes], bytes]:
+    """Verify an in-memory snapshot archive (plaintext or encrypted) once, returning `(manifest, entries, plain_tar_bytes)`."""
+    plain_tar = plain_snapshot_bytes(raw_bytes, key_bytes=key_bytes, archive_name=archive_name)
+    manifest, entries = scan_snapshot_bytes(plain_tar, keep=lambda _rel: True, max_total_bytes=max_total_bytes)
+    return manifest, entries, plain_tar
 
 
 def _archive_stem_and_group(filename: str) -> tuple[str, str]:
@@ -1777,11 +1815,8 @@ class StateVault:
                 def _prepare_bytes_for_restore(raw_bytes: bytes, arc_name: str) -> str:
                     needs_key = raw_bytes.startswith(VAULT_ENC_MAGIC) or arc_name.endswith(".pcenc")
                     wk_bytes = self._load_encryption_key_bytes(require_if_configured=True) if needs_key else None
-                    _m, _e, plain_tar = read_and_verify_snapshot_bytes(
-                        raw_bytes,
-                        key_bytes=wk_bytes,
-                        archive_name=arc_name,
-                    )
+                    plain_tar = plain_snapshot_bytes(raw_bytes, key_bytes=wk_bytes, archive_name=arc_name)
+                    scan_snapshot_bytes(plain_tar)
                     return base64.b64encode(plain_tar).decode("ascii")
 
                 def _fetch_remote_for_restore(src_node: NodeConfig, remote_path: str) -> tuple[bool, str]:
@@ -2167,11 +2202,8 @@ def store_received_backup_archive(
             raise ValueError("Invalid encrypted backup envelope header or truncated payload")
         snap_id_found = clean_name[: -len(".tar.gz.pcenc")]
     else:
-        with tempfile.TemporaryDirectory(prefix="pc-recv-") as td:
-            tmp_verify = Path(td) / clean_name
-            tmp_verify.write_bytes(raw)
-            manifest, _entries = read_and_verify_snapshot_archive(tmp_verify)
-            snap_id_found = str(manifest.get("snapshot_id", ""))
+        manifest, _files = scan_snapshot_bytes(raw)
+        snap_id_found = str(manifest.get("snapshot_id", ""))
 
     dest = backup_dir / clean_name
     _atomic_write_bytes(dest, raw, mode=0o600)
