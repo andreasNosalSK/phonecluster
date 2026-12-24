@@ -1,0 +1,34 @@
+{
+  "name": "christmas-at-home-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "mealie",
+    "wishlist",
+    "etherpad",
+    "stack"
+  ],
+  "hardware_notes": "Mealie holds the recipes and menu, Etherpad the list of who brings what, Wishlist the gifts. First change Mealie's public login.",
+  "description": "Christmas at home: the menu, who brings what, and secret gift lists",
+  "spread": true,
+  "services": [
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wishlist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

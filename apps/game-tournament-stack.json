@@ -1,0 +1,34 @@
+{
+  "name": "game-tournament-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "grist",
+    "drawio",
+    "owncast",
+    "stack"
+  ],
+  "hardware_notes": "Enter players and results in Grist, draw the bracket in draw.io and save it as a file, show the final live on Owncast. First make the player table in Grist. Streaming needs a PC with OBS.",
+  "description": "Run a tournament: results table, bracket and a live stream",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "owncast",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

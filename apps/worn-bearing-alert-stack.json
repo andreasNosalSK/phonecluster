@@ -1,0 +1,41 @@
+{
+  "name": "worn-bearing-alert-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "vibration-fft-analyzer",
+    "questdb",
+    "ntfy-alerts",
+    "nodered-plc-lab",
+    "stack"
+  ],
+  "hardware_notes": "An accelerometer, for example in an old phone, sends readings to the vibration app. Build a Node-RED flow that reads its peaks, stores them in QuestDB and sends an ntfy message. Record a healthy machine first.",
+  "description": "Notice a worn bearing by its vibration before the machine stops",
+  "spread": true,
+  "services": [
+    {
+      "app": "vibration-fft-analyzer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "questdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "ai-print-failure-watch-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "octoprint",
+    "go2rtc-camera-hub",
+    "printguard",
+    "stack"
+  ],
+  "hardware_notes": "OctoPrint runs the printer over USB and go2rtc shows the camera. Add the camera and OctoPrint in PrintGuard, which looks for spaghetti on the phone itself. Finish OctoPrint's setup page first. Never leave a printer alone.",
+  "description": "A local AI that watches the 3D printer and spots failed prints",
+  "spread": true,
+  "services": [
+    {
+      "app": "octoprint",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printguard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

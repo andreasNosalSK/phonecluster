@@ -1,0 +1,34 @@
+{
+  "name": "worksheet-maker-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "drawio",
+    "languagetool",
+    "bentopdf",
+    "stack"
+  ],
+  "hardware_notes": "Draw the sheet in draw.io, check its text with the LanguageTool browser add-on and join pages in BentoPDF. Save your files yourself: draw.io and BentoPDF keep nothing on the phone.",
+  "description": "Make worksheets: draw, check the spelling and join the PDFs",
+  "spread": true,
+  "services": [
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

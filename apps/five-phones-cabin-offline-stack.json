@@ -1,0 +1,48 @@
+{
+  "name": "five-phones-cabin-offline-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "jellyfin",
+    "kavita",
+    "navidrome",
+    "kiwix-offline-wiki",
+    "scribble-rs",
+    "stack"
+  ],
+  "hardware_notes": "For 5 phones, one with 4 GB for Jellyfin (up to 2048 MB). There a Wi-Fi router is enough. First, at home, install all apps and copy films, books, music and a Wikipedia file for Kiwix.",
+  "description": "Five phones for a cabin without internet: films, books, music and a game",
+  "spread": true,
+  "services": [
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kavita",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

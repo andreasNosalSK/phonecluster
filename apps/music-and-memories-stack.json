@@ -1,0 +1,27 @@
+{
+  "name": "music-and-memories-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "swingmusic",
+    "pigallery2",
+    "stack"
+  ],
+  "hardware_notes": "Swing Music plays the songs of their youth, PiGallery2 shows old family photos on a tablet. First: open Swing Music to create the admin, change PiGallery2's login admin / admin, then copy in songs and photos.",
+  "description": "Songs and photos from earlier days for someone with memory loss",
+  "spread": true,
+  "services": [
+    {
+      "app": "swingmusic",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

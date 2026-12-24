@@ -1,0 +1,41 @@
+{
+  "name": "clan-headquarters-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "matrix-conduit",
+    "element-web",
+    "radicale",
+    "dokuwiki",
+    "stack"
+  ],
+  "hardware_notes": "Element is the chat page for Conduit; new members need its sign-up token. Radicale holds the match dates, with one shared login. Create the DokuWiki admin at /install.php first.",
+  "description": "Chat, match calendar and a wiki for your clan or guild",
+  "spread": true,
+  "services": [
+    {
+      "app": "matrix-conduit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "element-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

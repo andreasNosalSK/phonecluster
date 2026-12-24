@@ -1,0 +1,34 @@
+{
+  "name": "old-disks-cleanup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "copyparty",
+    "homebox",
+    "restic-rest-server",
+    "stack"
+  ],
+  "hardware_notes": "Upload each disk to its own Copyparty folder, write in Homebox what was on it and where it lies, and send a restic copy from your computer to the backup server. Start by putting a number on every disk.",
+  "description": "Empty old disks, CDs and USB sticks into one place and keep a list",
+  "spread": true,
+  "services": [
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

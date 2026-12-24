@@ -1,0 +1,34 @@
+{
+  "name": "open-data-lab-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "clickhouse",
+    "dbgate",
+    "marimo",
+    "stack"
+  ],
+  "hardware_notes": "ClickHouse counts through millions of rows, DbGate runs the SQL and marimo notebooks can ask ClickHouse over HTTP (8124). Give ClickHouse the phone with the most memory and import one CSV file first.",
+  "description": "Load big open data tables and study them with SQL and Python",
+  "spread": true,
+  "services": [
+    {
+      "app": "clickhouse",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dbgate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

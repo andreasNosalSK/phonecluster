@@ -1,0 +1,34 @@
+{
+  "name": "project-planning-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "plantuml",
+    "kanboard",
+    "etherpad",
+    "stack"
+  ],
+  "hardware_notes": "PlantUML draws a Gantt timeline from short text, Kanboard tracks the tasks, Etherpad holds notes the team writes together. First change Kanboard's public login admin / admin.",
+  "description": "Plan a project: timeline, task board and shared notes",
+  "spread": true,
+  "services": [
+    {
+      "app": "plantuml",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

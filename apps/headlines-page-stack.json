@@ -1,0 +1,34 @@
+{
+  "name": "headlines-page-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "glance",
+    "fusion-rss",
+    "shiori",
+    "stack"
+  ],
+  "hardware_notes": "Light enough for very old phones. Glance is the start page, Fusion reads your feeds and Shiori keeps pages offline. First add your own Shiori account, because it starts with a public login.",
+  "description": "Headlines and weather on one page, plus a feed reader",
+  "spread": true,
+  "services": [
+    {
+      "app": "glance",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "fusion-rss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shiori",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "outage-logbook-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "gotify",
+    "uptime-kuma",
+    "otterwiki",
+    "stack"
+  ],
+  "hardware_notes": "Uptime Kuma watches your apps, Gotify tells your Android phone, the wiki keeps a page per outage. First register in the wiki: the first account is the admin. Then add Gotify as a notification in Uptime Kuma.",
+  "description": "Hear about outages and write down how you fixed them",
+  "spread": true,
+  "services": [
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "otterwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

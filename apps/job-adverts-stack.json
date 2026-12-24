@@ -1,0 +1,34 @@
+{
+  "name": "job-adverts-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "changedetection",
+    "readeck",
+    "tasks-md",
+    "stack"
+  ],
+  "hardware_notes": "changedetection watches the job pages of companies, Readeck keeps a copy of an advert, Tasks.md is a board for applications, without a login. Open Readeck first: the first visitor becomes admin.",
+  "description": "Notice new job adverts and keep track of applications",
+  "spread": true,
+  "services": [
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "readeck",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tasks-md",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

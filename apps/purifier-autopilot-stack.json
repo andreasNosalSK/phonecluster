@@ -1,0 +1,36 @@
+{
+  "name": "purifier-autopilot-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "tuya-local-bridge",
+    "air-quality-ai-guardian",
+    "usb-pm-sds011-bridge",
+    "stack"
+  ],
+  "hardware_notes": "Needs an SDS011 USB dust sensor and a Tuya purifier with its local key. The sensor reports to the air hub by itself. Add the purifier in the Tuya bridge, then register it in the air hub through its web API.",
+  "description": "Air purifier that speeds up when dust rises, without a cloud",
+  "spread": true,
+  "services": [
+    {
+      "app": "tuya-local-bridge",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "air-quality-ai-guardian",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "usb-pm-sds011-bridge",
+      "env": {
+        "AIR_QUALITY_HUB_URL": "http://{{service:air-quality-ai-guardian}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

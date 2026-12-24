@@ -1,0 +1,34 @@
+{
+  "name": "volunteer-day-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "grist",
+    "mumble-server",
+    "wiki-go",
+    "stack"
+  ],
+  "hardware_notes": "Plan shifts in Grist, talk between posts with a Mumble app, and put instructions in Wiki-Go. Change Wiki-Go's public login admin / admin first, then give helpers the Mumble server password.",
+  "description": "Volunteer day: shift table, voice channel and how-to pages",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wiki-go",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "school-play-video-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "docuseal",
+    "owncast",
+    "psitransfer",
+    "stack"
+  ],
+  "hardware_notes": "DocuSeal collects the parents' signatures, Owncast shows the play live in a second room, PsiTransfer hands out the recording by link. First: open DocuSeal, as the first visitor becomes admin. Record in OBS.",
+  "description": "Film the school play: consent forms, live picture and the recording",
+  "spread": true,
+  "services": [
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "owncast",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

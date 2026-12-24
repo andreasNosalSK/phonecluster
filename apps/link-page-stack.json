@@ -1,0 +1,27 @@
+{
+  "name": "link-page-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "flame",
+    "shlink",
+    "stack"
+  ],
+  "hardware_notes": "Edit the page in Flame in your browser and mark the links guests may see as public. Shlink makes the short links through its API; set DEFAULT_DOMAIN to the address visitors use.",
+  "description": "One page with all your links, plus short links that count visits",
+  "spread": true,
+  "services": [
+    {
+      "app": "flame",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shlink",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

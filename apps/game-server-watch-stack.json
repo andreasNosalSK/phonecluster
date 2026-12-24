@@ -1,0 +1,41 @@
+{
+  "name": "game-server-watch-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "openttd",
+    "mindustry",
+    "uptime-kuma",
+    "gotify",
+    "stack"
+  ],
+  "hardware_notes": "OpenTTD builds railways, Mindustry defends a base. In Uptime Kuma add TCP checks for ports 3979 and 6567, then add Gotify as a notification to get messages on your phone.",
+  "description": "Two free game servers and a message when one goes down",
+  "spread": true,
+  "services": [
+    {
+      "app": "openttd",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mindustry",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

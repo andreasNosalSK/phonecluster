@@ -1,0 +1,34 @@
+{
+  "name": "contract-deadlines-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "ntfy-alerts",
+    "wallos",
+    "papra",
+    "stack"
+  ],
+  "hardware_notes": "Wallos lists contracts with cost and dates, Papra keeps the papers, ntfy brings reminders to your phone. Create the Wallos admin first and add ntfy in its settings.",
+  "description": "Never miss the date to cancel or renew a contract",
+  "spread": true,
+  "services": [
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wallos",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

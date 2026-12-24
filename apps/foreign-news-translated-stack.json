@@ -1,0 +1,34 @@
+{
+  "name": "foreign-news-translated-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "libretranslate",
+    "ntfy-alerts",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Build an n8n flow: read a news feed, translate it with LibreTranslate, send it to ntfy with its login. English, German, Spanish and French are set up; the models (about 1 GB) download on first start.",
+  "description": "Headlines from other countries, translated and sent to your phone",
+  "spread": true,
+  "services": [
+    {
+      "app": "libretranslate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

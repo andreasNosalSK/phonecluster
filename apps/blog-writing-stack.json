@@ -1,0 +1,34 @@
+{
+  "name": "blog-writing-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "ghost-blog",
+    "languagetool",
+    "mazanoke",
+    "stack"
+  ],
+  "hardware_notes": "Ghost is the blog, LanguageTool checks the text through its browser add-on and Mazanoke shrinks photos before you upload them. Open /ghost first to create the owner. LanguageTool needs about 1 GB RAM.",
+  "description": "Write blog posts with fewer typos and smaller pictures",
+  "spread": true,
+  "services": [
+    {
+      "app": "ghost-blog",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "safe-https-for-money-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "vaultwarden",
+    "actual-budget",
+    "caddy-local-https",
+    "stack"
+  ],
+  "hardware_notes": "Vaultwarden and Actual Budget only work fully over HTTPS, and Caddy provides it on port 8444. First add a route for each app to the Caddyfile, then trust Caddy's certificate on your devices.",
+  "description": "Passwords and household budget over a secure connection",
+  "spread": true,
+  "services": [
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "actual-budget",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "caddy-local-https",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

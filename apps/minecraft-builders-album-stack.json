@@ -1,0 +1,34 @@
+{
+  "name": "minecraft-builders-album-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "minecraft-bedrock",
+    "pigallery2",
+    "tasks-md",
+    "stack"
+  ],
+  "hardware_notes": "Phones, consoles and Windows players join with an Xbox account. Plan builds in Tasks.md, put screenshots in PiGallery2's images folder. Change the PiGallery2 login admin / admin first.",
+  "description": "A Minecraft world with a building list and an album of screenshots",
+  "spread": true,
+  "services": [
+    {
+      "app": "minecraft-bedrock",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tasks-md",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

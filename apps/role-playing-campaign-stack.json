@@ -1,0 +1,34 @@
+{
+  "name": "role-playing-campaign-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "otterwiki",
+    "wbo-whiteboard",
+    "mumble-server",
+    "stack"
+  ],
+  "hardware_notes": "The wiki keeps the story and characters, WBO is a live board for maps, Mumble is for talking. Register in the wiki first: the first account is the admin and approves the players.",
+  "description": "Run a tabletop role-playing campaign with a wiki, maps and voice",
+  "spread": true,
+  "services": [
+    {
+      "app": "otterwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wbo-whiteboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "survey-project-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "grist",
+    "rstudio",
+    "hedgedoc",
+    "stack"
+  ],
+  "hardware_notes": "Collect answers in Grist, download the table as CSV and upload it to RStudio, then write the report together in HedgeDoc. Start with one Grist column per question; each writer registers in HedgeDoc.",
+  "description": "Survey answers in tables, statistics in R and a shared report",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "rstudio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "hedgedoc",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

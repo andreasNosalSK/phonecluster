@@ -1,0 +1,34 @@
+{
+  "name": "babysitter-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "babybuddy",
+    "wiki-go",
+    "mediamtx-cam-hub",
+    "stack"
+  ],
+  "hardware_notes": "Wiki-Go holds rules and phone numbers, Baby Buddy the feeds and sleep, MediaMTX shows a camera that sends RTSP video. First change the public admin / admin login in Wiki-Go and Baby Buddy.",
+  "description": "For the babysitter: house rules, last feed and a baby camera",
+  "spread": true,
+  "services": [
+    {
+      "app": "babybuddy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wiki-go",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

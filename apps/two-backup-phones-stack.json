@@ -1,0 +1,41 @@
+{
+  "name": "two-backup-phones-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "restic-rest-server",
+    "versitygw",
+    "healthchecks",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Let restic on your computer save to the restic server and, as a second job, to Versity as S3 storage. Each job pings Healthchecks, which can warn you through ntfy. First check that the two storage apps are on different phones.",
+  "description": "Backups on two phones, so one of them may break",
+  "spread": true,
+  "services": [
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "versitygw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "own-domain-watch-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "ddns-updater",
+    "uptime-kuma",
+    "gotify",
+    "stack"
+  ],
+  "hardware_notes": "DDNS Updater follows your changing internet address; put your domain in its config.json first. Uptime Kuma checks your site and its certificate. Add Gotify as a notification in Uptime Kuma.",
+  "description": "Keep your web address pointing home and hear when it breaks",
+  "spread": true,
+  "services": [
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "dns-learning-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "technitium-dns",
+    "unbound-dns",
+    "whoami",
+    "stack"
+  ],
+  "hardware_notes": "Create a zone in Technitium (web page on 5380) and point a name at the whoami page. Then enter Unbound's address and port 5335 as Technitium's forwarder and compare the answers.",
+  "description": "Learn how names turn into addresses",
+  "spread": true,
+  "services": [
+    {
+      "app": "technitium-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "unbound-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "whoami",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

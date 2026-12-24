@@ -1,0 +1,44 @@
+{
+  "name": "book-club-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "calibre-web",
+    "etherpad",
+    "valkey",
+    "yamtrack",
+    "stack"
+  ],
+  "hardware_notes": "Calibre-Web lends the books, Etherpad collects questions, Yamtrack lists what each member has read (Valkey is its helper; book search needs internet). First change Calibre-Web's public login admin / admin123.",
+  "description": "Book club: shared e-books, discussion notes and a reading list",
+  "spread": true,
+  "services": [
+    {
+      "app": "calibre-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "yamtrack",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

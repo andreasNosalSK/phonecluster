@@ -1,0 +1,51 @@
+{
+  "name": "battery-cell-test-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "mosquitto",
+    "questdb",
+    "nodered-plc-lab",
+    "esphome-builder",
+    "homebox",
+    "stack"
+  ],
+  "hardware_notes": "An ESPHome tester sends voltage and current to Mosquitto. Build a Node-RED flow that saves them in QuestDB, and note each cell in Homebox. Test the tester with one cell first and never leave cells alone.",
+  "description": "Test old rechargeable cells, record the capacity and sort them",
+  "spread": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "questdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

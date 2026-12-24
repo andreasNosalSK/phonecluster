@@ -1,0 +1,34 @@
+{
+  "name": "voice-memos-to-notes-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "localai",
+    "memos-notes",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Install a small Whisper model in LocalAI. Build an n8n flow that takes a recording, asks LocalAI for the text and saves it in Memos with an access token. Short memos work best. Open n8n first to claim it.",
+  "description": "Turn spoken memos into written notes without a cloud",
+  "spread": true,
+  "services": [
+    {
+      "app": "localai",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

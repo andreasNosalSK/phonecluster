@@ -1,0 +1,34 @@
+{
+  "name": "flyer-links-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "ddns-updater",
+    "shlink",
+    "liwan",
+    "stack"
+  ],
+  "hardware_notes": "Shlink counts clicks per short link, Liwan counts website visitors, DDNS Updater keeps your domain pointed home. Visitors must be able to reach both from outside. First set DEFAULT_DOMAIN in Shlink and LIWAN_BASE_URL in Liwan.",
+  "description": "See which flyer or link brings visitors to your website",
+  "spread": true,
+  "services": [
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shlink",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "liwan",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

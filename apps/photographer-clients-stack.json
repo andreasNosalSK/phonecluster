@@ -1,0 +1,34 @@
+{
+  "name": "photographer-clients-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "docuseal",
+    "mazanoke",
+    "gokapi",
+    "stack"
+  ],
+  "hardware_notes": "DocuSeal gets the agreement signed, Mazanoke makes small previews, Gokapi gives out the finished pictures by a link that expires. First: open DocuSeal and Gokapi and finish their setup.",
+  "description": "For photographers: signed agreements, previews and expiring downloads",
+  "spread": true,
+  "services": [
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gokapi",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

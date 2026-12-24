@@ -1,0 +1,34 @@
+{
+  "name": "club-treasurer-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "ezbookkeeping",
+    "grist",
+    "papra",
+    "stack"
+  ],
+  "hardware_notes": "ezBookkeeping is the cash book, a Grist table shows who has paid, Papra keeps the receipts searchable. First create your Papra account.",
+  "description": "Treasurer: cash book, paid member fees and receipts for the audit",
+  "spread": true,
+  "services": [
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

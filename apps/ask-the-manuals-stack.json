@@ -1,0 +1,34 @@
+{
+  "name": "ask-the-manuals-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "localai",
+    "qdrant",
+    "flowise",
+    "stack"
+  ],
+  "hardware_notes": "Install a small chat model and an embedding model in LocalAI. In Flowise upload the PDFs, store them in Qdrant and connect LocalAI. Reading in many pages takes hours. Open Flowise first: the first visitor becomes admin.",
+  "description": "Ask questions about your manuals and house rules",
+  "spread": true,
+  "services": [
+    {
+      "app": "localai",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "qdrant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flowise",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "computer-upkeep-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "semaphore",
+    "healthchecks",
+    "beszel-hub",
+    "stack"
+  ],
+  "hardware_notes": "Semaphore runs Ansible playbooks, Healthchecks notices a run that never came, Beszel shows load and disk space. First install the Beszel agent on each computer, then end each playbook with a call to Healthchecks.",
+  "description": "Update your computers on a schedule and see that it worked",
+  "spread": true,
+  "services": [
+    {
+      "app": "semaphore",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "beszel-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

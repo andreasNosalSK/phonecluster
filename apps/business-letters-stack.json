@@ -1,0 +1,34 @@
+{
+  "name": "business-letters-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "languagetool",
+    "libreoffice",
+    "bentopdf",
+    "stack"
+  ],
+  "hardware_notes": "Write in LibreOffice and enter http://<phone>:8010/v2 as the LanguageTool server in its options to check spelling. BentoPDF signs and joins PDFs. LibreOffice and LanguageTool need about 1 GB each.",
+  "description": "Write letters, check the spelling and send them as PDF",
+  "spread": true,
+  "services": [
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "libreoffice",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

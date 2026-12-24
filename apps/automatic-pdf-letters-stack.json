@@ -1,0 +1,34 @@
+{
+  "name": "automatic-pdf-letters-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "gotenberg",
+    "sftpgo",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "n8n fills in your template, Gotenberg makes the PDF and SFTPGo stores it. Create the n8n owner first, then enter the Gotenberg login and an SFTPGo user there. Gotenberg needs 1 GB RAM or more.",
+  "description": "Letters and reports that turn into PDF files by themselves",
+  "spread": true,
+  "services": [
+    {
+      "app": "gotenberg",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sftpgo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

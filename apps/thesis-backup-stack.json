@@ -1,0 +1,34 @@
+{
+  "name": "thesis-backup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "rclone-webdav",
+    "syncthing",
+    "restic-rest-server",
+    "stack"
+  ],
+  "hardware_notes": "Zotero can keep its PDFs on the WebDAV folder, Syncthing holds the thesis folder on laptop and PC, and restic on your laptop saves daily versions to the restic server. Set up the daily backup first.",
+  "description": "Your thesis, its sources and last week's version, all safe",
+  "spread": true,
+  "services": [
+    {
+      "app": "rclone-webdav",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

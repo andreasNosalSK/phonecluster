@@ -1,0 +1,34 @@
+{
+  "name": "new-search-results-alert-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "searxng",
+    "ntfy-alerts",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Build an n8n flow that asks SearXNG for your topic once a day (its JSON output is on), keeps only new links and sends them to ntfy with its login. Do not search too often, or search engines block you.",
+  "description": "Get a message when something new about a topic is on the web",
+  "spread": true,
+  "services": [
+    {
+      "app": "searxng",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

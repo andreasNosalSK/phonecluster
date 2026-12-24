@@ -1,0 +1,34 @@
+{
+  "name": "association-office-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "grist",
+    "docuseal",
+    "etherpad",
+    "stack"
+  ],
+  "hardware_notes": "Grist holds the member list, DocuSeal has the membership form to fill in and sign, Etherpad is for writing minutes together. Copy new members into Grist by hand. Create the DocuSeal admin first.",
+  "description": "Association: member list, membership forms and minutes",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

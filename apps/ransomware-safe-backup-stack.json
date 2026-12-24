@@ -1,0 +1,29 @@
+{
+  "name": "ransomware-safe-backup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "restic-rest-server",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "The restic server only accepts new data here: a computer can add backups but not remove them, so watch the free space. Keep the backup password in Vaultwarden (needs an https address), and test one restore first.",
+  "description": "Backups that a virus on your computer cannot delete",
+  "spread": true,
+  "services": [
+    {
+      "app": "restic-rest-server",
+      "env": {
+        "OPTIONS": "--private-repos --append-only"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

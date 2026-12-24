@@ -99,7 +99,7 @@ class TestTemplates(unittest.TestCase):
                         ports.update({int(p.get("expose") or p["internal"]), int(p["internal"])})
                     ports.update(int(v) for v in (svc.get("env") or {}).values() if str(v).isdigit())
                 text = raw["hardware_notes"] + " " + raw.get("description", "")
-                mentioned = {int(x) for x in re.findall(r"(?<![\d.])(\d{4,5})(?![\d.])", text)}
+                mentioned = {int(x) for x in re.findall(r"(?<![\d.])(\d{4,5})(?![\d.]| ?[MG]B)", text)}
                 self.assertEqual(mentioned - ports, set(), "notes name a port none of its apps use")
 
 

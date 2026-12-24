@@ -1,0 +1,41 @@
+{
+  "name": "settling-an-estate-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "kanboard",
+    "papra",
+    "homebox",
+    "ihatemoney",
+    "stack"
+  ],
+  "hardware_notes": "Kanboard holds the tasks, Papra the papers, Homebox the belongings and who gets them, I Hate Money the costs. First change Kanboard's admin / admin login.",
+  "description": "After a death: what to do, papers, belongings and shared costs",
+  "spread": true,
+  "services": [
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

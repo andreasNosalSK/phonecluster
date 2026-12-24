@@ -1,0 +1,34 @@
+{
+  "name": "network-settings-backup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "sftpgo",
+    "devops-forgejo",
+    "healthchecks",
+    "stack"
+  ],
+  "hardware_notes": "Devices that can send files by SFTP save their settings to SFTPGo. Commit them to a private Forgejo repository to see what changed. Your scripts ping Healthchecks. First create an SFTPGo user per device.",
+  "description": "Settings of your router, switch and servers, with every older version",
+  "spread": true,
+  "services": [
+    {
+      "app": "sftpgo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

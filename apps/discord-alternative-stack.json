@@ -1,0 +1,41 @@
+{
+  "name": "discord-alternative-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "mumble-server",
+    "matrix-conduit",
+    "element-web",
+    "owncast",
+    "stack"
+  ],
+  "hardware_notes": "Mumble is for voice, Element with Conduit for text, Owncast for showing a game live from OBS. They have separate logins. First give your friends the Mumble password and Conduit sign-up token.",
+  "description": "Voice, text chat and live video for your group, without Discord",
+  "spread": true,
+  "services": [
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "matrix-conduit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "element-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "owncast",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

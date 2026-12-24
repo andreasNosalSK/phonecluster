@@ -1,0 +1,34 @@
+{
+  "name": "searchable-catalogue-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "pocketbase",
+    "meilisearch",
+    "static-site",
+    "stack"
+  ],
+  "hardware_notes": "PocketBase stores the items, Meilisearch finds them and the static site shows your page. Create the items table in PocketBase first, then copy it to Meilisearch with a script and use a search-only key in the page.",
+  "description": "A small web catalogue with a search box that forgives typos",
+  "spread": true,
+  "services": [
+    {
+      "app": "pocketbase",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "meilisearch",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

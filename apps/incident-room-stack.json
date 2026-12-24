@@ -1,0 +1,34 @@
+{
+  "name": "incident-room-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "mumble-server",
+    "etherpad",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Mumble is the voice room, Etherpad the shared incident notes, Uptime Kuma shows what is down. First give everyone the Mumble and Etherpad logins (pc apps credentials) before you need them.",
+  "description": "Talk and take notes together while something is down",
+  "spread": true,
+  "services": [
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

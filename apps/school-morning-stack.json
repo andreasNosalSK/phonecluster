@@ -1,0 +1,34 @@
+{
+  "name": "school-morning-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "radicale",
+    "magicmirror",
+    "donetick",
+    "stack"
+  ],
+  "hardware_notes": "Radicale holds the timetable, Donetick the daily jobs, MagicMirror is the wall screen. First add the Radicale calendar address and login to MagicMirror's config.js, so lessons show up.",
+  "description": "School mornings: timetable on the wall, and who packs what",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

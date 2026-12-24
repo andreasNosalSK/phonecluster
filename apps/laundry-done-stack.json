@@ -1,0 +1,27 @@
+{
+  "name": "laundry-done-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "gotify",
+    "stack"
+  ],
+  "hardware_notes": "Home Assistant reads a smart plug that measures power and sees when the machine stops. Create an app token in Gotify and add it to Home Assistant as a REST notification.",
+  "description": "A message when the washing machine or dryer has finished",
+  "spread": true,
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

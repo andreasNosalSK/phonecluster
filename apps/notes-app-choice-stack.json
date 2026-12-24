@@ -1,0 +1,41 @@
+{
+  "name": "notes-app-choice-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "memos-notes",
+    "jotty",
+    "trilium",
+    "silverbullet",
+    "stack"
+  ],
+  "hardware_notes": "Memos is for short notes, Jotty for checklists, Trilium for a large tree of notes and SilverBullet for linked Markdown pages. Open Jotty, Trilium and SilverBullet first to set your logins.",
+  "description": "Four note apps to try before you move your notes",
+  "spread": true,
+  "services": [
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jotty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "silverbullet",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

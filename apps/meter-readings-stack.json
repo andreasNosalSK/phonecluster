@@ -1,0 +1,27 @@
+{
+  "name": "meter-readings-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "grist",
+    "wallos",
+    "stack"
+  ],
+  "hardware_notes": "Type readings into a Grist table and chart the use; Wallos lists the monthly payments. No sensor needed. First create the admin in Wallos, because the first visitor gets that account.",
+  "description": "Write down power, gas and water, and compare with what you pay",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wallos",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

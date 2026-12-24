@@ -1,0 +1,34 @@
+{
+  "name": "login-gate-lab-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "whoami",
+    "caddy-local-https",
+    "tinyauth",
+    "stack"
+  ],
+  "hardware_notes": "whoami is the test page and shows every header it gets. Caddy adds HTTPS, Tinyauth asks for the login. Give Tinyauth its name auth.phone.home.arpa first, then add a forward_auth rule to the Caddyfile.",
+  "description": "Learn to put a login in front of a web page",
+  "spread": true,
+  "services": [
+    {
+      "app": "whoami",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "caddy-local-https",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "tinyauth",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

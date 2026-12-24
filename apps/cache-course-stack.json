@@ -1,0 +1,41 @@
+{
+  "name": "cache-course-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "postgres-db",
+    "memcached",
+    "valkey",
+    "redisinsight",
+    "stack"
+  ],
+  "hardware_notes": "Run a slow query in PostgreSQL, then keep its answer in Memcached or Valkey and time it again. Add Valkey in Redis Insight to see the keys. Memcached has no login, so limit who can reach it.",
+  "description": "Measure how much a cache speeds up a slow database query",
+  "spread": true,
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memcached",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "redisinsight",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

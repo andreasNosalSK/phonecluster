@@ -1,0 +1,34 @@
+{
+  "name": "train-commute-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "audiobookshelf",
+    "readeck",
+    "metube",
+    "stack"
+  ],
+  "hardware_notes": "Audiobookshelf fetches podcasts and its app keeps them offline, Readeck saves articles, MeTube downloads videos to save on your phone. Fill them at home. MeTube has no login: use allow-from.",
+  "description": "Podcasts, articles and videos to take along on the train",
+  "spread": true,
+  "services": [
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "readeck",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "metube",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

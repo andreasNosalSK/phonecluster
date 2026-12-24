@@ -1,0 +1,34 @@
+{
+  "name": "lose-weight-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "mealie",
+    "beaver-habits",
+    "grist",
+    "stack"
+  ],
+  "hardware_notes": "Plan meals in Mealie, tick off walks and water in Beaver Habits, and enter your weight in a Grist table to chart it. First change Mealie's public login. You type the numbers in yourself.",
+  "description": "Lose weight: planned meals, daily habits and a weight chart",
+  "spread": true,
+  "services": [
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "beaver-habits",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

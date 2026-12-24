@@ -1,0 +1,44 @@
+{
+  "name": "ai-paper-sorting-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "valkey",
+    "paperless-ngx",
+    "ollama",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Paperless reads the scans. Build an n8n flow that sends the text of new papers to Ollama and writes a title back. Pull a 1-3B model first; allow minutes per letter and check the results. Open n8n first to claim it.",
+  "description": "Scanned letters that get a title suggested by a local AI",
+  "spread": true,
+  "services": [
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "paperless-ngx",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "name": "price-history-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "influxdb",
+    "n8n",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "An n8n workflow you build reads a price on a schedule and writes it to InfluxDB; Grafana is already connected to InfluxDB. Open n8n first: the first visitor becomes the owner. Needs internet.",
+  "description": "Keep the price of things you watch as a graph",
+  "spread": true,
+  "services": [
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

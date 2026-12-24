@@ -1,0 +1,41 @@
+{
+  "name": "everyday-privacy-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "searxng",
+    "radicale",
+    "memos-notes",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "SearXNG searches, Radicale syncs calendar and contacts, Memos keeps notes, Vaultwarden holds passwords. Start with Radicale: add it as a CalDAV account on your phone. Vaultwarden needs HTTPS.",
+  "description": "Search, calendar, contacts, notes and passwords kept at home",
+  "spread": true,
+  "services": [
+    {
+      "app": "searxng",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

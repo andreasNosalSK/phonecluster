@@ -1,0 +1,34 @@
+{
+  "name": "language-class-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "scribble-rs",
+    "etherpad",
+    "languagetool",
+    "stack"
+  ],
+  "hardware_notes": "Pupils guess drawn words in Scribble.rs and write together in Etherpad. LanguageTool checks grammar in a browser add-on: point it at http://<phone>:8010/v2 first.",
+  "description": "Language lessons with a drawing game and shared writing",
+  "spread": true,
+  "services": [
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

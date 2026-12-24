@@ -1,0 +1,34 @@
+{
+  "name": "pet-records-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "papra",
+    "grocy",
+    "ezbookkeeping",
+    "stack"
+  ],
+  "hardware_notes": "Papra keeps vaccination papers, Grocy the food stock and repeating jobs, ezBookkeeping the vet bills. First change Grocy's admin / admin login.",
+  "description": "Pet papers, food stock, worming dates and what the vet costs",
+  "spread": true,
+  "services": [
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

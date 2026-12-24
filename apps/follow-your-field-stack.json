@@ -1,0 +1,34 @@
+{
+  "name": "follow-your-field-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "commafeed",
+    "changedetection",
+    "pdfding",
+    "stack"
+  ],
+  "hardware_notes": "CommaFeed reads the feeds of journals, changedetection watches pages without a feed and PdfDing keeps the papers you download. Open CommaFeed first: the first visit creates the admin.",
+  "description": "See new papers and calls in your research field",
+  "spread": true,
+  "services": [
+    {
+      "app": "commafeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pdfding",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

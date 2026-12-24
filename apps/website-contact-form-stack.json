@@ -1,0 +1,34 @@
+{
+  "name": "website-contact-form-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "static-site",
+    "gotify",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "The static site shows the form, an n8n webhook receives it and Gotify tells your Android phone. Create the n8n owner first, then connect the three with a webhook address and a Gotify app token.",
+  "description": "A contact form for your website with a message on your phone",
+  "spread": true,
+  "services": [
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

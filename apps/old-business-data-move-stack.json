@@ -1,0 +1,34 @@
+{
+  "name": "old-business-data-move-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "firebird",
+    "mariadb-db",
+    "dbgate",
+    "stack"
+  ],
+  "hardware_notes": "Firebird holds a copy of the old data, MariaDB is the new home and DbGate opens both in the browser. Add the two connections in DbGate first, and only ever work on a copy.",
+  "description": "Move tables from an old Firebird program to MariaDB",
+  "spread": true,
+  "services": [
+    {
+      "app": "firebird",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dbgate",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

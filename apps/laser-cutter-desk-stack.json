@@ -1,0 +1,34 @@
+{
+  "name": "laser-cutter-desk-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "inkscape",
+    "copyparty",
+    "homebox",
+    "stack"
+  ],
+  "hardware_notes": "Draw in Inkscape and save SVG or DXF. Copyparty keeps finished files for the cutter's computer, Homebox lists wood, acrylic and vinyl. Inkscape needs about 1 GB of memory. You move files between the apps.",
+  "description": "Laser and vinyl cutting: drawings, finished files and sheet stock",
+  "spread": true,
+  "services": [
+    {
+      "app": "inkscape",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

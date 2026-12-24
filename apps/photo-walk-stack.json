@@ -1,0 +1,34 @@
+{
+  "name": "photo-walk-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "pairdrop",
+    "mazanoke",
+    "pigallery2",
+    "stack"
+  ],
+  "hardware_notes": "Back on the same Wi-Fi, swap shots with PairDrop, shrink them in the browser with Mazanoke, and copy the best into PiGallery 2's images folder. First change PiGallery's public login admin / admin.",
+  "description": "Photo walk: swap pictures, shrink them and show the best",
+  "spread": true,
+  "services": [
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

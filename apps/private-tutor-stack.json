@@ -1,0 +1,34 @@
+{
+  "name": "private-tutor-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "radicale",
+    "wbo-whiteboard",
+    "trilium",
+    "stack"
+  ],
+  "hardware_notes": "Radicale syncs lesson dates with your calendar app, tutor and pupil draw on the same WBO board, and Trilium keeps notes on each pupil. Set the Trilium password first.",
+  "description": "Private lessons: dates, a shared board and notes per pupil",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wbo-whiteboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "website-tester-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "mailpit",
+    "kanboard",
+    "firefox",
+    "stack"
+  ],
+  "hardware_notes": "Firefox on a phone is a clean browser, Mailpit catches mail from the test site and Kanboard collects bugs with screenshots. Change Kanboard's admin / admin login first. Firefox needs 1 GB RAM.",
+  "description": "Test a website like a new visitor and write down the bugs",
+  "spread": true,
+  "services": [
+    {
+      "app": "mailpit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "firefox",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

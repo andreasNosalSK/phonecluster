@@ -1,0 +1,34 @@
+{
+  "name": "too-big-to-upload-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "mazanoke",
+    "bentopdf",
+    "omni-tools",
+    "stack"
+  ],
+  "hardware_notes": "Mazanoke shrinks photos, BentoPDF shrinks PDFs and Omni-Tools handles videos. All three work inside your browser, so nothing is stored on the phones. Only Mazanoke asks for a login.",
+  "description": "Shrink photos, PDFs and videos until the upload form takes them",
+  "spread": true,
+  "services": [
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "omni-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

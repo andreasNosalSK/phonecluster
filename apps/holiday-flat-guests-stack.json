@@ -1,0 +1,41 @@
+{
+  "name": "holiday-flat-guests-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "static-site",
+    "radicale",
+    "donetick",
+    "homebox",
+    "stack"
+  ],
+  "hardware_notes": "Guests read your house guide on the static site, which has no login. Bookings go into Radicale, cleaning jobs into Donetick, linen and dishes into Homebox. Start with an index.html for the guide.",
+  "description": "Holiday flat: guest guide, bookings, cleaning jobs and inventory",
+  "spread": true,
+  "services": [
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

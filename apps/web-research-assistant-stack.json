@@ -1,0 +1,34 @@
+{
+  "name": "web-research-assistant-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "searxng",
+    "flowise",
+    "stack"
+  ],
+  "hardware_notes": "Pull a 1-3B model with tool support in Ollama. In Flowise, build a flow with the Ollama and SearXNG nodes and enter both addresses. Slow, and small models make mistakes. Open Flowise first: the first visitor becomes admin.",
+  "description": "A home AI helper that looks things up on the web first",
+  "spread": true,
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "searxng",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flowise",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

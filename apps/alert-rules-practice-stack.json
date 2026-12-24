@@ -1,0 +1,45 @@
+{
+  "name": "alert-rules-practice-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "pushgateway",
+    "prometheus",
+    "alertmanager",
+    "karma",
+    "stack"
+  ],
+  "hardware_notes": "Send a number to Pushgateway, let a Prometheus rule fire and see it in Karma. First add Alertmanager's address and a rule in docker-data/prometheus/config. Only Karma is connected to Alertmanager already.",
+  "description": "Learn Prometheus alarms by sending your own test numbers",
+  "spread": true,
+  "services": [
+    {
+      "app": "pushgateway",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {
+        "SCRAPE_TARGETS": "{{service:pushgateway}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "alertmanager",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "karma",
+      "env": {
+        "ALERTMANAGER_URI": "http://{{service:alertmanager}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

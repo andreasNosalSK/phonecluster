@@ -1,0 +1,34 @@
+{
+  "name": "spreadsheet-to-database-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "grist",
+    "postgres-db",
+    "dbgate",
+    "stack"
+  ],
+  "hardware_notes": "Import the spreadsheet into Grist, split it into linked tables, export them as CSV and load them into PostgreSQL with DbGate. Add PostgreSQL as a connection in DbGate first.",
+  "description": "Turn a messy spreadsheet into a proper database, step by step",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dbgate",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

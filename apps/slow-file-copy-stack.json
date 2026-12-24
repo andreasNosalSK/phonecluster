@@ -1,0 +1,34 @@
+{
+  "name": "slow-file-copy-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "samba-share",
+    "librespeed",
+    "netlab-packet-bench",
+    "stack"
+  ],
+  "hardware_notes": "Time a large copy to the Samba folder, then test the Wi-Fi in the browser with LibreSpeed and the line with iperf3 against the Packet Bench. If the tests are fast and the copy is slow, the phone's storage is the limit.",
+  "description": "Find out why copying files over the home network is so slow",
+  "spread": true,
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "librespeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "netlab-packet-bench",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

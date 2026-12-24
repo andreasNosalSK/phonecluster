@@ -1,0 +1,34 @@
+{
+  "name": "comic-collector-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "komga",
+    "homebox",
+    "wishlist",
+    "stack"
+  ],
+  "hardware_notes": "Komga shows your scans, Homebox lists the paper issues and the box they are in, and Wishlist holds the missing ones. Open Komga first to create the admin, then copy comics to its library folder.",
+  "description": "Read your scanned comics and list the issues you own or want",
+  "spread": true,
+  "services": [
+    {
+      "app": "komga",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wishlist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

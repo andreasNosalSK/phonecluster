@@ -1,0 +1,27 @@
+{
+  "name": "video-channels-in-peace-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "fusion-rss",
+    "metube",
+    "stack"
+  ],
+  "hardware_notes": "Fusion lists new videos from the channel feeds you add. Paste a video link into MeTube to download it and watch without adverts. MeTube has no login: limit it with allow-from. Both need internet.",
+  "description": "Follow video channels without an account or suggestions",
+  "spread": true,
+  "services": [
+    {
+      "app": "fusion-rss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "metube",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

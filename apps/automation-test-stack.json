@@ -1,0 +1,34 @@
+{
+  "name": "automation-test-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "wiremock",
+    "mailpit",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Build the workflow in n8n, let it call WireMock in place of the real service and send its mail to Mailpit on port 1025. Open n8n first: the first visitor becomes the owner.",
+  "description": "Try automations safely before they reach real customers",
+  "spread": true,
+  "services": [
+    {
+      "app": "wiremock",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mailpit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "name": "classroom-air-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "esphome-builder",
+    "prometheus",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Build a CO2 sensor per room with ESPHome and turn on its web_server and prometheus parts. Put the sensor addresses in the SCRAPE_TARGETS setting of Prometheus. Grafana is connected already.",
+  "description": "CO2 and temperature in every classroom, on one page",
+  "spread": true,
+  "services": [
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "PROMETHEUS_URL": "http://{{service:prometheus}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

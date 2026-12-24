@@ -1,0 +1,34 @@
+{
+  "name": "pocket-money-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "donetick",
+    "ezbookkeeping",
+    "wishlist",
+    "stack"
+  ],
+  "hardware_notes": "Donetick lists the jobs, ezBookkeeping has one account per child, Wishlist shows the goal. You enter the money yourself. First open Wishlist: the first visit creates the admin.",
+  "description": "Pocket money for children: jobs, savings and what they save for",
+  "spread": true,
+  "services": [
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wishlist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

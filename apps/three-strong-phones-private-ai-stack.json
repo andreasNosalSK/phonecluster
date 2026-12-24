@@ -1,0 +1,36 @@
+{
+  "name": "three-strong-phones-private-ai-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "big-agi",
+    "libretranslate",
+    "stack"
+  ],
+  "hardware_notes": "For 3 phones: 8 GB for Ollama (up to 6144 MB), 4 GB for LibreTranslate, 1 GB for big-AGI, the chat page connected to Ollama. First pull a small 1B model. Ollama has no login: allow only your home network.",
+  "description": "Three newer phones: AI chat and translation that stay at home",
+  "spread": true,
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "big-agi",
+      "env": {
+        "OLLAMA_API_HOST": "http://{{service:ollama}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "libretranslate",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

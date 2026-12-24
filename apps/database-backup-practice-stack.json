@@ -1,0 +1,41 @@
+{
+  "name": "database-backup-practice-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "postgres-db",
+    "pgadmin",
+    "restic-rest-server",
+    "healthchecks",
+    "stack"
+  ],
+  "hardware_notes": "Back up PostgreSQL in pgAdmin, download the file and store it with restic from your computer. Healthchecks warns when a backup is late. First add PostgreSQL in pgAdmin, then try one restore.",
+  "description": "Practise saving and restoring a database before you need it",
+  "spread": true,
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pgadmin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

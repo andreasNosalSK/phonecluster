@@ -1,0 +1,34 @@
+{
+  "name": "power-cut-alert-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "uptime-kuma",
+    "gotify",
+    "wiki-go",
+    "stack"
+  ],
+  "hardware_notes": "The phones run on battery. Let Uptime Kuma watch a device on mains power and add Gotify as notification. Wiki-Go holds the checklist; change its login admin / admin first. Keep the router on a UPS.",
+  "description": "Notice a power cut, and know what to do next",
+  "spread": true,
+  "services": [
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wiki-go",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

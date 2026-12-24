@@ -1,0 +1,27 @@
+{
+  "name": "one-message-to-all-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "gotify",
+    "apprise-api",
+    "stack"
+  ],
+  "hardware_notes": "Apprise passes a message on to Gotify, e-mail, Telegram and many more. First save your list of receivers in Apprise, with Gotify as one of them. Apprise has no login: limit it with --allow-from.",
+  "description": "Scripts send one message and everyone gets it in their own app",
+  "spread": true,
+  "services": [
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "apprise-api",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

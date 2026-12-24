@@ -1,0 +1,34 @@
+{
+  "name": "landlord-paperwork-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "docuseal",
+    "papra",
+    "donetick",
+    "stack"
+  ],
+  "hardware_notes": "DocuSeal collects signatures on leases, Papra files bills and signed copies you upload, Donetick repeats yearly checks. Create the DocuSeal admin first.",
+  "description": "Landlords: leases to sign, papers on file and repairs on time",
+  "spread": true,
+  "services": [
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

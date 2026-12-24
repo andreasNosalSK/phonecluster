@@ -1,0 +1,37 @@
+{
+  "name": "new-episode-alert-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "valkey",
+    "yamtrack",
+    "gotify",
+    "stack"
+  ],
+  "hardware_notes": "Yamtrack knows the release dates of what you follow, Valkey is its helper, Gotify brings the message to Android. First: make an app token in Gotify and add it as a notification address in Yamtrack.",
+  "description": "A message on your phone when your series has a new episode",
+  "spread": true,
+  "services": [
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "yamtrack",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

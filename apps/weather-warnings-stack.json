@@ -1,0 +1,34 @@
+{
+  "name": "weather-warnings-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "gotify",
+    "nodered-plc-lab",
+    "magicmirror",
+    "stack"
+  ],
+  "hardware_notes": "Node-RED reads the warning feed of your weather service and sends it to Gotify, after you build that flow. MagicMirror can show the same feed. First find the feed's address. Needs internet.",
+  "description": "Weather and disaster warnings on your phone and on the wall",
+  "spread": true,
+  "services": [
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

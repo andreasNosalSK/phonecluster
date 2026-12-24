@@ -1,0 +1,34 @@
+{
+  "name": "leave-dropbox-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "syncthing",
+    "picoshare",
+    "restic-rest-server",
+    "stack"
+  ],
+  "hardware_notes": "Syncthing keeps the same folder on all computers, PicoShare makes a link for one file, and restic on your computer sends daily versions to the restic server. Start with one small folder in Syncthing.",
+  "description": "Synced folders, links to share and older versions, without Dropbox",
+  "spread": true,
+  "services": [
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "picoshare",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

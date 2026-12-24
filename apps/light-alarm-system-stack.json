@@ -1,0 +1,41 @@
+{
+  "name": "light-alarm-system-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "domoticz",
+    "go2rtc-camera-hub",
+    "gotify",
+    "stack"
+  ],
+  "hardware_notes": "Domoticz reads MQTT door and motion sensors through mosquitto and has an alarm panel. Add Gotify in its notification settings; go2rtc shows the cameras. Change the login admin / domoticz first.",
+  "description": "A small burglar alarm for weak phones: sensors, cameras, messages",
+  "spread": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "domoticz",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

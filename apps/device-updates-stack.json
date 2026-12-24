@@ -1,0 +1,41 @@
+{
+  "name": "device-updates-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "homebox",
+    "changedetection",
+    "fusion-rss",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "List your devices in Homebox, then watch each maker's download page in changedetection and add your ntfy login there for messages. Fusion follows security news. Close Homebox sign-up after your account.",
+  "description": "Hear about new firmware for your router and other devices",
+  "spread": true,
+  "services": [
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "fusion-rss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

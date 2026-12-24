@@ -1,0 +1,34 @@
+{
+  "name": "practice-front-desk-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "radicale",
+    "docuseal",
+    "magicmirror",
+    "stack"
+  ],
+  "hardware_notes": "Radicale keeps appointments, DocuSeal has forms to sign on a tablet, MagicMirror shows clock and news. Create the DocuSeal admin first. The screen has no login, so keep patient names off it.",
+  "description": "Small practice: appointments, consent forms and a waiting room screen",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "magicmirror",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

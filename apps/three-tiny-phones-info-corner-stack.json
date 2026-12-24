@@ -1,0 +1,34 @@
+{
+  "name": "three-tiny-phones-info-corner-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "homer",
+    "fusion-rss",
+    "gatus",
+    "stack"
+  ],
+  "hardware_notes": "For 3 phones with 1 GB; the largest app takes up to 256 MB. Homer shows your links, Fusion reads news feeds, Gatus checks if sites and apps answer. First write your links and checks in their config files.",
+  "description": "Three very weak phones: start page, news and a warning light for outages",
+  "spread": true,
+  "services": [
+    {
+      "app": "homer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "fusion-rss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gatus",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

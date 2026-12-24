@@ -1,0 +1,44 @@
+{
+  "name": "mongodb-web-course-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "mongodb",
+    "mongo-express",
+    "swagger-editor",
+    "static-site",
+    "stack"
+  ],
+  "hardware_notes": "MongoDB with its admin page, Swagger Editor to plan the API and a static site for the front end; you write the API yourself. Check first that MongoDB's phone is ARMv8.2, as most from the last years are.",
+  "description": "MongoDB web course: documents, an API plan and a web page",
+  "spread": true,
+  "services": [
+    {
+      "app": "mongodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mongo-express",
+      "env": {
+        "ME_CONFIG_MONGODB_SERVER": "{{service:mongodb:host}}",
+        "ME_CONFIG_MONGODB_PORT": "{{service:mongodb:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "swagger-editor",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

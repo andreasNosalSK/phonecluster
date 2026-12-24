@@ -1,0 +1,34 @@
+{
+  "name": "children-in-two-homes-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "radicale",
+    "ihatemoney",
+    "jotty",
+    "stack"
+  ],
+  "hardware_notes": "Radicale shows who has the children, I Hate Money splits the costs, Jotty keeps handover lists. Create the Jotty admin first. The other home needs a way in, such as a VPN.",
+  "description": "Separated parents: one calendar, shared costs and handover notes",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jotty",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

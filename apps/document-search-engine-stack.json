@@ -1,0 +1,34 @@
+{
+  "name": "document-search-engine-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "tika",
+    "solr",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Build an n8n workflow that sends each file to Tika for its text and then to Solr's ready 'lab' collection. Search on Solr's query page. Create the n8n owner first; Tika and Solr have no login.",
+  "description": "Build your own search engine for a pile of PDF files",
+  "spread": true,
+  "services": [
+    {
+      "app": "tika",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "solr",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "name": "vector-database-course-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "qdrant",
+    "weaviate",
+    "chromadb",
+    "marimo",
+    "stack"
+  ],
+  "hardware_notes": "Store the same small set of vectors in Qdrant, Weaviate and Chroma from a marimo notebook and compare the results. Qdrant and Weaviate need their generated keys; Chroma has no login, so limit who can reach it.",
+  "description": "Learn how AI search works by comparing three vector databases",
+  "spread": true,
+  "services": [
+    {
+      "app": "qdrant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "weaviate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "chromadb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

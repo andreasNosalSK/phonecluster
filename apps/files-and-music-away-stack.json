@@ -1,0 +1,34 @@
+{
+  "name": "files-and-music-away-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "ddns-updater",
+    "filebrowser",
+    "navidrome",
+    "stack"
+  ],
+  "hardware_notes": "File Browser opens your files, Navidrome plays your music, and DDNS Updater keeps a fixed name for home. Do not open the apps to the internet: first set up the VPN with pc remote setup wireguard.",
+  "description": "Your files and music from home while you are out",
+  "spread": true,
+  "services": [
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "filebrowser",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

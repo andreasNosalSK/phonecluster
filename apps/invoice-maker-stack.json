@@ -1,0 +1,34 @@
+{
+  "name": "invoice-maker-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "grist",
+    "gotenberg",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Keep customers and jobs in Grist. Build a flow in n8n that reads the table, fills an HTML page and sends it to Gotenberg, which returns a PDF. Open n8n first to claim it, then add the Gotenberg login there.",
+  "description": "Turn a table of customers and jobs into PDF invoices",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotenberg",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

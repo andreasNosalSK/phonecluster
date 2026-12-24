@@ -1,0 +1,34 @@
+{
+  "name": "game-night-live-stream-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "owncast",
+    "mumble-server",
+    "etherpad",
+    "stack"
+  ],
+  "hardware_notes": "Send the picture from a PC with OBS to Owncast; friends watch and chat in the browser. Players talk in Mumble and plan the evening in Etherpad. First copy the Owncast stream key into OBS.",
+  "description": "Stream your game night to friends, with voice chat and a run sheet",
+  "spread": true,
+  "services": [
+    {
+      "app": "owncast",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

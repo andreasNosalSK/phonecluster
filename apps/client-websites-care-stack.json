@@ -1,0 +1,34 @@
+{
+  "name": "client-websites-care-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "uptime-kuma",
+    "kanboard",
+    "sftpgo",
+    "stack"
+  ],
+  "hardware_notes": "Uptime Kuma watches the sites, Kanboard lists the work and clients send texts and pictures through SFTPGo. Change Kanboard's admin / admin login first, then add a user per client in SFTPGo.",
+  "description": "Look after your clients' websites: outages, tasks and files",
+  "spread": true,
+  "services": [
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sftpgo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

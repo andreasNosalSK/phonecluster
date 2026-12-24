@@ -1,0 +1,34 @@
+{
+  "name": "camping-offline-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "audiobookshelf",
+    "scribble-rs",
+    "kiwix-offline-wiki",
+    "stack"
+  ],
+  "hardware_notes": "Audiobookshelf plays stories, Scribble.rs is draw-and-guess for everyone, Kiwix answers questions. Copy audio files and .zim files at home while you have internet. Bring a small Wi-Fi router.",
+  "description": "Camping without internet: audio stories, a drawing game and a wiki",
+  "spread": true,
+  "services": [
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

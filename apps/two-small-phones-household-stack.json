@@ -1,0 +1,27 @@
+{
+  "name": "two-small-phones-household-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "flatnotes",
+    "ezbookkeeping",
+    "stack"
+  ],
+  "hardware_notes": "For 2 phones with 1 GB; the largest app takes up to 384 MB. flatnotes keeps simple notes such as meter readings and lists, ezBookkeeping tracks your spending. First create your ezBookkeeping account.",
+  "description": "Two very old phones: household notes and where the money goes",
+  "spread": true,
+  "services": [
+    {
+      "app": "flatnotes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

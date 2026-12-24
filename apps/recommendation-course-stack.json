@@ -1,0 +1,44 @@
+{
+  "name": "recommendation-course-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "postgres-db",
+    "pgweb",
+    "memgraph",
+    "memgraph-lab",
+    "stack"
+  ],
+  "hardware_notes": "Keep orders in PostgreSQL, export them as CSV with pgweb and import them in Memgraph Lab to follow the links. Memgraph Lab already knows its database; connect pgweb to PostgreSQL first.",
+  "description": "Learn how shops find 'others also bought' with tables and a graph",
+  "spread": true,
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pgweb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memgraph",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memgraph-lab",
+      "env": {
+        "QUICK_CONNECT_MG_HOST": "{{service:memgraph:host}}",
+        "QUICK_CONNECT_MG_PORT": "{{service:memgraph:port}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

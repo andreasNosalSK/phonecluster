@@ -1,0 +1,41 @@
+{
+  "name": "stories-read-aloud-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "kokoro-tts",
+    "libretranslate",
+    "sillytavern",
+    "stack"
+  ],
+  "hardware_notes": "Pull a small model in Ollama first. In SillyTavern enter the addresses of Ollama, Kokoro (speech) and LibreTranslate (translation). Three heavy apps, so use three phones; replies come slowly.",
+  "description": "Make up stories with a local AI, translated and read aloud",
+  "spread": true,
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kokoro-tts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "libretranslate",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sillytavern",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

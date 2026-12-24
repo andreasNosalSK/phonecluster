@@ -1,0 +1,34 @@
+{
+  "name": "printer-upkeep-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "donetick",
+    "homebox",
+    "pdfding",
+    "stack"
+  ],
+  "hardware_notes": "Donetick reminds you to grease, clean and tighten. Homebox lists nozzles, belts and fans, PdfDing keeps the manuals. Create your account in all three right after deploying.",
+  "description": "Look after your 3D printers: service dates, spare parts and manuals",
+  "spread": true,
+  "services": [
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pdfding",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

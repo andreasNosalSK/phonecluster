@@ -1,0 +1,27 @@
+{
+  "name": "two-phones-first-steps-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "technitium-dns",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "For 2 phones with 2 GB; the largest app takes up to 768 MB. Technitium blocks adverts once you pick a block list and use it as DNS server. Vaultwarden keeps passwords: open it over HTTPS and invite people from /admin.",
+  "description": "Two old phones: less advertising and safe passwords",
+  "spread": true,
+  "services": [
+    {
+      "app": "technitium-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

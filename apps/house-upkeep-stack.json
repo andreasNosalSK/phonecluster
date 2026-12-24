@@ -1,0 +1,34 @@
+{
+  "name": "house-upkeep-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "donetick",
+    "homebox",
+    "drawio",
+    "stack"
+  ],
+  "hardware_notes": "Donetick repeats jobs such as gutters and filters, Homebox lists paint and spare parts, draw.io draws pipes and cables. draw.io stores nothing on the phone, so save the drawing as a file.",
+  "description": "Look after a house: yearly jobs, parts, and where the pipes run",
+  "spread": true,
+  "services": [
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

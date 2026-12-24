@@ -1,0 +1,41 @@
+{
+  "name": "leave-google-account-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "syncthing",
+    "radicale",
+    "jotty",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Syncthing syncs folders, Radicale has calendar and contacts, Jotty the notes, Vaultwarden the passwords (needs an https address). Create the Jotty admin first, then import your Google exports one by one.",
+  "description": "Files, calendar, contacts, notes and passwords without a Google account",
+  "spread": true,
+  "services": [
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jotty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

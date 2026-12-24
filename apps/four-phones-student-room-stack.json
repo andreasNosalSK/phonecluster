@@ -1,0 +1,41 @@
+{
+  "name": "four-phones-student-room-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "kiwix-offline-wiki",
+    "flatnotes",
+    "super-productivity",
+    "navidrome",
+    "stack"
+  ],
+  "hardware_notes": "For 4 phones with 1 to 2 GB; the largest apps take up to 512 MB. Kiwix, flatnotes, Super Productivity and Navidrome each do one job. First copy a .zim file for Kiwix and music for Navidrome.",
+  "description": "Four phones for a student: offline Wikipedia, notes, focus timer and music",
+  "spread": true,
+  "services": [
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flatnotes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "super-productivity",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

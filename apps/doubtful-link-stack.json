@@ -1,0 +1,27 @@
+{
+  "name": "doubtful-link-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "cyberchef-offline",
+    "firefox",
+    "stack"
+  ],
+  "hardware_notes": "Take the link apart in CyberChef first, then open it in this separate Firefox. Never type passwords there. Delete Firefox's config folder afterwards for a fresh browser. It still uses your home internet.",
+  "description": "Look at a suspicious link away from your own computer",
+  "spread": true,
+  "services": [
+    {
+      "app": "cyberchef-offline",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "firefox",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

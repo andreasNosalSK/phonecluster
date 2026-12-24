@@ -1,0 +1,34 @@
+{
+  "name": "car-can-bus-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "canbus-automotive-lab",
+    "marimo",
+    "lubelogger",
+    "stack"
+  ],
+  "hardware_notes": "The CAN monitor decodes frames that a computer with a CAN adapter sends in candump format. Load them from its address in a marimo notebook. LubeLogger keeps the repair log; turn on its login first.",
+  "description": "Read a car's CAN bus, study the signals and log the repairs",
+  "spread": true,
+  "services": [
+    {
+      "app": "canbus-automotive-lab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lubelogger",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

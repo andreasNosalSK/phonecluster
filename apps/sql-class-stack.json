@@ -1,0 +1,41 @@
+{
+  "name": "sql-class-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "postgres-db",
+    "pgweb",
+    "hedgedoc",
+    "drawio",
+    "stack"
+  ],
+  "hardware_notes": "PostgreSQL holds the practice tables, pgweb runs queries in the browser, HedgeDoc has the worksheets and draw.io the table plans. First connect pgweb to PostgreSQL with its login (pc apps credentials postgres-db).",
+  "description": "An SQL class with worksheets, table drawings and a practice server",
+  "spread": true,
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pgweb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "hedgedoc",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

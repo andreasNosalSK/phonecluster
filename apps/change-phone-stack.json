@@ -1,0 +1,34 @@
+{
+  "name": "change-phone-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "pairdrop",
+    "radicale",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Open PairDrop on both phones to send photos, import your contacts and calendar into Radicale, and save passwords in Vaultwarden (needs an https address). Start with an export of the contacts on the old phone.",
+  "description": "Move to a new phone, also from Android to iPhone or back",
+  "spread": true,
+  "services": [
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

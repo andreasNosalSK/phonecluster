@@ -1,0 +1,44 @@
+{
+  "name": "plc-lesson-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "mosquitto",
+    "nodered-plc-lab",
+    "drawio",
+    "hedgedoc",
+    "stack"
+  ],
+  "hardware_notes": "Pupils build flows in Node-RED, already connected to the Mosquitto broker. They draw the plant in draw.io and write the report together in HedgeDoc. Import the starter flows from examples/nodered first.",
+  "description": "PLC lesson: build a control flow, draw the plant, write the report",
+  "spread": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "drawio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "hedgedoc",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

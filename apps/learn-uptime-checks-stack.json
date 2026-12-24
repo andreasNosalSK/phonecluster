@@ -1,0 +1,34 @@
+{
+  "name": "learn-uptime-checks-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "go-httpbin",
+    "mailpit",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "go-httpbin gives errors or slow answers on request, Uptime Kuma notices, Mailpit catches the alert mails. First add an e-mail notification in Uptime Kuma with the Mailpit phone and port 1025.",
+  "description": "Practise outage alerts without breaking anything real",
+  "spread": true,
+  "services": [
+    {
+      "app": "go-httpbin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mailpit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

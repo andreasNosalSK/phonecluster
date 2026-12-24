@@ -1,0 +1,34 @@
+{
+  "name": "running-training-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "beaver-habits",
+    "traccar",
+    "grist",
+    "stack"
+  ],
+  "hardware_notes": "Tick training days in Beaver Habits, record routes with the Traccar Client app, and keep race times and charts in Grist. The first account you register in Traccar is the admin, so do that first.",
+  "description": "Running: training days, routes on a map and race times",
+  "spread": true,
+  "services": [
+    {
+      "app": "beaver-habits",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "traccar",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

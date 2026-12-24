@@ -1,0 +1,34 @@
+{
+  "name": "board-game-shelf-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "homebox",
+    "pdfding",
+    "grist",
+    "stack"
+  ],
+  "hardware_notes": "Homebox lists your games and where they are, PdfDing keeps the rule books as PDF, Grist holds the scores of every evening. First create your accounts in Homebox and PdfDing.",
+  "description": "Your board games, their rule books and a score table",
+  "spread": true,
+  "services": [
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pdfding",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

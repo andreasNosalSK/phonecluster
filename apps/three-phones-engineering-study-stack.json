@@ -1,0 +1,34 @@
+{
+  "name": "three-phones-engineering-study-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "marimo",
+    "dsp-signal-workbench",
+    "trilium",
+    "stack"
+  ],
+  "hardware_notes": "For 3 phones with 2 to 3 GB; the largest app takes up to 1024 MB. marimo runs Python notebooks, the DSP workbench designs filters, Trilium keeps notes. First set the Trilium password.",
+  "description": "Three phones for an engineering student: Python, filters and notes",
+  "spread": true,
+  "services": [
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dsp-signal-workbench",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

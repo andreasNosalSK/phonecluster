@@ -1,0 +1,34 @@
+{
+  "name": "printer-offline-alert-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "fdm-monster",
+    "uptime-kuma",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "FDM Monster manages OctoPrint, Klipper, PrusaLink and Bambu printers. Create its admin account first. Then add each printer's address and ntfy as a notification in Uptime Kuma.",
+  "description": "One page for mixed printers, and a message when one drops off the network",
+  "spread": true,
+  "services": [
+    {
+      "app": "fdm-monster",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

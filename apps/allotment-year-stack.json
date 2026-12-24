@@ -1,0 +1,41 @@
+{
+  "name": "allotment-year-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "wbo-whiteboard",
+    "donetick",
+    "grocy",
+    "memos-notes",
+    "stack"
+  ],
+  "hardware_notes": "Draw the beds on the WBO board, repeat sowing jobs in Donetick, keep seed packets with best-before dates in Grocy and write the diary in Memos. First change Grocy's public login admin / admin.",
+  "description": "Allotment: bed plan, sowing reminders, seed stock and a plot diary",
+  "spread": true,
+  "services": [
+    {
+      "app": "wbo-whiteboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

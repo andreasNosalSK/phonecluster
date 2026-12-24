@@ -1,0 +1,34 @@
+{
+  "name": "amateur-theatre-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "etherpad",
+    "homebox",
+    "jellyfin",
+    "stack"
+  ],
+  "hardware_notes": "Edit the script together in Etherpad, find costumes and props with Homebox, and watch rehearsal videos in Jellyfin. Create the Homebox account first, then copy videos into Jellyfin's media folder.",
+  "description": "Theatre group: script, props and rehearsal videos",
+  "spread": true,
+  "services": [
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "family-tree-research-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "siyuan",
+    "papra",
+    "shiori",
+    "stack"
+  ],
+  "hardware_notes": "Make one SiYuan page per person and link them, file certificates in Papra, save web pages in Shiori. Replace Shiori's public login shiori / gopher first,.",
+  "description": "Genealogy: linked pages for people, old certificates and saved web finds",
+  "spread": true,
+  "services": [
+    {
+      "app": "siyuan",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shiori",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

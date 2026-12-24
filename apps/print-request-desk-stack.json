@@ -1,0 +1,34 @@
+{
+  "name": "print-request-desk-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "psitransfer",
+    "kanboard",
+    "spoolman",
+    "stack"
+  ],
+  "hardware_notes": "People upload models in PsiTransfer without an account and send you the link. Kanboard is the queue, Spoolman the filament stock. First change Kanboard's public login admin / admin.",
+  "description": "Print jobs for friends or a school: send a file, join the queue",
+  "spread": true,
+  "services": [
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

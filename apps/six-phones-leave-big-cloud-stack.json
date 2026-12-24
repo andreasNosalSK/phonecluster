@@ -1,0 +1,55 @@
+{
+  "name": "six-phones-leave-big-cloud-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "nextcloud",
+    "photoprism",
+    "vaultwarden",
+    "searxng",
+    "freshrss",
+    "traccar",
+    "stack"
+  ],
+  "hardware_notes": "For 6 phones: 4 GB for PhotoPrism (up to 3072 MB) and for Nextcloud, 2 GB for Vaultwarden, SearXNG, FreshRSS and Traccar (phone locations). First register in Traccar, the first account is the admin.",
+  "description": "Six phones instead of big cloud accounts: files, photos, search and more",
+  "spread": true,
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "photoprism",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "searxng",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "freshrss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "traccar",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

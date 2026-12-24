@@ -1,0 +1,34 @@
+{
+  "name": "old-photo-repair-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "gimp",
+    "photoprism",
+    "homebox",
+    "stack"
+  ],
+  "hardware_notes": "GIMP removes scratches, PhotoPrism sorts the finished scans, Homebox notes which box holds the original. GIMP needs a phone with 4 GB. First: scan a few photos and copy them to GIMP's folder.",
+  "description": "Repair scanned family photos and find the paper original again",
+  "spread": true,
+  "services": [
+    {
+      "app": "gimp",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "photoprism",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "tables-with-api-choice-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "nocodb",
+    "directus",
+    "pocketbase",
+    "stack"
+  ],
+  "hardware_notes": "Build the same two tables in Directus, NocoDB and PocketBase and compare their pages and APIs. Open NocoDB first: its admin is created on the first visit. The other two have generated logins.",
+  "description": "Three ways to get an app backend from tables, side by side",
+  "spread": true,
+  "services": [
+    {
+      "app": "nocodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "directus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pocketbase",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

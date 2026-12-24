@@ -1,0 +1,34 @@
+{
+  "name": "bambu-at-home-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "bambuddy",
+    "spoolman",
+    "manyfold",
+    "stack"
+  ],
+  "hardware_notes": "Bambuddy talks to the printer in LAN mode and keeps the print history. Enter Spoolman's address in its settings to sync spools. Manyfold stores your models. First turn on the login in Bambuddy.",
+  "description": "A Bambu Lab printer at home without the cloud, with filament stock",
+  "spread": true,
+  "services": [
+    {
+      "app": "bambuddy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "manyfold",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

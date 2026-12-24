@@ -1,0 +1,41 @@
+{
+  "name": "waiting-for-baby-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "radicale",
+    "memos-notes",
+    "kanboard",
+    "wishlist",
+    "stack"
+  ],
+  "hardware_notes": "Radicale has the appointments, Memos the diary, Kanboard the jobs before the birth, Wishlist the baby things. First change Kanboard's admin / admin login.",
+  "description": "Pregnancy: appointments, a diary, things to do and a baby wish list",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wishlist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

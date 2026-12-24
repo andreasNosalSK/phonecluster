@@ -1,0 +1,27 @@
+{
+  "name": "baby-monitor-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "go2rtc-camera-hub",
+    "babybuddy",
+    "stack"
+  ],
+  "hardware_notes": "Add a network camera, or an old phone with a camera app, to go2rtc and watch it at home. Baby Buddy keeps sleep, feeds and nappies. Change its public login admin / admin first.",
+  "description": "Baby camera in the browser, with a log of sleep and feeds",
+  "spread": true,
+  "services": [
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "babybuddy",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

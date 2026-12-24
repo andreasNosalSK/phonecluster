@@ -1,0 +1,34 @@
+{
+  "name": "tablet-to-printer-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "freecad-web",
+    "orcaslicer",
+    "fluidd",
+    "stack"
+  ],
+  "hardware_notes": "Draw in FreeCAD, slice in OrcaSlicer, watch the print in Fluidd. OrcaSlicer can upload straight to the printer once you add its address. The first two need about 1 GB each. Fluidd has no login, use allow-from.",
+  "description": "Design, slice and print on a Klipper printer from a tablet",
+  "spread": true,
+  "services": [
+    {
+      "app": "freecad-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "orcaslicer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "fluidd",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

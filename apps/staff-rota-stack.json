@@ -1,0 +1,34 @@
+{
+  "name": "staff-rota-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "grist",
+    "radicale",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Plan shifts in a Grist table, enter them in the Radicale calendar that phones can sync, and send changes through ntfy. First add the Radicale login to each phone's calendar app.",
+  "description": "Shift plan, shared work calendar and short-notice messages",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

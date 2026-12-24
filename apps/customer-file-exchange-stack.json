@@ -1,0 +1,34 @@
+{
+  "name": "customer-file-exchange-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "sftpgo",
+    "psitransfer",
+    "ddns-updater",
+    "stack"
+  ],
+  "hardware_notes": "SFTPGo gives every customer a login and a folder, PsiTransfer sends one large file by link, and DDNS Updater keeps your domain pointed at home. Customers outside need a port opened in your router.",
+  "description": "Swap large files with customers, each with their own folder",
+  "spread": true,
+  "services": [
+    {
+      "app": "sftpgo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

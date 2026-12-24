@@ -1,0 +1,34 @@
+{
+  "name": "shared-office-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "radicale",
+    "ihatemoney",
+    "wiki-go",
+    "stack"
+  ],
+  "hardware_notes": "Radicale holds the meeting room calendar, I Hate Money splits coffee and supplies, Wiki-Go has Wi-Fi and house rules. First change Wiki-Go's public login admin / admin.",
+  "description": "Shared office: room calendar, coffee money and house rules",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wiki-go",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "name": "four-phones-family-evening-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "adguard-home",
+    "mealie",
+    "jellyfin",
+    "radicale",
+    "stack"
+  ],
+  "hardware_notes": "For 4 phones, one with 4 GB for Jellyfin (up to 2048 MB). AdGuard Home works once the router uses it as DNS server. Mealie has recipes, Radicale the calendar. First change Mealie's public default login.",
+  "description": "Four phones for a family: fewer adverts, recipes, films and one calendar",
+  "spread": true,
+  "services": [
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

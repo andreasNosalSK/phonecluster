@@ -1,0 +1,34 @@
+{
+  "name": "balcony-solar-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "domoticz",
+    "grist",
+    "stack"
+  ],
+  "hardware_notes": "Let the inverter or OpenDTU report to mosquitto and add MQTT in Domoticz to see it. Enter monthly totals and the price in Grist to follow the payback. Change the login admin / domoticz first.",
+  "description": "Balcony solar panel: what it makes and when it has paid off",
+  "spread": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "domoticz",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

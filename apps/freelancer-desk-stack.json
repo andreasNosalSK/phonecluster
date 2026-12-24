@@ -1,0 +1,34 @@
+{
+  "name": "freelancer-desk-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "super-productivity",
+    "docuseal",
+    "ezbookkeeping",
+    "stack"
+  ],
+  "hardware_notes": "Super Productivity tracks hours and keeps them only in the browser you use, so export them now and then. DocuSeal is for contracts, ezBookkeeping for income. Create the DocuSeal admin first.",
+  "description": "Freelancers: track hours, sign contracts and record income",
+  "spread": true,
+  "services": [
+    {
+      "app": "super-productivity",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

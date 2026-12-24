@@ -1,0 +1,34 @@
+{
+  "name": "private-coding-helper-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "code-server",
+    "devops-forgejo",
+    "stack"
+  ],
+  "hardware_notes": "Pull a small coding model (1-3B) in Ollama, add an extension that supports Ollama in code-server and enter the address. Forgejo keeps your code. Good for short questions; long answers are slow on a phone.",
+  "description": "Write code in the browser with an AI helper that stays at home",
+  "spread": true,
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "code-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

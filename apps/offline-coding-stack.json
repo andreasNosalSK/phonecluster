@@ -1,0 +1,41 @@
+{
+  "name": "offline-coding-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "kiwix-offline-wiki",
+    "verdaccio",
+    "pypiserver",
+    "code-server",
+    "stack"
+  ],
+  "hardware_notes": "Kiwix shows manuals, code-server is the editor, Verdaccio keeps npm packages you fetched before and pypiserver offers Python ones. While online, copy .zim files and Python wheels into their folders.",
+  "description": "Keep programming on a train or in a cabin without internet",
+  "spread": true,
+  "services": [
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "verdaccio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pypiserver",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "code-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

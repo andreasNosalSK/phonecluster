@@ -1,0 +1,34 @@
+{
+  "name": "customer-visit-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "excalidraw",
+    "memos-notes",
+    "docuseal",
+    "stack"
+  ],
+  "hardware_notes": "Excalidraw is for sketches, Memos for a dated job diary, DocuSeal for the signed work report. Create the DocuSeal admin first. Away from your own network you need a VPN to reach them.",
+  "description": "Trades: sketch on site, note the work and get it signed",
+  "spread": true,
+  "services": [
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

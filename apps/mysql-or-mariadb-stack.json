@@ -1,0 +1,34 @@
+{
+  "name": "mysql-or-mariadb-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "mysql",
+    "mariadb-db",
+    "adminer-ui",
+    "stack"
+  ],
+  "hardware_notes": "Load the same tables into both servers and compare the results in Adminer. MySQL is on port 9288 and MariaDB on 3306; type the address with the port in Adminer's server box.",
+  "description": "Check if your project runs on MySQL, MariaDB or both",
+  "spread": true,
+  "services": [
+    {
+      "app": "mysql",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adminer-ui",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

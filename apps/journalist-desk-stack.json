@@ -1,0 +1,41 @@
+{
+  "name": "journalist-desk-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "changedetection",
+    "shiori",
+    "flatnotes",
+    "languagetool",
+    "stack"
+  ],
+  "hardware_notes": "changedetection notices edits on a page, Shiori keeps an offline copy, flatnotes holds drafts and LanguageTool checks them through its browser add-on. First replace Shiori's public login.",
+  "description": "Watch pages, keep copies as evidence and write the story",
+  "spread": true,
+  "services": [
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shiori",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flatnotes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

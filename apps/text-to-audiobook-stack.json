@@ -1,0 +1,34 @@
+{
+  "name": "text-to-audiobook-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "stirling-pdf",
+    "kokoro-tts",
+    "audiobookshelf",
+    "stack"
+  ],
+  "hardware_notes": "Stirling-PDF gets the text out of a PDF, Kokoro's web page reads it into a sound file, and you upload that to Audiobookshelf. Go chapter by chapter, as speech is slow to make. Kokoro is a 3 GB download.",
+  "description": "Turn PDFs and your own texts into audiobooks",
+  "spread": true,
+  "services": [
+    {
+      "app": "stirling-pdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kokoro-tts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

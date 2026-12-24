@@ -1,0 +1,34 @@
+{
+  "name": "lan-party-planning-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "kanboard",
+    "ihatemoney",
+    "psitransfer",
+    "stack"
+  ],
+  "hardware_notes": "Kanboard shows who brings cables, screens and food. I Hate Money splits the pizza bill, PsiTransfer passes on maps and photos. Change the Kanboard login admin / admin first.",
+  "description": "Plan a LAN party: who brings what, shared costs and files",
+  "spread": true,
+  "services": [
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

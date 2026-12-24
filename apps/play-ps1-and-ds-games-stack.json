@@ -1,0 +1,34 @@
+{
+  "name": "play-ps1-and-ds-games-stack",
+  "type": "stack",
+  "category": "retro",
+  "tags": [
+    "duckstation",
+    "melonds",
+    "flatnotes",
+    "stack"
+  ],
+  "hardware_notes": "DuckStation plays PS1 games, melonDS plays DS games, flatnotes keeps your tips and progress. First add games you own to each config folder; DuckStation also needs the BIOS of your own console.",
+  "description": "PlayStation 1 and Nintendo DS games in the browser, plus notes",
+  "spread": true,
+  "services": [
+    {
+      "app": "duckstation",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "melonds",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flatnotes",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

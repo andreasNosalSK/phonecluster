@@ -1,0 +1,34 @@
+{
+  "name": "daily-coding-habit-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "wakapi",
+    "beaver-habits",
+    "opengist",
+    "stack"
+  ],
+  "hardware_notes": "Wakapi counts your time in the editor, Beaver Habits keeps the daily tick and Opengist stores your small programs. Register in Wakapi first, then add its address and key to your editor's WakaTime plugin.",
+  "description": "Learn to code a little every day and see your progress",
+  "spread": true,
+  "services": [
+    {
+      "app": "wakapi",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "beaver-habits",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "opengist",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

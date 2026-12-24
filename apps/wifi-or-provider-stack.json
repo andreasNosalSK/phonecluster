@@ -1,0 +1,34 @@
+{
+  "name": "wifi-or-provider-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "librespeed",
+    "myspeed",
+    "gotify",
+    "stack"
+  ],
+  "hardware_notes": "LibreSpeed measures only inside your home, MySpeed measures the internet line on a schedule. If LibreSpeed is slow too, it is the Wi-Fi. Add Gotify in MySpeed's integrations to get the results as messages.",
+  "description": "Find out if the Wi-Fi or the provider is slow",
+  "spread": true,
+  "services": [
+    {
+      "app": "librespeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "myspeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

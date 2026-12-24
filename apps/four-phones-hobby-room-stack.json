@@ -1,0 +1,41 @@
+{
+  "name": "four-phones-hobby-room-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "fluidd",
+    "spoolman",
+    "homebox",
+    "navidrome",
+    "stack"
+  ],
+  "hardware_notes": "For 4 phones with 1 to 2 GB; the largest apps take up to 512 MB. Fluidd needs a Klipper printer on the network. Spoolman counts filament, Homebox lists parts, Navidrome plays music. First add the printer in Fluidd.",
+  "description": "Four phones for the hobby room: 3D printer, filament, parts and music",
+  "spread": true,
+  "services": [
+    {
+      "app": "fluidd",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

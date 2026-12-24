@@ -1,0 +1,37 @@
+{
+  "name": "streaming-costs-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "valkey",
+    "yamtrack",
+    "wallos",
+    "stack"
+  ],
+  "hardware_notes": "Wallos lists each subscription with price and renewal date, Yamtrack notes what you watched, Valkey is its helper. First: open Wallos and create the admin, then enter your subscriptions.",
+  "description": "See what your streaming services cost and what you really watch",
+  "spread": true,
+  "services": [
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "yamtrack",
+      "env": {
+        "VALKEY_HOST": "{{service:valkey:host}}",
+        "VALKEY_PORT": "{{service:valkey:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wallos",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

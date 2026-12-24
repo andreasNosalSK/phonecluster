@@ -1,0 +1,34 @@
+{
+  "name": "e-reader-supply-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "calibre-web",
+    "readeck",
+    "convertx",
+    "stack"
+  ],
+  "hardware_notes": "Calibre-Web offers books to e-readers over OPDS, Readeck saves web articles and ConvertX changes file formats. First copy a Calibre library in and change the public login admin / admin123.",
+  "description": "Fill an e-reader with books, articles and converted files",
+  "spread": true,
+  "services": [
+    {
+      "app": "calibre-web",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "readeck",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "convertx",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

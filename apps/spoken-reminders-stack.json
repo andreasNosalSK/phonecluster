@@ -1,0 +1,34 @@
+{
+  "name": "spoken-reminders-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "radicale",
+    "wyoming-piper",
+    "homeassistant",
+    "stack"
+  ],
+  "hardware_notes": "Keep the times in Radicale and add it to Home Assistant with the CalDAV integration. Add Piper there as Wyoming voice, then make an automation that speaks each event on a speaker.",
+  "description": "Appointments and medicine times read aloud at home",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wyoming-piper",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

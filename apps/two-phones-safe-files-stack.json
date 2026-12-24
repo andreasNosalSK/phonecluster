@@ -1,0 +1,27 @@
+{
+  "name": "two-phones-safe-files-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "samba-share",
+    "restic-rest-server",
+    "stack"
+  ],
+  "hardware_notes": "For 2 phones with 2 GB and a big SD card; the largest app takes up to 512 MB. Samba is the shared folder, the restic server receives backups. First install restic on each laptop.",
+  "description": "Two phones: a shared folder and a place for laptop backups",
+  "spread": true,
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "restic-rest-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

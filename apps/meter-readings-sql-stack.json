@@ -1,0 +1,34 @@
+{
+  "name": "meter-readings-sql-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "timescaledb",
+    "pgadmin",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Type readings into TimescaleDB with pgAdmin and chart them in Grafana. First add TimescaleDB (port 9285) as a server in pgAdmin, then as a PostgreSQL data source in Grafana.",
+  "description": "Gas, water and power readings in SQL, with yearly charts",
+  "spread": true,
+  "services": [
+    {
+      "app": "timescaledb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pgadmin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "name": "camper-van-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "domoticz",
+    "traccar",
+    "kiwix-offline-wiki",
+    "stack"
+  ],
+  "hardware_notes": "Domoticz shows MQTT sensors that report to mosquitto; change its login admin / domoticz first. Traccar records the trip from your phone. Kiwix needs its .zim files copied before you leave.",
+  "description": "Camper van: battery and temperature, trip map, offline guides",
+  "spread": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "domoticz",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "traccar",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

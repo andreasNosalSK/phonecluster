@@ -1,0 +1,34 @@
+{
+  "name": "windows-pc-backup-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "sftpgo",
+    "healthchecks",
+    "ntfy-alerts",
+    "stack"
+  ],
+  "hardware_notes": "Install Duplicati on the PC and send to SFTPGo over SFTP (port 2022). Let it ping Healthchecks after each run, and add ntfy as an integration there. First create a user for the PC in SFTPGo.",
+  "description": "Back up a Windows PC to an old phone, with a warning when it stops",
+  "spread": true,
+  "services": [
+    {
+      "app": "sftpgo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

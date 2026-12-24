@@ -1,0 +1,44 @@
+{
+  "name": "alert-everyone-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "nodered-plc-lab",
+    "gotify",
+    "apprise-api",
+    "stack"
+  ],
+  "hardware_notes": "Node-RED listens to mosquitto and calls Apprise, which sends to Gotify, Telegram or e-mail. Save the addresses in Apprise first. It has no login, so limit it with allow-from.",
+  "description": "One sensor alarm, sent to everybody in the way they like",
+  "spread": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nodered-plc-lab",
+      "env": {
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "apprise-api",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "photo-trip-two-copies-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "copyparty",
+    "syncthing",
+    "mazanoke",
+    "stack"
+  ],
+  "hardware_notes": "Upload the card from a laptop to Copyparty, and let Syncthing on the laptop send the same folder to a second phone. Mazanoke makes small versions to send home. Pair the laptop with Syncthing before the trip.",
+  "description": "Photos from a trip on two phones before you empty the camera card",
+  "spread": true,
+  "services": [
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "syncthing",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "name": "nextcloud-more-space-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "nextcloud",
+    "sftpgo",
+    "stack"
+  ],
+  "hardware_notes": "In Nextcloud turn on the External storage support app, then add SFTPGo there as SFTP with the second phone's address and port 2022. First create a user in the SFTPGo admin page. Nextcloud needs a 4 GB phone.",
+  "description": "Nextcloud is full: add the storage of a second phone",
+  "spread": true,
+  "services": [
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sftpgo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

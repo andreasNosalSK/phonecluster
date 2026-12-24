@@ -1,0 +1,34 @@
+{
+  "name": "private-conference-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "mumble-server",
+    "wbo-whiteboard",
+    "etherpad",
+    "stack"
+  ],
+  "hardware_notes": "Mumble carries the voices, WBO is the board everyone draws on, Etherpad is for the minutes. First install a Mumble app on each device and share the server password. The WBO board has no login.",
+  "description": "Voice meetings with a shared whiteboard and written minutes",
+  "spread": true,
+  "services": [
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wbo-whiteboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

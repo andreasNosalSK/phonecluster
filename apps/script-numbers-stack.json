@@ -1,0 +1,36 @@
+{
+  "name": "script-numbers-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "pushgateway",
+    "prometheus",
+    "perses",
+    "stack"
+  ],
+  "hardware_notes": "Scripts send a number to Pushgateway with curl, Prometheus collects it and Perses draws it. First add Prometheus as a data source in Perses. None of the three has a login: limit them with --allow-from.",
+  "description": "Graphs of the numbers your own scripts send",
+  "spread": true,
+  "services": [
+    {
+      "app": "pushgateway",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {
+        "SCRAPE_TARGETS": "{{service:pushgateway}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "perses",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "choir-practice-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "navidrome",
+    "kavita",
+    "radicale",
+    "stack"
+  ],
+  "hardware_notes": "Navidrome plays the recording of each voice, Kavita shows the scores as PDF, Radicale holds the dates in one calendar login. First copy the recordings into Navidrome's music folder.",
+  "description": "Choir: practice recordings, sheet music and rehearsal dates",
+  "spread": true,
+  "services": [
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kavita",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

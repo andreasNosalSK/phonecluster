@@ -1,0 +1,34 @@
+{
+  "name": "coding-class-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "hedgedoc",
+    "opengist",
+    "wbo-whiteboard",
+    "stack"
+  ],
+  "hardware_notes": "Write exercises in HedgeDoc, let pupils post their code in Opengist and explain on the WBO board. Register in Opengist first: the first account is the admin.",
+  "description": "Programming lessons with exercise sheets, shared code and a board",
+  "spread": true,
+  "services": [
+    {
+      "app": "hedgedoc",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "opengist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wbo-whiteboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "name": "automation-logbook-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "loki",
+    "n8n",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Let your n8n workflows send a line to Loki with an HTTP Request step; Grafana is already connected to Loki. Open n8n first: the first visitor becomes the owner. Loki has no login, so limit it with --allow-from.",
+  "description": "A searchable record of what your automations did",
+  "spread": true,
+  "services": [
+    {
+      "app": "loki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "LOKI_URL": "http://{{service:loki}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

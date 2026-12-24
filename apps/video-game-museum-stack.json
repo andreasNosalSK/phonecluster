@@ -1,0 +1,44 @@
+{
+  "name": "video-game-museum-stack",
+  "type": "stack",
+  "category": "retro",
+  "tags": [
+    "mariadb-db",
+    "romm",
+    "mame",
+    "dokuwiki",
+    "stack"
+  ],
+  "hardware_notes": "RomM shows the game collection and uses MariaDB, MAME runs arcade games, DokuWiki tells the story of each one. Use games you own. First create the admins in RomM and at DokuWiki's /install.php.",
+  "description": "A small games museum: library, arcade machines and their stories",
+  "spread": true,
+  "services": [
+    {
+      "app": "mariadb-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "romm",
+      "env": {
+        "DB_HOST": "{{service:mariadb-db:host}}",
+        "DB_PORT": "{{service:mariadb-db:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mame",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

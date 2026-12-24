@@ -1,0 +1,34 @@
+{
+  "name": "garden-time-lapse-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "go2rtc-camera-hub",
+    "copyparty",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Add the camera to go2rtc. In n8n, make a schedule that fetches its frame.jpeg and uploads it to copyparty over WebDAV, using both generated logins. Open n8n first: the first visitor becomes owner.",
+  "description": "A picture every hour of a garden or building site",
+  "spread": true,
+  "services": [
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

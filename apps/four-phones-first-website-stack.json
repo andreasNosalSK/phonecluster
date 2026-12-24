@@ -1,0 +1,41 @@
+{
+  "name": "four-phones-first-website-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "devops-forgejo",
+    "code-server",
+    "static-site",
+    "goatcounter",
+    "stack"
+  ],
+  "hardware_notes": "For 4 phones, one with 4 GB for code-server (up to 1536 MB). Write there, keep versions in Forgejo, copy pages to the static site by hand. First open GoatCounter, then add its script to your pages.",
+  "description": "Four phones: write, keep and show your first website, and count visitors",
+  "spread": true,
+  "services": [
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "code-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "goatcounter",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

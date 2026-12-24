@@ -1,0 +1,34 @@
+{
+  "name": "houseplants-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "donetick",
+    "homebox",
+    "shiori",
+    "stack"
+  ],
+  "hardware_notes": "Donetick repeats the watering, Homebox has a photo and QR label per plant, Shiori saves care pages to read offline. First add your own account in Shiori, as its first login is public.",
+  "description": "Houseplants: when to water each one, with photos and care guides",
+  "spread": true,
+  "services": [
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shiori",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

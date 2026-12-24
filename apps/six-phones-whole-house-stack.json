@@ -1,0 +1,55 @@
+{
+  "name": "six-phones-whole-house-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "homeassistant",
+    "jellyfin",
+    "papra",
+    "kitchenowl",
+    "adguard-home",
+    "stack"
+  ],
+  "hardware_notes": "For 6 phones, two with 4 GB for Home Assistant and Jellyfin (up to 2048 MB each). First add the MQTT integration in Home Assistant with Mosquitto's address. Then set AdGuard Home as DNS server.",
+  "description": "Six phones for the whole house: smart home, films, papers, shopping, no ads",
+  "spread": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jellyfin",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

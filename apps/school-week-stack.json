@@ -1,0 +1,34 @@
+{
+  "name": "school-week-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "radicale",
+    "jotty",
+    "kiwix-offline-wiki",
+    "stack"
+  ],
+  "hardware_notes": "Radicale syncs the timetable to a calendar app, Jotty keeps homework checklists and Kiwix answers questions offline. Open Jotty first to create the admin, then copy a .zim file into Kiwix's folder.",
+  "description": "A pupil's timetable, homework lists and an encyclopedia",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jotty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

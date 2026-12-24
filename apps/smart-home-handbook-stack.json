@@ -1,0 +1,34 @@
+{
+  "name": "smart-home-handbook-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homebox",
+    "dokuwiki",
+    "donetick",
+    "stack"
+  ],
+  "hardware_notes": "Homebox lists devices with receipts and labels, DokuWiki explains them to the family, Donetick reminds you of batteries and filters. Open /install.php in DokuWiki first to create the admin.",
+  "description": "Which device is where, how it works and when its battery is due",
+  "spread": true,
+  "services": [
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

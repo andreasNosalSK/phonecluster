@@ -1,0 +1,34 @@
+{
+  "name": "computer-science-homework-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "devops-forgejo",
+    "plantuml",
+    "marimo",
+    "stack"
+  ],
+  "hardware_notes": "Solve exercises in marimo notebooks, draw class diagrams from text in PlantUML and keep the files in Forgejo. First create a repository in Forgejo and copy your notebooks there yourself.",
+  "description": "Python exercises, class diagrams and every version of your work",
+  "spread": true,
+  "services": [
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "plantuml",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "name": "hackathon-weekend-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "etherpad",
+    "devops-forgejo",
+    "pocketbase",
+    "pairdrop",
+    "stack"
+  ],
+  "hardware_notes": "Plan in Etherpad, share code in Forgejo, store the app's data in PocketBase and pass files with PairDrop. First make a Forgejo account for each person, because sign-up is closed.",
+  "description": "Build an app with friends in one weekend",
+  "spread": true,
+  "services": [
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "devops-forgejo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pocketbase",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pairdrop",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

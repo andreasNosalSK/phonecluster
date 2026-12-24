@@ -1,0 +1,34 @@
+{
+  "name": "nest-box-watch-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mediamtx-cam-hub",
+    "grist",
+    "pigallery2",
+    "stack"
+  ],
+  "hardware_notes": "Send an IP camera or a phone camera app to MediaMTX with its generated login. Note species and dates in Grist, copy good pictures into PiGallery 2. First change PiGallery's public login admin / admin.",
+  "description": "Bird watching: live nest box camera, sightings list and best pictures",
+  "spread": true,
+  "services": [
+    {
+      "app": "mediamtx-cam-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

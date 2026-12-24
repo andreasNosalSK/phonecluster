@@ -1,0 +1,34 @@
+{
+  "name": "google-takeout-unpack-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "copyparty",
+    "photoprism",
+    "radicale",
+    "stack"
+  ],
+  "hardware_notes": "Copyparty takes the big zip files and carries on after a broken upload. Unpack them, then add the pictures to PhotoPrism and the contacts and calendars to Radicale. PhotoPrism wants a phone with 2 GB free.",
+  "description": "Do something useful with the big export from your Google account",
+  "spread": true,
+  "services": [
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "photoprism",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

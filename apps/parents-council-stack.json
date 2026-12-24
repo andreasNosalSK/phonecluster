@@ -1,0 +1,34 @@
+{
+  "name": "parents-council-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "otterwiki",
+    "ezbookkeeping",
+    "docuseal",
+    "stack"
+  ],
+  "hardware_notes": "Write minutes in Otter Wiki, where the admin approves each account; track the class fund in ezBookkeeping; collect signatures with DocuSeal. Open Otter Wiki and DocuSeal first, the first account is the admin.",
+  "description": "Parents' council: minutes, class fund and signed consent forms",
+  "spread": true,
+  "services": [
+    {
+      "app": "otterwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

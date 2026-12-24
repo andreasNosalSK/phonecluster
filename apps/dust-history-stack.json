@@ -1,0 +1,47 @@
+{
+  "name": "dust-history-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "air-quality-ai-guardian",
+    "usb-pm-sds011-bridge",
+    "prometheus",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "Needs an SDS011 dust sensor on USB. It reports to the air hub, which rates the air; Prometheus stores that rating and Grafana draws it. Plug in the sensor first, then make a chart in Grafana.",
+  "description": "See when the air at home is dusty, hour by hour",
+  "spread": true,
+  "services": [
+    {
+      "app": "air-quality-ai-guardian",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "usb-pm-sds011-bridge",
+      "env": {
+        "AIR_QUALITY_HUB_URL": "http://{{service:air-quality-ai-guardian}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "prometheus",
+      "env": {
+        "SCRAPE_TARGETS": "{{service:air-quality-ai-guardian}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "PROMETHEUS_URL": "http://{{service:prometheus}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

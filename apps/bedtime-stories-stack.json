@@ -1,0 +1,27 @@
+{
+  "name": "bedtime-stories-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "audiobookshelf",
+    "komga",
+    "stack"
+  ],
+  "hardware_notes": "Komga shows picture books and comics on a tablet, Audiobookshelf reads stories aloud and has a sleep timer. First: open both and create the admin, then copy in your own books and audio files.",
+  "description": "Picture books to look at and audiobooks to fall asleep to",
+  "spread": true,
+  "services": [
+    {
+      "app": "audiobookshelf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "komga",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

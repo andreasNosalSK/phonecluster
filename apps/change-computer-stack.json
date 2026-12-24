@@ -1,0 +1,34 @@
+{
+  "name": "change-computer-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "samba-share",
+    "vaultwarden",
+    "linkding-bookmarks",
+    "stack"
+  ],
+  "hardware_notes": "Open the Samba folder on both computers and copy through it. Export passwords into Vaultwarden (needs an https address) and bookmarks into linkding. Check all three before you wipe the old computer.",
+  "description": "Move files, passwords and bookmarks from the old computer to the new one",
+  "spread": true,
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "linkding-bookmarks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

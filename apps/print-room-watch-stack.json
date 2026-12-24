@@ -1,0 +1,34 @@
+{
+  "name": "print-room-watch-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "go2rtc-camera-hub",
+    "fdm-monster",
+    "printguard",
+    "stack"
+  ],
+  "hardware_notes": "FDM Monster shows all printers, go2rtc the room cameras, and PrintGuard looks for spaghetti in the picture. Add printers and cameras in each app. Lock PrintGuard and FDM Monster or use allow-from.",
+  "description": "Keep an eye on a room of printers and spot failed prints early",
+  "spread": true,
+  "services": [
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "fdm-monster",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printguard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

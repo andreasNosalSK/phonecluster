@@ -1,0 +1,34 @@
+{
+  "name": "podcast-with-guests-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "mumble-server",
+    "etherpad",
+    "omni-tools",
+    "stack"
+  ],
+  "hardware_notes": "Everyone joins Mumble and one person records in the Mumble program. Etherpad holds the questions, Omni-Tools trims audio in the browser. Guests outside your home need a way in, such as a VPN.",
+  "description": "Talk with podcast guests, share the script and trim the sound",
+  "spread": true,
+  "services": [
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "omni-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

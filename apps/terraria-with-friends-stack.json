@@ -1,0 +1,34 @@
+{
+  "name": "terraria-with-friends-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "terraria-tshock",
+    "mumble-server",
+    "dokuwiki",
+    "stack"
+  ],
+  "hardware_notes": "Players join the Terraria server on port 7777 and talk in Mumble. DokuWiki is for base plans, boss notes and house rules. Open /install.php in DokuWiki first to create the admin.",
+  "description": "A Terraria world with voice chat and a wiki for your group",
+  "spread": true,
+  "services": [
+    {
+      "app": "terraria-tshock",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "car-sharing-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "radicale",
+    "lubelogger",
+    "ihatemoney",
+    "stack"
+  ],
+  "hardware_notes": "Book the car in the Radicale calendar, log fuel and services in LubeLogger, split the costs in I Hate Money. First turn on the login in LubeLogger's settings, it starts without one.",
+  "description": "Share one car: who has it when, fuel, repairs and a fair split",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lubelogger",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

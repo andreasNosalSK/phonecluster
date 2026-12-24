@@ -1,0 +1,34 @@
+{
+  "name": "feed-reader-choice-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "freshrss",
+    "commafeed",
+    "fusion-rss",
+    "stack"
+  ],
+  "hardware_notes": "FreshRSS works with phone apps, CommaFeed has folders and keyboard shortcuts, and Fusion needs the least memory. Open CommaFeed first to create its admin, then add the same feeds to all three.",
+  "description": "Three news feed readers to compare",
+  "spread": true,
+  "services": [
+    {
+      "app": "freshrss",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "commafeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "fusion-rss",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

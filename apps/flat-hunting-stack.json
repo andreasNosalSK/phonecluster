@@ -1,0 +1,41 @@
+{
+  "name": "flat-hunting-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "ntfy-alerts",
+    "changedetection",
+    "grist",
+    "papra",
+    "stack"
+  ],
+  "hardware_notes": "changedetection watches advert pages and needs internet, Grist compares flats, Papra keeps your papers. First add your ntfy address and login as a notification in changedetection.",
+  "description": "Look for a flat: new adverts, a table to compare, papers ready",
+  "spread": true,
+  "services": [
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

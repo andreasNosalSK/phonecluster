@@ -1,0 +1,41 @@
+{
+  "name": "birthday-party-games-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "scribble-rs",
+    "emulatorjs",
+    "lyrion-music-server",
+    "psitransfer",
+    "stack"
+  ],
+  "hardware_notes": "Scribble.rs is draw and guess, EmulatorJS plays retro games you own, Lyrion plays your music, PsiTransfer collects the guests' photos. Add games and music to the app folders first.",
+  "description": "Party games on every phone, music, and a place to collect photos",
+  "spread": true,
+  "services": [
+    {
+      "app": "scribble-rs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "emulatorjs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lyrion-music-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

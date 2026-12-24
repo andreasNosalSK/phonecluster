@@ -1,0 +1,36 @@
+{
+  "name": "answers-without-internet-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "lobe-chat",
+    "kiwix-offline-wiki",
+    "stack"
+  ],
+  "hardware_notes": "While online, pull a 1-3B model in Ollama and put a Wikipedia .zim file in the Kiwix folder. After that both work offline. LobeChat is linked to Ollama. Check AI answers in Wikipedia: small models invent facts.",
+  "description": "AI chat and Wikipedia that keep working when the internet is down",
+  "spread": true,
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lobe-chat",
+      "env": {
+        "OLLAMA_PROXY_URL": "http://{{service:ollama}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

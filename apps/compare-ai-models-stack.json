@@ -1,0 +1,36 @@
+{
+  "name": "compare-ai-models-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "ollama",
+    "localai",
+    "big-agi",
+    "stack"
+  ],
+  "hardware_notes": "big-AGI is linked to Ollama; add LocalAI in its model settings with address and key. Download one small model in each first. Ollama and LocalAI each need their own phone with 4 GB RAM or more. big-AGI has no login.",
+  "description": "Ask several small AI models the same question and compare",
+  "spread": true,
+  "services": [
+    {
+      "app": "ollama",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "localai",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "big-agi",
+      "env": {
+        "OLLAMA_API_HOST": "http://{{service:ollama}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

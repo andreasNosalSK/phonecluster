@@ -1,0 +1,34 @@
+{
+  "name": "three-phones-for-two-people-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "radicale",
+    "wallos",
+    "navidrome",
+    "stack"
+  ],
+  "hardware_notes": "For 3 phones with 1 to 2 GB; the largest apps take up to 512 MB. Radicale syncs calendars, Wallos lists the bills, Navidrome plays your music. First open Wallos, the first visitor becomes admin.",
+  "description": "Three phones for a couple: shared dates, monthly bills and music",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wallos",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

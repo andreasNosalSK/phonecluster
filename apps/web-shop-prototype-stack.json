@@ -1,0 +1,41 @@
+{
+  "name": "web-shop-prototype-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "postgres-db",
+    "valkey",
+    "typesense",
+    "mailpit",
+    "stack"
+  ],
+  "hardware_notes": "PostgreSQL for products and orders, Valkey for baskets, Typesense for the search box, Mailpit to catch order mails. Your shop code connects them: start with the logins from pc apps credentials.",
+  "description": "The data side of a web shop you are building",
+  "spread": true,
+  "services": [
+    {
+      "app": "postgres-db",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "valkey",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "typesense",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mailpit",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "domain-expiry-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "ntfy-alerts",
+    "uptime-kuma",
+    "wallos",
+    "stack"
+  ],
+  "hardware_notes": "Uptime Kuma warns before a site's certificate ends, Wallos lists domain renewal dates and costs. Open Wallos first: the first visitor becomes admin. Then add ntfy as a notification in both.",
+  "description": "Never let a domain or certificate run out",
+  "spread": true,
+  "services": [
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wallos",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

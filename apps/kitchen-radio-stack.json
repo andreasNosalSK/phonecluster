@@ -1,0 +1,27 @@
+{
+  "name": "kitchen-radio-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "music-assistant",
+    "kitchenowl",
+    "stack"
+  ],
+  "hardware_notes": "Music Assistant plays radio and your music on Sonos, Chromecast or AirPlay speakers, KitchenOwl has recipes and the shopping list. First: open both and create the admin. Radio needs internet.",
+  "description": "Radio while you cook, with recipes and the shopping list at hand",
+  "spread": true,
+  "services": [
+    {
+      "app": "music-assistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

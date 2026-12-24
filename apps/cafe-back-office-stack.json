@@ -1,0 +1,34 @@
+{
+  "name": "cafe-back-office-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "grocy",
+    "donetick",
+    "ezbookkeeping",
+    "stack"
+  ],
+  "hardware_notes": "Grocy counts stock and best-before dates, Donetick repeats the cleaning duties, ezBookkeeping records takings and purchases. First change Grocy's public login admin / admin.",
+  "description": "Small cafe: stock, cleaning duties and daily takings",
+  "spread": true,
+  "services": [
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

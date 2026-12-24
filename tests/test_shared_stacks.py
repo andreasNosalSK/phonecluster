@@ -72,7 +72,7 @@ class Cluster(unittest.TestCase):
         self.sent.append((node.id, payload["name"], payload))
         self.running[node.id][payload["name"]] = "running"
         return 200, {"deployed": True, "service": {"name": payload["name"], "status": "running", "ports": payload["ports"],
-                                                   "port_guards": [{"port": p["expose"], "proto": "tcp", "allow_from": p["allow_from"], "listening": True}
+                                                   "port_guards": [{"port": p["expose"], "proto": p["proto"], "allow_from": p["allow_from"], "listening": True}
                                                                    for p in payload["ports"] if p.get("allow_from")]}}
 
     def deploy(self, name: str, **kwargs: object) -> dict:

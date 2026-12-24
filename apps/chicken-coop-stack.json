@@ -1,0 +1,34 @@
+{
+  "name": "chicken-coop-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "homeassistant",
+    "esphome-builder",
+    "go2rtc-camera-hub",
+    "stack"
+  ],
+  "hardware_notes": "Build a door motor and thermometer with an ESP32 in ESPHome; Home Assistant finds them and closes the door at sunset. Add the coop camera to go2rtc, then open its stream in Home Assistant.",
+  "description": "Coop door, temperature and camera for people who keep hens",
+  "spread": true,
+  "services": [
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

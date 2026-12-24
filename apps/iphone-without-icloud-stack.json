@@ -1,0 +1,34 @@
+{
+  "name": "iphone-without-icloud-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "samba-share",
+    "radicale",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Open the Samba share in the Files app, add Radicale as a CalDAV and CardDAV account in Settings, and use Vaultwarden with the Bitwarden app. Vaultwarden needs an https address, so set that up first.",
+  "description": "Files, calendar, contacts and passwords for an iPhone, without iCloud",
+  "spread": true,
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

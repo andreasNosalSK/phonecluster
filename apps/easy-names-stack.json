@@ -1,0 +1,34 @@
+{
+  "name": "easy-names-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "technitium-dns",
+    "caddy-local-https",
+    "flame",
+    "stack"
+  ],
+  "hardware_notes": "Technitium gives every app a name on your network, Caddy sends each name to the right phone over HTTPS (port 8444), and Flame lists the links. Begin with a zone such as home.arpa in Technitium.",
+  "description": "Open your apps by name instead of by number",
+  "spread": true,
+  "services": [
+    {
+      "app": "technitium-dns",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "caddy-local-https",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flame",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

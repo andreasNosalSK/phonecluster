@@ -1,0 +1,34 @@
+{
+  "name": "tax-return-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "papra",
+    "jotty",
+    "bentopdf",
+    "stack"
+  ],
+  "hardware_notes": "Papra files and tags receipts, Jotty holds the checklist of what is missing, BentoPDF joins papers into one PDF in your browser. First create your Papra account.",
+  "description": "Collect receipts all year and have the tax return papers ready",
+  "spread": true,
+  "services": [
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jotty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

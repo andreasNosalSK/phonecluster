@@ -1,0 +1,34 @@
+{
+  "name": "instrument-practice-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "pdfding",
+    "navidrome",
+    "beaver-habits",
+    "stack"
+  ],
+  "hardware_notes": "PdfDing shows your sheet music as PDF, Navidrome plays the backing tracks, Beaver Habits marks the days. First: create your account in PdfDing and Beaver Habits, then copy tracks to Navidrome's music folder.",
+  "description": "Sheet music, backing tracks and a tick for every day you practise",
+  "spread": true,
+  "services": [
+    {
+      "app": "pdfding",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "navidrome",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "beaver-habits",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

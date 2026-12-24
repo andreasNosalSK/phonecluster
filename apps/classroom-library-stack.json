@@ -1,0 +1,34 @@
+{
+  "name": "classroom-library-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "kavita",
+    "kiwix-offline-wiki",
+    "picoshare",
+    "stack"
+  ],
+  "hardware_notes": "Kavita is the bookshelf, Kiwix shows Wikipedia without internet and PicoShare gives out worksheets by link. First copy books into Kavita's library folder and a .zim file into Kiwix's zim folder.",
+  "description": "Books, an offline encyclopedia and handouts for a class",
+  "spread": true,
+  "services": [
+    {
+      "app": "kavita",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "picoshare",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

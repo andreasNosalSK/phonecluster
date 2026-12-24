@@ -1,0 +1,48 @@
+{
+  "name": "five-phones-small-team-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "kanboard",
+    "etherpad",
+    "docuseal",
+    "radicale",
+    "mumble-server",
+    "stack"
+  ],
+  "hardware_notes": "For 5 phones with 1 to 3 GB; DocuSeal takes most, up to 1024 MB. Kanboard has tasks, Etherpad texts, Radicale dates, Mumble voice. First open DocuSeal and change Kanboard's login admin / admin.",
+  "description": "Five phones for a small team: tasks, shared texts, signatures, dates, calls",
+  "spread": true,
+  "services": [
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

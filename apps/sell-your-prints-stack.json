@@ -1,0 +1,34 @@
+{
+  "name": "sell-your-prints-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "spoolman",
+    "grist",
+    "ezbookkeeping",
+    "stack"
+  ],
+  "hardware_notes": "Build a price sheet in Grist from grams, hours and power. Spoolman knows spool prices and stock, ezBookkeeping records sales and costs. Copy the numbers over by hand. Start by entering your spools.",
+  "description": "What a print costs, what it sold for and how much filament is left",
+  "spread": true,
+  "services": [
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

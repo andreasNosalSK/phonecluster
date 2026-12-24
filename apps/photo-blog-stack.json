@@ -1,0 +1,34 @@
+{
+  "name": "photo-blog-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "ghost-blog",
+    "mazanoke",
+    "pigallery2",
+    "stack"
+  ],
+  "hardware_notes": "Mazanoke shrinks pictures in your browser, Ghost publishes them with your text, PiGallery2 shows whole albums. First: open /ghost to create the owner, and change PiGallery2's login admin / admin.",
+  "description": "A photo blog with small, fast pictures and full albums beside it",
+  "spread": true,
+  "services": [
+    {
+      "app": "ghost-blog",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

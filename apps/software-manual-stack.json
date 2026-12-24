@@ -1,0 +1,34 @@
+{
+  "name": "software-manual-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "plantuml",
+    "swagger-editor",
+    "wikijs",
+    "stack"
+  ],
+  "hardware_notes": "Describe the API in Swagger Editor and save the file yourself, as it stores nothing. Wiki.js holds the manual: finish its setup page first, then enter the PlantUML address under Rendering for diagrams.",
+  "description": "Document your software: API, diagrams and a manual",
+  "spread": true,
+  "services": [
+    {
+      "app": "plantuml",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "swagger-editor",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wikijs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

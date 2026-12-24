@@ -1,0 +1,34 @@
+{
+  "name": "signals-class-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "dsp-signal-workbench",
+    "marimo",
+    "hedgedoc",
+    "stack"
+  ],
+  "hardware_notes": "Plot filters in the DSP workbench, repeat the calculation in a marimo notebook and write the lab report together in HedgeDoc. The workbench has no login. Pupils register in HedgeDoc first.",
+  "description": "Signals and filters class: try a filter, calculate it, write it up",
+  "spread": true,
+  "services": [
+    {
+      "app": "dsp-signal-workbench",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "hedgedoc",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

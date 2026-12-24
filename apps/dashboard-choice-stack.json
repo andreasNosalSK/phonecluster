@@ -1,0 +1,36 @@
+{
+  "name": "dashboard-choice-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "prometheus",
+    "grafana",
+    "perses",
+    "stack"
+  ],
+  "hardware_notes": "Prometheus measures itself, so there is something to draw from the start. Grafana is already connected; add Prometheus as a data source in Perses first. Perses and Prometheus have no login.",
+  "description": "Compare Grafana and Perses on the same numbers",
+  "spread": true,
+  "services": [
+    {
+      "app": "prometheus",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "PROMETHEUS_URL": "http://{{service:prometheus}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "perses",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

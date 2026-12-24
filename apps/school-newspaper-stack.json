@@ -1,0 +1,41 @@
+{
+  "name": "school-newspaper-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "kanboard",
+    "etherpad",
+    "mazanoke",
+    "ghost-blog",
+    "stack"
+  ],
+  "hardware_notes": "Plan articles in Kanboard, write in Etherpad, shrink photos in Mazanoke and publish in Ghost. First open /ghost to create the owner, and change Kanboard's public login admin / admin.",
+  "description": "Plan, write and publish a school newspaper",
+  "spread": true,
+  "services": [
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ghost-blog",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

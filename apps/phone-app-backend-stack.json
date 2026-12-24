@@ -1,0 +1,34 @@
+{
+  "name": "phone-app-backend-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "pocketbase",
+    "gotify",
+    "flipt",
+    "stack"
+  ],
+  "hardware_notes": "PocketBase stores users and data, Gotify sends messages to Android phones and Flipt switches new features on or off. Create your tables in PocketBase first. Flipt has no login, so keep it at home.",
+  "description": "Accounts, data and push messages for your first phone app",
+  "spread": true,
+  "services": [
+    {
+      "app": "pocketbase",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flipt",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

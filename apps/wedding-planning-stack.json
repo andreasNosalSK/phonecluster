@@ -1,0 +1,34 @@
+{
+  "name": "wedding-planning-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "grist",
+    "wbo-whiteboard",
+    "kanboard",
+    "stack"
+  ],
+  "hardware_notes": "Keep guests, answers and meals in a Grist table, move names around on the WBO board, and track suppliers and tasks in Kanboard. Change Kanboard's public login admin / admin first.",
+  "description": "Wedding: guest list, table plan and what is still to do",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wbo-whiteboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

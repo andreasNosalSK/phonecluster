@@ -1,0 +1,34 @@
+{
+  "name": "second-hand-finds-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "rss-bridge",
+    "gotify",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "RSS-Bridge turns supported advert sites into feeds, an n8n workflow you build reads them and sends new ones to Gotify. Open n8n first: the first visitor becomes the owner. Needs internet.",
+  "description": "A phone message when a second-hand advert appears",
+  "spread": true,
+  "services": [
+    {
+      "app": "rss-bridge",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

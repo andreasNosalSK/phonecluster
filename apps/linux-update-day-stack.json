@@ -1,0 +1,34 @@
+{
+  "name": "linux-update-day-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "semaphore",
+    "sshwifty",
+    "uptime-kuma",
+    "stack"
+  ],
+  "hardware_notes": "Semaphore runs Ansible playbooks on a schedule, Sshwifty opens a terminal when one needs a hand, Uptime Kuma shows if all came back. First add your computers and an SSH key in Semaphore.",
+  "description": "Update all your Linux computers from one page",
+  "spread": true,
+  "services": [
+    {
+      "app": "semaphore",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sshwifty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "uptime-kuma",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

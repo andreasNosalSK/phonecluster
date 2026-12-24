@@ -1,0 +1,34 @@
+{
+  "name": "due-date-table-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "grist",
+    "ntfy-alerts",
+    "n8n",
+    "stack"
+  ],
+  "hardware_notes": "Keep loans, contracts or warranties in Grist. An n8n workflow you build reads the table each morning and sends what is due to ntfy. Create the n8n owner first, then give it a Grist API key and the ntfy login.",
+  "description": "A table of due dates that sends reminders to your phone",
+  "spread": true,
+  "services": [
+    {
+      "app": "grist",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ntfy-alerts",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

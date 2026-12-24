@@ -1,0 +1,34 @@
+{
+  "name": "client-documents-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "psitransfer",
+    "docuseal",
+    "papra",
+    "stack"
+  ],
+  "hardware_notes": "Clients upload in PsiTransfer and send you the link, DocuSeal collects signatures, Papra is the archive. Create the DocuSeal admin first. Clients outside need access to your network.",
+  "description": "Receive files from clients, get signatures and file the papers",
+  "spread": true,
+  "services": [
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

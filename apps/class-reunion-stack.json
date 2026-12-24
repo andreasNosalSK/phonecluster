@@ -1,0 +1,41 @@
+{
+  "name": "class-reunion-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "psitransfer",
+    "pigallery2",
+    "dokuwiki",
+    "ihatemoney",
+    "stack"
+  ],
+  "hardware_notes": "Collect scans with PsiTransfer, copy them into PiGallery 2, write a DokuWiki page per classmate, split the bill in I Hate Money. First open DokuWiki's /install.php and change PiGallery's admin / admin.",
+  "description": "Class reunion: old photos, then-and-now pages and the shared bill",
+  "spread": true,
+  "services": [
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pigallery2",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

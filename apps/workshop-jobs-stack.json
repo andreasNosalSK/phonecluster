@@ -1,0 +1,34 @@
+{
+  "name": "workshop-jobs-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "kanboard",
+    "excalidraw",
+    "papra",
+    "stack"
+  ],
+  "hardware_notes": "Each job is a card in Kanboard; first change its public login admin / admin. Draw in Excalidraw, save the sketch as a file and attach it to the card. Papra stores delivery notes.",
+  "description": "Small workshop: open jobs, sketches and delivery notes",
+  "spread": true,
+  "services": [
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "excalidraw",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

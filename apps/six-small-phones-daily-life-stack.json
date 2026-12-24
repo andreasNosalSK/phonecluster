@@ -1,0 +1,55 @@
+{
+  "name": "six-small-phones-daily-life-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "radicale",
+    "ezbookkeeping",
+    "donetick",
+    "flatnotes",
+    "shiori",
+    "glance",
+    "stack"
+  ],
+  "hardware_notes": "For 6 phones with 1 GB; the largest apps take up to 384 MB. Radicale, ezBookkeeping, Donetick, flatnotes, Shiori and Glance each do one job. First add your own account in Shiori, its default login is public.",
+  "description": "Six very old phones: dates, money, chores, notes, bookmarks and weather",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flatnotes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "shiori",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "glance",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

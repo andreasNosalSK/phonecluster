@@ -1,0 +1,34 @@
+{
+  "name": "guest-flat-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "radicale",
+    "homeassistant",
+    "dokuwiki",
+    "stack"
+  ],
+  "hardware_notes": "Enter bookings in Radicale and add it to Home Assistant with CalDAV, so heating starts before guests arrive. DokuWiki holds the house guide: open /install.php first to create its admin.",
+  "description": "Holiday flat: heating follows the bookings, guide for guests",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dokuwiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

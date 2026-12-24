@@ -1,0 +1,41 @@
+{
+  "name": "web-freelancer-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "wakapi",
+    "kanboard",
+    "docuseal",
+    "static-site",
+    "stack"
+  ],
+  "hardware_notes": "Wakapi counts coding hours, Kanboard holds the tasks, DocuSeal gets contracts signed and the static site shows drafts. First change Kanboard's admin / admin login and create the DocuSeal admin.",
+  "description": "Hours, tasks, contracts and a preview page for client work",
+  "spread": true,
+  "services": [
+    {
+      "app": "wakapi",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "factory-building-crew-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "factorio",
+    "wbo-whiteboard",
+    "kanboard",
+    "stack"
+  ],
+  "hardware_notes": "Factorio has no password, so keep it to your home network or VPN. Sketch the layout live on WBO and share out jobs in Kanboard. Change the Kanboard login admin / admin first.",
+  "description": "Build a Factorio factory together, with plans and a job list",
+  "spread": true,
+  "services": [
+    {
+      "app": "factorio",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wbo-whiteboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

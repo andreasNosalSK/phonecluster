@@ -1,0 +1,34 @@
+{
+  "name": "street-neighbours-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "ghost-blog",
+    "etherpad",
+    "ihatemoney",
+    "stack"
+  ],
+  "hardware_notes": "Ghost holds the news, an Etherpad pad lists who lends what, I Hate Money splits joint orders. Create the owner at Ghost's /ghost page first, and change its url if neighbours use another address than yours.",
+  "description": "Neighbours: street news, a lending list and shared purchases",
+  "spread": true,
+  "services": [
+    {
+      "app": "ghost-blog",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

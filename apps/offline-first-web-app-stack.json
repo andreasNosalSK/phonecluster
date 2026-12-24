@@ -1,0 +1,27 @@
+{
+  "name": "offline-first-web-app-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "couchdb",
+    "static-site",
+    "stack"
+  ],
+  "hardware_notes": "CouchDB keeps and syncs the data, the static site serves your page. Turn on CORS in CouchDB's admin page (/_utils) first, then let the page sync with a library such as PouchDB.",
+  "description": "Build a web app that works offline and syncs later",
+  "spread": true,
+  "services": [
+    {
+      "app": "couchdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "static-site",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

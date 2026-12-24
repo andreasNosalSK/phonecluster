@@ -1,0 +1,34 @@
+{
+  "name": "dry-filament-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "esphome-builder",
+    "homeassistant",
+    "spoolman",
+    "stack"
+  ],
+  "hardware_notes": "Build ESP32 humidity sensors with ESPHome and add them in Home Assistant, which can warn you when a box gets damp. In Spoolman, note the box of each spool. The first flash of an ESP32 needs USB.",
+  "description": "Humidity sensors in the filament boxes, and which spool is in which",
+  "spread": true,
+  "services": [
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

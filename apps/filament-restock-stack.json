@@ -1,0 +1,34 @@
+{
+  "name": "filament-restock-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "spoolman",
+    "gotify",
+    "changedetection",
+    "stack"
+  ],
+  "hardware_notes": "Spoolman counts what is left on each spool. Changedetection watches the shop pages you add and needs internet. Paste a gotify:// address with an app token there to get messages. Start by entering your spools.",
+  "description": "See which filament runs low, and hear when it is cheap or back in stock",
+  "spread": true,
+  "services": [
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "gotify",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "changedetection",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

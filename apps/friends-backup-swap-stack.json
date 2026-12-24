@@ -1,0 +1,34 @@
+{
+  "name": "friends-backup-swap-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "sftpgo",
+    "ddns-updater",
+    "healthchecks",
+    "stack"
+  ],
+  "hardware_notes": "Give each friend an SFTPGo user with a size limit. DDNS Updater keeps your address current, and Healthchecks shows whose backup is late. Friends should encrypt first. Open port 2022 in your router.",
+  "description": "Let friends keep their backups at your home, and you at theirs",
+  "spread": true,
+  "services": [
+    {
+      "app": "sftpgo",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

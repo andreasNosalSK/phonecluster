@@ -1,0 +1,34 @@
+{
+  "name": "caring-for-parents-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "radicale",
+    "jotty",
+    "papra",
+    "stack"
+  ],
+  "hardware_notes": "Radicale shows who visits when, Jotty has the daily checklists, Papra stores doctors' letters. Create the Jotty admin first,.",
+  "description": "Share the care of an elderly parent: visits, daily lists and letters",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "jotty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

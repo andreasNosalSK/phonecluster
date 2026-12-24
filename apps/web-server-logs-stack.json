@@ -1,0 +1,27 @@
+{
+  "name": "web-server-logs-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "openobserve",
+    "goatcounter",
+    "stack"
+  ],
+  "hardware_notes": "OpenObserve searches the logs that a log shipper on your web server sends, GoatCounter counts visits if visitors' browsers can reach it. Open GoatCounter first: the first visit creates the account.",
+  "description": "Visitors and error messages of your own web server",
+  "spread": true,
+  "services": [
+    {
+      "app": "openobserve",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "goatcounter",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "network-technician-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "it-tools",
+    "sshwifty",
+    "netlab-packet-bench",
+    "stack"
+  ],
+  "hardware_notes": "IT-Tools calculates subnets, Sshwifty opens SSH and Telnet to switches and routers, and Netlab is an iperf3 server for cable and Wi-Fi tests. Start with iperf3 -c <phone> from a laptop.",
+  "description": "Small tools for setting up and testing a network",
+  "spread": true,
+  "services": [
+    {
+      "app": "it-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "sshwifty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "netlab-packet-bench",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "foreign-books-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "kavita",
+    "kiwix-offline-wiki",
+    "libretranslate",
+    "stack"
+  ],
+  "hardware_notes": "Read in Kavita, look up words in a Wiktionary file in Kiwix and translate sentences in LibreTranslate. First copy books to Kavita's library folder and a Wiktionary .zim file to Kiwix's zim folder.",
+  "description": "Read novels in another language with a dictionary beside you",
+  "spread": true,
+  "services": [
+    {
+      "app": "kavita",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "libretranslate",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

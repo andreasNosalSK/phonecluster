@@ -1,0 +1,34 @@
+{
+  "name": "scan-receipts-light-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "samba-share",
+    "bentopdf",
+    "papra",
+    "stack"
+  ],
+  "hardware_notes": "Let the scanner save to the Samba folder, join or turn pages in BentoPDF, then upload the PDF to Papra and tag it. Create your Papra account first. Papra is lighter than Paperless.",
+  "description": "Scan letters and receipts into a light archive for the tax return",
+  "spread": true,
+  "services": [
+    {
+      "app": "samba-share",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

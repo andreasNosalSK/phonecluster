@@ -1,0 +1,34 @@
+{
+  "name": "repair-cafe-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "kanboard",
+    "kiwix-offline-wiki",
+    "homebox",
+    "stack"
+  ],
+  "hardware_notes": "Kanboard is the queue of broken things, Homebox the parts box. Kiwix shows guides offline after you copy a .zim file, such as iFixit, to its folder. First change Kanboard's public login admin / admin.",
+  "description": "Repair cafe: who is next, repair guides without internet, spare parts",
+  "spread": true,
+  "services": [
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

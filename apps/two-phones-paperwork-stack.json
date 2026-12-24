@@ -1,0 +1,27 @@
+{
+  "name": "two-phones-paperwork-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "papra",
+    "omni-tools",
+    "stack"
+  ],
+  "hardware_notes": "For 2 phones with 2 GB; the largest app takes up to 768 MB. Papra stores and searches papers, Omni-Tools edits PDFs and pictures in your browser. First create your Papra account.",
+  "description": "Two phones: find every letter again and fix PDF files and pictures",
+  "spread": true,
+  "services": [
+    {
+      "app": "papra",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "omni-tools",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

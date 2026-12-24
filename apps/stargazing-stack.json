@@ -1,0 +1,34 @@
+{
+  "name": "stargazing-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "trilium",
+    "copyparty",
+    "glance",
+    "stack"
+  ],
+  "hardware_notes": "Write each night's log in Trilium, upload long picture series to Copyparty, and check the sky on Glance. Set Trilium's password first, then add a weather widget with your town to glance.yml. Weather needs internet.",
+  "description": "Astronomy: observing log, picture store and a weather page",
+  "spread": true,
+  "services": [
+    {
+      "app": "trilium",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "copyparty",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "glance",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

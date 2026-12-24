@@ -1,0 +1,34 @@
+{
+  "name": "scout-camp-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "kiwix-offline-wiki",
+    "grocy",
+    "kanboard",
+    "stack"
+  ],
+  "hardware_notes": "Kiwix shows guides without internet, Grocy counts the food, Kanboard has the duty board. Load .zim files into Kiwix before you leave. Change admin / admin in Grocy and Kanboard. Bring a Wi-Fi router.",
+  "description": "Scout camp: field guides, food stores and patrol duties",
+  "spread": true,
+  "services": [
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grocy",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

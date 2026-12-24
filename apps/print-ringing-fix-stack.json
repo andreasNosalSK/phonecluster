@@ -1,0 +1,34 @@
+{
+  "name": "print-ringing-fix-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "mainsail",
+    "vibration-fft-analyzer",
+    "flatnotes",
+    "stack"
+  ],
+  "hardware_notes": "Send accelerometer readings to the vibration app; it suggests input shaper values for Klipper. Change them in Mainsail and note the result in flatnotes. Mainsail has no login, use allow-from.",
+  "description": "Find out why prints show ripples, and keep the settings that helped",
+  "spread": true,
+  "services": [
+    {
+      "app": "mainsail",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vibration-fft-analyzer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "flatnotes",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

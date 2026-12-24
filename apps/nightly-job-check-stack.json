@@ -1,0 +1,27 @@
+{
+  "name": "nightly-job-check-stack",
+  "type": "stack",
+  "category": "monitoring",
+  "tags": [
+    "healthchecks",
+    "victorialogs",
+    "stack"
+  ],
+  "hardware_notes": "Each job calls its own Healthchecks address and can send its output to VictoriaLogs, which keeps it 14 days. First add a check in Healthchecks and copy its address into the job.",
+  "description": "See if a nightly job ran, and what it printed",
+  "spread": true,
+  "services": [
+    {
+      "app": "healthchecks",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "victorialogs",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

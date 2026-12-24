@@ -1,0 +1,27 @@
+{
+  "name": "warranties-and-manuals-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "homebox",
+    "pdfding",
+    "stack"
+  ],
+  "hardware_notes": "Homebox lists appliances with receipts and warranty dates, PdfDing keeps the PDF manuals. Create your account in both first, then close sign-up. Start with the washing machine and the boiler.",
+  "description": "Find the manual, the receipt and the warranty date of any appliance",
+  "spread": true,
+  "services": [
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pdfding",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

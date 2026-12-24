@@ -1,0 +1,34 @@
+{
+  "name": "food-allergy-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "mealie",
+    "memos-notes",
+    "kitchenowl",
+    "stack"
+  ],
+  "hardware_notes": "Tag safe recipes in Mealie, write meals and reactions in Memos, and keep safe brands on the KitchenOwl list. First change Mealie's public login. A diary helps your doctor, it does not replace one.",
+  "description": "Cook with a food allergy: safe recipes, a food diary and shopping",
+  "spread": true,
+  "services": [
+    {
+      "app": "mealie",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "memos-notes",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kitchenowl",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

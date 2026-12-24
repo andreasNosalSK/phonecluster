@@ -1,0 +1,34 @@
+{
+  "name": "repair-workshop-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "kanboard",
+    "homebox",
+    "ezbookkeeping",
+    "stack"
+  ],
+  "hardware_notes": "Kanboard shows each repair as a card, Homebox knows where parts and tools are, ezBookkeeping records money in and out. First change Kanboard's public login admin / admin.",
+  "description": "Repair shop: open jobs, spare parts and the cash book",
+  "spread": true,
+  "services": [
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "look-it-up-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "searxng",
+    "kiwix-offline-wiki",
+    "readeck",
+    "stack"
+  ],
+  "hardware_notes": "SearXNG searches the web, Kiwix still answers when the internet is down, and Readeck keeps articles. Put a Wikipedia .zim file in the Kiwix folder first, and open Readeck to create the admin.",
+  "description": "Private web search, offline Wikipedia and a place for good finds",
+  "spread": true,
+  "services": [
+    {
+      "app": "searxng",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kiwix-offline-wiki",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "readeck",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

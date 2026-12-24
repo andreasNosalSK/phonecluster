@@ -1,0 +1,36 @@
+{
+  "name": "three-phones-own-numbers-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "influxdb",
+    "grafana",
+    "marimo",
+    "stack"
+  ],
+  "hardware_notes": "For 3 phones with 2 to 3 GB; each app takes up to 1024 MB. InfluxDB stores readings, Grafana is connected to it for charts, marimo is for Python notebooks. First send a test value to InfluxDB.",
+  "description": "Three phones: store measurements, draw charts and learn to analyse them",
+  "spread": true,
+  "services": [
+    {
+      "app": "influxdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {
+        "INFLUXDB_URL": "http://{{service:influxdb}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "marimo",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "writing-help-at-home-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "localai",
+    "siyuan",
+    "languagetool",
+    "stack"
+  ],
+  "hardware_notes": "Install a small text model in LocalAI, then enter its address and key in SiYuan's AI settings. LanguageTool checks grammar through its browser add-on. LocalAI wants 4 GB RAM; rewriting a paragraph can take a minute or more.",
+  "description": "Notes with an AI writing helper and a grammar check, all at home",
+  "spread": true,
+  "services": [
+    {
+      "app": "localai",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "siyuan",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

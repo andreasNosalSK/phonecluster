@@ -1,0 +1,27 @@
+{
+  "name": "easy-internet-for-parents-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "homer",
+    "adguard-home",
+    "stack"
+  ],
+  "hardware_notes": "Homer shows only the links they need; write them in its config.yml and make it the browser's home page. AdGuard Home blocks ads and known bad sites once the router sends DNS (port 53) to its port 5354.",
+  "description": "A simple start page and fewer ads for older parents",
+  "spread": true,
+  "services": [
+    {
+      "app": "homer",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "adguard-home",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

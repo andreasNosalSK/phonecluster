@@ -1,0 +1,34 @@
+{
+  "name": "old-file-formats-stack",
+  "type": "stack",
+  "category": "files",
+  "tags": [
+    "cyberchef-offline",
+    "libreoffice",
+    "convertx",
+    "stack"
+  ],
+  "hardware_notes": "CyberChef can tell what an unknown file is, LibreOffice opens many old text and table files, and ConvertX saves files in a newer format. Create the ConvertX admin first. LibreOffice needs 1 GB of memory.",
+  "description": "Open old files that no program on your computer reads any more",
+  "spread": true,
+  "services": [
+    {
+      "app": "cyberchef-offline",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "libreoffice",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "convertx",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

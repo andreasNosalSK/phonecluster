@@ -1,0 +1,41 @@
+{
+  "name": "swimming-pool-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "mosquitto",
+    "esphome-builder",
+    "openhab",
+    "donetick",
+    "stack"
+  ],
+  "hardware_notes": "Build a water thermometer with ESPHome that reports to mosquitto. Add the MQTT binding in openHAB and set pump rules there. Donetick reminds you of cleaning. Open openHAB first to create its admin.",
+  "description": "Pool temperature, pump times and cleaning jobs",
+  "spread": true,
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "esphome-builder",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "openhab",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "donetick",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "name": "app-login-practice-stack",
+  "type": "stack",
+  "category": "dev",
+  "tags": [
+    "mailpit",
+    "keycloak",
+    "stack"
+  ],
+  "hardware_notes": "Keycloak manages the accounts and Mailpit catches its mails. First create a realm in Keycloak, then enter Mailpit's phone and port 1025 under Realm settings, Email.",
+  "description": "Learn to add sign-up, login and password reset to your app",
+  "spread": true,
+  "services": [
+    {
+      "app": "mailpit",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "keycloak",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

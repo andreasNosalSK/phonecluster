@@ -1,0 +1,27 @@
+{
+  "name": "cloud-with-private-ai-stack",
+  "type": "stack",
+  "category": "ai",
+  "tags": [
+    "localai",
+    "nextcloud",
+    "stack"
+  ],
+  "hardware_notes": "In Nextcloud install the Assistant and the OpenAI and LocalAI integration apps, then enter LocalAI's address and key. Install a small model first. Use two phones with 4 GB RAM or more; answers take minutes.",
+  "description": "Your own cloud with an AI assistant that runs at home",
+  "spread": true,
+  "services": [
+    {
+      "app": "localai",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "nextcloud",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

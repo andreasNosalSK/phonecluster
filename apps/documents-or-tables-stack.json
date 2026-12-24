@@ -1,0 +1,34 @@
+{
+  "name": "documents-or-tables-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "mongodb",
+    "mysql",
+    "dbgate",
+    "stack"
+  ],
+  "hardware_notes": "MongoDB keeps documents, MySQL keeps tables and DbGate shows both in one page. Add both connections in DbGate first. MongoDB needs an ARMv8.2 phone, as most from the last years are.",
+  "description": "Store the same data as documents and as tables, then choose",
+  "spread": true,
+  "services": [
+    {
+      "app": "mongodb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mysql",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "dbgate",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "declutter-and-sell-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "homebox",
+    "mazanoke",
+    "ezbookkeeping",
+    "stack"
+  ],
+  "hardware_notes": "Homebox lists what you sell or give away, Mazanoke shrinks photos for adverts, ezBookkeeping records what you earned. First create your Homebox account and add one room at a time.",
+  "description": "Clear out the house: list what goes, shrink ad photos, count the money",
+  "spread": true,
+  "services": [
+    {
+      "app": "homebox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ezbookkeeping",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

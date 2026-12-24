@@ -1,0 +1,34 @@
+{
+  "name": "plex-buffering-stack",
+  "type": "stack",
+  "category": "media",
+  "tags": [
+    "tautulli",
+    "librespeed",
+    "myspeed",
+    "stack"
+  ],
+  "hardware_notes": "Tautulli shows who plays what on your Plex server, LibreSpeed tests the Wi-Fi where the TV stands, MySpeed logs your internet speed. First: connect Tautulli to Plex and set a login there.",
+  "description": "Find out why Plex keeps stopping to load",
+  "spread": true,
+  "services": [
+    {
+      "app": "tautulli",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "librespeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "myspeed",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

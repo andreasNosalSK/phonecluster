@@ -1,0 +1,34 @@
+{
+  "name": "machine-safety-stack",
+  "type": "stack",
+  "category": "engineering",
+  "tags": [
+    "wiki-go",
+    "docuseal",
+    "lubelogger",
+    "stack"
+  ],
+  "hardware_notes": "Wiki-Go holds the instructions, DocuSeal collects signatures under the rules, LubeLogger records service. Open DocuSeal first to claim the admin account and change Wiki-Go's public login admin / admin.",
+  "description": "Machine rules to read and sign, and a service log for each machine",
+  "spread": true,
+  "services": [
+    {
+      "app": "wiki-go",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "docuseal",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lubelogger",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

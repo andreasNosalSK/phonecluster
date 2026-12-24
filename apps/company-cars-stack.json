@@ -1,0 +1,34 @@
+{
+  "name": "company-cars-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "radicale",
+    "traccar",
+    "lubelogger",
+    "stack"
+  ],
+  "hardware_notes": "Radicale holds the booking calendar, Traccar shows cars that carry a phone with Traccar Client, LubeLogger keeps fuel and service. Register in Traccar first, and tell drivers about tracking.",
+  "description": "Company cars: who has which car, where it is and when service is due",
+  "spread": true,
+  "services": [
+    {
+      "app": "radicale",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "traccar",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "lubelogger",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

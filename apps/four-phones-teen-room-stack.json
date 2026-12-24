@@ -1,0 +1,41 @@
+{
+  "name": "four-phones-teen-room-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "terraria-tshock",
+    "mumble-server",
+    "swingmusic",
+    "kavita",
+    "stack"
+  ],
+  "hardware_notes": "For 4 phones, one with 4 GB for Terraria (up to 2048 MB). Mumble is the voice chat, Swing Music plays your files, Kavita shows manga. First open Swing Music and Kavita to create the admin accounts.",
+  "description": "Four phones for a teenager: Terraria, voice chat, music and manga",
+  "spread": true,
+  "services": [
+    {
+      "app": "terraria-tshock",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mumble-server",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "swingmusic",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kavita",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

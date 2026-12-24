@@ -1,0 +1,34 @@
+{
+  "name": "exam-revision-stack",
+  "type": "stack",
+  "category": "notes",
+  "tags": [
+    "siyuan",
+    "pdfding",
+    "super-productivity",
+    "stack"
+  ],
+  "hardware_notes": "Put past papers into PdfDing, write flashcards in SiYuan and time your study blocks in Super Productivity. First create your PdfDing account. Super Productivity keeps its data in the browser you use.",
+  "description": "Prepare for exams with flashcards, past papers and a focus timer",
+  "spread": true,
+  "services": [
+    {
+      "app": "siyuan",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "pdfding",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "super-productivity",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

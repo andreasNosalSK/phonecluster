@@ -1,0 +1,34 @@
+{
+  "name": "browse-from-home-abroad-stack",
+  "type": "stack",
+  "category": "network",
+  "tags": [
+    "firefox",
+    "ddns-updater",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Firefox runs at home and you see it in your own browser. DDNS Updater keeps a fixed name for home, Vaultwarden has your passwords. Before the trip, set up the VPN with pc remote setup wireguard.",
+  "description": "Use your home internet connection while you travel",
+  "spread": true,
+  "services": [
+    {
+      "app": "firefox",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ddns-updater",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

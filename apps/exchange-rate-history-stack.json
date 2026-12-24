@@ -1,0 +1,34 @@
+{
+  "name": "exchange-rate-history-stack",
+  "type": "stack",
+  "category": "databases",
+  "tags": [
+    "questdb",
+    "n8n",
+    "grafana",
+    "stack"
+  ],
+  "hardware_notes": "An n8n workflow you build fetches the rates (needs internet) and saves them in QuestDB; Grafana charts them. Create the n8n owner first, then add QuestDB in Grafana as PostgreSQL on port 9284.",
+  "description": "Collect exchange rates every day and chart how they move",
+  "spread": true,
+  "services": [
+    {
+      "app": "questdb",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "n8n",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "grafana",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

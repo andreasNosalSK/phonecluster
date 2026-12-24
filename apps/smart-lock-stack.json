@@ -1,0 +1,34 @@
+{
+  "name": "smart-lock-stack",
+  "type": "stack",
+  "category": "smarthome",
+  "tags": [
+    "zwave-js-ui",
+    "homeassistant",
+    "vaultwarden",
+    "stack"
+  ],
+  "hardware_notes": "Needs a Z-Wave stick, shared with pc serial-bridge. Set ZWAVE_PORT, turn on the Home Assistant server in Z-Wave JS UI and add it in Home Assistant. Vaultwarden keeps the codes and needs HTTPS.",
+  "description": "Z-Wave door locks, with the door codes kept safe",
+  "spread": true,
+  "services": [
+    {
+      "app": "zwave-js-ui",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "homeassistant",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "vaultwarden",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

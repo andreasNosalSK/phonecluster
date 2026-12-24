@@ -1,0 +1,41 @@
+{
+  "name": "job-application-stack",
+  "type": "stack",
+  "category": "office",
+  "tags": [
+    "languagetool",
+    "mazanoke",
+    "bentopdf",
+    "kanboard",
+    "stack"
+  ],
+  "hardware_notes": "LanguageTool checks your letters through its browser add-on, Mazanoke shrinks the photo, BentoPDF joins it all, Kanboard tracks each application. First change Kanboard's public login admin / admin.",
+  "description": "Job hunting: clean letters, one PDF and a list of applications",
+  "spread": true,
+  "services": [
+    {
+      "app": "languagetool",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "mazanoke",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "bentopdf",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

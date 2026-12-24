@@ -1,0 +1,34 @@
+{
+  "name": "block-world-for-school-stack",
+  "type": "stack",
+  "category": "gaming",
+  "tags": [
+    "luanti",
+    "wiki-go",
+    "kanboard",
+    "stack"
+  ],
+  "hardware_notes": "Luanti is a free block game on UDP port 30000. Wiki-Go explains the rules and how to join, Kanboard lists the building projects. Both start with admin / admin: change that first.",
+  "description": "A free block world for a class or youth club, with rules and projects",
+  "spread": true,
+  "services": [
+    {
+      "app": "luanti",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wiki-go",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "kanboard",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

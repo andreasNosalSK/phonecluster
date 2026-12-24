@@ -1,0 +1,34 @@
+{
+  "name": "trip-with-friends-stack",
+  "type": "stack",
+  "category": "home",
+  "tags": [
+    "etherpad",
+    "ihatemoney",
+    "psitransfer",
+    "stack"
+  ],
+  "hardware_notes": "Write the plan in Etherpad, enter costs in I Hate Money, collect photos with PsiTransfer. Start with one pad and share its login. Friends away from your Wi-Fi need a way in, such as a VPN.",
+  "description": "Group trip: plan together, split the costs, swap photos afterwards",
+  "spread": true,
+  "services": [
+    {
+      "app": "etherpad",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "ihatemoney",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "psitransfer",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}

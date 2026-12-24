@@ -1,0 +1,27 @@
+{
+  "name": "two-phones-rainy-day-stack",
+  "type": "stack",
+  "category": "retro",
+  "tags": [
+    "emulatorjs",
+    "komga",
+    "stack"
+  ],
+  "hardware_notes": "For 2 phones, one with 3 GB for Komga (up to 1536 MB). Add games and comics you own. Open Komga first, the first visitor becomes admin. EmulatorJS has no login, so allow only your home network.",
+  "description": "Two phones for a rainy day: old console games and comics",
+  "spread": true,
+  "services": [
+    {
+      "app": "emulatorjs",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "komga",
+      "env": {},
+      "node": null,
+      "tier": null
+    }
+  ]
+}
