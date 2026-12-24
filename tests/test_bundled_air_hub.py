@@ -110,6 +110,7 @@ class TestAirHub(unittest.TestCase):
 
     def test_old_readings_go_and_a_future_date_does_not_empty_the_history(self) -> None:
         hub = self._hub()
+        hub._last_flush = self.mod.time.monotonic()  # as on a computer that just started: all readings go in one batch
         old = self.now - self.mod.RETENTION_SEC - 60
         hub.ingest({"pm2_5": 1, "ts": old})
         hub.ingest({"pm2_5": 2, "ts": self.now})

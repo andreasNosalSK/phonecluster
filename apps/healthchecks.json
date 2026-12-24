@@ -11,7 +11,7 @@
     "backups",
     "alerts"
   ],
-  "hardware_notes": "Watches your cron jobs, backups and scripts (8943): each job pings its own URL, and you get an alert when a ping is late. Log in with pc apps credentials healthchecks; sign-ups are closed. Set SITE_ROOT to http://<phone>:8943 so the ping URLs it shows use the phone's address.",
+  "hardware_notes": "Watches your cron jobs, backups and scripts (8943): each job pings its own URL, and you get an alert when a ping is late. Log in with pc apps credentials healthchecks; sign-ups are closed. The ping URLs use the Master's address; change SITE_ROOT for another one.",
   "description": "Healthchecks Cron & Backup Monitoring with alerts (8943/tcp, admin created on first start)",
   "arch": "any",
   "arches": [
@@ -47,7 +47,7 @@
     "PUID": "0",
     "PGID": "0",
     "TZ": "UTC",
-    "SITE_ROOT": "http://localhost:8943",
+    "SITE_ROOT": "http://{{master:host}}:8943",
     "SITE_NAME": "PhoneCluster Healthchecks",
     "SUPERUSER_EMAIL": "admin@phonecluster.local",
     "SUPERUSER_PASSWORD": "{{secret:healthchecks}}",

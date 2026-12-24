@@ -870,7 +870,7 @@ class AirQualityHub:
                     rows,
                 )
                 # Never later than the server clock, so a future-dated packet cannot wipe history
-                cutoff_ts = min(self._clock(), *(row[0] for row in rows)) - RETENTION_SEC
+                cutoff_ts = min(self._clock(), max(row[0] for row in rows)) - RETENTION_SEC
                 self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff_ts,))
         except sqlite3.Error as exc:
             print(f"WARN: could not save {len(rows)} readings: {exc}", flush=True)

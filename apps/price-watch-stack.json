@@ -7,7 +7,7 @@
     "ntfy-alerts",
     "stack"
   ],
-  "hardware_notes": "Give changedetection the shop page and mark the price. It writes to ntfy when the price changes.",
+  "hardware_notes": "Give changedetection the shop page and mark the price. Add ntfy with its login under Settings, Notifications, to hear when the price changes.",
   "description": "Get a message when a price drops",
   "services": [
     {

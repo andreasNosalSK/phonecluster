@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "notes",
   "tags": ["miniflux", "rss", "atom", "feeds", "reader"],
-  "hardware_notes": "Minimalist Go RSS/Atom reader (8088/tcp, ~25 MB RAM). Pairs with postgres-db (depends_on_health); set DATABASE_URL using `pc apps credentials postgres-db` and sign in via `pc apps credentials miniflux`.",
+  "hardware_notes": "Minimalist Go RSS/Atom reader (8088/tcp, ~25 MB RAM). Needs postgres-db and has its login; templates fill in the address, alone set PGHOST. Sign in via `pc apps credentials miniflux`.",
   "description": "Miniflux Minimalist Self-Hosted RSS & Atom Feed Reader (8088/tcp, pairs with postgres-db)",
   "arch": "arm64",
   "arches": ["arm64", "amd64"],
@@ -25,7 +25,13 @@
     "ADMIN_PASSWORD": "{{secret:miniflux}}",
     "RUN_MIGRATIONS": "1",
     "CREATE_ADMIN": "1",
-    "LISTEN_ADDR": "0.0.0.0:8080"
+    "LISTEN_ADDR": "0.0.0.0:8080",
+    "DATABASE_URL": "sslmode=disable",
+    "PGHOST": "postgres-db.cluster",
+    "PGPORT": "5432",
+    "PGUSER": "phonecluster",
+    "PGPASSWORD": "{{secret:postgres-db}}",
+    "PGDATABASE": "labdb"
   },
   "adapters": {
     "tier3_docker": {

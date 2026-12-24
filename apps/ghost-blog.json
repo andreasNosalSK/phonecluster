@@ -9,7 +9,7 @@
     "cms",
     "website"
   ],
-  "hardware_notes": "Blog on SQLite. Open /ghost right after deploying to create the owner account. Set url to the address your readers use, e.g. http://<phone>:9264.",
+  "hardware_notes": "Blog on SQLite. Open /ghost right after deploying to create the owner account. Links use the Master's address; if readers use another one, change url.",
   "description": "Ghost: a blog and newsletter with a good editor (9264/tcp)",
   "arch": "any",
   "arches": [
@@ -45,7 +45,7 @@
   "env_defaults": {
     "TZ": "UTC",
     "NODE_ENV": "development",
-    "url": "http://localhost:9264",
+    "url": "http://{{master:host}}:9264",
     "database__client": "sqlite3",
     "database__connection__filename": "/var/lib/ghost/content/data/ghost.db",
     "database__useNullAsDefault": "true",

@@ -41,7 +41,7 @@
   "env_defaults": {
     "DATA_DIR": "/data",
     "NEXTAUTH_SECRET": "{{secret:karakeep-auth}}",
-    "NEXTAUTH_URL": "http://localhost:3075",
+    "NEXTAUTH_URL": "http://{{master:host}}:3075",
     "DB_WAL_MODE": "true",
     "DISABLE_SIGNUPS": "false",
     "TZ": "UTC"

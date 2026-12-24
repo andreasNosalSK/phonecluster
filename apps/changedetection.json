@@ -4,8 +4,8 @@
   "mode": "service",
   "category": "monitoring",
   "tags": ["changedetection", "monitor", "alerts", "ntfy", "web"],
-  "hardware_notes": "Lightweight webpage change & restock monitor (5005/tcp, ~150 MB RAM) pre-wired to ntfy-alerts. Protected by cluster login + RFC1918 allow_from.",
-  "description": "changedetection.io Website Change Monitoring & ntfy Alerting (5005/tcp)",
+  "hardware_notes": "Lightweight webpage change & restock monitor (5005/tcp, ~150 MB RAM) that sends messages to ntfy, Gotify, e-mail and more. Add yours under Settings, Notifications, e.g. ntfy://user:password@<address>:8094/changes. Protected by cluster login + RFC1918 allow_from.",
+  "description": "changedetection.io Website Change Monitoring with Alerts (5005/tcp)",
   "arch": "arm64",
   "arches": ["arm64", "amd64"],
   "min_ram_mb": 192,
@@ -26,8 +26,7 @@
   "healthcheck": { "tcp": 5000, "interval_sec": 30 },
   "env_defaults": {
     "TZ": "UTC",
-    "FETCH_WORKERS": "2",
-    "NOTIFICATION_URLS": "ntfy://ntfy-alerts:8094/changes"
+    "FETCH_WORKERS": "2"
   },
   "adapters": {
     "tier3_docker": {

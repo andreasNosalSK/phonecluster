@@ -9,7 +9,7 @@
     "encryption",
     "privacy"
   ],
-  "hardware_notes": "Encrypted pastebin (8072): pastes are encrypted in the browser, so the server never sees them. No login by design; deploy with --allow-from to limit who can paste.",
+  "hardware_notes": "Encrypted pastebin (8072): pastes are encrypted in the browser, so the server never sees them. Needs HTTPS: add a name with pc ingress hostname-add. No login by design; deploy with --allow-from to limit who can paste.",
   "description": "PrivateBin Zero-Knowledge Encrypted Pastebin (8072/tcp)",
   "arch": "any",
   "arches": [

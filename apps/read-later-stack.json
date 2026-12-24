@@ -4,10 +4,11 @@
   "category": "notes",
   "tags": [
     "readeck",
+    "postgres-db",
     "miniflux",
     "stack"
   ],
-  "hardware_notes": "Miniflux collects the feeds, Readeck saves the long articles without adverts.",
+  "hardware_notes": "Miniflux collects the feeds in PostgreSQL, Readeck saves the long articles without adverts.",
   "description": "Read the web in peace",
   "services": [
     {
@@ -17,8 +18,17 @@
       "tier": null
     },
     {
-      "app": "miniflux",
+      "app": "postgres-db",
       "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "miniflux",
+      "env": {
+        "PGHOST": "{{service:postgres-db:host}}",
+        "PGPORT": "{{service:postgres-db:port}}"
+      },
       "node": null,
       "tier": null
     }

@@ -10,7 +10,7 @@
     "share",
     "encrypted"
   ],
-  "hardware_notes": "Send a private note or file as a link; the browser encrypts it before upload. Anyone on your network can create notes.",
+  "hardware_notes": "Send a private note or file as a link; the browser encrypts it before upload, which needs HTTPS: give it an HTTPS name with pc ingress hostname-add. Anyone on your network can create notes.",
   "description": "Enclosed: encrypted notes and files that expire (9219/tcp)",
   "arch": "any",
   "arches": [

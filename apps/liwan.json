@@ -9,7 +9,7 @@
     "statistics",
     "website"
   ],
-  "hardware_notes": "Small analytics server. The first start prints a one-time setup link in the app's log; open it to create your account.",
+  "hardware_notes": "Small analytics server. The first start prints a one-time setup link in the app's log; open it to create your account. If visitors use another address than the Master's, change LIWAN_BASE_URL.",
   "description": "Liwan: private visitor statistics for your sites (9254/tcp)",
   "arch": "any",
   "arches": [
@@ -43,7 +43,7 @@
   },
   "env_defaults": {
     "TZ": "UTC",
-    "LIWAN_BASE_URL": "http://localhost:9254"
+    "LIWAN_BASE_URL": "http://{{master:host}}:9254"
   },
   "adapters": {
     "tier3_docker": {

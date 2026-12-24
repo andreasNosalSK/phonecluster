@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "media",
   "tags": ["audiobookshelf", "audiobooks", "podcasts", "media"],
-  "hardware_notes": "Self-hosted audiobook & podcast server (13378/tcp) with mobile sync. Built-in admin onboarding on first launch; place audio files in ~/phonecluster/docker-data/audiobookshelf/audiobooks.",
+  "hardware_notes": "Self-hosted audiobook & podcast server (13378/tcp) with mobile sync. Built-in admin onboarding on first launch; place audio files in ~/phonecluster/docker-data/audiobookshelf/audiobooks. For podcasts, add a library on /podcasts.",
   "description": "Audiobookshelf Self-Hosted Audiobook & Podcast Streaming Server (13378/tcp)",
   "arch": "arm64",
   "arches": ["arm64", "amd64"],
@@ -31,7 +31,8 @@
       "mounts": [
         { "subpath": "config", "container": "/config" },
         { "subpath": "metadata", "container": "/metadata" },
-        { "subpath": "audiobooks", "container": "/audiobooks", "read_only": true }
+        { "subpath": "audiobooks", "container": "/audiobooks", "read_only": true },
+        { "subpath": "podcasts", "container": "/podcasts" }
       ],
       "env": {
         "PORT": "13378"

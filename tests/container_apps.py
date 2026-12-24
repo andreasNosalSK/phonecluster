@@ -437,12 +437,20 @@ def spec_for(app: str) -> AppSpec:
     return SPECS.get(app) or AppSpec()
 
 
+MASTER_HOST = "192.168.7.2"  # what {{master:host}} becomes: only apps that build links read it, nothing connects there
+
+
+def _no_other_app(app: str, port: int | None) -> tuple[str, int]:
+    raise ValueError(f"only a template can fill in the address of {app}")
+
+
 def master_payload(profile: dict[str, Any], adapter: str, extra_env: dict[str, str] | None = None,
                    chroot_path: str = "") -> dict[str, Any]:
     """The deploy payload `AppManager.deploy` sends to a worker (phonecluster/apps.py), for one app."""
     ad_cfg = profile["adapters"][adapter]
     adapter_env = ad_cfg.get("env") if isinstance(ad_cfg.get("env"), dict) else {}
     combined = {**profile.get("env_defaults", {}), **adapter_env, **(extra_env or {})}
+    combined = resolve_service_refs(combined, _no_other_app, lambda: MASTER_HOST)
     env, _ = resolve_secret_refs(profile["name"], combined, lambda: APP_SECRET_KEY)
     payload: dict[str, Any] = {**profile, "adapter": adapter, "env": env, "chroot_path": chroot_path}
     if ad_cfg.get("install_script"):
@@ -1780,6 +1788,8 @@ def check_hedgedoc(ctx: Ctx) -> None:
     ctx.expect("server answers /status", wait_http(base + "/status", 120) == 200)
     code = http("GET", base + "/new", follow=False)[0]
     ctx.expect("anonymous note creation is blocked", code in (302, 401, 403), f"HTTP {code}")
+    body = http("GET", base + "/")[1]
+    ctx.expect("its pages load from the address people open", f"//{MASTER_HOST}:3019/" in body and "localhost" not in body, body[:200])
 
 
 def check_typesense(ctx: Ctx) -> None:
@@ -2680,6 +2690,8 @@ def check_audiobookshelf(ctx: Ctx) -> None:
     code, body, _ = http("POST", base + "/api/libraries", {"name": "Books", "folders": [{"fullPath": "/audiobooks"}], "mediaType": "book"},
                          headers=_bearer(token))
     ctx.expect("creates a library on the audiobooks folder", code == 200 and "/audiobooks" in body, f"HTTP {code} {body[:160]}")
+    res = ctx.exec(["sh", "-c", "touch /podcasts/check && rm /podcasts/check && echo writable"])
+    ctx.expect("can save podcasts", "writable" in res.stdout, (res.stdout + res.stderr)[-160:])
 
 
 def check_canbus(ctx: Ctx) -> None:
@@ -2956,8 +2968,7 @@ def check_mediamtx(ctx: Ctx) -> None:
 
 def prepare_miniflux(postgres: Ctx) -> dict[str, str]:
     assert postgres.engine is not None
-    return {"DATABASE_URL": f"postgres://phonecluster:{postgres.env['POSTGRES_PASSWORD']}@{postgres.engine.host_alias()}:"
-                            f"{postgres.ports[5432]}/labdb?sslmode=disable"}
+    return {"PGHOST": postgres.engine.host_alias(), "PGPORT": str(postgres.ports[5432])}
 
 
 def check_miniflux(ctx: Ctx) -> None:

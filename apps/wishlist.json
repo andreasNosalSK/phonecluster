@@ -8,7 +8,7 @@
     "gifts",
     "family"
   ],
-  "hardware_notes": "Shared gift lists where buyers can claim a gift without spoiling it. The first visit creates the admin. Set ORIGIN to the address you open it at, e.g. http://<phone>:9234.",
+  "hardware_notes": "Shared gift lists where buyers can claim a gift without spoiling it. The first visit creates the admin. Open it at the Master's address, as the dashboard does; for another address change ORIGIN.",
   "description": "Wishlist: gift ideas for family and friends (9234/tcp)",
   "arch": "any",
   "arches": [
@@ -43,7 +43,7 @@
   },
   "env_defaults": {
     "TZ": "UTC",
-    "ORIGIN": "http://localhost:9234",
+    "ORIGIN": "http://{{master:host}}:9234",
     "DEFAULT_CURRENCY": "EUR"
   },
   "adapters": {

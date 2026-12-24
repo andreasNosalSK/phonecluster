@@ -10,7 +10,7 @@
     "collaborative",
     "wiki"
   ],
-  "hardware_notes": "Real-time collaborative Markdown notes on SQLite (3019/tcp). Anonymous access is off; register your account on first visit. Session secret is generated. ~192 MB RAM.",
+  "hardware_notes": "Real-time collaborative Markdown notes on SQLite (3019/tcp). Anonymous access is off; register your account on first visit. Open it at the Master's address, or change CMD_DOMAIN. Session secret is generated. ~192 MB RAM.",
   "description": "HedgeDoc Collaborative Real-Time Markdown Notes (3019/tcp, SQLite)",
   "arch": "any",
   "arches": [
@@ -44,8 +44,8 @@
     "CMD_ALLOW_ANONYMOUS": "false",
     "CMD_ALLOW_ANONYMOUS_EDITS": "false",
     "CMD_ALLOW_EMAIL_REGISTER": "true",
-    "CMD_DOMAIN": "localhost",
-    "CMD_URL_ADDPORT": "true",
+    "CMD_DOMAIN": "{{master:host}}:3019",
+    "CMD_URL_ADDPORT": "false",
     "TZ": "UTC"
   },
   "adapters": {
