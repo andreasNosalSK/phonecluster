@@ -337,6 +337,29 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <meta name="apple-mobile-web-app-title" content="PhoneCluster" />
+<script data-early>
+// Puts on the look you chose before anything is drawn, so that the page is not drawn in one look and then in another.
+const BACKLIGHTS = [['lime', 'Lime', '#b9c95f', '#1b250d'], ['amber', 'Amber', '#e6b45a', '#291a05'], ['ice', 'Ice', '#8fcfe0', '#0a222b'], ['paper', 'Paper', '#cdd4ce', '#1a201d']];
+
+function safeStoreGet(storeName, key, fallback) {
+  try {
+    const s = storeName === 'session' ? sessionStorage : localStorage;
+    const v = s.getItem(key);
+    return v == null ? (fallback ?? '') : v;
+  } catch (_e) {
+    return fallback ?? '';
+  }
+}
+
+(function applyLook() {
+  const look = document.documentElement.dataset;
+  const lcd = safeStoreGet('local', 'pc_lcd', '');
+  look.theme = safeStoreGet('local', 'pc_theme', '') ||
+    (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  look.scale = safeStoreGet('local', 'pc_scale', '') || 'normal';
+  look.lcd = BACKLIGHTS.some(b => b[0] === lcd) ? lcd : 'lime';
+})();
+</script>
 <link rel="stylesheet" href="/pwa/mobile.css" />
 <title>PhoneCluster</title>
 <style>
@@ -3271,16 +3294,6 @@ function setPx(id, text) {
   patchHtml(el, svg ? '<span class="sr-only">' + esc(text) + '</span>' + svg : esc(text));
 }
 
-function safeStoreGet(storeName, key, fallback) {
-  try {
-    const s = storeName === 'session' ? sessionStorage : localStorage;
-    const v = s.getItem(key);
-    return v == null ? (fallback ?? '') : v;
-  } catch (_e) {
-    return fallback ?? '';
-  }
-}
-
 function safeStoreSet(storeName, key, val) {
   try {
     const s = storeName === 'session' ? sessionStorage : localStorage;
@@ -4361,12 +4374,8 @@ function scheduleRefresh() {
   }
 }
 
-const BACKLIGHTS = [['lime', 'Lime', '#b9c95f', '#1b250d'], ['amber', 'Amber', '#e6b45a', '#291a05'], ['ice', 'Ice', '#8fcfe0', '#0a222b'], ['paper', 'Paper', '#cdd4ce', '#1a201d']];
-
 function initBacklightPicker() {
-  const saved = safeStoreGet('local', 'pc_lcd', '');
-  const now = BACKLIGHTS.some(b => b[0] === saved) ? saved : 'lime';
-  document.documentElement.dataset.lcd = now;
+  const now = document.documentElement.dataset.lcd;
   const box = document.querySelector('#lcd-pick > div');
   if (!box) return;
   box.innerHTML = BACKLIGHTS.map(([id, name, bg, ink]) => '<label><input type="radio" class="sr-only" name="lcd" value="' + id + '"' + (id === now ? ' checked' : '')
@@ -4378,11 +4387,7 @@ function initBacklightPicker() {
 }
 
 function initPreferences() {
-  const savedTheme = safeStoreGet('local', 'pc_theme', '') ||
-    (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
-  const savedScale = safeStoreGet('local', 'pc_scale', '') || 'normal';
-  document.documentElement.dataset.theme = savedTheme;
-  document.documentElement.dataset.scale = savedScale;
+  const { theme: savedTheme, scale: savedScale } = document.documentElement.dataset;
   syncThemeColorMeta(savedTheme);
   initBacklightPicker();
   document.getElementById('theme-select').value = savedTheme;

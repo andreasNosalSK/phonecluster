@@ -36,7 +36,7 @@ def _contrast_ratio(fg: str, bg: str) -> float:
 
 
 def _extract_dashboard_script() -> str:
-    match = re.search(r"<script[^>]*>([\s\S]*?)</script>", DASHBOARD_HTML)
+    match = re.search(r"<script>([\s\S]*?)</script>", DASHBOARD_HTML)
     assert match is not None, "DASHBOARD_HTML missing <script> block"
     return match.group(1)
 

@@ -1022,6 +1022,33 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate("refreshLive({fresh: false})")
         expect(self.page.locator("#last-updated")).to_contain_text("Dashboard error (HTTP 304)")
 
+    def test_the_saved_look_is_on_before_the_page_has_a_body(self):
+        # dataset values as they are when the parser reaches <body>, which is before anything can be drawn
+        self.page.add_init_script("""new MutationObserver((_, watch) => {
+            if (!document.body) return;
+            watch.disconnect();
+            window.lookAtBody = { ...document.documentElement.dataset };
+        }).observe(document, { childList: true, subtree: true });""")
+
+        def look(scheme, saved):
+            self.page.emulate_media(color_scheme=scheme)
+            self.page.evaluate("saved => { localStorage.clear(); for (const k in saved) localStorage.setItem(k, saved[k]); }", saved)
+            self.page.reload()
+            self.page.wait_for_function("() => typeof lastLive !== 'undefined' && lastLive")
+            at_body, now, picked = self.page.evaluate("""() => {
+                const pick = ({ theme, scale, lcd }) => [theme, scale, lcd];
+                return [pick(window.lookAtBody), pick(document.documentElement.dataset),
+                        document.querySelector('input[name="lcd"]:checked').value];
+            }""")
+            self.assertEqual(at_body, now)
+            self.assertEqual(picked, now[2])
+            return now
+
+        self.assertEqual(look("light", {}), ["light", "normal", "lime"])
+        self.assertEqual(look("dark", {}), ["dark", "normal", "lime"])
+        self.assertEqual(look("dark", {"pc_theme": "light", "pc_scale": "xl", "pc_lcd": "ice"}), ["light", "xl", "ice"])
+        self.assertEqual(look("dark", {"pc_lcd": "nonsense"}), ["dark", "normal", "lime"])
+
     def catalog_fixture(self, count):
         self.page.route("**/api/apps/catalog", lambda route: route.fulfill(headers={"ETag": f'"{count}"'}, json={"profiles": [
             {"name": f"app-{i:03d}", "category": "media", "description": "<b>x</b>",
