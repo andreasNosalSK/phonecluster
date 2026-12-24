@@ -808,6 +808,22 @@ def build_or_get_debian_rootfs(
         shutil.rmtree(str(tmp_dir), ignore_errors=True)
 
 
+# Shell function for the scans of /proc below: sets `_uid` to the owner of the process whose status file is $1, and
+# fails for kernel threads (children of PID 2). It starts no process itself. A phone runs hundreds of processes and
+# old phones need milliseconds to start one, so asking `grep` about each made a scan take many seconds.
+_PROC_OWNER_SH = """\
+proc_owner() {
+  _uid=""
+  while IFS= read -r _line; do
+    case "$_line" in
+      PPid:*) set -- $_line; [ "${2:-}" != 2 ] || return 1 ;;
+      Uid:*) set -- $_line; _uid="${2:-}"; [ -n "$_uid" ]; return ;;
+    esac
+  done 2>/dev/null < "$1"
+  return 1
+}"""
+
+
 # ---------------------------------------------------------------------------
 # 2. Unified Tier 2 Magisk Boot Script (`99-phonecluster-usb.sh`)
 # ---------------------------------------------------------------------------
@@ -872,16 +888,15 @@ is_mounted() {{
   grep -Fq " $1 " /proc/mounts 2>/dev/null
 }}
 
+{_PROC_OWNER_SH}
+
 has_root_proc() {{
   _pat="$1"
   for _st in /proc/[0-9]*/status; do
     [ -r "$_st" ] || continue
-    _pdir="${{_st%/status}}"
-    if grep -Eq '^Uid:[[:space:]]+0([[:space:]]|$)' "$_st" 2>/dev/null; then
-      _cmd="$(tr '\\0' ' ' < "$_pdir/cmdline" 2>/dev/null || true)"
-      if printf '%s\\n' "$_cmd" | grep -Eq "$_pat" 2>/dev/null; then
-        return 0
-      fi
+    proc_owner "$_st" && [ "$_uid" = 0 ] || continue
+    if tr '\\0' ' ' 2>/dev/null < "${{_st%/status}}/cmdline" | grep -Eq "$_pat" 2>/dev/null; then
+      return 0
     fi
   done
   return 1
@@ -1551,25 +1566,14 @@ def _verify_debian_ssh_and_uids(
 
     pid_audit_script = (
         "export PATH=/system/bin:/system/xbin:/vendor/bin:$PATH\n"
-        "get_proc_uid() {\n"
-        "  while IFS= read -r _line; do\n"
-        '    case "$_line" in\n'
-        "      Uid:*)\n"
-        "        set -- $_line\n"
-        '        printf \'%s\\n\' "${2:-}"\n'
-        "        return 0\n"
-        "        ;;\n"
-        "    esac\n"
-        '  done < "$1" 2>/dev/null || true\n'
-        "  return 1\n"
-        "}\n"
+        f"{_PROC_OWNER_SH}\n"
         "for _st in /proc/[0-9]*/status; do\n"
         '  [ -r "$_st" ] || continue\n'
         '  _pdir="${_st%/status}"\n'
         '  _pid="${_pdir#/proc/}"\n'
-        '  _uid="$(get_proc_uid "$_st" || true)"\n'
-        '  [ -n "$_uid" ] || continue\n'
+        '  proc_owner "$_st" || continue\n'
         '  _cmd="$(tr \'\\0\' \' \' < "$_pdir/cmdline" 2>/dev/null || true)"\n'
+        '  case "$_cmd" in *phonecluster_cli*|*sshd*) ;; *) continue ;; esac\n'
         '  if printf \'%s\\n\' "$_cmd" | grep -Eq \'phonecluster_cli\\.py.*worker\' 2>/dev/null; then\n'
         '    printf \'PROC|worker|%s|%s|%s\\n\' "$_uid" "$_pid" "$_cmd"\n'
         '  elif printf \'%s\\n\' "$_cmd" | grep -Eq \'(^|[[:space:]/:])sshd([[:space:]]|$)\' 2>/dev/null; then\n'
@@ -2334,27 +2338,16 @@ def migrate_termux_to_debian(
         "    fi\n"
         "  done\n"
         "fi\n"
-        "get_proc_uid() {\n"
-        "  while IFS= read -r _line; do\n"
-        '    case "$_line" in\n'
-        "      Uid:*)\n"
-        "        set -- $_line\n"
-        '        printf \'%s\\n\' "${2:-}"\n'
-        "        return 0\n"
-        "        ;;\n"
-        "    esac\n"
-        '  done < "$1" 2>/dev/null || true\n'
-        "  return 1\n"
-        "}\n"
+        f"{_PROC_OWNER_SH}\n"
         'killed=""\n'
         "for _st in /proc/[0-9]*/status; do\n"
         '  [ -r "$_st" ] || continue\n'
         '  _pdir="${_st%/status}"\n'
         '  _pid="${_pdir#/proc/}"\n'
-        '  _uid="$(get_proc_uid "$_st" || true)"\n'
-        '  [ -n "$_uid" ] || continue\n'
+        '  proc_owner "$_st" || continue\n'
         '  [ "$_uid" = "0" ] && continue\n'
         '  _cmd="$(tr \'\\0\' \' \' < "$_pdir/cmdline" 2>/dev/null || true)"\n'
+        '  case "$_cmd" in *phonecluster_cli*|*sshd*) ;; *) continue ;; esac\n'
         '  if printf \'%s\\n\' "$_cmd" | grep -Eq \'(phonecluster_cli|(^|[[:space:]/:])sshd([[:space:]]|$))\' 2>/dev/null; then\n'
         '    kill -TERM "$_pid" 2>/dev/null || true\n'
         '    killed="$killed $_pid"\n'

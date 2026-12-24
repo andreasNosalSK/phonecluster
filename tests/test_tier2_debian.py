@@ -557,7 +557,7 @@ class TestRenderTier2MagiskBootScript(unittest.TestCase):
     def test_uid0_proc_filter_ignores_non_root_termux_pids(self) -> None:
         """Execute the rendered `has_root_proc` function in real `/bin/sh` against a fake `/proc` tree."""
         script = render_tier2_magisk_boot_script(1, node_id="usb1")
-        m_fn = re.search(r"(has_root_proc\(\) \{[\s\S]*?\n\})", script)
+        m_fn = re.search(r"(proc_owner\(\) \{[\s\S]*?\n\}\n\nhas_root_proc\(\) \{[\s\S]*?\n\})", script)
         self.assertIsNotNone(m_fn)
         assert m_fn is not None
 
