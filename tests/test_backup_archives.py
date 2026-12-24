@@ -150,20 +150,23 @@ class TestArchiveWork(unittest.TestCase):
 
     def test_best_compression_is_tried_before_giving_up_on_the_transfer_limit(self) -> None:
         levels: list[int] = []
-        real = tarfile.open
+        real = state_vault._SnapshotWriter
 
-        def spy(*a, **kw):
-            if kw.get("mode") == "w:gz":
-                levels.append(kw["compresslevel"])
-            return real(*a, **kw)
+        def spy(**kw):
+            levels.append(kw["level"])
+            return real(**kw)
 
-        with mock.patch.object(tarfile, "open", side_effect=spy):
+        with mock.patch.object(state_vault, "_SnapshotWriter", side_effect=spy):
             self._snapshot(b"hello")
             self.assertEqual(levels, [6])
             with mock.patch.object(state_vault, "MAX_REMOTE_ARCHIVE_BYTES", 10), \
                  self.assertRaisesRegex(ValueError, "transfer limit"):
                 self._snapshot(b"hello")
-        self.assertEqual(levels, [6, 6, 9])
+            self.assertEqual(levels, [6, 6, 9])
+            with mock.patch.object(state_vault, "MAX_REMOTE_ARCHIVE_BYTES", 200_000), \
+                 self.assertRaisesRegex(ValueError, "transfer limit"):
+                self._snapshot(random.Random(5).randbytes(1_000_000))  # far too large for level 9 to help
+        self.assertEqual(levels, [6, 6, 9, 6])
 
     def test_pruning_opens_only_archives_it_might_delete(self) -> None:
         with tempfile.TemporaryDirectory() as td:

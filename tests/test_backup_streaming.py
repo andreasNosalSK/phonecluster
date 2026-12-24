@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import json
 import random
 import sqlite3
+import tarfile
 import tempfile
 import tracemalloc
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from phonecluster.app_backups import _scan_complete_archive, verify_archive_by_restore
-from phonecluster.state_vault import _build_tar_gz, read_and_verify_snapshot_bytes, scan_snapshot_bytes
+from phonecluster.state_vault import (
+    _build_tar_gz,
+    content_fingerprint,
+    create_worker_state_snapshot,
+    read_and_verify_snapshot_bytes,
+    scan_snapshot_bytes,
+    sha256_bytes,
+)
+from phonecluster.supervisor import ManagedService, ServiceSupervisor
 
 _COMPLETE = {"app_collection": {"db": {"complete": True, "reasons": {}, "omitted_files": 0, "skipped_directories": 0}}}
 _META = "appdata/db/meta.json"
@@ -118,6 +129,95 @@ class TestRestoreCheck(unittest.TestCase):
         with mock.patch("phonecluster.app_backups.open", side_effect=OSError("No space left"), create=True):
             with self.assertRaises(OSError):
                 verify_archive_by_restore(_archive({"a": b"1"}), "db", stateful=True)
+
+class _Phone:
+    """A collector that hands over each file at once, and makes its files only then."""
+
+    collects_into = True
+    services_file = thermal_file = Path("/nonexistent/phonecluster")
+
+    def __init__(self, files: int = 6, make=lambda i, _pass: bytes([i]) * 4_000_000, name: str = "f") -> None:
+        self.files, self.make, self.name, self.passes = files, make, name, 0
+
+    def list_services(self):
+        return [{"name": "db"}]
+
+    def collect_app_backup_entries(self, name, *, max_bytes, report, into):
+        self.passes += 1
+        try:
+            into[f"appdata/{name}/meta.json"] = b'{"name": "db"}'
+            for i in range(self.files):
+                into[f"appdata/{name}/docker-data/{self.name}{i}"] = self.make(i, self.passes)
+        except (ValueError, OSError, RuntimeError):
+            pass  # like the real one, which reports an invalid folder
+        report.update(complete=True, reasons={}, omitted_files=0, skipped_directories=0)
+        return {}, False, ""
+
+
+def _snapshot(supervisor, **kw) -> dict:
+    return create_worker_state_snapshot(**{
+        "snapshot_id": "snap-test", "node_id": "w1", "supervisor": supervisor, "backup_dir": None,
+        "store_local": False, "return_archive_b64": True, "app_filter": "db", **kw})
+
+
+class TestCollect(unittest.TestCase):
+    def test_archive_matches_its_manifest_and_starts_with_it(self) -> None:
+        res = _snapshot(_Phone())
+        raw = base64.b64decode(res["archive_b64"])
+        manifest, files, _plain = read_and_verify_snapshot_bytes(raw)
+        self.assertEqual(manifest, res["manifest"])
+        self.assertEqual(manifest["total_uncompressed_bytes"], sum(map(len, files.values())))
+        with tempfile.TemporaryFile() as fh:
+            fh.write(raw)
+            fh.seek(0)
+            with tarfile.open(fileobj=fh, mode="r:gz") as tf:
+                self.assertEqual(tf.next().name, "manifest.json")
+
+    def test_memory_holds_one_file_at_a_time(self) -> None:
+        self.assertLess(_peak(lambda: _snapshot(_Phone())), 10_000_000)
+
+    def test_unchanged_reply_only_reads(self) -> None:
+        phone = _Phone()
+        known = content_fingerprint(_snapshot(phone)["manifest"]["files"], "db")
+        phone.passes = 0
+        res = _snapshot(phone, known_fingerprint=known)
+        self.assertEqual((res.get("unchanged"), phone.passes, "archive_b64" in res), (True, 1, False))
+
+    def test_files_that_change_between_the_passes_are_sent_as_last_read(self) -> None:
+        res = _snapshot(_Phone(make=lambda i, n: b"%d-%d" % (i, n)), known_fingerprint="0" * 64)
+        manifest, files, _plain = read_and_verify_snapshot_bytes(base64.b64decode(res["archive_b64"]))
+        self.assertEqual(files["appdata/db/docker-data/f1"], b"1-2")
+        self.assertEqual(manifest["files"]["appdata/db/docker-data/f1"], sha256_bytes(b"1-2"))
+
+    def test_refused_file_name_fails_the_backup_even_if_the_collector_goes_on(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unsafe relative path"):
+            _snapshot(_Phone(name="a\\b"))
+
+    def test_hopelessly_large_app_stops_early(self) -> None:
+        made: list[int] = []
+
+        def make(i: int, _pass: int) -> bytes:
+            made.append(i)
+            return random.Random(i).randbytes(100_000)
+
+        with mock.patch("phonecluster.state_vault.MAX_REMOTE_ARCHIVE_BYTES", 200_000), \
+             self.assertRaisesRegex(ValueError, "transfer limit"):
+            _snapshot(_Phone(files=50, make=make))
+        self.assertLess(len(made), 15)
+
+    def test_real_collector(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data" / "db" / "sub").mkdir(parents=True)
+            (root / "data" / "db" / "sub" / "f").write_bytes(b"hello")
+            sup = ServiceSupervisor(SimpleNamespace(node_id="w1"), state_dir=root / "state", docker_data_root=root / "data",
+                                    load_persisted=False, cmd_runner=mock.Mock())
+            sup._services["db"] = ManagedService(name="db", adapter="tier3_docker", persistent_dir="db", manifest={})
+            with mock.patch.object(sup, "list_services", return_value=[{"name": "db"}]):
+                res = _snapshot(sup)
+        manifest, files = _scan_complete_archive(base64.b64decode(res["archive_b64"]), "db", keep=lambda _rel: True)
+        self.assertEqual(files["appdata/db/docker-data/sub/f"], b"hello")
+        self.assertIn(_META, manifest["files"])
 
 
 if __name__ == "__main__":

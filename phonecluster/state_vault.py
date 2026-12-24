@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import gzip
 import hashlib
 import hmac
 import io
@@ -666,23 +667,86 @@ def content_fingerprint(manifest_files: dict[str, str], app: str) -> str:
     return hashlib.sha256(json.dumps(mine, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _full_manifest(entries: dict[str, bytes], manifest: dict[str, Any], *, encrypted: bool = False) -> dict[str, Any]:
-    """`manifest` plus the SHA-256 of every entry."""
-    file_hashes: dict[str, str] = {}
-    for rel, raw in sorted(entries.items()):
-        norm = normalize_relpath(rel)
-        if norm == "manifest.json":
-            raise ValueError("Archive entry cannot overwrite manifest.json")
-        file_hashes[norm] = sha256_bytes(raw)
+class _ArchiveTooLarge(Exception):
+    """Not a ValueError: a collector must not take it for a problem with one of the app's folders."""
 
-    return {
-        **manifest,
-        "schema_version": 1,
-        "encrypted": encrypted,
-        "files": file_hashes,
-        "file_count": len(file_hashes),
-        "total_uncompressed_bytes": sum(len(b) for b in entries.values()),
-    }
+
+class _SnapshotWriter:
+    """Takes files one at a time (`writer[path] = data`), hashes them and packs them into a `.tar.gz`.
+
+    Only the compressed archive stays in memory. With `pack=False` the files are just hashed.
+    Python's default level 9 costs a phone much more CPU than 6 for about 1 % less data.
+    """
+
+    def __init__(self, *, pack: bool = True, level: int = 6, give_up_bytes: int | None = None) -> None:
+        self.hashes: dict[str, str] = {}
+        self.kept: dict[str, bytes] = {}  # the settings of each app, which are small
+        self.refused: ValueError | None = None  # a collector may swallow the error
+        self._total = 0
+        self._level = level
+        self._give_up_bytes = give_up_bytes
+        self._buf = io.BytesIO()
+        self._gz = gzip.GzipFile(fileobj=self._buf, mode="wb", compresslevel=level) if pack else None
+        self._tar = tarfile.open(fileobj=self._gz, mode="w") if pack else None
+
+    @staticmethod
+    def _member(name: str, data: bytes) -> tarfile.TarInfo:
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        info.mtime = int(time.time())
+        info.mode = 0o600
+        return info
+
+    def __setitem__(self, rel: str, data: bytes) -> None:
+        try:
+            name = normalize_relpath(rel)
+            if name == "manifest.json":
+                raise ValueError("Archive entry cannot overwrite manifest.json")
+            if name in self.hashes:
+                raise ValueError(f"Duplicate archive entry: {name!r}")
+        except ValueError as exc:
+            self.refused = exc
+            raise
+        self.hashes[name] = sha256_bytes(data)
+        self._total += len(data)
+        if name.endswith("/meta.json") and name.count("/") == 2:
+            self.kept[name] = data
+        if self._tar is not None:
+            self._tar.addfile(self._member(name, data), io.BytesIO(data))
+            if self._give_up_bytes is not None and self._buf.tell() > self._give_up_bytes:
+                raise _ArchiveTooLarge
+
+    def update(self, entries: dict[str, bytes]) -> None:
+        for rel, data in sorted(entries.items()):
+            self[rel] = data
+
+    def manifest(self, meta: dict[str, Any], *, encrypted: bool = False) -> dict[str, Any]:
+        """`meta` plus the SHA-256 of every file."""
+        return {
+            **meta,
+            "schema_version": 1,
+            "encrypted": encrypted,
+            "files": dict(sorted(self.hashes.items())),
+            "file_count": len(self.hashes),
+            "total_uncompressed_bytes": self._total,
+        }
+
+    def finish(self, manifest: dict[str, Any]) -> bytes:
+        """The archive, `manifest` first. A gzip file may have several parts, so it can be compressed last."""
+        assert self._tar is not None and self._gz is not None
+        self._tar.close()
+        self._gz.close()
+        data = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        head = self._member("manifest.json", data).tobuf() + data + bytes(-len(data) % tarfile.BLOCKSIZE)
+        with self._buf.getbuffer() as packed:
+            archive = b"".join((gzip.compress(head, self._level), packed))
+        self._buf.close()  # frees the memory
+        return archive
+
+    def close(self) -> None:
+        """Drop an archive that was not finished."""
+        if self._gz is not None:
+            self._gz.close()
 
 
 def _build_tar_gz(
@@ -690,41 +754,12 @@ def _build_tar_gz(
     manifest: dict[str, Any],
     *,
     encrypted: bool = False,
-    max_bytes: int | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Build a snapshot archive in memory. Returns `(tar_gz_bytes, full_manifest)`.
-
-    A `manifest` that already lists the files (from `_full_manifest`) is used as it is.
-
-    Level 9 (Python's default before 3.15) costs a phone much more CPU for about 1 % less data, so it
-    is only used when the archive would otherwise be larger than `max_bytes`.
-    """
-    full_manifest = manifest if "files" in manifest else _full_manifest(entries, manifest, encrypted=encrypted)
-    manifest_bytes = (json.dumps(full_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
-
-    def _pack(level: int) -> bytes:
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w:gz", compresslevel=level) as tf:
-            def _add_bytes(arcname: str, data: bytes) -> None:
-                ti = tarfile.TarInfo(name=arcname)
-                ti.size = len(data)
-                ti.mtime = int(time.time())
-                ti.mode = 0o600
-                ti.uid = 0
-                ti.gid = 0
-                ti.uname = ""
-                ti.gname = ""
-                tf.addfile(ti, io.BytesIO(data))
-
-            _add_bytes("manifest.json", manifest_bytes)
-            for rel, raw in sorted(entries.items()):
-                _add_bytes(normalize_relpath(rel), raw)
-        return tar_buf.getvalue()
-
-    packed = _pack(6)
-    if max_bytes is not None and len(packed) > max_bytes:
-        packed = _pack(9)
-    return packed, full_manifest
+    """Build a snapshot archive in memory. Returns `(tar_gz_bytes, full_manifest)`."""
+    writer = _SnapshotWriter()
+    writer.update(entries)
+    full_manifest = writer.manifest(manifest, encrypted=encrypted)
+    return writer.finish(full_manifest), full_manifest
 
 
 def _write_tar_gz_atomically(
@@ -735,19 +770,21 @@ def _write_tar_gz_atomically(
     key_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Create a mode `0600` `.tar.gz` (or Encrypt-then-MAC `.tar.gz.pcenc` when `key_bytes` set)."""
-    ensure_secure_dir(dest_file.parent)
     final_bytes, full_manifest = _build_tar_gz(entries, manifest, encrypted=key_bytes is not None)
     if key_bytes is not None:
         final_bytes = encrypt_vault_bytes(final_bytes, key_bytes)
+    return _store_archive(dest_file, final_bytes, full_manifest)
 
-    _atomic_write_bytes(dest_file, final_bytes, mode=0o600)
 
+def _store_archive(dest_file: Path, data: bytes, manifest: dict[str, Any]) -> dict[str, Any]:
+    ensure_secure_dir(dest_file.parent)
+    _atomic_write_bytes(dest_file, data, mode=0o600)
     return {
         "archive_path": str(dest_file),
         "archive_sha256": sha256_file(dest_file),
         "size_bytes": dest_file.stat().st_size,
-        "encrypted": bool(key_bytes is not None),
-        "manifest": full_manifest,
+        "encrypted": bool(manifest["encrypted"]),
+        "manifest": manifest,
     }
 
 
@@ -1174,51 +1211,7 @@ def create_worker_state_snapshot(
     was left out, the reply says `unchanged` and carries the manifest without packing the archive.
     """
     clean_id = validate_snapshot_id(snapshot_id)
-    entries: dict[str, bytes] = {}
-    warnings: list[str] = []
-
-    if supervisor.services_file.is_file() and not supervisor.services_file.is_symlink():
-        entries["worker/services.json"] = supervisor.services_file.read_bytes()
-    if supervisor.thermal_file.is_file() and not supervisor.thermal_file.is_symlink():
-        entries["worker/thermal.json"] = supervisor.thermal_file.read_bytes()
-
-    active_services = supervisor.list_services()
-    running_profiles = sorted(
-        str(s.get("name"))
-        for s in active_services
-        if isinstance(s, dict) and s.get("name") and (not app_filter or s.get("name") == app_filter)
-    )
-
-    app_collection: dict[str, dict[str, Any]] = {}
-    if backup_app_data and hasattr(supervisor, "collect_app_backup_entries"):
-        per_app_cap = max(1, int(max_app_backup_mb)) * 1024 * 1024
-        for svc_name in running_profiles:
-            report: dict[str, Any] = {}
-            app_entries, truncated, app_warn = supervisor.collect_app_backup_entries(
-                svc_name, max_bytes=per_app_cap, report=report
-            )
-            if truncated or app_warn or f"appdata/{svc_name}/meta.json" not in app_entries:
-                report["complete"] = False
-            app_collection[svc_name] = report
-            entries.update(app_entries)
-            if truncated:
-                warnings.append(f"App '{svc_name}' persistent data exceeded {max_app_backup_mb} MB cap (partially archived).")
-            if app_warn:
-                warnings.append(app_warn)
-
-    manifest_meta = {
-        "snapshot_id": clean_id,
-        "scope": "worker",
-        "node_id": node_id,
-        "created_at": int(time.time()),
-        "from_ref": from_ref,
-        "to_ref": to_ref,
-        "running_profiles": running_profiles,
-        "backup_app_data": bool(backup_app_data),
-        "app_collection": app_collection,
-        "warnings": warnings,
-    }
-
+    archive_file: Path | None = None
     if store_local:
         if backup_dir is None:
             raise ValueError("backup_dir is required when store_local=True")
@@ -1229,15 +1222,68 @@ def create_worker_state_snapshot(
                 f"{free_mb} MB < {min_free_disk_mb} MB required."
             )
         archive_file = backup_dir / f"{clean_id}-{node_id}.tar.gz"
-        result = _write_tar_gz_atomically(archive_file, entries, manifest=manifest_meta)
+
+    active_services = supervisor.list_services()
+    running_profiles = sorted(
+        str(s.get("name"))
+        for s in active_services
+        if isinstance(s, dict) and s.get("name") and (not app_filter or s.get("name") == app_filter)
+    )
+
+    def collect(writer: _SnapshotWriter) -> dict[str, Any]:
+        """Read every file into `writer` and return the manifest that belongs to exactly these contents."""
+        for name, path in (("worker/services.json", supervisor.services_file), ("worker/thermal.json", supervisor.thermal_file)):
+            if path.is_file() and not path.is_symlink():
+                writer[name] = path.read_bytes()
+        warnings: list[str] = []
+        app_collection: dict[str, dict[str, Any]] = {}
+        if backup_app_data and hasattr(supervisor, "collect_app_backup_entries"):
+            per_app_cap = max(1, int(max_app_backup_mb)) * 1024 * 1024
+            # A collector that can hand over each file at once need not hold the whole app in memory.
+            direct = {"into": writer} if getattr(supervisor, "collects_into", False) is True else {}
+            for svc_name in running_profiles:
+                report: dict[str, Any] = {}
+                app_entries, truncated, app_warn = supervisor.collect_app_backup_entries(
+                    svc_name, max_bytes=per_app_cap, report=report, **direct
+                )
+                if not direct:
+                    writer.update(app_entries)
+                del app_entries
+                if writer.refused is not None:
+                    raise writer.refused
+                if truncated or app_warn or f"appdata/{svc_name}/meta.json" not in writer.hashes:
+                    report["complete"] = False
+                app_collection[svc_name] = report
+                if truncated:
+                    warnings.append(f"App '{svc_name}' persistent data exceeded {max_app_backup_mb} MB cap (partially archived).")
+                if app_warn:
+                    warnings.append(app_warn)
+        return writer.manifest({
+            "snapshot_id": clean_id,
+            "scope": "worker",
+            "node_id": node_id,
+            "created_at": int(time.time()),
+            "from_ref": from_ref,
+            "to_ref": to_ref,
+            "running_profiles": running_profiles,
+            "backup_app_data": bool(backup_app_data),
+            "app_collection": app_collection,
+            "warnings": warnings,
+        })
+
+    if archive_file is not None:
+        with contextlib.closing(_SnapshotWriter()) as writer:
+            manifest = collect(writer)
+            raw_bytes = writer.finish(manifest)
+        result = _store_archive(archive_file, raw_bytes, manifest)
         result["pruned"] = prune_old_snapshots(
-            backup_dir,
+            archive_file.parent,
             keep_backups=keep_backups,
             protected_snapshot_ids={f"{clean_id}-{node_id}"},
         )
         result["stored_local"] = True
+        warnings = manifest["warnings"]
         if return_archive_b64:
-            raw_bytes = archive_file.read_bytes()
             if len(raw_bytes) <= MAX_REMOTE_ARCHIVE_BYTES:
                 result["archive_b64"] = base64.b64encode(raw_bytes).decode("ascii")
             else:
@@ -1248,36 +1294,51 @@ def create_worker_state_snapshot(
         return result
 
     # Not storing locally on worker: the archive goes to the Master without touching the phone's flash
-    full_manifest = _full_manifest(entries, manifest_meta)
-    meta = entries.get(f"appdata/{app_filter}/meta.json")
-    if (known_fingerprint and app_filter and meta is not None and not warnings
-            and app_collection.get(app_filter, {}).get("complete") is True
-            and content_fingerprint(full_manifest["files"], app_filter) == known_fingerprint):
-        return {
-            "archive_path": "",
-            "encrypted": False,
-            "manifest": full_manifest,
-            "stored_local": False,
-            "unchanged": True,
-            "app_meta_b64": base64.b64encode(meta).decode("ascii"),
-            "warnings": warnings,
-        }
-    raw_bytes, _ = _build_tar_gz(entries, full_manifest, max_bytes=MAX_REMOTE_ARCHIVE_BYTES)
-    if len(raw_bytes) > MAX_REMOTE_ARCHIVE_BYTES:
-        raise ValueError(
-            f"Worker snapshot for '{node_id}' ({len(raw_bytes)} bytes) exceeds {MAX_REMOTE_ARCHIVE_BYTES} byte transfer limit; "
+    if known_fingerprint and app_filter:
+        seen = _SnapshotWriter(pack=False)
+        manifest = collect(seen)
+        meta = seen.kept.get(f"appdata/{app_filter}/meta.json")
+        if (meta is not None and not manifest["warnings"]
+                and manifest["app_collection"].get(app_filter, {}).get("complete") is True
+                and content_fingerprint(manifest["files"], app_filter) == known_fingerprint):
+            return {
+                "archive_path": "",
+                "encrypted": False,
+                "manifest": manifest,
+                "stored_local": False,
+                "unchanged": True,
+                "app_meta_b64": base64.b64encode(meta).decode("ascii"),
+                "warnings": manifest["warnings"],
+            }
+
+    def too_large(size: str) -> ValueError:
+        return ValueError(
+            f"Worker snapshot for '{node_id}' ({size} bytes) exceeds {MAX_REMOTE_ARCHIVE_BYTES} byte transfer limit; "
             "lower auto_update.max_app_backup_mb or use backup_target='worker'/'both'."
         )
-    entries.clear()  # frees the uncompressed copy before the base64 text is built
+
+    # Level 9 may still squeeze an archive below the limit, but not one that is a quarter too large.
+    give_up = MAX_REMOTE_ARCHIVE_BYTES + MAX_REMOTE_ARCHIVE_BYTES // 4
+    for level in (6, 9):
+        with contextlib.closing(_SnapshotWriter(level=level, give_up_bytes=give_up)) as writer:
+            try:
+                manifest = collect(writer)
+            except _ArchiveTooLarge:
+                raise too_large(f"more than {give_up}") from None
+            raw_bytes = writer.finish(manifest)
+        if len(raw_bytes) <= MAX_REMOTE_ARCHIVE_BYTES:
+            break
+    else:
+        raise too_large(str(len(raw_bytes)))
     return {
         "archive_path": "",
         "archive_sha256": sha256_bytes(raw_bytes),
         "size_bytes": len(raw_bytes),
         "encrypted": False,
-        "manifest": full_manifest,
+        "manifest": manifest,
         "stored_local": False,
         "archive_b64": base64.b64encode(raw_bytes).decode("ascii"),
-        "warnings": warnings,
+        "warnings": manifest["warnings"],
     }
 
 
