@@ -1859,21 +1859,21 @@ def apply_android_adb_hardening(
             "warnings": warnings,
         }
 
+    # One adb call for all of them; each command still reports its own exit code.
+    helpers = _get_android_helpers()
+    script = helpers.adb_steps_script([" ".join(argv[4:]) for _, argv in commands])
+    try:
+        proc = _run_cmd(["adb", "-s", clean_serial, "shell", script], cmd_runner=cmd_runner, timeout=90.0)
+        outcome = helpers.parse_adb_steps(proc.stdout or "", proc.returncode, len(commands))
+    except (OSError, subprocess.SubprocessError) as exc:
+        outcome = [(-1, str(exc))] * len(commands)
     results: list[dict[str, Any]] = []
-    failures = 0
-    for name, argv in commands:
-        try:
-            proc = _run_cmd(argv, cmd_runner=cmd_runner, timeout=20.0)
-            ok = proc.returncode == 0
-            detail = (proc.stderr or proc.stdout or "").strip()[:200]
-            if not ok:
-                failures += 1
-                warnings.append(f"ADB hardening step '{name}' returned rc={proc.returncode}: {detail}")
-            results.append({"step": name, "ok": ok, "returncode": proc.returncode, "detail": detail})
-        except (OSError, subprocess.SubprocessError) as exc:
-            failures += 1
-            warnings.append(f"ADB hardening step '{name}' failed: {exc}")
-            results.append({"step": name, "ok": False, "returncode": -1, "detail": str(exc)[:200]})
+    for (name, _), (rc, output) in zip(commands, outcome):
+        detail = output[:200]
+        if rc != 0:
+            warnings.append(f"ADB hardening step '{name}' returned rc={rc}: {detail}")
+        results.append({"step": name, "ok": rc == 0, "returncode": rc, "detail": detail})
+    failures = sum(1 for r in results if not r["ok"])
 
     return {
         "ok": failures == 0,

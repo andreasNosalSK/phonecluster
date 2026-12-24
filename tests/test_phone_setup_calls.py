@@ -16,6 +16,7 @@ from test_adb_setup import FakePhones  # noqa: E402
 
 from phonecluster import adb_setup  # noqa: E402
 from phonecluster.android_helpers import adb_steps_script, parse_adb_steps  # noqa: E402
+from phonecluster.onboard import apply_android_adb_hardening  # noqa: E402
 
 
 def _sh(script: str, path: str = "") -> subprocess.CompletedProcess:
@@ -35,6 +36,26 @@ class StepsInOneCallTest(unittest.TestCase):
     def test_a_phone_that_goes_away_half_way_is_never_a_success(self) -> None:
         self.assertEqual([rc for rc, _ in parse_adb_steps("@@pc-rc 0 0\r\n", 0, 3)], [0, 1, 1])
         self.assertEqual([rc for rc, _ in parse_adb_steps("", 124, 2)], [124, 124])
+
+
+class OnboardHardeningTest(unittest.TestCase):
+    def test_a_refused_tweak_is_named_and_the_others_still_run(self) -> None:
+        def runner(argv: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            fakes = "device_config() { return 0; }; dumpsys() { return 0; }; settings() { [ \"$3\" != captive_portal_mode ] || { echo denied; return 5; }; }; "
+            return _sh(fakes + argv[4].replace("/system/bin/device_config", "device_config"))
+
+        res = apply_android_adb_hardening("SER9999", sdk_int=33, cmd_runner=runner)
+        self.assertFalse(res["ok"])
+        self.assertEqual([r["step"] for r in res["results"] if not r["ok"]], ["captive_portal_off"])
+        self.assertEqual(res["results"][-1], {"step": "captive_portal_off", "ok": False, "returncode": 5, "detail": "denied"})
+        self.assertEqual(len(res["results"]), 7)
+
+    def test_a_timeout_fails_every_step(self) -> None:
+        def runner(argv: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            raise subprocess.TimeoutExpired(argv, 90)
+
+        res = apply_android_adb_hardening("SER9999", sdk_int=33, cmd_runner=runner)
+        self.assertEqual([r["ok"] for r in res["results"]], [False] * 7)
 
 
 class PhoneCallsTest(unittest.TestCase):
