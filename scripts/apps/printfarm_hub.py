@@ -71,6 +71,8 @@ MAX_PRINTERS = 64
 MAX_QUEUE_ITEMS = 256
 MAX_AI_WORKERS = 32
 SNAPSHOT_CACHE_TTL_SEC = 2.0
+BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
+BAMBU_MAX_PACKET_BYTES = 1024 * 1024
 SDCP_UPLOAD_CHUNK_BYTES = 1024 * 1024
 REDACTED_VALUE = "***REDACTED***"
 
@@ -1675,6 +1677,9 @@ def mqtt_encode_publish(
     return bytes([hdr_byte]) + mqtt_encode_remaining_length(len(body)) + body
 
 
+MQTT_PINGREQ = b"\xc0\x00"
+
+
 def mqtt_encode_disconnect() -> bytes:
     return b"\xe0\x00"
 
@@ -1942,119 +1947,188 @@ class _ImplicitFTPTLS(ftplib.FTP_TLS):
         return self.voidresp()
 
 
-def _bambu_mqtt_exchange_live(
-    host: str,
-    port: int,
-    serial: str,
-    access_code: str,
-    *,
-    publish_topic: str,
-    publish_payload: dict[str, Any],
-    expect_report: bool = False,
-    tls_insecure: bool = True,
-    timeout: float = 6.0,
-) -> dict[str, Any]:
-    """Minimal stdlib MQTTS 3.1.1 exchange against Bambu Lab LAN broker (:8883)."""
-    ctx = ssl.create_default_context()
-    if tls_insecure:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+class _BambuMqtt:
+    """One MQTTS 3.1.1 connection to a Bambu Lab printer's LAN broker (:8883)."""
 
-    raw_sock = socket.create_connection((host, port), timeout=timeout)
-    sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-    sock.settimeout(timeout)
-    try:
-        cid = f"phonecluster-{secrets.token_hex(4)}"
-        sock.sendall(mqtt_encode_connect(cid, username="bblp", password=access_code, keepalive=30))
-        buf = b""
-        pending_packets: collections.deque[dict[str, Any]] = collections.deque()
+    def __init__(self, host: str, port: int, access_code: str, *, tls_insecure: bool, timeout: float, keepalive: int = 30) -> None:
+        if tls_insecure:
+            # Not create_default_context(): that reads all system CA certificates, only to ignore them.
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        else:
+            ctx = ssl.create_default_context()
+        self._buf = b""
+        self._packets: collections.deque[dict[str, Any]] = collections.deque()
         deadline = time.monotonic() + timeout
-
-        def _next_packet() -> dict[str, Any]:
-            nonlocal buf
-            while not pending_packets:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise socket.timeout("Bambu MQTT exchange timed out")
-                sock.settimeout(remaining)
-                chunk = sock.recv(16384)
-                if not chunk:
-                    raise OSError("MQTT broker closed connection")
-                buf += chunk
-                pkts, buf = mqtt_decode_packets(buf)
-                pending_packets.extend(pkts)
-            return pending_packets.popleft()
-
-        # Wait for CONNACK
-        connack_ok = False
-        while time.monotonic() < deadline and not connack_ok:
-            try:
-                pkt = _next_packet()
-            except (socket.timeout, TimeoutError):
-                break
-            if pkt.get("type") == "CONNACK":
-                rc = int(pkt.get("return_code", 255))
-                if rc != 0:
-                    raise OSError(f"Bambu MQTT CONNACK rejected (code={rc})")
-                connack_ok = True
-                break
-        if not connack_ok:
-            raise OSError("Timed out waiting for Bambu MQTT CONNACK")
-
-        report_topic = f"device/{serial}/report"
-        if expect_report:
-            sock.sendall(mqtt_encode_subscribe(1, report_topic, qos=0))
-            sub_ok = False
-            deferred_publishes: list[dict[str, Any]] = []
-            while time.monotonic() < deadline and not sub_ok:
-                try:
-                    pkt = _next_packet()
-                except (socket.timeout, TimeoutError):
-                    break
-                if pkt.get("type") == "SUBACK":
-                    sub_ok = True
-                    break
-                if pkt.get("type") == "PUBLISH":
-                    deferred_publishes.append(pkt)
-            # Preserve any PUBLISH co-delivered before or alongside SUBACK
-            for dp in reversed(deferred_publishes):
-                pending_packets.appendleft(dp)
-
-        sock.sendall(mqtt_encode_publish(publish_topic, json.dumps(publish_payload), qos=0))
-
-        if not expect_report:
-            try:
-                sock.sendall(mqtt_encode_disconnect())
-            except OSError:
-                pass
-            return {"ok": True}
-
-        full_report_keys = ("gcode_state", "nozzle_temper", "bed_temper", "mc_percent")
-        while time.monotonic() < deadline or pending_packets:
-            try:
-                pkt = _next_packet()
-            except (socket.timeout, TimeoutError):
-                break
-            if pkt.get("type") == "PUBLISH" and pkt.get("topic") == report_topic:
-                raw_p = pkt.get("payload", b"")
-                try:
-                    parsed = json.loads(raw_p.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if isinstance(parsed, dict):
-                    pr = parsed.get("print")
-                    if isinstance(pr, dict) and any(k in pr for k in full_report_keys):
-                        try:
-                            sock.sendall(mqtt_encode_disconnect())
-                        except OSError:
-                            pass
-                        return parsed
-        raise OSError("Timed out waiting for Bambu status report")
-    finally:
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
         try:
-            sock.close()
-        except OSError:
+            self._sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+        except BaseException:
+            raw_sock.close()
+            raise
+        try:
+            cid = f"phonecluster-{secrets.token_hex(4)}"
+            self.send(mqtt_encode_connect(cid, username="bblp", password=access_code, keepalive=keepalive))
+            while True:
+                try:
+                    pkt = self.next_packet(deadline)
+                except (socket.timeout, TimeoutError):
+                    raise OSError("Timed out waiting for Bambu MQTT CONNACK") from None
+                if pkt.get("type") == "CONNACK":
+                    break
+            rc = int(pkt.get("return_code", 255))
+            if rc != 0:
+                raise OSError(f"Bambu MQTT CONNACK rejected (code={rc})")
+        except BaseException:
+            self._sock.close()
+            raise
+
+    def send(self, packet: bytes) -> None:
+        self._sock.sendall(packet)
+
+    def next_packet(self, deadline: float) -> dict[str, Any]:
+        while not self._packets:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("Bambu MQTT exchange timed out")
+            self._sock.settimeout(remaining)
+            chunk = self._sock.recv(16384)
+            if not chunk:
+                raise OSError("MQTT broker closed connection")
+            pkts, self._buf = mqtt_decode_packets(self._buf + chunk)
+            if len(self._buf) > BAMBU_MAX_PACKET_BYTES:
+                raise OSError("Bambu MQTT packet too large")
+            self._packets.extend(pkts)
+        return self._packets.popleft()
+
+    def close(self) -> None:
+        try:
+            self._sock.settimeout(1.0)
+            self.send(mqtt_encode_disconnect())
+        except (OSError, ValueError):
             pass
+        self._sock.close()
+
+
+def _merge_bambu_report(state: dict[str, Any], update: dict[str, Any]) -> None:
+    """Apply a report to the known state: P1 and A1 printers send only the values that changed."""
+    for key, val in update.items():
+        old = state.get(key)
+        if isinstance(val, dict) and isinstance(old, dict):
+            _merge_bambu_report(old, val)
+        elif val and isinstance(val, list) and isinstance(old, list) and all(isinstance(x, dict) and "id" in x for x in val):
+            # AMS units and their trays, one by one. A tray that consists of its id alone is empty.
+            known = {str(x["id"]): x for x in old if isinstance(x, dict) and "id" in x}
+            for item in val:
+                item_id = str(item["id"])
+                if len(item) > 1 and item_id in known:
+                    _merge_bambu_report(known[item_id], item)
+                else:
+                    known[item_id] = item
+            state[key] = list(known.values())
+        else:
+            state[key] = val
+
+
+class _BambuSession:
+    """The connection that stays open between polls, and the printer's state as reported so far.
+
+    Asking for the full state ("pushall") slows a P1 printer down when done more often than every
+    5 minutes, and each new connection costs both sides a TLS handshake. The printer reports changes
+    by itself, so a poll only has to read what has arrived since the last one.
+    """
+
+    def __init__(self, target: tuple[Any, ...], keepalive: int) -> None:
+        self.target = target
+        self._keepalive = keepalive
+        self._lock = threading.Lock()
+        self._conn: _BambuMqtt | None = None
+        self._state: dict[str, Any] = {}
+        self._next_pushall = 0.0
+        self._forgotten = False
+
+    def poll(self, timeout: float) -> dict[str, Any]:
+        """The printer's telemetry now."""
+        with self._lock:
+            try:
+                if self._conn is not None:
+                    try:
+                        self._read_news(time.monotonic() + timeout)
+                        return bambu_parse_report({"print": self._state})
+                    except (OSError, ValueError):
+                        self._disconnect()  # the printer was restarted, for example: try a new connection
+                self._connect(timeout)
+                return bambu_parse_report({"print": self._state})
+            except BaseException:
+                self._disconnect()
+                raise
+            finally:
+                if self._forgotten:
+                    self._disconnect()
+
+    def forget(self) -> None:
+        """Close the connection now, or when the poll that is using it ends."""
+        self._forgotten = True
+        if self._lock.acquire(blocking=False):
+            try:
+                self._disconnect()
+            finally:
+                self._lock.release()
+
+    def _disconnect(self) -> None:
+        conn, self._conn = self._conn, None
+        self._state = {}
+        if conn is not None:
+            conn.close()
+
+    def _connect(self, timeout: float) -> None:
+        host, port, serial, access_code, tls_insecure = self.target
+        self._state = {}
+        deadline = time.monotonic() + timeout
+        self._conn = _BambuMqtt(host, port, access_code, tls_insecure=tls_insecure, timeout=timeout, keepalive=self._keepalive)
+        self._conn.send(mqtt_encode_subscribe(1, f"device/{serial}/report", qos=0))
+        self._wait_for("SUBACK", deadline)
+        self._ask_for_everything()
+        while "gcode_state" not in self._state:
+            try:
+                self._take(self._conn.next_packet(deadline))
+            except (socket.timeout, TimeoutError):
+                if any(k in self._state for k in ("nozzle_temper", "bed_temper", "mc_percent")):
+                    return
+                raise OSError("Timed out waiting for Bambu status report") from None
+
+    def _read_news(self, deadline: float) -> None:
+        assert self._conn is not None
+        if time.monotonic() >= self._next_pushall:
+            self._ask_for_everything()
+        # The answer to a ping comes after the reports that were waiting, and shows that the printer is there.
+        self._conn.send(MQTT_PINGREQ)
+        self._wait_for("PINGRESP", deadline)
+
+    def _ask_for_everything(self) -> None:
+        assert self._conn is not None
+        topic, payload = bambu_build_mqtt_command("pushall", {}, self.target[2])
+        self._conn.send(mqtt_encode_publish(topic, json.dumps(payload), qos=0))
+        self._next_pushall = time.monotonic() + BAMBU_PUSHALL_SEC
+
+    def _wait_for(self, kind: str, deadline: float) -> None:
+        assert self._conn is not None
+        while True:
+            pkt = self._conn.next_packet(deadline)
+            if pkt.get("type") == kind:
+                return
+            self._take(pkt)
+
+    def _take(self, pkt: dict[str, Any]) -> None:
+        if pkt.get("type") != "PUBLISH" or pkt.get("topic") != f"device/{self.target[2]}/report":
+            return
+        try:
+            report = json.loads(pkt["payload"].decode("utf-8", errors="replace"))
+        except ValueError:
+            return
+        if isinstance(report, dict) and isinstance(report.get("print"), dict):
+            _merge_bambu_report(self._state, report["print"])
 
 
 # ---------------------------------------------------------------------------
@@ -2488,6 +2562,9 @@ class BaseDriver:
 
     def __init__(self, hub: PrintFarmHub) -> None:
         self.hub = hub
+
+    def forget(self, printer_id: str) -> None:
+        """Drop what is kept for a printer that was removed or changed."""
 
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
@@ -3065,24 +3142,33 @@ class BambuLanDriver(BaseDriver):
             raise ValueError("Bambu Lab printer requires 'access_code'")
         return host, port, serial, access_code
 
+    def __init__(self, hub: PrintFarmHub) -> None:
+        super().__init__(hub)
+        self._sessions: dict[str, _BambuSession] = {}
+        self._sessions_lock = threading.Lock()
+
+    def forget(self, printer_id: str) -> None:
+        with self._sessions_lock:
+            session = self._sessions.pop(printer_id, None)
+        if session is not None:
+            session.forget()
+
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         host, port, serial, access_code = self._validate_target(printer)
-        topic, payload = bambu_build_mqtt_command("pushall", {}, serial)
         if self.hub._bambu_mqtt_override is not None:
-            raw_report = self.hub._bambu_mqtt_override(printer, "poll", {"topic": topic, "payload": payload})
-        else:
-            raw_report = _bambu_mqtt_exchange_live(
-                host,
-                port,
-                serial,
-                access_code,
-                publish_topic=topic,
-                publish_payload=payload,
-                expect_report=True,
-                tls_insecure=bool(printer.get("tls_insecure", True)),
-                timeout=6.0,
-            )
-        return bambu_parse_report(raw_report)
+            topic, payload = bambu_build_mqtt_command("pushall", {}, serial)
+            return bambu_parse_report(self.hub._bambu_mqtt_override(printer, "poll", {"topic": topic, "payload": payload}))
+        target = (host, port, serial, access_code, bool(printer.get("tls_insecure", True)))
+        pid = str(printer["id"])
+        with self._sessions_lock:
+            session = self._sessions.get(pid)
+            outdated = session if session is not None and session.target != target else None
+            if session is None or outdated is not None:
+                session = _BambuSession(target, keepalive=max(60, int(self.hub.poll_interval_sec * 4)))
+                self._sessions[pid] = session
+        if outdated is not None:
+            outdated.forget()
+        return session.poll(timeout=6.0)
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         host, port, serial, access_code = self._validate_target(printer)
@@ -3093,17 +3179,11 @@ class BambuLanDriver(BaseDriver):
         if self.hub._bambu_mqtt_override is not None:
             res = self.hub._bambu_mqtt_override(printer, "command", {"topic": topic, "payload": payload})
             return {"ok": bool(res.get("ok", True)), "driver": self.name, "action": action, "topic": topic, "detail": str(res.get("detail", "ok"))[:200]}
-        _bambu_mqtt_exchange_live(
-            host,
-            port,
-            serial,
-            access_code,
-            publish_topic=topic,
-            publish_payload=payload,
-            expect_report=False,
-            tls_insecure=bool(printer.get("tls_insecure", True)),
-            timeout=6.0,
-        )
+        conn = _BambuMqtt(host, port, access_code, tls_insecure=bool(printer.get("tls_insecure", True)), timeout=6.0)
+        try:
+            conn.send(mqtt_encode_publish(topic, json.dumps(payload), qos=0))
+        finally:
+            conn.close()
         return {"ok": True, "driver": self.name, "action": action, "topic": topic, "detail": "MQTTS command published"}
 
     def upload(
@@ -4542,8 +4622,14 @@ class PrintFarmHub:
             self._save_printers_locked()
             view = self._redact_printer_view(record)
 
+        if existing and existing.get("driver") != driver:
+            self._forget_connections(pid)
         self._sync_fleet_transitions()
         return view
+
+    def _forget_connections(self, printer_id: str) -> None:
+        for driver in self.drivers.values():
+            driver.forget(printer_id)
 
     def delete_printer(self, printer_id: str) -> bool:
         pid = str(printer_id or "").strip().lower()
@@ -4554,6 +4640,7 @@ class PrintFarmHub:
             self._prev_frames.pop(pid, None)
             self._snapshot_cache.pop(pid, None)
             self._save_printers_locked()
+        self._forget_connections(pid)
         self._sync_fleet_transitions()
         return True
 

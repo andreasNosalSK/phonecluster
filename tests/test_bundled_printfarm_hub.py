@@ -1,0 +1,206 @@
+"""PrintFarm Hub as a service that runs all day: printer connections, polling, memory and its web page."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import socket
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("bundled_printfarm_hub", REPO / "scripts" / "apps" / "printfarm_hub.py")
+assert _spec is not None and _spec.loader is not None
+hub_mod: Any = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(hub_mod)
+
+FULL_REPORT = {
+    "gcode_state": "RUNNING", "nozzle_temper": 215.0, "bed_temper": 60.0, "mc_percent": 42,
+    "ams": {"ams": [{"id": "0", "tray": [
+        {"id": "0", "tray_type": "PLA", "tray_color": "FF0000FF", "remain": 50},
+        {"id": "1", "tray_type": "PETG", "tray_color": "00FF00FF", "remain": 70},
+    ]}]},
+}
+
+
+def _packet(kind: int, body: bytes) -> bytes:
+    return bytes([kind]) + hub_mod.mqtt_encode_remaining_length(len(body)) + body
+
+
+class PlainContext:
+    """In place of TLS: the fake printer talks plain MQTT, so the tests need no certificate."""
+
+    def __init__(self, *_args: Any) -> None:
+        self.check_hostname = True
+        self.verify_mode = None
+
+    def wrap_socket(self, sock: socket.socket, server_hostname: str = "") -> socket.socket:
+        return sock
+
+
+class FakeBambu:
+    """A printer that reports everything when asked ("pushall") and otherwise only what changed."""
+
+    def __init__(self) -> None:
+        self._server = socket.create_server(("127.0.0.1", 0))
+        self.port = int(self._server.getsockname()[1])
+        self.connections = 0
+        self.pushalls = 0
+        self.commands: list[dict[str, Any]] = []
+        self.news: list[dict[str, Any]] = []
+        self.closed = threading.Event()
+        self._current: socket.socket | None = None
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return
+            self.connections += 1
+            self._current = conn
+            threading.Thread(target=self._talk, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _report(values: dict[str, Any]) -> bytes:
+        return _packet(0x30, b"\x00\x12device/SER1/report" + json.dumps({"print": values}).encode())
+
+    def _talk(self, conn: socket.socket) -> None:
+        with conn, conn.makefile("rb") as stream:
+            try:
+                while True:
+                    head = stream.read(1)
+                    if not head:
+                        break
+                    size = shift = 0
+                    while True:
+                        digit = stream.read(1)[0]
+                        size |= (digit & 127) << shift
+                        shift += 7
+                        if digit < 128:
+                            break
+                    body = stream.read(size)
+                    if head[0] == 0x10:
+                        conn.sendall(b"\x20\x02\x00\x00")
+                    elif head[0] == 0x82:
+                        conn.sendall(b"\x90\x03" + body[:2] + b"\x00")
+                    elif head[0] >> 4 == 3:
+                        topic_len = int.from_bytes(body[:2], "big")
+                        message = json.loads(body[2 + topic_len:])
+                        if "pushing" in message:
+                            self.pushalls += 1
+                            conn.sendall(self._report(FULL_REPORT))
+                        else:
+                            self.commands.append(message)
+                    elif head[0] == 0xC0:
+                        while self.news:
+                            conn.sendall(self._report(self.news.pop(0)))
+                        conn.sendall(b"\xd0\x00")
+                    elif head[0] == 0xE0:
+                        break
+            except (OSError, IndexError):
+                pass
+        self.closed.set()
+
+    def restart(self) -> None:
+        assert self._current is not None
+        self._current.shutdown(socket.SHUT_RDWR)
+
+    def close(self) -> None:
+        try:
+            self._server.shutdown(socket.SHUT_RDWR)  # also ends the accept() that waits
+        except OSError:
+            pass
+        self._server.close()
+
+
+class TestBambuConnection(unittest.TestCase):
+    def setUp(self) -> None:
+        self.printer = FakeBambu()
+        self.addCleanup(self.printer.close)
+        patcher = mock.patch.object(hub_mod.ssl, "SSLContext", PlainContext)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hub = hub_mod.PrintFarmHub(allow_loopback_urls=True)
+        self._add()
+        self.addCleanup(self.hub.delete_printer, "x1")
+
+    def _add(self, **changes: Any) -> None:
+        self.hub.upsert_printer({
+            "id": "x1", "driver": "bambu_lan", "host": "127.0.0.1", "port": self.printer.port,
+            "serial": "SER1", "access_code": "12345678", **changes,
+        })
+
+    def _poll(self) -> dict[str, Any]:
+        result = self.hub.poll_printer("x1")
+        self.assertTrue(result["ok"], result)
+        return dict(result["telemetry"])
+
+    def test_polls_share_one_connection_and_one_full_report(self) -> None:
+        for _ in range(5):
+            self.assertEqual(self._poll()["state"], "printing")
+        self.assertEqual((self.printer.connections, self.printer.pushalls), (1, 1))
+        with mock.patch.object(hub_mod, "BAMBU_PUSHALL_SEC", 0.0):
+            self.hub.drivers["bambu_lan"]._sessions["x1"]._next_pushall = 0.0
+            self._poll()
+        self.assertEqual((self.printer.connections, self.printer.pushalls), (1, 2))
+
+    def test_changed_values_are_added_to_what_is_known(self) -> None:
+        self._poll()
+        self.printer.news = [
+            {"nozzle_temper": 220.5},
+            {"ams": {"ams": [{"id": "0", "tray": [{"id": "0", "remain": 49}, {"id": "1"}]}]}},
+        ]
+        telemetry = self._poll()
+        self.assertEqual((telemetry["state"], telemetry["nozzle_temp"], telemetry["bed_temp"]), ("printing", 220.5, 60.0))
+        self.assertEqual(
+            telemetry["ams_slots"], [{"slot": "AMS0-0", "material": "PLA", "color": "FF0000FF", "remain_pct": 49}],
+            "the tray that was taken out is gone, the other one is updated",
+        )
+        self.printer.news = [{"gcode_state": "FINISH"}]
+        self.assertEqual(self._poll()["state"], "complete")
+
+    def test_a_restarted_printer_is_reached_again_in_the_same_poll(self) -> None:
+        self._poll()
+        self.printer.restart()
+        self.assertEqual(self._poll()["state"], "printing")
+        self.assertEqual((self.printer.connections, self.printer.pushalls), (2, 2))
+
+    def test_a_printer_that_is_gone_is_shown_as_offline(self) -> None:
+        self._poll()
+        self.printer.close()
+        self.printer.restart()
+        self.assertFalse(self.hub.poll_printer("x1")["ok"])
+        self.assertEqual(self.hub.get_printer("x1")["state"], "offline")
+
+    def test_commands_reach_the_printer(self) -> None:
+        self.assertTrue(self.hub.command_printer("x1", "pause")["ok"])
+        self.assertTrue(self.printer.closed.wait(3))
+        self.assertEqual(self.printer.commands[0]["print"]["command"], "pause")
+
+    def test_removed_and_changed_printers_are_disconnected(self) -> None:
+        self._poll()
+        self._add(access_code="87654321")
+        self._poll()
+        self.assertTrue(self.printer.closed.wait(3), "the connection with the old access code is closed")
+        self.assertEqual(self.printer.connections, 2)
+        self.printer.closed.clear()
+        self.hub.delete_printer("x1")
+        self.assertTrue(self.printer.closed.wait(3))
+
+    def test_an_endless_packet_does_not_fill_the_memory(self) -> None:
+        self._poll()
+        session = self.hub.drivers["bambu_lan"]._sessions["x1"]
+        session._conn._buf = b"\x30\xff\xff\xff\x7f" + bytes(hub_mod.BAMBU_MAX_PACKET_BYTES)
+        self.printer.news = [{"mc_percent": 43}]
+        with self.assertRaisesRegex(OSError, "too large"):
+            session._read_news(time.monotonic() + 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
