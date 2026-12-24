@@ -29,6 +29,10 @@ Design notes:
 - SD-card friendly: the worker builds the archive in memory and streams it over pinned TLS, the
   Master writes it once (atomically, mode 0600), skips the write entirely when the app's files are
   unchanged since the last archive, and rewrites the status file only when something changed.
+- For the same reason the Master names the fingerprint of the archive it holds. A phone that still
+  has exactly those files, all read and hashed again, may answer "unchanged" instead of packing and
+  sending them. The Master accepts that only for a complete collection of the same deployment whose
+  archive is still intact on its disk; in any other case it asks for a full backup.
 - Encryption follows `auto_update.encrypt_backups` / `backup_key_file` (Encrypt-then-MAC).
 - Every timing decision takes `now` from an injectable clock, so tests never sleep.
 
