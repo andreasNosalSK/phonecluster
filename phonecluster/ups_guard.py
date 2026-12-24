@@ -16,7 +16,6 @@ Poll counters stay in memory; the state file is written only when something chan
 
 from __future__ import annotations
 
-import concurrent.futures
 import hashlib
 import ipaddress
 import json
@@ -31,7 +30,6 @@ from typing import Any, Callable
 
 from .battery_guard import extract_battery_details
 from .state_vault import _atomic_write_bytes, ensure_secure_dir
-from .usb_hardening import node_usb_mode
 
 LOG = logging.getLogger("phonecluster.ups_guard")
 
@@ -233,6 +231,8 @@ def _classify_ups_candidate(node: Any, health: dict[str, Any] | None, det: dict[
     usb_mode = ""
     if hasattr(node, "tags") and hasattr(node, "host"):
         try:
+            from .usb_hardening import node_usb_mode  # only on the Master: every worker loads this module
+
             usb_mode = node_usb_mode(node)
         except Exception:
             usb_mode = ""
@@ -731,6 +731,8 @@ class ClusterUpsGuard:
             for rows in by_node.values():
                 run(rows)
             return
+        import concurrent.futures
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(by_node))) as pool:
             for fut in [pool.submit(run, rows) for rows in by_node.values()]:
                 fut.result()
