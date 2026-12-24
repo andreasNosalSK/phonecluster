@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from phonecluster import alerts, charge_loop, phone_sensors, usb_watchdog, usbhub, wan_failover
+from phonecluster import alerts, charge_loop, log_stream, phone_sensors, usb_watchdog, usbhub, wan_failover
 from phonecluster.config import AlertsConfig, NodeConfig, create_default_config, load_config, save_config
 from phonecluster.usb_hardening import generate_phone_persist_bundle
 
@@ -385,6 +385,26 @@ class PhoneSideUsbLoopTests(unittest.TestCase):
                 self.addr.write_text(f"inet {phone_ip}/30 scope\n")
                 self.rp_filter("usb0").unlink(missing_ok=True)
                 self.assertTrue(any(c.startswith("sysctl ") for c in self.run_once(script)))
+
+
+class LogFollowTests(unittest.TestCase):
+    def test_an_unchanged_answer_is_not_taken_apart_again(self) -> None:
+        text = "\n".join(["same line"] * 3 + ["last"])
+        service = {"node_id": "p1", "name": "app", "adapter": "tier3_docker", "pid_or_id": "c1"}
+        stream = log_stream.ClusterLogStream(fetch_fn=lambda *_a, **_k: {"ok": True, "logs": text}, list_fn=lambda **_k: [dict(service)])
+
+        def poll(tail: int = 200) -> list[str]:
+            return [e["message"] for e in stream.poll_once(tail=tail)]
+
+        self.assertEqual(len(poll()), 4)
+        with mock.patch.object(log_stream, "_dedup_tail_lines") as compare:
+            self.assertEqual((poll(), poll(tail=500)), ([], []))
+        compare.assert_not_called()
+        text += "\nlast"
+        self.assertEqual(poll(), ["last"])  # the same words once more are a new line
+        self.assertEqual(poll(), [])
+        service["pid_or_id"] = "c2"  # a new container that writes the same lines
+        self.assertEqual(len(poll()), 5)
 
 
 if __name__ == "__main__":

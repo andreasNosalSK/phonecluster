@@ -319,6 +319,7 @@ class _ServiceCursor:
     last_seq: int = 0
     identity: tuple[Any, ...] = ()
     last_ok_mono: float = 0.0
+    answer: str = ""  # fingerprint of the last answer as a whole
 
 
 @dataclass
@@ -858,6 +859,15 @@ class ClusterLogStream:
                     cur.last_seq = max(cur.last_seq, lseq)
                     cur.last_ok_mono = now_done
                     continue
+
+                # Most services write nothing between two polls: the same answer again has no new lines.
+                answer = _line_fingerprint("\n".join(lines))
+                if answer == cur.answer:
+                    cur.max_tail = max(cur.max_tail, safe_tail)
+                    cur.last_seq = max(cur.last_seq, lseq)
+                    cur.last_ok_mono = now_done
+                    continue
+                cur.answer = answer
 
                 new_lines, updated_hashes = _dedup_tail_lines(
                     cur.hashes,
