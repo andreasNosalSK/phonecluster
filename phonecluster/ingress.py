@@ -1136,6 +1136,7 @@ class IngressManager:
         self._errors: dict[tuple[str, int], str] = {}
         self._hostname_router: Any | None = None
         self._hostname_server: Any | None = None
+        self._hostname_token = ""  # the cluster token its login page checks
 
     @property
     def ca_dir(self) -> Path | None:
@@ -1813,9 +1814,14 @@ class IngressManager:
                     LOG.warning("Skipping unsafe persisted hostname route %r: %s", item.get("hostname"), exc)
         with self._lock:
             if self._hostname_server is not None:
+                if token != self._hostname_token:
+                    # The cluster token was replaced: the old one and every login made with it must stop working.
+                    self._hostname_server.set_forward_auth(ForwardAuthManager(token))
+                    self._hostname_token = token
                 return {"running": True, "port": self._hostname_server.listen_port, "routes": registered}
             fwd_auth = ForwardAuthManager(token)
             srv = HostnameHTTPSServer(router, bind_host=bind_host, listen_port=port, forward_auth=fwd_auth)
             srv.start()
             self._hostname_server = srv
+            self._hostname_token = token
             return {"running": True, "port": srv.listen_port, "routes": registered}

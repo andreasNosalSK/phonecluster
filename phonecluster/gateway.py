@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import os
 import re
 import selectors
 import socket
@@ -28,7 +29,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from .auth import AuthRateLimiter
 from .config import (
@@ -51,6 +52,7 @@ MAX_TRAILER_BYTES = 16 * 1024
 MAX_TRAILER_LINES = 64
 RELAY_CHUNK_BYTES = 64 * 1024
 _COALESCE_BYTES = 8 * 1024  # smaller writes are joined with their neighbours
+_SPLICE_AFTER_BYTES = 1024 * 1024  # a tunnel direction with more data than this uses a kernel pipe
 _HTTP_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _ASCII_UINT_RE = re.compile(r"^[0-9]{1,10}$")
 _ASCII_PORT_RE = re.compile(r"^[0-9]{1,5}$")
@@ -551,14 +553,17 @@ def _is_disallowed_ip(ip_str: str) -> bool:
 
 
 def resolve_and_validate_target(
-    host: str, port: int, block_private_ips: bool = True
+    host: str, port: int, block_private_ips: bool = True, *, lookup: Callable[[str, int], list[Any]] | None = None
 ) -> tuple[list[tuple[int, tuple[Any, ...]]] | None, str]:
-    """Resolve `host:port` once, enforce SSRF guard on ALL IPs, and return validated endpoints."""
+    """Resolve `host:port` once, enforce SSRF guard on ALL IPs, and return validated endpoints.
+
+    `lookup` replaces the plain system lookup; its answers are checked in the same way.
+    """
     clean_host = host.strip().strip("[]")
     if not _is_safe_ascii_host(clean_host):
         return None, "invalid non-ASCII destination host"
     try:
-        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+        infos = lookup(clean_host, port) if lookup else socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         return None, f"DNS resolution failed: {exc}"
     if not infos:
@@ -576,6 +581,39 @@ def resolve_and_validate_target(
             candidates.append(pair)
 
     return candidates, "ok"
+
+
+class NameCache:
+    """Remembers name lookups for a few seconds.
+
+    Every proxied request is a connection of its own, so a phone that installs 100 packages would ask
+    the router for the same name 100 times. Failed lookups are not kept. Only addresses are remembered,
+    never a decision: allowlist, blocklist and private-address checks run for every request.
+    """
+
+    def __init__(self, ttl_sec: float = 20.0, max_entries: int = 256) -> None:
+        self._ttl = ttl_sec
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, int], tuple[float, list[Any]]] = {}
+
+    def lookup(self, host: str, port: int) -> list[Any]:
+        key = (host.lower(), port)
+        with self._lock:
+            hit = self._entries.get(key)
+        if hit is not None and time.monotonic() < hit[0]:
+            return hit[1]
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        with self._lock:
+            self._entries.pop(key, None)
+            if len(self._entries) >= self._max:
+                del self._entries[next(iter(self._entries))]  # the oldest
+            self._entries[key] = (time.monotonic() + self._ttl, infos)
+        return infos
+
+    def forget(self, host: str, port: int) -> None:
+        with self._lock:
+            self._entries.pop((host.lower(), port), None)
 
 
 class GatewayAuditLog:
@@ -750,9 +788,12 @@ def _relay_bidirectional(
     stop_event: threading.Event,
     abort_check: Any | None = None,
 ) -> tuple[int, int]:
-    """Non-blocking full-duplex TCP relay using `selectors` (deadlock-free, no 1024-FD cap)."""
-    bytes_in = 0
-    bytes_out = 0
+    """Non-blocking full-duplex TCP relay using `selectors` (deadlock-free, no 1024-FD cap).
+
+    It waits without polling. To end it from another thread, set `stop_event` or make `abort_check`
+    true, then shut both sockets down. After a first megabyte the data goes through a kernel pipe
+    (see `ingress._open_splice_pipe`) instead of being copied into Python.
+    """
     max_buf = 64 * 1024
     client_sock.setblocking(False)
     upstream_sock.setblocking(False)
@@ -760,44 +801,100 @@ def _relay_bidirectional(
 
     peer = {client_sock: upstream_sock, upstream_sock: client_sock}
     out_buf = {client_sock: bytearray(), upstream_sock: bytearray()}
+    sent_to = {client_sock: 0, upstream_sock: 0}
+    pipes: dict[socket.socket, tuple[int, int]] = {}
+    piped = {client_sock: 0, upstream_sock: 0}  # bytes waiting in the pipe towards each socket
+    can_splice = True
+    ingress: Any = None  # the module, loaded with the first pipe: `pc gateway --serve` runs without it until then
     eof_from = {client_sock: False, upstream_sock: False}
     shut_wr_sent = {client_sock: False, upstream_sock: False}
 
-    def _flush(dst: socket.socket) -> bool:
-        """Send what `dst` accepts right now. Returns True when the connection must end."""
-        nonlocal bytes_in, bytes_out
-        try:
-            sent = dst.send(out_buf[dst])
-        except (BlockingIOError, InterruptedError):
-            return False
-        except OSError:
-            return True
-        del out_buf[dst][:sent]
-        if dst is upstream_sock:
-            bytes_out += sent
-        else:
-            bytes_in += sent
-        if not out_buf[dst] and eof_from[peer[dst]] and not shut_wr_sent[dst]:
+    def _waiting(dst: socket.socket) -> int:
+        return piped[dst] or len(out_buf[dst])
+
+    def _end_output(dst: socket.socket) -> None:
+        """Pass the end of the other side's data on, once everything before it is sent."""
+        if eof_from[peer[dst]] and not _waiting(dst) and not shut_wr_sent[dst]:
             shut_wr_sent[dst] = True
             try:
                 dst.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
+
+    def _stop_splicing(dst: socket.socket) -> None:
+        """Splice does not work here: go on with normal copies, keeping what is in the pipe."""
+        nonlocal can_splice
+        can_splice = False
+        while piped[dst]:
+            data = os.read(pipes[dst][0], piped[dst])
+            piped[dst] -= len(data)
+            out_buf[dst].extend(data)
+
+    def _flush(dst: socket.socket) -> bool:
+        """Send what `dst` accepts right now. Returns True when the connection must end."""
+        try:
+            if piped[dst]:
+                sent = os.splice(pipes[dst][0], dst.fileno(), piped[dst], flags=os.SPLICE_F_MOVE | os.SPLICE_F_NONBLOCK)
+                piped[dst] -= sent
+            else:
+                sent = dst.send(out_buf[dst])
+                del out_buf[dst][:sent]
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError as exc:
+            if piped[dst] and exc.errno in ingress._SPLICE_UNSUPPORTED:
+                _stop_splicing(dst)
+                return False
+            return True
+        sent_to[dst] += sent
+        _end_output(dst)
+        return False
+
+    def _read(src: socket.socket) -> bool:
+        """Move what `src` has towards its peer, whose output is empty or below the limit."""
+        nonlocal can_splice, ingress
+        dst = peer[src]
+        try:
+            if can_splice and dst in pipes and not out_buf[dst]:
+                got = piped[dst] = os.splice(
+                    src.fileno(), pipes[dst][1], ingress._SPLICE_PIPE_BYTES,
+                    flags=os.SPLICE_F_MOVE | os.SPLICE_F_NONBLOCK)
+                if got:
+                    return _flush(dst)
+            else:
+                data = src.recv(RELAY_CHUNK_BYTES)
+                got = len(data)
+                if got:
+                    was_empty = not out_buf[dst]
+                    out_buf[dst].extend(data)
+                    if can_splice and dst not in pipes and sent_to[dst] >= _SPLICE_AFTER_BYTES:
+                        from . import ingress
+                        pipe = ingress._open_splice_pipe()
+                        if pipe is None:
+                            can_splice = False
+                        else:
+                            pipes[dst] = pipe
+                    return was_empty and _flush(dst)
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError as exc:
+            if can_splice and dst in pipes and exc.errno in ingress._SPLICE_UNSUPPORTED:
+                can_splice = False  # nothing was taken from `src` yet
+                return False
+            return True
+        eof_from[src] = True
+        _end_output(dst)
         return False
 
     sel = selectors.DefaultSelector()
     try:
         while not stop_event.is_set():
-            done_c2u = eof_from[client_sock] and not out_buf[upstream_sock]
-            done_u2c = eof_from[upstream_sock] and not out_buf[client_sock]
-            if done_c2u and done_u2c:
-                break
-
             for s in (client_sock, upstream_sock):
                 mask = 0
-                if not eof_from[s] and len(out_buf[peer[s]]) < max_buf:
+                # Bytes in a pipe must leave first, or later data would overtake them.
+                if not eof_from[s] and not piped[peer[s]] and len(out_buf[peer[s]]) < max_buf:
                     mask |= selectors.EVENT_READ
-                if out_buf[s]:
+                if _waiting(s):
                     mask |= selectors.EVENT_WRITE
                 try:
                     existing = sel.get_key(s)
@@ -812,57 +909,38 @@ def _relay_bidirectional(
                     sel.modify(s, mask)
 
             if not sel.get_map():
-                break
+                break  # both sides ended and everything is delivered
 
+            remaining = idle_timeout - (time.monotonic() - last_activity)
+            if remaining <= 0:
+                break
             try:
-                events = sel.select(timeout=0.5)
+                events = sel.select(timeout=remaining)
             except (OSError, ValueError):
                 break
             # Checked after every wait, before any byte moves.
             if abort_check is not None and abort_check():
                 break
             if not events:
-                if time.monotonic() - last_activity >= idle_timeout:
-                    break
                 continue
 
             last_activity = time.monotonic()
             abort = False
             for key, mask in events:
                 sock: socket.socket = key.fileobj  # type: ignore[assignment]
-                other = peer[sock]
-                if mask & selectors.EVENT_WRITE and out_buf[sock]:
-                    if _flush(sock):
-                        abort = True
-                        break
-
-                if mask & selectors.EVENT_READ and not eof_from[sock]:
-                    try:
-                        data = sock.recv(RELAY_CHUNK_BYTES)
-                    except (BlockingIOError, InterruptedError):
-                        continue
-                    except OSError:
-                        abort = True
-                        break
-                    if not data:
-                        eof_from[sock] = True
-                        if not out_buf[other] and not shut_wr_sent[other]:
-                            shut_wr_sent[other] = True
-                            try:
-                                other.shutdown(socket.SHUT_WR)
-                            except OSError:
-                                pass
-                    else:
-                        was_empty = not out_buf[other]
-                        out_buf[other].extend(data)
-                        if was_empty and _flush(other):
-                            abort = True
-                            break
+                if mask & selectors.EVENT_WRITE and _waiting(sock) and _flush(sock):
+                    abort = True
+                    break
+                if mask & selectors.EVENT_READ and not eof_from[sock] and not piped[peer[sock]] and _read(sock):
+                    abort = True
+                    break
             if abort:
                 break
     finally:
         sel.close()
-    return bytes_in, bytes_out
+        for pipe in pipes.values():
+            ingress._close_splice_pipe(pipe)
+    return sent_to[client_sock], sent_to[upstream_sock]
 
 
 def _relay_http_response(
@@ -1309,6 +1387,7 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
         self._active_node_sockets: dict[str, set[socket.socket]] = {}
         self._active_ip_sockets: dict[str, set[socket.socket]] = {}
         self._active_node_conns: dict[str, int] = {}
+        self.names = NameCache()
         bind_host = normalize_host(str(addr[0])) or "0.0.0.0"
         if ":" in bind_host:
             self.address_family = socket.AF_INET6
@@ -1370,6 +1449,19 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
                         ip_bucket.discard(s)
                     if not ip_bucket:
                         self._active_ip_sockets.pop(ip_key, None)
+
+    def service_actions(self) -> None:
+        """Cut open tunnels of quarantined or removed workers (called at least every `poll_interval`).
+
+        The dashboard also calls `disconnect_node` at once; this covers changes made by the `pc` command.
+        """
+        with self._active_conns_lock:
+            active = set(self._active_node_sockets)
+        if not active:
+            return
+        cfg = self.cluster_config
+        for node_id in active.difference(n.id for n in cfg.nodes).union(cfg.gateway.quarantined_nodes):
+            self.disconnect_node(node_id)
 
     def disconnect_node(self, node_id: str) -> int:
         """Immediately sever all active proxy/CONNECT tunnels belonging to `node_id` or its non-loopback IP."""
@@ -1770,7 +1862,7 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
 
         # 4. Resolve DNS & enforce SSRF private/loopback IP guard
         resolved, dns_reason = resolve_and_validate_target(
-            dest_host, dest_port, block_private_ips=gw.block_private_ips
+            dest_host, dest_port, block_private_ips=gw.block_private_ips, lookup=self.server.names.lookup
         )
         if resolved is None:
             self.server.audit_log.record(
@@ -1873,6 +1965,7 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
                         except OSError:
                             pass
             if upstream is None:
+                self.server.names.forget(dest_host, dest_port)  # the service may have moved
                 raise last_conn_err or OSError("unable to connect to upstream")
 
             self.server.register_node_sockets(node_id, conn, upstream, client_ip=client_ip)
@@ -2136,6 +2229,9 @@ class GatewayManager:
                 self.stop()
                 return True, "disabled"
             with self._lock:
+                if self._server is not None:
+                    # A reloaded config is a new object: the running proxy must follow its rules too.
+                    self._server.cluster_config = self.config
                 needs_rebind = (
                     self._server is not None
                     and (
