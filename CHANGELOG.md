@@ -316,6 +316,15 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Faster connections to apps:** large transfers through the Master's port relays need less than half the processor time (about 15% less over HTTPS names), open but idle connections cost next to nothing and half the memory, and `pc sync` logs in to each phone once instead of four times.
 - **Faster backups:** about a fifth less processor time on the phone, and no temporary copy on its storage. Existing backups can still be restored.
 - **Faster checks:** `python3 tests/run_parallel.py` runs the unit tests several files at a time, and GitHub divides the ARM64 app tests over up to six machines.
+- **A phone that is off no longer slows the others down.** Times from a PC, with one phone off:
+  - **Jobs:** a single job starts after 0.2 seconds instead of 0.8, and an 8-step pipeline finishes in 1.7 seconds instead of 6.1. A slow phone no longer holds up a batch.
+  - **Dashboard:** the app, power and temperature views answer in under 0.1 seconds instead of about 0.8. For this they may use readings up to 8 seconds old.
+  - **Templates:** a template with six apps deploys in about 3 seconds instead of 8.
+- **Apps keep running when a phone's worker restarts,** for example after an update. Only apps that changed, are unhealthy, or use `allow_from` or `secret://` values start anew. The first restart after this update still restarts every app. Use `pc apps restart <app>` for an app that hangs.
+- **Backups of unchanged apps are not sent again:** the phone still reads and checks every file, but when all of them match the Master's last good backup it says so instead of sending them. Any doubt leads to a full backup.
+- **Faster `pc sync`:** it updates up to four phones at a time (seven phones: about 15 seconds instead of 48) and compiles the code before it restarts a worker. Output comes phone by phone, and phones that failed are listed at the end.
+- **Alerts go out sooner:** all channels are called at the same time, so one that does not answer no longer delays the others. The same goes for smart plugs and the internet check.
+- **Less background work:** the USB hub watchdog needs a fraction of the processor time and no longer writes the same event again and again. A worker's own log is limited to 5 MB plus one older file, and following logs in the dashboard costs less than half as much.
 - **Smaller live updates:** the dashboard's live data is sent compressed, about a tenth of the size. The page and the app list are only downloaded again after they changed.
 - **Clearer catalog categories:** the 10 categories became 15, each named for what the apps are for.
   - **The catch-alls are split up:** "Homelab" (111 profiles) and "IT" (64) became Media & Creative; Files, Sync & Backup; Notes, Wikis & Reading; Office & Documents; Home & Family; Smart Home & IoT; Network & Security; Monitoring & Alerts; Developer & Web Tools; and Databases & Messaging.
@@ -336,6 +345,8 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Commands that need `sudo` ask for it themselves:** type `pc dashboard install-service --apply` and `pc` asks for the password. The guides used to say `sudo pc …`, which fails with "command not found" on Debian and Raspberry Pi OS, because `sudo` does not look in your home folder. This covers the dashboard service, remote access, USB radio sharing and the USB hub rules.
 - **`pc usb-hub isolate --remove` is permanent:** the saved rules and their startup service stayed behind, so the rules came back after a reboot or when a phone was plugged in. Run it once more to clean up an earlier removal. It now also says so when something could not be removed.
 - **Automatic updates of phones work again:** an update may contain 512 files, and the app catalog alone had outgrown that, so every update failed. Phones do not need the catalog, so it is left out. `pc sync` was not affected.
+- **A job for a phone that is off fails with a clear message after a few seconds.** It could hang for over two minutes.
+- **The dashboard's live data no longer stops with an error for a moment** after a setting was changed.
 - **Encrypted connections stay intact** when an app finishes sending before its visitor does. Data sent after that reached the app scrambled.
 - **USB radio sharing and WireGuard start again** when they were set up with a full path to `pc`. Their services could not find the program.
 - **Apps on the Master itself kept their ports after a reboot:** the Master no longer opens its own relay on a port that an app on the same computer already uses. Before, whichever started first won, and the relay could end up calling itself.

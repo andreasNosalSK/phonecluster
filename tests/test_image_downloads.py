@@ -149,8 +149,11 @@ class ListeningPortTests(unittest.TestCase):
 
     def test_a_phone_that_forbids_the_fast_way_is_asked_once(self) -> None:
         with mock.patch.object(telemetry, "_sock_diag_works", True), \
-                mock.patch.object(telemetry, "_listening_tcp_from_kernel", side_effect=PermissionError) as fast:
-            self.assertEqual(telemetry._read_listening_tcp_map(), telemetry._read_listening_tcp_map())
+                mock.patch.object(telemetry, "_listening_tcp_from_kernel", side_effect=PermissionError) as fast, \
+                socket.create_server(("0.0.0.0", 0)) as lan:
+            # Only our own port: other programs open and close theirs between two reads.
+            for _ in range(2):
+                self.assertTrue(telemetry._read_listening_tcp_map()[lan.getsockname()[1]])
             fast.assert_called_once()
 
 
