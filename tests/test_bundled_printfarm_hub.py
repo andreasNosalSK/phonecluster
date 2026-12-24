@@ -202,5 +202,63 @@ class TestBambuConnection(unittest.TestCase):
             session._read_news(time.monotonic() + 3)
 
 
+class TestPolling(unittest.TestCase):
+    def test_a_printer_that_does_not_answer_holds_up_no_other(self) -> None:
+        hub = hub_mod.PrintFarmHub(allow_loopback_urls=True, poll_interval_sec=1.0)
+        hub.poll_interval_sec = 0.05
+        for name in ("a-dead", "b", "c"):
+            hub.upsert_printer({"id": name, "driver": "moonraker", "host": "127.0.0.1", "port": 9})
+        release = threading.Event()
+        done = threading.Event()
+        calls: dict[str, int] = {"a-dead": 0, "b": 0, "c": 0}
+
+        def poll(printer_id: str) -> None:
+            calls[printer_id] += 1
+            if printer_id == "a-dead":
+                release.wait(10)
+                raise OSError("no answer")
+            if min(calls["b"], calls["c"]) >= 3:
+                done.set()
+
+        with mock.patch.object(hub, "poll_printer", poll):
+            thread = threading.Thread(target=hub._poll_loop, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(done.wait(10), calls)
+                self.assertEqual(calls["a-dead"], 1, "no second check while the first one waits")
+                release.set()
+                deadline = time.monotonic() + 10
+                while calls["a-dead"] < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(calls["a-dead"], 2, "a failed check is repeated")
+            finally:
+                release.set()
+                hub.stop_background_threads()
+                thread.join(5)
+
+    def test_only_some_printers_are_asked_at_the_same_time(self) -> None:
+        hub = hub_mod.PrintFarmHub()
+        lock = threading.Lock()
+        now = most = finished = 0
+        busy: set[str] = set()
+
+        def check(_printer_id: str) -> None:
+            nonlocal now, most, finished
+            with lock:
+                now += 1
+                most = max(most, now)
+            time.sleep(0.01)
+            with lock:
+                now -= 1
+                finished += 1
+
+        hub._in_background([f"p{i}" for i in range(30)], busy, hub._poll_slots, check)
+        deadline = time.monotonic() + 10
+        while busy and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(finished, 30)
+        self.assertLessEqual(most, hub_mod.PARALLEL_POLLS)
+
+
 if __name__ == "__main__":
     unittest.main()

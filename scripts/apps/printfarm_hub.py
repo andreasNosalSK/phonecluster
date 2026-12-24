@@ -71,6 +71,8 @@ MAX_PRINTERS = 64
 MAX_QUEUE_ITEMS = 256
 MAX_AI_WORKERS = 32
 SNAPSHOT_CACHE_TTL_SEC = 2.0
+PARALLEL_POLLS = 8  # printers asked at the same time
+PARALLEL_AI_CHECKS = 2  # one picture is judged while the next is fetched
 BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
 BAMBU_MAX_PACKET_BYTES = 1024 * 1024
 SDCP_UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -3998,6 +4000,9 @@ class PrintFarmHub:
         self.pause_triggered_count = 0
 
         self._stop = threading.Event()
+        self._poll_slots = threading.BoundedSemaphore(PARALLEL_POLLS)
+        self._ai_slots = threading.BoundedSemaphore(PARALLEL_AI_CHECKS)
+        self._ai_turn = threading.Lock()
         self._poll_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
 
@@ -5565,20 +5570,46 @@ class PrintFarmHub:
     def stop_background_threads(self) -> None:
         self._stop.set()
 
+    def _in_background(
+        self, printer_ids: list[str], busy: set[str], slots: threading.BoundedSemaphore, check: Callable[[str], Any]
+    ) -> None:
+        """Check each printer in its own thread, so that one that does not answer holds up no other.
+
+        A printer whose last check still runs is left out.
+        """
+
+        def run(pid: str) -> None:
+            try:
+                with slots:
+                    if not self._stop.is_set():
+                        check(pid)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    busy.discard(pid)
+
+        with self._lock:
+            due = [pid for pid in printer_ids if pid not in busy]
+            busy.update(due)
+        for pid in due:
+            threading.Thread(target=run, args=(pid,), name=f"printfarm-check-{pid}", daemon=True).start()
+
     def _poll_loop(self) -> None:
+        busy: set[str] = set()
         while not self._stop.is_set():
             with self._lock:
                 pids = list(self.printers.keys())
-            for pid in pids:
-                if self._stop.is_set():
-                    break
-                try:
-                    self.poll_printer(pid)
-                except Exception:
-                    pass
+            self._in_background(pids, busy, self._poll_slots, self.poll_printer)
             self._stop.wait(self.poll_interval_sec)
 
+    def _scheduled_ai_check(self, printer_id: str) -> None:
+        raw_bytes, _ctype = self.fetch_printer_snapshot(printer_id, bypass_cache=True)
+        with self._ai_turn:  # one picture at a time, to not flood a phone that runs a large model
+            self.run_ai_check(printer_id, image_bytes=raw_bytes)
+
     def _ai_loop(self) -> None:
+        busy: set[str] = set()
         while not self._stop.is_set():
             with self._lock:
                 active_pids = [
@@ -5586,13 +5617,7 @@ class PrintFarmHub:
                     for pid, p in self.printers.items()
                     if str((p.get("telemetry") or {}).get("state") or p.get("state") or "").lower() == "printing"
                 ]
-            for pid in active_pids:
-                if self._stop.is_set():
-                    break
-                try:
-                    self.run_ai_check(pid)
-                except Exception:
-                    pass
+            self._in_background(active_pids, busy, self._ai_slots, self._scheduled_ai_check)
             self._stop.wait(self.ai_check_interval_sec)
 
     # ------------------------------------------------------------------
