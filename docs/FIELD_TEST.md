@@ -34,6 +34,8 @@ Commands run on the Master unless the step says otherwise.
 | B3 | `pc btop` | The phone appears with CPU, memory and temperature. The bottom border shows "⚠ N problems" if anything needs attention. |
 | B4 | Dashboard → Health → the phone's card → **Phone page** | Live stats; history charts fill in over a few minutes; the apps list is "None." or your apps. |
 | B5 | Leave the phone page open for 2 minutes | The numbers update by themselves. |
+| B6 | With two or more phones plugged in, one of them on Android 7 to 9 if you have it: `pc adb setup` | Up to four are prepared at a time, each line starts with the phone's name, and the summary says OK for each. |
+| B7 | On an Android phone with an app, download something larger than 1 MB from the app, then look in the phone's log | "Kernel relaying (splice) works on this phone" or "is not available on this phone". Both are fine; tell us which, with the phone's model and Android version. |
 
 ## C. Dashboard basics (10 min)
 

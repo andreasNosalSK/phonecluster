@@ -309,7 +309,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Templates install faster:** while the first app starts, the phone already downloads the next ones. This works when it is clear which phone they go to, for example with `--node` or a template for one computer. A slow download goes on in the background instead of being cut off after 5 minutes.
 - **Cheaper health checks:** a phone asks the kernel for its open ports directly, which takes 0.1 ms instead of about 5 ms. Phones that do not allow this use the old way.
 - **Faster `pc` from the `.deb` package:** the code is compiled once at installation instead of at every command (`pc --version`: 65 ms instead of 193 ms).
-- **Quieter phones:** an idle worker uses about a third of the processor time it did (130 ms instead of 440 ms per minute on a PC). It asks Docker over its local socket instead of starting `docker` every 5 seconds, refreshes the process list every 30 seconds while nobody is watching, and no longer rewrites unchanged settings or logs routine health checks. Temperature, battery and memory are read as often as before.
+- **Quieter phones:** an idle worker uses about a third of the processor time it did (130 ms instead of 440 ms per minute on a PC). It asks Docker over its local socket instead of starting `docker` every 5 seconds, refreshes the process list every 2 minutes while nobody is watching, and no longer rewrites unchanged settings or logs routine health checks. Temperature, battery and memory are read as often as before.
 - **Quieter Master:** it sleeps until there is work, reads `cluster.json` only after it changed, and asks the running `adb` server instead of starting `adb` several times every 5 seconds. Routine dashboard requests are no longer logged, which was about 21,600 lines a day per open page.
 - **Smoother dashboard on old phones:** an update takes roughly a fifth of the browser work, an idle page almost none. Phones out of view and closed tabs are not redrawn, a hidden page stops working, and the app catalog shows its first cards in about half the time.
 - **Faster `pc`:** `pc apps list`, the menu and `pc secrets` need a third to half less processor time, and `pc btop` sends half as much data, which helps over SSH. `pc doctor` takes 5 seconds instead of 11 with a phone switched off.
@@ -327,6 +327,23 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Alerts go out sooner:** all channels are called at the same time, so one that does not answer no longer delays the others. The same goes for smart plugs and the internet check.
 - **Less background work:** the USB hub watchdog needs a fraction of the processor time and no longer writes the same event again and again. A worker's own log is limited to 5 MB plus one older file, and following logs in the dashboard costs less than half as much.
 - **Smaller live updates:** the dashboard's live data is sent compressed, about a tenth of the size. The page and the app list are only downloaded again after they changed.
+- **A power or router failure is noticed sooner in larger clusters:** with 100 phones silent, a round of checks takes 2 seconds instead of 7 to 10. Losing a phone with ten apps writes to the SD card 2 times instead of 19, and an app for a phone you name no longer waits for another one that is off.
+- **The dashboard opens faster:** after the first visit it downloads about 20 KB instead of 196 KB, and on a slow phone the numbers appear in about 1 second instead of 1.5. If the connection drops while it loads, it says so and tries again.
+- **With one phone off,** the health check answers in 0.25 seconds instead of 4.8 and the log view in a tenth of a second instead of 0.8. `GET /api/status` may use readings up to 8 seconds old.
+- **Less memory:** a phone's full backup needs at most 41 MB instead of 135, and the worker gives memory back afterwards. The Master checks and restore-tests a backup with a few MB instead of about 100, and the dashboard needs 2 MB less.
+- **Less work per app on a phone:** installing, updating and reading logs starts far fewer Docker and Podman commands, and a phone with Debian apps finds what is running in 0.6 seconds instead of 5. The combined log view asks each phone once instead of once per app; a new app can take 5 seconds to show up in it.
+- **Faster HTTPS names and transfers:** browsers keep their connection to `https://<app>.<domain>:9443`, which cuts the processor time of a small request to about a quarter. Large encrypted transfers need a third of the processor time, and uploads with `curl` no longer wait a second.
+- **Android phones may let the kernel relay large transfers.** A child process tries it first; phones that do not allow it use the old way.
+- **`pc adb setup` prepares four phones at a time** (four phones: about 15 seconds instead of 56 in a simulation). An error on one no longer stops the others, and phones are still paired one by one. The USB helper that runs as root stops after 5 idle minutes.
+- **Faster updates:** all phones are asked at once, and only files that changed are written.
+- **Less work for `pc`:** commands that show saved state need a third to half less, and so does moving around in `pc btop`.
+- **3D-print hub:**
+  - A printer that does not answer no longer holds up the others.
+  - Bambu printers keep one connection and are asked for their full state every 5 minutes instead of every 8 seconds, as P1 printers need. Changes still arrive at once.
+  - The page draws only what changed and rests while hidden, so a tap or an open list no longer gets lost.
+- **Bundled programs:** they sleep until they are needed and stop at once instead of after 10 seconds. The air quality hub writes its readings once per 5 minutes instead of one by one; a power cut can cost the last 5 minutes of history, not settings or safety states.
+- **Lighter apps:** ClickHouse no longer records its own metrics, MongoDB no longer collects data for its support team, and Healthchecks runs one process with four threads instead of four processes. Applies at the next deploy.
+- **No Rust for now:** [docs/NATIVE_CODE.md](docs/NATIVE_CODE.md) has the measurements behind keeping PhoneCluster in plain Python.
 - **Clearer catalog categories:** the 10 categories became 15, each named for what the apps are for.
   - **The catch-alls are split up:** "Homelab" (111 profiles) and "IT" (64) became Media & Creative; Files, Sync & Backup; Notes, Wikis & Reading; Office & Documents; Home & Family; Smart Home & IoT; Network & Security; Monitoring & Alerts; Developer & Web Tools; and Databases & Messaging.
   - **Gaming** is split into Game Servers and Emulators & Retro.
@@ -343,6 +360,16 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Lighter workers, faster Master and CLI:** the worker's 3-second health sample reads the process table straight from `/proc` instead of starting `ps` (which stays as the fallback), reuses tool lookups until a PATH directory changes, and reads only CPU thermal zones for the CPU temperature, so an idle worker uses about 55 % less CPU. The health sampler, the service status refresher and the SIGTERM watcher sleep for their whole interval instead of waking every 0.25 s (about 80 % fewer wakeups). The app catalog is parsed again only when a profile file changes, the dashboard page and the full catalog are sent gzip-compressed when the browser accepts it (473 KB → 110 KB and 367 KB → 64 KB), and `pc` builds only the parser of the command being run (about 30 % faster start).
 
 ### Fixed
+- **Good backups called damaged:** the restore test failed for SQLite databases that were in use during the backup, which raised a false alert and kept failover from using the backup.
+- **Network Guard follows changes made with `pc`** while it runs: a quarantine, an allowlist or a removed phone now takes effect at once. Before, it needed a restart.
+- **A replaced cluster token ends logins on HTTPS names too.** Everyone has to sign in there again.
+- **No wait for the router at start:** the worker, the dashboard and pairing no longer look up their own computer's name, which could hold them up after a power cut.
+- **Browsers really reuse the dashboard page and the app list.** Chrome never asked whether they had changed, and downloaded them on every visit.
+- **Logs:** lines no longer appear twice, and the combined log shows every app in clusters with more than 128.
+- **New Debian phones** get fresh package lists before the first installation.
+- **Bambu P1 printers** could show as idle while printing, because they report only what changed.
+- **Vibration analyzer:** the graph left out most resonance peaks; the table was right.
+- **Air quality hub in a container** never published to MQTT.
 - **Commands that need `sudo` ask for it themselves:** type `pc dashboard install-service --apply` and `pc` asks for the password. The guides used to say `sudo pc …`, which fails with "command not found" on Debian and Raspberry Pi OS, because `sudo` does not look in your home folder. This covers the dashboard service, remote access, USB radio sharing and the USB hub rules.
 - **`pc usb-hub isolate --remove` is permanent:** the saved rules and their startup service stayed behind, so the rules came back after a reboot or when a phone was plugged in. Run it once more to clean up an earlier removal. It now also says so when something could not be removed.
 - **Automatic updates of phones work again:** an update may contain 512 files, and the app catalog alone had outgrown that, so every update failed. Phones do not need the catalog, so it is left out. `pc sync` was not affected.
