@@ -284,11 +284,22 @@ def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     )
 
 
-def is_webhook_target_unsafe(url: str) -> bool:
+def is_webhook_address_unsafe(ip_raw: str) -> bool:
+    """The same check as `is_webhook_target_unsafe` for one address a lookup returned."""
+    if "%" in ip_raw:
+        return True
+    try:
+        return _is_webhook_ip_disallowed(ipaddress.ip_address(ip_raw))
+    except ValueError:
+        return True
+
+
+def is_webhook_target_unsafe(url: str, *, resolve_dns: bool = True) -> bool:
     """Block direct webhook SSRF to non-HTTP(S), link-local/cloud metadata (169.254/16, fe80::/10), 0/8, unspecified, or multicast IPs.
 
     Legitimate local LAN/loopback Home Assistant / Node-RED webhooks (192.168.x.x, 127.0.0.1)
-    and public services (e.g. ntfy.sh) remain allowed.
+    and public services (e.g. ntfy.sh) remain allowed. With `resolve_dns=False` the caller looks the host
+    name up itself and checks every address with `is_webhook_address_unsafe`.
     """
     clean = str(url or "").strip()
     if not clean or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in clean):
@@ -315,22 +326,14 @@ def is_webhook_target_unsafe(url: str) -> bool:
         return _is_webhook_ip_disallowed(lit)
     except ValueError:
         pass
+    if not resolve_dns:
+        return False
     # Best-effort DNS check for hostnames resolving to link-local / cloud metadata / unspecified / multicast
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
         return False
-    for _fam, _st, _pr, _cn, sa in infos:
-        ip_raw = str(sa[0])
-        if "%" in ip_raw:
-            return True
-        try:
-            addr = ipaddress.ip_address(ip_raw)
-        except ValueError:
-            return True
-        if _is_webhook_ip_disallowed(addr):
-            return True
-    return False
+    return any(is_webhook_address_unsafe(str(sa[0])) for _fam, _st, _pr, _cn, sa in infos)
 
 
 def _is_loopback_webhook_addr(a: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

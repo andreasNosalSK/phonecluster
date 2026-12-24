@@ -3184,6 +3184,9 @@ def serve_worker(
     tls_dir: str | Path | None = None,
 ) -> None:
     """Run the worker daemon (pinned TLS when `tls_context` is set; stealth on UDP by default)."""
+    from .log_cap import cap_own_log
+
+    cap_own_log()
     server, guard, stop_event = create_worker_server(
         bind_host, port, state, tls_context=tls_context, tls_dir=tls_dir
     )

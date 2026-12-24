@@ -259,8 +259,13 @@ def _collect_device_interfaces(dev_dir: Path) -> list[dict[str, str]]:
     return ifaces
 
 
-def inspect_sysfs_usb_devices(sys_bus_usb: Path = SYS_BUS_USB_DIR) -> list[dict[str, Any]]:
-    """Inspect attached USB devices from `/sys/bus/usb/devices/` using pure stdlib."""
+def inspect_sysfs_usb_devices(
+    sys_bus_usb: Path = SYS_BUS_USB_DIR, *, only_serial: str | None = None
+) -> list[dict[str, Any]]:
+    """Inspect attached USB devices from `/sys/bus/usb/devices/` using pure stdlib.
+
+    `only_serial` skips every other device after reading its serial number.
+    """
     if not sys_bus_usb.is_dir():
         return []
     devices: list[dict[str, Any]] = []
@@ -272,11 +277,13 @@ def inspect_sysfs_usb_devices(sys_bus_usb: Path = SYS_BUS_USB_DIR) -> list[dict[
     for entry in entries:
         if not _is_usb_device_dir_name(entry.name) or not entry.is_dir():
             continue
+        serial = _read_text(entry / "serial")
+        if only_serial is not None and serial != only_serial:
+            continue
         vid = _read_text(entry / "idVendor").lower()
         pid = _read_text(entry / "idProduct").lower()
         if not vid:
             continue
-        serial = _read_text(entry / "serial")
         speed = _read_text(entry / "speed")
         power_control = _read_text(entry / "power" / "control") or "unknown"
         authorized = _read_text(entry / "authorized")
@@ -330,10 +337,7 @@ def find_usb_device_by_serial(
     clean = str(serial or "").strip()
     if not clean:
         return None
-    for dev in inspect_sysfs_usb_devices(sys_bus_usb=sys_bus_usb):
-        if dev.get("serial") == clean:
-            return dev
-    return None
+    return next(iter(inspect_sysfs_usb_devices(sys_bus_usb=sys_bus_usb, only_serial=clean)), None)
 
 
 def _climb_to_usb_parent(dev_dir: Path) -> Path | None:
@@ -959,10 +963,11 @@ def generate_phone_persist_bundle(
     dual_plane = node.has_dual_plane()
     cluster_cidr = f"{prefix}.0.0/16"
     route_suffix = " metric 200" if dual_plane else ""
-    rp_line = (
-        'sysctl -w net.ipv4.conf.all.rp_filter=2 "net.ipv4.conf.${IFACE}.rp_filter=2" >/dev/null 2>&1 || true'
-        if dual_plane
-        else 'sysctl -w "net.ipv4.conf.${IFACE}.rp_filter=1" >/dev/null 2>&1 || true'
+    # The kernel's file is read first: this runs every 5 seconds, and starting `sysctl` each time costs battery.
+    rp_line = "\n  ".join(
+        f'V=""; read -r V 2>/dev/null < "/proc/sys/net/ipv4/conf/{name}/rp_filter" || true\n'
+        f'  [ "$V" = {val} ] || sysctl -w "net.ipv4.conf.{name}.rp_filter={val}" >/dev/null 2>&1 || true'
+        for name, val in ([("all", 2), ("${IFACE}", 2)] if dual_plane else [("${IFACE}", 1)])
     )
 
     reconciler_script = f"""#!/bin/sh
@@ -986,12 +991,15 @@ find_iface() {{
 
 apply_once() {{
   IFACE="$(find_iface)" || return 0
-  if ! ip -4 -o addr show dev "${{IFACE}}" 2>/dev/null | grep -Fq "${{PHONE_IP}}/30"; then
-    command -v nmcli >/dev/null 2>&1 && nmcli dev set "${{IFACE}}" managed no >/dev/null 2>&1 || true
-    ip addr flush dev "${{IFACE}}" 2>/dev/null || true
-    ip addr add "${{PHONE_IP}}/30" dev "${{IFACE}}" 2>/dev/null || true
-    ip link set "${{IFACE}}" up 2>/dev/null || true
-  fi
+  case "$(ip -4 -o addr show dev "${{IFACE}}" 2>/dev/null)" in
+    *"${{PHONE_IP}}/30"*) ;;
+    *)
+      command -v nmcli >/dev/null 2>&1 && nmcli dev set "${{IFACE}}" managed no >/dev/null 2>&1 || true
+      ip addr flush dev "${{IFACE}}" 2>/dev/null || true
+      ip addr add "${{PHONE_IP}}/30" dev "${{IFACE}}" 2>/dev/null || true
+      ip link set "${{IFACE}}" up 2>/dev/null || true
+      ;;
+  esac
   {rp_line}
   ip route replace "${{CLUSTER_CIDR}}" via "${{HOST_IP}}" dev "${{IFACE}}"{route_suffix} 2>/dev/null || true
 }}

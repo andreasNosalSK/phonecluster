@@ -414,13 +414,17 @@ CLUSTER_CIDR='${CLUSTER_CIDR}'
 apply_once() {
   for c in rndis0 usb0 ncm0; do
     if [ -d \"/sys/class/net/\${c}\" ]; then
-      if ! ip -4 -o addr show dev \"\${c}\" 2>/dev/null | grep -Fq \"\${PHONE_IP}/30\"; then
-        command -v nmcli >/dev/null 2>&1 && nmcli dev set \"\${c}\" managed no >/dev/null 2>&1 || true
-        ip addr flush dev \"\${c}\" 2>/dev/null || true
-        ip addr add \"\${PHONE_IP}/30\" dev \"\${c}\" 2>/dev/null || true
-        ip link set \"\${c}\" up 2>/dev/null || true
-      fi
-      sysctl -w \"net.ipv4.conf.\${c}.rp_filter=${RP_VAL}\" >/dev/null 2>&1 || true
+      case \"\$(ip -4 -o addr show dev \"\${c}\" 2>/dev/null)\" in
+        *\"\${PHONE_IP}/30\"*) ;;
+        *)
+          command -v nmcli >/dev/null 2>&1 && nmcli dev set \"\${c}\" managed no >/dev/null 2>&1 || true
+          ip addr flush dev \"\${c}\" 2>/dev/null || true
+          ip addr add \"\${PHONE_IP}/30\" dev \"\${c}\" 2>/dev/null || true
+          ip link set \"\${c}\" up 2>/dev/null || true
+          ;;
+      esac
+      V=''; read -r V 2>/dev/null < \"/proc/sys/net/ipv4/conf/\${c}/rp_filter\" || true
+      [ \"\$V\" = '${RP_VAL}' ] || sysctl -w \"net.ipv4.conf.\${c}.rp_filter=${RP_VAL}\" >/dev/null 2>&1 || true
 ${STRIP_USB_DEFAULT}
       ip route replace \"\${CLUSTER_CIDR}\" via \"\${HOST_IP}\" dev \"\${c}\" src \"\${PHONE_IP}\"${ROUTE_METRIC} 2>/dev/null || true
       if [ -d /data/adb ] || [ -x /system/bin/svc ]; then
