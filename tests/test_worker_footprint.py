@@ -115,5 +115,19 @@ class WorkerServerTests(unittest.TestCase):
         worker._return_big_blocks.cache_clear()
 
 
+
+class MasterServerTests(unittest.TestCase):
+    def test_the_master_opens_its_ports_without_a_name_lookup(self):
+        from phonecluster.dashboard import DashboardHTTPServer
+        from phonecluster.pairing import NoLookupHTTPServer, StandalonePairingServer
+
+        self.assertTrue(issubclass(DashboardHTTPServer, NoLookupHTTPServer))
+        for name in ("getfqdn", "gethostbyaddr"):
+            with mock.patch.object(socket, name, side_effect=AssertionError("DNS lookup")):
+                server = StandalonePairingServer(("0.0.0.0", 0), mock.Mock())
+                self.addCleanup(server.server_close)
+                self.assertGreater(server.server_port, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

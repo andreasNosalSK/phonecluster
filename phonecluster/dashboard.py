@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -86,7 +86,7 @@ from .gateway import GATEWAY_PRESETS, GatewayManager, _rndis_master_host_for_nod
 from .ingress import IngressManager
 from .master import JobSpec, MasterController, NodeSnapshot
 from .netguard import apply_security_profile, audit_cluster_network, infer_lan_subnet
-from .pairing import PairingManager
+from .pairing import NoLookupHTTPServer, PairingManager
 from .routing import resolve_node_tier_and_pool
 from .stack_sync import apply_cluster_stack, export_cluster_stack, plan_cluster_stack
 from .usb_hardening import (
@@ -13336,7 +13336,7 @@ class _SampledFleet:
         return getattr(self._server.controller, name)
 
 
-class DashboardHTTPServer(ThreadingHTTPServer):
+class DashboardHTTPServer(NoLookupHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 

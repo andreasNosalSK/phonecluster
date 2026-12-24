@@ -31,6 +31,7 @@ import re
 import secrets
 import selectors
 import socket
+import socketserver
 import stat
 import threading
 import time
@@ -1012,7 +1013,19 @@ class PairingManager:
 # Standalone Temporary Pairing Server (`pc pair` in terminal)
 # ---------------------------------------------------------------------------
 
-class StandalonePairingServer(ThreadingHTTPServer):
+class NoLookupHTTPServer(ThreadingHTTPServer):
+    """HTTPServer without the DNS lookup of this computer's own name when it opens its port.
+
+    Nothing uses that name. After a power cut the router is often still starting, and the lookup would
+    hold up the whole program until it times out.
+    """
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
+
+
+class StandalonePairingServer(NoLookupHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
