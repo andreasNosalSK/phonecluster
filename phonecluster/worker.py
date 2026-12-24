@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import functools
 import hmac
 import http.client
 import ipaddress
@@ -2412,6 +2413,17 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
             self._release_ip_slot(ip_key)
 
 
+@functools.lru_cache(maxsize=None)
+def _return_big_blocks() -> None:
+    """Make glibc hand blocks of 1 MiB and more back at once; it may keep tens of MiB after a backup otherwise."""
+    try:
+        import ctypes  # only here: a worker that never moves a backup does not need it
+
+        ctypes.CDLL(None).mallopt(-3, 1024 * 1024)  # M_MMAP_THRESHOLD
+    except (ImportError, OSError, AttributeError, TypeError):
+        pass  # other allocators do this by themselves
+
+
 class WorkerRequestHandler(BaseHTTPRequestHandler):
     """HTTP JSON API for PhoneCluster workers."""
 
@@ -2749,6 +2761,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         is_large_transfer = path in {"/update/apply", "/backup/receive", "/backup/restore",
                                      "/backup/restore-app", "/backup/restore-app-new"}
+        if is_large_transfer or path.startswith("/backup/"):
+            _return_big_blocks()
         ok, raw_body = self._authenticate(
             "POST",
             path,
@@ -2759,6 +2773,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if not ok:
             return
         payload = self._parse_json_body(raw_body)
+        del raw_body  # up to 24 MiB, and a restore needs that memory itself
         if payload is None:
             return
         if path == "/exec":
@@ -3022,10 +3037,11 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         elif path == "/backup/restore":
             try:
                 restore_app_data = bool(payload.get("restore_app_data", True))
-                arc_b64 = payload.get("archive_b64")
+                arc_b64 = payload.pop("archive_b64", None)
                 arc_path_str = str(payload.get("archive_path") or "").strip()
                 if isinstance(arc_b64, str) and arc_b64:
-                    raw = base64.b64decode(arc_b64.encode("ascii"), validate=True)
+                    raw = base64.b64decode(arc_b64, validate=True)
+                    arc_b64 = None
                     if len(raw) > MAX_REMOTE_ARCHIVE_BYTES:
                         raise ValueError("Restore archive exceeds maximum transfer size")
                     with tempfile.TemporaryDirectory(prefix="pc-wrest-") as td:
@@ -3069,7 +3085,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             # the app is deployed here. Never touches services.json or other apps' data.
             try:
                 app = validate_app_name(str(payload.get("app") or ""))
-                raw = base64.b64decode(str(payload.get("archive_b64") or "").encode("ascii"), validate=True)
+                raw = base64.b64decode(str(payload.pop("archive_b64", None) or ""), validate=True)
                 if not raw or len(raw) > MAX_REMOTE_ARCHIVE_BYTES:
                     raise ValueError("Restore archive is empty or exceeds the maximum transfer size")
                 want_sha = str(payload.get("archive_sha256") or "").strip().lower()
