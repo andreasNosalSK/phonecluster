@@ -86,6 +86,7 @@ STREAM_CHUNK_BYTES = 64 * 1024
 DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
 DEFAULT_UPSTREAM_TIMEOUT_SEC = 10.0
 DEFAULT_IDLE_TIMEOUT_SEC = 60.0
+DEFAULT_KEEP_ALIVE_SEC = 10.0  # an open connection waits this long for the browser's next request
 DEFAULT_MAX_CONNECTIONS = 128
 
 _OPENSSL_TIMEOUT_SEC = 120.0
@@ -876,8 +877,10 @@ class _BufferedSocketReader:
             sent_total += len(chunk)
 
 
-def _read_http_head(sock: socket.socket, *, max_bytes: int = MAX_HTTP_HEADER_BYTES) -> tuple[bytes, bytes]:
-    buf = bytearray()
+def _read_http_head(
+    sock: socket.socket, *, max_bytes: int = MAX_HTTP_HEADER_BYTES, initial: bytes = b""
+) -> tuple[bytes, bytes]:
+    buf = bytearray(initial)
     while True:
         idx = buf.find(b"\r\n\r\n")
         if idx != -1:
@@ -1067,18 +1070,19 @@ def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket 
         total += 2
 
 
+def _connection_tokens(headers: list[tuple[str, str]]) -> set[str]:
+    return {
+        tok.strip().lower()
+        for k, v in headers
+        if k.lower() == "connection"
+        for tok in v.split(",")
+        if tok.strip()
+    }
+
+
 def _is_websocket_upgrade_request(headers: list[tuple[str, str]]) -> bool:
     has_ws = any(v.strip().lower() == "websocket" for k, v in headers if k.lower() == "upgrade")
-    if not has_ws:
-        return False
-    conn_tokens: set[str] = set()
-    for k, v in headers:
-        if k.lower() == "connection":
-            for tok in v.split(","):
-                t = tok.strip().lower()
-                if t:
-                    conn_tokens.add(t)
-    return "upgrade" in conn_tokens
+    return has_ws and "upgrade" in _connection_tokens(headers)
 
 
 def _build_forwarded_request_head(
@@ -1092,13 +1096,7 @@ def _build_forwarded_request_head(
     strip_auth_cookie: bool,
 ) -> bytes:
     """Strip client-spoofed proxy headers and emit authoritative forwarding headers."""
-    conn_extra_strip: set[str] = set()
-    for k, v in headers:
-        if k.lower() == "connection":
-            for tok in v.split(","):
-                t = tok.strip().lower()
-                if t and not (is_websocket and t == "upgrade"):
-                    conn_extra_strip.add(t)
+    conn_extra_strip = _connection_tokens(headers)
 
     lines = [f"{method} {target} HTTP/1.1"]
     for name, val in headers:
@@ -1134,14 +1132,12 @@ def _build_forwarded_response_head(
     status_code: int,
     reason: str,
     headers: list[tuple[str, str]],
+    *,
+    keep_alive_sec: float = 0.0,
 ) -> bytes:
-    conn_extra_strip: set[str] = set()
-    for k, v in headers:
-        if k.lower() == "connection":
-            for tok in v.split(","):
-                t = tok.strip().lower()
-                if t:
-                    conn_extra_strip.add(t)
+    conn_extra_strip = _connection_tokens(headers)
+    if keep_alive_sec:
+        version = "HTTP/1.1"  # an app that answers in HTTP/1.0 does not decide about the browser's connection
     status_line = f"{version} {status_code}" + (f" {reason}" if reason else "")
     lines = [status_line]
     for name, val in headers:
@@ -1149,7 +1145,11 @@ def _build_forwarded_response_head(
         if low in _HOP_BY_HOP_HEADERS or low in conn_extra_strip:
             continue
         lines.append(f"{name}: {val}")
-    lines.append("Connection: close")
+    if keep_alive_sec:
+        lines.append("Connection: keep-alive")
+        lines.append(f"Keep-Alive: timeout={int(keep_alive_sec)}")
+    else:
+        lines.append("Connection: close")
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
@@ -1428,6 +1428,7 @@ class HostnameHTTPSServer:
         tls_handshake_timeout: float = DEFAULT_TLS_HANDSHAKE_TIMEOUT_SEC,
         upstream_timeout_sec: float = DEFAULT_UPSTREAM_TIMEOUT_SEC,
         idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
+        keep_alive_sec: float = DEFAULT_KEEP_ALIVE_SEC,
     ) -> None:
         if isinstance(listen_port, bool) or not isinstance(listen_port, int) or not (0 <= listen_port <= 65535):
             raise ValueError(f"listen_port must be 0..65535 (got {listen_port!r})")
@@ -1440,6 +1441,7 @@ class HostnameHTTPSServer:
         self._tls_handshake_timeout = max(0.5, float(tls_handshake_timeout))
         self._upstream_timeout = max(0.5, float(upstream_timeout_sec))
         self._idle_timeout = max(2.0, float(idle_timeout_sec))
+        self._keep_alive = max(0.0, float(keep_alive_sec))  # 0: one request per connection
 
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -1447,7 +1449,8 @@ class HostnameHTTPSServer:
         self._sock: socket.socket | None = None
         self._ssl_ctx: Any = None
         self._accept_thread: threading.Thread | None = None
-        self._tunnels: set[socket.socket] = set()  # sockets of open websocket relays
+        # Sockets of open websocket relays and of browsers between two requests: stop() wakes them.
+        self._waiting: set[socket.socket] = set()
 
         self.bound_port = self.listen_port
         self.active_connections = 0
@@ -1497,8 +1500,8 @@ class HostnameHTTPSServer:
         if sock is not None:
             _shutdown(sock, socket.SHUT_RDWR)  # wakes accept()
         with self._lock:
-            tunnels = list(self._tunnels)
-        for s in tunnels:
+            waiting = list(self._waiting)
+        for s in waiting:
             _shutdown(s, socket.SHUT_RDWR)
         t = self._accept_thread
         if t is not None and t.is_alive():
@@ -1562,10 +1565,7 @@ class HostnameHTTPSServer:
 
     def _handle_conn(self, client: socket.socket, addr: Any) -> None:
         tls_sock: socket.socket | None = None
-        upstream: socket.socket | None = None
         negotiated_sni = ""
-        resp_out: CoalescingWriter | None = None
-        response_started = False
         try:
             client.settimeout(self._tls_handshake_timeout)
             with contextlib.suppress(OSError):
@@ -1582,9 +1582,56 @@ class HostnameHTTPSServer:
             finally:
                 negotiated_sni = self.router.pop_negotiated_sni(tls_sock)
 
+            received = b""
+            while self._serve_request(tls_sock, addr, negotiated_sni, received):
+                received = self._wait_for_next_request(tls_sock)
+                if not received:
+                    return
+        except OSError as exc:
+            with self._lock:
+                self.last_error = str(exc)[:180]
+        finally:
+            with contextlib.suppress(OSError):
+                (tls_sock if tls_sock is not None else client).close()
+            with self._lock:
+                self.active_connections = max(0, self.active_connections - 1)
+            self._sem.release()
+
+    def _wait_for_next_request(self, tls_sock: socket.socket) -> bytes:
+        """The first bytes of the browser's next request, or nothing when the connection should close."""
+        with self._lock:
+            if self._stop.is_set():
+                return b""
+            self._waiting.add(tls_sock)
+        try:
+            tls_sock.settimeout(self._keep_alive)
+            return tls_sock.recv(STREAM_CHUNK_BYTES)
+        except OSError:  # silent for too long, or gone
+            return b""
+        finally:
+            with self._lock:
+                self._waiting.discard(tls_sock)
+
+    def _may_stay_open(self, version: str, headers: list[tuple[str, str]]) -> bool:
+        """Whether the browser may send another request on this connection after the current one."""
+        if not self._keep_alive or version != "HTTP/1.1" or "close" in _connection_tokens(headers):
+            return False
+        # Waiting browsers must never use up the connections: past half of them, each request closes.
+        return not self._stop.is_set() and self.active_connections * 2 <= self._max_connections
+
+    def _serve_request(self, tls_sock: socket.socket, addr: Any, negotiated_sni: str, received: bytes) -> bool:
+        """Check and forward one request, starting with the bytes `received`.
+
+        Returns True when the browser may send another one. That one passes every check here again: route,
+        `allow_from`, Host header and login. Each request gets its own connection to the app.
+        """
+        upstream: socket.socket | None = None
+        resp_out: CoalescingWriter | None = None
+        response_started = False
+        try:
             entry = self.router.lookup_entry(negotiated_sni)
             if entry is None:
-                return
+                return False
 
             # Enforce PR #2 `allow_from` IP allowlist BEFORE reading request bodies or touching upstream.
             if entry.allowlist is not None and not entry.allowlist.allows(addr):
@@ -1592,14 +1639,15 @@ class HostnameHTTPSServer:
                     self.denied_connections += 1
                 _send_simple_response(tls_sock, 403, "Forbidden", b"Forbidden\n")
                 _graceful_close(tls_sock)
-                tls_sock = None
-                return
+                return False
 
             tls_sock.settimeout(self._idle_timeout)
-            head_bytes, req_leftover = _read_http_head(tls_sock, max_bytes=MAX_HTTP_HEADER_BYTES)
+            head_bytes, req_leftover = _read_http_head(
+                tls_sock, max_bytes=MAX_HTTP_HEADER_BYTES, initial=received
+            )
             if not head_bytes:
-                return
-            method, target, _version, headers = _parse_request_head(head_bytes)
+                return False
+            method, target, version, headers = _parse_request_head(head_bytes)
 
             host_vals = [v for k, v in headers if k.lower() == "host"]
             if len(host_vals) != 1:
@@ -1615,13 +1663,13 @@ class HostnameHTTPSServer:
                     "Misdirected Request",
                     b"Host header does not match TLS SNI hostname\n",
                 )
-                return
+                return False
 
             # Re-verify route is still registered and enabled
             entry = self.router.lookup_entry(parsed_host)
             if entry is None:
                 _send_simple_response(tls_sock, 404, "Not Found", b"Unknown route\n")
-                return
+                return False
             route = entry.route
             client_ip = self._canonical_client_ip(addr)
             is_ws = _is_websocket_upgrade_request(headers)
@@ -1636,7 +1684,7 @@ class HostnameHTTPSServer:
                         "Service Unavailable",
                         b"Forward-auth manager is not configured\n",
                     )
-                    return
+                    return False
                 path_only = target.split("?", 1)[0]
                 if path_only == AUTH_PATH_PREFIX or path_only.startswith(AUTH_PATH_PREFIX + "/"):
                     auth_body = b""
@@ -1662,7 +1710,7 @@ class HostnameHTTPSServer:
                         auth_resp.body,
                         headers=auth_resp.headers,
                     )
-                    return
+                    return False
 
                 denied_resp = self._forward_auth.check_request(
                     hostname=route.hostname,
@@ -1679,7 +1727,7 @@ class HostnameHTTPSServer:
                         denied_resp.body,
                         headers=denied_resp.headers,
                     )
-                    return
+                    return False
 
             # Open upstream socket and forward rewritten headers
             try:
@@ -1689,7 +1737,15 @@ class HostnameHTTPSServer:
                 with self._lock:
                     self.last_error = f"Upstream connect failed ({route.hostname}): {exc}"[:180]
                 _send_simple_response(tls_sock, 502, "Bad Gateway", b"Bad Gateway\n")
-                return
+                return False
+
+            if version == "HTTP/1.1" and (req_chunked or req_cl) and any(
+                k.lower() == "expect" and v.lower() == "100-continue" for k, v in headers
+            ):
+                # The body is read here before the app answers, so ask for it now: curl and other
+                # upload tools wait a second for this.
+                headers = [(k, v) for k, v in headers if k.lower() != "expect"]
+                tls_sock.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
 
             fwd_req_head = _build_forwarded_request_head(
                 method,
@@ -1742,7 +1798,7 @@ class HostnameHTTPSServer:
                 with self._lock:
                     self.websocket_upgrades += 1
                     self.bytes_in += len(resp_head_bytes)
-                    self._tunnels.update((tls_sock, upstream))
+                    self._waiting.update((tls_sock, upstream))
                 try:
                     b_in, b_out = _relay_bidirectional(
                         tls_sock,
@@ -1754,22 +1810,32 @@ class HostnameHTTPSServer:
                     )
                 finally:
                     with self._lock:
-                        self._tunnels.difference_update((tls_sock, upstream))
+                        self._waiting.difference_update((tls_sock, upstream))
                 with self._lock:
                     self.bytes_in += b_in
                     self.bytes_out += b_out
-                return
+                return False
 
             # Standard HTTP response streaming (64 KiB chunks, zero full-body RAM buffering)
-            fwd_resp_head = _build_forwarded_response_head(resp_ver, resp_status, resp_reason, resp_headers)
+            has_body = method.upper() != "HEAD" and not (100 <= resp_status < 200 or resp_status in {204, 304})
+            resp_cl, resp_chunked = _parse_body_framing(resp_headers, is_request=False) if has_body else (0, False)
+            # The browser must know where this answer ends, and must not have sent anything we did not read.
+            stay_open = (
+                resp_status >= 200
+                and (resp_cl is not None or (resp_chunked and resp_ver == "HTTP/1.1"))
+                and not is_ws
+                and not req_reader.remaining_buffered()
+                and self._may_stay_open(version, headers)
+            )
+            fwd_resp_head = _build_forwarded_response_head(
+                resp_ver, resp_status, resp_reason, resp_headers, keep_alive_sec=self._keep_alive if stay_open else 0.0
+            )
             response_started = True
             resp_out = CoalescingWriter(tls_sock)
             resp_out.sendall(fwd_resp_head)
             resp_bytes_sent = len(fwd_resp_head)
 
-            has_body = method.upper() != "HEAD" and not (100 <= resp_status < 200 or resp_status in {204, 304})
             if has_body:
-                resp_cl, resp_chunked = _parse_body_framing(resp_headers, is_request=False)
                 resp_reader = _BufferedSocketReader(upstream, resp_leftover, writer=resp_out)
                 if resp_chunked:
                     resp_bytes_sent += _stream_chunked_body(resp_reader, resp_out)
@@ -1782,9 +1848,10 @@ class HostnameHTTPSServer:
 
             with self._lock:
                 self.bytes_in += resp_bytes_sent
+            return stay_open
 
         except _HttpProtocolError as exc:
-            if tls_sock is not None and not response_started:
+            if not response_started:
                 _send_simple_response(
                     tls_sock,
                     exc.status,
@@ -1809,22 +1876,11 @@ class HostnameHTTPSServer:
                         resp_out.flush()
                 with self._lock:
                     self.last_error = str(exc)[:180]
-        except OSError as exc:
-            with self._lock:
-                self.last_error = str(exc)[:180]
+            return False
         finally:
             if upstream is not None:
                 with contextlib.suppress(OSError):
                     upstream.close()
-            if tls_sock is not None:
-                with contextlib.suppress(OSError):
-                    tls_sock.close()
-            else:
-                with contextlib.suppress(OSError):
-                    client.close()
-            with self._lock:
-                self.active_connections = max(0, self.active_connections - 1)
-            self._sem.release()
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
