@@ -621,6 +621,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   .adv-label { color: var(--muted); font-size: 0.82rem; margin-right: 4px; }
   .panel { display: none; }
   .panel.active { display: block; animation: panel-in .2s var(--ease); }
+  /* A tab you have just left keeps its finished layout, so coming back to it (769 app cards, say) is quick. Its content
+     is as absent as with display: none: no space, no focus, no find-in-page, no painting. */
+  @supports (content-visibility: hidden) {
+    .panel.kept:not(.active) { display: block; content-visibility: hidden; }
+  }
   @keyframes panel-in { from { opacity: 0; transform: translateY(6px); } }
 
   /* ---- Banners and toast ---- */
@@ -4033,6 +4038,7 @@ function appRequestGuard(allowAnonymous = false) {
 
 function scrubSensitiveDom(scrubFleet) {
   appSession++;
+  liveTag = '';
   clearTimeout(toastTimer);
   hideToast();
   const toastMsg = document.getElementById('toast-msg');
@@ -4047,6 +4053,7 @@ function scrubSensitiveDom(scrubFleet) {
   _clusterLogEntries = [];
   _clusterLogPaused = false;
   _clusterLogQueue = [];
+  _clusterLogBehind = false;
   const logBtn = document.getElementById('btn-logs-stream');
   if (logBtn) logBtn.textContent = 'Start Live Stream';
   const logPauseBtn = document.getElementById('btn-ops-log-pause');
@@ -4773,6 +4780,21 @@ window.addEventListener('scroll', () => {
 }, { passive: true });
 
 const _tabScroll = {};
+const TAB_KEPT_MS = 60000;
+const _tabKeptTimers = {};
+
+// People flip between tabs, so the layout of one you left stays for a minute. Not longer: it takes memory, and the
+// browser looks at every card on it whenever the page scrolls.
+function _keepPanel(panel, name) {
+  panel.classList.add('kept');
+  clearTimeout(_tabKeptTimers[name]);
+  _tabKeptTimers[name] = setTimeout(() => {
+    if (panel.classList.contains('active')) return;
+    panel.classList.remove('kept');
+    if (name === 'deploy') trimAppCatalog();
+  }, TAB_KEPT_MS);
+}
+
 function selectTab(name, opts) {
   const tabs = MAIN_TABS.concat(ADVANCED_TABS);
   if (!tabs.includes(name)) name = 'overview';
@@ -4786,7 +4808,11 @@ function selectTab(name, opts) {
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
       btn.tabIndex = active ? 0 : -1;
     }
-    if (panel) panel.classList.toggle('active', active);
+    if (panel) {
+      panel.classList.toggle('active', active);
+      if (active) panel.removeAttribute('aria-hidden'); else panel.setAttribute('aria-hidden', 'true');
+      if (t === from && !active) _keepPanel(panel, t);
+    }
   }
   // Keep both primary and advanced tablists keyboard-reachable even when the active tab lives in the other group.
   if (ADVANCED_TABS.includes(name)) {
@@ -4813,8 +4839,11 @@ function selectTab(name, opts) {
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
   if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); loadRadiosPanel(); }
-  if (name === 'deploy') loadAppCatalog();
-  if (name === 'logs') loadLogsTab();
+  if (name === 'deploy') {
+    if (appCatalogCache.length && !_catalogLast) renderAppCatalog();  // the cards trimAppCatalog() took off
+    loadAppCatalog();
+  }
+  if (name === 'logs') { drawNewClusterLogs(); loadLogsTab(); }
   if (name === 'ingress') loadIngressRoutes();
   if (name === 'settings') {
     loadLoginStatus();
@@ -5064,6 +5093,8 @@ function renderOverview(live) {
 let liveInFlight = false;
 let liveFreshQueued = false;
 let liveText = '';  // the last answer: the phones are sampled less often than the page asks
+let liveTag = '';  // the Master's name for that answer; sent along, so that it need not send the same one again
+let liveTagToken = '';  // the login it was given to
 
 async function refreshLive(opts) {
   const wantFresh = !(opts && opts.fresh === false);
@@ -5079,8 +5110,13 @@ async function refreshLive(opts) {
   }
   liveInFlight = true;
   const current = appRequestGuard(true);  // live telemetry also supports read-only sessions
+  const token = getToken();
+  const tag = !wantFresh && lastLive && liveTagToken === token ? liveTag : '';
+  let r;
+  const keepTag = () => { liveTag = r.headers.get('ETag') || ''; liveTagToken = token; };  // once its sample is shown
   try {
-    const r = await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live', { timeoutMs: 15000 });
+    r = await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live',
+      { timeoutMs: 15000, headers: tag ? { 'If-None-Match': tag } : {} });
     if (!current()) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
@@ -5099,21 +5135,22 @@ async function refreshLive(opts) {
       if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
       document.body.classList.add('locked');
       overviewStale = false;  // keep the message until new data arrives
-      liveText = '';
+      liveText = liveTag = '';
       return;
     }
     if (r.status === 503 && !lastLive) {
       document.getElementById('last-updated').textContent = 'Connecting to cluster (waiting for first health sample)...';
       return;
     }
-    if (!r.ok) {
+    const unchanged = r.status === 304 && Boolean(tag) && Boolean(lastLive);
+    if (!r.ok && !unchanged) {
       document.getElementById('last-updated').textContent = 'Dashboard error (HTTP ' + r.status + ')';
       if (r.status >= 500) noteLiveResult(false, 'Telemetry unavailable (HTTP ' + r.status + ')');
       return;
     }
-    const text = await r.text().catch(() => '');
+    const text = unchanged ? liveText : await r.text().catch(() => '');
     if (!current()) return;
-    const sameSample = !wantFresh && Boolean(lastLive) && text === liveText;
+    const sameSample = unchanged || (!wantFresh && Boolean(lastLive) && text === liveText);
     const live = sameSample ? lastLive : parseJsonSafe(text);
     if (!live || typeof live !== 'object' || !live.summary) {
       document.getElementById('last-updated').textContent = 'Invalid telemetry payload from Master.';
@@ -5153,7 +5190,7 @@ async function refreshLive(opts) {
       luEl.title = Number.isFinite(sampledAt) && sampledAt > 0 ? 'Sampled ' + new Date(sampledAt * 1000).toLocaleString() : '';
       document.getElementById('lcd-clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     });
-    if (sameSample) return;
+    if (sameSample) { keepTag(); return; }
 
     if (document.getElementById('panel-overview').classList.contains('active')) renderOverview(live);
     else overviewStale = true;
@@ -5268,6 +5305,7 @@ async function refreshLive(opts) {
       if (Array.from(ingNodeSel.options).some(o => o.value === prevI)) ingNodeSel.value = prevI;
     }
     liveText = text;
+    keepTag();
   } catch (e) {
     if (!current()) return;
     const isAbort = e && e.name === 'AbortError';
@@ -8735,11 +8773,19 @@ function _catalogNodes(items) {
 function _addCatalogRest(grid, items, from) {
   if (from >= items.length) return;
   afterPaint(() => {
-    if (items !== _catalogItems || _catalogLast.parentNode !== grid) return;  // another list or a message took its place
+    if (items !== _catalogItems || _catalogLast?.parentNode !== grid) return;  // another list or a message took its place
     grid.append(..._catalogNodes(items.slice(from, from + CATALOG_CHUNK)));
     _catalogLast = grid.lastChild;
     _addCatalogRest(grid, items, from + CATALOG_CHUNK);
   });
+}
+
+// The catalog tab was left a while ago: reopening it starts with the first cards again, not with all of them at once.
+function trimAppCatalog() {
+  const grid = document.getElementById('apps-catalog-grid');
+  if (!_catalogLast || _catalogLast.parentNode !== grid || (_tabScroll.deploy || 0) > window.innerHeight) return;
+  while (grid.children.length > CATALOG_FIRST) grid.lastChild.remove();
+  _catalogLast = null;
 }
 
 let activeAppDetail = '';
@@ -11735,17 +11781,32 @@ async function loadWave1OpsSection() {
 let _clusterLogEntries = [];
 let _clusterLogPaused = false;
 let _clusterLogQueue = [];
+let _clusterLogFrame = 0;  // set while a drawing of new lines is due
+let _clusterLogBehind = false;  // lines came in that the page does not show yet
+
+// One formatter for all lines: making a new one takes longer than drawing the line. It is tied to a time zone.
+let _logClock = null;
+let _logClockZone = null;
+function _logTimeOfDay(date) {
+  if (Number.isNaN(date.getTime())) return String(date);
+  const zone = new Date().getTimezoneOffset();
+  if (!_logClock || _logClockZone !== zone) {
+    _logClock = new Intl.DateTimeFormat([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    _logClockZone = zone;
+  }
+  return _logClock.format(date);
+}
 
 function _fmtLogTime(e) {
   const rawTs = e && (e.timestamp || e.ts);
   if (!rawTs) return '';
   if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
     const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
-    return new Date(ms).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return _logTimeOfDay(new Date(ms));
   }
   const parsed = Date.parse(String(rawTs));
   if (Number.isFinite(parsed)) {
-    return new Date(parsed).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return _logTimeOfDay(new Date(parsed));
   }
   return String(rawTs).slice(11, 19) || String(rawTs);
 }
@@ -11774,30 +11835,52 @@ function _filteredClusterLogs() {
   return _clusterLogEntries.filter(it => it.plain.toLowerCase().includes(q));
 }
 
+// The line on the page for one log entry. It is made once and stays with its entry.
+function _clusterLogLine(it) {
+  if (it.el) return it.el;
+  const cls = it.lvl === 'error' || it.lvl === 'critical' ? 'error' : (it.lvl === 'warn' || it.lvl === 'warning' ? 'warn' : (it.lvl === 'debug' ? 'debug' : ''));
+  const lineEl = _usbhEl('span', 'log-line' + (cls ? (' ' + cls) : ''));
+  if (it.time) lineEl.appendChild(_usbhEl('span', 'log-ts', '[' + it.time + '] '));
+  lineEl.appendChild(_usbhEl('span', '', '[' + it.lvl.toUpperCase() + '] '));
+  lineEl.appendChild(_usbhEl('span', 'log-src', '[' + it.node + '/' + it.app + '] '));
+  lineEl.appendChild(document.createTextNode(it.msg + '\n'));
+  it.el = lineEl;
+  return lineEl;
+}
+
 function renderClusterLogLines(forceScroll) {
   const box = document.getElementById('ops-live-logs-box');
   if (!box) return;
+  _clusterLogBehind = false;
   const nearBottom = forceScroll || (box.scrollHeight - box.scrollTop - box.clientHeight < 48);
   const shown = _filteredClusterLogs();
-  box.replaceChildren();
   if (!shown.length) {
     box.textContent = _clusterLogEntries.length
       ? 'No log lines match your search filter.'
       : (_wave1LogAbort ? 'Connected — waiting for new cluster log events…' : 'No matching log entries found.');
     return;
   }
-  const frag = document.createDocumentFragment();
-  for (const it of shown) {
-    const cls = it.lvl === 'error' || it.lvl === 'critical' ? 'error' : (it.lvl === 'warn' || it.lvl === 'warning' ? 'warn' : (it.lvl === 'debug' ? 'debug' : ''));
-    const lineEl = _usbhEl('span', 'log-line' + (cls ? (' ' + cls) : ''));
-    if (it.time) lineEl.appendChild(_usbhEl('span', 'log-ts', '[' + it.time + '] '));
-    lineEl.appendChild(_usbhEl('span', '', '[' + it.lvl.toUpperCase() + '] '));
-    lineEl.appendChild(_usbhEl('span', 'log-src', '[' + it.node + '/' + it.app + '] '));
-    lineEl.appendChild(document.createTextNode(it.msg + '\n'));
-    frag.appendChild(lineEl);
-  }
-  box.appendChild(frag);
+  // A stream drops old lines at the top and adds new ones at the bottom: everything between stays as it is.
+  while (box.firstChild && box.firstChild !== shown[0].el) box.firstChild.remove();
+  let same = 0;
+  let cur = box.firstChild;
+  while (cur && same < shown.length && cur === shown[same].el) { cur = cur.nextSibling; same++; }
+  while (cur) { const next = cur.nextSibling; cur.remove(); cur = next; }
+  box.append(...shown.slice(same).map(_clusterLogLine));
   if (nearBottom && !_clusterLogPaused) box.scrollTop = box.scrollHeight;
+}
+
+// A busy cluster sends many lines at once: they are drawn together, and only while someone can see them.
+function clusterLogArrived() {
+  _clusterLogBehind = true;
+  if (!_clusterLogFrame) _clusterLogFrame = requestAnimationFrame(() => { _clusterLogFrame = 0; drawNewClusterLogs(); });
+}
+
+function drawNewClusterLogs() {
+  if (!_clusterLogBehind || !document.getElementById('panel-logs').classList.contains('active')) return;
+  if (_clusterLogPaused) _updateClusterLogStatus('Paused (+' + _clusterLogQueue.length + ' queued)', 'warn');
+  else if (_wave1LogAbort) _updateClusterLogStatus('Streaming · ' + _clusterLogEntries.length + ' lines', 'ok');
+  renderClusterLogLines(false);
 }
 
 function toggleClusterLogPause() {
@@ -11938,7 +12021,7 @@ async function toggleClusterLogStream() {
     let buf = '';
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || ctrl.signal.aborted) break;  // what was on its way when you locked or stopped stays out
       buf += dec.decode(value, { stream: true });
       const parts = buf.split('\n');
       buf = parts.pop() || '';
@@ -11950,13 +12033,11 @@ async function toggleClusterLogStream() {
           if (_clusterLogPaused) {
             _clusterLogQueue.push(norm);
             while (_clusterLogQueue.length > 500) _clusterLogQueue.shift();
-            _updateClusterLogStatus('Paused (+' + _clusterLogQueue.length + ' queued)', 'warn');
           } else {
             _clusterLogEntries.push(norm);
             while (_clusterLogEntries.length > 500) _clusterLogEntries.shift();
-            _updateClusterLogStatus('Streaming · ' + _clusterLogEntries.length + ' lines', 'ok');
-            renderClusterLogLines(false);
           }
+          clusterLogArrived();
         } catch (_parseErr) { /* ignore keepalive */ }
       }
     }
