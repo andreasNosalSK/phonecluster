@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import gzip
+import http.client
 import importlib.util
 import json
 import socket
 import threading
 import time
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -279,6 +282,58 @@ class TestMemory(unittest.TestCase):
         self.assertEqual(set(hub._snapshot_cache), {"b"})
         hub.run_ai_check("a", image_bytes=picture)
         self.assertEqual(len(hub._prev_frames["a"]), hub_mod.FRAME_DIFF_BYTES)
+
+
+class TestWebAnswers(unittest.TestCase):
+    def setUp(self) -> None:
+        self.hub = hub_mod.PrintFarmHub(allow_loopback_urls=True)
+        self._add("a")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), hub_mod.make_handler(self.hub, "test-token"))
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+        thread.start()
+        self.port = server.server_address[1]
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def _add(self, name: str) -> None:
+        self.hub.upsert_printer({"id": name, "driver": "moonraker", "host": "127.0.0.1", "port": 9, "api_key": "very-secret"})
+
+    def _get(self, path: str, **headers: str) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", path, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            answer = conn.getresponse()
+            return answer.status, {k.lower(): v for k, v in answer.getheaders()}, answer.read()
+        finally:
+            conn.close()
+
+    def test_compressed_only_for_those_who_accept_it(self) -> None:
+        for path in ("/", "/api/status", "/api/presets"):
+            with self.subTest(path=path):
+                _, plain_headers, plain = self._get(path)
+                self.assertNotIn("content-encoding", plain_headers)
+                _, refused, body = self._get(path, Accept_Encoding="br, gzip;q=0")
+                self.assertNotIn("content-encoding", refused)
+                self.assertEqual(body, plain)
+                status, headers, packed = self._get(path, Accept_Encoding="gzip, deflate, br")
+                self.assertEqual((status, headers["content-encoding"]), (200, "gzip"))
+                self.assertEqual(gzip.decompress(packed), plain)
+                self.assertLess(len(packed), len(plain))
+                self.assertEqual(headers["x-content-type-options"], "nosniff")
+                self.assertNotIn(b"very-secret", plain)
+
+    def test_nothing_is_sent_again_until_it_changes(self) -> None:
+        _, headers, _ = self._get("/")
+        self.assertIn("default-src 'self'", headers["content-security-policy"])
+        status, headers, body = self._get("/", If_None_Match=headers["etag"])
+        self.assertEqual((status, body), (304, b""))
+        self.assertIn("default-src 'self'", headers["content-security-policy"])
+        _, headers, _ = self._get("/api/status")
+        self.assertEqual(self._get("/api/status", If_None_Match=headers["etag"])[0], 304)
+        self._add("b")
+        status, _, body = self._get("/api/status", If_None_Match=headers["etag"])
+        self.assertEqual((status, [p["id"] for p in json.loads(body)["printers"]]), (200, ["a", "b"]))
 
 
 if __name__ == "__main__":

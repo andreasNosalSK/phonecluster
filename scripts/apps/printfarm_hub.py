@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import collections
 import ftplib
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -5701,6 +5702,7 @@ main{padding:18px 20px;max-width:1440px;margin:0 auto;}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px;}
 .cam-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:14px;}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;}
+.card-info{display:contents;}
 .card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;}
 .card-title{font-weight:700;font-size:15px;}
 .muted{color:var(--muted);font-size:12px;}
@@ -5953,13 +5955,8 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       views[k].classList.toggle("active", views[k].id === "view-" + target);
     }
     if (state.status) {
-      if (target === "fleet") {
-        state.snapTick += 1;
-        renderFleet(state.status);
-      } else if (target === "cameras") {
-        state.snapTick += 1;
-        renderCameras(state.status);
-      }
+      state.snapTick += 1;
+      renderTab(state.status);
     }
   }
   for (var i = 0; i < navBtns.length; i++) {
@@ -6009,7 +6006,57 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
     return "pill";
   }
 
+  // Redrawing everything on each refresh swallowed taps, closed open lists and kept phones busy.
+  var drawn = {};
+  function hasChanged(name, data) {
+    var key = JSON.stringify(data);
+    if (drawn[name] === key) return false;
+    drawn[name] = key;
+    return true;
+  }
+  function withoutTimes(key, val) {
+    return (key === "updated_at" || key === "last_check_ts" || key === "latency_ms") ? undefined : val;
+  }
+  // One card per printer, made once by make(card) and filled again by card.fill(p) when the printer changed.
+  function syncCards(grid, printers, make) {
+    var old = grid._cards || Object.create(null);
+    var cards = Object.create(null);
+    printers.forEach(function(p, i){
+      var card = old[p.id];
+      if (!card) {
+        card = el("div", "card");
+        card.p = p;
+        make(card);
+      }
+      cards[p.id] = card;
+      card.p = p;
+      var key = JSON.stringify(p, withoutTimes);
+      if (card._key !== key) {
+        card._key = key;
+        card.fill(p);
+      }
+      if (grid.children[i] !== card) { grid.insertBefore(card, grid.children[i] || null); }
+      showPicture(card.img, p.id);
+    });
+    while (grid.children.length > printers.length) { grid.removeChild(grid.lastChild); }
+    grid._cards = cards;
+  }
+  function makePicture(cls) {
+    var img = el("img", cls);
+    img.loading = "lazy";
+    img.addEventListener("load", function(){ img._busy = false; img.style.opacity = ""; });
+    img.addEventListener("error", function(){ img._busy = false; img.style.opacity = "0.25"; });
+    return img;
+  }
+  function showPicture(img, pid) {
+    if (img._busy || img._tick === state.snapTick) return;  // the last one is still on its way
+    img._busy = true;
+    img._tick = state.snapTick;
+    img.src = "/api/printers/" + encodeURIComponent(pid) + "/snapshot?t=" + state.snapTick;
+  }
+
   function renderHeader(st) {
+    if (!hasChanged("header", [st.fleet, (st.printers || []).length, (st.ai_workers || []).length, st.auto_pause])) return;
     var box = document.getElementById("header-pills");
     clearNode(box);
     var fl = st.fleet || {};
@@ -6033,9 +6080,10 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
 
   function renderFleet(st) {
     var grid = document.getElementById("fleet-grid");
-    clearNode(grid);
     var printers = st.printers || [];
     if (!printers.length) {
+      clearNode(grid);
+      grid._cards = null;
       var empty = el("div", "card");
       empty.appendChild(el("div", "card-title", "No printers registered yet"));
       empty.appendChild(el("p", "muted", "Open the 'Add Printer (Presets)' tab to add your Snapmaker U1, Prusa CORE One/MK4S, Bambu X1C/P1S/A1/H2D, Elegoo Centauri Carbon, Sovol SV08, Creality K2/K1, Voron, QIDI, FlashForge, or any Klipper/OctoPrint printer."));
@@ -6043,13 +6091,14 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       return;
     }
     var origin = window.location.origin;
-    printers.forEach(function(p){
+    function fill(card, p) {
       var t = p.telemetry || {};
       var ai = p.ai || {};
       var pState = String(t.state || p.state || "offline");
-      var card = el("div", "card");
+      card.img.alt = p.name || p.id;
 
-      var head = el("div", "card-head");
+      var head = card.head;
+      clearNode(head);
       var titleCol = el("div");
       titleCol.appendChild(el("div", "card-title", p.name || p.id));
       titleCol.appendChild(el("div", "muted", (p.brand || "") + " · " + (p.model || "") + " · " + p.driver + " (" + (p.host || p.url || "") + ")"));
@@ -6058,16 +6107,9 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       badges.appendChild(el("span", statePillClass(pState), pState.toUpperCase()));
       badges.appendChild(el("span", ai.is_failure ? "pill err" : "pill", "AI " + Number(ai.score || 0).toFixed(2)));
       head.appendChild(badges);
-      card.appendChild(head);
 
-      var img = el("img", "snap");
-      img.alt = p.name || p.id;
-      if (state.activeTab === "fleet") {
-        img.src = "/api/printers/" + encodeURIComponent(p.id) + "/snapshot?t=" + state.snapTick;
-      }
-      img.addEventListener("error", function(){ img.style.opacity = "0.25"; });
-      card.appendChild(img);
-
+      var info = card.info;
+      clearNode(info);
       var metrics = el("div", "metrics");
       var m1 = el("div", "metric");
       m1.appendChild(el("div", "metric-lbl", "Nozzle"));
@@ -6079,27 +6121,39 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       m3.appendChild(el("div", "metric-lbl", "Progress"));
       m3.appendChild(el("div", "metric-val", Number(t.progress_pct || 0).toFixed(1) + "%"));
       metrics.appendChild(m1); metrics.appendChild(m2); metrics.appendChild(m3);
-      card.appendChild(metrics);
+      info.appendChild(metrics);
 
       if (Array.isArray(t.toolheads) && t.toolheads.length > 1) {
         var thTxt = t.toolheads.map(function(x){ return x.id + ": " + (x.temp != null ? x.temp + "C" : "--"); }).join("  |  ");
-        card.appendChild(el("div", "muted", "Toolheads: " + thTxt));
+        info.appendChild(el("div", "muted", "Toolheads: " + thTxt));
       }
       if (t.chamber_temp != null) {
-        card.appendChild(el("div", "muted", "Chamber: " + t.chamber_temp + "C" + (t.chamber_target != null ? " / " + t.chamber_target + "C" : "")));
+        info.appendChild(el("div", "muted", "Chamber: " + t.chamber_temp + "C" + (t.chamber_target != null ? " / " + t.chamber_target + "C" : "")));
       }
 
       var pw = el("div", "prog-wrap");
       var pb = el("div", "prog-bar");
       pb.style.width = Math.max(0, Math.min(100, Number(t.progress_pct || 0))) + "%";
       pw.appendChild(pb);
-      card.appendChild(pw);
+      info.appendChild(pw);
 
       var infoLine = (t.filename || "No active file") + (t.layer != null ? (" · Layer " + t.layer + (t.total_layers ? "/" + t.total_layers : "")) : "") + " · " + (p.material || "PLA");
-      card.appendChild(el("div", "muted", infoLine));
+      info.appendChild(el("div", "muted", infoLine));
       if (ai.worker_url) {
-        card.appendChild(el("div", "muted", "AI: " + (ai.label || "ok") + " via " + ai.worker_url + " (" + (ai.backend || "") + ", streak " + (ai.failure_streak || 0) + ")"));
+        info.appendChild(el("div", "muted", "AI: " + (ai.label || "ok") + " via " + ai.worker_url + " (" + (ai.backend || "") + ", streak " + (ai.failure_streak || 0) + ")"));
       }
+
+    }
+    syncCards(grid, printers, function(card){
+      var pid = card.p.id;
+      function label() { return card.p.name || pid; }
+      card.head = el("div", "card-head");
+      card.img = makePicture("snap");
+      card.info = el("div", "card-info");
+      card.appendChild(card.head);
+      card.appendChild(card.img);
+      card.appendChild(card.info);
+      card.fill = function(p){ fill(card, p); };
 
       var btns = el("div", "btn-row");
       function addBtn(lbl, cls, fn) {
@@ -6107,40 +6161,40 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
         b.addEventListener("click", fn);
         btns.appendChild(b);
       }
-      addBtn("Pause", "warn", function(){ sendCommand(p.id, "pause"); });
-      addBtn("Resume", "", function(){ sendCommand(p.id, "resume"); });
+      addBtn("Pause", "warn", function(){ sendCommand(pid, "pause"); });
+      addBtn("Resume", "", function(){ sendCommand(pid, "resume"); });
       addBtn("Cancel", "danger", function(){
-        if (!window.confirm("Cancel active print on " + (p.name || p.id) + "?")) return;
-        sendCommand(p.id, "cancel");
+        if (!window.confirm("Cancel active print on " + label() + "?")) return;
+        sendCommand(pid, "cancel");
       });
       addBtn("E-Stop", "danger", function(){
-        if (!window.confirm("EMERGENCY STOP " + (p.name || p.id) + "? This halts heaters and motors immediately.")) return;
-        sendCommand(p.id, "estop");
+        if (!window.confirm("EMERGENCY STOP " + label() + "? This halts heaters and motors immediately.")) return;
+        sendCommand(pid, "estop");
       });
-      addBtn("Home", "", function(){ sendCommand(p.id, "home"); });
-      addBtn("Preheat PLA", "", function(){ sendCommand(p.id, "preheat", { nozzle: 210, bed: 60 }); });
-      addBtn("Preheat PETG", "", function(){ sendCommand(p.id, "preheat", { nozzle: 240, bed: 80 }); });
-      addBtn("Cooldown", "", function(){ sendCommand(p.id, "preheat", { nozzle: 0, bed: 0 }); });
+      addBtn("Home", "", function(){ sendCommand(pid, "home"); });
+      addBtn("Preheat PLA", "", function(){ sendCommand(pid, "preheat", { nozzle: 210, bed: 60 }); });
+      addBtn("Preheat PETG", "", function(){ sendCommand(pid, "preheat", { nozzle: 240, bed: 80 }); });
+      addBtn("Cooldown", "", function(){ sendCommand(pid, "preheat", { nozzle: 0, bed: 0 }); });
       addBtn("Poll", "", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/poll", { method: "POST" })
-          .then(function(r){ toast(p.id + " polled: " + (r.ok ? "online" : r.error)); refreshAll(); })
+        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/poll", { method: "POST" })
+          .then(function(r){ toast(pid + " polled: " + (r.ok ? "online" : r.error)); refreshAll(); })
           .catch(function(e){ toast("Poll error: " + e.message); });
       });
       addBtn("AI Check", "primary", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/ai-check", { method: "POST" })
-          .then(function(r){ toast(p.id + " AI score=" + r.score + " (" + r.label + " via " + r.worker_url + ")"); refreshAll(); })
+        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/ai-check", { method: "POST" })
+          .then(function(r){ toast(pid + " AI score=" + r.score + " (" + r.label + " via " + r.worker_url + ")"); refreshAll(); })
           .catch(function(e){ toast("AI check error: " + e.message); });
       });
-      addBtn("Edit", "", function(){ openEditPrinter(p); });
+      addBtn("Edit", "", function(){ openEditPrinter(card.p); });
       addBtn("Delete", "danger", function(){
-        if (!window.confirm("Delete printer '" + (p.name || p.id) + "' from PrintFarm Hub?")) return;
-        apiFetch("/api/printers/" + encodeURIComponent(p.id), { method: "DELETE" })
-          .then(function(){ toast("Deleted " + p.id); refreshAll(); })
+        if (!window.confirm("Delete printer '" + label() + "' from PrintFarm Hub?")) return;
+        apiFetch("/api/printers/" + encodeURIComponent(pid), { method: "DELETE" })
+          .then(function(){ toast("Deleted " + pid); refreshAll(); })
           .catch(function(e){ toast("Delete error: " + e.message); });
       });
       card.appendChild(btns);
 
-      var slicerUrl = origin + "/slicer/" + p.id;
+      var slicerUrl = origin + "/slicer/" + pid;
       var sRow = el("div", "codebox");
       sRow.style.display = "flex";
       sRow.style.alignItems = "center";
@@ -6151,41 +6205,38 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       copyBtn.addEventListener("click", function(){ copyText(slicerUrl); });
       sRow.appendChild(copyBtn);
       card.appendChild(sRow);
-
-      grid.appendChild(card);
     });
   }
 
   function renderCameras(st) {
-    var grid = document.getElementById("camera-grid");
-    clearNode(grid);
-    (st.printers || []).forEach(function(p){
-      var ai = p.ai || {};
-      var card = el("div", "card");
-      var head = el("div", "card-head");
-      head.appendChild(el("div", "card-title", (p.name || p.id) + " (" + (p.brand || "") + ")"));
-      head.appendChild(el("span", ai.is_failure ? "pill err" : "pill ok", (ai.label || "ok") + " · " + Number(ai.score || 0).toFixed(2)));
-      card.appendChild(head);
-      var img = el("img", "cam-snap");
-      img.alt = p.id;
-      if (state.activeTab === "cameras") {
-        img.src = "/api/printers/" + encodeURIComponent(p.id) + "/snapshot?t=" + state.snapTick;
-      }
-      card.appendChild(img);
+    syncCards(document.getElementById("camera-grid"), st.printers || [], function(card){
+      var pid = card.p.id;
+      card.head = el("div", "card-head");
+      card.img = makePicture("cam-snap");
+      card.img.alt = pid;
+      card.fill = function(p){
+        var ai = p.ai || {};
+        clearNode(card.head);
+        card.head.appendChild(el("div", "card-title", (p.name || p.id) + " (" + (p.brand || "") + ")"));
+        card.head.appendChild(el("span", ai.is_failure ? "pill err" : "pill ok", (ai.label || "ok") + " · " + Number(ai.score || 0).toFixed(2)));
+      };
+      card.appendChild(card.head);
+      card.appendChild(card.img);
       var row = el("div", "btn-row");
       var b = el("button", "small primary", "Inspect with AI Phone");
       b.addEventListener("click", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(p.id) + "/ai-check", { method: "POST" })
-          .then(function(r){ toast(p.id + ": score=" + r.score + " (" + r.worker_url + ")"); refreshAll(); })
+        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/ai-check", { method: "POST" })
+          .then(function(r){ toast(pid + ": score=" + r.score + " (" + r.worker_url + ")"); refreshAll(); })
           .catch(function(e){ toast("Error: " + e.message); });
       });
       row.appendChild(b);
       card.appendChild(row);
-      grid.appendChild(card);
     });
   }
 
   function renderSlicerAndQueue(st) {
+    var shown = (st.printers || []).map(function(p){ return [p.id, p.name, p.driver, p.brand, p.model]; });
+    if (!hasChanged("slicer", [shown, st.queue])) return;
     var sel = document.getElementById("up-printer");
     var prevVal = sel.value;
     clearNode(sel);
@@ -6254,6 +6305,7 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
   }
 
   function renderAIWorkers(st) {
+    if (!hasChanged("ai", [st.ai_workers, st.alerts])) return;
     var tb = document.getElementById("workers-tbody");
     clearNode(tb);
     var workers = st.ai_workers || [];
@@ -6436,18 +6488,24 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
       .catch(function(e){ toast("Briefing error: " + e.message); });
   });
 
+  function renderTab(st) {
+    if (state.activeTab === "fleet") {
+      renderFleet(st);
+    } else if (state.activeTab === "cameras") {
+      renderCameras(st);
+    } else if (state.activeTab === "slicer") {
+      renderSlicerAndQueue(st);
+    } else if (state.activeTab === "ai") {
+      renderAIWorkers(st);
+    }
+  }
+
   function refreshAll() {
     state.snapTick += 1;
     apiFetch("/api/status").then(function(st){
       state.status = st;
       renderHeader(st);
-      if (state.activeTab === "fleet") {
-        renderFleet(st);
-      } else if (state.activeTab === "cameras") {
-        renderCameras(st);
-      }
-      renderSlicerAndQueue(st);
-      renderAIWorkers(st);
+      renderTab(st);
     }).catch(function(e){ toast("Status error: " + e.message); });
   }
 
@@ -6457,7 +6515,9 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
   }).catch(function(){});
 
   refreshAll();
-  setInterval(refreshAll, 5000);
+  // Nobody looks at a hidden page: rest until it is shown again.
+  setInterval(function(){ if (!document.hidden) { refreshAll(); } }, 5000);
+  document.addEventListener("visibilitychange", function(){ if (!document.hidden) { refreshAll(); } });
 })();
 </script>
 </body>
@@ -6501,6 +6561,25 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                     self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_page(self, ctype: str, raw: bytes, *, extra_headers: dict[str, str] | None = None) -> None:
+            """What browsers ask for again and again: compressed, or only "not modified"."""
+            headers = {
+                "ETag": f'W/"{hashlib.sha256(raw).hexdigest()[:24]}"',
+                "Cache-Control": "no-cache",
+                "Vary": "Accept-Encoding",
+                **(extra_headers or {}),
+            }
+            if headers["ETag"] in str(self.headers.get("If-None-Match") or ""):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                return
+            if re.search(r"\bgzip\b(?!\s*;\s*q=0(?:\.0*)?\s*(?:,|$))", str(self.headers.get("Accept-Encoding") or "")):
+                raw = gzip.compress(raw, 1)
+                headers["Content-Encoding"] = "gzip"
+            self._send(HTTPStatus.OK, ctype, raw, extra_headers=headers)
 
         def _send_json(self, code: int, obj: Any) -> None:
             self._send(code, "application/json", json.dumps(obj).encode("utf-8"))
@@ -6602,8 +6681,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
         def do_GET(self) -> None:  # noqa: N802
             path, qs = self._parse_path_and_query()
             if path == "/":
-                self._send(
-                    HTTPStatus.OK,
+                self._send_page(
                     "text/html; charset=utf-8",
                     _WEB_UI_HTML.encode("utf-8"),
                     extra_headers={"Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"},
@@ -6615,7 +6693,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.OK, {"ok": True, "service": "printfarm-hub", "printers": n})
                 return
             if path == "/api/status":
-                self._send_json(HTTPStatus.OK, hub.status())
+                self._send_page("application/json", json.dumps(hub.status()).encode("utf-8"))
                 return
             if path == "/api/presets":
                 brand_f = qs.get("brand", "").strip().lower()
@@ -6625,7 +6703,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                     items = [p for p in items if p["brand"].lower() == brand_f]
                 if driver_f:
                     items = [p for p in items if p["driver"].lower() == driver_f]
-                self._send_json(HTTPStatus.OK, {"count": len(items), "presets": items})
+                self._send_page("application/json", json.dumps({"count": len(items), "presets": items}).encode("utf-8"))
                 return
             if path == "/api/printers":
                 self._send_json(HTTPStatus.OK, {"printers": hub.list_printers()})
