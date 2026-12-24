@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
+import re
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
 from phonecluster.config import ClusterConfig, NodeConfig, save_config
-from phonecluster.dashboard import DashboardHTTPServer
+from phonecluster.dashboard import DASHBOARD_HTML, DashboardHTTPServer, _split_dashboard_page
 from phonecluster.master import MasterController
+from phonecluster.pwa_assets import MOBILE_PWA_CSS
 
 TOKEN = "page-files-test-token-1234567890"
 
@@ -54,6 +57,58 @@ class TestKeptByTheBrowser(PageServer):
             self.assertEqual(self.ask(path)[0].getheader("Cache-Control"), "public, max-age=86400", path)
         for path in ("/pwa/sw.js", "/pwa/manifest.json", "/pwa/offline.html"):
             self.assertEqual(self.ask(path)[0].getheader("Cache-Control"), "no-store", path)
+
+    def test_script_is_a_file_that_is_kept_until_an_update(self) -> None:
+        page = self.ask("/")[1].decode("utf-8")
+        path = re.search(r'<script defer src="([^"]+)" onerror="scriptMissing\(\)"></script>', page)[1]
+        resp, body = self.ask(path, Accept_Encoding="gzip")
+        self.assertEqual((resp.status, resp.version, resp.getheader("Content-Encoding")), (200, 11, "gzip"))
+        self.assertEqual(resp.getheader("Cache-Control"), "public, max-age=31536000, immutable")
+        self.assertTrue(resp.getheader("Content-Type").startswith("application/javascript"))
+        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertIn(b"function refreshLive(", gzip.decompress(body))
+        self.assertEqual(self.ask(path)[1], gzip.decompress(body))
+        head, nothing = self.ask(path, "HEAD", Accept_Encoding="gzip")
+        self.assertEqual((head.status, head.getheader("Content-Length"), nothing), (200, str(len(body)), b""))
+        self.assertEqual(self.ask(path, Host="evil.example.com")[0].status, 403)
+
+    def test_a_script_from_before_an_update_is_not_found(self) -> None:
+        """The page then loads itself again (scriptMissing), so this answer must not be kept."""
+        for method in ("GET", "HEAD"):
+            resp, _body = self.ask(f"/pwa/app-{'0' * 24}.js", method)
+            self.assertEqual((resp.status, resp.getheader("Cache-Control")), (404, "no-store"))
+
+
+class TestSplitPage(unittest.TestCase):
+    def test_nothing_of_the_page_is_lost(self) -> None:
+        files = _split_dashboard_page(DASHBOARD_HTML)
+        (page_path, (_type, page)), (script_path, (_type, script)) = files.items()
+        self.assertEqual(page_path, "/")
+        text = page.decode("utf-8")
+        tag = f'<script defer src="{script_path}" onerror="scriptMissing()"></script>\n'
+        self.assertEqual(text.count(tag), 1)
+        text = text.replace(tag, "").replace(f"<style>\n{MOBILE_PWA_CSS}</style>\n",
+                                             '<link rel="stylesheet" href="/pwa/mobile.css" />\n')
+        big = f"<script>\n{script.decode('utf-8')}</script>\n"
+        self.assertEqual(len(text) + len(big), len(DASHBOARD_HTML))
+        self.assertEqual(DASHBOARD_HTML.replace(big, ""), text)
+
+    def test_page_waits_for_no_other_file(self) -> None:
+        page = _split_dashboard_page(DASHBOARD_HTML)["/"][1].decode("utf-8")
+        self.assertNotIn('rel="stylesheet"', page)
+        self.assertLess(page.index("overflow-x: hidden;"), page.index("--font-size: 16px"), "same order of styles")
+        self.assertEqual(re.findall(r"<script[^>]*src=", page), ["<script defer src="])
+        self.assertIn("function scriptMissing()", page)
+
+    def test_a_changed_script_gets_a_new_name(self) -> None:
+        old = list(_split_dashboard_page(DASHBOARD_HTML))
+        new = list(_split_dashboard_page(DASHBOARD_HTML.replace("let pollMs = 3000;", "let pollMs = 4000;")))
+        self.assertNotEqual(old[1], new[1])
+
+    def test_a_page_that_cannot_be_split_is_an_error(self) -> None:
+        for broken in (DASHBOARD_HTML.replace("\n<script>\n", "\n<script>"), DASHBOARD_HTML.replace("</title>", "")):
+            with self.assertRaises(RuntimeError):
+                _split_dashboard_page(broken)
 
 
 if __name__ == "__main__":

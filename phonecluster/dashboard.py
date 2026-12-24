@@ -359,6 +359,14 @@ function safeStoreGet(storeName, key, fallback) {
   look.scale = safeStoreGet('local', 'pc_scale', '') || 'normal';
   look.lcd = BACKLIGHTS.some(b => b[0] === lcd) ? lcd : 'lime';
 })();
+
+// The big script did not arrive: the Wi-Fi or the Master went away, or this is a kept copy of the page from before
+// an update. Loads the page again as soon as the Master answers.
+function scriptMissing() {
+  const note = document.getElementById('last-updated');
+  if (note) note.textContent = 'Could not load the dashboard, trying again…';
+  setTimeout(() => fetch('/', { method: 'HEAD' }).then(() => location.reload(), scriptMissing), 2000);
+}
 </script>
 <link rel="stylesheet" href="/pwa/mobile.css" />
 <title>PhoneCluster</title>
@@ -13277,26 +13285,53 @@ def _with_app_categories(page: str) -> str:
 DASHBOARD_HTML = _with_app_categories(DASHBOARD_HTML)
 
 
-_STATIC_GZIP_LOCK = threading.Lock()
-_DASHBOARD_PAGE: tuple[bytes, bytes] | None = None
+_DASHBOARD_FILES_LOCK = threading.Lock()
+_DASHBOARD_FILES: dict[str, tuple[str, bytes, bytes]] | None = None
 
 
-def _dashboard_page_bytes() -> tuple[bytes, bytes]:
-    """The dashboard page as UTF-8 bytes and gzip, encoded once per process.
+def _split_dashboard_page(page: str) -> dict[str, tuple[str, bytes]]:
+    """DASHBOARD_HTML as the files a browser loads: {path: (content type, body)} for the page and its script.
 
-    The page is ~470 KB of inline HTML/JS/CSS and contains no per-user data or secrets, so the
-    gzip form (~110 KB) is safe to serve (no BREACH-style secret + reflection mix) and cuts every
-    page load over phone Wi-Fi by about 4x.
+    A browser keeps a script file together with its compiled form, which it cannot do for a script inside a page.
+    The file is named after its content, so it never has to be asked for again and an update gives it a new name.
+    The styles stay in the page, `/pwa/mobile.css` too: as files they would hold back the first paint.
     """
-    global _DASHBOARD_PAGE
-    page = _DASHBOARD_PAGE
-    if page is None:
-        with _STATIC_GZIP_LOCK:
-            page = _DASHBOARD_PAGE
-            if page is None:
-                raw = DASHBOARD_HTML.encode("utf-8")
-                page = _DASHBOARD_PAGE = (raw, gzip.compress(raw, compresslevel=9, mtime=0))
-    return page
+    from .pwa_assets import MOBILE_PWA_CSS, PWA_CSS_PATH
+
+    head, _, rest = page.partition("\n<script>\n")
+    script, _, tail = rest.partition("</script>\n")
+    css_link = f'<link rel="stylesheet" href="{PWA_CSS_PATH}" />\n'
+    title_end = "</title>\n"
+    if not script or "<script" in tail or head.count(css_link) != 1 or head.count(title_end) != 1:
+        raise RuntimeError("the dashboard page changed: its script or its mobile styles are not where they should be")
+    body = script.encode("utf-8")
+    path = f"/pwa/app-{_body_digest(body)}.js"
+    head = head.replace(css_link, f"<style>\n{MOBILE_PWA_CSS}</style>\n")
+    # `defer`: fetched while the page is read, and run after it, as when it stood at the end of the page.
+    head = head.replace(title_end, f'{title_end}<script defer src="{path}" onerror="scriptMissing()"></script>\n')
+    return {
+        "/": ("text/html; charset=utf-8", f"{head}\n{tail}".encode("utf-8")),
+        path: ("application/javascript; charset=utf-8", body),
+    }
+
+
+def _dashboard_file(path: str) -> tuple[str, bytes, bytes] | None:
+    """(content type, bytes, gzip) of the page or its script, built once per process; None for any other path.
+
+    Neither has per-user data or secrets, so the gzip form is safe to serve (no BREACH-style secret + reflection
+    mix) and cuts a first page load over phone Wi-Fi by about 4x.
+    """
+    global _DASHBOARD_FILES
+    files = _DASHBOARD_FILES
+    if files is None:
+        with _DASHBOARD_FILES_LOCK:
+            files = _DASHBOARD_FILES
+            if files is None:
+                files = _DASHBOARD_FILES = {
+                    name: (ctype, raw, gzip.compress(raw, compresslevel=9, mtime=0))
+                    for name, (ctype, raw) in _split_dashboard_page(DASHBOARD_HTML).items()
+                }
+    return files.get("/" if path == "/index.html" else path)
 
 
 @functools.lru_cache(maxsize=8)
@@ -14035,7 +14070,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         return etag in known
 
     def _send_maybe_gzip(
-        self, status: int, content_type: str, raw: bytes, gz: bytes, *, head_only: bool = False
+        self, status: int, content_type: str, raw: bytes, gz: bytes, *, head_only: bool = False,
+        cache_control: str = "private, no-cache",
     ) -> None:
         """Send pre-encoded bytes, gzip-compressed when the client accepts it.
 
@@ -14044,7 +14080,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         """
         use_gz = _accepts_gzip(self.headers.get("Accept-Encoding"))
         body = gz if use_gz else raw
-        # The browser may keep the body, but asks every time whether it is still the current one.
+        # With "no-cache" the browser may keep the body, but asks every time whether it is still the current one.
         etag = f'"{_body_digest(raw)}{"-gz" if use_gz else ""}"'
         unchanged = int(status) == HTTPStatus.OK and self._client_has(etag)
         # Chromium only asks with an ETag when the answer it kept says HTTP/1.1. One request per connection stays.
@@ -14058,7 +14094,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Encoding", "gzip")
         self.send_header("ETag", etag)
         self.send_header("Vary", "Accept-Encoding")
-        self._write_security_headers(content_type, cache_control="private, no-cache")
+        self._write_security_headers(content_type, cache_control=cache_control)
         self.end_headers()
         if head_only or unchanged:
             return
@@ -14421,6 +14457,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
 
+    def _send_dashboard_file(self, path: str, *, head_only: bool = False) -> bool:
+        """Answer a request for the page or its script; False when `path` is neither."""
+        found = _dashboard_file(path)
+        if found is None:
+            return False
+        ctype, raw, gz = found
+        # The page is asked for every time and names the current script, which itself never changes.
+        cache_control = "private, no-cache" if ctype.startswith("text/html") else "public, max-age=31536000, immutable"
+        self._send_maybe_gzip(HTTPStatus.OK, ctype, raw, gz, head_only=head_only, cache_control=cache_control)
+        return True
+
     def do_HEAD(self) -> None:  # noqa: N802
         self._dispatch_safe(self._handle_head)
 
@@ -14428,10 +14475,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         path = self.path.split("?", 1)[0]
-        if path in {"/", "/index.html"}:
-            raw, gz = _dashboard_page_bytes()
-            self._send_maybe_gzip(HTTPStatus.OK, "text/html; charset=utf-8", raw, gz, head_only=True)
-        else:
+        if not self._send_dashboard_file(path, head_only=True):
             self.send_response(int(HTTPStatus.NOT_FOUND))
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", "0")
@@ -14445,9 +14489,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         path = self.path.split("?", 1)[0]
-        if path in {"/", "/index.html"}:
-            raw, gz = _dashboard_page_bytes()
-            self._send_maybe_gzip(HTTPStatus.OK, "text/html; charset=utf-8", raw, gz)
+        if self._send_dashboard_file(path):
             return
         if path == "/favicon.ico":
             self._send(HTTPStatus.NO_CONTENT, "image/x-icon", b"")
