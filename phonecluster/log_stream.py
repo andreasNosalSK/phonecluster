@@ -21,17 +21,19 @@ import http
 import re
 import threading
 import time
-from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Generator, Iterator
 
 from .auth import safe_json_dumps
 
 DEFAULT_RING_BUFFER_SIZE = 2000
 MAX_SSE_CLIENTS = 4
-_MAX_CURSOR_KEYS = 256
+_MAX_CURSOR_KEYS = 2048  # must stay above the number of services: one without its cursor is shown all over again
 _MAX_CURSOR_LINES = 1000
 _MAX_FANOUT_WORKERS = 6
-_MAX_TARGETS_PER_POLL = 128
+_MAX_TARGETS_PER_ROUND = 128  # a poll goes through more services than this in several rounds, to bound memory
+_SINGLE_REQUEST_SEC = 300.0  # how long an older worker is asked for one app at a time before trying again
+_SERVICE_LIST_SEC = 5.0  # age of the service list while the answers themselves tell which container they are from
 _DEFAULT_COLLECT_TAIL = 200
 _DEFAULT_POLL_DEADLINE_SEC = 10.0
 _SSE_BATCH_MAX_BYTES = 16384
@@ -320,6 +322,7 @@ class _ServiceCursor:
     identity: tuple[Any, ...] = ()
     last_ok_mono: float = 0.0
     answer: str = ""  # fingerprint of the last answer as a whole
+    mark: str = ""  # the worker's own mark of that answer; it says "same" instead of sending it again
 
 
 @dataclass
@@ -329,6 +332,27 @@ class _InFlightFetch:
     tail: int
     identity: tuple[Any, ...]
     done: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass(frozen=True)
+class _Target:
+    """One service a poll wants the log of."""
+
+    index: int  # position in the output order
+    pair: tuple[str, str]  # (node_id, service name)
+    identity: tuple[Any, ...]
+    service: dict[str, Any]
+    launch_seq: int = 0
+
+
+@dataclass(frozen=True)
+class _Fetched:
+    """What the worker answered for a target; `lines` is None when it wrote nothing since `mark`."""
+
+    target: _Target
+    identity: tuple[Any, ...]
+    lines: list[str] | None
+    mark: str = ""
 
 
 @dataclass
@@ -371,6 +395,8 @@ class ClusterLogStream:
         self._inflight_lists: dict[tuple[str | None, Any], _InFlightList] = {}
         self._list_cache: dict[tuple[str | None, Any], tuple[float, list[dict[str, Any]]]] = {}
         self._fetch_launch_seq = 0
+        self._asked: dict[tuple[str, str], float] = {}  # when each service was last asked for its log
+        self._single_until: dict[str, float] = {}  # phones whose worker only answers for one app at a time
         self._last_config_gen: Any = None
         self._seq = 0
 
@@ -417,7 +443,7 @@ class ClusterLogStream:
         adapter = str(svc.get("adapter") or "").strip()
         dep_id = str(svc.get("deployment_id") or svc.get("installed_at") or "").strip()
         # For Docker containers, container ID changes on recreate and resets `docker logs`.
-        cid = str(svc.get("pid_or_id") or "").strip() if adapter == "tier3_docker" else ""
+        cid = str(svc.get("pid_or_id") or "").strip()[:12] if adapter == "tier3_docker" else ""
         host = str(svc.get("node_host") or "").strip()
         return (config_gen, host, adapter, dep_id, cid)
 
@@ -586,29 +612,20 @@ class ClusterLogStream:
                 return False
         return True
 
-    def _fetch_and_parse_one(
+    def _claim_fetch(
         self,
-        nid: str,
-        sname: str,
+        pair: tuple[str, str],
         tail: int,
         identity: tuple[Any, ...],
         *,
         min_interval_sec: float,
-        deadline_mono: float,
         batch_done: threading.Event,
-        deferred_waits: list[_InFlightFetch] | None = None,
-    ) -> tuple[int, list[str] | None, _InFlightFetch | None]:
-        """Fetch one `(node_id, service)` with per-node serialization and request coalescing.
+        deferred_waits: list[_InFlightFetch],
+    ) -> tuple[int, _InFlightFetch] | None:
+        """Reserve one `(node_id, service)` for this poll; None when it was just fetched or another poll is at it.
 
-        Returns `(launch_seq, lines, own_token)` when fresh lines were fetched and ready for
-        cursor commit, or `(0, None, None)` if coalesced, skipped by interval, timed out, or failed.
-        When `own_token` is returned non-None, the caller must release it after committing to `_buffer`.
+        The caller must release the token after committing to `_buffer`.
         """
-        pair = (nid, sname)
-        wait_token: _InFlightFetch | None = None
-        own_token: _InFlightFetch | None = None
-        launch_seq = 0
-
         with self._lock:
             cur = self._cursors.get(pair)
             now_m = time.monotonic()
@@ -620,63 +637,99 @@ class ClusterLogStream:
                 and cur.last_ok_mono > 0.0
                 and (now_m - cur.last_ok_mono) < min_interval_sec
             ):
-                return 0, None, None
+                return None
 
             existing = self._inflight_fetches.get(pair)
             if existing is not None and existing.identity == identity and existing.tail >= tail:
-                wait_token = existing
-            else:
-                self._fetch_launch_seq += 1
-                launch_seq = self._fetch_launch_seq
-                own_token = _InFlightFetch(tail=tail, identity=identity, done=batch_done)
-                if existing is None:
-                    self._inflight_fetches[pair] = own_token
-
-        if wait_token is not None:
-            if deferred_waits is not None:
-                # Wait only after this poll has committed its own fetches (see poll_once): two polls
+                # Wait only after this poll has committed its own fetches (see _poll_targets): two polls
                 # waiting on each other's unfinished batches would otherwise stall until the deadline.
-                deferred_waits.append(wait_token)
-                return 0, None, None
-            rem = deadline_mono - time.monotonic()
-            if rem > 0.0:
-                wait_token.done.wait(timeout=rem)
-            return 0, None, None
+                deferred_waits.append(existing)
+                return None
+            self._fetch_launch_seq += 1
+            own_token = _InFlightFetch(tail=tail, identity=identity, done=batch_done)
+            if existing is None:
+                self._inflight_fetches[pair] = own_token
+            return self._fetch_launch_seq, own_token
 
-        node_lk = self._node_lock(nid)
-        acquired = False
-        handed_off = False
+    @staticmethod
+    def _parse_logs(resp: dict[str, Any]) -> list[str] | None:
+        if not resp.get("ok", True):
+            return None
+        logs_raw = resp.get("logs")
+        if isinstance(logs_raw, list):
+            return [str(ln) for ln in logs_raw if str(ln).strip()]
+        if isinstance(logs_raw, str):
+            return [ln for ln in logs_raw.splitlines() if ln.strip()]
+        return None
+
+    def _fetch_claimed(self, nid: str, claimed: list[_Target], tail: int, deadline_mono: float) -> Iterator[_Fetched]:
+        """Fetch the claimed services of one phone, with one request for all of them if its worker can."""
+        apps_mgr = getattr(self.controller, "apps", None) if self._fetch_fn is None and self.controller is not None else None
+        send = getattr(apps_mgr, "_worker_request", None)
+        with self._lock:
+            single = self._single_until.get(nid, 0.0) > time.monotonic()
+        if callable(send) and not single:
+            known = yield from self._fetch_together(send, nid, claimed, tail, deadline_mono)
+            with self._lock:
+                if known:
+                    self._single_until.pop(nid, None)
+                    return
+                self._single_until[nid] = time.monotonic() + _SINGLE_REQUEST_SEC
+        for target in claimed:
+            if time.monotonic() >= deadline_mono:
+                return
+            with self._lock:
+                self._asked[target.pair] = time.monotonic()
+            lines = self._parse_logs(self._fetch_service_logs(target.pair[1], nid, tail))
+            if lines is not None:
+                yield _Fetched(target, target.identity, lines)
+
+    def _fetch_together(
+        self, send: Callable[..., Any], nid: str, claimed: list[_Target], tail: int, deadline_mono: float
+    ) -> Generator[_Fetched, None, bool]:
+        """`POST /services/logs`. Returns False when this worker does not know it (older than this Master)."""
         try:
-            rem = deadline_mono - time.monotonic()
-            if rem <= 0.0:
-                return 0, None, None
-            acquired = node_lk.acquire(timeout=rem)
-            if not acquired:
-                return 0, None, None
-            if time.monotonic() >= deadline_mono:
-                return 0, None, None
-
-            resp = self._fetch_service_logs(sname, nid, tail)
-            if time.monotonic() >= deadline_mono:
-                return 0, None, None
-            if not resp.get("ok", True):
-                return 0, None, None
-            logs_raw = resp.get("logs")
-            if isinstance(logs_raw, list):
-                lines = [str(ln) for ln in logs_raw if str(ln).strip()]
-            elif isinstance(logs_raw, str):
-                lines = [ln for ln in logs_raw.splitlines() if ln.strip()]
-            else:
-                return 0, None, None
-            handed_off = True
-            return launch_seq, lines, own_token
-        finally:
-            if acquired:
-                node_lk.release()
-            if not handed_off and own_token is not None:
-                with self._lock:
-                    if self._inflight_fetches.get(pair) is own_token:
-                        self._inflight_fetches.pop(pair, None)
+            with self.controller.config_lock:
+                node = self.controller.config.get_node(nid)
+        except (AttributeError, KeyError):
+            return False
+        waiting = {target.pair[1]: target for target in claimed}
+        while waiting:
+            remaining = deadline_mono - time.monotonic()
+            if remaining <= 0.0:
+                return True
+            with self._lock:
+                # A mark only for what the cursor still stands for: a new container's log has to come in full.
+                marks = {name: cur.mark for name, target in waiting.items()
+                         if (cur := self._cursors.get(target.pair)) is not None and cur.identity == target.identity}
+                for name in waiting:
+                    self._asked[(nid, name)] = time.monotonic()
+            asked = [{"name": name, "tail": tail, "mark": marks.get(name, "")} for name in waiting]
+            try:
+                code, body = send(node, "POST", "/services/logs", payload={"apps": asked}, timeout_sec=min(12.0, remaining))
+            except Exception:
+                return True
+            if code in (400, 404, 405):
+                return False
+            answers = body.get("apps") if code == 200 and isinstance(body, dict) else None
+            if not isinstance(answers, dict) or not answers:
+                return True
+            for name, answer in answers.items():
+                target = waiting.pop(name, None)
+                if target is None or not isinstance(answer, dict):
+                    continue
+                identity = self._service_identity({**target.service, **answer}, target.identity[0])
+                mark = str(answer.get("mark") or "")
+                if answer.get("same") is True:
+                    if mark and mark == marks.get(name):
+                        yield _Fetched(target, identity, None, mark)
+                    continue
+                lines = self._parse_logs(answer) if "error" not in answer else None
+                if lines is not None:
+                    yield _Fetched(target, identity, lines, mark)
+            later = body.get("later")
+            waiting = {name: t for name, t in waiting.items() if isinstance(later, list) and name in later}
+        return True
 
     def poll_once(
         self,
@@ -701,13 +754,18 @@ class ClusterLogStream:
         with self._lock:
             self._reset_on_config_change_locked(config_gen)
 
+        list_age = min_interval_sec
+        with self._lock:
+            if min_interval_sec > 0.0 and self._asked and self._fetch_fn is None and not self._single_until:
+                # Every phone names the container in its answer, so a restarted app is noticed without a new list.
+                list_age = max(min_interval_sec, _SERVICE_LIST_SEC)
         services = self._list_services(
             node_id=clean_node,
-            min_interval_sec=min_interval_sec,
+            min_interval_sec=list_age,
             deadline_mono=deadline_mono,
             config_gen=config_gen,
         )
-        targets_map: dict[tuple[str, str], tuple[Any, ...]] = {}
+        wanted: dict[tuple[str, str], dict[str, Any] | None] = {}
         for svc in services:
             nid = str(svc.get("node_id") or "").strip()
             sname = str(svc.get("name") or svc.get("app") or "").strip()
@@ -717,75 +775,107 @@ class ClusterLogStream:
                 continue
             if allowed_apps is not None and sname not in allowed_apps:
                 continue
-            pair = (nid, sname)
-            if pair not in targets_map:
-                targets_map[pair] = self._service_identity(svc, config_gen)
+            wanted.setdefault((nid, sname), svc)
 
         # Support direct single-service fetch when node_id + app are explicitly given
-        if not targets_map and clean_node and allowed_apps and len(allowed_apps) == 1 and self._fetch_fn is not None:
-            pair = (clean_node, next(iter(allowed_apps)))
-            targets_map[pair] = self._service_identity(None, config_gen)
+        if not wanted and clean_node and allowed_apps and len(allowed_apps) == 1 and self._fetch_fn is not None:
+            wanted[(clean_node, next(iter(allowed_apps)))] = None
 
-        if not targets_map:
-            return []
+        targets = [
+            _Target(idx, pair, self._service_identity(svc, config_gen), svc or {})
+            for idx, (pair, svc) in enumerate(sorted(wanted.items(), key=lambda kv: kv[0]))
+        ]
+        with self._lock:
+            if len(self._asked) > 2 * _MAX_CURSOR_KEYS:
+                self._asked.clear()
+            # Those that waited longest go first, so that a poll that runs out of time does not always miss the same.
+            targets.sort(key=lambda t: self._asked.get(t.pair, 0.0))
+        emitted: list[dict[str, Any]] = []
+        for start in range(0, len(targets), _MAX_TARGETS_PER_ROUND):
+            if start and time.monotonic() >= deadline_mono:
+                break
+            emitted += self._poll_targets(
+                targets[start : start + _MAX_TARGETS_PER_ROUND],
+                safe_tail=safe_tail,
+                min_interval_sec=min_interval_sec,
+                deadline_mono=deadline_mono,
+                allowed_apps=allowed_apps,
+                clean_node=clean_node,
+                min_level=min_level,
+                exact_level=exact_level,
+            )
+        return emitted
 
-        # Deterministic sorted target list bounded to _MAX_TARGETS_PER_POLL
-        ordered_targets = sorted(targets_map.items(), key=lambda kv: kv[0])[:_MAX_TARGETS_PER_POLL]
+    def _poll_targets(
+        self,
+        targets: list[_Target],
+        *,
+        safe_tail: int,
+        min_interval_sec: float,
+        deadline_mono: float,
+        allowed_apps: set[str] | None,
+        clean_node: str | None,
+        min_level: str | None,
+        exact_level: bool,
+    ) -> list[dict[str, Any]]:
+        """Fetch and commit the logs of up to `_MAX_TARGETS_PER_ROUND` services."""
         poll_ts = float(self._now_fn())
         batch_done = threading.Event()
 
         # Group by node_id so each worker thread handles one node sequentially (max 1 active fetch/node)
-        by_node: dict[str, list[tuple[int, str, str, tuple[Any, ...]]]] = collections.OrderedDict()
-        for t_idx, ((nid, sname), ident) in enumerate(ordered_targets):
-            by_node.setdefault(nid, []).append((t_idx, nid, sname, ident))
+        by_node: dict[str, list[_Target]] = {}
+        for target in targets:
+            by_node.setdefault(target.pair[0], []).append(target)
 
-        fetched: list[tuple[int, str, str, tuple[Any, ...], int, list[str]]] = []
+        arrived: list[_Fetched] = []  # as they come, so that a phone that is too slow only costs what is missing
         owned_tokens: list[tuple[tuple[str, str], _InFlightFetch]] = []
         deferred_waits: list[_InFlightFetch] = []
         tokens_lock = threading.Lock()
 
-        def _fetch_node_batch(
-            items: list[tuple[int, str, str, tuple[Any, ...]]]
-        ) -> list[tuple[int, str, str, tuple[Any, ...], int, list[str]]]:
-            local_res: list[tuple[int, str, str, tuple[Any, ...], int, list[str]]] = []
-            for t_idx, nid, sname, ident in items:
-                if time.monotonic() >= deadline_mono:
-                    break
-                lseq, lines, tok = self._fetch_and_parse_one(
-                    nid,
-                    sname,
+        def _fetch_node_batch(nid: str, items: list[_Target]) -> None:
+            if time.monotonic() >= deadline_mono:
+                return
+            claimed: list[_Target] = []
+            for target in items:
+                claim = self._claim_fetch(
+                    target.pair,
                     safe_tail,
-                    ident,
+                    target.identity,
                     min_interval_sec=min_interval_sec,
-                    deadline_mono=deadline_mono,
                     batch_done=batch_done,
                     deferred_waits=deferred_waits,
                 )
-                if tok is not None:
+                if claim is not None:
+                    claimed.append(replace(target, launch_seq=claim[0]))
                     with tokens_lock:
-                        owned_tokens.append(((nid, sname), tok))
-                if lseq > 0 and lines is not None:
-                    local_res.append((t_idx, nid, sname, ident, lseq, lines))
-            return local_res
+                        owned_tokens.append((target.pair, claim[1]))
+            node_lk = self._node_lock(nid)
+            if not claimed or not node_lk.acquire(timeout=max(0.0, deadline_mono - time.monotonic())):
+                return
+            try:
+                for got in self._fetch_claimed(nid, claimed, safe_tail, deadline_mono):
+                    if time.monotonic() >= deadline_mono:
+                        return
+                    with tokens_lock:
+                        arrived.append(got)
+            finally:
+                node_lk.release()
 
         emitted: list[dict[str, Any]] = []
         try:
             pool_size = min(self._max_fanout_workers, len(by_node))
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=pool_size)
             try:
-                futs = [pool.submit(_fetch_node_batch, items) for items in by_node.values()]
+                futs = [pool.submit(_fetch_node_batch, nid, items) for nid, items in by_node.items()]
                 rem = max(0.0, deadline_mono - time.monotonic())
-                done, not_done = concurrent.futures.wait(futs, timeout=rem)
-                for fut in done:
-                    try:
-                        fetched.extend(fut.result())
-                    except Exception:
-                        continue
+                _done, not_done = concurrent.futures.wait(futs, timeout=rem)
                 for fut in not_done:
                     fut.cancel()
             finally:
                 pool.shutdown(wait=False)
 
+            with tokens_lock:
+                fetched = list(arrived)
             if fetched:
                 emitted = self._commit_fetched_batch(
                     fetched,
@@ -821,7 +911,7 @@ class ClusterLogStream:
 
     def _commit_fetched_batch(
         self,
-        fetched: list[tuple[int, str, str, tuple[Any, ...], int, list[str]]],
+        fetched: list[_Fetched],
         *,
         poll_ts: float,
         safe_tail: int,
@@ -831,15 +921,22 @@ class ClusterLogStream:
         exact_level: bool,
     ) -> list[dict[str, Any]]:
         """Commit fetched service batches into cursors & ring buffer in deterministic order."""
-        fetched.sort(key=lambda row: row[0])
+        fetched.sort(key=lambda got: got.target.index)
         raw_entries: list[tuple[float, int, int, str, str, str]] = []
         now_done = time.monotonic()
         emitted: list[dict[str, Any]] = []
 
         with self._lock:
-            for t_idx, nid, sname, ident, lseq, lines in fetched:
-                pair = (nid, sname)
+            for got in fetched:
+                pair, t_idx, lseq = got.target.pair, got.target.index, got.target.launch_seq
+                (nid, sname), ident, lines = pair, got.identity, got.lines
                 cur = self._cursors.get(pair)
+                if lines is None:  # nothing new since the answer this cursor stands for, if it still does
+                    if cur is not None and cur.identity == ident and cur.mark == got.mark and lseq >= cur.last_seq:
+                        cur.last_seq = lseq
+                        cur.last_ok_mono = now_done
+                        cur.max_tail = max(cur.max_tail, safe_tail)
+                    continue
                 if cur is None:
                     if len(self._cursors) >= _MAX_CURSOR_KEYS:
                         oldest_key = next(iter(self._cursors))
@@ -854,6 +951,7 @@ class ClusterLogStream:
                     # Stale older response arrived after a newer fetch already committed:
                     # drop it so it never rolls the cursor backward or duplicates entries.
                     continue
+                cur.mark = got.mark
 
                 if not lines:
                     cur.last_seq = max(cur.last_seq, lseq)
@@ -886,6 +984,8 @@ class ClusterLogStream:
 
             if raw_entries:
                 raw_entries.sort(key=lambda item: (item[0], item[1], item[2]))
+                # Redacting is the expensive part: not for lines that would drop out of the buffer right away.
+                raw_entries = raw_entries[-(self._buffer.maxlen or len(raw_entries)):]
                 for line_ts, _t_idx, _line_idx, nid, sname, ln in raw_entries:
                     self._seq += 1
                     redacted = redact_log_line(ln)

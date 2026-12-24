@@ -69,6 +69,9 @@ MAX_LOG_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per file
 MAX_LOG_BACKUPS = 3
 MAX_LOG_TAIL_LINES = 1000
 MAX_LOG_TAIL_BYTES = 256 * 1024  # 256 KiB DoS cap
+MAX_LOG_APPS_PER_REQUEST = 128
+MAX_LOG_REPLY_BYTES = 900 * 1024  # the Master reads at most 1 MiB
+LOG_REPLY_SEC = 4.0  # apps not read by then are asked for again; a log view waits 10 s for a round
 
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_SCRIPT_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -533,28 +536,31 @@ def build_chroot_shell_command(
         env_assigns.append(f"{k}={v}")
     env_part = " ".join(shlex.quote(pair) for pair in env_assigns)
 
+    # Nearly always everything is mounted already, and then one look at /proc/mounts says so, where asking `mountpoint`
+    # and `mkdir` for each folder starts up to a dozen processes. What it does not list is checked and mounted as ever.
+    def mounted(target: str, mount: str) -> str:
+        return f'case "$M" in *" "{target}" "*) ;; *) mkdir -p {target}; mountpoint -q {target} 2>/dev/null || {mount};; esac; '
+
     extra = ""
     for raw_bind in bind_paths or []:
         bpath = str(raw_bind)
         if not bpath.startswith("/") or ".." in bpath.split("/") or any(c in bpath for c in "\x00\n\r"):
             raise ValueError(f"Invalid chroot bind path: {raw_bind!r}")
         q_b = shlex.quote(bpath.rstrip("/") or "/")
-        extra += f'mkdir -p "$R"{q_b}; mountpoint -q "$R"{q_b} 2>/dev/null || mount --bind {q_b} "$R"{q_b}; '
+        extra += mounted(f'"$R"{q_b}', f'mount --bind {q_b} "$R"{q_b}')
     if mount_cgroup:
-        extra += ('mkdir -p "$R/sys/fs/cgroup"; mountpoint -q "$R/sys/fs/cgroup" 2>/dev/null || '
-                  'mount -t cgroup2 none "$R/sys/fs/cgroup" 2>/dev/null || true; ')
+        extra += mounted('"$R/sys/fs/cgroup"', 'mount -t cgroup2 none "$R/sys/fs/cgroup" 2>/dev/null || true')
 
     return (
         f"set -e; "
         f"R={q_root}; "
-        f'mkdir -p "$R/proc" "$R/sys" "$R/dev"; '
-        f'mountpoint -q "$R/proc" 2>/dev/null || mount -t proc proc "$R/proc"; '
-        f'mountpoint -q "$R/sys" 2>/dev/null || mount -t sysfs sysfs "$R/sys"; '
-        f'mountpoint -q "$R/dev" 2>/dev/null || mount -o bind /dev "$R/dev"; '
-        f'mkdir -p "$R/dev/pts" "$R/dev/shm"; '
-        f'mountpoint -q "$R/dev/pts" 2>/dev/null || mount -t devpts devpts "$R/dev/pts"; '
-        f'mountpoint -q "$R/dev/shm" 2>/dev/null || mount -t tmpfs -o size=256M tmpfs "$R/dev/shm" 2>/dev/null || true; '
-        f"{extra}"
+        "M=$(cat /proc/mounts 2>/dev/null) || M=; "
+        + mounted('"$R/proc"', 'mount -t proc proc "$R/proc"')
+        + mounted('"$R/sys"', 'mount -t sysfs sysfs "$R/sys"')
+        + mounted('"$R/dev"', 'mount -o bind /dev "$R/dev"')
+        + mounted('"$R/dev/pts"', 'mount -t devpts devpts "$R/dev/pts"')
+        + mounted('"$R/dev/shm"', 'mount -t tmpfs -o size=256M tmpfs "$R/dev/shm" 2>/dev/null || true')
+        + f"{extra}"
         f'exec chroot "$R" /usr/bin/env -i {env_part} /bin/bash -lc {shlex.quote(inner)}'
     )
 
@@ -1038,6 +1044,7 @@ def _start_rank(svc: ManagedService) -> tuple[bool, str]:
 
 
 RUN_LABEL = "org.phonecluster.run"
+CONTAINER_RECHECK_SEC = 60.0  # how long a living main process stands for its container's status
 FIRST_RUN_SEC = 60.0  # `docker run` starts a container this soon after creating it, even on a slow phone
 
 
@@ -1055,6 +1062,16 @@ def _engine_time(raw: str) -> float | None:
 
 IMAGE_PULL_TIMEOUT_SEC = 3600.0  # a large image on a slow line
 IMAGE_WAIT_SEC = 270.0  # the Master waits 320 s for a deploy, and the app still has to start after this
+
+
+def _process_start(pid: int) -> str:
+    """Start time of a live process (tells it from a later one with the same PID), or "" when there is none."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as fh:
+            fields = fh.read().rsplit(") ", 1)[1].split()
+        return "" if fields[0] in "ZXx" else fields[19]
+    except (OSError, IndexError):
+        return ""
 
 
 class _ImagePull:
@@ -1101,12 +1118,15 @@ class ServiceSupervisor:
         self._services: dict[str, ManagedService] = {}
         self._service_generations: dict[str, int] = {}
         self._last_inspect_ok: dict[str, bool] = {}
+        # Per running container: main process, its start time, generation and deployment it belongs to, when seen.
+        self._container_procs: dict[str, tuple[int, str, int, str, float]] = {}
         self._snapshot_generation: int = 0
         self._status_refreshed_mono: float = 0.0
         self._refresh_lock = threading.Lock()
         self._refresh_inflight: threading.Event | None = None
         self._refresh_wake = threading.Event()
         self._refresh_thread: threading.Thread | None = None
+        self._log_files: dict[str, tuple[int, Path | None]] = {}  # see `_podman_log_file`
         self._stop_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
@@ -1129,6 +1149,8 @@ class ServiceSupervisor:
         if name is not None:
             self._service_generations[name] = self._service_generations.get(name, 0) + 1
             self._last_inspect_ok.pop(name, None)
+            self._container_procs.pop(name, None)
+            self._log_files.pop(name, None)
         self._snapshot_generation += 1
         self._status_refreshed_mono = 0.0
         self._refresh_wake.set()
@@ -1639,6 +1661,12 @@ class ServiceSupervisor:
                     for name, svc in self._services.items()
                     if svc.adapter == "tier3_docker" and not svc.bootstrap_pending
                 ]
+            running = [name for name in docker_names if self._container_unchanged(name)]
+            if running:
+                docker_names = [name for name in docker_names if name not in running]
+                inspected = succeeded = len(running)
+                with self._lock:
+                    self._snapshot_generation += 1
             deadline = time.monotonic() + max(0.5, float(total_budget_sec))
             # Ask the engine directly, or with one process for all containers: starting `docker` costs far more
             # than what it reports, and this runs every few seconds on a phone that may be on battery.
@@ -2071,30 +2099,163 @@ class ServiceSupervisor:
         if svc is None:
             return 404, {"error": f"Managed service '{clean_name}' not found"}
 
-        if svc.adapter == "tier3_docker":
-            eng = self._container_engine()
-            if eng is None:
-                return 200, {"name": clean_name, "logs": "", "warning": "no container engine found (Docker or Podman)"}
-            cname = f"pc-app-{clean_name}"
-            try:
-                res = self._cmd_runner(
-                    eng.argv(["logs", "--tail", str(n_lines), cname]),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=10.0,
-                )
-                combined = ((res.stdout or "") + (("\n" + res.stderr) if res.stderr else "")).strip()
-                raw_b = combined.encode("utf-8", errors="replace")
-                if len(raw_b) > MAX_LOG_TAIL_BYTES:
-                    combined = raw_b[-MAX_LOG_TAIL_BYTES:].decode("utf-8", errors="ignore")
-                return 200, {"name": clean_name, "adapter": svc.adapter, "logs": combined}
-            except (OSError, subprocess.SubprocessError) as exc:
-                return 500, {"error": f"docker logs failed: {exc}"}
+        if svc.adapter == "tier3_docker" and self._container_engine() is None:
+            return 200, {"name": clean_name, "logs": "", "warning": "no container engine found (Docker or Podman)"}
+        try:
+            _mark, text = self._read_service_logs(svc, n_lines)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return 500, {"error": f"docker logs failed: {exc}"}
+        return 200, {"name": clean_name, "adapter": svc.adapter, "logs": text}
 
-        log_path = self.logs_dir / f"{clean_name}.log"
-        return 200, {"name": clean_name, "adapter": svc.adapter, "logs": read_tail_bounded(log_path, tail=n_lines)}
+    def get_many_service_logs(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        """The logs of several apps in one answer, for a viewer who follows them all.
+
+        `apps` lists `{name, tail, mark}`. An app whose log did not change since the answer that carried `mark`
+        is only reported as `same`. Apps that no longer fit into this answer or its time are named in `later`.
+        """
+        rows = payload.get("apps") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or len(rows) > MAX_LOG_APPS_PER_REQUEST:
+            return 400, {"error": f"'apps' must be a list of at most {MAX_LOG_APPS_PER_REQUEST} apps"}
+        apps: dict[str, dict[str, Any]] = {}
+        later: list[str] = []
+        left = MAX_LOG_REPLY_BYTES
+        deadline = time.monotonic() + LOG_REPLY_SEC
+        for row in rows:
+            try:
+                name = validate_app_name(str(row["name"]))
+                tail = max(1, min(MAX_LOG_TAIL_LINES, int(row.get("tail") or 200)))
+                known = str(row.get("mark") or "")
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                return 400, {"error": "Each app needs a valid name and tail"}
+            if apps and time.monotonic() >= deadline:
+                later.append(name)
+                continue
+            with self._lock:
+                svc = self._services.get(name)
+            if svc is None:
+                apps[name] = {"error": f"Managed service '{name}' not found"}
+                continue
+            try:
+                mark, text = self._read_service_logs(svc, tail, known)
+            except (OSError, subprocess.SubprocessError) as exc:
+                apps[name] = {"error": f"logs failed: {exc}"[:300]}
+                continue
+            entry: dict[str, Any] = {"mark": mark, "adapter": svc.adapter, "pid_or_id": svc.pid_or_id,
+                                     "deployment_id": svc.manifest.get("_deployment_id", "")}
+            if text is None:
+                entry["same"] = True
+            else:
+                size = len(json.dumps(text))
+                if size > left and apps:
+                    later.append(name)
+                    continue
+                while size > MAX_LOG_REPLY_BYTES:  # control characters grow sixfold in JSON
+                    text = text[len(text) // 2:]
+                    size = len(json.dumps(text))
+                left -= size
+                entry["logs"] = text
+            apps[name] = entry
+        return 200, {"node_id": self.worker_state.node_id, "apps": apps, "later": later}
+
+    def _read_service_logs(self, svc: ManagedService, n_lines: int, known: str = "") -> tuple[str, str | None]:
+        """`(mark, last lines)` of an app's log; None instead of the lines when `known` is still its mark."""
+
+        def file_mark(path: Path) -> str:
+            st = path.stat()
+            return f"{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}-{n_lines}"
+
+        if svc.adapter != "tier3_docker":
+            path = self.logs_dir / f"{svc.name}.log"
+            try:
+                mark = file_mark(path)
+            except OSError:
+                mark = ""
+            return mark, None if mark and mark == known else read_tail_bounded(path, tail=n_lines)
+
+        eng = self._container_engine()
+        if eng is None:
+            return "", ""
+        log_file = self._podman_log_file(eng, svc.name)
+        if log_file is not None:
+            from .container_engine import read_podman_log
+
+            try:
+                mark = file_mark(log_file)
+                return mark, None if mark == known else read_podman_log(log_file, n_lines, MAX_LOG_TAIL_BYTES).strip()
+            except (OSError, ValueError):
+                with self._lock:
+                    self._log_files.pop(svc.name, None)
+        text = self._container_logs(eng, f"pc-app-{svc.name}", n_lines)
+        seen = [svc.manifest.get("_deployment_id", ""), svc.pid_or_id[:12], n_lines, text]
+        mark = hashlib.sha256(json.dumps(seen).encode("utf-8")).hexdigest()[:32]
+        return mark, None if mark == known else text
+
+    def _podman_log_file(self, eng: Any, name: str) -> Path | None:
+        """Where Podman writes this container's log, if this worker may read it there.
+
+        A follower asks every 1.5 s for every app: too often to start `podman logs` each time.
+        """
+        if eng.kind == "docker":
+            return None
+        with self._lock:
+            generation = self._service_generations.get(name, 0)
+            cached = self._log_files.get(name)
+        if cached is not None and cached[0] == generation:
+            return cached[1]
+        try:
+            res = self._cmd_runner(
+                eng.argv(["inspect", "--type", "container", "--format",
+                          "{{.HostConfig.LogConfig.Type}}|{{.HostConfig.LogConfig.Path}}", f"pc-app-{name}"]),
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        kind, _, raw = (res.stdout or "").strip().partition("|")
+        if res.returncode != 0:
+            return None
+        path: Path | None = None
+        if kind in {"json-file", "k8s-file"} and raw.startswith("/"):
+            path = Path(eng.chroot_path or "/") / raw.lstrip("/")
+            if not os.access(path, os.R_OK):
+                path = None
+        with self._lock:
+            self._log_files[name] = (generation, path)
+        return path
+
+    def _engine_socket(self, eng: Any) -> str:
+        """The engine's socket when it can be asked directly instead of by starting its CLI, else ""."""
+        return str(getattr(eng, "socket_path", "") or "") if self._cmd_runner is subprocess.run else ""
+
+    def _container_logs(self, eng: Any, cname: str, n_lines: int) -> str:
+        """The last lines a container wrote, stdout and stderr in the order they were written.
+
+        That order matters to a viewer who follows the log: with all of stderr behind all of stdout, every new
+        line lands in the middle, and the Master would take the whole tail for new.
+        """
+        sock = self._engine_socket(eng)
+        if sock:
+            from .container_engine import logs_over_socket
+
+            try:
+                return logs_over_socket(sock, cname, n_lines, 10.0, MAX_LOG_TAIL_BYTES).strip()
+            except socket.timeout:
+                raise  # the engine hangs: its CLI would too
+            except (OSError, ValueError):
+                pass
+        res = self._cmd_runner(
+            eng.argv(["logs", "--tail", str(n_lines), cname]),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=10.0,
+        )
+        combined = (res.stdout or "").strip()
+        raw_b = combined.encode("utf-8", errors="replace")
+        if len(raw_b) > MAX_LOG_TAIL_BYTES:
+            combined = raw_b[-MAX_LOG_TAIL_BYTES:].decode("utf-8", errors="ignore")
+        return combined
 
     def audit_containers(self) -> dict[str, Any]:
         """Audit running Tier 3 Docker containers for `no-new-privileges`, memory cap, and PIDs limit."""
@@ -2257,8 +2418,28 @@ class ServiceSupervisor:
         return resolve_container_engine(chroot_path=self._default_chroot_path, data_root=self.docker_data_root,
                                         find=find_executable)
 
+    def _ask_engine(self, eng: Any, method: str, path: str, timeout_sec: float) -> int | None:
+        """HTTP status of one request to the engine's socket; None when its CLI has to do it instead.
+
+        Raises socket.timeout when the engine hangs.
+        """
+        sock = self._engine_socket(eng)
+        if not sock:
+            return None
+        from .container_engine import request_over_socket
+
+        try:
+            return request_over_socket(sock, method, path, timeout_sec)
+        except socket.timeout:
+            raise
+        except (OSError, ValueError):
+            return None
+
     def _image_present(self, eng: Any, image: str) -> bool:
         try:
+            status = self._ask_engine(eng, "GET", f"/images/{image}/json", 20.0)
+            if status in (200, 404):
+                return status == 200
             res = self._cmd_runner(eng.argv(["image", "inspect", "--format", "{{.Id}}", image]),
                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
         except (OSError, subprocess.SubprocessError):
@@ -2885,6 +3066,15 @@ class ServiceSupervisor:
                     return True
                 if not re.fullmatch(r"[a-f0-9]{64}", target):
                     return False
+            # "Already stopped" (304) is as good as stopped, and "no such container" (404) as good as removed.
+            if subcmd == "stop":
+                status = self._ask_engine(eng, "POST", f"/containers/{target}/stop", 20.0)
+                if status in (204, 304, 404):
+                    return status != 404
+            elif subcmd == "rm":
+                status = self._ask_engine(eng, "DELETE", f"/containers/{target}?force=1", 20.0)
+                if status in (204, 404):
+                    return True
             args = eng.argv(["rm", "-f", target] if subcmd == "rm" else [subcmd, target])
             res = self._cmd_runner(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
             # A retry after Docker already removed the named container can finish local cleanup.
@@ -2897,6 +3087,36 @@ class ServiceSupervisor:
         except (OSError, subprocess.SubprocessError):
             return False
 
+    def _note_container_process(self, name: str, pid: int, cid: str, generation: int, deployment: str) -> None:
+        """Remember the main process of a container that was just seen running; see `_container_unchanged`."""
+        started = _process_start(pid)
+        try:
+            # Only if it is this container's process here: a PID from another PID namespace names some other process.
+            ours = bool(started) and len(cid) >= 12 and cid in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            ours = False
+        with self._lock:
+            if ours:
+                self._container_procs[name] = (pid, started, generation, deployment, time.monotonic())
+            else:
+                self._container_procs.pop(name, None)
+
+    def _container_unchanged(self, name: str) -> bool:
+        """Whether the container last seen running still is, told from its main process instead of by its engine.
+
+        Without a socket every question costs a `podman` start (on a Tier 2 phone also `su` and `chroot`), every few
+        seconds. A container that stops, restarts or is replaced loses its process, so as long as that one lives
+        its status, restart count and ID are what they were. The engine is still asked once a minute.
+        """
+        with self._lock:
+            svc = self._services.get(name)
+            seen = self._container_procs.get(name)
+            if (svc is None or seen is None or svc.status != "running" or self._last_inspect_ok.get(name) is not True
+                    or seen[2:4] != (self._service_generations.get(name, 0), str(svc.manifest.get("_deployment_id", "")))
+                    or time.monotonic() - seen[4] >= CONTAINER_RECHECK_SEC):
+                return False
+        return _process_start(seen[0]) == seen[1]
+
     def _inspect_together(self, names: list[str], timeout_sec: float) -> dict[str, tuple[str, int, str]]:
         """`{app: (output line, generation, deployment)}` for every container one `inspect` call could answer for."""
         eng = self._container_engine()
@@ -2907,11 +3127,12 @@ class ServiceSupervisor:
                 n: (self._service_generations.get(n, 0), str(self._services[n].manifest.get("_deployment_id", "")))
                 for n in names if n in self._services
             }
-        if self._cmd_runner is subprocess.run and getattr(eng, "socket_path", ""):
+        sock = self._engine_socket(eng)
+        if sock:
             from .container_engine import inspect_over_socket
 
             try:
-                lines = inspect_over_socket(eng.socket_path, [f"pc-app-{n}" for n in gens], max(0.5, timeout_sec))
+                lines = inspect_over_socket(sock, [f"pc-app-{n}" for n in gens], max(0.5, timeout_sec))
             except socket.timeout:
                 return {}  # the engine hangs: its CLI would too
             except (OSError, ValueError):
@@ -2922,7 +3143,7 @@ class ServiceSupervisor:
             return {}
         try:
             res = self._cmd_runner(
-                eng.argv(["inspect", "--format", "{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}",
+                eng.argv(["inspect", "--format", "{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}|{{.State.Pid}}",
                           *(f"pc-app-{n}" for n in gens)]),
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=max(0.5, timeout_sec),
             )
@@ -2933,7 +3154,7 @@ class ServiceSupervisor:
         for line in (res.stdout or "").splitlines():
             cname, sep, rest = line.strip().lstrip("/").partition("|")
             name = cname[len("pc-app-"):] if cname.startswith("pc-app-") else ""
-            if sep and name in gens and rest.count("|") == 2:
+            if sep and name in gens and rest.count("|") in (2, 3):
                 out[name] = (rest, *gens[name])
         return out
 
@@ -2970,7 +3191,7 @@ class ServiceSupervisor:
                 line = sample[0]
             else:
                 res = self._cmd_runner(
-                    eng.argv(["inspect", "--format", "{{.State.Status}}|{{.RestartCount}}|{{.Id}}", cname]),
+                    eng.argv(["inspect", "--format", "{{.State.Status}}|{{.RestartCount}}|{{.Id}}|{{.State.Pid}}", cname]),
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -2984,6 +3205,7 @@ class ServiceSupervisor:
             d_st = (parts[0] if parts else "").lower()
             r_cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
             cid = parts[2][:12] if len(parts) > 2 else ""
+            pid = int(parts[3]) if d_st == "running" and len(parts) > 3 and parts[3].isdigit() else 0
             with self._lock:
                 svc = self._services.get(name)
                 if (
@@ -3006,6 +3228,8 @@ class ServiceSupervisor:
                     svc.status = "restarting"
                 elif d_st in {"exited", "dead"}:
                     svc.status = "stopped" if svc.desired_state == "stopped" else "failed"
+            if pid > 0:  # an engine asked over its socket does not tell the PID, and is cheap to ask again
+                self._note_container_process(name, pid, parts[2], captured_gen, captured_dep_id)
             return True
         except (OSError, subprocess.SubprocessError, ValueError):
             _mark_inspect_failed()
@@ -3392,16 +3616,20 @@ class ServiceSupervisor:
     # Persistent Profile Vault Helpers & Non-Destructive Reload Reconcile
     # ------------------------------------------------------------------
 
+    collects_into = True  # `collect_app_backup_entries` takes `into`
+
     def collect_app_backup_entries(
         self,
         name: str,
         *,
         max_bytes: int = 256 * 1024 * 1024,
         report: dict[str, Any] | None = None,
+        into: Any = None,
     ) -> tuple[dict[str, bytes], bool, str]:
         """Collect bounded persistent config/data for a registered service without stopping it.
 
         Returns `(entries_dict, truncated, warning_str)`. Keys are under `appdata/<name>/...`.
+        With `into`, each file goes to `into[key]` as soon as it was read, and is not kept here.
         An optional report distinguishes intentional exclusions from missing required data.
         """
 
@@ -3434,7 +3662,7 @@ class ServiceSupervisor:
             persistent_dir = svc.persistent_dir
 
         cap = max(64 * 1024, int(max_bytes))
-        entries: dict[str, bytes] = {}
+        entries: Any = {} if into is None else into
         meta_bytes = (json.dumps(meta_dict, indent=2) + "\n").encode("utf-8")
         entries[f"appdata/{clean}/meta.json"] = meta_bytes
         used = len(meta_bytes)
@@ -3503,7 +3731,7 @@ class ServiceSupervisor:
         if reasons.keys() - {"size_limit", "metadata_over_limit"}:
             details = ", ".join(f"{n} {reason.replace('_', ' ')}" for reason, n in sorted(reasons.items()))
             warning = f"App '{clean}' collection failed ({details})."
-        return entries, truncated, warning
+        return (entries if into is None else {}), truncated, warning
 
     def restore_new_app(self, app: str, entries: dict[str, bytes]) -> int:
         """Publish one complete, unregistered volume. Never merge with a previous installation."""
