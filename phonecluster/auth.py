@@ -773,15 +773,17 @@ class ReplayCache:
         """Atomically record `nonce` and return True if fresh, False if already replayed."""
         now = time.monotonic()
         with self._lock:
+            # Oldest first, so a worker polled for weeks holds minutes of nonces, not `max_entries` of them.
+            while self._seen:
+                oldest_nonce = next(iter(self._seen))
+                if self._seen[oldest_nonce] > now:
+                    break
+                del self._seen[oldest_nonce]
             if len(self._seen) >= self.max_entries:
-                expired = [k for k, exp in self._seen.items() if exp <= now]
-                for k in expired:
+                # Drop oldest quarter if flooded within window
+                oldest = sorted(self._seen.items(), key=lambda kv: kv[1])[: self.max_entries // 4]
+                for k, _ in oldest:
                     self._seen.pop(k, None)
-                if len(self._seen) >= self.max_entries:
-                    # Drop oldest quarter if flooded within window
-                    oldest = sorted(self._seen.items(), key=lambda kv: kv[1])[: self.max_entries // 4]
-                    for k, _ in oldest:
-                        self._seen.pop(k, None)
             exp = self._seen.get(nonce)
             if exp is not None and exp > now:
                 return False
