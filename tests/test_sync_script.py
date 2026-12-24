@@ -177,10 +177,11 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
             self.assertEqual(len({c["host"] for c in calls if c["path"] == path and c["host"]}), 1)
 
     def test_after_a_failure_no_further_phone_is_started(self) -> None:
-        code, lines, err = self._sync(7, {"192.0.2.20": "full"})
+        code, lines, err = self._sync(7, {"192.0.2.20": "full", "192.0.2.22": "full"})
         self.assertEqual(code, 1)
         self.assertIn("No space left on 192.0.2.20", err)
-        self.assertEqual(lines, self._report(1)[:1] + self._report(2, 3, 4))
+        self.assertIn("sync failed for: node1 node3 (", err.splitlines()[-1])  # not buried under the later phones
+        self.assertEqual(lines, self._report(1)[:1] + self._report(2) + self._report(3)[:1] + self._report(4))
         self.assertEqual({c["host"] for c in self._calls()} - {""}, set(self.hosts[:4]))
 
     def test_an_interrupted_sync_closes_every_connection(self) -> None:

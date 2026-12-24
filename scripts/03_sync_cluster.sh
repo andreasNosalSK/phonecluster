@@ -177,6 +177,7 @@ JOB_NEXT=0
 JOB_PIDS=()
 JOB_NODES=()
 SYNC_RC=0
+FAILED_NODES=""
 
 # Ends the jobs that still run when the sync itself is interrupted. Each one closes its own SSH connection.
 stop_jobs() {
@@ -218,11 +219,15 @@ report_oldest_job() {
   # Do this phone again where ssh can ask, unless another phone already failed.
   if [[ "${rc}" -eq 255 && "${SYNC_RC}" -eq 0 ]]; then
     sync_node_here
-    return 0
+    rc="${SYNC_RC}"
+  else
+    cat "${SSH_DIR}/${job}.out"
+    cat "${SSH_DIR}/${job}.err" >&2
   fi
-  cat "${SSH_DIR}/${job}.out"
-  cat "${SSH_DIR}/${job}.err" >&2
-  if [[ "${SYNC_RC}" -eq 0 ]]; then SYNC_RC="${rc}"; fi
+  if [[ "${rc}" -ne 0 ]]; then
+    FAILED_NODES+=" ${NODE_ID}"
+    if [[ "${SYNC_RC}" -eq 0 ]]; then SYNC_RC="${rc}"; fi
+  fi
 }
 
 # Reports jobs until at most $1 are left. After a failure, waits for every started job and ends the sync.
@@ -231,6 +236,7 @@ report_jobs() {
     report_oldest_job
     if [[ "${SYNC_RC}" -ne 0 ]]; then
       while (( JOB_NEXT > JOB_FIRST )); do report_oldest_job; done
+      echo "Error: sync failed for:${FAILED_NODES} (see the messages above). Phones not listed above were not synced." >&2
       exit "${SYNC_RC}"
     fi
   done
