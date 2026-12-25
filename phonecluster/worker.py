@@ -351,6 +351,14 @@ class WorkerState:
             pass
         return False
 
+    def is_known_client(self, client_ip: str) -> bool:
+        """Like `is_client_ip_allowed`, but never waits for DNS: for the thread that accepts every connection."""
+        with self.lock:
+            if not self.allowed_client_ips:
+                return True
+            exact_ips, networks = self._allowed_exact_ips, self._allowed_networks
+        return self._match_allowed_client(client_ip, exact_ips, networks)
+
     def is_client_ip_allowed(self, client_ip: str) -> bool:
         """Return True if `client_ip` satisfies the optional Master source-IP allowlist."""
         with self.lock:
@@ -2069,6 +2077,7 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
         self._conn_sem = threading.BoundedSemaphore(max(64, int(state.max_concurrency) * 2 + 16))
         self._ip_conns_lock = threading.Lock()
         self._ip_conns: dict[str, int] = {}
+        self._conn_keys: dict[Any, str] = {}  # which place each open connection holds
         self._max_conns_per_ip = max(16, int(state.max_concurrency) + 16)
         self._max_conns_loopback = max(48, int(state.max_concurrency) * 2 + 16)
         clean_host = normalize_host(str(server_address[0])) or "0.0.0.0"
@@ -2424,6 +2433,8 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
     def _acquire_ip_slot(self, client_ip: str) -> str | None:
         key = AuthRateLimiter._norm_ip(client_ip)
         is_lb = key in {"127.0.0.1", "::1"} or key.startswith("127.")
+        if not is_lb and not self.state.is_known_client(client_ip):
+            key = "strangers"  # they only get a refusal, and share the places of one address for that
         dyn_cap = max(self._max_conns_per_ip, int(self.state.max_concurrency) + 16)
         cap = max(self._max_conns_loopback, dyn_cap) if is_lb else dyn_cap
         with self._ip_conns_lock:
@@ -2450,15 +2461,20 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
             self._release_ip_slot(ip_key)
             self.shutdown_request(request)
             return
+        with self._ip_conns_lock:
+            self._conn_keys[client_address] = ip_key
         try:
             super().process_request(request, client_address)
         except Exception:
+            with self._ip_conns_lock:
+                self._conn_keys.pop(client_address, None)
             self._conn_sem.release()
             self._release_ip_slot(ip_key)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
-        ip_key = AuthRateLimiter._norm_ip(str(client_address[0]))
+        with self._ip_conns_lock:
+            ip_key = self._conn_keys.pop(client_address, "")
         try:
             super().process_request_thread(request, client_address)
         finally:

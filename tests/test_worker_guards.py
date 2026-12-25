@@ -68,5 +68,41 @@ class EmptyBatteryTests(test_worker_start.StartFixture):
         self.assertEqual(started, ["zdb"])
 
 
+class ConnectionTests(unittest.TestCase):
+    def server(self, **kw) -> WorkerHTTPServer:
+        state = WorkerState("n1", "worker", "tok-12345678", SafetyConfig(), health_provider=lambda: {}, **kw)
+        srv = WorkerHTTPServer(("127.0.0.1", 0), state)
+        self.addCleanup(srv.server_close)
+        return srv
+
+    def test_refused_addresses_leave_room_for_the_master(self) -> None:
+        srv = self.server(allowed_client_ips={"127.0.0.1", "192.0.2.1"})
+        got = 0
+        for host in range(10, 90):  # many addresses, a few connections each
+            for _ in range(4):
+                got += srv._acquire_ip_slot(f"198.51.100.{host}") is not None
+        self.assertLess(got, 64 - srv._max_conns_per_ip, "strangers hold every connection")
+        self.assertIsNotNone(srv._acquire_ip_slot("192.0.2.1"))
+
+    def test_a_connection_gives_its_place_back_when_the_allowed_addresses_change(self) -> None:
+        srv = self.server(allowed_client_ips={"192.0.2.1"})
+        entered, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def wait(*_a) -> None:
+            entered.set()
+            go.wait(20)
+
+        with mock.patch.object(srv, "finish_request", wait):
+            a, b = socket.socketpair()
+            self.addCleanup(b.close)
+            srv.process_request(a, ("198.51.100.7", 5))
+            self.assertTrue(entered.wait(5))
+            srv.state.allowed_client_ips = set()
+            srv.state._compile_allowed_clients()
+            go.set()
+            soon(lambda: not srv._ip_conns, "the place")
+
+
 if __name__ == "__main__":
     unittest.main()
