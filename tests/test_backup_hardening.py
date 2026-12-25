@@ -408,6 +408,32 @@ class StandbyTests(ClusterFixture):
         self.assertEqual(res["error"], "ssh: no route to host")
 
 
+class OlderCommandsTests(unittest.TestCase):
+    """`pc backup sync` and `pc backup verify --vault-dir`."""
+
+    def test_an_empty_source_does_not_empty_the_other_side(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "lost+found").mkdir()  # as left behind by a drive that is not mounted
+            calls = []
+
+            def run(argv, **_kw):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            for backend, dest in (("rclone", "remote:pc"), ("sftp", "box.example:pc")):
+                res = sync_backups_offsite(td, backend=backend, destination=dest, runner=run)
+                self.assertFalse(res["ok"])
+                self.assertIn("no backup", res["error"])
+            self.assertEqual(calls, [])
+            (Path(td) / "apps" / "db").mkdir(parents=True)
+            (Path(td) / "apps" / "db" / "snap-1.tar.gz").write_bytes(b"x")
+            self.assertTrue(sync_backups_offsite(td, backend="rclone", destination="remote:pc", runner=run)["ok"])
+
+    def test_a_folder_without_backups_is_not_ok(self):
+        with tempfile.TemporaryDirectory() as td:
+            res = verify_vault_backups(td)
+        self.assertFalse(res["ok"])
+        self.assertIn("no backup", res["errors"][0])
 
 
 if __name__ == "__main__":

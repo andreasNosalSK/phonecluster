@@ -338,8 +338,12 @@ def verify_vault_backups(
     results = [verify_backup_archive(arc, key_bytes=key_bytes) for arc in selected]
     passed = sum(1 for r in results if r["ok"])
     failed = len(results) - passed
+    errors = [f"{Path(r['archive_path']).name}: {err}" for r in results for err in r["errors"]]
+    if not results:
+        errors.append(f"There is no backup in {base}. Is its drive mounted?")
     return {
-        "ok": failed == 0,
+        "ok": not errors and failed == 0,
+        "errors": errors,
         "vault_dir": str(base),
         "checked_count": len(results),
         "passed_count": passed,
@@ -482,6 +486,20 @@ def sync_backups_offsite(
             raise RuntimeError("Refusing to execute sync command: secret value detected in argv")
 
     run_fn = runner if runner is not None else subprocess.run
+    found = files_planned if clean_backend == "sftp" else any(files for _dir, _dirs, files in os.walk(src_resolved))
+    if not found:  # `rclone sync` makes the other side the same, so it would delete every copy there
+        return {
+            "ok": False,
+            "backend": clean_backend,
+            "destination": clean_dest,
+            "dry_run": bool(dry_run),
+            "returncode": -1,
+            "command_preview": [],
+            "files_planned": [],
+            "stdout": "",
+            "stderr": "",
+            "error": f"There is no backup in {src_resolved}, so nothing was changed. Is its drive mounted?",
+        }
     preview = [_redact_text(a, secret_vals) for a in argv]
 
     try:
