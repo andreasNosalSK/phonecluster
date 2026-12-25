@@ -11,10 +11,12 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 from phonecluster.auth import build_direct_opener, build_webhook_opener
+from phonecluster.power import _build_lan_opener
 from phonecluster.tls_ca import build_ingress_server_ssl_context, init_local_cluster_ca
 from phonecluster.workertls import build_worker_opener
 
@@ -46,7 +48,7 @@ class TestLateCertificates(unittest.TestCase):
             "loads = []\n"
             "real = ssl.SSLContext.load_default_certs\n"
             "ssl.SSLContext.load_default_certs = lambda self, *a, **k: (loads.append(1), real(self, *a, **k))[1]\n"
-            "import phonecluster.transport, phonecluster.pairing\n"
+            "import phonecluster.transport, phonecluster.pairing, phonecluster.charge_loop\n"
             "from phonecluster.auth import build_direct_opener, build_webhook_opener\n"
             "from phonecluster.workertls import build_worker_opener\n"
             "build_direct_opener(); build_webhook_opener(); build_worker_opener()\n"
@@ -67,7 +69,10 @@ class TestLateCertificates(unittest.TestCase):
             threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             self.addCleanup(server.shutdown)
             url = f"https://localhost:{server.server_address[1]}/"
-            for build in (build_direct_opener, build_webhook_opener):
+            def smart_plug_opener() -> urllib.request.OpenerDirector:
+                return _build_lan_opener(allow_loopback=True)
+
+            for build in (build_direct_opener, build_webhook_opener, smart_plug_opener):
                 with self.subTest(build.__name__):
                     opener = build()
                     for _ in range(2):

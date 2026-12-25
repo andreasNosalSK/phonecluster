@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from .auth import _NoRedirectHandler, _embedded_ipv4s, safe_json_dumps
+from .auth import _LateHTTPSHandler, _NoRedirectHandler, _embedded_ipv4s, safe_json_dumps
 from .battery_guard import extract_battery_details
 from .state_vault import _atomic_write_bytes
 
@@ -243,8 +243,9 @@ def _build_lan_opener(*, allow_loopback: bool = False) -> urllib.request.OpenerD
                 req,
             )
 
-    class _HTTPSHandler(urllib.request.HTTPSHandler):
+    class _HTTPSHandler(_LateHTTPSHandler):
         def https_open(self, req: Any) -> Any:
+            self._prepare_tls()
             return self.do_open(
                 lambda h, **kw: _LanHTTPSConnection(h, _pc_allow_loopback=allow_loopback, **kw),
                 req,
