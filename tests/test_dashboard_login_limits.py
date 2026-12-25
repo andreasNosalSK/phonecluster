@@ -64,6 +64,14 @@ class DashboardLoginTest(unittest.TestCase):
             self.assertEqual(self.ask(token="wrong"), 401)
         self.assertEqual(self.ask(), 429)
 
+    def test_a_replaced_token_ends_at_once_for_changes_too(self) -> None:
+        change = "/api/gateway/logs/clear"
+        self.assertEqual(self.ask(change, method="POST"), 200)
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.path.write_text(json.dumps({**saved, "auth_token": NEW_TOKEN}), encoding="utf-8")
+        self.assertEqual(self.ask(change, method="POST"), 401)
+        self.assertEqual(self.ask(change, token=NEW_TOKEN, method="POST"), 200)
+
 
 if __name__ == "__main__":
     unittest.main()

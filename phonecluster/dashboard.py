@@ -16528,6 +16528,20 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             return False
         return self._config_reloader.check_and_reload()
 
+    def reload_if_token_changed(self) -> None:
+        """Before a change: use the token saved in `config_path`, which `pc dashboard-login rotate` may have replaced.
+
+        Other edits of the file are left for `save_config`, which refuses to write over them.
+        """
+        if self.config_path is None:
+            return
+        try:
+            saved = json.loads(Path(self.config_path).expanduser().read_text(encoding="utf-8")).get("auth_token")
+        except (OSError, ValueError, AttributeError, RecursionError):
+            return
+        if isinstance(saved, str) and saved.strip() != self.controller.config.auth_token:
+            self.maybe_reload_config()
+
     def _live_config_sig(self) -> tuple[Any, ...]:
         """Cheap fingerprint of config / TLS metadata that affects `/api/live` payloads."""
         with self.controller.config_lock:
@@ -18627,6 +18641,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._check_same_origin():
             return
+        self.server.reload_if_token_changed()
         if not self._require_auth():
             return
         body_cap = (
