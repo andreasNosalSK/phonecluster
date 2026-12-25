@@ -41,6 +41,7 @@ from .auth import (
     AuthRateLimiter,
     _is_webhook_ip_disallowed,
     build_webhook_opener,
+    extract_bearer_token,
     is_allowed_http_host,
     is_webhook_target_unsafe,
     parse_strict_content_length,
@@ -17369,7 +17370,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _require_auth(self) -> bool:
         client_ip = normalize_host(str(self.client_address[0]))
-        blocked, retry_after = self.server.rate_limiter.is_blocked(client_ip)
+        # Any web page can make the owner's browser send requests without a token, but none with one. They are
+        # counted on their own, so such a page cannot lock the owner out.
+        counted_as = client_ip if extract_bearer_token(self.headers) else f"no token {AuthRateLimiter._norm_ip(client_ip)}"
+        blocked, retry_after = self.server.rate_limiter.is_blocked(counted_as)
         if blocked:
             self._send_json(
                 HTTPStatus.TOO_MANY_REQUESTS,
@@ -17377,7 +17381,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return False
         if not verify_token(self.headers, self.server.controller.config.auth_token):
-            self.server.rate_limiter.record_failure(client_ip)
+            self.server.rate_limiter.record_failure(counted_as)
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized (invalid or missing auth_token)"})
             return False
         self.server.rate_limiter.record_success(client_ip)

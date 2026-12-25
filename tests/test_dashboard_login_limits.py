@@ -51,6 +51,19 @@ class DashboardLoginTest(unittest.TestCase):
                 self.assertEqual(self.ask(token="\u00e9"), 401)
         self.assertEqual(self.ask(token="\u00e9"), 429)  # it counts as a guess like any other
 
+    def test_requests_without_a_token_do_not_lock_the_owner_out(self) -> None:
+        # What <img src="http://192.168.1.5:8080/api/auth/verify"> on any web page does: over plain HTTP a browser
+        # sends neither Origin nor Sec-Fetch-Site with it, and it comes from the owner's own address.
+        for _ in range(10):
+            self.assertEqual(self.ask(token=""), 401)
+        self.assertEqual(self.ask(token=""), 429)
+        self.assertEqual(self.ask(), 200)
+
+    def test_wrong_tokens_still_block_the_right_one(self) -> None:
+        for _ in range(10):
+            self.assertEqual(self.ask(token="wrong"), 401)
+        self.assertEqual(self.ask(), 429)
+
 
 if __name__ == "__main__":
     unittest.main()
