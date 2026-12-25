@@ -344,6 +344,15 @@ with tarfile.open(archive, "r") as tf:
             if cur.is_symlink():
                 raise SystemExit(f"Refusing to extract through symlink: {cur}")'
 
+# Moves unpacked files over the installed ones. This needs no more disk space and replaces each file whole.
+ARCHIVE_MOVE='import os, sys
+stage, dest = sys.argv[1:]
+for folder, _, names in os.walk(stage):
+    target = os.path.join(dest, os.path.relpath(folder, stage))
+    os.makedirs(target, exist_ok=True)
+    for name in names:
+        os.replace(os.path.join(folder, name), os.path.join(target, name))'
+
 # Ends a Master worker that was started by hand or by an earlier sync, so the new one gets the port.
 stop_plain_local_worker() {
   local OLD_PID OLD_CMDLINE SHOULD_KILL NODE_ID_RE
@@ -417,7 +426,8 @@ sync_remote_node() {
   REMOTE_UNPACK="${REMOTE_PATH}
 mkdir -p \"\$RDIR/config\" \"\$RDIR/logs\"
 ARCHIVE=\$(mktemp \"\$RDIR/.phonecluster-sync.XXXXXX\")
-trap 'rm -f -- \"\$ARCHIVE\"' 0
+STAGE=\$(mktemp -d \"\$RDIR/.phonecluster-sync.XXXXXX\")
+trap 'rm -rf -- \"\$ARCHIVE\" \"\$STAGE\"' 0
 cat > \"\$ARCHIVE\"
 CHECKSUM=\$(python3 -c '${ARCHIVE_HASH_CODE}' \"\$ARCHIVE\")
 if [ \"\$CHECKSUM\" != '${ARCHIVE_SHA}' ]; then
@@ -430,10 +440,11 @@ if tar --help 2>&1 | grep -q -- '--warning'; then
     TAR_EXTRA='--warning=no-timestamp'
 fi
 if [ -n \"\$TAR_EXTRA\" ]; then
-    tar \"\$TAR_EXTRA\" -xf \"\$ARCHIVE\" -C \"\$RDIR\"
+    tar \"\$TAR_EXTRA\" -xf \"\$ARCHIVE\" -C \"\$STAGE\"
 else
-    tar -xf \"\$ARCHIVE\" -C \"\$RDIR\"
+    tar -xf \"\$ARCHIVE\" -C \"\$STAGE\"
 fi
+python3 -c '${ARCHIVE_MOVE}' \"\$STAGE\" \"\$RDIR\"
 cd \"\$RDIR\"
 python3 -m phonecluster.config_transfer config/cluster.json"
   REMOTE_REVISION="$(

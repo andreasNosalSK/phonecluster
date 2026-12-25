@@ -201,6 +201,73 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         self.assertEqual(list((self.root / "t").iterdir()), [])
 
 
+# Runs the commands for real, in the phone's own HOME; "tar" there is the shim below.
+LOCAL_SSH = """
+import os, subprocess, sys
+root = os.environ["PC_TEST_ROOT"]
+if "-O" in sys.argv:
+    sys.exit(0)
+if sys.argv[-1].startswith("bash -s"):  # starts the worker: not needed here
+    sys.stdin.buffer.read()
+    sys.exit(0)
+env = {**os.environ, "HOME": root + "/phone", "PATH": root + "/phone-bin:" + os.environ["PATH"]}
+sys.exit(subprocess.run(["bash", "-c", sys.argv[-1]], env=env, cwd=root + "/phone").returncode)
+"""
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("tar") and shutil.which("gzip"), "needs bash, tar and gzip")
+class TestPhoneWithAFullDisk(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for name in ("bin", "phone-bin", "t", "phone/phonecluster/phonecluster"):
+            (self.root / name).mkdir(parents=True)
+        self._program("bin/ssh", LOCAL_SSH)
+        self.code = self.root / "phone" / "phonecluster"
+        (self.code / "phonecluster" / "worker.py").write_text("# the version that runs now\n", encoding="utf-8")
+        (self.code / "phonecluster" / "mine.txt").write_text("keep", encoding="utf-8")
+
+    def _program(self, name: str, source: str) -> None:
+        path = self.root / name
+        path.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+        path.chmod(0o700)
+
+    def _sync(self) -> subprocess.CompletedProcess:
+        cfg = self.root / "cluster.json"
+        save_config(create_default_config(master_host="192.0.2.10", worker_hosts=["192.0.2.11"]), cfg)
+        env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+               "TMPDIR": str(self.root / "t"), "PC_TEST_ROOT": str(self.root)}
+        return subprocess.run(["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(cfg),
+                               "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_running_version_stays_whole_when_the_new_one_does_not_fit(self) -> None:
+        real_tar = shutil.which("tar")
+        self._program("phone-bin/tar", f"""
+import pathlib, subprocess, sys
+if "-C" not in sys.argv:
+    sys.exit(subprocess.run([{real_tar!r}, *sys.argv[1:]]).returncode)
+subprocess.run([{real_tar!r}, *sys.argv[1:]], check=True)
+(pathlib.Path(sys.argv[sys.argv.index("-C") + 1]) / "phonecluster" / "worker.py").write_text("")
+sys.exit("tar: phonecluster/worker.py: Cannot write: No space left on device")
+""")
+        res = self._sync()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("No space left on device", res.stderr)
+        self.assertEqual((self.code / "phonecluster" / "worker.py").read_text(encoding="utf-8"),
+                         "# the version that runs now\n")
+        self.assertEqual(list(self.code.glob(".phonecluster-sync*")), [], "the phone's disk is still full")
+
+    def test_new_code_arrives_and_other_files_stay(self) -> None:
+        res = self._sync()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for name in ("phonecluster/worker.py", "phonecluster_cli.py", "scripts/02_termux_node_setup.sh"):
+            self.assertEqual((self.code / name).read_bytes(), (REPO / name).read_bytes(), name)
+            self.assertEqual((self.code / name).stat().st_mode & 0o111, (REPO / name).stat().st_mode & 0o111, name)
+        self.assertEqual((self.code / "phonecluster" / "mine.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual(list(self.code.glob(".phonecluster-sync*")), [])
+
+
 class TestCopy(unittest.TestCase):
     def test_copy_does_not_wait_long_for_a_phone_that_is_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
