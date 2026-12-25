@@ -311,6 +311,23 @@ class PowerCutTests(unittest.TestCase):
         self.steady.advance(600)
         self.assertEqual(guard.hold_reason(), "")
 
+    def test_apps_whose_pause_outlasts_the_power_cut_start_again(self) -> None:
+        """An older phone does not remember why an app was stopped, and stopping it can take longer than the cut."""
+        self.phones.old = {"a", "b"}
+        guard = _guard(self.phones, self.dir)
+        self.lose_power()
+        self.run_for(guard, 50)
+        late: list = []
+        with mock.patch.object(guard, "_launch", side_effect=late.append), mock.patch.object(guard, "_busy", lambda: bool(late)):
+            self.run_for(guard, 30)
+            self.power_back()
+            self.run_for(guard, 80)
+            self.assertEqual((len(late), guard.status()["state"]), (1, "ac_power"))
+            late.pop()()
+        self.assertNotIn("jotty", self.phones.running())
+        self.run_for(guard, 20)
+        self.assertIn("jotty", self.phones.running())
+
 
 if __name__ == "__main__":
     unittest.main()

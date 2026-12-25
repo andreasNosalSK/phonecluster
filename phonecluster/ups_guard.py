@@ -762,6 +762,9 @@ class ClusterUpsGuard:
 
         self._per_node(items, one)
         with self._lock:
+            if self._state == "ac_power" and self._shed_apps:  # the power came back while apps were still being stopped
+                self._ready_to_resume += self._shed_apps
+                self._shed_apps = []
             self._persist_transition_state_locked()
         return done
 
