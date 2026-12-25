@@ -55,6 +55,7 @@ LOG = logging.getLogger("phonecluster.ingress")
 RELAY_CHUNK_BYTES = 64 * 1024
 RELAY_MAX_BUF_BYTES = 64 * 1024
 _RELAY_MAX_BURST_READS = 4
+_TLS_RECORD_BYTES = 16 * 1024  # the most one TLS record can carry
 # Read buffer of a new connection. It grows to RELAY_CHUNK_BYTES once a read fills it, so idle
 # websockets stay small.
 _RELAY_FIRST_CHUNK_BYTES = 8 * 1024
@@ -707,14 +708,23 @@ class TcpIngressProxy:
                 _append_out(dst, data)
                 return False, False
 
-            def _drain_tls_pending() -> bool:
-                """Drain already-decrypted TLS bytes strictly bounded by free buffer space."""
+            def _drain_tls_pending(last_read: int = 0) -> bool:
+                """Drain already-decrypted TLS bytes strictly bounded by free buffer space.
+
+                After a full record (`last_read` bytes) the next one of an upload is usually there too, so up to
+                `_RELAY_MAX_BURST_READS` are read before asking the selector again.
+                """
                 nonlocal last_act
+                burst = 1
                 while (
                     not self._stop.is_set()
                     and not eof_from[active_client]
-                    and active_client.pending() > 0  # type: ignore[attr-defined]
+                    and (
+                        active_client.pending() > 0  # type: ignore[attr-defined]
+                        or (last_read >= _TLS_RECORD_BYTES and burst < _RELAY_MAX_BURST_READS)
+                    )
                 ):
+                    burst += 1
                     free = max_buf - _queued(upstream)
                     if free <= 0:
                         break
@@ -739,6 +749,7 @@ class TcpIngressProxy:
                         break
                     ssl_read_needs_write[active_client] = False
                     last_act = time.monotonic()
+                    last_read = len(chunk)
                     fully_sent, abort_now = _forward_or_buffer(upstream, chunk)
                     if abort_now:
                         return True
@@ -855,7 +866,7 @@ class TcpIngressProxy:
                                     if abort_f:
                                         abort = True
                                         break
-                                    if _drain_tls_pending():
+                                    if _drain_tls_pending(len(chunk)):
                                         abort = True
                                         break
                         else:

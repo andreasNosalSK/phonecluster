@@ -866,6 +866,43 @@ class TestTlsHalfClose(unittest.TestCase):
             proxy.stop()
             srv.close()
 
+    def test_records_that_are_there_are_read_without_asking_again(self) -> None:
+        data = os.urandom(3 * 16384)  # three full TLS records
+        got = bytearray()
+        waits_at_end: list[int] = []
+        waits: list[float | None] = []
+
+        class Spy(ingress_mod.RelaySelector):
+            def select(self, timeout=None):
+                waits.append(timeout)
+                return super().select(timeout)
+
+        def collect(conn: socket.socket) -> None:
+            while len(got) < len(data):
+                got.extend(conn.recv(65536))
+            waits_at_end.append(len(waits))
+            conn.sendall(b"done")
+
+        sent = threading.Event()
+
+        def target() -> tuple[str, int]:
+            sent.wait(5.0)  # the relay starts when the whole upload has arrived
+            return "127.0.0.1", srv.port
+
+        srv = _TcpTestServer(collect)
+        self.addCleanup(srv.close)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port, tls=True), target, ssl_context=self.srv_ctx)
+        with mock.patch.object(ingress_mod, "RelaySelector", Spy):
+            proxy.start()
+            self.addCleanup(proxy.stop)
+            with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as raw:
+                with self.cli_ctx.wrap_socket(raw, server_hostname="localhost") as c:
+                    c.sendall(data)
+                    sent.set()
+                    self.assertEqual(c.recv(64), b"done")
+        self.assertEqual(bytes(got), data)
+        self.assertLessEqual(waits_at_end[0], 2)  # one that found the data, and the one after it
+
     def test_websocket_relay(self) -> None:
         seen: list[bytes] = []
         srv = _TcpTestServer(self._bye_first(seen))
