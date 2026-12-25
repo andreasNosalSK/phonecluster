@@ -214,6 +214,43 @@ def _controller(cfg: Any, saved_state_only: bool) -> Any:
     return MasterController(cfg)
 
 
+# Colours (first group) stay. Everything else that a terminal would obey instead of show goes: whole sequences,
+# such as the ones that set the clipboard or the window title, single control characters, and text direction changes.
+_TERMINAL_CONTROL = (
+    "(\x1b\\[[0-9;]*m)"
+    "|(?:\x1b[\\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\\\|\x9c)?"
+    "|(?:\x1b\\[|\x9b)[0-?]*[ -/]*[@-~]?"
+    "|\x1b[ -/]*[0-~]?"
+    "|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+class _TerminalText:
+    """A terminal for text only: phones answer with names, errors and logs, and must not control the terminal."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._control = re.compile(_TERMINAL_CONTROL)
+
+    def write(self, text: str) -> int:
+        self._stream.write(self._control.sub(lambda m: m.group(1) or "", text))
+        return len(text)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _protect_terminal() -> None:
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is not None and stream.isatty():
+            setattr(sys, name, _TerminalText(stream))
+
+
 def _configure_logging(verbose: bool, is_daemon: bool = False) -> None:
     import logging  # not at the top: help and --version end before this
 
@@ -512,7 +549,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     try:
         while True:
             if sys.stdout.isatty():
-                print("\033[2J\033[H", end="")
+                getattr(sys.stdout, "_stream", sys.stdout).write("\033[2J\033[H")
             print(f"Live Cluster Monitor (every {watch_sec:g}s · Ctrl+C to exit) — {time.strftime('%H:%M:%S')}\n")
             _render_status_once(ctrl, args.json)
             time.sleep(max(0.5, watch_sec))
@@ -9500,6 +9537,9 @@ def main(argv: list[str] | None = None) -> int:
         gc.freeze()  # what is loaded by now stays until the end: no need to search it again and again
         gc.enable()
     subcmd = getattr(args, "subcommand", None)
+    # Only for the program itself. The menu and the live view draw the whole screen and clean what phones send.
+    if argv is None and subcmd not in {None, "menu", "top", "btop"}:
+        _protect_terminal()
     _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway", "ingress"})
     if not subcmd:
         if sys.stdin.isatty():
