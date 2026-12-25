@@ -52,7 +52,7 @@ LOG = logging.getLogger("phonecluster.supervisor")
 
 # Capabilities this worker's supervisor advertises in GET /health (`service_features`). The Master
 # only places a deploy that needs one on workers that list it.
-SERVICE_FEATURES: tuple[str, ...] = ("port_allow_from", "power_hold")
+SERVICE_FEATURES: tuple[str, ...] = ("port_allow_from", "power_hold", "app_upgrade")
 # Guarded ports (allow_from) cut idle TCP connections only after an hour, so they behave like a
 # plain published port for long-lived clients; UDP sessions without traffic expire sooner.
 GUARD_TCP_IDLE_SEC = 3600.0
@@ -1007,7 +1007,7 @@ class ManagedService:
 
     def to_status_dict(self) -> dict[str, Any]:
         uptime = max(0, int(time.time() - self.started_at)) if (self.status == "running" and self.started_at > 0) else 0
-        return {
+        rec = {
             "name": self.name,
             "deployment_id": self.manifest.get("_deployment_id", ""),
             "bootstrap_pending": self.bootstrap_pending,
@@ -1028,6 +1028,14 @@ class ManagedService:
             "secret_refs": list(self.secret_refs),
             "power_hold": self.power_hold,
         }
+        if self.image:
+            rec["image"] = self.image
+        return rec
+
+    @property
+    def image(self) -> str:
+        cfg = (self.manifest.get("adapters") or {}).get("tier3_docker") if self.adapter == "tier3_docker" else None
+        return str(cfg.get("image") or "").strip() if isinstance(cfg, dict) else ""
 
 
 def _free_loopback_port(proto: str, avoid: set[int]) -> int:
@@ -1091,6 +1099,7 @@ def _engine_time(raw: str) -> float | None:
 
 
 IMAGE_PULL_TIMEOUT_SEC = 3600.0  # a large image on a slow line
+PULL_ERROR_KEEP_SEC = 30.0
 IMAGE_WAIT_SEC = 270.0  # the Master waits 320 s for a deploy, and the app still has to start after this
 
 
@@ -1102,6 +1111,20 @@ def _process_start(pid: int) -> str:
         return "" if fields[0] in "ZXx" else fields[19]
     except (OSError, IndexError):
         return ""
+
+
+def _answers(port: int, timeout_sec: float = 1.0) -> bool:
+    """True when an app listens on a local TCP port. An engine accepts connections on a published port before the
+    app listens and then drops them, so a connection that closes at once does not count."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout_sec) as sock:
+            sock.settimeout(timeout_sec)
+            try:
+                return sock.recv(1) != b""
+            except socket.timeout:
+                return True  # open, and waiting for the client to speak first
+    except OSError:
+        return False
 
 
 class _ImagePull:
@@ -1146,6 +1169,8 @@ class ServiceSupervisor:
         self._thermal_lock = threading.Lock()
         self._op_locks: dict[str, threading.Lock] = {}
         self._services: dict[str, ManagedService] = {}
+        # What an upgrade replaced, so that it can be put back exactly. Gone with the next deploy or removal.
+        self._previous: dict[str, ManagedService] = {}
         self._service_generations: dict[str, int] = {}
         self._last_inspect_ok: dict[str, bool] = {}
         # Per running container: main process, its start time, generation and deployment it belongs to, when seen.
@@ -1167,6 +1192,7 @@ class ServiceSupervisor:
         self._monitor_stop = threading.Event()
         self._monitor_thread: threading.Thread | None = None
         self._pulls: dict[str, _ImagePull] = {}
+        self._pull_errors: dict[str, tuple[float, str]] = {}  # for a Master that asks again how a download went
         self._prefetch_queue: list[str] = []
         self._prefetch_thread: threading.Thread | None = None
 
@@ -1251,22 +1277,25 @@ class ServiceSupervisor:
         except OSError:
             return False
 
+    @staticmethod
+    def _persisted_row(s: ManagedService) -> dict[str, Any]:
+        row = s.to_persisted_dict()
+        # Keep the bundled installer across worker restarts until the staged service first starts.
+        mf = row.get("manifest")
+        if not s.bootstrap_pending and isinstance(mf, dict) and "_install_script_content" in mf:
+            mf_clean = dict(mf)
+            mf_clean.pop("_install_script_content", None)
+            row["manifest"] = mf_clean
+        return row
+
     def _save_services_locked(self, *, strict: bool = False) -> None:
-        persisted_rows: list[dict[str, Any]] = []
-        for s in self._services.values():
-            row = s.to_persisted_dict()
-            # Keep the bundled installer across worker restarts until the staged service first starts.
-            mf = row.get("manifest")
-            if not s.bootstrap_pending and isinstance(mf, dict) and "_install_script_content" in mf:
-                mf_clean = dict(mf)
-                mf_clean.pop("_install_script_content", None)
-                row["manifest"] = mf_clean
-            persisted_rows.append(row)
         payload = {
             "version": 1,
             "node_id": self.worker_state.node_id,
-            "services": persisted_rows,
+            "services": [self._persisted_row(s) for s in self._services.values()],
         }
+        if self._previous:  # in this file, because it already holds the same settings and passwords
+            payload["previous"] = [self._persisted_row(s) for s in self._previous.values()]
         try:
             self._atomic_write_json(self.services_file, payload)
         except OSError as exc:
@@ -1311,39 +1340,48 @@ class ServiceSupervisor:
         if data is None:
             return
         for item in data["services"]:
-            if not isinstance(item, dict):
-                continue
-            try:
-                name = validate_app_name(str(item.get("name") or ""))
-                adapter = str(item.get("adapter") or "")
-                if adapter not in {"tier3_docker", "tier2_debian", "tier1_termux"}:
-                    continue
-                desired_state = str(item.get("desired_state") or "running")
-                initial_status = "thermal_paused" if desired_state == "thermal_paused" else "stopped"
-                svc = ManagedService(
-                    name=name,
-                    adapter=adapter,
-                    manifest=item.get("manifest") if isinstance(item.get("manifest"), dict) else {},
-                    status=initial_status,
-                    ports=validate_ports_spec(item.get("ports")),
-                    persistent_dir=str(item.get("persistent_dir") or name),
-                    autostart=bool(item.get("autostart", True)),
-                    ram_mb_reserved=max(0, int(item.get("ram_mb_reserved") or 0)),
-                    max_cpus=float(item["max_cpus"]) if item.get("max_cpus") is not None else None,
-                    thermal_pausable=bool(item.get("thermal_pausable", False)),
-                    desired_state=desired_state,
-                    chroot_path=str(item.get("chroot_path") or ""),
-                    env=validate_env_map(item.get("env")),
-                    bootstrap_pending=bool(item.get("bootstrap_pending", False)),
-                    ingress_relay_from=validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from"),
-                    secret_refs=[str(x).strip() for x in (item.get("secret_refs") or []) if str(x).strip()] if isinstance(item.get("secret_refs"), list) else [],
-                    power_hold=desired_state == "stopped" and item.get("power_hold") is True,
-                )
-                self._services[name] = svc
-            except (ValueError, TypeError) as exc:
-                # Fail closed: a record whose ports or allowlist no longer validate is never started.
-                LOG.warning("Skipping persisted service %r: %s", item.get("name"), exc)
-                continue
+            svc = self._service_from_saved(item)
+            if svc is not None:
+                self._services[svc.name] = svc
+        for item in data.get("previous") if isinstance(data.get("previous"), list) else []:
+            svc = self._service_from_saved(item)
+            if svc is not None and svc.name in self._services:
+                self._previous[svc.name] = svc
+
+    @staticmethod
+    def _service_from_saved(item: Any) -> ManagedService | None:
+        if not isinstance(item, dict):
+            return None
+        try:
+            name = validate_app_name(str(item.get("name") or ""))
+            adapter = str(item.get("adapter") or "")
+            if adapter not in {"tier3_docker", "tier2_debian", "tier1_termux"}:
+                return None
+            desired_state = str(item.get("desired_state") or "running")
+            initial_status = "thermal_paused" if desired_state == "thermal_paused" else "stopped"
+            return ManagedService(
+                name=name,
+                adapter=adapter,
+                manifest=item.get("manifest") if isinstance(item.get("manifest"), dict) else {},
+                status=initial_status,
+                ports=validate_ports_spec(item.get("ports")),
+                persistent_dir=str(item.get("persistent_dir") or name),
+                autostart=bool(item.get("autostart", True)),
+                ram_mb_reserved=max(0, int(item.get("ram_mb_reserved") or 0)),
+                max_cpus=float(item["max_cpus"]) if item.get("max_cpus") is not None else None,
+                thermal_pausable=bool(item.get("thermal_pausable", False)),
+                desired_state=desired_state,
+                chroot_path=str(item.get("chroot_path") or ""),
+                env=validate_env_map(item.get("env")),
+                bootstrap_pending=bool(item.get("bootstrap_pending", False)),
+                ingress_relay_from=validate_allow_from(item.get("ingress_relay_from"), field_name="ingress_relay_from"),
+                secret_refs=[str(x).strip() for x in (item.get("secret_refs") or []) if str(x).strip()] if isinstance(item.get("secret_refs"), list) else [],
+                power_hold=desired_state == "stopped" and item.get("power_hold") is True,
+            )
+        except (ValueError, TypeError) as exc:
+            # Fail closed: a record whose ports or allowlist no longer validate is never started.
+            LOG.warning("Skipping persisted service %r: %s", item.get("name"), exc)
+            return None
 
     def _load_persisted_thermal(self) -> None:
         if not self.thermal_file.is_file():
@@ -1730,6 +1768,9 @@ class ServiceSupervisor:
     def _status_with_guards(self, svc: ManagedService) -> dict[str, Any]:
         """`svc.to_status_dict()` plus the live state of its allow_from guards; caller holds `_lock`."""
         rec = svc.to_status_dict()
+        previous = self._previous.get(svc.name)
+        if previous is not None:
+            rec["previous"] = {"deployment_id": str(previous.manifest.get("_deployment_id") or ""), "image": previous.image}
         if svc.adapter == "tier3_docker" and self._last_inspect_ok.get(svc.name) is False:
             rec["inspection_ok"] = False
         guards = self._guards.get(svc.name)
@@ -1751,7 +1792,11 @@ class ServiceSupervisor:
 
     def deploy_service(self, payload: dict[str, Any], *, create_only: bool = False,
                        require_absent: bool = False) -> tuple[int, dict[str, Any]]:
-        """Validate manifest payload, bootstrap dependencies, persist, and start a supervised service."""
+        """Validate manifest payload, bootstrap dependencies, persist, and start a supervised service.
+
+        `upgrade` in the payload names the deployment it replaces. That one is kept, so `rollback` can put back
+        exactly what ran before, and the logins that only this phone knows are carried over.
+        """
         if not isinstance(payload, dict):
             return 400, {"error": "Deploy payload must be a JSON object"}
         try:
@@ -1839,6 +1884,7 @@ class ServiceSupervisor:
                 if not isinstance(raw_sec_env, dict):
                     raise ValueError("secret_env must be a JSON object mapping env keys to strings")
                 runtime_secret_env = validate_env_map(raw_sec_env)
+            upgrade = self._validate_upgrade(payload.get("upgrade"), adapter, new_only=create_only or require_absent)
         except (ValueError, TypeError, OverflowError) as exc:
             return 400, {"error": str(exc)}
 
@@ -1849,8 +1895,8 @@ class ServiceSupervisor:
             return 400, {"error": "Invalid move ID"}
         raw_sec_refs = payload.get("secret_refs")
         secret_refs: list[str] = [str(x).strip() for x in raw_sec_refs if str(x).strip()] if isinstance(raw_sec_refs, list) else []
-        clean_manifest = {k: v for k, v in payload.items() if k != "secret_env"}
-        clean_manifest["_deployment_id"] = move_id or uuid.uuid4().hex
+        clean_manifest = {k: v for k, v in payload.items() if k not in ("secret_env", "upgrade")}
+        clean_manifest["_deployment_id"] = move_id or (upgrade["deployment_id"] if upgrade else uuid.uuid4().hex)
         svc = ManagedService(
             name=name,
             adapter=adapter,
@@ -1876,6 +1922,14 @@ class ServiceSupervisor:
                 existing = self._services.get(name)
             if existing is not None and (create_only or require_absent):
                 return 409, {"error": f"Service '{name}' already exists on {self.worker_state.node_id}"}
+            kept_env: list[str] = []
+            if upgrade:
+                if existing is None or existing.manifest.get("_deployment_id", "") != upgrade["from_deployment_id"]:
+                    return 409, {"error": f"The deployment of '{name}' has changed. Nothing was upgraded"}
+                try:
+                    kept_env = self._carry_env(existing, svc, upgrade)
+                except ValueError as exc:
+                    return 409, {"error": str(exc)}
             if adapter == "tier3_docker" and not create_only:
                 # Download first, so a running version stays up meanwhile, and stays if the download fails.
                 problem = self._fetch_image(str(adapter_cfg["image"]).strip())
@@ -1897,6 +1951,10 @@ class ServiceSupervisor:
 
             with self._lock:
                 self._services[name] = svc
+                if upgrade and existing is not None:
+                    self._previous[name] = existing
+                else:
+                    self._previous.pop(name, None)
                 self._mark_service_mutated_locked(name)
                 try:
                     self._save_services_locked(strict=create_only or require_absent)
@@ -1915,12 +1973,122 @@ class ServiceSupervisor:
                 cur_svc.manifest.pop("_install_script_content", None)
                 self._mark_service_mutated_locked(name)
                 rec = self._status_with_guards(cur_svc)
+            if kept_env:
+                rec["kept_env"] = kept_env  # names only
             if not ok:
                 return 500, {"error": err or "service deploy failed", "service": rec}
             return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
 
+    @staticmethod
+    def _validate_upgrade(raw: Any, adapter: str, *, new_only: bool) -> dict[str, Any]:
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict) or new_only or adapter != "tier3_docker":
+            raise ValueError("upgrade replaces a running container app")
+        old, new = raw.get("from_deployment_id"), raw.get("deployment_id")
+        if not isinstance(old, str) or not isinstance(new, str) or not re.fullmatch(r"[a-f0-9]{32}", new):
+            raise ValueError("upgrade needs from_deployment_id and a new deployment_id")
+        keep, known = raw.get("keep_env"), raw.get("known_env") or []
+        for names in (keep if keep is not None else [], known):
+            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                raise ValueError("keep_env and known_env must be lists of names")
+        return {"from_deployment_id": old, "deployment_id": new, "keep_env": keep, "known_env": known}
+
+    @staticmethod
+    def _carry_env(old: ManagedService, new: ManagedService, upgrade: dict[str, Any]) -> list[str]:
+        """Copy the values the Master never stored (passwords given with `--env`) from the running version.
+
+        `keep_env` names them. Without it (a deployment from before the Master wrote those names down) every
+        password-like value that would change or vanish is kept, except the ones the Master knows itself.
+        """
+        from .stack_sync import is_secret_env_key
+
+        names = upgrade["keep_env"]
+        if names is None:
+            skip = {*upgrade["known_env"], *new._runtime_secret_env}
+            names = [k for k, v in old.env.items()
+                     if k not in skip and not k.startswith("PHONECLUSTER_") and not k.upper().endswith("_PROXY")
+                     and not v.startswith("secret://") and is_secret_env_key(k, v) and new.env.get(k) != v]
+        missing = sorted(set(names) - set(old.env))
+        if missing:
+            raise ValueError(f"This phone no longer has the value of {', '.join(missing)[:200]}. Deploy the app again with --env")
+        kept = {k: old.env[k] for k in names}
+        new.env = {**new.env, **kept}
+        new.manifest["env"] = {**(new.manifest.get("env") or {}), **kept}
+        return sorted(kept)
+
+    def _check_service(self, name: str) -> tuple[int, dict[str, Any]]:
+        """How a container app is doing right now, asked from its engine. Waits for no running operation."""
+        with self._lock:
+            svc = self._services.get(name)
+            if svc is None:
+                return 404, {"error": f"Managed service '{name}' not found on {self.worker_state.node_id}"}
+            if svc.adapter != "tier3_docker":
+                return 400, {"error": "Only container apps can be checked"}
+            deployment, manifest, ports = str(svc.manifest.get("_deployment_id") or ""), svc.manifest, list(svc.ports)
+            private = {(i["proto"], i["internal"]): i["loopback_port"] for i, _proxy in self._guards.get(name) or []}
+            paused = ("too hot" if svc.desired_state == "thermal_paused" else "" if svc.desired_state != "stopped"
+                      else "power cut" if svc.power_hold else "stopped by hand")
+        out: dict[str, Any] = {"deployment_id": deployment, "state": "missing", "restarts": 0, "health": ""}
+        eng = self._container_engine()
+        fmt = "{{.State.Status}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}"
+        try:
+            if eng is None:
+                raise OSError("no container engine")
+            res = self._cmd_runner(eng.argv(["inspect", "--type", "container", "--format", fmt, f"pc-app-{name}"]),
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return 503, {"error": f"The container engine did not answer: {exc}"[:300]}
+        parts = (res.stdout or "").strip().split("|")
+        if res.returncode == 0 and len(parts) == 3:
+            out.update(state=parts[0].lower(), restarts=int(parts[1]) if parts[1].isdigit() else 0,
+                       health=parts[2].lower() if parts[2].lower() in ("starting", "healthy", "unhealthy") else "")
+        if paused:
+            out["paused"] = paused
+        tcp = [p for p in ports if p["proto"] == "tcp"]
+        wanted = (manifest.get("healthcheck") or {}).get("tcp") if isinstance(manifest.get("healthcheck"), dict) else None
+        port = next((p for p in tcp if p["internal"] == wanted), tcp[0] if tcp else None)
+        if port is not None and out["state"] == "running":
+            host_net = ((manifest.get("adapters") or {}).get("tier3_docker") or {}).get("network_mode") == "host"
+            public = port["internal"] if host_net else port.get("expose") or port["internal"]
+            out["port"] = {"port": int(public), "answers": _answers(int(private.get(("tcp", port["internal"]), public)))}
+        return 200, {"ok": True, "check": out}
+
+    def _rollback_locked(self, svc: ManagedService, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Put back what the last upgrade replaced. The caller holds the app's operation lock."""
+        name, new_id = svc.name, payload.get("deployment_id")
+        if not isinstance(new_id, str) or not re.fullmatch(r"[a-f0-9]{32}", new_id):
+            return 400, {"error": "rollback needs a new deployment_id"}
+        with self._lock:
+            previous = self._previous.get(name)
+        if previous is None or previous.manifest.get("_deployment_id", "") != payload.get("to_deployment_id"):
+            return 409, {"error": f"{self.worker_state.node_id} no longer has the previous version of '{name}'"}
+        try:
+            secret_env = validate_env_map(payload.get("env")) if payload.get("env") is not None else None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        problem = self._fetch_image(previous.image)
+        if problem:
+            return 500, {"error": problem}
+        self._stop_service_internal(name)
+        with self._lock:
+            previous.manifest = {**previous.manifest, "_deployment_id": new_id}
+            previous.desired_state, previous.status, previous.power_hold = "running", "stopped", False
+            previous.last_error, previous.restarts = "", 0
+            if secret_env is not None:
+                previous._runtime_secret_env = secret_env
+            self._services[name] = previous
+            self._previous.pop(name, None)
+            self._mark_service_mutated_locked(name)
+            self._save_services_locked()
+        ok, err = self._start_service_internal(name, bootstrap=False)
+        with self._lock:
+            self._mark_service_mutated_locked(name)
+            rec = self._status_with_guards(previous)
+        return (200, {"ok": True, "action": "rollback", "service": rec}) if ok else (500, {"ok": False, "error": err, "service": rec})
+
     def service_action(self, name: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Execute `start`, `stop`, `restart`, or `remove` on a managed service."""
+        """Execute `start`, `stop`, `restart`, `remove`, or `rollback` on a managed service, or `check` it."""
         try:
             clean_name = validate_app_name(name)
         except ValueError as exc:
@@ -1928,7 +2096,9 @@ class ServiceSupervisor:
         if not isinstance(payload, dict):
             return 400, {"error": "Action payload must be a JSON object"}
         action = str(payload.get("action") or "").strip().lower()
-        if action not in {"start", "stop", "restart", "recreate", "remove", "power_resume"}:
+        if action == "check":
+            return self._check_service(clean_name)
+        if action not in {"start", "stop", "restart", "recreate", "remove", "power_resume", "rollback"}:
             return 400, {"error": "action must be 'start', 'stop', 'restart', 'recreate', or 'remove'"}
         for_power = action == "stop" and payload.get("reason") == "power"
         purge_data = bool(payload.get("purge_data", False))
@@ -1941,6 +2111,8 @@ class ServiceSupervisor:
             expected = payload.get("if_deployment_id")
             if expected is not None and expected != svc.manifest.get("_deployment_id", ""):
                 return 409, {"error": f"The deployment of '{clean_name}' has changed. Check the current instance"}
+            if action == "rollback":
+                return self._rollback_locked(svc, payload)
 
             if action == "power_resume":
                 with self._lock:
@@ -2066,6 +2238,7 @@ class ServiceSupervisor:
                     return 500, {"error": f"Data cleanup incomplete for {clean_name}. Check the worker and retry: {exc}"}
             with self._lock:
                 self._services.pop(clean_name, None)
+                self._previous.pop(clean_name, None)
                 self._mark_service_mutated_locked(clean_name)
                 try:
                     self._save_services_locked(strict=True)
@@ -2495,6 +2668,11 @@ class ServiceSupervisor:
             finally:
                 with self._lock:
                     self._pulls.pop(image, None)
+                    self._pull_errors.pop(image, None)
+                    if pull.error:
+                        self._pull_errors[image] = (time.monotonic(), pull.error)
+                        while len(self._pull_errors) > 32:
+                            self._pull_errors.pop(next(iter(self._pull_errors)))
                 pull.done.set()
 
         threading.Thread(target=run, name="image-pull", daemon=True).start()
@@ -2511,15 +2689,26 @@ class ServiceSupervisor:
         return f"Could not download {image}: {pull.error.rstrip('.')}." if pull.error else ""
 
     def prefetch_images(self, payload: Any) -> tuple[int, dict[str, Any]]:
-        """Download images that a template needs next, one after another, in the background."""
+        """Download images that a template needs next, one after another, in the background.
+
+        With `wait_sec` the reply also says how each download is doing, after waiting that long at most.
+        """
         images = payload.get("images") if isinstance(payload, dict) else None
         if not isinstance(images, list) or len(images) > 32:
             return 400, {"error": "'images' must be a list of at most 32 image names"}
         for image in images:
             if not isinstance(image, str) or not _SAFE_DOCKER_IMAGE_RE.fullmatch(image):
                 return 400, {"error": f"Invalid image name: {str(image)[:80]!r}"}
+        wait_sec = payload.get("wait_sec")
+        if wait_sec is not None and (isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= 60):
+            return 400, {"error": "wait_sec must be between 0 and 60"}
         if self._container_engine() is None or getattr(self.worker_state, "on_battery", False) is True:
+            if wait_sec is not None:
+                why = "this phone runs on battery" if self._container_engine() is not None else "this phone has no container engine"
+                return 200, {"ok": True, "queued": 0, "images": {i: {"state": "error", "error": why} for i in images}}
             return 200, {"ok": True, "queued": 0}
+        if wait_sec is not None:
+            return 200, {"ok": True, "queued": 0, "images": self._await_images(list(dict.fromkeys(images)), float(wait_sec))}
         with self._lock:
             fresh = [i for i in dict.fromkeys(images) if i not in self._prefetch_queue and i not in self._pulls]
             self._prefetch_queue.extend(fresh)
@@ -2527,6 +2716,29 @@ class ServiceSupervisor:
                 self._prefetch_thread = threading.Thread(target=self._prefetch_loop, name="image-prefetch", daemon=True)
                 self._prefetch_thread.start()
         return 200, {"ok": True, "queued": len(fresh)}
+
+    def _await_images(self, images: list[str], wait_sec: float) -> dict[str, dict[str, str]]:
+        eng, deadline = self._container_engine(), time.monotonic() + wait_sec
+        out: dict[str, dict[str, str]] = {}
+        for image in images:
+            if self._image_present(eng, image):
+                out[image] = {"state": "present"}
+                continue
+            with self._lock:  # a download that failed since the last question: say so once instead of starting over
+                failed = self._pull_errors.pop(image, None)
+            if failed is not None and time.monotonic() - failed[0] < PULL_ERROR_KEEP_SEC:
+                out[image] = {"state": "error", "error": failed[1]}
+                continue
+            pull = self._pull(eng, image)
+            if not pull.done.wait(max(0.0, deadline - time.monotonic())):
+                out[image] = {"state": "downloading"}
+            elif pull.error:
+                with self._lock:
+                    self._pull_errors.pop(image, None)
+                out[image] = {"state": "error", "error": pull.error}
+            else:
+                out[image] = {"state": "present"}
+        return out
 
     def _prefetch_loop(self) -> None:
         while True:
