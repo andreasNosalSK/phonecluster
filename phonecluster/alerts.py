@@ -20,6 +20,7 @@ Security & Anti-Spam Guardrails:
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import hashlib
 import hmac
@@ -206,6 +207,12 @@ def redact_alerts_config(cfg: AlertsConfig) -> dict[str, Any]:
     }
 
 
+def _header_text(text: str) -> str:
+    """Text for an HTTP header, which only holds ASCII. ntfy decodes this form (RFC 2047) again."""
+    line = " ".join(text.split())
+    return line if line.isascii() else f"=?UTF-8?B?{base64.b64encode(line.encode('utf-8')).decode('ascii')}?="
+
+
 def _http_post_bytes(
     url: str,
     body: bytes,
@@ -372,7 +379,7 @@ class AlertManager:
         ok, detail = _http_post_bytes(
             url,
             b"",
-            headers={"User-Agent": f"PhoneCluster/{cluster_cfg.cluster_name}"},
+            headers={"User-Agent": f"PhoneCluster/{_header_text(cluster_cfg.cluster_name)}"},
             method="GET",
             timeout=6.0,
             opener=self._opener,
@@ -399,7 +406,7 @@ class AlertManager:
             prio = {"info": "3", "warning": "4", "critical": "5"}.get(severity, "3")
             hdrs = {
                 "Content-Type": "text/plain; charset=utf-8",
-                "Title": f"[{cluster_name}] {title}"[:120],
+                "Title": _header_text(f"[{cluster_name}] {title}"[:120]),
                 "Priority": prio,
                 "Tags": f"phonecluster,{severity}" + (f",{node_id}" if node_id else ""),
             }
