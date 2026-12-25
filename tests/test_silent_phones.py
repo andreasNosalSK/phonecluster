@@ -8,7 +8,7 @@ from unittest import mock
 
 from phonecluster import master
 from phonecluster.config import ClusterConfig, NodeConfig
-from phonecluster.master import MasterController, NodeSnapshot
+from phonecluster.master import JobSpec, MasterController, NodeSnapshot
 
 
 class PollTests(unittest.TestCase):
@@ -67,6 +67,20 @@ class PollTests(unittest.TestCase):
             with self.subTest(error), mock.patch.object(self.ctrl, "check_node_health", side_effect=error):
                 with self.assertRaises(type(error)):
                     self.ctrl.poll_health()
+
+    def test_a_command_for_all_phones_runs_on_all_at_the_same_time(self) -> None:
+        together = threading.Barrier(len(self.nodes), timeout=20)  # breaks when some have to wait for others
+
+        def run(_node: NodeConfig, spec: JobSpec) -> tuple[str, dict[str, object]]:
+            together.wait()
+            return "ok", {"job_id": spec.job_id, "returncode": 0}
+
+        snaps = [NodeSnapshot(n, online=True, health={"ready_for_jobs": True}) for n in self.nodes]
+        with mock.patch.object(self.ctrl, "poll_health", return_value=snaps), \
+                mock.patch.object(self.ctrl, "exec_on_node", run):
+            outcomes = self.ctrl.run_single(JobSpec(index=0, job_id="j", command="true"), target="all")
+        self.assertEqual([o.node_id for o in outcomes], [n.id for n in self.nodes])
+        self.assertTrue(all(o.ok for o in outcomes))
 
 
 if __name__ == "__main__":

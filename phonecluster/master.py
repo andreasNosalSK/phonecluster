@@ -83,6 +83,8 @@ UNREACHABLE_FULL_RECHECK_SEC = 30.0
 POLL_THREADS = 16
 POLL_SPREAD_SEC = 0.5
 POLL_EXTRA_THREADS = 48
+# `--target all` runs on this many phones at a time. The threads only wait for the phones.
+BROADCAST_THREADS = 128
 # How long a job waits for a phone that was off at the last poll to accept a connection.
 DISPATCH_GRACE_SEC = 0.2
 _MAX_JOBS_RESP_BYTES = 512 * 1024
@@ -1078,7 +1080,7 @@ class MasterController:
                 ]
             outcomes: list[JobOutcome] = []
             prepared = [(s, _job_for(s.node)) for s in chosen]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(chosen))) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(BROADCAST_THREADS, len(chosen))) as pool:
                 fut_map = {
                     pool.submit(self.exec_on_node, s.node, enriched): s
                     for s, enriched in prepared
