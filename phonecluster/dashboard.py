@@ -3903,9 +3903,14 @@ function confirmAction(message) {
   return typeof confirm === 'function' ? confirm(message) : true;
 }
 
+// The Master hands on what phones say about themselves. An object with a field of such a name cannot be shown as text or
+// used as a number, and one of them would stop the page for all phones.
+const _notShowable = (key, value) => (key === 'toString' || key === 'valueOf' ? undefined : value);
+
 function parseJsonSafe(txt) {
   try {
-    return txt ? JSON.parse(txt) : null;
+    if (!txt) return null;
+    return txt.includes('"toString"') || txt.includes('"valueOf"') ? JSON.parse(txt, _notShowable) : JSON.parse(txt);
   } catch (_e) {
     return null;
   }
@@ -9339,6 +9344,11 @@ function _portLinkInfo(portObj) {
   };
 }
 
+// The ports as the app's phone tells them.
+function _portsOf(s) {
+  return Array.isArray(s.ports) ? s.ports.filter(p => p && typeof p === 'object') : [];
+}
+
 function _profileArches(p) {
   if (p && Array.isArray(p.arches) && p.arches.length) return p.arches.map(x => String(x).toLowerCase());
   const raw = String((p && p.arch) || '').toLowerCase().trim();
@@ -11441,7 +11451,7 @@ function clearDeployedFilters() {
 
 // The app's own web page, or null when it has none (databases, brokers...).
 function appWebHref(s) {
-  const ports = Array.isArray(s.ports) ? s.ports : [];
+  const ports = _portsOf(s);
   // Streamed desktops answer on 3000 but only work over HTTPS on 3001.
   const desktop = ports.some(p => safePort(p.internal) === 3000) && ports.find(p => safePort(p.internal) === 3001);
   const link = (desktop ? [desktop] : ports).map(_portLinkInfo).find(li => li.clickable);
@@ -11539,7 +11549,7 @@ function renderDeployedServices() {
     if (statF === 'thermal_paused' && st !== 'thermal_paused') return false;
     if (statF === 'stopped' && (st === 'running' || st === 'starting' || st === 'restarting' || st === 'thermal_paused')) return false;
     if (q) {
-      const pTxt = (s.ports || []).map(p => String(p.expose || p.internal || '')).join(' ');
+      const pTxt = _portsOf(s).map(p => String(p.expose || p.internal || '')).join(' ');
       const hay = [s.name, s.node_id, st, s.adapter, pTxt].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -11557,7 +11567,7 @@ function renderDeployedServices() {
     + filtered.map(s => {
         const st = String(s.status || 'stopped');
         const stCls = st === 'running' ? 'ok' : (st === 'thermal_paused' || st === 'restarting' ? 'warn' : (st === 'failed' ? 'bad' : 'neutral'));
-        const portsHtml = (s.ports || []).map(p => {
+        const portsHtml = _portsOf(s).map(p => {
           const li = _portLinkInfo(p);
           if (li.clickable) {
             return '<a class="open-link" href="' + esc(li.href) + '" target="_blank" rel="noopener noreferrer" title="Open in a new tab">' + esc(li.label) + ' ↗</a>';

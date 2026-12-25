@@ -1034,6 +1034,26 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator("#nodes-grid")).to_contain_text("Log in to see your cluster")
         expect(self.page.locator("article[data-node-id]")).to_have_count(0)
 
+    def test_nonsense_from_one_phone_does_not_hide_the_others(self):
+        odd = {"toString": 1, "valueOf": 1}
+        self.nodes.append({"id": "phone-b", "role": "worker", "tier": 1, "host": "phone-b.test", "online": True, "health": {
+            key: odd for key in ("os_env", "arch", "cpu_cores", "cpu_pct", "mem_total_mb", "temp_c", "battery_pct", "battery_status", "uptime_sec")}})
+        self.page.evaluate("refreshLive({fresh: true})")
+        expect(self.page.locator("article[data-node-id]")).to_have_count(2)
+        expect(self.page.locator("#last-updated")).to_contain_text("phones connected")
+        self.page.evaluate("openPhonePage('phone-b')")
+        expect(self.page.locator("#phone-body")).to_contain_text("Apps on this phone")
+        self.page.keyboard.press("Escape")
+        web = {"name": "web", "node_id": "phone-a", "status": "running", "ports": [{"proto": "tcp", "expose": 8080}]}
+        for ports in (5, "8080", {"a": 1}, [None, 7], odd):
+            self.get_json["/api/apps/deployed"] = {"services": [
+                {"name": "strange", "node_id": "phone-b", "status": "running", "ports": ports}, web]}
+            self.page.evaluate("async () => { selectTab('apps'); await loadDeployedServices(); }")
+            rows = self.page.locator("#apps-deployed-table tr[data-key]")
+            expect(rows).to_have_count(2)
+            expect(rows.last).to_contain_text("8080")
+            self.page.evaluate("document.getElementById('apps-deployed-table').replaceChildren()")
+
     def test_a_new_session_does_not_wait_for_the_old_answer(self):
         held = []
 
