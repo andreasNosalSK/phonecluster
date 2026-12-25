@@ -13,7 +13,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -37,21 +39,25 @@ def _resolve_apps_dir(apps_dir: Path | str | None) -> Path:
     return Path(apps_dir).resolve()
 
 
-_PORTS_SEEN: dict[str, tuple[tuple[int, ...], str, frozenset[int]]] = {}  # path -> (file signature, app, ports)
+_LABEL_RE = re.compile(r"\{\{secret:([a-z0-9][a-z0-9._-]{0,63})")
+_SEEN: dict[str, tuple[tuple[int, ...], tuple[str, frozenset[int], frozenset[str]]]] = {}  # path -> (file signature, facts)
 
 
-def _exposed_ports(entry: os.DirEntry[str]) -> tuple[str, frozenset[int]]:
-    """`(app name, exposed ports)` of one catalog file. Splitting a compose file asks once per part, so only a changed file is read again."""
+def _file_facts(entry: os.DirEntry[str]) -> tuple[str, frozenset[int], frozenset[str]]:
+    """`(app name, exposed ports, labels of generated logins)` of one catalog file, without a name and ports for a template.
+
+    Splitting a compose file asks once per part, so only a changed file is read again."""
     try:
         st = entry.stat(follow_symlinks=False)
         sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-        seen = _PORTS_SEEN.get(entry.path)
+        seen = _SEEN.get(entry.path)
         if seen is not None and seen[0] == sig:
-            return seen[1], seen[2]
-        raw = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+            return seen[1]
+        text = Path(entry.path).read_text(encoding="utf-8")
+        raw = json.loads(text)
     except (OSError, ValueError) as exc:
         LOG.debug("Skipping unreadable catalog file %s during port scan: %s", entry.path, exc)
-        return "", frozenset()
+        return "", frozenset(), frozenset()
     app, ports = "", set()
     if isinstance(raw, dict) and str(raw.get("type") or "app").strip().lower() != "stack":
         app = str(raw.get("name") or entry.name[:-5]).strip().lower()
@@ -62,8 +68,33 @@ def _exposed_ports(entry: os.DirEntry[str]) -> tuple[str, frozenset[int]]:
             port = spec.get("internal") if spec.get("expose") is None else spec["expose"]
             if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
                 ports.add(port)
-    _PORTS_SEEN[entry.path] = (sig, app, frozenset(ports))
-    return app, _PORTS_SEEN[entry.path][2]
+    facts = (app, frozenset(ports), frozenset(_LABEL_RE.findall(text)))
+    _SEEN[entry.path] = (sig, facts)
+    return facts
+
+
+def _catalog_files(base: Path) -> Iterator[tuple[os.DirEntry[str], bool]]:
+    """Every profile file, and whether it is one of the user's own."""
+    for folder in (base, base / "custom"):
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        with os.scandir(folder) as entries:
+            files = [e for e in entries if e.name.endswith(".json") and e.is_file(follow_symlinks=False)]
+        for entry in files:
+            yield entry, folder != base
+
+
+def collect_secret_labels(apps_dir: Path | str | None = None, *, app: str, group: str = "") -> tuple[set[str], set[str]]:
+    """Labels of the generated logins (`{{secret:<label>}}`) that saved profiles use: those of `app`, and those of other apps.
+
+    `group`: the user's own profiles `<group>-...` belong to the same app, whose parts share logins."""
+    own: set[str] = set()
+    others: set[str] = set()
+    for entry, custom in _catalog_files(_resolve_apps_dir(apps_dir)):
+        name = entry.name[:-5]
+        mine = name == app or (custom and group and name.startswith(f"{group}-"))
+        (own if mine else others).update(_file_facts(entry)[2])
+    return own, others
 
 
 def collect_used_ports(
@@ -72,19 +103,13 @@ def collect_used_ports(
     exclude_app: str | None = None,
 ) -> set[int]:
     """Scan `apps/*.json` + `apps/custom/*.json` and return all used exposed ports unioned with reserved core ports."""
-    base = _resolve_apps_dir(apps_dir)
     used: set[int] = set(RESERVED_CORE_PORTS)
     excluded = str(exclude_app or "").strip().lower()
 
-    for folder in (base, base / "custom"):
-        if not folder.is_dir() or folder.is_symlink():
-            continue
-        with os.scandir(folder) as entries:
-            files = [e for e in entries if e.name.endswith(".json") and e.is_file(follow_symlinks=False)]
-        for entry in files:
-            app_name, ports = _exposed_ports(entry)
-            if not excluded or app_name != excluded:
-                used |= ports
+    for entry, _custom in _catalog_files(_resolve_apps_dir(apps_dir)):
+        app_name, ports, _labels = _file_facts(entry)
+        if not excluded or app_name != excluded:
+            used |= ports
     return used
 
 
@@ -309,6 +334,7 @@ def scaffold_custom_profile(
 
 __all__ = [
     "RESERVED_CORE_PORTS",
+    "collect_secret_labels",
     "collect_used_ports",
     "scaffold_custom_profile",
     "select_free_port",

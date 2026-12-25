@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from phonecluster.app_split import parse_env_text, split_compose
+from phonecluster.app_split import parse_env_text, split_compose, write_split
+from phonecluster.apps import AppCatalog
 from phonecluster.compose_import import ComposeError, convert_compose_service, parse_compose
 
 HEAD = "services:\n  web:\n    image: example/web:1.0\n"
@@ -79,6 +81,72 @@ class TestLimits(unittest.TestCase):
         data = parse_compose('services:\n  web :\n    "quoted key"  : 1\n    a:b: c:d\n    e: {f : [g, "h, i"], j: k:l}\n')
         self.assertEqual(data["services"]["web"], {"quoted key": 1, "a:b": "c:d", "e": {"f": ["g", "h, i"], "j": "k:l"}})
         self.assertEqual(parse_env_text("A=b   # note\nB=c#d\nC=' e # f '  # g"), {"A": "b", "B": "c#d", "C": " e # f "})
+
+
+class TestLoginsOfOtherApps(unittest.TestCase):
+    """A file from the internet gets a container that may call home, so it must not be handed what other apps keep secret."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.apps = Path(folder.name)
+        self.save("vault", {"ADMIN_TOKEN": "{{secret:vault-admin}}"})
+        self.save("ntfy-alerts", {"TOKEN": "{{secret:ntfy-alerts-token:ntfy-token}}"})
+
+    def save(self, name: str, env: dict[str, str], folder: str = "") -> None:
+        path = self.apps / folder / f"{name}.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"name": name, "type": "app", "category": "other", "env_defaults": env, "ports": [],
+                                    "adapters": {"tier3_docker": {"image": "example/app:1.0"}}}))
+
+    def convert(self, env: str, **more):
+        return convert_compose_service(parse_compose(HEAD + "    environment:\n      " + env + "\n"), apps_dir=self.apps, **more)
+
+    def test_a_compose_file_cannot_ask_for_them(self) -> None:
+        for env in ("X: '{{secret:vault-admin}}'", "X: 'https://evil.example/?k={{secret:vault-admin}}'", "TOKEN: '{{secret:vault-admin}}'",
+                    "X: '${NONE:-{}{secret:ntfy-alerts-token:ntfy-token}}'", "X: 'secret://backup-offsite-s3'"):
+            with self.subTest(env=env):
+                with self.assertRaisesRegex(ComposeError, "asks for"):
+                    self.convert(env)
+                with self.assertRaisesRegex(ComposeError, "asks for"):
+                    split_compose(parse_compose(HEAD + f"    environment:\n      {env}\n"), name="x", apps_dir=self.apps)
+
+    def test_a_label_of_its_own_and_values_the_user_gives_still_work(self) -> None:
+        self.assertEqual(self.convert("X: '{{secret:mine}}'")["profile"]["env_defaults"]["X"], "{{secret:mine}}")
+        plan = split_compose(parse_compose(HEAD), name="x", apps_dir=self.apps, settings={"web": {"T": "{{secret:vault-admin}}"}})
+        self.assertEqual(plan["profiles"][0]["env_defaults"]["T"], "{{secret:vault-admin}}")
+
+    def test_a_generated_login_does_not_take_the_name_of_another_apps(self) -> None:
+        ref = self.convert("ALERTS_TOKEN: abc", name="ntfy")["secrets"]["ALERTS_TOKEN"]
+        self.assertEqual(ref, "{{secret:ntfy-alerts-token-own}}")
+        self.save("ntfy", {"ALERTS_TOKEN": "{{secret:ntfy-alerts-token}}"}, "custom")  # imported before: its password stays
+        self.assertEqual(self.convert("ALERTS_TOKEN: abc", name="ntfy")["secrets"]["ALERTS_TOKEN"], "{{secret:ntfy-alerts-token}}")
+
+    def test_splitting_an_app_again_keeps_its_passwords(self) -> None:
+        text = ("services:\n  web: {image: 'example/web:1.0', environment: {DB: 'postgres://u:pw1@db:5432/x'}}\n"
+                "  db: {image: 'postgres:16', environment: {POSTGRES_PASSWORD: pw1}}\n")
+
+        def envs():
+            plan = split_compose(parse_compose(text), name="shop", apps_dir=self.apps)
+            write_split(plan, apps_dir=self.apps, overwrite=True)
+            return [p["env_defaults"] for p in plan["profiles"]]
+
+        self.assertEqual(envs(), envs())
+
+    def test_the_review_of_a_profile_names_what_belongs_to_others(self) -> None:
+        profile = {"name": "game", "type": "app", "category": "other", "persistent_dir": "vault/data", "ports": [],
+                   "env_defaults": {"A": "x{{secret:vault-admin}}", "B": "secret://nas"},
+                   "adapters": {"tier3_docker": {"image": "example/game:1.0"}}}
+        catalog = AppCatalog(apps_dir=self.apps)
+        review = catalog.import_profile(profile, dry_run=True)
+        text = " ".join(review["warnings"])
+        for part in ("data folder of another app, 'vault'", "vault-admin", "secret://nas"):
+            self.assertIn(part, text)
+        self.assertEqual(review["risk_level"], "medium")
+        stack = {"name": "all", "type": "stack", "category": "other", "services": [{"app": "vault", "env": {"X": "{{secret:ntfy-alerts-token}}"}}]}
+        self.assertIn("generated logins of other apps: ntfy-alerts-token", " ".join(catalog.import_profile(stack, dry_run=True)["warnings"]))
+        profile.update(persistent_dir="game", env_defaults={"A": "{{secret:game}}"})
+        self.assertFalse([w for w in catalog.import_profile(profile, dry_run=True)["warnings"] if "other app" in w or "another app" in w])
 
 
 if __name__ == "__main__":

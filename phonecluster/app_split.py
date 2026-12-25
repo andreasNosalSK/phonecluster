@@ -436,7 +436,7 @@ def split_compose(
         svc["expose"] = [*(svc.get("expose") or []), *(str(p) for p in wanted_ports[svc_name] if p not in declared)]
         try:
             result = convert_compose_service({**compose, "services": {**services, svc_name: svc}}, service=svc_name, name=names[svc_name],
-                                             category=category, apps_dir=apps_dir)
+                                             category=category, apps_dir=apps_dir, own_settings=(settings or {}).get(svc_name, {}), group=app)
         except ComposeError as exc:
             raise ComposeError(f"{exc}\n(leave this part out with --skip {svc_name}, if the app can do without it)") from exc
         profile = result["profile"]

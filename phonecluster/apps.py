@@ -729,6 +729,8 @@ class AppCatalog:
             warnings.append(
                 f"Profile name '{name}' shadows built-in catalog app '{name}' (pass overwrite=true to explicitly override)."
             )
+        borrowed = self._borrowed(clean)
+        warnings.extend(borrowed)
         if not dry_run:
             if (target.exists() or shadows_builtin) and not overwrite:
                 reason = (
@@ -766,11 +768,33 @@ class AppCatalog:
             "dry_run": dry_run,
             "name": name,
             "path": f"apps/custom/{name}.json",
-            "risk_level": "medium" if shadows_builtin and review["risk_level"] == "low" else review["risk_level"],
+            "risk_level": "medium" if (shadows_builtin or borrowed) and review["risk_level"] == "low" else review["risk_level"],
             "warnings": warnings,
             "summary": review["summary"],
             "profile": {**clean, "source": "custom"},
         }
+
+    def _borrowed(self, clean: dict[str, Any]) -> list[str]:
+        """What a profile would get that belongs to other apps, for the review before it is imported."""
+        from .scaffold import collect_secret_labels
+        from .secrets_store import is_secret_ref
+
+        text = json.dumps(clean)
+        found: list[str] = []
+        folder = str(clean.get("persistent_dir") or clean["name"]).split("/")[0]
+        if folder != clean["name"] and any((d / f"{folder}.json").is_file() for d in (self.apps_dir, self.custom_dir)):
+            found.append(f"Uses the data folder of another app, '{folder}': it can read and change everything in it.")
+        labels = set(re.findall(r"\{\{secret:([a-z0-9][a-z0-9._-]*)", text))
+        if labels:
+            labels &= collect_secret_labels(self.apps_dir, app=clean["name"])[1]
+        if labels:
+            found.append(f"Gets the generated logins of other apps: {', '.join(sorted(labels))}.")
+        envs = [clean.get("env_defaults"), *(a.get("env") for a in (clean.get("adapters") or {}).values()),
+                *(s.get("env") for s in clean.get("services") or [])]
+        stored = sorted({str(v) for env in envs for v in (env or {}).values() if is_secret_ref(v)})
+        if stored:
+            found.append(f"Gets logins from your secret store: {', '.join(stored)}.")
+        return found
 
     def delete_custom_profile(self, name: str) -> bool:
         clean_name = validate_app_name(name)

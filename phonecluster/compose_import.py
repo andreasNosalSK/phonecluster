@@ -28,17 +28,19 @@ import hashlib
 import json
 import re
 import shlex
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 from .apps import VALID_APP_CATEGORIES, analyze_profile_security, validate_profile
-from .appsecrets import SECRET_REF_RE
+from .appsecrets import _SECRET_IN_TEXT_RE, SECRET_REF_RE
 from .categories import DEFAULT_CATEGORY, normalize_category
 from .config import validate_app_name
 from .scaffold import (
     RESERVED_CORE_PORTS,
     _atomic_write_profile,
     _resolve_apps_dir,
+    collect_secret_labels,
     collect_used_ports,
 )
 
@@ -554,8 +556,14 @@ def convert_compose_service(
     category: str = DEFAULT_CATEGORY,
     apps_dir: Path | str | None = None,
     description: str = "",
+    own_settings: Collection[str] = (),
+    group: str = "",
 ) -> dict[str, Any]:
-    """Convert one compose service into a validated profile; returns profile, secrets, warnings and notes."""
+    """Convert one compose service into a validated profile; returns profile, secrets, warnings and notes.
+
+    A compose file must not reach the logins of other apps. `own_settings` names the variables whose value the user gave
+    themselves, which may; `group` is the app whose parts (`<group>-...`) share their logins.
+    """
     services = compose.get("services") or {}
     if service is None:
         if len(services) != 1:
@@ -759,6 +767,7 @@ def convert_compose_service(
     shared = _shared_secret_values(services)
     secrets: dict[str, str] = {}
     env_defaults: dict[str, str] = {}
+    saved_logins, others_logins = collect_secret_labels(apps_dir, app=app, group=group)
     for k, v in env.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", k):
             blocked.append(f"environment: {k!r} is not a valid variable name")
@@ -774,12 +783,22 @@ def convert_compose_service(
                 notes.append(f"{k}: same value as in {', '.join(sorted(others))}; both get the same generated password "
                              "when you convert those services too")
             else:
-                ref = "{{secret:" + _label(app, k) + "}}"
+                label = _label(app, k)
+                # "ntfy" and ALERTS_TOKEN give the label of the app "ntfy-alerts". An app that has it already keeps its password.
+                if label in others_logins and label not in saved_logins:
+                    label = f"{label[:60]}-own"
+                ref = "{{secret:" + label + "}}"
             env_defaults[k] = ref
             secrets[k] = ref
             continue
         env_defaults[k] = _interpolate(v, k, notes)
     for k, v in env_defaults.items():
+        if k not in own_settings and k not in secrets:
+            if v.strip().lower().startswith("secret://"):
+                blocked.append(f"environment: {k} asks for a login from your secret store. If you want that, set {k} yourself when you deploy")
+            for label in sorted({m.group(1).partition(":")[0] for m in _SECRET_IN_TEXT_RE.finditer(v)} & others_logins):
+                blocked.append(f"environment: {k} asks for the generated login '{label}' of another app. If you want to share it, "
+                               f"set {k} yourself when you deploy")
         host = re.split(r"[:/]", v.split("://", 1)[-1], maxsplit=1)[0] if v else ""
         if host and host != service and host in services:
             notes.append(f"{k}: '{host}' is a compose service name; in the cluster use that app's phone address and published port")
