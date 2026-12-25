@@ -7,8 +7,10 @@ PC_PLAYWRIGHT_TRACE_DIR=<dir> records a Playwright trace per test there (CI uplo
 import os
 import re
 import shutil
+import threading
 import unittest
 from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -750,6 +752,61 @@ class DashboardControls(unittest.TestCase):
         expect(banner).to_be_hidden()
         expect(self.page.locator("#toast-msg")).to_have_text("Connected to the Master again")
         expect(self.page).to_have_title("fixture · PhoneCluster")
+
+    def test_an_answer_that_stops_in_the_middle_does_not_freeze_the_page(self):
+        """The Master loses power, or the phone leaves the Wi-Fi, while an answer is on its way."""
+        broken, over = threading.Event(), threading.Event()
+
+        class Master(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                kind, body = PAGE_FILES.get(path, ("application/json", b"{}"))
+                if path == "/api/live":
+                    body = b'{"summary": {"cluster_name": "fixture", "nodes": [], "nodes_total": 0}, "jobs": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if broken.is_set() and path == "/api/live":
+                    self.wfile.write(body[:20])
+                    self.wfile.flush()
+                    over.wait()
+                else:
+                    self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Master)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(over.set)
+        url = f"http://127.0.0.1:{server.server_port}/"
+        self.page.unroute_all()
+        for begin in ("while it runs", "from the start"):
+            with self.subTest(begin):
+                broken.clear()
+                page = self.context.new_page()
+                self.addCleanup(page.close)
+                page.clock.install()
+                if begin == "from the start":
+                    broken.set()
+                page.goto(url)
+                page.wait_for_function("typeof liveInFlight !== 'undefined'")
+                if begin == "while it runs":
+                    page.wait_for_function("lastLive !== null && !liveInFlight")
+                    broken.set()
+                    with page.expect_response("**/api/live*"):
+                        page.evaluate("() => { refreshLive({ fresh: true }); }")
+                self.assertTrue(page.evaluate("liveInFlight"))
+                page.clock.run_for(70000)
+                page.wait_for_function("_liveFailures > 0")
+                broken.clear()
+                page.evaluate("() => { refreshLive({ fresh: true }); }")
+                page.clock.run_for(70000)
+                page.wait_for_function("_liveFailures === 0 && lastLive !== null")
 
     def test_going_offline_says_so_and_coming_back_refreshes(self):
         banner = self.page.locator("#conn-banner")

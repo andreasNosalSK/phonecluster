@@ -822,16 +822,32 @@ function safeStoreGet(storeName, key, fallback) {
   look.lcd = BACKLIGHTS.some(b => b[0] === lcd) ? lcd : 'lime';
 })();
 
+// Gets the whole answer. It has to begin within timeoutMs; the rest may take longer on slow Wi-Fi, but not for ever: a
+// Master that lost its power in the middle would leave the page waiting.
+async function fetchWhole(url, headers, timeoutMs, onBegin) {
+  const ctrl = window.AbortController ? new AbortController() : null;
+  const limit = ms => (ctrl ? setTimeout(() => ctrl.abort(), ms) : 0);
+  let tid = limit(timeoutMs);
+  try {
+    const r = await fetch(url, ctrl ? { headers, signal: ctrl.signal } : { headers });
+    clearTimeout(tid);
+    if (onBegin) onBegin();
+    tid = limit(60000);
+    const text = await r.text();
+    return { ok: r.ok, status: r.status, headers: r.headers, text: async () => text };
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
 // Asks for the live data now, so that it is on its way while the big script is loaded. refreshLive() uses the answer.
 let earlyLive = null;
 (function askLiveEarly() {
   if (!window.fetch || !window.AbortController) return;
   const token = safeStoreGet('session', 'pc_token', '') || safeStoreGet('local', 'pc_token', '');
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), 15000);
   const early = earlyLive = { token, arrivedMs: 0 };
-  early.reply = fetch('/api/live', { headers: token ? { 'Authorization': 'Bearer ' + token } : {}, signal: ctrl.signal });
-  early.reply.then(() => { clearTimeout(tid); early.arrivedMs = performance.now(); }, () => clearTimeout(tid));
+  early.reply = fetchWhole('/api/live', token ? { 'Authorization': 'Bearer ' + token } : {}, 15000, () => { early.arrivedMs = performance.now(); });
+  early.reply.catch(() => {});  // refreshLive() sees it
 })();
 
 // The big script did not arrive: the Wi-Fi or the Master went away, or this is a kept copy of the page from before
@@ -5887,17 +5903,7 @@ async function apiFetch(url, opts) {
   const options = opts || {};
   const token = getToken();
   const headers = Object.assign(token ? { 'Authorization': 'Bearer ' + token } : {}, options.headers || {});
-  const timeoutMs = Number(options.timeoutMs || 15000);
-  if (typeof AbortController !== 'undefined' && timeoutMs > 0) {
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      return await fetch(url, { headers, signal: ctrl.signal });
-    } finally {
-      clearTimeout(tid);
-    }
-  }
-  return await fetch(url, { headers });
+  return fetchWhole(url, headers, Number(options.timeoutMs || 15000));
 }
 
 // Like apiFetch, but gives null when you locked the page or logged in again before the whole answer was here: it belongs
@@ -5906,8 +5912,7 @@ async function sessionFetch(url, opts) {
   const current = appRequestGuard(true);
   try {
     const r = await apiFetch(url, opts);
-    const text = await r.text();
-    return current() ? { ok: r.ok, status: r.status, text: async () => text } : null;
+    return current() ? r : null;
   } catch (e) {
     if (!current()) return null;
     throw e;
@@ -6067,7 +6072,7 @@ async function refreshLive(opts) {
       if (r.status >= 500) noteLiveResult(false, 'Telemetry unavailable (HTTP ' + r.status + ')');
       return;
     }
-    const text = unchanged ? liveText : await r.text().catch(() => '');
+    const text = unchanged ? liveText : await r.text();
     if (!current()) return;
     const sameSample = unchanged || (!wantFresh && Boolean(lastLive) && text === liveText);
     const live = sameSample ? lastLive : parseJsonSafe(text);
