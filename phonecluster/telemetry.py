@@ -15,6 +15,7 @@ import math
 import os
 import platform
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -362,11 +363,18 @@ def read_battery_via_termux(timeout_sec: float = 4.0) -> BatteryInfo | None:
     if not cmd:
         return None
     try:
-        raw_bytes = subprocess.check_output(
-            [cmd],
-            stderr=subprocess.DEVNULL,
-            timeout=timeout_sec,
-        )
+        # A group of its own: the command is a script, and when Android does not answer, its helper must end with it.
+        with subprocess.Popen([cmd], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+            try:
+                raw_bytes, _ = proc.communicate(timeout=timeout_sec)
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                raise
+        if proc.returncode:
+            return None
         raw = raw_bytes.decode("utf-8", errors="replace")
         data = json.loads(raw)
     except (subprocess.SubprocessError, UnicodeDecodeError, json.JSONDecodeError, OSError):

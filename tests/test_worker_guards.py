@@ -189,6 +189,31 @@ class OddInputTests(unittest.TestCase):
             self.assertEqual(log_stream._parse_line_timestamp(line, 5.0), 5.0)
             log_stream._format_iso_utc(log_stream._parse_line_timestamp(line, 5.0))
 
+    def test_a_hanging_battery_query_leaves_nothing_behind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script, pid_file = Path(tmp) / "termux-battery-status", Path(tmp) / "pid"
+            script.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {pid_file}.new; mv {pid_file}.new {pid_file}\nwait\n")
+            script.chmod(0o755)
+            real = telemetry.subprocess.Popen.communicate
+
+            def communicate(proc, *a, **kw):  # the time runs out once the helper of the script runs
+                if kw.get("timeout") == 4.0:
+                    soon(pid_file.is_file, "the script")
+                    kw["timeout"] = 0.01
+                return real(proc, *a, **kw)
+
+            with mock.patch.object(telemetry.shutil, "which", return_value=str(script)), \
+                    mock.patch.object(telemetry.subprocess.Popen, "communicate", communicate):
+                self.assertIsNone(telemetry.read_battery_via_termux())
+            pid = int(pid_file.read_text())
+            try:
+                soon(lambda: not supervisor._process_start(pid), "the end of the helper", timeout=5)
+            finally:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
