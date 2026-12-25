@@ -89,6 +89,21 @@ class FullDiskTests(Cluster):
         self.assertIn("failover:held", self.alerts.keys())
 
 
+class UnfinishedMoveTests(Cluster):
+    def test_the_owner_hears_that_an_app_with_an_unfinished_move_is_down(self) -> None:
+        for app, left in (("web", {"pending_move": {"to_node": "w2"}}), ("sensor", {"previous_copy": {"node_id": "w2"}})):
+            self.place(app, "w1")
+            with self.ctrl.apps._edit_apps_state(self.cfg_path) as records:
+                records[app].update(left)
+        self.poll()
+        self.go_down("w1")
+        self.assertEqual((self.record("web")["node_id"], self.record("sensor")["node_id"]), ("w1", "w1"))
+        for app in ("web", "sensor"):
+            sent = [a for a in self.alerts.sent if a["key"] == f"failover:{app}:down"]
+            self.assertEqual(len(sent), 1, self.alerts.keys())
+            self.assertIn("unfinished move", sent[0]["message"])
+
+
 class PhoneSwitchedOffOnPurposeTests(Cluster):
     def test_its_apps_move_once_the_charger_is_on_again_and_it_still_does_not_answer(self) -> None:
         self.place("web", "w1")

@@ -600,8 +600,11 @@ class FailoverManager:
             return []
         try:
             for app, rec in apps.items():
-                if rec.get("pending_move"):
-                    self._event("skipped", f"'{app}' has a move in progress; left alone", app=app, node_id=nid)
+                if rec.get("pending_move") or rec.get("previous_copy"):
+                    msg = (f"'{app}' was running on {nid}, which is offline. It has an unfinished move, so it was left alone. "
+                           f"See `pc apps ps`, then finish or cancel the move")
+                    self._event("skipped", msg, app=app, node_id=nid)
+                    self._alert(f"failover:{app}:down", f"'{app}' is down", msg, severity="critical", node_id=nid)
                     continue
                 stateful = self._is_stateful(app)
                 mode = pol.mode_for(app, stateful=stateful)
