@@ -3060,7 +3060,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     for node in nodes:
         host_scp = format_host_for_url(node.host)
         target = f"{node.ssh_user}@{host_scp}" if node.ssh_user else host_scp
-        scp_cmd = ["scp", "-P", str(node.ssh_port)]
+        scp_cmd = ["scp", "-o", "ConnectTimeout=10", "-P", str(node.ssh_port)]  # not 2 minutes for a phone that is off
         if src.is_dir():
             scp_cmd.append("-r")
         scp_cmd.extend(["--", src_arg, f"{target}:{args.dest}"])

@@ -199,7 +199,7 @@ start_job() {
   JOB_NODES[JOB_NEXT]="${NODE_ID}|${HOST}|${SSH_PORT}|${SSH_USER}|${ROLE}"
   (
     trap close_ssh EXIT
-    SSH_ASK=(-o BatchMode=yes -o ConnectTimeout=10)
+    SSH_ASK=(-o BatchMode=yes)
     sync_remote_node
   ) > "${SSH_DIR}/${JOB_NEXT}.out" 2> "${SSH_DIR}/${JOB_NEXT}.err" < /dev/null 3<&- &
   JOB_PIDS[JOB_NEXT]=$!
@@ -407,7 +407,8 @@ sync_remote_node() {
   SSH_SHARED=(-o ControlMaster=auto -o ControlPath="${SSH_SOCKET}" -o ControlPersist=60)
   # ssh refuses a socket path that is too long (it adds 17 characters): use separate connections then.
   if (( ${#SSH_SOCKET} > 80 )); then SSH_SHARED=(-o ControlPath=none); fi
-  SSH_SHARED+=(${SSH_ASK[@]+"${SSH_ASK[@]}"})
+  # Without a limit, a phone that is off can hold up the sync for two minutes. Questions may still take longer.
+  SSH_SHARED+=(-o ConnectTimeout=10 ${SSH_ASK[@]+"${SSH_ASK[@]}"})
 
   local SQ_NID="'${NODE_ID}'"  # load_config allows only letters, digits, dot, dash and underscore
 
@@ -736,7 +737,7 @@ while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; d
   report_jobs 0
   echo "=== Syncing '${NODE_ID}' (${ROLE}) -> ${TARGET}:${SSH_PORT} ==="
   if [[ "${SETUP_KEYS}" -eq 1 ]]; then
-    ssh-copy-id -p "${SSH_PORT}" -- "${TARGET}"
+    ssh-copy-id -o ConnectTimeout=10 -p "${SSH_PORT}" -- "${TARGET}"
   fi
   sync_node_here
   [[ "${SYNC_RC}" -eq 0 ]] || exit "${SYNC_RC}"
