@@ -109,7 +109,7 @@ What it does for you:
   connections from your cluster's own addresses. After adding a phone, run the split again with `--overwrite`.
 
 Two real apps were split this way and used, with every part in its own container on one x86 computer (not on phones yet):
-**Immich** in 4 parts (account, photo upload, thumbnail, the AI part reached by name) and **n8n** in queue mode in 7
+**Immich** in 4 parts (account, photo upload, thumbnail, finding a photo by describing it) and **n8n** in queue mode in 7
 parts (webhook jobs shared by two workers, code run in a separate runner).
 
 **What cannot be split.** A service is one program, and its threads share memory. Reading memory takes about 0.1

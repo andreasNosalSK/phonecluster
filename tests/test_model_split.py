@@ -204,7 +204,7 @@ class WebAddressTests(unittest.TestCase):
 
     def test_login_needed_is_explained(self) -> None:
         def open_(req: Any, timeout: float) -> Any:
-            raise urllib.error.HTTPError(URL, 401, "no", Message(), None)
+            raise urllib.error.HTTPError(URL, 401, "no", Message(), io.BytesIO())
 
         with mock.patch.object(ms.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_)):
             with self.assertRaisesRegex(ValueError, "HTTP 401.*licence"):
