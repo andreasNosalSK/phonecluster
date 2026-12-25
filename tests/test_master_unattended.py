@@ -10,8 +10,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import test_failover_backups as fixtures
-from phonecluster import charge_loop, failover
+from phonecluster import charge_loop, failover, ups_guard
 from phonecluster.config import ClusterConfig, NodeConfig
+from test_power_cuts import Phones, _guard
 
 
 class Cluster(fixtures.ClusterFixture):
@@ -249,6 +250,66 @@ class ChargerTests(unittest.TestCase):
             snap.health = {"battery_pct": 40, "battery_status": "DISCHARGING"}
             self.assertEqual(self.loop.tick([snap])["actions"][0]["action"], "uhubctl_on")
         self.assertTrue(self.power)
+
+
+class PowerCutTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.phones = Phones(a=["jotty:heavy"], b=["memos-notes"])
+        self.wall, self.steady = fixtures.Clock(1_800_000_000), fixtures.Clock(100)
+        for patch in (mock.patch.object(ups_guard.time, "time", self.wall), mock.patch.object(ups_guard.time, "monotonic", self.steady)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_for(self, guard, seconds: float) -> None:
+        for _ in range(int(seconds / 10)):
+            guard.tick(self.phones.snaps())
+            self.wall.advance(10)
+            self.steady.advance(10)
+
+    def lose_power(self) -> None:
+        for nid in self.phones.status:
+            self.phones.status[nid] = "DISCHARGING"
+
+    def power_back(self) -> None:
+        for nid in self.phones.status:
+            self.phones.status[nid] = "CHARGING"
+
+    def test_a_jumping_clock_neither_invents_nor_hides_a_power_cut(self) -> None:
+        guard = _guard(self.phones, self.dir)
+        self.lose_power()
+        self.run_for(guard, 20)
+        self.wall.advance(5 * 3600)
+        self.run_for(guard, 20)
+        self.assertEqual(guard.hold_reason(), "")  # the minute of grace is not over
+        self.wall.advance(-9 * 3600)
+        self.run_for(guard, 40)
+        self.assertIn("in progress", guard.hold_reason())
+        self.assertNotIn("jotty", self.phones.running())
+
+        self.power_back()
+        self.wall.advance(-9 * 3600)
+        self.run_for(guard, 80)
+        self.assertIn("jotty", self.phones.running())
+        self.wall.advance(20 * 3600)
+        self.assertIn("just came back", guard.hold_reason())  # phones are still starting: failover waits
+        self.run_for(guard, 610)
+        self.assertEqual(guard.hold_reason(), "")
+
+    def test_a_restarted_master_still_lets_the_phones_settle(self) -> None:
+        guard = _guard(self.phones, self.dir)
+        self.lose_power()
+        self.run_for(guard, 80)
+        self.power_back()
+        self.run_for(guard, 80)
+        self.steady.t = 5.0  # the Master itself was started again
+        self.wall.advance(60)
+        guard = _guard(self.phones, self.dir)
+        self.assertIn("just came back", guard.hold_reason())
+        self.steady.advance(600)
+        self.assertEqual(guard.hold_reason(), "")
 
 
 if __name__ == "__main__":
