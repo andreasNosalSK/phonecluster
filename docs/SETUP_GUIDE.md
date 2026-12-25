@@ -516,6 +516,10 @@ pc backup verify /path/to/snap-....tar.gz   # check one archive file (the older 
 
 The dashboard shows the same per-app table, including last backup and last verified time, under
 **Apps → Backups & failover**, with **Back up now** and **Check** buttons per app (these need the dashboard token).
+**See backups** lists every copy of an app: which ones can be restored, which failed their check or were never checked,
+which belong to an earlier installation, and which are also offsite. The line under the table shows the offsite place,
+the last copy and any problem, with buttons to copy everything now and to test the connection. Set the place up on the
+Master with `pc backup offsite config`.
 
 **Upgrading an existing cluster.** Preserve an independent tested copy first. Upgrade the
 workers and Master together, then run `pc backup run <app>` and `pc backup verify <app>`
@@ -577,6 +581,10 @@ the data and routes are correct, and there is a single authoritative copy. Inspe
 any staged files. Only then use `pc failover reconcile <app> --yes` to repeat the
 checks and clear the interrupted operation. Neither command starts, stops or removes
 worker services or data. Reconciliation does not replay the failed move.
+
+The dashboard does the same in two steps: **Check both copies** on the Health page or under **Apps → Backups &
+failover** (needs dashboard login). Step 1 names the two phones and shows what the check found. Step 2 clears the
+incident after you tick what you checked yourself, and only if it is still the incident you were shown.
 
 Moves and restores wait in a queue. Right before one runs, the Master checks again and skips it if the phone answers
 again, the app was redeployed or its settings changed, its mode changed (for example to `pinned`), or failover was
