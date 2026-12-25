@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import shutil
 import subprocess
 import tempfile
@@ -57,6 +58,15 @@ class TestVaultKeys(unittest.TestCase):
             sealed = encrypt_vault_bytes(large, key)
         self.assertEqual(hashlib.sha256(sealed).hexdigest()[:24], "4f115c7c3c9356ed21254f47")
         self.assertEqual(decrypt_vault_bytes(sealed, key), large)
+
+    def test_an_archive_made_with_openssl_1_1_opens_too(self) -> None:
+        """That version writes the salt in front of the encrypted data, inside of what the MAC covers."""
+        key, plain = b"k" * 32, b"a backup from Debian 11, longer than one block"
+        sealed = encrypt_vault_bytes(plain, key)
+        head, salt, data = sealed[:40], sealed[8:24], b"Salted__" + sealed[8:16] + sealed[72:]
+        mac_key = state_vault._derive_vault_keys(key, salt)[1]
+        old = head + hmac.new(mac_key, head + data, hashlib.sha256).digest() + data
+        self.assertEqual(decrypt_vault_bytes(old, key), plain)
 
     def test_an_openssl_that_fails_or_hangs_gives_an_error_and_no_data(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -232,6 +232,9 @@ def _run_openssl_enc_fd(
     """Invoke `openssl enc -aes-256-cbc` passing the derived key via an anonymous pipe FD (NEVER on argv).
 
     The result goes to `out` piece by piece. It counts only once this returns.
+
+    With `-S`, OpenSSL 1.1 (Debian 11) writes the salt in front of the encrypted data and wants it back there, and
+    OpenSSL 3 does neither. Without `-S` every version reads it from there, so an archive opens on both.
     """
     openssl_bin = shutil.which("openssl")
     if not openssl_bin:
@@ -244,13 +247,17 @@ def _run_openssl_enc_fd(
         "-pbkdf2",
         "-iter",
         "1",
-        "-S",
-        salt[:8].hex(),
+        *([] if decrypt else ["-S", salt[:8].hex()]),
         "-iv",
         iv.hex(),
         "-bufsize",
         str(_OPENSSL_BLOCK),
     ]
+    parts = [data]
+    if decrypt:
+        salt_header = b"Salted__" + salt[:8]
+        if data[:len(salt_header)] != salt_header:
+            parts.insert(0, salt_header)
     r_fd, w_fd = os.pipe()
     try:
         try:
@@ -272,9 +279,10 @@ def _run_openssl_enc_fd(
     # `subprocess.run` hands over 4 KB at a time and keeps several copies, which costs a Pi more than the encryption.
     def feed() -> None:
         with contextlib.suppress(OSError), proc.stdin:  # if openssl gave up, its exit code says so
-            rest = memoryview(data)
-            while rest:
-                rest = rest[proc.stdin.write(rest):]
+            for part in parts:
+                rest = memoryview(part)
+                while rest:
+                    rest = rest[proc.stdin.write(rest):]
 
     timed_out = threading.Event()
 
