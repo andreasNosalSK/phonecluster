@@ -943,6 +943,10 @@ def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
             os.killpg(proc.pid, 0)
             time.sleep(0.05)
         os.killpg(proc.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 1.0  # they end a moment later, and the next start needs their ports
+        while time.monotonic() < deadline:
+            os.killpg(proc.pid, 0)
+            time.sleep(0.01)
     except OSError:
         pass  # nothing left
 
