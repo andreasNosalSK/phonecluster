@@ -53,6 +53,8 @@ MAX_TRAILER_LINES = 64
 RELAY_CHUNK_BYTES = 64 * 1024
 _COALESCE_BYTES = 8 * 1024  # smaller writes are joined with their neighbours
 _SPLICE_AFTER_BYTES = 1024 * 1024  # a tunnel direction with more data than this uses a kernel pipe
+# poll() watches the two sockets of a tunnel as fast as epoll, without a file descriptor of its own.
+RelaySelector: type[selectors.BaseSelector] = getattr(selectors, "PollSelector", selectors.DefaultSelector)
 _HTTP_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _ASCII_UINT_RE = re.compile(r"^[0-9]{1,10}$")
 _ASCII_PORT_RE = re.compile(r"^[0-9]{1,5}$")
@@ -886,7 +888,7 @@ def _relay_bidirectional(
         _end_output(dst)
         return False
 
-    sel = selectors.DefaultSelector()
+    sel = RelaySelector()
     try:
         while not stop_event.is_set():
             for s in (client_sock, upstream_sock):

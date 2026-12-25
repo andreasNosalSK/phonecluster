@@ -224,13 +224,19 @@ class TestTunnels(_ProxyCase):
             pass
 
     def test_idle_tunnel_does_not_wake_up_and_ends_with_the_proxy(self) -> None:
-        with mock.patch.object(gateway.selectors.DefaultSelector, "select", autospec=True,
-                               side_effect=gateway.selectors.DefaultSelector.select) as select:
+        waits: list[float | None] = []
+
+        class Spy(gateway.RelaySelector):
+            def select(self, timeout=None):
+                waits.append(timeout)
+                return super().select(timeout)
+
+        with mock.patch.object(gateway, "RelaySelector", Spy):
             client, _far = self._tunnel()
             time.sleep(0.3)
-            waits = select.call_count
+            before = len(waits)
             time.sleep(1.2)
-            self.assertEqual((waits, select.call_count), (1, 1))
+            self.assertEqual((before, len(waits)), (1, 1))
         self.manager.stop()
         self.assertEqual(client.recv(64), b"")
 

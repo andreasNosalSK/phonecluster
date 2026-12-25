@@ -6,9 +6,9 @@ import errno
 import hashlib
 import os
 import select
-import selectors
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -698,13 +698,13 @@ class TestIdleRelay(unittest.TestCase):
         self.addCleanup(srv.close)
         timeouts: list[float] = []
 
-        class Spy(selectors.DefaultSelector):
+        class Spy(ingress_mod.RelaySelector):
             def select(self, timeout=None):
                 timeouts.append(timeout)
                 return super().select(timeout)
 
         proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
-        with mock.patch.object(selectors, "DefaultSelector", Spy):
+        with mock.patch.object(ingress_mod, "RelaySelector", Spy):
             proxy.start()
             try:
                 with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as c:
@@ -718,6 +718,59 @@ class TestIdleRelay(unittest.TestCase):
                     self.assertEqual(c.recv(64), b"")
             finally:
                 proxy.stop()
+
+    @unittest.skipUnless(sys.platform == "linux", "counts file descriptors in /proc")
+    def test_an_open_connection_holds_two_descriptors(self) -> None:
+        srv = _TcpTestServer(lambda conn: [conn.sendall(d) for d in iter(lambda: conn.recv(4096), b"")])
+        self.addCleanup(srv.close)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        clients: list[socket.socket] = []
+        before = _open_fd_count()
+        for _ in range(10):
+            c = socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0)
+            self.addCleanup(c.close)
+            clients.append(c)
+            c.sendall(b"x")
+            self.assertEqual(c.recv(1), b"x")
+        # Four each: the client's socket, both sockets of the relay, and the one of the test server.
+        self.assertEqual(_open_fd_count() - before, 40)
+
+    def test_a_shortage_of_files_does_not_end_the_listener(self) -> None:
+        srv = _TcpTestServer(lambda conn: [conn.sendall(d) for d in iter(lambda: conn.recv(4096), b"")])
+        self.addCleanup(srv.close)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port), lambda: ("127.0.0.1", srv.port))
+        server = hostname_mod.HostnameHTTPSServer(hostname_mod.HostnameHTTPSRouter(), bind_host="127.0.0.1", listen_port=0)
+        real_accept = socket.socket.accept
+        for listener, attempts in ((proxy, []), (server, [])):
+            with self.subTest(type(listener).__name__):
+                def accept(sock, listener=listener, attempts=attempts):
+                    if sock is listener._sock:
+                        attempts.append(1)
+                        if len(attempts) <= 2:
+                            raise OSError(errno.EMFILE if len(attempts) == 1 else errno.ECONNABORTED, "no luck")
+                    return real_accept(sock)
+
+                with mock.patch.object(socket.socket, "accept", accept):
+                    listener.start()
+                    self.addCleanup(listener.stop)
+                    with socket.create_connection(("127.0.0.1", listener.bound_port), timeout=5.0) as c:
+                        if listener is proxy:
+                            c.sendall(b"hello")
+                            self.assertEqual(c.recv(64), b"hello")
+                        else:
+                            c.sendall(b"not TLS")
+                            try:
+                                c.recv(64)  # refused by the TLS handshake, so the connection was accepted
+                            except ConnectionResetError:
+                                pass
+                    self.assertEqual(listener.total_connections, 1)
+                    self.assertGreaterEqual(len(attempts), 3)
+                    t0 = time.monotonic()
+                    listener.stop()
+                    self.assertFalse(listener._accept_thread.is_alive())
+                    self.assertLess(time.monotonic() - t0, 1.9)
 
     def test_udp_session_reuses_its_target_only_briefly(self) -> None:
         lookups: list[int] = []
@@ -970,12 +1023,12 @@ class TestWebsocketRelay(unittest.TestCase):
         stop = threading.Event()
         timeouts: list[float] = []
 
-        class Spy(selectors.DefaultSelector):
+        class Spy(hostname_mod.RelaySelector):
             def select(self, timeout=None):
                 timeouts.append(timeout)
                 return super().select(timeout)
 
-        with mock.patch.object(selectors, "DefaultSelector", Spy):
+        with mock.patch.object(hostname_mod, "RelaySelector", Spy):
             client, upstream, a, _b, t, _result = self._relay(idle_timeout_sec=30.0, stop_event=stop)
             client.sendall(b"ping")
             self.assertEqual(upstream.recv(64), b"ping")

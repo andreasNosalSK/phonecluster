@@ -70,6 +70,10 @@ _SPLICE_SLOTS = threading.BoundedSemaphore(32)  # each slot holds two file descr
 # Linux wakes accept() and select() when another thread shuts the socket down, so idle listeners need
 # no polling there. Elsewhere they check for stop() twice a second.
 _LISTEN_POLL_SEC = None if sys.platform in ("linux", "android") else 0.5
+_ACCEPT_RETRY_SEC = 0.1
+# A relay watches two sockets. poll() does that as fast as epoll, without a file descriptor of its own for
+# every connection.
+RelaySelector: type[selectors.BaseSelector] = getattr(selectors, "PollSelector", selectors.DefaultSelector)
 _UDP_SWEEP_SEC = 2.0
 _UDP_TARGET_TTL_SEC = 0.25  # an open UDP session looks its target up again after this long
 UDP_MAX_DATAGRAM = 65507
@@ -95,6 +99,11 @@ def _open_listen_socket(bind_host: str, kind: int, *, dual_stack: bool) -> socke
         sock.close()
         raise
     return sock
+
+
+def _listener_is_gone(exc: OSError) -> bool:
+    """False for an error of one connection, or when files or memory ran out: the next accept() may work again."""
+    return exc.errno in (errno.EBADF, errno.EINVAL, errno.ENOTSOCK)
 
 
 def _shutdown(sock: Any, how: int) -> None:
@@ -439,8 +448,13 @@ class TcpIngressProxy:
                 client, addr = sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                return
+            except OSError as exc:
+                if self._stop.is_set() or _listener_is_gone(exc):
+                    return
+                with self._lock:
+                    self.last_error = str(exc)[:180]
+                self._stop.wait(_ACCEPT_RETRY_SEC)
+                continue
             # Source allowlist first: a refused peer never takes a connection slot, a TLS
             # handshake, or an upstream socket.
             if self._allowlist is not None and not self._allowlist.allows(addr):
@@ -484,7 +498,7 @@ class TcpIngressProxy:
     def _relay_conn(self, client: socket.socket) -> None:
         active_client: socket.socket = client
         upstream: socket.socket | None = None
-        sel = selectors.DefaultSelector()
+        sel = RelaySelector()
         ssl_want_read = (ssl.SSLWantReadError,) if ssl is not None else ()
         ssl_want_write = (ssl.SSLWantWriteError,) if ssl is not None else ()
         ssl_eof_err = (ssl.SSLEOFError,) if ssl is not None else ()
