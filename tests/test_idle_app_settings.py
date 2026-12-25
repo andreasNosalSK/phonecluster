@@ -28,6 +28,10 @@ class TestQuietWhileIdle(unittest.TestCase):
         # SurrealDB counts a node as gone 30 seconds after its last sign of life (NODE_LIVENESS in its source)
         self.assertLessEqual(3 * seconds(profile("surrealdb")["env_defaults"]["SURREAL_NODE_MEMBERSHIP_REFRESH_INTERVAL"]), 30)
 
+    def test_couchdb_creates_its_system_databases(self) -> None:
+        # Without them it logged an error every 5 seconds, and neither its users nor its replication worked
+        self.assertIn("single_node = true", profile("couchdb")["adapters"]["tier3_docker"]["command"][1])
+
 
 if __name__ == "__main__":
     unittest.main()
