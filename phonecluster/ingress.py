@@ -45,9 +45,9 @@ from .config import (
 )
 from .tls_ca import (
     LocalCAError,
-    LocalCANotInitializedError,
     build_ingress_server_ssl_context,
     init_local_cluster_ca,
+    server_cert_needs_care,
 )
 from .workertls import is_same_host_endpoint
 
@@ -1306,9 +1306,7 @@ class IngressManager:
             return None
         if route.proto != "tcp":
             raise ValueError("TLS termination is supported only for TCP ingress routes")
-        try:
-            return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
-        except LocalCANotInitializedError:
+        if server_cert_needs_care(ca_dir=self._ca_dir):
             lock = getattr(self.controller, "config_lock", None)
             if lock is not None:
                 with lock:
@@ -1316,7 +1314,7 @@ class IngressManager:
             else:
                 cfg = self.controller.config
             init_local_cluster_ca(config=cfg, ca_dir=self._ca_dir)
-            return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
+        return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
 
     def served_directly(self, route: IngressRouteConfig) -> bool:
         """True when the app already answers on this very port of this computer, because it runs here.

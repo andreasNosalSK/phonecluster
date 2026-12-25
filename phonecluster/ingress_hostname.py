@@ -62,7 +62,9 @@ from .tls_ca import (
     DEFAULT_VALID_DAYS,
     LocalCAError,
     LocalCANotInitializedError,
+    cert_validity,
     init_local_cluster_ca,
+    needs_renewal,
     resolve_ca_dir,
     validate_san,
 )
@@ -464,14 +466,18 @@ def mint_hostname_leaf_cert(
     exe = find_openssl(openssl_bin)
 
     with _ca_dir_lock(directory):
+        current: dict[str, Any] | None = None  # the certificate in use, when it is whole and from this CA
         if not force and cert_path.is_file() and key_path.is_file():
             try:
                 _tighten_key_permissions(key_path)
                 build_hostname_ssl_context(cert_path, key_path)
                 reusable = True
+                validity = cert_validity(cert_path, exe) if exe else None
                 if exe:
+                    # Checked for the time it was made: today's clock can be wrong after a power cut.
+                    at_time = ["-attime", str(int(validity[0]) + 1)] if validity else []
                     v_proc = subprocess.run(
-                        [exe, "verify", "-CAfile", str(ca_cert), str(cert_path)],
+                        [exe, "verify", *at_time, "-CAfile", str(ca_cert), str(cert_path)],
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
@@ -483,7 +489,7 @@ def mint_hostname_leaf_cert(
                     reusable = v_proc.returncode == 0 and sans == [("DNS", host)]
                 if reusable:
                     fp = fingerprint_pem(cert_path.read_text(encoding="ascii"))
-                    return {
+                    current = {
                         "hostname": host,
                         "cert_path": str(cert_path),
                         "key_path": str(key_path),
@@ -494,6 +500,8 @@ def mint_hostname_leaf_cert(
                         "created": False,
                         "reused": True,
                     }
+                    if not needs_renewal(validity):
+                        return current
             except (OSError, ValueError, UnicodeDecodeError, ssl.SSLError, LocalCAError):
                 pass
 
@@ -502,8 +510,9 @@ def mint_hostname_leaf_cert(
                 f"Cannot mint hostname certificate for {host}: openssl not found. {INSTALL_OPENSSL_HINT}"
             )
 
-        work = Path(tempfile.mkdtemp(prefix=".host-cert-", dir=str(hosts_dir)))
+        work: Path | None = None
         try:
+            work = Path(tempfile.mkdtemp(prefix=".host-cert-", dir=str(hosts_dir)))
             os.chmod(work, 0o700)
             req_cnf = work / "req.cnf"
             ext_cnf = work / "ext.cnf"
@@ -617,12 +626,16 @@ def mint_hostname_leaf_cert(
                 "created": True,
                 "reused": False,
             }
-        except LocalCAError:
-            raise
-        except (OSError, ValueError, ssl.SSLError, subprocess.SubprocessError) as exc:
+        except (LocalCAError, OSError, ValueError, ssl.SSLError, subprocess.SubprocessError) as exc:
+            if current is not None:  # for example a wrong clock or a full disk: a later start tries again
+                LOG.warning("The certificate of %s should be renewed, but: %s", host, exc)
+                return current
+            if isinstance(exc, LocalCAError):
+                raise
             raise LocalCAError(f"Failed minting hostname leaf certificate for {host}: {exc}") from exc
         finally:
-            shutil.rmtree(work, ignore_errors=True)
+            if work is not None:
+                shutil.rmtree(work, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

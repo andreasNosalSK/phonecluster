@@ -65,6 +65,7 @@ META_FILENAME = "ca-meta.json"
 DEFAULT_CA_COMMON_NAME = "PhoneCluster Local CA"
 DEFAULT_VALID_DAYS = 825  # Apple/macOS/iOS maximum leaf certificate lifetime
 _CA_MIN_VALID_DAYS = 3650
+_RENEW_BEFORE_SEC = 30 * 86400.0
 _OPENSSL_TIMEOUT_SEC = 120.0
 _TLS12_CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!eNULL"
 
@@ -549,6 +550,29 @@ def _build_ssl_context_from_paths(server_cert: Path, server_key: Path) -> "ssl.S
     return ctx
 
 
+def cert_validity(cert_path: Path, openssl_bin: str) -> tuple[float, float] | None:
+    """When a certificate starts and ends (Unix time), or None when openssl cannot tell."""
+    try:
+        proc = subprocess.run(
+            [openssl_bin, "x509", "-in", str(cert_path), "-noout", "-startdate", "-enddate"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=15.0,
+        )
+        dates = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+        return (float(ssl.cert_time_to_seconds(dates["notBefore"].strip())),
+                float(ssl.cert_time_to_seconds(dates["notAfter"].strip())))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def needs_renewal(validity: tuple[float, float] | None) -> bool:
+    """True in the last 30 days of a certificate, and for one made while the clock was ahead."""
+    if validity is None:
+        return False
+    start, end = validity
+    now = time.time()
+    return now < start or now > end - min(_RENEW_BEFORE_SEC, (end - start) / 3)
+
+
 def _load_existing_bundle(directory: Path) -> dict[str, Any] | None:
     """Validate and inspect an existing CA + server bundle, or return None if uninitialized.
 
@@ -603,6 +627,8 @@ def _load_existing_bundle(directory: Path) -> dict[str, Any] | None:
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("ca_fingerprint_sha256") == ca_fp:
+                name_constraints = _clean_name_constraints(meta.get("name_constraints"))
             if (
                 isinstance(meta, dict)
                 and meta.get("server_fingerprint_sha256") == srv_fp
@@ -612,7 +638,6 @@ def _load_existing_bundle(directory: Path) -> dict[str, Any] | None:
                     common_name = meta["common_name"]
                 if isinstance(meta.get("valid_days"), int):
                     valid_days = meta["valid_days"]
-                name_constraints = _clean_name_constraints(meta.get("name_constraints"))
                 raw_entries = meta.get("san_entries") or meta.get("sans") or []
                 if isinstance(raw_entries, list):
                     for item in raw_entries:
@@ -646,6 +671,36 @@ def _load_existing_bundle(directory: Path) -> dict[str, Any] | None:
     }
 
 
+def _damaged_server_cert_sans(directory: Path) -> tuple[list[tuple[str, str]], dict[str, list[str]] | None] | None:
+    """What to put into a new server certificate when only that one is damaged, or None when the CA is too.
+
+    A power cut between writing the key and the certificate leaves two files that do not belong together.
+    A new CA would have to be trusted again on every device, so the CA is kept whenever it is whole.
+    """
+    for name in (CA_CERT_FILENAME, CA_KEY_FILENAME, SERVER_CERT_FILENAME, SERVER_KEY_FILENAME, META_FILENAME):
+        _check_not_symlink(directory / name, name)
+    ca_cert, ca_key = directory / CA_CERT_FILENAME, directory / CA_KEY_FILENAME
+    try:
+        _tighten_key_permissions(ca_key)
+        _build_ssl_context_from_paths(ca_cert, ca_key)  # fails unless the key belongs to the certificate
+        ca_fp = fingerprint_pem(ca_cert.read_text(encoding="ascii"))
+    except (OSError, ValueError, ssl.SSLError):
+        return None
+    sans = _extract_sans_from_cert(directory / SERVER_CERT_FILENAME)
+    constraints: dict[str, list[str]] | None = None
+    try:
+        meta = json.loads((directory / META_FILENAME).read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and meta.get("ca_fingerprint_sha256") == ca_fp:
+            constraints = _clean_name_constraints(meta.get("name_constraints"))
+            for item in meta.get("san_entries") or []:
+                parsed = validate_san(str(item))
+                if parsed not in sans:
+                    sans.append(parsed)
+    except (OSError, ValueError, TypeError):
+        pass
+    return sans, constraints
+
+
 def _generate_ca_and_or_server(
     directory: Path,
     *,
@@ -667,8 +722,9 @@ def _generate_ca_and_or_server(
                 )
     else:
         name_constraints = _name_constraints_for(sans)
-    work = Path(tempfile.mkdtemp(prefix=".ca-new-", dir=str(directory)))
+    work: Path | None = None
     try:
+        work = Path(tempfile.mkdtemp(prefix=".ca-new-", dir=str(directory)))
         os.chmod(work, 0o700)
         ca_cert_tmp = work / CA_CERT_FILENAME
         ca_key_tmp = work / CA_KEY_FILENAME
@@ -841,7 +897,8 @@ def _generate_ca_and_or_server(
     except (OSError, ValueError, ssl.SSLError, subprocess.SubprocessError) as exc:
         raise LocalCAError(f"Could not generate Local Cluster CA in {directory}: {exc}") from exc
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -890,17 +947,44 @@ def init_local_cluster_ca(
     directory = _ensure_private_dir(resolve_ca_dir(ca_dir))
     with _ca_lock(directory):
         if not force:
-            existing = _load_existing_bundle(directory)
+            try:
+                existing = _load_existing_bundle(directory)
+            except LocalCAError as damage:
+                exe = find_openssl(openssl_bin)
+                saved = _damaged_server_cert_sans(directory)
+                if saved is None or not exe:
+                    raise
+                old_sans, constraints = saved
+                sans = old_sans + [
+                    item for item in requested_sans if item not in old_sans
+                    and (item in explicit_san_set or not constraints or _san_within_constraints(*item, constraints))
+                ]
+                LOG.warning("Making a new Ingress server certificate under the existing CA: %s", damage)
+                renewed = _generate_ca_and_or_server(
+                    directory, sans=sans, common_name=clean_cn, valid_days=valid_days, openssl_bin=exe,
+                    reuse_existing_ca=True, name_constraints=constraints,
+                )
+                return {**renewed, "created": False, "reused": True}
             if existing is not None:
                 existing_tuples: list[tuple[str, str]] = list(existing.pop("san_tuples"))
                 existing_set = set(existing_tuples)
                 missing_explicit = [item for item in requested_sans if item in explicit_san_set and item not in existing_set]
                 if not missing_explicit:
-                    return {
-                        **existing,
-                        "created": False,
-                        "reused": True,
-                    }
+                    kept = {**existing, "created": False, "reused": True}
+                    exe = find_openssl(openssl_bin)
+                    if not exe or not needs_renewal(cert_validity(directory / SERVER_CERT_FILENAME, exe)):
+                        return kept
+                    try:
+                        renewed = _generate_ca_and_or_server(
+                            directory, sans=existing_tuples, common_name=existing["common_name"],
+                            valid_days=existing["valid_days"], openssl_bin=exe, reuse_existing_ca=True,
+                            name_constraints=existing.get("name_constraints"),
+                        )
+                    except LocalCAError as exc:  # for example a wrong clock: a later start tries again
+                        LOG.warning("The Ingress server certificate should be renewed, but: %s", exc)
+                        return kept
+                    LOG.info("Renewed the Ingress server certificate in %s before its end", directory)
+                    return {**renewed, "created": False, "reused": True}
                 # Preserve the trusted Root CA while renewing the leaf cert with newly requested SANs.
                 exe = find_openssl(openssl_bin)
                 if not exe:
@@ -1059,6 +1143,16 @@ def build_ingress_server_ssl_context(*, ca_dir: Path | str | None = None) -> "ss
         return _build_ssl_context_from_paths(server_cert, server_key)
     except (OSError, ssl.SSLError, ValueError) as exc:
         raise LocalCAError(f"Failed loading Ingress server TLS credentials from {directory}: {exc}") from exc
+
+
+def server_cert_needs_care(*, ca_dir: Path | str | None = None) -> bool:
+    """True when the existing server certificate is damaged or should be renewed (`init_local_cluster_ca` does both)."""
+    try:
+        build_ingress_server_ssl_context(ca_dir=ca_dir)
+    except LocalCAError:
+        return True
+    exe = find_openssl(None)
+    return bool(exe) and needs_renewal(cert_validity(resolve_ca_dir(ca_dir) / SERVER_CERT_FILENAME, exe))
 
 
 # ---------------------------------------------------------------------------
