@@ -48,6 +48,25 @@ class EmptyBatteryTests(test_worker_start.StartFixture):
             t.join(10)
         self.assertEqual(set(self.status().values()), {"stopped"})
 
+    def test_apps_stay_off_when_the_power_goes_again_while_they_start(self) -> None:
+        for name in ("api", "web", "zdb"):
+            self.sup.service_action(name, {"action": "stop", "reason": "power"})
+        self.health["battery_status"] = "CHARGING"
+        guard, real, started = BatteryGuardLoop(self.state, threading.Event()), self.sup.service_action, []
+
+        def action(name: str, payload: dict):
+            if payload["action"] == "power_resume":
+                started.append(name)
+                self.health["battery_status"] = "DISCHARGING"  # the power goes while the first app starts
+                guard.check_once()
+            return real(name, payload)
+
+        with mock.patch.object(self.state.autonomous_power_guard, "resume_due", return_value=True), \
+                mock.patch.object(self.sup, "service_action", action):
+            guard.check_once()
+            self.state._power_resume_thread.join(10)
+        self.assertEqual(started, ["zdb"])
+
 
 if __name__ == "__main__":
     unittest.main()

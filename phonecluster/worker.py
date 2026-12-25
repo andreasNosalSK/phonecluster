@@ -255,6 +255,7 @@ class WorkerState:
                 LOG.warning("Ignoring unreadable %s: %s", self._power_config_file, exc)
         self.autonomous_power_guard = WorkerAutonomousPowerGuard(ups_cfg)
         self._power_resume_thread: threading.Thread | None = None
+        self._powered = True  # as of the last battery check
         self._platform_info = detect_platform_info()
         self._code_version = ""
         self._code_sha = ""
@@ -561,6 +562,7 @@ class WorkerState:
 
     def resume_after_power_cut(self, health: dict[str, Any], *, has_battery: bool) -> None:
         """Start the apps a power cut paused when the Master is not there to do it."""
+        self._powered = not has_battery or str(health.get("battery_status") or "").upper() != "DISCHARGING"
         held = self.supervisor.power_held()
         guard = self.autonomous_power_guard
         if not guard.resume_due(health, held=bool(held), has_battery=has_battery):
@@ -574,6 +576,8 @@ class WorkerState:
             for i, name in enumerate(held):
                 if i:
                     time.sleep(guard.config.resume_stagger_sec)
+                if not self._powered:
+                    return  # gone again: what is still off stays off until the next time
                 code, body = self.supervisor.service_action(name, {"action": "power_resume"})
                 if code == 200:
                     LOG.info("Power is back: started '%s' again", name)
@@ -1968,6 +1972,7 @@ class BatteryGuardLoop(threading.Thread):
         if auto_guard is not None and auto_guard.config.autonomous_shutdown_enabled:
             def _stop_managed_services() -> list[dict[str, Any]]:
                 stopped: list[dict[str, Any]] = []
+                self.state._powered = False
                 with self.state.supervisor.starts_paused(wait_sec=0):  # or the next app would start meanwhile
                     # An app that is being deployed comes last: the others must not wait for it on an empty battery.
                     for svc in sorted(self.state.supervisor.list_services(),
