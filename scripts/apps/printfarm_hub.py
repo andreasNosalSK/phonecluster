@@ -42,7 +42,6 @@ import signal
 import socket
 import ssl
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -4317,45 +4316,25 @@ class PrintFarmHub:
                 allow_loopback=True,
             )
             if ok_mh:
-                if shutil.which("mosquitto_pub"):
+                # Not through mosquitto_pub: its command line would show the password to every process.
+                try:
+                    sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
                     try:
-                        cmd = [
-                            "mosquitto_pub",
-                            "-h",
-                            self.mqtt_host,
-                            "-p",
-                            str(self.mqtt_port),
-                            *(
-                                ["-u", self.mqtt_username, "-P", self.mqtt_password]
-                                if self.mqtt_username and self.mqtt_password
-                                else []
-                            ),
-                            "-t",
-                            "printfarm/hub/alert",
-                            "-s",
-                        ]
-                        subprocess.run(cmd, input=json.dumps(rec).encode("utf-8"), capture_output=True, timeout=4.0, shell=False)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-                else:
-                    try:
-                        sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
-                        try:
-                            sock.sendall(
-                                mqtt_encode_connect(
-                                    f"pc-hub-pub-{secrets.token_hex(3)}",
-                                    username=self.mqtt_username,
-                                    password=self.mqtt_password,
-                                    keepalive=15,
-                                )
+                        sock.sendall(
+                            mqtt_encode_connect(
+                                f"pc-hub-pub-{secrets.token_hex(3)}",
+                                username=self.mqtt_username,
+                                password=self.mqtt_password,
+                                keepalive=15,
                             )
-                            sock.recv(16)
-                            sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
-                            sock.sendall(mqtt_encode_disconnect())
-                        finally:
-                            sock.close()
-                    except OSError:
-                        pass
+                        )
+                        sock.recv(16)
+                        sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
+                        sock.sendall(mqtt_encode_disconnect())
+                    finally:
+                        sock.close()
+                except OSError:
+                    pass
         return rec
 
     # ------------------------------------------------------------------

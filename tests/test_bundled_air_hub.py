@@ -290,5 +290,68 @@ class TestAirHub(unittest.TestCase):
             self.assertAlmostEqual(hub.ingest({"pm2_5": 4})["latest"]["ts"], clock.return_value, delta=1)
 
 
+class TestMqttPassword(unittest.TestCase):
+    """Every process of the phone's user can read the command lines of the others."""
+
+    PASSWORD = "pass word-" + "x" * 32
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.seen = self.folder / "seen"
+        for name in ("mosquitto_pub", "mosquitto_sub"):
+            program = self.folder / name
+            program.write_text(
+                "#!/bin/sh\n"
+                f'{{ echo "arguments $*"; ls -ld "$XDG_CONFIG_HOME/{name}"; cat "$XDG_CONFIG_HOME/{name}"; }} > "{self.seen}.new"\n'
+                f'mv "{self.seen}.new" "{self.seen}"\n'
+                "echo 'printfarm/air/lab {\"pm2_5\": 7}'\n"
+            )
+            program.chmod(0o755)
+        path = mock.patch.dict("os.environ", {"PATH": f"{self.folder}:/usr/bin:/bin"})
+        path.start()
+        self.addCleanup(path.stop)
+
+    def test_sending_starts_no_program(self) -> None:
+        login = {"mqtt_host": "127.0.0.1", "mqtt_username": "me", "mqtt_password": self.PASSWORD}
+        senders = {
+            "printfarm_hub": lambda m, at: m.PrintFarmHub(**at)._emit_alert("k", "m"),
+            "printfarm_fleet_ai": lambda m, at: m.PrintFarmFleetAI(**at)._emit_alert("k", "m"),
+            "tuya_local_bridge": lambda m, at: m.TuyaLocalBridge(self.folder, **at)._publish_mqtt("plug", {"on": True}),
+            "usb_pm_sds011_bridge": lambda m, at: m.Sds011Bridge(**at)._publish_mqtt("a/b", "{}"),
+        }
+        for name, send in senders.items():
+            with self.subTest(program=name):
+                broker = FakeBroker()
+                self.addCleanup(broker.close)
+                send(_load(name), {**login, "mqtt_port": broker.port})
+                broker.close()
+                self.assertEqual(len(broker.messages), 1)
+                self.assertFalse(self.seen.exists())
+
+    def test_the_listener_gets_the_login_from_a_private_file(self) -> None:
+        mod = _load("air_quality_hub")
+        got = threading.Event()
+        hub = mod.AirQualityHub(self.folder / "air.db", mqtt_host="127.0.0.1", mqtt_username="me", mqtt_password=self.PASSWORD)
+        self.addCleanup(hub.close)
+        with mock.patch.object(hub, "handle_mqtt_message", side_effect=lambda *_args: got.set()), mock.patch.object(
+            tempfile, "tempdir", str(self.folder)
+        ):
+            hub.start_mqtt_listener()
+            self.assertTrue(got.wait(10))
+        arguments, listing, *login = self.seen.read_text().splitlines()
+        self.assertNotIn("pass", arguments)
+        self.assertIn("printfarm/air/#", arguments)
+        self.assertTrue(listing.startswith("-rw-------"), listing)
+        self.assertEqual(login, ["-u me", f"-P {self.PASSWORD}"])
+        hub.close()
+        for _ in range(500):
+            if not list(self.folder.glob("airq-mqtt-*")):
+                break
+            threading.Event().wait(0.02)
+        self.assertEqual(list(self.folder.glob("airq-mqtt-*")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

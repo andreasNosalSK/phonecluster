@@ -28,10 +28,8 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -186,7 +184,7 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
 
 
 def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes, *, retain: bool = False) -> None:
-    """One MQTT 3.1.1 message at QoS 0, for containers without the `mosquitto_pub` program."""
+    """One MQTT 3.1.1 message at QoS 0. Not through `mosquitto_pub`: its command line would show the password to every process."""
 
     def text(value: str) -> bytes:
         raw = value.encode("utf-8")
@@ -294,31 +292,9 @@ class TuyaLocalBridge:
             return
         try:
             raw = json.dumps(payload, allow_nan=False).encode("utf-8")
-            if not shutil.which("mosquitto_pub"):
-                mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
-                                    f"phonecluster/tuya/{dev_id}/state", raw)
-                return
-            subprocess.run(
-                [
-                    "mosquitto_pub",
-                    "-h",
-                    self.mqtt_host,
-                    "-p",
-                    str(self.mqtt_port),
-                    *(
-                        ["-u", self.mqtt_username, "-P", self.mqtt_password]
-                        if self.mqtt_username and self.mqtt_password
-                        else []
-                    ),
-                    "-t",
-                    f"phonecluster/tuya/{dev_id}/state",
-                    "-s",
-                ],
-                input=raw,
-                capture_output=True,
-                timeout=4.0,
-            )
-        except (OSError, ValueError, subprocess.SubprocessError):
+            mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
+                                f"phonecluster/tuya/{dev_id}/state", raw)
+        except (OSError, ValueError):
             pass
 
     def register_device(self, raw: dict[str, Any]) -> dict[str, Any]:

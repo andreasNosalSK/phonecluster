@@ -709,13 +709,9 @@ class TestTuyaBridgeControlAuth(unittest.TestCase):
         bridge = self.mod.TuyaLocalBridge(
             Path(self.tmp.name), mqtt_host="192.168.1.10", mqtt_username="phonecluster", mqtt_password="p" * 32
         )
-        with mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/mosquitto_pub"), mock.patch.object(
-            self.mod.subprocess, "run"
-        ) as run:
+        with mock.patch.object(self.mod, "mqtt_publish_direct") as publish:
             bridge._publish_mqtt("plug1", {"on": True})
-        argv = run.call_args.args[0]
-        self.assertEqual(argv[argv.index("-u") + 1], "phonecluster")
-        self.assertEqual(argv[argv.index("-P") + 1], "p" * 32)
+        self.assertEqual(publish.call_args.args[2:5], ("phonecluster", "p" * 32, "phonecluster/tuya/plug1/state"))
 
 
 class TestAirQualityHubAuthWiring(unittest.TestCase):
@@ -740,7 +736,8 @@ class TestAirQualityHubAuthWiring(unittest.TestCase):
                 tuya_bridge_token="bridge-token-xyz",
             )
             try:
-                self.assertEqual(hub._mqtt_auth_args(), ["-u", "phonecluster", "-P", "m" * 32])
+                login = Path(hub._mqtt_login_env(td)["XDG_CONFIG_HOME"], "mosquitto_sub")
+                self.assertEqual(login.read_text(), "-u phonecluster\n-P " + "m" * 32 + "\n")
                 hub.register_device(
                     {
                         "id": "tuya_purifier",
@@ -761,7 +758,7 @@ class TestAirQualityHubAuthWiring(unittest.TestCase):
         self.assertEqual(bridge_calls[-1][2].get("Authorization"), "Bearer bridge-token-xyz")
         anon = mod.AirQualityHub.__new__(mod.AirQualityHub)
         anon.mqtt_username, anon.mqtt_password = "phonecluster", ""
-        self.assertEqual(anon._mqtt_auth_args(), [])
+        self.assertIsNone(anon._mqtt_login_env("/nonexistent"))
 
 
 class TestCatalogLoadsWithPlaceholders(unittest.TestCase):

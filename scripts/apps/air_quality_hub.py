@@ -1028,11 +1028,14 @@ class AirQualityHub:
     # Low-Level Transport Helpers (MQTT & SSRF-Validated HTTP)
     # ------------------------------------------------------------------
 
-    def _mqtt_auth_args(self) -> list[str]:
-        """mosquitto_sub login flags for the cluster broker (password auth since PhoneCluster's MQTT hardening)."""
-        if self.mqtt_username and self.mqtt_password:
-            return ["-u", self.mqtt_username, "-P", self.mqtt_password]
-        return []
+    def _mqtt_login_env(self, folder: str) -> dict[str, str] | None:
+        """The broker login for mosquitto_sub in its own options file: on the command line every process could read it."""
+        if not (self.mqtt_username and self.mqtt_password):
+            return None
+        fd = os.open(os.path.join(folder, "mosquitto_sub"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"-u {self.mqtt_username}\n-P {self.mqtt_password}\n")
+        return {**os.environ, "XDG_CONFIG_HOME": folder}
 
     def _mqtt_publish(self, topic: str, payload: str, *, retain: bool = False) -> bool:
         try:
@@ -2309,7 +2312,9 @@ class AirQualityHub:
         def _loop() -> None:
             while not self._stop.is_set():
                 proc: subprocess.Popen[str] | None = None
+                login_dir = ""
                 try:
+                    login_dir = tempfile.mkdtemp(prefix="airq-mqtt-")
                     proc = subprocess.Popen(
                         [
                             "mosquitto_sub",
@@ -2317,7 +2322,6 @@ class AirQualityHub:
                             self.mqtt_host,
                             "-p",
                             str(self.mqtt_port),
-                            *self._mqtt_auth_args(),
                             "-v",
                             "-t",
                             "printfarm/air/#",
@@ -2326,6 +2330,7 @@ class AirQualityHub:
                             "-t",
                             "phonecluster/aq/cmd/#",
                         ],
+                        env=self._mqtt_login_env(login_dir),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
                         text=True,
@@ -2359,6 +2364,8 @@ class AirQualityHub:
                             proc.wait(timeout=3.0)
                         except (OSError, subprocess.SubprocessError):
                             pass
+                    if login_dir:
+                        shutil.rmtree(login_dir, ignore_errors=True)
                 self._stop.wait(5.0)
 
         threading.Thread(target=_loop, name="airq-mqtt", daemon=True).start()
