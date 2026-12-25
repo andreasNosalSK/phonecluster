@@ -169,6 +169,22 @@ def _is_endpoint_host_unsafe(host: str, port: int = 80) -> bool:
     return False
 
 
+def _redact_unauthenticated_jobs(jobs: Any) -> list[dict[str, Any]]:
+    """Jobs for viewers who are not logged in: a command and its output can hold passwords."""
+    return [
+        {**{k: v for k, v in j.items() if k != "last_output"}, "command": "(log in to see it)"}
+        for j in (jobs if isinstance(jobs, list) else []) if isinstance(j, dict)
+    ]
+
+
+def _redact_unauthenticated_job_feeds(feeds: Any) -> list[dict[str, Any]]:
+    """`get_all_jobs()` for viewers who are not logged in."""
+    return [
+        {**f, "active": _redact_unauthenticated_jobs(f.get("active")), "recent": _redact_unauthenticated_jobs(f.get("recent"))}
+        for f in (feeds if isinstance(feeds, list) else []) if isinstance(f, dict)
+    ]
+
+
 def _redact_unauthenticated_summary(summary: dict[str, Any]) -> dict[str, Any]:
     """Strip host usernames and local filesystem paths from Read-Only unauthenticated `/api/status` & `/api/live`."""
     if not isinstance(summary, dict):
@@ -194,6 +210,8 @@ def _redact_unauthenticated_summary(summary: dict[str, Any]) -> dict[str, Any]:
                         for p in hc["top_processes"]
                         if isinstance(p, dict)
                     ]
+                if "active_job_list" in hc:
+                    hc["active_job_list"] = _redact_unauthenticated_jobs(hc["active_job_list"])
                 if isinstance(hc.get("disks"), list):
                     hc["disks"] = [
                         {k: v for k, v in d.items() if k != "mount"} for d in hc["disks"] if isinstance(d, dict)
@@ -16879,7 +16897,8 @@ class DashboardHTTPServer(NoLookupHTTPServer):
 
         payload = live if added is None else {**live, "history": added}
         if not access_key and isinstance(live, dict) and isinstance(live.get("summary"), dict):
-            payload = {**payload, "summary": _redact_unauthenticated_summary(live["summary"])}
+            payload = {**payload, "summary": _redact_unauthenticated_summary(live["summary"]),
+                       "jobs": _redact_unauthenticated_job_feeds(live.get("jobs"))}
         encoded = safe_json_dumps(payload).encode("utf-8")
         with self._live_state_lock:
             if self._live_sample_gen == sample_gen and self.latest_live is live:
@@ -18444,7 +18463,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         sampled_mono=sampled_mono, encoding="gzip" if use_gz else "", etag=etag,
                     )
             elif path == "/api/jobs":
-                self._send_json(HTTPStatus.OK, {"nodes": self.server.polled_jobs()})
+                feeds = self.server.polled_jobs()
+                self._send_json(HTTPStatus.OK, {"nodes": feeds if is_authed else _redact_unauthenticated_job_feeds(feeds)})
             elif path == "/api/services":
                 self._send_json(HTTPStatus.OK, self.server.controller.get_services_info(snapshots=self.server.polled_phones()))
             elif path == "/api/workloads":
