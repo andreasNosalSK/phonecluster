@@ -994,6 +994,46 @@ class DashboardControls(unittest.TestCase):
                 for path in answers:
                     self.page.unroute("**" + path + "*")
 
+    def test_lock_clears_every_panel(self):
+        for answers in self.PANEL_ANSWERS.values():
+            self.get_json.update(answers)
+        self.page.wait_for_function("!liveInFlight")
+        for call in self.PANEL_ANSWERS:
+            self.page.evaluate("async () => { await %s; }" % call)
+        shown = self.page.evaluate(self.LEAKS)
+        for place in ("al-ntfy-url", "gw-allowed", "mesh-env-code", "ops-hardening-preview", "pair-pin", "tr-nodes-table"):
+            self.assertIn(place, shown)
+        typed = ["app-deploy-env", "app-import-json", "term-input", "gw-blocked", "al-tg-chat"]
+        self.page.evaluate("ids => ids.forEach(id => { const el = document.getElementById(id); el.value = 'leaked'; "
+                           "el.dispatchEvent(new Event('input')); })", typed)
+        self.page.evaluate("clearToken(true)")
+        self.assertEqual(self.page.evaluate(self.LEAKS), [])
+        # Nothing half-typed waits for whoever logs in next: the forms show the saved settings again.
+        self.assertFalse(self.page.evaluate("gwFormDirty || alFormDirty"))
+        self.page.evaluate("safeStoreSet('session', 'pc_token', 'second'); authLockedByServer = false")
+        self.get_json["/api/gateway/status"] = {"allowed_domains": ["second.example"], "blocked_domains": []}
+        self.page.evaluate("loadGatewayStatus()")
+        expect(self.page.locator("#gw-allowed")).to_have_value("second.example")
+
+    def test_no_phone_is_named_once_locked_when_login_is_required(self):
+        self.nodes[0].update(notes="phone-a in the attic", online=True)
+        self.get_json["/api/auth/status"] = {"login_required": True}
+        self.page.evaluate("loadLoginStatus()")
+        self.page.evaluate("refreshLive({fresh: true})")
+        named = "() => document.body.outerHTML.includes('phone-a') || JSON.stringify(lastLive || '').includes('phone-a')"
+        self.assertTrue(self.page.evaluate(named))
+        self.page.route("**/api/live*", lambda route: route.abort())  # the Master cannot be asked any more
+        self.page.locator("#btn-auth-lock").click()
+        expect(self.page.locator("#nodes-grid")).to_contain_text("Log in to see your cluster")
+        self.assertFalse(self.page.evaluate(named))
+
+    def test_a_refused_token_hides_the_phones_whoever_notices_first(self):
+        self.page.route("**/api/workloads", lambda route: route.fulfill(status=401, json={"error": "unauthorized"}))
+        self.open_advanced_tab("workloads")
+        self.page.locator("#tab-overview").click()
+        expect(self.page.locator("#nodes-grid")).to_contain_text("Log in to see your cluster")
+        expect(self.page.locator("article[data-node-id]")).to_have_count(0)
+
     def test_a_new_session_does_not_wait_for_the_old_answer(self):
         held = []
 

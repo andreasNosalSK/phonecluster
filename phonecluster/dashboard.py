@@ -4829,6 +4829,43 @@ function appRequestGuard(allowAnonymous = false) {
   return () => (allowAnonymous || !!token) && session === appSession && token === getToken();
 }
 
+// What else Lock clears on the tabs behind the main ones. A new box or field there belongs in one of these lists.
+const LOCK_EMPTIES = ['pipe-summary-chips', 'mesh-tier-diagram', 'net-hero-chips', 'hard-tls-status', 'gw-preset-chips', 'gw-stats-chips',
+  'tr-stats-chips', 'usbh-status-chips', 'au-status-chips', 'ops-hardening-chips', 'ops-wave1-chips', 'ops-wave2-chips', 'ups-phones',
+  'ups-paused', 'ups-history', 'app-detail-body', 'app-detail-result', 'app-deploy-radio', 'au-canary-node', 'au-storage-node', 'au-probe-node'];
+const LOCK_EMPTIES_AND_HIDES = ['add-node-next', 'setup-usb-verify-out', 'net-usb-verify-out', 'ops-hardening-preview', 'ops-wave2-preview'];
+const LOCK_NOTES = ['wl-distcc', 'wl-llama', 'wl-mpi', 'wl-services', 'mesh-services-table', 'net-adguard-status', 'net-ag-install', 'net-ag-rewrites',
+  'net-ag-blocks', 'net-fw-code', 'usb-hub-status', 'usb-hub-cmds', 'setup-usb-status', 'setup-usb-cmds', 'tr-nodes-table', 'tr-events-table'];
+const LOCK_PILLS = ['gw-status-pill', 'tr-status-pill', 'usbh-wd-pill', 'au-mode-pill', 'ops-alerts-pill', 'ops-ca-pill', 'ops-power-pill',
+  'ops-w2-https-pill', 'ups-state-pill'];
+const LOCK_FORMS = '#net-advanced, #transport-card, #usb-hardening-card, #autoupdate-card, #ops-alerts-card, #ups-settings, #app-detail, #app-import-card';
+const LOCK_FIELDS = ['set-max-temp', 'set-res-temp', 'set-pause-temp', 'set-bat-low', 'set-bat-high', 'set-webhook', 'hard-subnet', 'hard-ag-url',
+  'distcc-cidr', 'custom-svc-url', 'term-input'];
+
+function clearPanelsOnLock() {
+  const all = ids => ids.map(id => document.getElementById(id)).filter(Boolean);
+  for (const el of all(LOCK_EMPTIES)) el.replaceChildren();
+  for (const el of all(LOCK_EMPTIES_AND_HIDES)) { el.replaceChildren(); el.style.display = 'none'; }
+  for (const el of all(LOCK_NOTES)) el.textContent = 'Log in (top of the page) to see this.';
+  for (const el of all(LOCK_PILLS)) { el.textContent = 'Locked'; el.className = 'pill neutral'; }
+  // The settings forms go back to how the page came. What was not saved yet goes too: the next person must not save it.
+  for (const el of [...document.querySelectorAll(LOCK_FORMS)].flatMap(form => [...form.querySelectorAll('input, textarea')]).concat(all(LOCK_FIELDS))) {
+    if (el.type === 'checkbox') el.checked = el.defaultChecked; else el.value = el.defaultValue;
+  }
+  const hook = document.getElementById('al-webhook-url');
+  if (hook) hook.placeholder = 'https://hooks.example.com/alerts';
+  const cidr = document.getElementById('distcc-cidr');
+  if (cidr) delete cidr.dataset.edited;
+  forgetUnsavedEdits();
+  for (const id of ['phone-title', 'app-detail-title', 'app-detail-cli']) document.getElementById(id).textContent = '';
+  for (const id of ['pair-fp', 'pair-att', 'pair-rem', 'pair-timer']) document.getElementById(id).textContent = '-';
+  lastGwStatus = null;
+  gwPresetsCache = {};
+  _wave1PhoneNativeState = null;
+  for (const target in termCwds) delete termCwds[target];
+  onTermTargetChange();
+}
+
 function scrubSensitiveDom(scrubFleet) {
   appSession++;
   liveTag = '';
@@ -5059,6 +5096,7 @@ function scrubSensitiveDom(scrubFleet) {
   const stkPrev = document.getElementById('ops-stack-preview');
   if (stkPrev) { stkPrev.textContent = ''; stkPrev.style.display = 'none'; }
 
+  clearPanelsOnLock();
   closeNodeTierEditor();
   lastDoctorChecks = [];
   const docBox = document.getElementById('doctor-list');
@@ -5072,6 +5110,19 @@ function scrubSensitiveDom(scrubFleet) {
 
   if (scrubFleet) {
     lastLive = null;
+    showLockedFleet(401);
+    openNodeDetails.clear();
+    // The lists of phones to choose from. What you had picked for commands stays picked, so that nothing runs elsewhere later.
+    for (const id of ['term-target', 'map-target', 'app-deploy-node', 'ing-target-node', 'apps-deployed-node-filter']) {
+      const sel = document.getElementById(id), keep = id === 'term-target' || id === 'map-target';
+      for (const opt of [...sel.options]) {
+        if (/^(|auto|all|best|tier:\d)$/.test(opt.value)) continue;
+        if (keep && opt.selected) opt.textContent = opt.value; else opt.remove();
+      }
+      delete sel.dataset.sig;
+    }
+    renderPipeBuilder();
+    onTermTargetChange();
     for (const id of ['k-cpu', 'k-ram', 'k-ram-pct', 'k-net', 'k-net-up', 'k-temp', 'k-tasks', 'k-nodes', 'lcd-batt-text']) {
       const el = document.getElementById(id);
       if (el) el.textContent = '-';
@@ -5082,6 +5133,25 @@ function scrubSensitiveDom(scrubFleet) {
     if (logNodesList) { logNodesList.replaceChildren(); delete logNodesList.dataset.sig; }
   }
   updateDocTitle();
+}
+
+// In place of the phones and jobs: nothing may be seen without logging in.
+function showLockedFleet(status) {
+  const lockMsg = status === 429
+    ? 'Auth rate-limited — wait for the cooldown before retrying.'
+    : 'Login required — paste the dashboard token at the top and press Unlock.';
+  const grid = document.getElementById('nodes-grid');
+  if (grid) {
+    grid.innerHTML = '<div class="card locked-card"><h3>🔒 ' + (status === 429 ? 'Please wait' : 'Log in to see your cluster') + '</h3>'
+      + '<p class="hint">' + esc(lockMsg) + '</p>'
+      + '<p class="hint">No token? On the Master run <code class="mono">pc dashboard-login show</code>.</p></div>';
+    delete grid.dataset.cards;
+  }
+  const tasks = document.getElementById('tasks-board-wrap');
+  if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
+  document.body.classList.add('locked');
+  overviewStale = false;  // keep the message until new data arrives
+  liveText = liveTag = '';
 }
 
 function handleAuthFailure(status, retryAfterSec) {
@@ -5162,7 +5232,7 @@ async function verifyAndSaveToken() {
 function clearToken(silent) {
   safeStoreRemove('session', 'pc_token');
   safeStoreRemove('local', 'pc_token');
-  scrubSensitiveDom(false);
+  scrubSensitiveDom(Boolean(loginStatus && loginStatus.login_required));
   updateAuthBadge();
   if (!silent) {
     refreshAll();
@@ -5979,20 +6049,7 @@ async function refreshLive(opts) {
       const body = await readJsonSafe(r);
       if (!current()) return;
       handleAuthFailure(r.status, body && body.retry_after_sec);
-      const grid = document.getElementById('nodes-grid');
-      const lockMsg = r.status === 429
-        ? 'Auth rate-limited — wait for the cooldown before retrying.'
-        : 'Login required — paste the dashboard token at the top and press Unlock.';
-      if (grid) {
-        grid.innerHTML = '<div class="card locked-card"><h3>🔒 ' + (r.status === 429 ? 'Please wait' : 'Log in to see your cluster') + '</h3>'
-          + '<p class="hint">' + esc(lockMsg) + '</p>'
-          + '<p class="hint">No token? On the Master run <code class="mono">pc dashboard-login show</code>.</p></div>';
-      }
-      const tasks = document.getElementById('tasks-board-wrap');
-      if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
-      document.body.classList.add('locked');
-      overviewStale = false;  // keep the message until new data arrives
-      liveText = liveTag = '';
+      showLockedFleet(r.status);
       return;
     }
     if (r.status === 503 && !lastLive) {
@@ -7010,22 +7067,21 @@ async function authPost(url, payload) {
   }
 }
 
+function forgetUnsavedEdits() {
+  gwFormDirty = hardFormDirty = trFormDirty = auFormDirty = usbhFormDirty = alFormDirty = false;
+  for (const pillId of ['gw-unsaved-pill', 'hard-unsaved-pill', 'tr-unsaved-pill', 'au-unsaved-pill', 'usbh-unsaved-pill', 'al-unsaved-pill']) {
+    const p = document.getElementById(pillId);
+    if (p) p.style.display = 'none';
+  }
+}
+
 async function reloadConfigFromDisk() {
   await withBusyAction('config-reload', 'btn-setup-reload-cfg', 'Reloading...', async () => {
     const data = await authPost('/api/config/reload', {});
     if (data.error) { showToast('Reload failed: ' + data.error, 'bad'); return; }
     const cb = document.getElementById('config-conflict-banner');
     if (cb) cb.classList.add('hidden');
-    gwFormDirty = false;
-    hardFormDirty = false;
-    trFormDirty = false;
-    auFormDirty = false;
-    usbhFormDirty = false;
-    alFormDirty = false;
-    for (const pillId of ['gw-unsaved-pill', 'hard-unsaved-pill', 'tr-unsaved-pill', 'au-unsaved-pill', 'usbh-unsaved-pill', 'al-unsaved-pill']) {
-      const p = document.getElementById(pillId);
-      if (p) p.style.display = 'none';
-    }
+    forgetUnsavedEdits();
     showToast('Reloaded cluster.json (' + (data.node_count ?? '?') + ' node(s)) from disk!', 'ok');
     refreshAll();
   });
