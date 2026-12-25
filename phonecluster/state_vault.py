@@ -135,6 +135,9 @@ _SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,95}$")
 MAX_REMOTE_ARCHIVE_BYTES = 16 * 1024 * 1024  # 16 MiB transfer cap per HTTP snapshot call
 # A base64 archive in a JSON reply is ~4/3 the size, plus the manifest and other fields.
 BACKUP_REPLY_MAX_BYTES = MAX_REMOTE_ARCHIVE_BYTES * 4 // 3 + 4 * 1024 * 1024
+# A backup dated further ahead than this was made while the clock was wrong. Less can also mean that the clock is
+# behind right now, after a Pi was off for a while and has not asked the network for the time yet.
+WRONG_CLOCK_SEC = 30 * 86400
 MAX_CODE_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB max single code file
 
 VAULT_ENC_MAGIC = b"PCENC1\x00\x01"
@@ -1154,9 +1157,15 @@ def prune_old_snapshots(
         _stem, grp_id = _archive_stem_and_group(arc.name)
         groups.setdefault(grp_id, []).append(arc)
 
+    latest = time.time() + WRONG_CLOCK_SEC
+
+    def made(files: list[Path]) -> float:
+        at = max(p.stat().st_mtime for p in files)
+        return at if at <= latest else 0.0  # else it would stay the newest for years
+
     ordered_groups = sorted(
         groups.items(),
-        key=lambda kv: (max(p.stat().st_mtime for p in kv[1]), kv[0]),
+        key=lambda kv: (made(kv[1]), kv[0]),
         reverse=True,
     )
     removed: list[str] = []

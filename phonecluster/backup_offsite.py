@@ -85,6 +85,7 @@ from .secrets_store import EncryptedSecretsStore, parse_secret_ref
 from .ssh_helper import validate_ssh_host, validate_ssh_port, validate_ssh_user
 from .state_vault import (
     VAULT_ENC_MAGIC,
+    WRONG_CLOCK_SEC,
     _atomic_write_bytes,
     _derive_vault_keys,
     _pid_alive,
@@ -290,13 +291,17 @@ def _id_time(snapshot_id: str) -> int | None:
     return None
 
 
-def _wanted_ids(rows: Iterable[dict[str, Any]], retention: int) -> set[str]:
+def _wanted_ids(rows: Iterable[dict[str, Any]], retention: int, now: float = float("inf")) -> set[str]:
     """The snapshots worth keeping: the newest ones, and always the newest that passed its restore test."""
+    def made(row: dict[str, Any]) -> int:
+        at = int(row.get("created_at") or 0)
+        return at if at <= now + WRONG_CLOCK_SEC else 0  # else it would stay the newest for years
+
     by_id: dict[str, dict[str, Any]] = {}
     for row in rows:
         by_id.setdefault(str(row.get("snapshot_id")), row)
     good = sorted((r for r in by_id.values() if r.get("verified_ok") is not False),
-                  key=lambda r: (int(r.get("created_at") or 0), str(r["snapshot_id"])))
+                  key=lambda r: (made(r), str(r["snapshot_id"])))
     tested = [r for r in good if r.get("verified_ok") is True]
     return {str(r["snapshot_id"]) for r in good[-retention:] + tested[-1:]}
 
@@ -520,7 +525,7 @@ class OffsiteManager:
     def _todo(self, entry: dict[str, Any], pol: OffsitePolicy, kid: str) -> list[dict[str, Any]]:
         """Archives that still need a copy, newest first."""
         archives, copies = self._eligible(entry), self._copies(entry, pol.target_id)
-        wanted = _wanted_ids(archives + copies, pol.retention)
+        wanted = _wanted_ids(archives + copies, pol.retention, float(self._now()))
         done = {c.get("snapshot_id") for c in copies if c.get("key_id") == kid}
         return [a for a in reversed(archives) if a["snapshot_id"] in wanted and a["snapshot_id"] not in done]
 
@@ -869,7 +874,7 @@ class OffsiteManager:
         if any(outdated(c) for c in entry.get("offsite_copies") or []):
             entry = self.backups.store().update_app(app, refresh)
         copies = self._copies(entry, pol.target_id)
-        wanted = _wanted_ids(copies, pol.retention)
+        wanted = _wanted_ids(copies, pol.retention, float(self._now()))
         current = {c.get("snapshot_id") for c in copies if c.get("key_id") == kid}
         if not wanted:
             return  # nothing but failed ones: better than nothing

@@ -3,22 +3,25 @@ from __future__ import annotations
 
 import gzip
 import io
+import os
 import sys
 import tarfile
 import tempfile
+import time
 import tracemalloc
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from test_backup_offsite import OffsiteFixture  # noqa: E402
 from test_failover_backups import ClusterFixture  # noqa: E402
 
 from phonecluster.backup_verify import verify_backup_archive  # noqa: E402
 from phonecluster.config import NodeConfig  # noqa: E402
 from phonecluster.master import NodeSnapshot  # noqa: E402
 from phonecluster.secrets_store import EncryptedSecretsStore, reconcile_secret_hydration  # noqa: E402
-from phonecluster.state_vault import scan_snapshot_bytes  # noqa: E402
+from phonecluster.state_vault import prune_old_snapshots, scan_snapshot_bytes  # noqa: E402
 
 MB = 1024 * 1024
 
@@ -164,6 +167,32 @@ class WrongClockTests(ClusterFixture):
         self.clock.advance(-3998 * DAY)
         self.cluster.data["w1"]["db"] = {"docker-data/f": b"2"}
         self.assertEqual(self.backups.tick(), [("backup", "db")])
+
+
+class WrongClockRetentionTests(OffsiteFixture):
+    def test_copies_from_the_future_do_not_keep_new_ones_out(self):
+        self.place("db", "w1", dict(self.DATA))
+        self.clock.advance(4000 * DAY)
+        old = [self.backup(value=b"%d" % n, verify=True) for n in range(2)]
+        self.assertTrue(self.off.push()["ok"])
+        self.clock.advance(-3999 * DAY)
+        new = self.backup(value=b"new", verify=True)
+        self.assertTrue(self.off.push()["ok"])
+        self.assertEqual(self.stored_ids(), {old[1], new})
+        newer = self.backup(value=b"newer", verify=True)
+        self.assertTrue(self.off.push()["ok"])
+        self.assertEqual(self.stored_ids(), {new, newer})
+
+    def test_snapshots_from_the_future_do_not_push_out_new_ones(self):
+        folder = self.root / "vault"
+        folder.mkdir()
+        now = time.time()
+        for name, age in (("a", 9), ("b", -4000), ("c", -4001), ("d", 1), ("e", 0)):
+            path = folder / f"snap-{name}-master.tar.gz"
+            path.write_bytes(b"x")
+            os.utime(path, (now - age * DAY, now - age * DAY))
+        self.assertEqual(sorted(prune_old_snapshots(folder, keep_backups=3)),
+                         ["snap-b-master.tar.gz", "snap-c-master.tar.gz"])
 
 
 if __name__ == "__main__":
