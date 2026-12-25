@@ -785,6 +785,36 @@ class UpgradeTests(MasterFixture):
                          [{"proto": "tcp", "internal": 81, "expose": 81, "allow_from": ["10.0.0.5"]}])
 
 
+    def test_a_restricted_port_stays_restricted(self) -> None:
+        import socket
+
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        self.profiles["web"]["ports"] = [{"proto": "tcp", "internal": 80, "expose": port}]
+        self.addCleanup(self.sup.service_action, "web", {"action": "remove"})
+        self.deploy("web", allow_from=["127.0.0.1"])
+        self.pin("web", "web:1.1")
+        self.assertEqual(self.up.upgrade_app("web")["result"], "upgraded")
+        self.assertEqual(self.sup._services["web"].ports[0]["allow_from"], ["127.0.0.1"])
+        self.pin("web", "web:1.2")
+        self.eng.behaviour["web:1.2"] = {"run_error": "bad"}
+        self.assertEqual(self.up.upgrade_app("web")["result"], "rolled_back")
+        self.assertEqual((self.record("web")["ports"][0]["allow_from"], len(self.sup._guards["web"])), (["127.0.0.1"], 1))
+
+    def test_secrets_from_the_store_are_sent_again_on_the_way_back(self) -> None:
+        store = mock.Mock()
+        store.resolve_env_secrets.side_effect = lambda env: ({k: PASSWORD if str(v).startswith("secret://") else v for k, v in env.items()}, ["db-pass"])
+        self.ctrl.secrets_store = store
+        rec = self.deploy("web", env_overrides={"DB_PASSWORD": "secret://db-pass"})
+        self.pin("web", "web:1.1")
+        self.eng.behaviour["web:1.1"] = {"run_error": "bad"}
+        self.assertEqual(self.up.upgrade_app("web")["result"], "rolled_back")
+        self.assertEqual(self.sup._services["web"]._runtime_secret_env, {"DB_PASSWORD": PASSWORD})
+        self.assertEqual(self.record("web")["secret_refs"], rec["secret_refs"])
+        for path in self.root.rglob("*.json*"):
+            self.assertNotIn(PASSWORD, path.read_text(), path)
+
+
 class OlderWorkerTests(MasterFixture):
     def setUp(self) -> None:
         super().setUp()
