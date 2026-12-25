@@ -906,6 +906,75 @@ class AllTests(MasterFixture):
         self.assertEqual((res["apps"], sorted(s["app"] for s in res["skipped"])), ([], ["aux", "db", "web"]))
 
 
+class SeveralPhonesTests(MasterFixture):
+    """`w2` runs apps too. Behind both is the same fake phone; what matters is who is asked for what, and when."""
+
+    def setUp(self) -> None:
+        self.asked: list[tuple[str, str]] = []
+        super().setUp()
+        self.patch(supervisor, "_answers", return_value=True)
+        for app in ("aux", "cam", "dup"):
+            self.profiles[app] = app_profile(app, f"{app}:1.0")
+        for app in ("aux", "cam", "dup", "web"):
+            self.deploy(app)
+            self.pin(app, f"{app}:1.1")
+        with self.ctrl.apps._edit_apps_state(self.cfg_path) as records:
+            for app in ("cam", "dup"):
+                records[app]["node_id"] = "w2"
+        self.asked.clear()
+
+    def phone(self, node, method, path, payload=None, **kw):
+        if path in ("/services/prefetch", "/services/deploy"):
+            early = path.endswith("prefetch") and "wait_sec" not in payload
+            self.asked.append((node.id, f"early {payload['images'][0]}" if early else path.rsplit("/", 1)[1]))
+        return super().phone(self.ctrl.config.get_node("w1"), method, path, payload, **kw)
+
+    def upgrade_all(self, **kw) -> dict:
+        """With each early download asked for before the upgrade beside it goes on, so the order is always the same."""
+        def at_once(pool, fn, *args):
+            fn(*args)
+
+        with mock.patch.object(app_upgrades.ThreadPoolExecutor, "submit", at_once):
+            return self.up.upgrade_all(**kw)
+
+    def test_another_phone_downloads_its_next_app_while_one_is_upgraded(self) -> None:
+        res = self.upgrade_all()
+        self.assertEqual(([r["app"] for r in res["apps"]], res["ok"]), (["aux", "cam", "dup", "web"], True), res)
+        self.assertEqual(self.asked, [
+            ("w2", "early cam:1.1"), ("w1", "prefetch"), ("w1", "deploy"),  # aux; not dup too: one image per phone
+            ("w1", "early web:1.1"), ("w2", "prefetch"), ("w2", "deploy"),  # cam; not dup: its phone is busy
+            ("w2", "prefetch"), ("w2", "deploy"), ("w1", "prefetch"), ("w1", "deploy")])
+
+    def test_no_early_download_where_an_upgrade_would_be_refused(self) -> None:
+        for change in ({"overheated": True}, {"disk_free_gb": 0.4}):
+            with mock.patch.dict(self.health, change):
+                self.up._download_ahead("w1", self.up.check_deployed_upgrades(), set(), False)
+        self.hold = "a power cut is in progress"
+        self.up._download_ahead("w1", self.up.check_deployed_upgrades(), set(), False)
+        self.assertEqual(self.asked, [])
+        self.hold = ""
+        self.pin("cam", "cam:0.9")
+        self.pin("dup", "dup:1.0")
+        self.up._download_ahead("w1", self.up.check_deployed_upgrades(), set(), False)
+        self.assertEqual(self.asked, [])
+
+    def test_a_failed_early_download_is_tried_again(self) -> None:
+        self.up._download_ahead("w1", self.up.check_deployed_upgrades(), set(), False)
+        answers = [{"state": "error", "error": "no route"}, {"state": "present"}]
+        self.before = lambda path, p: (200, {"images": {p["images"][0]: answers.pop(0)}}) if path == "/services/prefetch" else None
+        node = self.ctrl.config.get_node("w2")
+        self.up._download(node, "cam:1.1", asked_before=True)
+        self.assertEqual(answers, [])
+        answers.append({"state": "error", "error": "no route"})
+        with self.assertRaisesRegex(UpgradeRefused, "no route"):
+            self.up._download(node, "cam:1.1")
+
+    def test_a_dry_run_only_looks_and_keeps_the_order(self) -> None:
+        res = self.up.upgrade_all(dry_run=True)
+        self.assertEqual([r["app"] for r in res["apps"]], ["aux", "cam", "dup", "web"])
+        self.assertEqual((self.asked, self.eng.calls, self.calls), ([], [], []))
+
+
 class CliTests(MasterFixture):
     def run_cli(self, *argv: str) -> tuple[int, str, str]:
         from phonecluster import cli
