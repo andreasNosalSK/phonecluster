@@ -334,6 +334,8 @@ def is_webhook_target_unsafe(url: str, *, resolve_dns: bool = True) -> bool:
     # Best-effort DNS check for hostnames resolving to link-local / cloud metadata / unspecified / multicast
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except UnicodeError:  # not a host name, such as "a..b"
+        return True
     except OSError:
         return False
     return any(is_webhook_address_unsafe(str(sa[0])) for _fam, _st, _pr, _cn, sa in infos)
@@ -418,7 +420,7 @@ def _is_webhook_redirect_target_unsafe(
         pass
     try:
         infos = socket.getaddrinfo(new_host, new_port, type=socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):
         return True
     if not infos:
         return True
@@ -459,7 +461,7 @@ def _connect_validated_webhook_socket(
         raise OSError(f"Refused unsafe webhook target {host!r}:{port}")
     try:
         infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise OSError(f"Webhook DNS resolution failed for {clean_host!r}: {exc}") from exc
     if not infos:
         raise OSError(f"No addresses resolved for webhook target {clean_host!r}")

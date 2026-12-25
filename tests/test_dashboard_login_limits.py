@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from phonecluster import dashboard
-from phonecluster.auth import verify_token
+from phonecluster.auth import _connect_validated_webhook_socket, _is_webhook_redirect_target_unsafe, is_webhook_target_unsafe, verify_token
 from phonecluster.config import ClusterConfig, NodeConfig, load_config, save_config
 from phonecluster.master import MasterController
 
@@ -34,13 +34,14 @@ class DashboardLoginTest(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def ask(self, path: str = "/api/auth/verify", token: str = TOKEN, method: str = "GET", source: str = "127.0.0.1") -> int:
+    def ask(self, path: str = "/api/auth/verify", token: str = TOKEN, method: str = "GET", source: str = "127.0.0.1",
+            **fields: object) -> int:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10.0, source_address=(source, 0))
         self.addCleanup(conn.close)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         body = None
         if method == "POST":
-            body, headers["Content-Type"] = json.dumps({}), "application/json"
+            body, headers["Content-Type"] = json.dumps(fields), "application/json"
         conn.request(method, path, body, headers)
         return conn.getresponse().status
 
@@ -85,6 +86,19 @@ class DashboardLoginTest(unittest.TestCase):
         for line in stream:  # until the dashboard ends the stream
             self.assertNotIn(b"heartbeat", line)
         self.assertEqual(self.server.sse_limiter.active_count, 0)
+
+    def test_input_that_cannot_be_used_is_refused_without_an_internal_error(self) -> None:
+        for host in ("homeassistant..lan", "a" * 70 + ".lan"):
+            url = f"http://{host}:8123/hook"
+            self.assertTrue(is_webhook_target_unsafe(url))
+            self.assertTrue(_is_webhook_redirect_target_unsafe("http://127.0.0.1/", url))
+            with self.assertRaises(OSError):
+                _connect_validated_webhook_socket(host, 8123, 1.0)
+            self.assertEqual(self.ask("/api/settings", method="POST", battery_webhook_url=url), 400)
+            self.assertEqual(self.ask("/api/services/probe", method="POST", host=host, port=80), 403)
+        for path in ("/api/apps/import-compose", "/api/apps/split-compose"):
+            self.assertEqual(self.ask(path, method="POST", compose="\ud800"), 400)
+        self.assertEqual(self.ask("/api/gateway/logs/clear", method="POST", note="\U0001f600"), 200)
 
 
 if __name__ == "__main__":

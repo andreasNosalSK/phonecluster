@@ -157,6 +157,8 @@ def _is_endpoint_host_unsafe(host: str, port: int = 80) -> bool:
         pass
     try:
         infos = socket.getaddrinfo(clean, port, type=socket.SOCK_STREAM)
+    except UnicodeError:  # not a host name, such as "a..b"
+        return True
     except OSError:
         return False
     for _fam, _type, _proto, _cname, sockaddr in infos:
@@ -17377,6 +17379,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             body = json.loads(raw, parse_constant=_reject_nonfinite)
             if not isinstance(body, dict):
                 raise ValueError("JSON body must be an object")
+            if "\\u" in raw:  # half a character, as in "\\ud800", can be neither saved nor sent
+                json.dumps(body, ensure_ascii=False).encode("utf-8")
             return body
         except socket.timeout:
             self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "request body read timed out"})
