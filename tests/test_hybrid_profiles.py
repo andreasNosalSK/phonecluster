@@ -457,6 +457,21 @@ class TestTier2InstallScriptsIntegrity(unittest.TestCase):
 
 
 class TestCustomProfileScaffolder(unittest.TestCase):
+    def test_used_ports_follow_every_change_of_the_catalog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shop, wiki = Path(tmp) / "shop.json", Path(tmp) / "custom" / "wiki.json"
+            wiki.parent.mkdir()
+            shop.write_text(json.dumps({"name": "shop", "ports": [{"internal": 80, "expose": 18301}, {"internal": 18302}, {"expose": True}]}))
+            wiki.write_text(json.dumps({"name": "wiki", "ports": [{"expose": 18303}]}))
+            ours = lambda **kw: collect_used_ports(tmp, **kw) - RESERVED_CORE_PORTS  # noqa: E731
+            self.assertEqual(ours(), {18301, 18302, 18303})
+            self.assertEqual(ours(exclude_app="shop"), {18303})
+            wiki.write_text(json.dumps({"name": "wiki", "ports": [{"expose": 18304}]}))
+            self.assertEqual(ours(), {18301, 18302, 18304}, "a changed file counts at once")
+            shop.unlink()
+            wiki.write_text("{broken")
+            self.assertEqual(ours(), set())
+
     def test_collect_used_ports_and_select_free_port(self) -> None:
         used = collect_used_ports(APPS_DIR)
         self.assertTrue(RESERVED_CORE_PORTS.issubset(used))
