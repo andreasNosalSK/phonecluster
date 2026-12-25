@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import threading
 import unittest
@@ -83,6 +84,47 @@ class ClockTests(AlertTests):
             steady[0] += 301
             self.assertTrue(mgr.dispatch("k", "Hot", "", wait=True)["dispatched"])
             self.assertTrue(mgr._deadman_due(300))
+
+
+class RetryTests(AlertTests):
+    """The router is off for a while: exactly then there is something to report."""
+
+    def send(self, answers: list, *dispatches: dict) -> tuple[alerts.AlertManager, list]:
+        bodies: list = []
+        done = threading.Event()
+
+        def open_(req, timeout=0):
+            bodies.append(json.loads(req.data)["message"])
+            answer = answers.pop(0)
+            if not answers:
+                done.set()
+            if isinstance(answer, Exception):
+                raise answer
+            return mock.MagicMock(__enter__=lambda _s: SimpleNamespace(status=answer))
+
+        mgr = self.manager(opener=SimpleNamespace(open=open_), webhook_url="https://192.0.2.1/x", min_severity="info")
+        with mock.patch.object(alerts, "RETRY_DELAYS_SEC", (0.0, 0.0)):
+            for i, extra in enumerate(dispatches):
+                mgr.dispatch(f"k{i}", "Power cut", f"text {i}", **{"severity": "critical", **extra})
+            self.assertTrue(done.wait(20))
+            worker = mgr._worker_thread
+            mgr.stop()
+            worker.join(20)
+        self.assertFalse(worker.is_alive())
+        return mgr, bodies
+
+    def test_a_critical_alert_is_sent_again_until_it_arrives(self) -> None:
+        mgr, bodies = self.send([urllib.error.URLError("unreachable"), OSError("timed out"), 200], {})
+        self.assertEqual(bodies[0], "text 0")
+        for late in bodies[1:]:
+            self.assertRegex(late, r"^text 0\n\(From \d\d:\d\d\. It could not be sent then\.\)$")
+        self.assertEqual([(r["message"], r["delivered"]) for r in mgr.history()], [("text 0", True)])
+
+    def test_it_gives_up_in_the_end_and_leaves_lesser_or_refused_alerts(self) -> None:
+        down = urllib.error.URLError("unreachable")
+        refused = urllib.error.HTTPError("https://192.0.2.1/x", 401, "no", None, None)  # type: ignore[arg-type]
+        _mgr, bodies = self.send([down, refused, down, down, down], {"severity": "warning"}, {}, {})
+        self.assertEqual([b.split("\n")[0] for b in bodies], ["text 0", "text 1", "text 2", "text 2", "text 2"])
 
 
 real = alerts._http_post_bytes

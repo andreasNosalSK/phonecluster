@@ -48,6 +48,10 @@ LOG = logging.getLogger("phonecluster.alerts")
 SEVERITY_RANK: dict[str, int] = {"info": 0, "warning": 1, "critical": 2}
 MAX_ALERT_HISTORY = 100
 MAX_ALERT_QUEUE = 128
+# A critical alert that no channel took is sent again after these times: what it reports, such as a power cut or a
+# dead router, is often why it could not leave the house.
+RETRY_DELAYS_SEC = (60.0, 300.0, 900.0, 1800.0, 3600.0, 3 * 3600.0, 6 * 3600.0)
+MAX_ALERT_RETRIES_WAITING = 32
 
 _ALERT_OPENER = build_webhook_opener()
 
@@ -344,14 +348,30 @@ class AlertManager:
             with self._lock:
                 return self._worker_thread is threading.current_thread()
 
+        waiting: list[tuple[float, dict[str, Any]]] = []  # (when to try again, alert), soonest first
         while not self._stop_event.is_set() and current():
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=max(0.0, waiting[0][0] - time.monotonic()) if waiting else None)
+            except queue.Empty:
+                item = waiting.pop(0)[1]
             if item is None:  # only wakes the thread to look at the conditions above
                 continue
+            waiting = [w for w in waiting if w[1]["event_key"] != item.get("event_key")]  # the newest one counts
             try:
-                self._deliver_item(item)
+                record = self._deliver_item(item)
+                tries = int(item.get("tries") or 0)
+                if self._worth_another_try(record) and tries < len(RETRY_DELAYS_SEC):
+                    waiting.append((time.monotonic() + RETRY_DELAYS_SEC[tries], {**item, "tries": tries + 1, "record": record}))
+                    waiting = sorted(waiting, key=lambda w: w[0])[:MAX_ALERT_RETRIES_WAITING]
             except Exception as exc:  # pragma: no cover - thread resilience
                 LOG.warning("Alert delivery worker error: %s", exc)
+
+    @staticmethod
+    def _worth_another_try(record: Any) -> bool:
+        """Critical, no channel took it, and at least one could not be reached (not: refused it for good)."""
+        if not isinstance(record, dict) or record["severity"] != "critical" or record["delivered"]:
+            return False
+        return any(not re.match(r"HTTP 4(?!08|29)", str(c.get("detail"))) for c in record["channels"].values())
 
     def _deadman_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -404,6 +424,9 @@ class AlertManager:
         event_key = str(item.get("event_key") or "generic")
         node_id = str(item.get("node_id") or "")
         ts = int(item.get("ts") or self._now_fn())
+        earlier = item.get("record")  # set when this is another try
+        if earlier is not None:
+            message = f"{message}\n(From {time.strftime('%H:%M', time.localtime(ts))}. It could not be sent then.)"
         cluster_name = cluster_cfg.cluster_name
 
         def ntfy() -> tuple[bool, str]:
@@ -513,9 +536,15 @@ class AlertManager:
             "delivered": bool(results and any(v.get("ok") for v in results.values())),
         }
         with self._lock:
-            self._history.append(record)
-            self._history = self._history[-MAX_ALERT_HISTORY:]
-            self._persist_history_locked()
+            if earlier is None:
+                self._history.append(record)
+                self._history = self._history[-MAX_ALERT_HISTORY:]
+            else:
+                changed = record["channels"] != earlier["channels"]
+                earlier.update(record, message=earlier["message"])
+                record = earlier
+            if earlier is None or changed:
+                self._persist_history_locked()
         return record
 
     def dispatch(
