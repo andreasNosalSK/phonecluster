@@ -7495,15 +7495,24 @@ def _cmd_cron(args: argparse.Namespace) -> int:
             allow_arbitrary_command=True,
             source="cli",
         )
-        out = {"ok": True, "job": job_d}
-        print(json.dumps(out, indent=2) if getattr(args, "json", False) else f"Added cron job '{job_d.get('job_id')}' ({job_d.get('schedule')}).")
+        out = {"ok": True, "job": job_d, "enabled": ctrl.cron.enabled}
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"Added cron job '{job_d.get('job_id')}' ({job_d.get('schedule')}, times in UTC).")
+            if not out["enabled"]:
+                print("Scheduled jobs are off. Turn them on with: pc cron enable")
         return 0
     if action == "remove":
         removed = ctrl.cron.remove_job(str(args.id), allow_arbitrary_command=True, source="cli")
         print(json.dumps({"removed": removed, "job_id": args.id}, indent=2) if getattr(args, "json", False) else f"{'Removed' if removed else 'Not found'}: {args.id}")
         return 0 if removed else 1
     if action in {"pause", "resume"}:
-        job_d = ctrl.cron.set_job_paused(str(args.id), action == "pause", allow_command_jobs=True)
+        try:
+            job_d = ctrl.cron.set_job_paused(str(args.id), action == "pause", allow_command_jobs=True)
+        except KeyError as exc:
+            print(f"Error: {exc.args[0]}", file=sys.stderr)
+            return 1
         print(json.dumps({"ok": True, "job": job_d}, indent=2) if getattr(args, "json", False) else f"{'Paused' if action == 'pause' else 'Resumed'} cron job '{args.id}'.")
         return 0
     if action in {"enable", "disable"}:
@@ -7517,6 +7526,22 @@ def _cmd_cron(args: argparse.Namespace) -> int:
         print(f"Cluster Cron: enabled={st.get('enabled')} jobs={len(st.get('jobs') or [])}")
         for j in st.get("jobs") or []:
             print(f"  {j.get('job_id')}: [{j.get('schedule')}] kind={j.get('kind')} paused={j.get('paused')}")
+            if j["running"]:
+                since = time.strftime("%Y-%m-%d %H:%M", time.localtime(j["running"]["since"]))
+                print(f"      running since {since} on {j['running']['node_id'] or 'the Master'}")
+            if j["last_run_ts"]:
+                last = time.strftime("%Y-%m-%d %H:%M", time.localtime(j["last_run_ts"]))
+                detail = j["last_error"] or (f"exit code {j['last_returncode']}" if j["last_returncode"] is not None else "")
+                print(f"      last run {last} on {j['last_node_id'] or 'the Master'}: {'OK' if j['last_ok'] else 'FAILED'}"
+                      + (f" ({detail})" if detail else ""))
+                for line in j["last_output"].splitlines()[-5:]:
+                    print(f"        {line}")
+        if st["jobs"]:
+            print("Schedules are in UTC, the times of runs in local time. Jobs run while the dashboard is running.")
+        if st["state_error"]:
+            print(f"Warning: {st['state_error']}", file=sys.stderr)
+        elif st["invalid_jobs"]:
+            print(f"Warning: {st['invalid_jobs']} invalid job(s) in {st['config_path']} are ignored", file=sys.stderr)
     return 0
 
 
@@ -9303,9 +9328,10 @@ A backup key is needed first: pc auto-update backups init-key ~/.phonecluster/ba
     p_cr_l.add_argument("--json", action="store_true")
     p_cr_a = cr_sub.add_parser("add", help="Add a cron job (arbitrary shell commands are CLI-only)")
     p_cr_a.add_argument("id", help="Unique job ID")
-    p_cr_a.add_argument("schedule", help="5-field cron schedule (e.g. '0 3 * * *')")
+    p_cr_a.add_argument("schedule", help="5-field cron schedule in UTC (e.g. '0 3 * * *')")
     p_cr_a.add_argument("--kind", choices=["builtin", "command"], default="builtin")
-    p_cr_a.add_argument("--builtin", default="", help="Built-in maintenance job name")
+    p_cr_a.add_argument("--builtin", default="", help="Built-in maintenance job: backup_verify, digest_audit, "
+                        "health_check, standby_sync or storage_audit (default: the job ID)")
     p_cr_a.add_argument("--command", default="", help="Shell command (CLI-only)")
     p_cr_a.add_argument("--json", action="store_true")
     for cr_act in ("remove", "pause", "resume"):

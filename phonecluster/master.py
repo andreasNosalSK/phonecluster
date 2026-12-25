@@ -2340,7 +2340,7 @@ class MasterController:
         except Exception as exc:
             LOG.warning("Secret hydration reconciler error: %s", exc)
         try:
-            if bool(getattr(self.config, "cron_enabled", False)) or bool(self.cron.status().get("enabled")):
+            if self.reliability_daemon:  # `pc status` ends too soon to run a job
                 self.cron.tick(snapshots)
         except Exception as exc:
             LOG.warning("Cluster cron tick error: %s", exc)

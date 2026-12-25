@@ -350,7 +350,8 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 - `GET /api/power` — Live cluster wattage (reusing `battery_guard.extract_battery_details()` + optional LAN-SSRF-validated smart plug), rolling Wh/day, and estimated monthly energy cost.
 - `GET /api/phone-native/status` — Status for `ups_guard`, `charge_loop`, `wan_failover`, and `phone_sensors`.
 - `GET /api/secrets` — Metadata ONLY (`name`, `version`, `sha256_prefix`, `updated_at`; **never plaintext values**).
-- `GET /api/cron`, `GET /api/standby`, `GET /api/ingress/hostnames`, `GET /api/ingress/dns-rewrites`.
+- `GET /api/cron` — Scheduled jobs with their last result: `last_ok`, `last_error`, `last_returncode`, `last_duration_sec`, `last_output` (the last 500 characters, passwords hidden), `last_node_id` (empty for jobs that run on the Master), `running` (`since`, `node_id`, or `null`), and the last runs in `history`. Schedules are in UTC.
+- `GET /api/standby`, `GET /api/ingress/hostnames`, `GET /api/ingress/dns-rewrites`.
 
 ### Dashboard Mutating Endpoints *(All enforce CSRF + Bearer + HTTP 403 unless `--require-auth`)*
 - `POST /api/ups/resume` — Start the apps that a power cut paused, without waiting for the batteries.
@@ -359,5 +360,5 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 - `POST /api/backup/offsite/push` — Copy the backups of one app (`{"app"}`) or of all (`{}`) offsite in the background (202). 409 when offsite copies are not set up or a copy is already running.
 - `POST /api/backup/offsite/test` — Test the offsite place: `{"ok", "steps", "error"}`. Answers within 25 seconds.
 - `POST /api/ups/config` (only the settings you send change), `POST /api/charge-loop/config`, `POST /api/charge-loop/toggle`, `POST /api/wan-failover/config`
-- `POST /api/cron/trigger` & `POST /api/cron/pause` *(Whitelisted built-in maintenance jobs ONLY; arbitrary shell cron jobs are strictly CLI-only)*
+- `POST /api/cron/trigger` & `POST /api/cron/pause` *(Whitelisted built-in maintenance jobs ONLY; arbitrary shell cron jobs are strictly CLI-only)*. `trigger` returns the result of the job, with `ok: false` when it failed. A job that takes longer than 20 seconds answers 202 with `ok: null`; its result is in `GET /api/cron` later. A job that is already running returns 400.
 - `POST /api/ingress/hostname/register` & `POST /api/ingress/hostname/remove` *(Shared SNI-strict HTTPS listener defaults to unprivileged reserved port `9443`, never `443` or `8443`; per-host isolated `__Host-pc_app_auth` forward-auth cookies with WebSocket/streaming passthrough)*
