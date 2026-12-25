@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import socket
 import threading
 import unittest
@@ -167,6 +168,33 @@ class TestQuarantinedSource(unittest.TestCase):
         gw.quarantined_nodes = ["w1"]
         for ip, want in (("10.0.0.2", "w1"), ("::ffff:10.0.0.2", "w1"), ("10.0.0.3", None), ("127.0.0.1", None)):
             self.assertEqual(lookup(server, ip), want, ip)
+
+
+class TestRuleLookup(unittest.TestCase):
+    def test_same_answer_as_trying_every_rule_in_order(self) -> None:
+        labels = ("a", "b", "*", "")
+        names = [".".join(p) for n in (1, 2, 3) for p in itertools.product(labels, repeat=n)]
+        names += [" A.b ", "B.A.", "a.b..", "10.0.0.1", "*.0.0.1", "::1", "xa.b"]
+        for host in names:
+            for pattern in names:
+                want = pattern if gateway.domain_matches(host, pattern) else None
+                self.assertEqual(gateway.first_matching_rule(host, [pattern]), want, (host, pattern))
+            for rules in (names, names[::-1], names[7::3]):
+                want = next((p for p in rules if gateway.domain_matches(host, p)), None)
+                self.assertEqual(gateway.first_matching_rule(host, rules), want, host)
+        self.assertIsNone(gateway.first_matching_rule("a.b", []))
+
+    def test_a_rule_changed_in_place_applies_to_the_next_request(self) -> None:
+        gw = gateway.GatewayConfig(mode="allowlist", allowed_ports=[443], allowed_domains=["*.example.com"],
+                                   blocked_domains=[])
+        self.assertEqual(gateway.evaluate_policy("api.example.com", 443, gw),
+                         (True, "allowlist match '*.example.com'"))
+        gw.blocked_domains.append("API.example.com")
+        self.assertEqual(gateway.evaluate_policy("api.example.com", 443, gw),
+                         (False, "blocked domain rule 'API.example.com'"))
+        gw.blocked_domains[0] = "other.example.com"
+        gw.allowed_domains.clear()
+        self.assertEqual(gateway.evaluate_policy("api.example.com", 443, gw), (False, "domain not in allowlist"))
 
 
 if __name__ == "__main__":

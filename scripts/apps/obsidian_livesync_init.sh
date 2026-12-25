@@ -148,17 +148,25 @@ wait_and_init_dbs() {
   tries=0
   while [ "${tries}" -lt 60 ]; do
     if command -v curl >/dev/null 2>&1; then
-      if curl -sf "${base_url}/_up" >/dev/null 2>&1; then
+      # 401 also means that it is up: with require_valid_user even /_up needs the login
+      case "$(curl -s -o /dev/null -w '%{http_code}' "${base_url}/_up" 2>/dev/null)" in 200|401) up=1 ;; *) up=0 ;; esac
+      if [ "${up}" = 1 ]; then
         init_dbs "${base_url}"
         return 0
       fi
     elif command -v python3 >/dev/null 2>&1; then
       if COUCHDB_UP_URL="${base_url}/_up" python3 - <<'PY' >/dev/null 2>&1
 import os
+import urllib.error
 import urllib.request
 
-with urllib.request.urlopen(os.environ["COUCHDB_UP_URL"], timeout=2) as resp:
-    raise SystemExit(0 if resp.status == 200 else 1)
+try:
+    with urllib.request.urlopen(os.environ["COUCHDB_UP_URL"], timeout=2) as resp:
+        code = resp.status
+except urllib.error.HTTPError as exc:
+    code = exc.code
+    exc.close()
+raise SystemExit(0 if code in (200, 401) else 1)
 PY
       then
         init_dbs "${base_url}"

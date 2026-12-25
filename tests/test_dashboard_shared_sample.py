@@ -14,7 +14,7 @@ from unittest import mock
 
 from phonecluster import dashboard
 from phonecluster.config import ClusterConfig, NodeConfig
-from phonecluster.master import MasterController, NodeSnapshot
+from phonecluster.master import MasterController, MetricsHistory, NodeSnapshot
 
 TOKEN = "shared-sample-token-0123456789"
 
@@ -59,6 +59,10 @@ class SharedSampleTest(unittest.TestCase):
     def sample(self) -> None:
         self.server.get_live_snapshot(fresh=True)
         self.asked.clear()
+
+    def new_sample(self) -> None:
+        self.server._live_sampled_mono = 0.0  # one taken a moment ago is used again
+        self.sample()
 
     def make_sample_old(self) -> None:
         self.server._live_sampled_mono -= dashboard.SAMPLE_REUSE_SEC + 1
@@ -166,6 +170,58 @@ class SharedSampleTest(unittest.TestCase):
         status, newer, body = self.get("/api/live", Accept_Encoding="gzip", If_None_Match=headers["ETag"])
         self.assertEqual(status, 200)
         self.assertNotEqual(newer["ETag"], headers["ETag"])
+
+    def test_a_page_gets_only_the_chart_points_it_does_not_have(self) -> None:
+        def history(**headers: str) -> tuple[str, dict[str, Any]]:
+            status, hdrs, body = self.get("/api/live?history=new", **headers)
+            self.assertEqual(status, 200)
+            return hdrs["ETag"], json.loads(body)["history"]
+
+        def join(have: dict[str, Any], add: dict[str, Any]) -> dict[str, Any]:
+            self.assertTrue(add["added"])
+            keep = add["keep"]
+            return {"cluster": (have["cluster"] + add["cluster"])[-keep:],
+                    "nodes": {i: (have["nodes"].get(i, []) + points)[-keep:] for i, points in add["nodes"].items()}}
+
+        self.ctrl.metrics_history = MetricsHistory(maxlen=4)
+        self.new_sample()
+        tag, shown = history()
+        self.assertNotIn("added", shown)
+        for behind in (1, 1, 2, 3, 1, 1):  # the ring is full after the fourth sample
+            for _ in range(behind):
+                self.temp += 0.5
+                self.new_sample()
+            tag, new = history(If_None_Match=tag)
+            self.assertEqual(len(new["cluster"]), behind)
+            shown = join(shown, new)
+            self.assertEqual(shown, self.ctrl.metrics_history.snapshot())
+            self.assertEqual(self.get("/api/live?history=new", If_None_Match=tag)[0], 304)
+
+        # a phone that left and one that came
+        gone, kept = self.ctrl.config.nodes[0], self.ctrl.config.nodes[1:]
+        self.ctrl.config.nodes = kept
+        self.new_sample()
+        tag, new = history(If_None_Match=tag)
+        shown = join(shown, new)
+        self.assertEqual(shown, self.ctrl.metrics_history.snapshot())
+        self.ctrl.config.nodes = [gone, *kept]
+        self.new_sample()
+        tag, new = history(If_None_Match=tag)
+        self.assertEqual(join(shown, new), self.ctrl.metrics_history.snapshot())
+
+        # everything for clients that do not ask for less, that are too far behind, or that saw another history
+        old = tag
+        self.new_sample()
+        whole = json.loads(self.get("/api/live", If_None_Match=old)[2])["history"]
+        self.assertEqual(whole, self.ctrl.metrics_history.snapshot())
+        self.assertEqual(history(If_None_Match=old.replace("-all", "-public"))[1], whole)
+        self.assertEqual(history(If_None_Match='"other-1-all"')[1], whole)
+        self.ctrl.metrics_history = MetricsHistory(maxlen=4)
+        self.new_sample()
+        self.assertNotIn("added", history(If_None_Match=old)[1])
+        for _ in range(10):
+            self.new_sample()
+        self.assertNotIn("added", history(If_None_Match=tag)[1])
 
     def test_an_etag_opens_nothing(self) -> None:
         self.sample()

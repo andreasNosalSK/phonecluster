@@ -3060,7 +3060,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     for node in nodes:
         host_scp = format_host_for_url(node.host)
         target = f"{node.ssh_user}@{host_scp}" if node.ssh_user else host_scp
-        scp_cmd = ["scp", "-P", str(node.ssh_port)]
+        scp_cmd = ["scp", "-o", "ConnectTimeout=10", "-P", str(node.ssh_port)]  # not 2 minutes for a phone that is off
         if src.is_dir():
             scp_cmd.append("-r")
         scp_cmd.extend(["--", src_arg, f"{target}:{args.dest}"])
@@ -3773,10 +3773,12 @@ def _parse_kv_env_list(items: list[str] | None) -> dict[str, str]:
     return out
 
 
-def _unknown_profile_message(name: str, profiles: list[dict[str, Any]]) -> str:
+def _unknown_profile_message(name: str) -> str:
     import difflib
 
-    names = [str(p.get("name") or "") for p in profiles]
+    from .catalog_index import browse_profiles
+
+    names = [str(p.get("name") or "") for p in browse_profiles()]
     close = difflib.get_close_matches(str(name or "").lower(), names, n=3, cutoff=0.55)
     hint = f" Did you mean: {', '.join(close)}?" if close else " Search with: pc apps search <words>"
     return f"No app or stack profile named '{name}'.{hint}"
@@ -3785,10 +3787,15 @@ def _unknown_profile_message(name: str, profiles: list[dict[str, Any]]) -> str:
 def _apps_browse(args: argparse.Namespace, action: str) -> int:
     """`pc apps`, `pc apps list|search|categories|tags`: catalog browsing (no cluster access needed)."""
     from .app_browser import category_label, category_summary, filter_profiles, render_profile_rows, tag_counts
-    from .apps import VALID_APP_CATEGORIES, AppCatalog
+    from .catalog_index import browse_profiles
 
-    profiles = AppCatalog().list_profiles(read_only=True)
     as_json = bool(getattr(args, "json", False))
+    if as_json and action in {"list", "search"}:  # prints whole profiles
+        from .apps import AppCatalog
+
+        profiles = AppCatalog().list_profiles(read_only=True)
+    else:
+        profiles = browse_profiles()
     width = max(60, min(160, shutil.get_terminal_size((100, 24)).columns))
 
     if action == "overview":
@@ -3836,9 +3843,9 @@ def _apps_browse(args: argparse.Namespace, action: str) -> int:
     if cat_filter and cat_filter not in {"all", "custom"} and legacy_hint(cat_filter):
         print(f"Note: {legacy_hint(cat_filter)}", file=sys.stderr)
         cat_filter = normalize_category(cat_filter) or cat_filter
-    if cat_filter and cat_filter not in {"all", "custom"} and cat_filter not in VALID_APP_CATEGORIES:
+    if cat_filter and cat_filter not in {"all", "custom"} and cat_filter not in CATEGORY_IDS:
         print(
-            f"Error: unknown category '{cat_filter}' (valid: {', '.join(VALID_APP_CATEGORIES)}, custom, all)",
+            f"Error: unknown category '{cat_filter}' (valid: {', '.join(CATEGORY_IDS)}, custom, all)",
             file=sys.stderr,
         )
         return 2
@@ -3863,7 +3870,7 @@ def _apps_browse(args: argparse.Namespace, action: str) -> int:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for p in matches:
         grouped.setdefault(str(p.get("category") or DEFAULT_CATEGORY), []).append(p)
-    order = [c for c in VALID_APP_CATEGORIES if c in grouped] + sorted(c for c in grouped if c not in VALID_APP_CATEGORIES)
+    order = [c for c in CATEGORY_IDS if c in grouped] + sorted(c for c in grouped if c not in CATEGORY_IDS)
     for idx, cat in enumerate(order):
         if idx:
             print()
@@ -3891,7 +3898,7 @@ def _apps_info(
     try:
         profile = catalog.get_profile(name)
     except KeyError:
-        print(f"Error: {_unknown_profile_message(name, catalog.list_profiles(read_only=True))}", file=sys.stderr)
+        print(f"Error: {_unknown_profile_message(name)}", file=sys.stderr)
         return 2
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -4465,7 +4472,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         except KeyError as exc:
             msg = str(exc).strip("'\"")
             if "not found in catalog" in msg:
-                msg = _unknown_profile_message(args.name, ctrl.apps.catalog.list_profiles(read_only=True))
+                msg = _unknown_profile_message(args.name)
             print(f"Error: {msg}", file=sys.stderr)
             return 2
         except ValueError as exc:

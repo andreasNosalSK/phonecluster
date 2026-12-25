@@ -598,6 +598,38 @@ class PushTests(OffsiteFixture):
         self.assertIn("No drive is mounted", self.off.push()["error"])
         self.assertFalse(self.usb.exists())
 
+    def test_a_run_reads_the_index_once_and_writes_it_only_for_a_change(self):
+        for app in ("web", "sensor", "db"):
+            self.place(app, "w1", self.DATA)
+            self.backup(app, app.encode(), verify=True)
+        self.assertTrue(self.off.push()["ok"])
+        store = self.backups.store()
+        before = store.path.stat().st_ino
+        with mock.patch.object(type(store), "load", autospec=True, side_effect=type(store).load) as load, \
+                mock.patch.object(type(store), "update_app") as update:
+            res = self.off.push()
+        self.assertEqual([r["skipped"] for r in res["results"]], [True] * 3)
+        self.assertEqual(load.call_count, 2)  # once to decide what to do, once for all apps
+        update.assert_not_called()
+        self.assertEqual(store.path.stat().st_ino, before)
+
+    def test_a_change_made_during_the_run_counts_for_the_apps_still_to_come(self):
+        for app in ("db", "web"):
+            self.place(app, "w1", self.DATA)
+            self.backup(app, app.encode())
+        target = self.off._open_target(self.off.policy())
+        put, sent = target.put, []
+
+        def during(name, data):
+            if not sent:  # another process finds the archive of the next app damaged
+                self.backups.store().update_app("web", lambda e: e["archives"][0].update(verified_ok=False))
+            sent.append(name.split(".")[1])
+            put(name, data)
+
+        with mock.patch.object(target, "put", during), mock.patch.object(self.off, "_open_target", return_value=target):
+            self.off.push()
+        self.assertEqual(sent, ["db"])
+
     def test_only_one_run_at_a_time(self):
         self.place("db", "w1", dict(self.DATA))
         self.backup()
@@ -721,6 +753,35 @@ class RetentionTests(OffsiteFixture):
 
 
 class SftpTests(OffsiteFixture):
+    def test_a_copy_is_sent_and_read_back_with_one_login_and_compared(self):
+        server = self.sftp()
+        self.place("db", "w1", dict(self.DATA))
+        self.backup()
+        real, damage = subprocess.run, [True]
+
+        def run(argv, **kw):
+            batch = kw.get("input") or ""
+            if "\nput " in batch and damage[0]:  # the server stores something else than it was sent
+                put, get = batch.split("get ", 1)
+                res = real(argv, **{**kw, "input": put})
+                stored = next(server.glob("backups/pc/pcbackup1.db.*"))
+                stored.write_bytes(stored.read_bytes()[:-1] + b"?")
+                return real(argv, **{**kw, "input": batch.splitlines()[0] + "\nget " + get}) if not res.returncode else res
+            return real(argv, **kw)
+
+        self.off._sftp_runner = run
+        res = self.off.push()
+        self.assertFalse(res["ok"])
+        self.assertIn("differs from what was sent", res["error"])
+        self.assertEqual(list(server.glob("backups/pc/*")), [])
+        self.assertNotIn("offsite_copies", self.entry())
+        damage[0] = False
+        self.off._sftp_runner = None
+        (self.root / "sftp.log").unlink()
+        self.assertTrue(self.off.push()["ok"])
+        self.assertEqual(len((self.root / "sftp.log").read_text().splitlines()), 3)  # folder, listing, copy
+        self.assertEqual(len(self.entry()["offsite_copies"]), 1)
+
     def test_command_line_is_strict(self):
         self.sftp()
         key = self.root / "id_ed25519"

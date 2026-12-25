@@ -309,17 +309,21 @@ def _boot_id() -> str:
         return ""
 
 
-class _HashSink:
-    def __init__(self) -> None:
-        self._sha = hashlib.sha256()
-        self.size = 0
+class _SameAs:
+    """Takes what is read back and compares it with what was sent, without keeping it."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+        self._same = True
 
     def write(self, chunk: bytes) -> None:
-        self._sha.update(chunk)
-        self.size += len(chunk)
+        end = self._pos + len(chunk)
+        self._same = self._same and self._data[self._pos:end] == chunk
+        self._pos = end
 
-    def hexdigest(self) -> str:
-        return self._sha.hexdigest()
+    def complete(self) -> bool:
+        return self._same and self._pos == len(self._data)
 
 
 class OffsiteManager:
@@ -659,8 +663,9 @@ class OffsiteManager:
                 target.prepare()
                 present = target.list()
                 self._forget_missing(index["apps"], pol, present)
+                recorded = self._index_reader()
                 for name in apps:
-                    held = self._push_app(name, pol, key, target, results, background=background) or held
+                    held = self._push_app(name, pol, key, target, results, recorded, background=background) or held
                     if held:
                         break
                 if pol.include_settings and not held:
@@ -723,10 +728,30 @@ class OffsiteManager:
                 arc.pop("offsite_synced_at", None)
                 arc.pop("offsite_sha256", None)
 
-    def _push_app(self, app: str, pol: OffsitePolicy, key: bytes, target: Any, results: list[dict[str, Any]], *,
-                  background: bool) -> bool:
+    def _index_reader(self) -> Callable[[str], dict[str, Any]]:
+        """Gives an app's entry in the index as it is now, only to be looked at. A run asks for every app, and the
+        index of many apps is large, so it is read again only when the file was replaced. It is never changed in place."""
+        store = self.backups.store()
+        seen: Any = None
+        apps: dict[str, Any] = {}
+
+        def entry(app: str) -> dict[str, Any]:
+            nonlocal seen, apps
+            try:
+                st = os.lstat(store.path)
+                now = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            except OSError:
+                now = None
+            if now is None or now != seen:
+                apps, seen = store.load(strict=True)["apps"], now
+            return apps.get(app) or {}
+
+        return entry
+
+    def _push_app(self, app: str, pol: OffsitePolicy, key: bytes, target: Any, results: list[dict[str, Any]],
+                  recorded: Callable[[str], dict[str, Any]], *, background: bool) -> bool:
         """Copy one app's missing archives. Returns True if a power cut stopped it. A target error ends the run."""
-        entry = self.backups.store().load(strict=True)["apps"].get(app) or {}
+        entry = recorded(app)
         todo = self._todo(entry, pol, key_id(key))
         if not todo:
             newest = self._eligible(entry)[-1:]
@@ -745,18 +770,20 @@ class OffsiteManager:
                 raise
             except _EXPECTED as exc:
                 row["error"] = _text(exc)
-        self._prune(app, pol, key_id(key), target)
+        self._prune(app, pol, key_id(key), target, recorded)
         return False
 
-    def _sealed(self, app: str, arc: dict[str, Any], key: bytes) -> bytes:
-        """The archive as it may leave the house: intact, complete, of this app, and encrypted with today's key."""
+    def _sealed(self, app: str, arc: dict[str, Any], key: bytes) -> tuple[bytes, str]:
+        """The archive as it may leave the house: intact, complete, of this app, and encrypted with today's key.
+        Also its SHA-256."""
         path = Path(str(arc.get("path") or ""))
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"The backup file is missing: {path}")
         if path.stat().st_size > MAX_OBJECT_BYTES:
             raise ValueError(f"The backup file is larger than expected: {path}")
         data = path.read_bytes()
-        if sha256_bytes(data) != str(arc.get("sha256") or "").lower():
+        sha = sha256_bytes(data)
+        if sha != str(arc.get("sha256") or "").lower():
             raise ValueError(f"The backup file changed since it was written. Make a new one: pc backup run {app}")
         sealed = data.startswith(VAULT_ENC_MAGIC)
         if sealed:
@@ -770,19 +797,33 @@ class OffsiteManager:
         manifest, _kept = _scan_complete_archive(plain, app)
         if manifest.get("snapshot_id") != arc["snapshot_id"]:
             raise ValueError("The backup file does not match its record")
-        return data if sealed else encrypt_vault_bytes(plain, key)
+        if not sealed:
+            data = encrypt_vault_bytes(plain, key)
+            sha = sha256_bytes(data)
+        return data, sha
 
     def _check_stored(self, target: Any, name: str, data: bytes) -> None:
-        sink = _HashSink()
-        target.fetch(name, sink)
-        if sink.size != len(data) or sink.hexdigest() != sha256_bytes(data):
+        stored = _SameAs(data)
+        target.fetch(name, stored)
+        self._require_same(stored)
+
+    @staticmethod
+    def _require_same(stored: _SameAs) -> None:
+        if not stored.complete():
             raise TargetError("The stored copy differs from what was sent. It does not count as a backup")
 
     def _store(self, target: Any, name: str, data: bytes) -> None:
         """Upload and read back. A copy that is not right is taken away again: nothing has recorded it."""
-        target.put(name, data)
+        at_once = getattr(target, "put_and_fetch", None)
+        if at_once is None:
+            target.put(name, data)
         try:
-            self._check_stored(target, name, data)
+            if at_once is None:
+                self._check_stored(target, name, data)
+            else:
+                stored = _SameAs(data)
+                at_once(name, data, stored)
+                self._require_same(stored)
         except TargetError:
             with contextlib.suppress(*_EXPECTED):
                 target.delete(name)
@@ -790,7 +831,7 @@ class OffsiteManager:
 
     def _push_one(self, app: str, arc: dict[str, Any], pol: OffsitePolicy, key: bytes, target: Any) -> str:
         """Upload, check and record one archive. Returns what is wrong with it, or ''."""
-        data = self._sealed(app, arc, key)
+        data, sha = self._sealed(app, arc, key)
         name = f"{OBJECT_PREFIX}.{app}.{arc['snapshot_id']}.{_tag(key, app, arc['snapshot_id'], arc['installation_id'])}.pcenc"
         self._store(target, name, data)
         copy = {"name": name, "target": pol.target_id, "key_id": key_id(key), "snapshot_id": arc["snapshot_id"],
@@ -803,24 +844,31 @@ class OffsiteManager:
             for cand in entry.get("archives") or []:
                 if cand.get("snapshot_id") == arc["snapshot_id"] and cand.get("sha256") == arc.get("sha256"):
                     copy["verified_ok"] = cand.get("verified_ok")
-                    cand.update(offsite_synced_at=copy["synced_at"], offsite_sha256=sha256_bytes(data))
+                    cand.update(offsite_synced_at=copy["synced_at"], offsite_sha256=sha)
             failed_meanwhile = copy["verified_ok"] is False
             entry["offsite_copies"] = [c for c in entry.get("offsite_copies") or [] if c.get("name") != name] + [copy]
 
         self.backups.store().update_app(app, record)
         return "This backup failed its restore test while it was being copied" if failed_meanwhile else ""
 
-    def _prune(self, app: str, pol: OffsitePolicy, kid: str, target: Any) -> None:
+    def _prune(self, app: str, pol: OffsitePolicy, kid: str, target: Any,
+               recorded: Callable[[str], dict[str, Any]]) -> None:
         """Delete copies beyond the retention. Works from what is recorded, so a newer copy is always safe first."""
-        checked = {a.get("snapshot_id"): a.get("verified_ok") for a in
-                   (self.backups.store().load(strict=True)["apps"].get(app) or {}).get("archives") or []}
+        entry = recorded(app)
+        checked = {a.get("snapshot_id"): a.get("verified_ok") for a in entry.get("archives") or []}
+
+        def outdated(c: dict[str, Any]) -> bool:
+            result = checked.get(c.get("snapshot_id"))
+            return result is not None and c.get("verified_ok") is not result
 
         def refresh(entry: dict[str, Any]) -> None:
             for c in entry.get("offsite_copies") or []:
-                if checked.get(c.get("snapshot_id")) is not None:
+                if outdated(c):
                     c["verified_ok"] = checked[c["snapshot_id"]]
 
-        copies = self._copies(self.backups.store().update_app(app, refresh), pol.target_id)
+        if any(outdated(c) for c in entry.get("offsite_copies") or []):
+            entry = self.backups.store().update_app(app, refresh)
+        copies = self._copies(entry, pol.target_id)
         wanted = _wanted_ids(copies, pol.retention)
         current = {c.get("snapshot_id") for c in copies if c.get("key_id") == kid}
         if not wanted:

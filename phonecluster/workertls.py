@@ -955,7 +955,8 @@ _HTTPSBase: Any = getattr(urllib.request, "HTTPSHandler", urllib.request.BaseHan
 
 class _PinnedWorkerHTTPSHandler(_HTTPSBase):  # type: ignore[misc, valid-type]
     def __init__(self, *, ssl_context: "ssl.SSLContext | None" = None) -> None:
-        super().__init__()
+        # Not HTTPSHandler.__init__: it loads the public CA certificates, and workers are pinned instead.
+        urllib.request.AbstractHTTPHandler.__init__(self)  # type: ignore[arg-type]
         self._ssl_context = ssl_context
 
     def https_open(self, req: Any) -> Any:

@@ -522,6 +522,8 @@ class WorkerState:
         guard = self.autonomous_power_guard
         if not guard.resume_due(health, held=bool(held), has_battery=has_battery):
             return
+        if self.supervisor.starting():
+            return  # first the apps that ran before; the next check comes back to these
         if self._power_resume_thread is not None and self._power_resume_thread.is_alive():
             return
 
@@ -1923,11 +1925,12 @@ class BatteryGuardLoop(threading.Thread):
         if auto_guard is not None and auto_guard.config.autonomous_shutdown_enabled:
             def _stop_managed_services() -> list[dict[str, Any]]:
                 stopped: list[dict[str, Any]] = []
-                for svc in self.state.supervisor.list_services():
-                    sname = str(svc.get("name") or "")
-                    if sname and svc.get("status") not in {"stopped", "removed"}:
-                        code, body = self.state.supervisor.service_action(sname, {"action": "stop", "reason": "power"})
-                        stopped.append({"name": sname, "code": int(code), "ok": 200 <= int(code) < 300, "detail": body})
+                with self.state.supervisor.starts_paused(wait_sec=0):  # or the next app would start meanwhile
+                    for svc in self.state.supervisor.list_services():
+                        sname = str(svc.get("name") or "")
+                        if sname and svc.get("status") not in {"stopped", "removed"}:
+                            code, body = self.state.supervisor.service_action(sname, {"action": "stop", "reason": "power"})
+                            stopped.append({"name": sname, "code": int(code), "ok": 200 <= int(code) < 300, "detail": body})
                 if hasattr(os, "sync"):
                     os.sync()  # the battery is about to run out: get everything onto the disk
                 return stopped
@@ -3050,11 +3053,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     with tempfile.TemporaryDirectory(prefix="pc-wrest-") as td:
                         tmp_arc = Path(td) / "restore.tar.gz"
                         tmp_arc.write_bytes(raw)
-                        res = restore_worker_state_snapshot(
-                            tmp_arc,
-                            supervisor=self.server.state.supervisor,
-                            restore_app_data=restore_app_data,
-                        )
+                        with self.server.state.supervisor.starts_paused():
+                            res = restore_worker_state_snapshot(
+                                tmp_arc,
+                                supervisor=self.server.state.supervisor,
+                                restore_app_data=restore_app_data,
+                            )
                 elif arc_path_str:
                     cand = Path(arc_path_str).expanduser()
                     if cand.is_symlink() or not cand.is_file() or not cand.name.endswith(".tar.gz"):
@@ -3070,11 +3074,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                         home_dir=self.server.state._home_dir,
                         extra_allowed_roots=self.server.state.extra_backup_roots,
                     )
-                    res = restore_worker_state_snapshot(
-                        cand.resolve(),
-                        supervisor=self.server.state.supervisor,
-                        restore_app_data=restore_app_data,
-                    )
+                    with self.server.state.supervisor.starts_paused():
+                        res = restore_worker_state_snapshot(
+                            cand.resolve(),
+                            supervisor=self.server.state.supervisor,
+                            restore_app_data=restore_app_data,
+                        )
                 else:
                     raise ValueError("Provide either 'archive_b64' or 'archive_path' for backup restore")
                 res["node_id"] = self.server.state.node_id
@@ -3222,8 +3227,6 @@ def serve_worker(
         bind_host, port, state, tls_context=tls_context, tls_dir=tls_dir
     )
     state.start_health_sampler(stop_event)
-    state.supervisor.start()
-    guard.start()
     wakelock_proc = _start_ubuntu_touch_wakelock()
 
     responder: DiscoveryResponder | None = None
@@ -3285,6 +3288,9 @@ def serve_worker(
         state.safety.max_temp_c,
     )
     try:
+        # In the background: after a reboot this takes minutes, and the Master would call the phone offline.
+        state.supervisor.start(wait=False)
+        guard.start()
         server.serve_forever(poll_interval=5.0)  # `shutdown` does not wait for this
     except KeyboardInterrupt:
         pass

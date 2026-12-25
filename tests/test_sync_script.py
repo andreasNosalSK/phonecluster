@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -15,7 +16,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from phonecluster import cli
 from phonecluster.config import create_default_config, load_config, save_config
 
 REPO = Path(__file__).resolve().parents[1]
@@ -95,7 +98,7 @@ host = "" if closing else argv[argv.index("--") + 1]
 batch = "BatchMode=yes" in argv
 with open(root / "calls", "a") as fh:
     fcntl.flock(fh, fcntl.LOCK_EX)
-    fh.write(json.dumps({"host": host, "path": str(path), "batch": batch, "command": argv[-1]}) + chr(10))
+    fh.write(json.dumps({"host": host, "path": str(path), "batch": batch, "limit": "ConnectTimeout=10" in argv, "command": argv[-1]}) + chr(10))
 if closing:
     path.unlink()
     sys.exit(0)
@@ -172,6 +175,8 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         self.assertEqual(lines, self._report(1, 2, 3))
         calls = self._calls()
         self.assertEqual([c["batch"] for c in calls if c["host"] == "192.0.2.21"], [True] + [False] * 4)
+        # Also here: a phone that is off must not hold up the sync for the two minutes TCP would try.
+        self.assertTrue(all(c["limit"] for c in calls if c["host"]))
         # A socket belongs to one phone: sharing it would send one phone's config to another.
         for path in {c["path"] for c in calls}:
             self.assertEqual(len({c["host"] for c in calls if c["path"] == path and c["host"]}), 1)
@@ -194,6 +199,19 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(sum(not c["host"] for c in self._calls()), 3)
         self.assertEqual(list((self.root / "t").iterdir()), [])
+
+
+class TestCopy(unittest.TestCase):
+    def test_copy_does_not_wait_long_for_a_phone_that_is_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cluster.json"
+            save_config(create_default_config(master_host="192.0.2.10", worker_hosts=["192.0.2.20", "192.0.2.21"]), cfg)
+            with mock.patch.object(cli.subprocess, "call", side_effect=[1, 0]) as call, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["--config", str(cfg), "copy", str(cfg), "~/x"]), 1)
+            argvs = [c.args[0] for c in call.call_args_list]
+        self.assertEqual([a[:3] for a in argvs], [["scp", "-o", "ConnectTimeout=10"]] * 2)
+        self.assertTrue(argvs[1][-1].endswith("192.0.2.21:~/x"))
 
 
 if __name__ == "__main__":

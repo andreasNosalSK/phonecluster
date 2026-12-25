@@ -45,7 +45,7 @@ MIN_CTX, MAX_CTX = 256, 131072
 
 MIB = 1024 * 1024
 MAX_HEADER_BYTES = 64 * MIB
-_FIRST_READ = 2 * MIB
+_FIRST_READ, _NEXT_READ = 2 * MIB, 6 * MIB
 _MAX_KEYS = 4096
 _MAX_TENSORS = 20_000
 _MAX_ARRAY = 2_000_000
@@ -61,6 +61,7 @@ _HEAD_BASE_MB = 128
 # GGUF value types with a fixed size: type number -> struct format
 _SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 _STRING, _ARRAY = 8, 9
+_LENGTH = struct.Struct("<Q")
 _LAYER_RE = re.compile(r"^blk\.(\d{1,4})\.")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -101,7 +102,8 @@ class _Header:
             raise ValueError(f"The header of this model file is larger than {MAX_HEADER_BYTES // MIB} MB; refusing to read on")
         while len(self._data) < end:
             have = len(self._data)
-            want = min(max(_FIRST_READ, have, end - have), MAX_HEADER_BYTES - have, self._size - have)
+            # Two reads are enough for most models: the word list of a new one makes the header 5 to 8 MB long.
+            want = min(max(_NEXT_READ if have else _FIRST_READ, have, end - have), MAX_HEADER_BYTES - have, self._size - have)
             piece = self._fetch(have, want)
             if not piece or len(piece) > want:
                 raise ValueError("The model file could not be read completely")
@@ -115,6 +117,21 @@ class _Header:
 
     def skip(self, count: int) -> None:
         self._need(count)
+
+    def skip_texts(self, count: int) -> None:
+        """Pass over `count` strings. A word list has hundreds of thousands, so those in memory take a short way."""
+        length_at = _LENGTH.unpack_from
+        while count:
+            data, pos, have = self._data, self.pos, len(self._data)
+            while count and pos + 8 <= have:
+                after = pos + 8 + length_at(data, pos)[0]
+                if after > have:
+                    break
+                pos, count = after, count - 1
+            self.pos = pos
+            if count:  # this one is not in memory completely
+                self.skip(self.scalar("Q"))
+                count -= 1
 
     def text(self, limit: int | None = None) -> str:
         length = self.scalar("Q")
@@ -135,8 +152,7 @@ class _Header:
         if count > _MAX_ARRAY:
             raise ValueError("The model file has an impossibly long list in its header")
         if item == _STRING:
-            for _ in range(count):
-                self.skip(self.scalar("Q"))
+            self.skip_texts(count)
             return ("array", count, None)
         if item not in _SCALARS:
             raise ValueError("The model file has a nested list in its header, which is not supported")

@@ -580,7 +580,7 @@ class Engine:
         return self.cli(*args, container, *argv, timeout=timeout)
 
     def remove(self, container: str) -> None:
-        self.cli("rm", "-f", container, timeout=120)
+        self.cli("rm", "-f", "-v", container, timeout=120)  # -v: also the unnamed volumes its image asked for
 
     def host_alias(self) -> str:
         """The address a container uses to reach a port published on this machine."""
@@ -3129,8 +3129,8 @@ def check_obsidian_livesync(ctx: Ctx) -> None:
     code = poll(lambda: http("GET", base + "/_up", headers=auth)[0], lambda c: c == 200, 90)
     ctx.expect("database is up", code == 200, f"HTTP {code}")
     _login_checks(ctx, base + "/_all_dbs", (200,), user, password)
-    body = poll(lambda: http("GET", base + "/_all_dbs", headers=auth)[1], lambda b: "_users" in b and "_replicator" in b, 40)
-    ctx.expect("system databases were created", "_users" in body and "_replicator" in body, body[:160])
+    body = poll(lambda: http("GET", base + "/_all_dbs", headers=auth)[1], lambda b: all(n in b for n in ("_users", "_replicator", "_global_changes")), 40)
+    ctx.expect("system databases were created", all(n in body for n in ("_users", "_replicator", "_global_changes")), body[:160])
     code = http("PUT", base + "/vault", headers=auth)[0]
     saved = http("PUT", base + "/vault/note", {"text": "hello"}, headers=auth)[0]
     ctx.expect("saves a note in a new vault", code == 201 and saved == 201, f"HTTP {code}, {saved}")
@@ -4057,6 +4057,8 @@ def check_couchdb(ctx: Ctx) -> None:
     base, user, password = ctx.base(5984), ctx.env["COUCHDB_USER"], ctx.env["COUCHDB_PASSWORD"]
     poll(lambda: http("GET", base + "/")[0], bool, 90)
     _login_checks(ctx, base + "/_all_dbs", (200,), user, password)
+    body = poll(lambda: http("GET", base + "/_all_dbs", headers=basic(user, password))[1], lambda b: "_users" in b and "_replicator" in b, 40)
+    ctx.expect("system databases were created", "_users" in body and "_replicator" in body, body[:160])
     _says(ctx, "creates a database", "PUT", base + "/check", "ok", headers=basic(user, password))
     _says(ctx, "saves a document", "PUT", base + "/check/a", "ok", {"text": "hello"}, headers=basic(user, password))
     _says(ctx, "returns the document", "GET", base + "/check/a", "hello", headers=basic(user, password))
