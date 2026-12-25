@@ -255,6 +255,16 @@ def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
     return new_obj
 
 
+def _keep_damaged(path: Path, why: object) -> None:
+    """Put a file that cannot be read aside: the next save would overwrite what may still be rescued from it."""
+    kept = path.with_name(f"{path.name}.damaged")
+    try:
+        os.replace(path, kept)
+        print(f"WARN: {path.name} is damaged ({why}); kept as {kept.name}, starting without it", flush=True)
+    except OSError as exc:
+        print(f"WARN: {path.name} is damaged ({why}) and could not be kept: {exc}", flush=True)
+
+
 def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -264,6 +274,8 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -512,8 +524,8 @@ class PrintFarmFleetAI:
                 raw = json.loads(p_file.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     self.printers = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _keep_damaged(p_file, exc)
         s_file = self.data_dir / "fleet_state.json"
         if s_file.is_file():
             try:
@@ -531,8 +543,8 @@ class PrintFarmFleetAI:
                         for m in _CANONICAL_MATERIALS:
                             if m in rb and not isinstance(rb[m], bool):
                                 self._restock_buckets[m] = max(0, int(rb[m]))
-            except (OSError, ValueError, TypeError):
-                pass
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                _keep_damaged(s_file, exc)
 
     def _save_state_locked(self) -> None:
         if self.data_dir is None:

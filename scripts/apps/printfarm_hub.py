@@ -504,6 +504,16 @@ def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
     return new_obj
 
 
+def _keep_damaged(path: Path, why: object) -> None:
+    """Put a file that cannot be read aside: the next save would overwrite what may still be rescued from it."""
+    kept = path.with_name(f"{path.name}.damaged")
+    try:
+        os.replace(path, kept)
+        print(f"WARN: {path.name} is damaged ({why}); kept as {kept.name}, starting without it", flush=True)
+    except OSError as exc:
+        print(f"WARN: {path.name} is damaged ({why}) and could not be kept: {exc}", flush=True)
+
+
 def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -513,6 +523,8 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -531,6 +543,8 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o640) -> None:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -4038,24 +4052,24 @@ class PrintFarmHub:
                 raw = json.loads(p_file.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     self.printers = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _keep_damaged(p_file, exc)
         q_file = self.data_dir / "queue.json"
         if q_file.is_file():
             try:
                 raw_q = json.loads(q_file.read_text(encoding="utf-8"))
                 if isinstance(raw_q, list):
                     self.queue = [x for x in raw_q if isinstance(x, dict)][:MAX_QUEUE_ITEMS]
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _keep_damaged(q_file, exc)
         w_file = self.data_dir / "ai_workers.json"
         if w_file.is_file():
             try:
                 raw_w = json.loads(w_file.read_text(encoding="utf-8"))
                 if isinstance(raw_w, dict):
                     self.ai_workers = {str(k): v for k, v in raw_w.items() if isinstance(v, dict)}
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _keep_damaged(w_file, exc)
         s_file = self.data_dir / "hub_state.json"
         if s_file.is_file():
             try:
@@ -4067,8 +4081,8 @@ class PrintFarmHub:
                             fv = float(v)
                             if math.isfinite(fv) and fv >= 0.0:
                                 self.material_grams[m] = fv
-            except (OSError, ValueError, TypeError):
-                pass
+            except (OSError, ValueError, TypeError) as exc:
+                _keep_damaged(s_file, exc)
 
     def _save_printers_locked(self) -> None:
         if self.data_dir is None:

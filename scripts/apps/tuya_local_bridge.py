@@ -154,6 +154,16 @@ def _redact_device(dev: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _keep_damaged(path: Path, why: object) -> None:
+    """Put a file that cannot be read aside: the next save would overwrite what may still be rescued from it."""
+    kept = path.with_name(f"{path.name}.damaged")
+    try:
+        os.replace(path, kept)
+        print(f"WARN: {path.name} is damaged ({why}); kept as {kept.name}, starting without it", flush=True)
+    except OSError as exc:
+        print(f"WARN: {path.name} is damaged ({why}) and could not be kept: {exc}", flush=True)
+
+
 def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -163,6 +173,8 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -271,8 +283,8 @@ class TuyaLocalBridge:
                             "version": ver,
                             "category": _clean_text(v.get("category"), "generic", 32),
                         }
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            _keep_damaged(self.devices_path, exc)
 
     def _save_devices_locked(self) -> None:
         _atomic_write_json(self.devices_path, self.devices, mode=0o600)

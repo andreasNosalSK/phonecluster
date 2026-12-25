@@ -420,6 +420,16 @@ def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
     return new_obj
 
 
+def _keep_damaged(path: Path, why: object) -> None:
+    """Put a file that cannot be read aside: the next save would overwrite what may still be rescued from it."""
+    kept = path.with_name(f"{path.name}.damaged")
+    try:
+        os.replace(path, kept)
+        print(f"WARN: {path.name} is damaged ({why}); kept as {kept.name}, starting without it", flush=True)
+    except OSError as exc:
+        print(f"WARN: {path.name} is damaged ({why}) and could not be kept: {exc}", flush=True)
+
+
 def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -429,6 +439,8 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -837,6 +849,26 @@ class AirQualityHub:
     # ------------------------------------------------------------------
 
     def _init_db(self) -> None:
+        """Open the history. A damaged or unreachable file loses history, not the control of fans and sanitizers."""
+        for last_try in (False, True):
+            try:
+                self._open_db()
+                return
+            except sqlite3.Error as exc:
+                with self._lock:
+                    if self._conn is not None:
+                        self._conn.close()
+                        self._conn = None
+                if last_try or isinstance(exc, sqlite3.OperationalError):  # full or read-only disk: nothing is damaged
+                    print(f"WARN: the history {self.db_path.name} cannot be used ({exc}); readings are only in memory", flush=True)
+                    return
+                try:
+                    Path(f"{self.db_path}-journal").unlink()  # belongs to the damaged file, not to the next one
+                except OSError:
+                    pass
+                _keep_damaged(self.db_path, exc)
+
+    def _open_db(self) -> None:
         with self._lock:
             if self._conn is not None:
                 self._flush_readings_locked()
@@ -925,8 +957,8 @@ class AirQualityHub:
                                 self.thresholds[k] = fv
                 if "logging_enabled" in raw and isinstance(raw["logging_enabled"], bool):
                     self.logging_enabled = raw["logging_enabled"]
-        except (OSError, ValueError, TypeError):
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _keep_damaged(self.config_path, exc)
 
     def _save_config(self) -> None:
         _atomic_write_json(
@@ -944,8 +976,8 @@ class AirQualityHub:
                 for dev_id, cfg in raw.items():
                     if isinstance(cfg, dict) and _DEVICE_ID_RE.fullmatch(str(dev_id)):
                         self.devices[str(dev_id)] = cfg
-        except (OSError, ValueError, TypeError):
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _keep_damaged(self.devices_path, exc)
 
     def _save_devices(self) -> None:
         _atomic_write_json(self.devices_path, self.devices, mode=0o600)
