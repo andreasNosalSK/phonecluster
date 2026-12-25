@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import array
 import errno
+import fcntl
 import hashlib
 import os
 import select
@@ -10,6 +12,7 @@ import socket
 import ssl
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -883,22 +886,29 @@ class TestTlsHalfClose(unittest.TestCase):
             waits_at_end.append(len(waits))
             conn.sendall(b"done")
 
-        sent = threading.Event()
+        accepted: list[ssl.SSLSocket] = []
+        ctx = mock.Mock()
+        ctx.wrap_socket = lambda *a, **kw: accepted.append(self.srv_ctx.wrap_socket(*a, **kw)) or accepted[-1]
 
         def target() -> tuple[str, int]:
-            sent.wait(5.0)  # the relay starts when the whole upload has arrived
+            # The relay starts when the whole upload has arrived. A finished sendall() does not promise that:
+            # on a busy computer the last record can still be on its way.
+            size = array.array("i", [0])
+            deadline = time.monotonic() + 5.0
+            while size[0] < len(data) + 3 * 22 and time.monotonic() < deadline:  # TLS 1.3 adds 22 bytes per record
+                time.sleep(0.002)
+                fcntl.ioctl(accepted[0], termios.FIONREAD, size)
             return "127.0.0.1", srv.port
 
         srv = _TcpTestServer(collect)
         self.addCleanup(srv.close)
-        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port, tls=True), target, ssl_context=self.srv_ctx)
+        proxy = TcpIngressProxy(_make_route(_free_port(), srv.port, tls=True), target, ssl_context=ctx)
         with mock.patch.object(ingress_mod, "RelaySelector", Spy):
             proxy.start()
             self.addCleanup(proxy.stop)
             with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=5.0) as raw:
                 with self.cli_ctx.wrap_socket(raw, server_hostname="localhost") as c:
                     c.sendall(data)
-                    sent.set()
                     self.assertEqual(c.recv(64), b"done")
         self.assertEqual(bytes(got), data)
         self.assertLessEqual(waits_at_end[0], 2)  # one that found the data, and the one after it
