@@ -43,7 +43,7 @@
       "install_script": "scripts/apps/install_forgejo_runner.sh",
       "install_cmd": "sh /srv/phonecluster/forgejo-runner/install_forgejo_runner.sh",
       "workdir": "/srv/phonecluster/forgejo-runner",
-      "start_cmd": "mkdir -p /srv/phonecluster/forgejo-runner/data && cd /srv/phonecluster/forgejo-runner/data && if [ ! -f .runner ] && [ -n \"${FORGEJO_RUNNER_TOKEN:-}\" ]; then /srv/phonecluster/forgejo-runner/forgejo-runner register --no-interactive --instance \"${FORGEJO_INSTANCE_URL}\" --token \"${FORGEJO_RUNNER_TOKEN}\" --name \"${FORGEJO_RUNNER_NAME:-phonecluster-arm64}\" --labels \"${FORGEJO_RUNNER_LABELS:-arm64-host:host}\"; fi && exec /srv/phonecluster/forgejo-runner/forgejo-runner daemon"
+      "start_cmd": "mkdir -p /srv/phonecluster/forgejo-runner/data && cd /srv/phonecluster/forgejo-runner/data && if [ ! -s .runner ] && [ -n \"${FORGEJO_RUNNER_TOKEN:-}\" ]; then /srv/phonecluster/forgejo-runner/forgejo-runner register --no-interactive --instance \"${FORGEJO_INSTANCE_URL}\" --token \"${FORGEJO_RUNNER_TOKEN}\" --name \"${FORGEJO_RUNNER_NAME:-phonecluster-arm64}\" --labels \"${FORGEJO_RUNNER_LABELS:-arm64-host:host}\"; fi && exec /srv/phonecluster/forgejo-runner/forgejo-runner daemon"
     }
   }
 }

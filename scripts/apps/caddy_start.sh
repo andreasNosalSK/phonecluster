@@ -17,7 +17,7 @@ fi
 CADDYFILE="$1"
 shift
 
-if [ ! -f "${CADDYFILE}" ]; then
+if [ ! -s "${CADDYFILE}" ]; then
   mkdir -p "$(dirname "${CADDYFILE}")"
   cat > "${CADDYFILE}.tmp" <<'EOF'
 # phonecluster starter Caddyfile: replace it with your routes (`pc ingress export-caddy`).

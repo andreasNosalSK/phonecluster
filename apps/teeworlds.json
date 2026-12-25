@@ -62,7 +62,7 @@
       "entrypoint": "/bin/sh",
       "command": [
         "-c",
-        "case \"$TW_RCON_PASSWORD\" in ''|'{{'*) echo 'TW_RCON_PASSWORD missing' >&2; exit 1;; esac; umask 077; [ -f /data/autoexec.cfg ] || printf 'sv_name PhoneCluster\\nsv_register 0\\nsv_rcon_password %s\\n' \"$TW_RCON_PASSWORD\" > /data/autoexec.cfg; exec /teeworlds/teeworlds_srv -f /data/autoexec.cfg"
+        "case \"$TW_RCON_PASSWORD\" in ''|'{{'*) echo 'TW_RCON_PASSWORD missing' >&2; exit 1;; esac; umask 077; [ -s /data/autoexec.cfg ] || printf 'sv_name PhoneCluster\\nsv_register 0\\nsv_rcon_password %s\\n' \"$TW_RCON_PASSWORD\" > /data/autoexec.cfg; exec /teeworlds/teeworlds_srv -f /data/autoexec.cfg"
       ],
       "tmpfs": [
         "/tmp"

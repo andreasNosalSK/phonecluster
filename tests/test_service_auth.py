@@ -8,6 +8,7 @@ launchers plus the hardened third-party profiles.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -784,7 +785,7 @@ class TestFileBrowserStart(_LauncherCase):
         self.fb = self.fake(
             "fb",
             f'echo "$*" >> "{self.log}"\n'
-            'if [ "$1 $2" = "config init" ]; then touch "$4"; exit 0; fi\n'
+            'if [ "$1 $2" = "config init" ]; then echo tables > "$4"; exit 0; fi\n'
             'if [ "$1 $2" = "users add" ]; then exit 0; fi\n'
             'echo "SERVE $*"\n',
         )
@@ -806,6 +807,14 @@ class TestFileBrowserStart(_LauncherCase):
         res = self._start()  # an existing database is left alone
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self.log.read_text(encoding="utf-8").splitlines(), [f"--database {self.db} --address 0.0.0.0"])
+
+    def test_an_empty_database_from_a_power_cut_does_not_bring_back_the_default_login(self) -> None:
+        self.db.parent.mkdir()
+        self.db.touch()  # File Browser itself would make admin/admin for it
+        res = self._start()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("users add phonecluster", self.log.read_text(encoding="utf-8"))
+        self.assertEqual(self.db.read_text(encoding="utf-8"), "tables\n")
 
     def test_refuses_to_start_without_a_generated_password(self) -> None:
         for pw in ("", "{{secret:filebrowser}}", "-x"):
@@ -866,6 +875,90 @@ class TestAdGuardStart(_LauncherCase):
         res = self._start(server)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(posted.exists())
+
+    def test_an_empty_config_from_a_power_cut_is_set_up_again(self) -> None:
+        posted, server = self._fakes()
+        config = self.tmp / "conf" / "AdGuardHome.yaml"
+        config.parent.mkdir()
+        config.touch()  # AdGuard would run with it, and ask nobody for a login
+        res = self._start(server)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(posted.exists())
+        self.assertFalse(config.exists())
+
+
+class TestInterruptedFirstStart(_LauncherCase):
+    """The power went away during the first start: the second one must not take what is left for finished."""
+
+    def _steam(self, script: str, exe: str, **env: str) -> subprocess.CompletedProcess:
+        packed = self.tmp / "steamcmd.tar.gz"
+        if not packed.exists():
+            tree = self.tmp / "tree" / "linux32"
+            tree.mkdir(parents=True)
+            (tree / "steamcmd").write_text("program", encoding="utf-8")
+            launcher = tree.parent / "steamcmd.sh"
+            launcher.write_text('#!/bin/sh\n[ -s "$(dirname "$0")/linux32/steamcmd" ]\n', encoding="utf-8")
+            launcher.chmod(0o755)
+            subprocess.run(["tar", "-czf", str(packed), "-C", str(tree.parent), "."], check=True)
+            self.fake("curl", f'while [ "$1" != "-o" ]; do shift; done\ncp "{packed}" "$2"\n')
+            for tool in ("wine", "xvfb-run", "sleep", "sync"):
+                self.fake(tool, "exit 0\n")
+            self.fake("uname", "echo x86_64\n")
+        data = self.tmp / "data"
+        (data / "server").mkdir(parents=True, exist_ok=True)
+        server = data / "server" / exe
+        server.write_text("#!/bin/sh\necho STARTED\n", encoding="utf-8")
+        server.chmod(0o755)
+        return self.run_launcher(script, [], {
+            "STEAM_APP_ID": "1", "STEAM_SERVER_BIN": exe, "STEAM_DATA": str(data),
+            "STEAMCMD_SHA256": hashlib.sha256(packed.read_bytes()).hexdigest(), **env,
+        })
+
+    def test_half_a_steamcmd_is_never_left_in_its_place(self) -> None:
+        for script, exe in (("steamcmd_server.sh", "srv"), ("steamcmd_wine_server.sh", "srv.exe")):
+            with self.subTest(script=script):
+                real_tar = shutil.which("tar")
+                self.fake("tar", f'"{real_tar}" "$@"; while [ "$1" != "-C" ]; do shift; done; rm "$2/linux32/steamcmd"; exit 1\n')
+                self.assertNotEqual(self._steam(script, exe).returncode, 0)  # stopped while it unpacked
+                (self.tmp / "bin" / "tar").unlink()
+                res = self._steam(script, exe)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                shutil.rmtree(self.tmp / "data")
+
+    def test_an_empty_game_config_does_not_open_the_server_to_everyone(self) -> None:
+        for game, file, name in (
+            ("the-forest", "config/config.cfg", "FOREST_SERVER_PASSWORD"),
+            ("sons-of-the-forest", "userdata/dedicatedserver.cfg", "SOTF_SERVER_PASSWORD"),
+        ):
+            with self.subTest(game=game):
+                config = self.tmp / "data" / file
+                config.parent.mkdir(parents=True)
+                config.touch()
+                res = self._steam("steamcmd_wine_server.sh", "srv.exe", STEAM_WINE_BOOTSTRAP=game, **{name: "f00d" * 8})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("f00d" * 8, config.read_text(encoding="utf-8"))
+                self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+                self.assertEqual([p.name for p in config.parent.iterdir()], [config.name])
+
+    def test_zigbee2mqtt_with_half_its_modules_is_installed_again(self) -> None:
+        tree = self.tmp / "src" / "zigbee2mqtt-2.0.0"
+        tree.mkdir(parents=True)
+        (tree / "index.js").write_text("", encoding="utf-8")
+        packed = self.tmp / "z2m.tar.gz"
+        subprocess.run(["tar", "-czf", str(packed), "-C", str(tree.parent), tree.name], check=True)
+        self.fake("curl", f'while [ "$1" != "-o" ]; do shift; done\ncp "{packed}" "$2"\n')
+        env = {
+            "APP_DIR": str(self.tmp / "app"), "ZIGBEE2MQTT_VERSION": "2.0.0",
+            "ZIGBEE2MQTT_SHA256": hashlib.sha256(packed.read_bytes()).hexdigest(),
+        }
+        for tool in ("npm", "pnpm"):
+            self.fake(tool, "mkdir -p node_modules/half\nexit 1\n")
+        self.assertNotEqual(self.run_launcher("install_zigbee2mqtt.sh", [], env).returncode, 0)
+        for tool in ("npm", "pnpm"):
+            self.fake(tool, "mkdir -p node_modules/all\n")
+        res = self.run_launcher("install_zigbee2mqtt.sh", [], env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.tmp / "app" / "app" / "node_modules" / "all").is_dir())
 
 
 class TestCaddyStart(_LauncherCase):

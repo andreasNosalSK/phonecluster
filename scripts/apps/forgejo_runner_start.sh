@@ -16,7 +16,7 @@ set -eu
 DATA_DIR="${1:-/data}"
 cd "${DATA_DIR}"
 
-if [ ! -f .runner ]; then
+if [ ! -s .runner ]; then
   URL="${FORGEJO_INSTANCE_URL:-}"
   TOKEN="${FORGEJO_RUNNER_TOKEN:-}"
   NAME="${FORGEJO_RUNNER_NAME:-phonecluster}"

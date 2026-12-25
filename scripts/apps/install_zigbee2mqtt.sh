@@ -50,13 +50,17 @@ if [ ! -d "${SRC_DIR}" ]; then
   exit 1
 fi
 
-rm -rf -- "${APP_DIR}/app"
-mv -f -- "${SRC_DIR}" "${APP_DIR}/app"
-cd "${APP_DIR}/app"
+# Only a finished install becomes "app": one that was interrupted would be taken for complete next time.
+rm -rf -- "${APP_DIR}/app.new"
+mv -f -- "${SRC_DIR}" "${APP_DIR}/app.new"
+cd "${APP_DIR}/app.new"
 if command -v pnpm >/dev/null 2>&1; then
   pnpm install --frozen-lockfile --prod
 else
   npm ci --omit=dev
 fi
+cd "${APP_DIR}"
+rm -rf -- "${APP_DIR}/app"
+mv -f -- "${APP_DIR}/app.new" "${APP_DIR}/app"
 
 echo "Zigbee2MQTT ${ZIGBEE2MQTT_VERSION} verified and installed to ${APP_DIR}/app."

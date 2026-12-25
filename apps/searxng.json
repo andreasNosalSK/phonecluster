@@ -45,7 +45,7 @@
       "entrypoint": "/bin/sh",
       "command": [
         "-c",
-        "[ -f /etc/searxng/settings.yml ] || printf 'use_default_settings: true\\nsearch:\\n  formats:\\n    - html\\n    - json\\n' > /etc/searxng/settings.yml; exec /usr/local/searxng/entrypoint.sh"
+        "[ -s /etc/searxng/settings.yml ] || printf 'use_default_settings: true\\nsearch:\\n  formats:\\n    - html\\n    - json\\n' > /etc/searxng/settings.yml; exec /usr/local/searxng/entrypoint.sh"
       ]
     }
   }
