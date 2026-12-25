@@ -4005,6 +4005,7 @@ class PrintFarmHub:
         self._poll_slots = threading.BoundedSemaphore(PARALLEL_POLLS)
         self._ai_slots = threading.BoundedSemaphore(PARALLEL_AI_CHECKS)
         self._ai_turn = threading.Lock()
+        self._starting_jobs: set[str] = set()
         self._poll_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
 
@@ -4911,6 +4912,17 @@ class PrintFarmHub:
 
     def start_queued_job(self, job_id: str) -> dict[str, Any]:
         jid = str(job_id or "").strip()
+        with self._lock:
+            if jid in self._starting_jobs:  # a double click, or two open pages
+                raise ValueError(f"Queue job '{jid}' is already being started")
+            self._starting_jobs.add(jid)
+        try:
+            return self._start_queued_job(jid)
+        finally:
+            with self._lock:
+                self._starting_jobs.discard(jid)
+
+    def _start_queued_job(self, jid: str) -> dict[str, Any]:
         with self._lock:
             target = next((item for item in self.queue if item.get("id") == jid), None)
             if target is None:

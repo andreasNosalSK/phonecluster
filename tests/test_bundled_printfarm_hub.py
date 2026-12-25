@@ -389,6 +389,22 @@ class TestUploads(unittest.TestCase):
                 self.assertIn(b"400", status)
         self.assertEqual(self.driver.prints, [b"G28\nG1 X10\nG1 X20\n"])
 
+    def test_a_job_started_twice_at_once_is_printed_once(self) -> None:
+        job = self.hub.handle_upload("a", "cube.gcode", b"G28\n", enqueue=True)["job"]["id"]
+        self.driver.may_go_on.clear()
+        first = threading.Thread(target=self.hub.start_queued_job, args=(job,))
+        first.start()
+        try:
+            self.assertTrue(self.driver.entered.wait(10))
+            with self.assertRaisesRegex(ValueError, "already being started"):
+                self.hub.start_queued_job(job)
+        finally:
+            self.driver.may_go_on.set()
+            first.join(10)
+        self.assertEqual(len(self.driver.prints), 1)
+        self.hub.start_queued_job(job)  # printing it again afterwards is fine
+        self.assertEqual(len(self.driver.prints), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
