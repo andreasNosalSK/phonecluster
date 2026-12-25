@@ -950,7 +950,8 @@ class OffsiteManager:
     def tick(self) -> bool:
         """Called after each health poll of the running Master. Starts a copy run in the background if one is due."""
         now = float(self._now())
-        if now < self._next_eval or not self._raw():
+        # A longer wait than any set here means that the clock was set back.
+        if 0 < self._next_eval - now <= _EVAL_SEC or not self._raw():
             return False
         self._next_eval = now + _EVAL_SEC
         try:
@@ -961,7 +962,7 @@ class OffsiteManager:
                 LOG.warning("Offsite copies are paused: %s", exc)
             return False
         self._logged_error = ""
-        if not pol.enabled or now < self._next_try or self._hold():
+        if not pol.enabled or 0 < self._next_try - now <= _RETRY_MAX_SEC or self._hold():
             return False
         busy = getattr(self.backups, "_thread", None)
         if busy is not None and busy.is_alive():
@@ -996,7 +997,7 @@ class OffsiteManager:
         if not due and pol.include_settings and self._settings_missing(pol, kid, state):
             last = max((int(c.get("synced_at") or 0) for c in state.get("settings_copies") or []
                         if c.get("target") == pol.target_id), default=0)
-            due = float(self._now()) - last >= 86400  # changed settings alone are worth one copy a day
+            due = not 0 <= float(self._now()) - last < 86400  # changed settings alone are worth one copy a day
             if not due:
                 return
         if due:

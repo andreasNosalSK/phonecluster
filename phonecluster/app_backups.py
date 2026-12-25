@@ -262,6 +262,12 @@ def last_slot(now: float, pol: AppBackupPolicy, tz: tzinfo | None = None) -> flo
     return slot.timestamp()
 
 
+def _known_time(ts: Any, now: float) -> float:
+    """A recorded time, or 0 if it lies ahead: the clock was wrong then, so nobody knows when it was."""
+    val = float(ts or 0)
+    return val if val <= now + 86400 else 0.0
+
+
 def backup_due(entry: dict[str, Any], pol: AppBackupPolicy, now: float, *,
                retry_after_sec: int, tz: tzinfo | None = None) -> bool:
     """True when the app's newest scheduled slot has no successful backup yet (with retry back-off)."""
@@ -270,12 +276,12 @@ def backup_due(entry: dict[str, Any], pol: AppBackupPolicy, now: float, *,
     slot = last_slot(now, pol, tz)
     if slot <= 0:
         return False
-    last_ok = float(entry.get("last_success_at") or 0)
+    last_ok = _known_time(entry.get("last_success_at"), now)
     last_try = float(entry.get("last_attempt_at") or 0)
     if last_ok >= slot:
         return False
     if last_try >= slot:
-        return (now - last_try) >= retry_after_sec
+        return not 0 <= now - last_try < retry_after_sec
     return True
 
 
@@ -289,7 +295,7 @@ def verify_due(entry: dict[str, Any], pol: AppBackupPolicy, now: float) -> bool:
         return True
     if pol.verify_interval_sec <= 0:
         return False
-    return (now - float(entry.get("last_verify_at") or 0)) >= pol.verify_interval_sec
+    return not 0 <= now - float(entry.get("last_verify_at") or 0) < pol.verify_interval_sec
 
 
 def _require_complete(manifest: dict[str, Any], app: str, warnings: Any = None) -> None:
@@ -911,11 +917,11 @@ class AppBackupManager:
             except ValueError as exc:
                 pol_err = pol_err or str(exc)
                 continue
-            last_ok = int(entry.get("last_success_at") or 0)
+            last_ok = int(_known_time(entry.get("last_success_at"), now))
             usable = usable_verified_archive(entry, deployed.get(app) or {})
             verified_id = usable.get("snapshot_id") if usable else None
             stale = bool(apol.enabled and apol.stale_after_sec and app in deployed
-                         and (now - (last_ok or int(entry.get("first_seen_at") or now))) > apol.stale_after_sec)
+                         and (now - (last_ok or _known_time(entry.get("first_seen_at"), now) or now)) > apol.stale_after_sec)
             if not apol.enabled:
                 health = "off"
             elif entry.get("last_verify_ok") is False or (entry.get("last_error") and not last_ok):
@@ -1024,7 +1030,7 @@ class AppBackupManager:
         if self._thread is not None and self._thread.is_alive():
             return []
         now = float(self._now())
-        if now < self._next_eval:
+        if 0 < self._next_eval - now <= self.eval_interval_sec:  # further ahead: the clock was set back
             return []
         self._next_eval = now + self.eval_interval_sec
         guard = getattr(self.controller, "ups_guard", None)
@@ -1079,15 +1085,15 @@ class AppBackupManager:
     def _check_stale(self, app: str, entry: dict[str, Any], apol: AppBackupPolicy, now: float) -> None:
         if not apol.stale_after_sec:
             return
-        since = float(entry.get("last_success_at") or entry.get("first_seen_at") or now)
+        last = _known_time(entry.get("last_success_at"), now)
+        since = last or _known_time(entry.get("first_seen_at"), now) or now
         if now - since <= apol.stale_after_sec:
             self._stale_alerted.discard(app)
             return
         if app in self._stale_alerted:
             return
         self._stale_alerted.add(app)
-        last = entry.get("last_success_at")
-        when = f"{_fmt_age(now - float(last))} ago" if last else "never"
+        when = f"{_fmt_age(now - last)} ago" if last else "at an unknown time" if entry.get("last_success_at") else "never"
         self._alert(f"backup:{app}:stale", f"Backup of '{app}' is out of date",
                     f"The last good backup of '{app}' was {when} (schedule: {apol.schedule}). "
                     f"Last error: {entry.get('last_error') or 'none recorded'}. Check with `pc backup status`.",

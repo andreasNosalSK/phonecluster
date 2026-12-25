@@ -12,6 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from test_failover_backups import ClusterFixture  # noqa: E402
+
 from phonecluster.backup_verify import verify_backup_archive  # noqa: E402
 from phonecluster.config import NodeConfig  # noqa: E402
 from phonecluster.master import NodeSnapshot  # noqa: E402
@@ -121,6 +123,47 @@ class SecretsTests(unittest.TestCase):
         self.assertEqual(res["recreated_apps"], ["b"])
         self.assertFalse(res["ok"])
         self.assertIn("gone", res["results"][0]["detail"])
+
+
+DAY = 86400
+
+
+class WrongClockTests(ClusterFixture):
+    """A Raspberry Pi has no clock battery: its time can be years off until the network corrects it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.place("db", "w1", {"docker-data/f": b"1"})
+
+    def test_a_backup_from_the_future_does_not_stop_the_schedule(self):
+        self.clock.advance(4000 * DAY)
+        self.assertTrue(self.backups.run_backup("db")["ok"])
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        self.clock.advance(-3999 * DAY)
+        self.assertNotEqual(self.backups.status()["apps"][0]["health"], "ok")
+        self.assertEqual(self.backups.tick(), [("backup", "db")])
+        self.assertEqual(self.backups.status()["apps"][0]["health"], "ok")
+        self.assertEqual(self.backups.tick(), [])
+
+    def test_checks_and_retries_go_on_after_the_clock_was_set_back(self):
+        self.backups.run_backup("db")
+        self.clock.advance(4000 * DAY)
+        self.backups.run_verify("db")
+        self.cluster.online["w1"] = False
+        self.assertFalse(self.backups.run_backup("db")["ok"])
+        self.clock.advance(-4000 * DAY)
+        self.assertEqual(self.backups.tick(), [("verify", "db")])
+        self.cluster.online["w1"] = True
+        self.clock.advance(DAY)
+        self.assertEqual(self.backups.tick(), [("backup", "db")])
+
+    def test_the_scheduler_does_not_wait_for_a_time_that_was_wrong(self):
+        self.backups.eval_interval_sec = 60
+        self.clock.advance(4000 * DAY)
+        self.backups.tick()
+        self.clock.advance(-3998 * DAY)
+        self.cluster.data["w1"]["db"] = {"docker-data/f": b"2"}
+        self.assertEqual(self.backups.tick(), [("backup", "db")])
 
 
 if __name__ == "__main__":
