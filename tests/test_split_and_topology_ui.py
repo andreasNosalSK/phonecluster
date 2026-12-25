@@ -577,6 +577,17 @@ class SourceTests(unittest.TestCase):
         for name in ("split_plans", "topology", "app_split", "model_split", "auth", "dashboard", "apps", "cli"):
             ast.parse((ROOT / f"phonecluster/{name}.py").read_text(encoding="utf-8"), feature_version=(3, 9))
 
+    def test_the_page_builds_the_new_screens_without_html_strings_and_clears_them(self) -> None:
+        page = dashboard.DASHBOARD_HTML
+        new = page[page.index("// ---- Split a big app or an AI model over several phones ----"):page.index("// ---- Search (Ctrl+K) ----")]
+        self.assertIn("function renderTopology()", new)
+        for word in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "setInterval", "localStorage", "sessionStorage", "console."):
+            self.assertNotIn(word, new)
+        scrub = page[page.index("function scrubSensitiveDom"):]
+        scrub = scrub[:scrub.index("\n}\n")]
+        self.assertIn("closeSplitDialog();", scrub)
+        self.assertIn("clearTopology();", scrub)
+
 
 if __name__ == "__main__":
     unittest.main()

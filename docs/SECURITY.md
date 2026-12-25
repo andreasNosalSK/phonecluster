@@ -271,6 +271,12 @@ blocked; add back only what the container check shows the app needs. Values of p
 variables are replaced with generated `{{secret:...}}` values, and an unpinned (`:latest` or untagged) image is not
 saved without `--allow-latest`. See [MAKE_ANY_APP_CLUSTER_READY.md](MAKE_ANY_APP_CLUSTER_READY.md).
 
+**Splitting from the dashboard.** The Master opens none of the files a pasted compose text names. The text of a `.env` file
+is not logged, stored or sent back; settings from it that the app uses become part of the saved profiles, with
+passwords replaced by generated ones. For an AI model the Master reads the head
+of the file itself: only over HTTPS, only from public addresses (looked up once, so a second DNS answer cannot lead it
+into your network), with every redirect checked again and a limit of 60 seconds.
+
 ### Upgrading an existing cluster
 - Redeploy apps from the updated Master to apply the new defaults. Mosquitto configs written by earlier versions are upgraded automatically on start; a hand-edited `mosquitto.conf` (one without the `# phonecluster-managed` first line) is kept, with a warning if it still allows anonymous clients.
 - Redeploy the broker and its MQTT clients together (the `homestack`, `printfarm-ai-stack`, and `printlab-smart-home-stack` stacks do this).

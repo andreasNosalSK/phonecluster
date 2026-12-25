@@ -1467,6 +1467,218 @@ class DashboardControls(unittest.TestCase):
         self.assertLessEqual(box["x"] + box["width"], 360)
         expect(cancel).to_be_in_viewport(ratio=1)
 
+    SPLIT_PLAN = {
+        "ok": True, "kind": "compose", "plan_id": "plan-1", "name": "shop", "deploy": "shop-stack", "services": ["web", "db", "cache"],
+        "skipped": [], "warnings": ["db: db.env was not read"], "notes": [], "unpinned": [], "total_mb": 768, "exists": [], "builtin": [], "fits": True,
+        "parts": [
+            {"app": "shop-db", "service": "db", "image": "postgres:16", "need_mb": 512, "limit_mb": 512, "node_id": "phone-a", "free_mb": 2000,
+             "fits": True, "shared": False, "problem": "", "ports": [{"port": 5432, "inside_only": True}], "connects_to": [], "logins": ["POSTGRES_PASSWORD"]},
+            {"app": "shop-web", "service": "web", "image": "example/shop:1.0", "need_mb": 256, "limit_mb": 256, "node_id": "phone-b", "free_mb": 900,
+             "fits": True, "shared": False, "problem": "", "ports": [{"port": 8000, "inside_only": False}], "connects_to": ["shop-db"], "logins": []}]}
+
+    def split_calls(self, kind="compose"):
+        return [body for path, body in self.calls if path == "/api/apps/split-" + kind]
+
+    def test_splitting_an_app_shows_the_plan_and_starts_that_plan_once(self):
+        path = "/api/apps/split-compose"
+        page = self.page
+        page.set_viewport_size({"width": 320, "height": 640})
+        self.responses[path] = {"ok": False, "error": "not split:\n- one common folder", "services": ["web", "db", "cache"], "fixes": ["own_folders"]}
+        page.locator("#tab-deploy").click()
+        page.locator("#btn-split-app").click()
+        dialog = page.get_by_role("dialog", name="Split a big app")
+        expect(page.locator("#split-yaml")).to_be_focused()
+        page.locator("#split-yaml").fill("services: <img src=x onerror=alert(1)>")
+        page.get_by_text("The app has a .env file").click()
+        page.locator("#split-env").fill("DB_PASSWORD=s3cret")
+        page.locator("#btn-split-preview").click()
+        expect(page.locator("#split-error")).to_contain_text("Give the app a name")
+        self.assertEqual(self.calls, [])
+        page.locator("#split-name").fill("shop")
+        page.locator("#btn-split-preview").click()
+        expect(page.locator("#split-error")).to_contain_text("one common folder")
+        dialog.get_by_label("Give each part its own folder").check()
+        dialog.get_by_label("cache").check()
+        self.responses[path] = self.SPLIT_PLAN
+        page.locator("#btn-split-preview").click()
+        expect(page.locator("#split-plan h3")).to_be_focused()
+        self.assertEqual(self.split_calls()[-1], {
+            "mode": "preview", "compose": "services: <img src=x onerror=alert(1)>", "env": "DB_PASSWORD=s3cret", "name": "shop",
+            "memory": {}, "skip": ["cache"], "own_folders": True, "skip_files": False})
+        plan = page.locator("#split-plan")
+        for text in ("phone-b", "Connects to db", "Opens on port 8000", "New password for POSTGRES_PASSWORD", "db.env was not read"):
+            expect(plan).to_contain_text(text)
+        self.assertFalse(page.evaluate("document.querySelector('.split-card').scrollWidth > document.querySelector('.split-card').clientWidth"))
+
+        # A changed number needs a new plan before anything can start.
+        page.get_by_label("Change web").click()
+        page.locator("#split-mem-shop-web").fill("300")
+        expect(page.locator("#btn-split-start")).to_be_hidden()
+        page.locator("#btn-split-update").click()
+        expect(page.locator("#btn-split-start")).to_be_visible()
+        self.assertEqual(self.split_calls()[-1]["memory"], {"web": 300})
+
+        # The phones changed: the new plan is shown and nothing starts by itself.
+        moved = {**self.SPLIT_PLAN, "plan_id": "plan-2", "parts": [{**p, "node_id": "phone-c"} for p in self.SPLIT_PLAN["parts"]]}
+        self.responses[path] = {"ok": False, "code": "plan_changed", "error": "The phones changed. This is the new plan.", "plan": moved}
+        page.locator("#btn-split-start").click()
+        expect(plan.get_by_role("alert")).to_contain_text("This is the new plan")
+        expect(plan).to_contain_text("phone-c")
+
+        self.hold_paths.add(path)
+        before = len(self.calls)
+        page.evaluate("() => { const b = document.getElementById('btn-split-start'); b.click(); b.click(); confirmSplit('deploy'); }")
+        expect(page.locator("#btn-split-start")).to_be_disabled()
+        self.assertEqual([c[1] for c in self.calls[before:] if c[0] == path],
+                         [{"mode": "deploy", "plan_id": "plan-2", "overwrite": False, "allow_latest": False}])
+        self.held.pop().fulfill(json={"ok": True, "name": "shop", "deploy": "shop-stack", "saved": 3, "started": True,
+                                      "services": [{"ok": True, "name": "shop-db", "node_id": "phone-c", "error": "", "shared": False}]})
+        expect(page.locator("#split-plan h3")).to_have_text("shop is running")
+        page.locator("#btn-split-close").click()
+        expect(dialog).to_be_hidden()
+        expect(page.locator("#btn-split-app")).to_be_focused()
+
+    def test_closing_or_locking_clears_what_was_typed_for_a_split(self):
+        page = self.page
+        for close in ("closeSplitDialog()", "clearToken(true)"):
+            page.evaluate("selectTab('deploy'); openSplitDialog('compose')")
+            page.locator("#split-yaml").fill("services: {}")
+            page.evaluate("document.getElementById('split-env').value = 'DB_PASSWORD=s3cret'; window._oldEnv = document.getElementById('split-env')")
+            page.evaluate(close)
+            expect(page.locator("#split-modal")).to_be_hidden()
+            self.assertEqual(page.evaluate("[window._oldEnv.value, document.getElementById('split-form').childNodes.length, _split]"), ["", 0, None])
+        page.evaluate("openSplitDialog('compose')")
+        expect(page.locator("#split-modal")).to_be_hidden()
+
+    def test_an_answer_that_comes_after_locking_is_not_shown(self):
+        path = "/api/apps/split-compose"
+        self.hold_paths.add(path)
+        self.page.evaluate("selectTab('deploy'); openSplitDialog('compose')")
+        self.page.locator("#split-yaml").fill("services: {}")
+        self.page.locator("#split-name").fill("shop")
+        self.page.locator("#btn-split-preview").click()
+        expect(self.page.locator("#btn-split-preview")).to_be_disabled()
+        self.page.evaluate("clearToken(true)")
+        self.held.pop().fulfill(json=self.SPLIT_PLAN)
+        self.page.wait_for_timeout(150)
+        expect(self.page.locator("#split-modal")).to_be_hidden()
+        self.assertEqual(self.page.locator("#split-plan").inner_html(), "")
+
+    def test_splitting_a_model_asks_for_a_missing_checksum_and_shows_layers(self):
+        path = "/api/apps/split-model"
+        page = self.page
+        page.set_viewport_size({"width": 320, "height": 640})
+        plan = {"ok": True, "kind": "model", "plan_id": "m-1", "name": "tiny-chat", "deploy": "tiny-chat-stack", "mode": "split",
+                "model": {"name": "Tiny Chat", "size_mb": 4800, "layers": 32}, "ctx": 4096, "needed_mb": 5000, "missing_mb": 0, "fits": True,
+                "summary": "Tiny Chat is split over 2 phones.", "explanation": ["phone-a is the head", "It does not make it faster."],
+                "needs_sha256": False, "exists": [], "builtin": [], "parts": [
+                    {"app": "tiny-chat", "node_id": "phone-a", "head": True, "first_layer": 1, "layers": 20, "need_mb": 2900, "free_mb": 3400},
+                    {"app": "tiny-chat-part-1", "node_id": "phone-b", "head": False, "first_layer": 21, "layers": 12, "need_mb": 1700, "free_mb": 2000}]}
+        self.responses[path] = {**plan, "plan_id": None, "needs_sha256": True}
+        page.evaluate("selectTab('deploy')")
+        page.locator("#btn-split-model").click()
+        page.locator("#split-url").fill("https://models.test/tiny.gguf")
+        page.locator("#split-ctx").select_option("4096")
+        page.locator("#split-url").press("Enter")
+        expect(page.locator("#split-sha")).to_be_focused()
+        page.locator("#split-sha").fill("a" * 64)
+        self.responses[path] = plan
+        page.locator("#btn-split-preview").click()
+        expect(page.get_by_role("img", name="Layers 1 to 20 on phone-a. Layers 21 to 32 on phone-b")).to_be_visible()
+        expect(page.locator("#split-plan")).to_contain_text("does not make it faster")
+        self.assertEqual(self.split_calls("model")[-1], {"mode": "preview", "url": "https://models.test/tiny.gguf", "name": "", "ctx": 4096, "sha256": "a" * 64})
+        self.assertFalse(page.evaluate("document.querySelector('.split-card').scrollWidth > document.querySelector('.split-card').clientWidth"))
+        page.keyboard.press("Escape")
+        expect(page.locator("#split-modal")).to_be_hidden()
+        expect(page.locator("#btn-split-model")).to_be_focused()
+
+    def topology(self, phones=3, apps=()):
+        phone = {"status": "ready", "master": False, "link": "usb", "temp_c": 31.0, "battery_pct": 60, "no_battery": False, "mem_free_mb": 1800, "mem_total_mb": 4000}
+        return {"name": "Drawer", "phones": [{**phone, "id": f"phone-{i}"} for i in range(1, phones + 1)],
+                "apps": [{"name": n, "node_id": p, "state": s} for n, p, s in apps], "links": []}
+
+    def test_cluster_map_is_loaded_on_open_and_works_by_keyboard(self):
+        page = self.page
+        asked = []
+        page.on("request", lambda r: asked.append(r.url) if "/api/topology" in r.url else None)
+        data = self.topology(3, [("web", "phone-1", "running"), ("db", "phone-2", "running"), ("cache", "phone-3", "off"), ("ghost", "", "missing")])
+        data["phones"][2]["status"] = "off"
+        data["links"] = [{"from": "web", "to": "db", "kind": "link", "ok": True}, {"from": "web", "to": "cache", "kind": "link", "ok": False},
+                         {"from": "db", "to": "web", "kind": "link", "ok": True}, {"from": "db", "to": "ghost", "kind": "hosts", "ok": False}]
+        self.get_json["/api/topology"] = data
+        page.evaluate("refreshLive()")
+        self.assertEqual(asked, [])
+        page.set_viewport_size({"width": 320, "height": 640})
+        page.locator("#topo-card > summary").click()
+        expect(page.locator(".topo-svg")).to_be_visible()
+        self.assertEqual(len(asked), 1)
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+        problems = page.locator("#topo-problems")
+        expect(problems).to_contain_text("web needs cache, which is on phone-3, and that phone is off.")
+        expect(problems).to_contain_text("db may need ghost, which is not installed.")
+        self.assertEqual(page.locator(".topo-svg .wire.bad path").count(), 2)
+        self.assertEqual(page.locator(".topo-svg [tabindex='0']").count(), 1)
+
+        page.locator(".topo-svg [tabindex='0']").focus()
+        self.assertEqual(page.evaluate("document.activeElement.dataset.key"), "phone:phone-1")
+        # every phone and every app can be reached with the arrow keys alone
+        self.assertEqual(page.evaluate("""() => {
+          const all = Array.from(document.querySelectorAll('.topo-svg [data-key]')), seen = new Set([document.activeElement]);
+          for (const at of seen) for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+            at.focus();
+            at.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+            seen.add(document.activeElement);
+          }
+          return all.filter(n => !seen.has(n)).map(n => n.dataset.key); }"""), [])
+        page.keyboard.press("Home")
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("Enter")
+        chosen = page.locator(".topo-svg [aria-pressed='true']")
+        expect(chosen).to_have_attribute("data-app", "web")
+        expect(chosen).to_be_focused()
+        info = page.locator("#topo-info")
+        expect(info.get_by_role("button", name="cache (not reachable)")).to_be_visible()
+        info.get_by_role("button", name="db", exact=True).first.click()
+        expect(chosen).to_have_attribute("data-app", "db")
+
+        page.get_by_text("As a list").click()
+        listed = page.locator("#topo-list")
+        expect(listed).to_contain_text("web on phone-1, running. Needs db, cache (not reachable). Needed by db.")
+        expect(listed).to_contain_text("Not on any phone")
+        page.locator(".topo-hit[data-key='phone:phone-1']").focus()
+        page.keyboard.press("Enter")
+        expect(page.locator("#phone-modal")).to_be_visible()
+
+    def test_locking_clears_the_cluster_map(self):
+        self.get_json["/api/topology"] = self.topology(1, [("private-notes", "phone-1", "running")])
+        self.page.locator("#topo-card > summary").click()
+        self.page.locator(".topo-app").click()
+        self.page.evaluate("clearToken(true)")
+        self.assertFalse(self.page.evaluate("document.getElementById('topo-card').open"))
+        self.assertEqual(self.page.evaluate("[_topo, _topoPick, document.getElementById('topo-card').textContent.includes('private-notes')]"), [None, "", False])
+
+    def test_cluster_map_stays_readable_with_many_phones_and_bad_data(self):
+        apps = [(f"application-{i}", f"phone-{i % 20 + 1}", "running") for i in range(60)]
+        data = self.topology(20, apps)
+        data["links"] = [{"from": f"application-{i}", "to": f"application-{(i + 7) % 60}", "kind": "link", "ok": True} for i in range(60)]
+        data["links"].append({"from": "nobody", "to": "application-1", "kind": "link", "ok": False})
+        self.get_json["/api/topology"] = data
+        self.page.locator("#topo-card > summary").click()
+        for width in (1280, 320):
+            self.page.set_viewport_size({"width": width, "height": 800})
+            expect(self.page.locator(".topo-svg")).to_have_attribute("width", str(self.page.evaluate("document.getElementById('topo-map').clientWidth")))
+            self.assertEqual(self.page.locator(".topo-app").count(), 60)
+            # no two phones overlap, and nothing sticks out
+            self.assertEqual(self.page.evaluate("""() => {
+              const all = Array.from(document.querySelectorAll('.topo-hit .shell'), e => e.getBoundingClientRect());
+              const map = document.getElementById('topo-map').getBoundingClientRect();
+              return all.filter((a, i) => a.left < map.left - 1 || a.right > map.right + 1
+                || all.some((b, j) => j > i && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)).length; }"""), 0)
+        expect(self.page.locator("#topo-quiet")).to_be_visible()
+        self.assertEqual(self.page.locator(".topo-svg .wire path").count(), 0)
+        self.page.evaluate("pickTopologyApp('application-7')")
+        self.assertEqual(self.page.locator(".topo-svg .wire.on path").count(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

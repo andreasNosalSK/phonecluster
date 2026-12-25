@@ -13059,6 +13059,11 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
 let _split = null;  // {kind, step, plan, skip, memory, own_folders, skip_files, dirty, running}
 let _splitReturnFocus = null;
 
+// Everything inside the dialog is built when it opens, so it is looked up there and may be missing.
+function _splitEl(id) {
+  return document.querySelector('#split-modal [id="' + id + '"]');
+}
+
 function _splitField(id, label, input, hint) {
   const box = _usbhEl('div', 'field');
   const lab = _usbhEl('label', '', label);
@@ -13108,7 +13113,7 @@ function openSplitDialog(kind) {
   _splitStep(1);
   modal.hidden = false;
   _syncModalBodyLock();
-  document.getElementById(kind === 'model' ? 'split-url' : 'split-yaml').focus();
+  _splitEl(kind === 'model' ? 'split-url' : 'split-yaml').focus();
 }
 
 function closeSplitDialog() {
@@ -13192,7 +13197,7 @@ function _splitModelForm() {
 
 // `extra` may name the parts of the file and the ways around the problem.
 function _splitError(text, extra) {
-  const box = document.getElementById('split-error');
+  const box = _splitEl('split-error');
   if (!box || !_split) return;
   box.replaceChildren(_usbhEl('div', 'split-error-text', text.replace(/^not split:/, 'This cannot be split as it is:')));
   const fixes = (extra && extra.fixes) || [];
@@ -13214,10 +13219,10 @@ function _splitError(text, extra) {
 }
 
 function _splitRequest() {
-  const val = id => (document.getElementById(id)?.value || '').trim();
+  const val = id => (_splitEl(id)?.value || '').trim();
   if (_split.kind === 'model') return { mode: 'preview', url: val('split-url'), name: val('split-name'), ctx: Number(val('split-ctx')), sha256: val('split-sha') };
   return {
-    mode: 'preview', compose: document.getElementById('split-yaml').value, env: document.getElementById('split-env').value, name: val('split-name'),
+    mode: 'preview', compose: _splitEl('split-yaml').value, env: _splitEl('split-env').value, name: val('split-name'),
     memory: _split.memory, skip: Array.from(_split.skip), own_folders: _split.own_folders, skip_files: _split.skip_files,
   };
 }
@@ -13231,8 +13236,8 @@ async function previewSplit() {
     _splitError(mine.kind === 'model' ? 'Give the address of a .gguf file first.' : 'Paste the compose file first.');
     return;
   }
-  if (mine.kind === 'compose' && !body.name) { _splitError('Give the app a name.'); document.getElementById('split-name').focus(); return; }
-  if (!fromPlan) document.getElementById('split-error').hidden = true;
+  if (mine.kind === 'compose' && !body.name) { _splitError('Give the app a name.'); _splitEl('split-name').focus(); return; }
+  if (!fromPlan) _splitEl('split-error').hidden = true;
   await withBusyAction('split-preview', fromPlan ? 'btn-split-update' : 'btn-split-preview',
     mine.kind === 'model' ? 'Reading the model file...' : 'Looking at the images...', async () => {
       const d = await authPost('/api/apps/split-' + mine.kind, body);
@@ -13243,9 +13248,9 @@ async function previewSplit() {
         return;
       }
       if (d.needs_sha256) {
-        document.getElementById('split-sha-box').hidden = false;
+        _splitEl('split-sha-box').hidden = false;
         _splitError('The model fits, but its checksum is missing.');
-        document.getElementById('split-sha').focus();
+        _splitEl('split-sha').focus();
         return;
       }
       showSplitPlan(d);
@@ -13337,11 +13342,11 @@ function _splitComposePart(p, plan) {
 
 function _splitDirty() {
   _split.dirty = true;
-  const go = document.getElementById('btn-split-start');
-  const save = document.getElementById('btn-split-save');
+  const go = _splitEl('btn-split-start');
+  const save = _splitEl('btn-split-save');
   if (go) go.hidden = true;
   if (save) save.hidden = true;
-  const upd = document.getElementById('btn-split-update');
+  const upd = _splitEl('btn-split-update');
   if (upd) upd.hidden = false;
 }
 
@@ -13434,7 +13439,7 @@ function showSplitPlan(plan, message) {
   }
   if (ask.childNodes.length) out.push(ask);
   const row = _usbhEl('div', 'row split-actions');
-  row.appendChild(_splitButton('btn-split-back', 'Back', '', () => { if (_split && !_split.running) { _splitStep(1); document.getElementById('btn-split-preview').focus(); } }));
+  row.appendChild(_splitButton('btn-split-back', 'Back', '', () => { if (_split && !_split.running) { _splitStep(1); _splitEl('btn-split-preview').focus(); } }));
   if (!model) {
     const upd = _splitButton('btn-split-update', 'Show the new plan', 'primary', previewSplit);
     upd.hidden = true;
@@ -13455,8 +13460,8 @@ function _splitReady() {
   const plan = _split && _split.plan;
   if (!plan) return;
   const asked = ['split-overwrite', 'split-latest'].every(id => { const b = document.querySelector('#' + id + ' input'); return !b || b.checked; });
-  const go = document.getElementById('btn-split-start');
-  const save = document.getElementById('btn-split-save');
+  const go = _splitEl('btn-split-start');
+  const save = _splitEl('btn-split-save');
   if (go) go.disabled = !asked || !plan.fits;
   if (save) save.disabled = !asked;
 }
@@ -13488,7 +13493,7 @@ async function confirmSplit(mode) {
   if (good || (d && d.services)) { _splitDone(plan, d, mode); return; }
   if (d && d.code === 'plan_changed' && d.plan) { showSplitPlan(d.plan, String(d.error)); return; }
   others.forEach((el, i) => { el.disabled = was[i]; });
-  if (d && d.code === 'plan_unknown') { _splitStep(1); _splitError(String(d.error)); document.getElementById('btn-split-preview').focus(); return; }
+  if (d && d.code === 'plan_unknown') { _splitStep(1); _splitError(String(d.error)); _splitEl('btn-split-preview').focus(); return; }
   _splitReady();
   if (foot) { foot.textContent = String((d && d.error) || 'That did not work. Try again.'); foot.classList.add('split-problem'); foot.setAttribute('role', 'alert'); }
 }
