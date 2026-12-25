@@ -223,6 +223,12 @@ class ProcessTests(unittest.TestCase):
             self.child()
         self.assertEqual(self.sup._services["web"].status, "running")
 
+    def test_nothing_starts_any_more_once_the_worker_stops(self) -> None:
+        self.sup.stop()
+        code, body = self.deploy("echo $$ > pid; exec sleep 300")
+        self.assertEqual(code, 500, body)
+        self.assertEqual(self.sup._threads, {})
+
 
 if __name__ == "__main__":
     unittest.main()

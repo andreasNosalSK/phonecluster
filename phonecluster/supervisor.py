@@ -3905,6 +3905,8 @@ class ServiceSupervisor:
         self._stop_local_supervisor_thread(name)
         stop_ev = threading.Event()
         with self._lock:
+            if self._monitor_stop.is_set():  # `stop` would miss it, and it would run on beside the next worker's copy
+                return False, "this phone's worker is shutting down"
             self._stop_events[name] = stop_ev
             svc.status = "running"
             svc.started_at = time.time()
