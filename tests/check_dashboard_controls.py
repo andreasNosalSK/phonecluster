@@ -560,6 +560,93 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate("window.pending")
         expect(table).not_to_contain_text("partial archive")
 
+    def open_apps_with_upgrades(self, **row):
+        """The Apps tab with one deployed database; `row` changes what the version check says about it."""
+        base = {"app": "db", "node_id": "phone-a", "applicable": True, "running_version": "16.1", "target_version": "16.2",
+                "up_to_date": False, "update_available": True, "major": False, "reason": "16.1 → 16.2."}
+        self.get_json["/api/apps/deployed"] = {"services": [
+            {"name": "db", "node_id": "phone-a", "status": "running", "adapter": "tier3_docker", "ports": []}]}
+        self.get_json["/api/apps/upgrades"] = {"apps": [{**base, **row}], "jobs": []}
+        self.responses["/api/apps/upgrade"] = {
+            "ok": True, "dry_run": True, "app": "db", "target_version": "16.2", "backup": True, "warnings": [],
+            "steps": ["Download 16.2 on phone-a while 16.1 keeps running.", "Back up the app's data to the Master and check that backup."],
+            "needs_confirmation": bool(row.get("major")), "reason": row.get("reason", base["reason"])}
+        self.page.locator("#tab-apps").click()
+        return self.page.locator("#upgrade-modal")
+
+    def test_an_outdated_app_shows_a_pill_and_its_dialog_upgrades_it(self):
+        modal = self.open_apps_with_upgrades()
+        pill = self.page.get_by_role("button", name="Update available: db")
+        expect(pill).to_be_visible()
+        self.page.evaluate("renderDeployedServices()")  # a refresh keeps it, once
+        expect(self.page.locator(".upg-mark")).to_have_count(1)
+        pill.focus()
+        self.page.keyboard.press("Enter")
+        expect(modal).to_contain_text("Runs 16.1 on phone-a. The catalog has 16.2.")
+        expect(modal).to_contain_text("Download 16.2 on phone-a")
+        expect(modal).to_contain_text("A backup is made and checked first.")
+        self.assertEqual(self.calls[-1], ("/api/apps/upgrade", {"app": "db", "dry_run": True}))
+        self.get_json["/api/apps/upgrades"]["jobs"] = [{"app": "db", "kind": "upgrade", "state": "running", "phase": "Backing up"}]
+        modal.get_by_role("button", name="Upgrade to 16.2").click()
+        expect(modal).to_contain_text("Backing up…")
+        expect(self.page.get_by_role("button", name="Upgrading…: db")).to_have_count(1)
+        self.assertEqual(self.calls[-1], ("/api/apps/upgrade", {"app": "db"}))
+        self.get_json["/api/apps/upgrades"] = {"apps": [{
+            **self.get_json["/api/apps/upgrades"]["apps"][0], "running_version": "16.2", "up_to_date": True, "update_available": False,
+            "reason": "Up to date.", "rollback": {"version": "16.1", "warnings": ["16.1 sees the files as the new version left them."]}}],
+            "jobs": [{"app": "db", "kind": "upgrade", "state": "done", "message": "db now runs 16.2 on phone-a."}]}
+        expect(modal).to_contain_text("db now runs 16.2 on phone-a.", timeout=6000)
+        expect(self.page.locator(".upg-mark")).to_have_count(0)
+        modal.get_by_role("button", name="Go back to 16.1").click()
+        expect(modal).to_contain_text("sees the files as the new version left them")
+        self.assertEqual([c for c in self.calls if c[0] == "/api/apps/rollback"], [])
+        modal.get_by_role("button", name="Go back to 16.1").click()
+        expect(modal).to_contain_text("db now runs")  # the fixture answers with the finished job again
+        self.assertIn(("/api/apps/rollback", {"app": "db"}), self.calls)
+        self.page.keyboard.press("Escape")
+        expect(modal).to_be_hidden()
+
+    def test_a_big_step_needs_a_second_click_and_a_refusal_is_shown(self):
+        modal = self.open_apps_with_upgrades(target_version="17.0", major=True, reason="Big step: the new version may not read the old files.")
+        self.page.get_by_role("button", name="Update available: db").click()
+        modal.get_by_role("button", name="Upgrade to 16.2").click()
+        expect(modal).to_contain_text("Read the release notes of db first.")
+        self.assertEqual([c for c in self.calls if "dry_run" not in c[1] and c[0] == "/api/apps/upgrade"], [])
+        modal.get_by_role("button", name="Not now").click()
+        modal.get_by_role("button", name="Upgrade to 16.2").click()
+        self.responses["/api/apps/upgrade"] = {"error": "Not now: a power cut is in progress."}
+        modal.get_by_role("button", name="Upgrade anyway").click()
+        expect(modal).to_contain_text("a power cut is in progress")
+        self.assertEqual(self.calls[-1], ("/api/apps/upgrade", {"app": "db", "allow_major": True}))
+
+    def test_lock_clears_the_version_dialog_and_a_late_answer(self):
+        modal = self.open_apps_with_upgrades()
+        self.hold_paths.add("/api/apps/upgrade")
+        with self.page.expect_request("**/api/apps/upgrade"):
+            self.page.get_by_role("button", name="Update available: db").click()
+        expect(modal).to_contain_text("Checking phone-a")
+        self.page.evaluate("clearToken(true)")
+        expect(modal).to_be_hidden()
+        self.held[0].fulfill(json={**self.responses["/api/apps/upgrade"], "steps": ["late secret step"]})
+        self.page.wait_for_timeout(100)
+        self.assertEqual(self.page.locator("#upgrade-body").inner_text(), "")
+        self.assertEqual(self.page.evaluate("Object.keys(_upgrades.apps).length"), 0)
+        expect(self.page.locator(".upg-mark")).to_have_count(0)
+
+    def test_the_version_dialog_fits_a_small_phone(self):
+        self.page.set_viewport_size({"width": 320, "height": 640})
+        modal = self.open_apps_with_upgrades()
+        self.page.get_by_role("button", name="Update available: db").click()
+        expect(modal.get_by_role("button", name="Upgrade to 16.2")).to_be_visible()
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= 320 && "
+                                           "document.querySelector('#upgrade-modal .modal-card').scrollWidth <= 320"))
+
+    def test_updates_are_a_quiet_notice(self):
+        self.page.evaluate("renderAttentionPanel([{id: 'app-updates', severity: 'info', title: '3 apps have updates', tab: 'apps'}])")
+        expect(self.page.locator("#attention-title")).to_have_text("All good")
+        expect(self.page.locator("#attention-list .att-item.info")).to_contain_text("3 apps have updates")
+        self.assertEqual(self.page.evaluate("_attentionCount"), 0)
+
     def test_503_distinguishes_startup_from_stale_telemetry_and_recovers(self):
         self.page.route("**/api/live*", lambda route: route.fulfill(status=503, json={"error": "unavailable"}))
         banner = self.page.locator("#conn-banner")

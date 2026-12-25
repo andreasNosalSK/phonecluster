@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 LOG = logging.getLogger("phonecluster.attention")
 
-_RANK = {"bad": 0, "warn": 1}
+_RANK = {"bad": 0, "warn": 1, "info": 2}  # "info" is good to know: listed last, and never counted or coloured as a problem
 
 
 def _item(id_: str, severity: str, title: str, detail: str = "", *, command: str = "", tab: str = "") -> dict[str, Any]:
@@ -39,7 +39,8 @@ def _ago(ts: Any, now: float) -> str:
 def collect(*, login_required: bool, backups: dict[str, Any] | None = None, failover: dict[str, Any] | None = None,
             radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
             nodes: list[dict[str, Any]] | None = None, power: dict[str, Any] | None = None,
-            offsite: dict[str, Any] | None = None, now: float | None = None) -> list[dict[str, Any]]:
+            offsite: dict[str, Any] | None = None, upgrades: list[dict[str, Any]] | None = None,
+            now: float | None = None) -> list[dict[str, Any]]:
     """Problems worth the owner's time, worst first. Inputs that are None were not available."""
     t = time.time() if now is None else float(now)
     items: list[dict[str, Any]] = []
@@ -208,6 +209,12 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
                                "Remote access over Tailscale doesn't work until it is.", command="sudo tailscale up",
                                tab="network"))
 
+    outdated = sorted(str(r["app"]) for r in upgrades or [] if r.get("update_available"))
+    if outdated:
+        items.append(_item("app-updates", "info", f"{len(outdated)} app{' has an update' if len(outdated) == 1 else 's have updates'}",
+                           ", ".join(outdated[:6]) + (f" and {len(outdated) - 6} more" if len(outdated) > 6 else ""),
+                           command="pc apps upgrade", tab="apps"))
+
     items.sort(key=lambda i: (_RANK.get(i["severity"], 9), i["id"]))
     return items
 
@@ -239,13 +246,15 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
         remote=safe("remote", lambda: remote_view(cfg)),
         nodes=nodes,
         power=safe("power", lambda: controller.ups_guard.status()) if hasattr(controller, "ups_guard") else None,
+        upgrades=(safe("upgrades", lambda: controller.app_upgrades.check_deployed_upgrades(ask_workers=False))
+                  if hasattr(controller, "app_upgrades") else None),
     )
 
 
 def summary_line(items: list[dict[str, Any]]) -> str:
     """'2 problems, 1 warning' style text for `pc top`; '' when nothing needs attention."""
     bad = sum(1 for i in items if i["severity"] == "bad")
-    warn = len(items) - bad
+    warn = sum(1 for i in items if i["severity"] == "warn")
     parts = []
     if bad:
         parts.append(f"{bad} problem{'s' if bad != 1 else ''}")

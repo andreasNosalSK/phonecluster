@@ -836,6 +836,7 @@ function scriptMissing() {
   .att-text { flex: 1 1 200px; min-width: 0; }
   .att-text strong::before { content: ''; display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 3px; background: var(--warn); }
   .att-item.bad .att-text strong::before { background: var(--bad); border-radius: 50%; }
+  .att-item.info .att-text strong::before { background: var(--muted); }
   .att-item .hint { margin: 1px 0 0 17px; overflow-wrap: anywhere; }
   .att-item .row { margin: 0 0 0 11px; gap: 4px; }
   .progress { height: 6px; border-radius: 6px; background: var(--surface-3); overflow: hidden; margin: 2px 0 12px; }
@@ -1352,6 +1353,16 @@ function scriptMissing() {
       </div>
     </div>
     <div id="phone-body"></div>
+  </div>
+</div>
+
+<div id="upgrade-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="upgrade-title" hidden onclick="if(event.target===this)closeUpgradeDialog()">
+  <div class="modal-card">
+    <div class="row" style="justify-content:space-between; margin-bottom:6px; gap:8px; flex-wrap:nowrap;">
+      <h2 id="upgrade-title" style="margin:0; min-width:0; overflow-wrap:anywhere;" tabindex="-1">Version</h2>
+      <button id="upgrade-close" class="small ghost" onclick="closeUpgradeDialog()" aria-label="Close version dialog">✕</button>
+    </div>
+    <div id="upgrade-body" aria-live="polite"></div>
   </div>
 </div>
 
@@ -3391,7 +3402,7 @@ function _makeCopyable(el, text, okMsg) {
 }
 
 function _syncModalBodyLock() {
-  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'backup-modal', 'app-detail'];
+  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'backup-modal', 'upgrade-modal', 'app-detail'];
   const anyOpen = modalIds.some(id => {
     const el = document.getElementById(id);
     return Boolean(el && !el.hidden);
@@ -3400,7 +3411,7 @@ function _syncModalBodyLock() {
 }
 
 function _activeTopModal() {
-  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'backup-modal', 'app-detail']) {
+  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'backup-modal', 'upgrade-modal', 'app-detail']) {
     const el = document.getElementById(id);
     if (el && !el.hidden) return el;
   }
@@ -4106,6 +4117,7 @@ function scrubSensitiveDom(scrubFleet) {
   closeBackupDialog();
   _relData = null;
   closeAppDetail();
+  clearAppUpgrades();
   closeNodeTlsEditor();
   if (_wave1LogAbort) {
     try { _wave1LogAbort.abort(); } catch (_e) { /* already aborted */ }
@@ -4652,6 +4664,8 @@ function initPreferences() {
       if (searchModal && !searchModal.hidden) { closeSearch(); return; }
       const modal = document.getElementById('shortcuts-modal');
       if (modal && !modal.hidden) { toggleShortcutsModal(false); return; }
+      const upg = document.getElementById('upgrade-modal');
+      if (upg && !upg.hidden) { closeUpgradeDialog(); return; }
       const phone = document.getElementById('phone-modal');
       if (phone && !phone.hidden) { closePhonePage(); return; }
       if (_relDialog) { closeBackupDialog(); return; }
@@ -4894,7 +4908,7 @@ function selectTab(name, opts) {
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
-  if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); loadRadiosPanel(); }
+  if (name === 'apps') { loadDeployedServices(); loadAppUpgrades(); loadReliabilityPanel(); loadRadiosPanel(); }
   if (name === 'deploy') {
     if (appCatalogCache.length && !_catalogLast) renderAppCatalog();  // the cards trimAppCatalog() took off
     loadAppCatalog();
@@ -9442,7 +9456,7 @@ function renderReliabilityPanel(data) {
         const act = _usbhEl('td', 'svc-actions');
         const job = jobs[r.app];
         if (job && job.state === 'running') {
-          act.appendChild(_usbhPill('warn', ({ backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…' }[job.kind] || 'Working…')));
+          act.appendChild(_usbhPill('warn', ({ backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…', upgrade: 'Upgrading…', rollback: 'Going back…' }[job.kind] || 'Working…')));
         } else {
           if (r.deployed && r.health !== 'off') {
             const bBtn = _usbhEl('button', 'small', 'Back up now');
@@ -9668,7 +9682,7 @@ const _COPY_STATE = {
 
 function _copiesBusy(app) {
   const job = ((_relData && _relData.jobs) || []).find(j => j && j.app === app);
-  if (job && job.state === 'running') return { backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…' }[job.kind] || 'Working…';
+  if (job && job.state === 'running') return { backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…', upgrade: 'Upgrading…', rollback: 'Going back…' }[job.kind] || 'Working…';
   const o = _offsite();
   return o && o.running ? 'Copying offsite…' : '';
 }
@@ -9749,7 +9763,7 @@ function renderCopies() {
     frag.appendChild(acts);
     const job = ((_relData && _relData.jobs) || []).find(j => j && j.app === app);
     if (job && job.state === 'failed') {
-      frag.appendChild(_usbhEl('p', 'hint', 'Last ' + ({ verify: 'check', restore: 'restore' }[job.kind] || 'backup') + ' failed: ' + (job.error || 'unknown reason')));
+      frag.appendChild(_usbhEl('p', 'hint', 'Last ' + ({ verify: 'check', restore: 'restore', upgrade: 'upgrade', rollback: 'return to the previous version' }[job.kind] || 'backup') + ' failed: ' + (job.error || 'unknown reason')));
     }
     const off = o && o.apps && o.apps[app];
     if (off && off.stale) frag.appendChild(_usbhEl('p', 'hint', 'The offsite copy is too old: ' + _relAge(off.last_synced_at, now) + '.'));
@@ -10095,16 +10109,17 @@ function renderAttentionPanel(items) {
   const title = document.getElementById('attention-title');
   if (!card || !list || !title) return;
   const bad = items.filter(i => i.severity === 'bad').length;
+  const problems = items.filter(i => i.severity !== 'info').length;
   card.style.display = '';
   card.classList.toggle('calm', !items.length);
   setAppBadgeCount(items.filter(i => i.severity === 'bad').length);
-  _attentionCount = items.length;
+  _attentionCount = problems;
   updateDocTitle();
-  title.textContent = !items.length ? 'All good' : (bad ? 'Needs attention (' : 'Worth a look (') + items.length + ')';
+  title.textContent = !problems ? 'All good' : (bad ? 'Needs attention (' : 'Worth a look (') + problems + ')';
   const next = document.createDocumentFragment();
   if (!items.length) next.appendChild(_usbhEl('div', 'hint', 'Nothing needs your attention: phones, backups, radios and remote access all look fine.'));
   items.forEach(it => {
-    const row = _usbhEl('div', 'att-item ' + (it.severity === 'bad' ? 'bad' : 'warn'));
+    const row = _usbhEl('div', 'att-item ' + (it.severity === 'bad' ? 'bad' : (it.severity === 'info' ? 'info' : 'warn')));
     row.dataset.key = String(it.id || it.title);
     const text = _usbhEl('div', 'att-text');
     text.appendChild(_usbhEl('strong', '', it.title));
@@ -10705,6 +10720,232 @@ function renderDeployedServices() {
           + '</td></tr>';
       }).join('')
     + '</tbody></table></div>');
+  markAppUpgrades();
+}
+
+/* ---------------- App versions: upgrade and go back ---------------- */
+let _upgrades = { apps: {}, jobs: {} };
+let _upgPollTimer = null;
+let _upgDialog = null;  // { app, plan, step: '' | 'upgrade' | 'rollback', error }
+let _upgReturnFocus = null;
+
+function clearAppUpgrades() {
+  clearTimeout(_upgPollTimer); _upgPollTimer = null;
+  _upgrades = { apps: {}, jobs: {} };
+  _upgReturnFocus = null;
+  closeUpgradeDialog();
+}
+
+function _upgJob(app) {
+  const j = _upgrades.jobs[app];
+  return j && (j.kind === 'upgrade' || j.kind === 'rollback') ? j : null;
+}
+
+async function loadAppUpgrades() {
+  if (!getToken()) return;
+  const current = appRequestGuard();
+  clearTimeout(_upgPollTimer);
+  let d = null;
+  try {
+    const r = await apiFetch('/api/apps/upgrades', { timeoutMs: 15000 });
+    d = r.ok ? await readJsonSafe(r) : null;
+  } catch (_e) { /* keep what is shown */ }
+  if (!current()) return;
+  const wasBusy = Object.keys(_upgrades.jobs).filter(a => _upgJob(a)?.state === 'running');
+  if (d && Array.isArray(d.apps)) {
+    _upgrades = { apps: {}, jobs: {} };
+    d.apps.forEach(a => { _upgrades.apps[a.app] = a; });
+    (d.jobs || []).forEach(j => { _upgrades.jobs[j.app] = j; });
+    markAppUpgrades();
+    renderUpgradeDialog();
+    if (wasBusy.some(a => _upgJob(a)?.state !== 'running')) {
+      loadDeployedServices();
+      loadReliabilityPanel();
+      if (_upgDialog && wasBusy.includes(_upgDialog.app)) loadUpgradePlan();
+    }
+  }
+  // Only while something is under way, and only while somebody can see it.
+  const busy = d ? Object.keys(_upgrades.jobs).some(a => _upgJob(a)?.state === 'running') : wasBusy.length > 0;
+  if (busy && (_upgDialog || document.getElementById('panel-apps')?.classList.contains('active'))) {
+    clearTimeout(_upgPollTimer);
+    _upgPollTimer = setTimeout(() => whenShown(loadAppUpgrades), 3000);
+  }
+}
+
+// These sit next to what renderDeployedServices() draws and survive its refreshes (_keep).
+function _upgSlot(parent, cls, build) {
+  let slot = Array.from(parent.children).find(c => c.classList.contains(cls));
+  if (!build) { slot?.remove(); return; }
+  if (!slot) {
+    slot = _usbhEl('span', cls);
+    slot._keep = true;
+    parent.appendChild(slot);
+  }
+  const next = document.createDocumentFragment();
+  build(next);
+  patchInto(slot, next);
+}
+
+function markAppUpgrades() {
+  document.querySelectorAll('#apps-deployed-table tr[data-key]').forEach(tr => {
+    const key = tr.dataset.key;
+    const cut = key.lastIndexOf('@');
+    const app = key.slice(0, cut);
+    const row = _upgrades.apps[app];
+    const mine = row && row.applicable && row.node_id === key.slice(cut + 1);
+    const job = _upgJob(app);
+    const busy = (job && job.state === 'running') || (row && row.upgrade_running);
+    const label = !mine ? '' : (busy ? 'Upgrading…' : (row.interrupted ? 'Upgrade interrupted' : (row.update_available ? 'Update available' : '')));
+    const button = (cls, text) => to => {
+      const b = _usbhEl('button', cls, text);
+      b.type = 'button';
+      b.setAttribute('aria-label', text + ': ' + app);
+      b.onclick = () => openUpgradeDialog(app);
+      to.appendChild(b);
+    };
+    const cell = tr.cells[0];
+    const more = tr.querySelector('.svc-more');
+    if (cell) _upgSlot(cell, 'upg-mark', label ? button('pill copyable ' + (row.interrupted && !busy ? 'warn' : 'accent'), label) : null);
+    if (more) _upgSlot(more, 'upg-more', mine ? button('small', 'Version') : null);
+  });
+}
+
+function closeUpgradeDialog() {
+  const modal = document.getElementById('upgrade-modal');
+  _upgDialog = null;
+  document.getElementById('upgrade-body')?.replaceChildren();
+  const title = document.getElementById('upgrade-title');
+  if (title) title.textContent = 'Version';
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  _syncModalBodyLock();
+  if (_upgReturnFocus && _upgReturnFocus.isConnected) _upgReturnFocus.focus();
+  _upgReturnFocus = null;
+}
+
+function openUpgradeDialog(app) {
+  const modal = document.getElementById('upgrade-modal');
+  if (!modal || !getToken() || !_upgrades.apps[app]) return;
+  if (modal.hidden) _upgReturnFocus = document.activeElement;
+  _upgDialog = { app, plan: null, step: '', error: '', loading: false };
+  modal.hidden = false;
+  _syncModalBodyLock();
+  renderUpgradeDialog();
+  document.getElementById('upgrade-close')?.focus();
+  loadUpgradePlan();
+}
+
+// The server checks the phone and says what it would do, or why not now.
+async function loadUpgradePlan() {
+  const dlg = _upgDialog;
+  const row = dlg && _upgrades.apps[dlg.app];
+  if (!row || !(row.update_available || row.downgrade || row.interrupted) || _upgJob(dlg.app)?.state === 'running') return;
+  dlg.loading = true;
+  renderUpgradeDialog();
+  const res = await authPost('/api/apps/upgrade', { app: dlg.app, dry_run: true });
+  if (_upgDialog !== dlg) return;
+  dlg.loading = false;
+  if (res.error) dlg.error = res.error; else dlg.plan = res;
+  renderUpgradeDialog();
+}
+
+async function startAppUpgrade(kind) {
+  const dlg = _upgDialog;
+  if (!dlg) return;
+  const payload = { app: dlg.app };
+  if (kind === 'upgrade' && dlg.step === 'upgrade') payload.allow_major = true;
+  await withBusyAction('app-' + kind + ':' + dlg.app, null, '', async () => {
+    const res = await authPost('/api/apps/' + kind, payload);
+    if (_upgDialog !== dlg) return;
+    if (res.error) { dlg.error = res.error; dlg.step = ''; renderUpgradeDialog(); return; }
+    dlg.step = '';
+    dlg.error = '';
+    dlg.plan = null;
+    _upgrades.jobs[dlg.app] = { app: dlg.app, kind, state: 'running', phase: 'Starting' };
+    renderUpgradeDialog();
+    markAppUpgrades();
+    document.getElementById('upgrade-close')?.focus();
+    loadAppUpgrades();
+  });
+}
+
+function renderUpgradeDialog() {
+  const dlg = _upgDialog;
+  const body = document.getElementById('upgrade-body');
+  const row = dlg && _upgrades.apps[dlg.app];
+  if (!row || !body) return;
+  const out = document.createDocumentFragment();
+  const say = (cls, text) => { const p = _usbhEl('p', cls, text); p.style.overflowWrap = 'anywhere'; out.appendChild(p); return p; };
+  const warn = text => { const p = say('hint', ''); p.appendChild(_usbhPill('warn', 'Note')); p.appendChild(document.createTextNode(' ' + text)); };
+  const buttons = _usbhEl('div', 'row');
+  const button = (key, cls, text, fn) => {
+    const b = _usbhEl('button', cls, text);
+    b.type = 'button';
+    b.dataset.key = key;
+    b.onclick = fn;
+    buttons.appendChild(b);
+  };
+  const setStep = step => { dlg.step = step; renderUpgradeDialog(); document.querySelector('#upgrade-body button')?.focus(); };
+  const job = _upgJob(dlg.app);
+  const busy = Boolean((job && job.state === 'running') || row.upgrade_running);
+  document.getElementById('upgrade-title').textContent = 'Version of ' + dlg.app;
+
+  const facts = say('', '');
+  facts.appendChild(document.createTextNode('Runs '));
+  facts.appendChild(_usbhEl('strong', 'mono', row.running_version || 'an unknown version'));
+  facts.appendChild(document.createTextNode(' on ' + row.node_id));
+  if (row.target_version && row.up_to_date !== true) {
+    facts.appendChild(document.createTextNode('. The catalog has '));
+    facts.appendChild(_usbhEl('strong', 'mono', row.target_version));
+  }
+  facts.appendChild(document.createTextNode('.'));
+
+  if (busy) {
+    say('', ((job && job.phase) || 'An upgrade is under way') + '…');
+    say('hint', 'This can take several minutes on an old phone. You can close this window, the result stays here.');
+  } else if (dlg.step === 'upgrade') {
+    const plan = dlg.plan || {};
+    say('', plan.reason || row.reason);
+    say('', 'Read the release notes of ' + dlg.app + ' first. ' + (plan.backup
+      ? 'A checked backup is made before the upgrade, but putting it back is work you do by hand.'
+      : 'If it does not start, the old version is started again.'));
+    button('back', 'small', 'Not now', () => setStep(''));
+    button('go-major', 'small danger', 'Upgrade anyway', () => startAppUpgrade('upgrade'));
+  } else if (dlg.step === 'rollback') {
+    const back = row.rollback || {};
+    say('', 'Stop ' + (row.running_version || 'the current version') + ' and start ' + back.version + ' with the settings it had before the upgrade?');
+    (back.warnings || []).forEach(warn);
+    button('back', 'small', 'Not now', () => setStep(''));
+    button('go-back', 'small danger', 'Go back to ' + back.version, () => startAppUpgrade('rollback'));
+  } else {
+    if (job && job.message) {
+      const p = say('', '');
+      p.appendChild(_usbhPill(job.state === 'done' ? 'ok' : 'bad', job.state === 'done' ? 'Done' : 'Failed'));
+      p.appendChild(document.createTextNode(' ' + job.message));
+      (job.warnings || []).forEach(warn);
+    } else if (row.last && row.last.message) {
+      say('hint', 'Last time (' + new Date(Number(row.last.at) * 1000).toLocaleString() + '): ' + row.last.message);
+    }
+    if (row.interrupted) say('', 'An earlier upgrade was interrupted. Finish it, or go back to ' + ((row.rollback || {}).version || 'the previous version') + '.');
+    else say(row.update_available ? '' : 'hint', row.reason);
+    if (row.history_error) warn(row.history_error);
+    if (dlg.loading) say('hint', 'Checking ' + row.node_id + '…');
+    if (dlg.error) { const p = say('', ''); p.appendChild(_usbhPill('bad', 'Not now')); p.appendChild(document.createTextNode(' ' + dlg.error)); }
+    const plan = dlg.plan;
+    if (plan) {
+      const list = _usbhEl('ol');
+      list.style.cssText = 'margin:0 0 10px; padding-left:22px;';
+      (plan.steps || []).forEach(t => { const li = _usbhEl('li', '', t); li.style.margin = '4px 0'; list.appendChild(li); });
+      out.appendChild(list);
+      if (!plan.interrupted) say('hint', plan.backup ? 'A backup is made and checked first.' : 'This app keeps no data, so no backup is made.');
+      (plan.warnings || []).forEach(warn);
+      const label = plan.interrupted ? 'Finish the upgrade' : (plan.downgrade ? 'Change to ' : 'Upgrade to ') + (plan.target_version || '');
+      button('go', 'small primary', label, () => plan.needs_confirmation ? setStep('upgrade') : startAppUpgrade('upgrade'));
+    }
+    if (row.rollback && row.rollback.version) button('to-back', 'small', 'Go back to ' + row.rollback.version, () => setStep('rollback'));
+  }
+  if (buttons.childNodes.length) out.appendChild(buttons);
+  patchInto(body, out);
 }
 
 function openAppFromRunning(name) {
@@ -13659,6 +13900,7 @@ function refreshAll() {
   if (document.getElementById('panel-apps')?.classList.contains('active')) {
     loadDeployedServices();
     loadReliabilityPanel();
+    loadAppUpgrades();
     loadRadiosPanel();
   }
   if (document.getElementById('panel-deploy')?.classList.contains('active')) loadAppCatalog();
@@ -14879,6 +15121,38 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
             def work() -> dict[str, Any]:
                 return ctrl.app_backups.run_backup(app)
+        elif path in {"/api/apps/upgrade", "/api/apps/rollback"}:
+            kind = path.rsplit("/", 1)[1]
+            flags = {k: body.get(k, False) for k in ("dry_run", "skip_backup", "allow_major")}
+            if not all(isinstance(v, bool) for v in flags.values()):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "dry_run, skip_backup and allow_major must be true or false"})
+                return
+            if kind == "rollback":
+                flags = {"dry_run": flags["dry_run"]}
+            change = ctrl.app_upgrades.upgrade_app if kind == "upgrade" else ctrl.app_upgrades.rollback_app
+            if flags["dry_run"]:
+                try:
+                    self._send_json(HTTPStatus.OK, change(app, **flags))
+                except (KeyError, ValueError, RuntimeError, OSError) as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc.args[0]) if exc.args else str(exc)})
+                return
+            if not self._require_strict_dashboard_auth_lock():  # looking is open, replacing an app is not
+                return
+
+            def save() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            def tell(text: str) -> None:
+                with self.server.reliability_jobs_lock:
+                    self.server.reliability_jobs[app]["phase"] = text
+
+            def work() -> dict[str, Any]:
+                try:
+                    return change(app, **flags, progress=tell, ingress_manager=self.server.ingress_manager,
+                                  save_config_fn=save, start_ingress_listener=True)
+                finally:
+                    self.server.invalidate_live()
         else:
             kind = "verify"
 
@@ -14894,14 +15168,20 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             jobs[app] = {"app": app, "kind": kind, "state": "running", "started_at": int(time.time())}
 
         def runner() -> None:
+            extra: dict[str, Any] = {}
             try:
                 res = work()
                 ok, err = bool(res.get("ok")), str(res.get("error") or "")
+                if kind in ("upgrade", "rollback"):
+                    extra = {"result": res.get("result"), "message": str(res.get("message") or err), "warnings": res.get("warnings") or []}
             except Exception as exc:  # reported on the card instead of a silent thread death
-                LOG.exception("Dashboard %s of %s failed", kind, app)
                 ok, err = False, str(exc)
+                if kind in ("upgrade", "rollback"):
+                    extra = {"message": err}
+                if not (extra and isinstance(exc, ValueError)):  # a refusal gives its reason in plain words
+                    LOG.exception("Dashboard %s of %s failed", kind, app)
             with self.server.reliability_jobs_lock:
-                jobs[app] = {"app": app, "kind": kind, "state": "done" if ok else "failed", "error": err[:300],
+                jobs[app] = {**extra, "app": app, "kind": kind, "state": "done" if ok else "failed", "error": err[:300],
                              "finished_at": int(time.time())}
 
         threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
@@ -15158,6 +15438,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/catalog",
             "/api/apps/info",
             "/api/apps/deployed",
+            "/api/apps/upgrades",
             "/api/phone/details",
             "/api/apps/logs",
             "/api/ingress",
@@ -15347,6 +15628,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
                     return
                 self._send_json(HTTPStatus.OK, listed)
+            elif path == "/api/apps/upgrades":
+                rows = self.server.controller.app_upgrades.check_deployed_upgrades()
+                with self.server.reliability_jobs_lock:
+                    jobs = [dict(j) for j in self.server.reliability_jobs.values() if j["kind"] in ("upgrade", "rollback")]
+                self._send_json(HTTPStatus.OK, {"apps": rows, "jobs": jobs})
             elif path == "/api/serial-bridges":
                 from .serial_bridge import dashboard_view
 
@@ -15883,6 +16169,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/deploy",
             "/api/apps/action",
             "/api/apps/credentials",
+            "/api/apps/upgrade",
+            "/api/apps/rollback",
             "/api/apps/import",
             "/api/apps/import-compose",
             "/api/apps/profile/delete",
@@ -18540,7 +18828,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         return
             self._send_json(HTTPStatus.OK, {"ok": True, "wan_failover": ctrl.wan_failover.status()})
 
-        elif path in {"/api/backup/run", "/api/backup/verify", "/api/failover/restore"}:
+        elif path in {"/api/backup/run", "/api/backup/verify", "/api/failover/restore", "/api/apps/upgrade", "/api/apps/rollback"}:
             self._handle_reliability_action(path, body)
 
         elif path == "/api/failover/reconcile":

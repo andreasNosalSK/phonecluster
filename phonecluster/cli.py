@@ -4114,6 +4114,93 @@ def _print_err(msg: str) -> int:
     return 2
 
 
+def _print_upgrade_result(res: dict[str, Any]) -> None:
+    if res.get("dry_run"):
+        move = f": {res['running_version']} -> {res['target_version']}" if res.get("target_version") else ""
+        print(f"{res['app']}{move}" + ("" if res.get("changes", True) else " (up to date, nothing to do)"))
+        if res.get("needs_confirmation"):
+            print(f"  {res['reason']} Needs --allow-major.")
+        for i, step in enumerate(res["steps"] if res.get("changes", True) else [], 1):
+            print(f"  {i}. {step}")
+    elif res.get("ok"):
+        print(res.get("message") or f"{res['app']}: done.")
+    else:
+        print(f"{res['app']}: {res.get('error')}", file=sys.stderr)
+    for note in res.get("warnings") or []:
+        print(f"  NOTE: {note}", file=sys.stdout if res.get("ok") else sys.stderr)
+
+
+def _apps_upgrade(ctrl: MasterController, cfg_path: Path, args: argparse.Namespace) -> int:
+    """`pc apps upgrade` and `pc apps rollback`. 0 = done, 1 = failed, 2 = refused, 3 = the old version runs again."""
+    from .app_upgrades import DEFAULT_WAIT_SEC
+
+    mgr, as_json, app = ctrl.app_upgrades, bool(args.json), args.name or ""
+    how: dict[str, Any] = {
+        "dry_run": bool(args.dry_run), "health_timeout_sec": float(args.wait or DEFAULT_WAIT_SEC),
+        "ingress_manager": IngressManager(ctrl), "save_config_fn": lambda: save_config(ctrl.config, cfg_path),
+        "start_ingress_listener": False,
+    }
+    if not as_json:
+        how["progress"] = lambda text: print(f"  {text} ...", flush=True)
+
+    def code_for(res: dict[str, Any]) -> int:
+        return 0 if res.get("ok") else {"rolled_back": 3, "refused": 2}.get(str(res.get("result")), 1)
+
+    try:
+        if args.apps_action == "rollback":
+            res = mgr.rollback_app(app, **how)
+        elif args.all and (app or args.allow_major or args.check):
+            print("Error: --all cannot be combined with an app name, --check or --allow-major. Big steps are done one app at a time.",
+                  file=sys.stderr)
+            return 2
+        elif args.all:
+            res = mgr.upgrade_all(skip_backup=bool(args.skip_backup), **how)
+            if as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                for one in res["apps"]:
+                    _print_upgrade_result(one)
+                for row in res["skipped"]:
+                    print(f"Left out {row['app']}: {row['reason']}")
+                if not res["apps"] and not res["skipped"]:
+                    print("All apps are up to date.")
+            return code_for(next((r for r in res["apps"] if not r.get("ok")), {"ok": True}))
+        elif args.check or not app:
+            rows = [r for r in mgr.check_deployed_upgrades() if not app or r["app"] == app]
+            if app and not rows:
+                raise ValueError(f"'{app}' is not deployed. See `pc apps ps`")
+            if as_json:
+                print(json.dumps({"apps": rows}, indent=2))
+                return 0
+            shown = [r for r in rows if r["applicable"] or app]
+            if not shown:
+                print("No container apps are deployed. Debian and Termux apps are updated with their phone.")
+                return 0
+            print(_fmt_table(["APP", "NODE", "RUNS", "CATALOG", "NOTE"], [
+                [r["app"], r["node_id"], r["running_version"] or "?", r["target_version"] or "-",
+                 "An upgrade was interrupted" if r.get("interrupted") else "Being upgraded now" if r.get("upgrade_running") else r["reason"]]
+                for r in shown]))
+            if any(r["update_available"] for r in shown):
+                print("Upgrade one: pc apps upgrade <app>. All without big steps: pc apps upgrade --all")
+            for err in {r["history_error"] for r in rows if r.get("history_error")}:
+                print(err, file=sys.stderr)
+            return 0
+        else:
+            res = mgr.upgrade_app(app, skip_backup=bool(args.skip_backup), allow_major=bool(args.allow_major), **how)
+    except (KeyError, ValueError, RuntimeError, OSError) as exc:
+        message = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+        if as_json:
+            print(json.dumps({"ok": False, "app": app, "result": "refused", "error": message}, indent=2))
+        else:
+            print(f"Error: {message}", file=sys.stderr)
+        return 2
+    if as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        _print_upgrade_result(res)
+    return code_for(res)
+
+
 def _cmd_apps(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     action = getattr(args, "apps_action", None) or "overview"
@@ -4311,6 +4398,9 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             as_json=bool(getattr(args, "json", False)),
             config_path=cfg_path,
         )
+
+    if action in {"upgrade", "rollback"}:
+        return _apps_upgrade(ctrl, cfg_path, args)
 
     if action == "credentials":
         try:
@@ -8431,6 +8521,26 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_apps_pin.add_argument("--refresh", action="store_true", help="Ask the registries again instead of using tag lists from the last 6 hours")
     p_apps_pin.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_pin.add_argument("--timeout", type=float, default=20.0, help="Per-request timeout in seconds (default: 20)")
+    p_apps_upg = apps_sub.add_parser(
+        "upgrade",
+        help="Show deployed apps that are behind the catalog, or upgrade them (with backup and automatic way back)",
+        description=(
+            "Without an app: list what runs and what the catalog has. With an app: download the new version, back up and check "
+            "the data, replace the app on its phone, and put the old version back if the new one does not work. "
+            "Exit codes: 0 done, 1 failed, 2 refused (nothing changed), 3 the old version runs again."
+        ),
+    )
+    p_apps_upg.add_argument("name", nargs="?", default="", help="The deployed app to upgrade")
+    p_apps_upg.add_argument("--check", action="store_true", help="Only compare the versions")
+    p_apps_upg.add_argument("--all", action="store_true", help="Every outdated app, one after another. Leaves out big steps, stops at the first failure")
+    p_apps_upg.add_argument("--skip-backup", action="store_true", help="Do not back up the app's data first (then there is no way back to it)")
+    p_apps_upg.add_argument("--allow-major", action="store_true", help="Also a big step that may not read the old data (read the app's release notes)")
+    p_apps_rbk = apps_sub.add_parser("rollback", help="Return an app to the version before its last upgrade (its files stay as they are now)")
+    p_apps_rbk.add_argument("name", help="The deployed app")
+    for p_up in (p_apps_upg, p_apps_rbk):
+        p_up.add_argument("--dry-run", action="store_true", help="Show the steps without doing them")
+        p_up.add_argument("--wait", type=int, default=0, metavar="SEC", help="How long the app may take to come up (30-3600, default: 300)")
+        p_up.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_scf = apps_sub.add_parser("scaffold", help="Generate a Snap-confined, hardened custom app manifest in apps/custom/")
     p_apps_scf.add_argument("name", help="New custom app name (lowercase alphanumeric, '-' or '_')")
     p_apps_scf.add_argument("--image", required=True, help="Pinned Tier 3 Docker image (e.g. ghcr.io/org/app:1.2.3)")

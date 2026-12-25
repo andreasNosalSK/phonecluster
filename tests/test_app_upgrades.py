@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import stat
 import tempfile
 import threading
@@ -866,6 +865,144 @@ class AllTests(MasterFixture):
         self.eng.pull_error = "no route"
         res = self.up.upgrade_all()
         self.assertEqual((res["apps"], sorted(s["app"] for s in res["skipped"])), ([], ["aux", "db", "web"]))
+
+
+class CliTests(MasterFixture):
+    def run_cli(self, *argv: str) -> tuple[int, str, str]:
+        from phonecluster import cli
+
+        out, err = io.StringIO(), io.StringIO()
+        cli._load_modules("apps", "master", "ingress")
+        with mock.patch.object(cli, "MasterController", return_value=self.ctrl), redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--config", str(self.cfg_path), "apps", *argv])
+        self.assertNotIn(PASSWORD, out.getvalue() + err.getvalue())
+        return code, out.getvalue(), err.getvalue()
+
+    def test_list_upgrade_and_rollback(self) -> None:
+        self.deploy("db", env_overrides={"DB_PASSWORD": PASSWORD})
+        self.pin("db", "db:16.2")
+        for argv in (["upgrade"], ["upgrade", "--check"], ["upgrade", "db", "--check"]):
+            code, out, _err = self.run_cli(*argv)
+            self.assertEqual((code, "16.1 → 16.2" in out), (0, True), out)
+        code, out, _err = self.run_cli("upgrade", "--json")
+        self.assertEqual((code, json.loads(out)["apps"][0]["target_image"]), (0, "db:16.2"))
+        code, out, _err = self.run_cli("upgrade", "db", "--dry-run")
+        self.assertEqual((code, "1. Download 16.2" in out, self.eng.calls), (0, True, []))
+        code, out, _err = self.run_cli("upgrade", "db")
+        self.assertEqual((code, "db now runs 16.2 on w1" in out, "Backing up" in out), (0, True, True), out)
+        code, out, _err = self.run_cli("rollback", "db", "--dry-run", "--json")
+        self.assertEqual((code, json.loads(out)["image"]), (0, "db:16.1"))
+        code, out, _err = self.run_cli("rollback", "db")
+        self.assertEqual((code, "runs 16.1 again" in out, "NOTE: The app keeps data" in out), (0, True, True), out)
+
+    def test_exit_codes(self) -> None:
+        self.assertEqual(self.run_cli("upgrade", "--all")[0], 0)
+        self.deploy("db")
+        self.pin("db", "db:17.0")
+        code, _out, err = self.run_cli("upgrade", "db")
+        self.assertEqual((code, "--allow-major" in err), (2, True))
+        code, out, _err = self.run_cli("upgrade", "--all")
+        self.assertEqual((code, "Left out db" in out), (0, True))
+        for bad in (["upgrade", "db", "--all"], ["upgrade", "--all", "--allow-major"], ["upgrade", "db", "--wait", "5"],
+                    ["upgrade", "nothing", "--check"], ["rollback", "db"]):
+            self.assertEqual(self.run_cli(*bad)[0], 2, bad)
+        self.eng.behaviour["db:17.0"] = {"run_error": "bad"}
+        code, out, _err = self.run_cli("upgrade", "db", "--allow-major", "--json")
+        self.assertEqual((code, json.loads(out[out.index("{"):])["result"]), (3, "rolled_back"))
+        self.eng.behaviour["db:16.1"] = {"run_error": "bad"}
+        self.assertEqual(self.run_cli("upgrade", "db", "--allow-major")[0], 1)
+
+
+class ApiTests(MasterFixture):
+    TOKEN = "local-test-token-0123456789"
+
+    def setUp(self) -> None:
+        super().setUp()
+        from phonecluster.dashboard import DashboardHTTPServer
+
+        self.srv = DashboardHTTPServer(("127.0.0.1", 0), self.ctrl, config_path=self.cfg_path, enable_usb_watchdog=False,
+                                       enable_transport_prober=False, enable_ingress=False, enable_alerts=False)
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def req(self, path: str, body=None, **headers) -> tuple[int, dict]:
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Authorization": f"Bearer {self.TOKEN}", "Content-Type": "application/json", **headers}
+        request = urllib.request.Request(f"http://127.0.0.1:{self.srv.server_address[1]}{path}", data=data,
+                                         headers={k: v for k, v in headers.items() if v})
+        try:
+            with self.opener.open(request, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read() or b"{}")
+
+    def finished(self) -> dict:
+        end = time.monotonic() + 10
+        while True:
+            job = self.req("/api/apps/upgrades")[1]["jobs"][0]
+            if job["state"] != "running":
+                return job
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.01)
+
+    def test_login_origin_and_input_are_checked(self) -> None:
+        self.deploy("web")
+        self.pin("web", "web:1.1")
+        for path, body in (("/api/apps/upgrades", None), ("/api/apps/upgrade", {"app": "web"}), ("/api/apps/rollback", {"app": "web"})):
+            self.assertEqual(self.req(path, body, Authorization="")[0], 401, path)
+            self.assertEqual(self.req(path, body, Authorization="Bearer wrong-token-wrong-token")[0], 401, path)
+            if body:
+                self.assertEqual(self.req(path, body, Origin="http://evil.example")[0], 403, path)
+                self.assertEqual(self.req(path, {"app": "../etc"})[0], 400, path)
+        self.assertEqual(self.req("/api/apps/upgrade", {"app": "web", "allow_major": "yes"})[0], 400)
+        self.assertEqual(self.eng.calls, [])
+
+    def test_an_upgrade_runs_in_the_background_and_its_result_stays(self) -> None:
+        self.deploy("web", env_overrides={"ADMIN_PASSWORD": PASSWORD})
+        self.pin("web", "web:1.1")
+        self.assertTrue(self.req("/api/apps/upgrades")[1]["apps"][0]["update_available"])
+        code, plan = self.req("/api/apps/upgrade", {"app": "web", "dry_run": True})
+        self.assertEqual((code, plan["target_version"], self.eng.calls), (200, "1.1", []))
+        self.eng.gate.clear()
+        code, reply = self.req("/api/apps/upgrade", {"app": "web"})
+        self.assertEqual((code, reply["started"]), (202, True))
+        for path in ("/api/apps/upgrade", "/api/backup/run"):
+            self.assertEqual(self.req(path, {"app": "web"})[0], 409, path)
+        self.eng.gate.set()
+        job = self.finished()
+        self.assertEqual((job["state"], job["result"], job["message"]), ("done", "upgraded", "web now runs 1.1 on w1."))
+        code, view = self.req("/api/apps/upgrades")
+        self.assertEqual((view["apps"][0]["up_to_date"], view["apps"][0]["rollback"]["version"]), (True, "1.0"))
+        self.assertNotIn(PASSWORD, json.dumps(view))
+        self.assertEqual(self.req("/api/apps/rollback", {"app": "web"})[0], 202)
+        self.assertEqual(self.finished()["result"], "rolled_back")
+        self.assertEqual(self.container()["image"], "web:1.0")
+
+    def test_a_refusal_says_why(self) -> None:
+        self.deploy("db")
+        self.pin("db", "db:17.0")
+        self.assertEqual(self.req("/api/apps/upgrade", {"app": "db"})[0], 202)
+        job = self.finished()
+        self.assertEqual((job["state"], "may not be able to read" in job["message"]), ("failed", True))
+        self.hold = "a power cut is in progress"
+        code, reply = self.req("/api/apps/upgrade", {"app": "db", "dry_run": True})
+        self.assertEqual((code, "power cut" in reply["error"]), (409, True))
+
+    def test_one_quiet_notice_for_all_outdated_apps(self) -> None:
+        from phonecluster import attention
+
+        self.deploy("web")
+        self.deploy("db")
+        items = lambda: {i["id"]: i for i in self.req("/api/attention")[1]["items"]}  # noqa: E731
+        self.assertNotIn("app-updates", items())
+        self.pin("web", "web:1.1")
+        self.pin("db", "db:17.0")
+        item = items()["app-updates"]
+        self.assertEqual((item["severity"], item["title"], item["detail"], item["tab"]), ("info", "2 apps have updates", "db, web", "apps"))
+        self.assertEqual(attention.summary_line([item]), "")
 
 
 if __name__ == "__main__":
