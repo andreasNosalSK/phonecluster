@@ -125,7 +125,7 @@ MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB max JSON payload (allows inline scr
 MAX_UPDATE_REQUEST_BYTES = 24 * 1024 * 1024  # 24 MiB ceiling ONLY for /update/apply & /backup/* transfers
 _MAX_HEALTH_PART_BYTES = 256 * 1024
 _MAX_JOBS_PART_BYTES = 512 * 1024
-WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs", "app_restore")
+WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs", "app_restore", "storage_volumes")
 WEBHOOK_RETRY_SEC = 30
 HEALTH_SAMPLE_INTERVAL_SEC = 3.0
 HEALTH_SAMPLE_BATTERY_INTERVAL_SEC = 10.0  # a phone in a power cut should spend its battery on its apps
@@ -183,6 +183,7 @@ class WorkerState:
     usb_reconcile_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     ups_guard: dict[str, Any] | None = None
     no_battery: bool = False  # battery removed; powered directly (NodeConfig.no_battery)
+    volume_roots: list[Path] | None = None  # optional override for GET /storage/volumes scan roots
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -500,6 +501,48 @@ class WorkerState:
         if cached is None or now - cached[0] >= HOST_FACTS_MAX_AGE_SEC:
             cached = self._host_facts = now, read_host_facts(self.supervisor.docker_data_root)
         return dict(cached[1])
+
+    def app_volume_roots(self) -> list[Path]:
+        """Return this worker's Tier 3 / Tier 2 / Tier 1 persistent app volume root directories."""
+        if self.volume_roots is not None:
+            return [Path(p) for p in self.volume_roots]
+        roots: list[Path] = [
+            self.supervisor.docker_data_root,
+            self.supervisor.state_dir / "services",
+        ]
+        chroot_candidates: list[str] = []
+        default_chroot = getattr(self.supervisor, "_default_chroot_path", "") or self.chroot_path
+        if default_chroot:
+            chroot_candidates.append(default_chroot)
+        else:
+            from .supervisor import DEFAULT_CHROOT_CANDIDATES
+
+            chroot_candidates.extend(DEFAULT_CHROOT_CANDIDATES)
+        for cpath in chroot_candidates:
+            c_dir = Path(cpath)
+            srv_dir = c_dir / "srv"
+            if (
+                not c_dir.is_symlink()
+                and c_dir.is_dir()
+                and not srv_dir.is_symlink()
+                and srv_dir.is_dir()
+            ):
+                roots.append(srv_dir / "phonecluster")
+        srv_host = Path("/srv")
+        if not srv_host.is_symlink() and srv_host.is_dir():
+            roots.append(srv_host / "phonecluster")
+        return roots
+
+    def scan_storage_volumes(
+        self,
+        *,
+        max_entries: int = 50000,
+        max_sec: float = 3.0,
+    ) -> dict[str, Any]:
+        """Scan this worker's app persistent volumes without shell calls or following symlinks."""
+        from .storage_guard import scan_app_volumes
+
+        return scan_app_volumes(self.app_volume_roots(), max_entries=max_entries, max_sec=max_sec)
 
     def apply_power_config(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Take over the Master's power-cut settings and keep them for the time it cannot be reached."""
@@ -2736,6 +2779,20 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             )
         elif path == "/services/audit":
             self._send_json(HTTPStatus.OK, self.server.state.supervisor.audit_containers())
+        elif path == "/storage/volumes":
+            scan = self.server.state.scan_storage_volumes()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "node_id": self.server.state.node_id,
+                    "timestamp": int(time.time()),
+                    "volumes": scan["volumes"],
+                    "roots_scanned": scan["roots_scanned"],
+                    "total_bytes": scan["total_bytes"],
+                    "total_mb": scan["total_mb"],
+                    "truncated": scan["truncated"],
+                },
+            )
         elif path.startswith("/services/") and path.endswith("/logs"):
             svc_name = path[len("/services/") : -len("/logs")]
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
