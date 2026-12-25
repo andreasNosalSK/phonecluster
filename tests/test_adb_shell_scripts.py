@@ -75,6 +75,17 @@ class AdbScriptsTest(unittest.TestCase):
         self.assertIn(">>> Device SER1: Linux/Unknown (usb) | Android n/a | 0 MB RAM | Wi-Fi IP: NOT CONNECTED\n", out)
         self.assertIn("never Google Play): com.termux com.termux.boot com.termux.api\n", out)
 
+    def test_a_phone_cannot_control_the_terminal_or_stop_the_others(self) -> None:
+        (self.dir / "phone" / "getprop").write_text(
+            "#!/bin/sh\n[ $SERIAL = SER2 ] && { echo Good; exit; }\n"
+            "case $1 in *.release) echo 09;; *) printf 'Bad\\033]52;c;ZXZpbA==\\007\\302\\2332J\\n';; esac\n")
+        (self.dir / "meminfo").write_text("MemTotal: 0999 kB\n")
+        out = self._run("setup_all_via_adb.sh", "cluster.json") + self._run("01_adb_prep.sh", "-s", "SER1", "--audit-only")
+        self.assertIn(">>> Device SER2: Good", out)
+        self.assertIn("Bad]52;c;ZXZpbA==2J", out)
+        for char in ("\x1b", "\x07", "\x9b"):
+            self.assertNotIn(char, out)
+
     def test_audit_script(self) -> None:
         out = self._run("01_adb_prep.sh", "-s", "SER1", "--audit-only")
         self.assertIn("Model          : Redmi Note 9\nCodename       : cannon\nAndroid / SDK  : 13 (API 33)\n--- Memory ---\n"

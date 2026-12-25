@@ -40,7 +40,7 @@ run_adb() {
 run_adb get-state >/dev/null
 
 # One adb call: five properties, one per line, then the memory lines.
-AUDIT="$(run_adb shell "for p in product.device product.model build.version.release build.version.sdk miui.ui.version.name; do echo \"\$(getprop ro.\$p)\"; done; head -n 3 /proc/meminfo" | tr -d '\r')"
+AUDIT="$(run_adb shell "for p in product.device product.model build.version.release build.version.sdk miui.ui.version.name; do echo \"\$(getprop ro.\$p)\"; done; head -n 3 /proc/meminfo" | LC_ALL=C tr -cd '\n -~')"  # plain text only
 {
   read -r DEVICE; read -r MODEL; read -r ANDROID_VER; read -r SDK_INT; read -r MIUI_VER
   MEM_INFO="$(cat)"
@@ -64,7 +64,7 @@ if [[ "${APPLY_FIX}" -eq 0 ]]; then
 fi
 
 MAJOR_VER="${ANDROID_VER%%.*}"
-if [[ ! "${MAJOR_VER}" =~ ^[0-9]+$ ]]; then
+if [[ ! "${MAJOR_VER}" =~ ^[1-9][0-9]?$ ]]; then
   echo "Warning: Could not parse Android major version '${ANDROID_VER}'. Skipping automatic fix." >&2
   exit 0
 fi

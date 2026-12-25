@@ -47,6 +47,7 @@ from phonecluster.adb_setup import (  # noqa: E402
     validate_host_port,
 )
 from phonecluster.config import ClusterConfig, NodeConfig, load_config, save_config  # noqa: E402
+from phonecluster.usbhub import probe_adb_device_profile  # noqa: E402
 
 ALL_APPS = ["com.termux", "com.termux.boot", "com.termux.api"]
 
@@ -243,6 +244,23 @@ class AdbClientTest(unittest.TestCase):
         self.assertEqual(info.os, "ubuntu-touch")
         self.assertEqual(info.wifi_ip, "192.168.1.77")
         self.assertEqual(info.hw_serial, "UTUT1")
+
+    def test_a_phone_that_answers_nonsense_does_not_hide_the_others(self) -> None:
+        self.w.adb_bin.write_text("""#!/bin/sh
+case "$*" in
+  "devices -l") printf 'List of devices attached\\nGOOD1 device model:Good\\nBAD1 device model:Bad\\nBAD2 device model:Bad\\n' ;;
+  *GOOD1*) printf 'sdk=33\\nmodel=Good\\n' ;;
+  *BAD1*) printf 'sdk=33\\nmodel=B\\377d\\nOS=termux\\n' ;;
+  *BAD2*) printf 'sdk=\\302\\262\\nuid=%05000d\\nmodel=x\\nOS=termux\\nBAT_PCT=%05000d\\n' 7 7 ;;
+esac
+""")
+        with mock.patch.object(sys, "stderr", io.StringIO()) as err:  # an uncaught error in a thread ends up there
+            rows = list_phones(self.w.options(), self.w.client())
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual([(r["serial"], r["model"], r.get("sdk")) for r in rows],
+                         [("GOOD1", "Good", 33), ("BAD1", "B\ufffdd", 33), ("BAD2", "x", 0)])
+        for serial in ("BAD1", "BAD2"):
+            self.assertEqual(probe_adb_device_profile(serial, adb_bin=str(self.w.adb_bin))["os_env"], "termux")
 
     def test_serial_injection_rejected(self) -> None:
         with self.assertRaises(ValueError):
