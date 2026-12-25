@@ -208,6 +208,21 @@ class ProcessTests(unittest.TestCase):
             self.sup.service_action("web", {"action": "stop"})
         self.assertEqual(supervisor._process_start(pid), "", "stopped, but still running")
 
+    def test_an_app_comes_back_after_the_phone_was_short_of_memory(self) -> None:
+        real, failed = subprocess.Popen, []
+
+        def popen(*a, **kw):
+            if len(failed) < 2:
+                failed.append(1)
+                raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+            return real(*a, **kw)
+
+        with mock.patch.object(supervisor.subprocess, "Popen", popen), \
+                mock.patch.object(supervisor, "BACKOFF_STEPS_SEC", (0.01,)):
+            self.deploy("echo $$ > pid; exec sleep 300")
+            self.child()
+        self.assertEqual(self.sup._services["web"].status, "running")
+
 
 if __name__ == "__main__":
     unittest.main()

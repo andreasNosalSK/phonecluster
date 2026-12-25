@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import ipaddress
 import json
@@ -66,6 +67,7 @@ DEFAULT_CHROOT_CANDIDATES: tuple[str, ...] = (
 )
 BACKOFF_STEPS_SEC: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
 HEALTHY_UPTIME_RESET_SEC = 60.0
+_SHORTAGE_ERRNOS = frozenset({errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE})
 GROUP_STOP_SEC = 10.0  # what an app's own processes get to save their data, as with `docker stop`
 MAX_LOG_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per file
 MAX_LOG_BACKUPS = 3
@@ -3962,19 +3964,18 @@ class ServiceSupervisor:
                 use_chroot = svc.adapter == "tier2_debian" and not bool(adapter_cfg.get("direct_host"))
                 cpath = svc.chroot_path or resolve_chroot_path("")
 
-            if use_chroot:
-                chroot_env = {**svc.env, **runtime_sec} if runtime_sec else svc.env
-                argv = build_chroot_argv(cpath, polite_cmd, env=chroot_env, workdir=workdir or None)
-                cwd_arg = None
-            else:
-                service_home = self.state_dir / "services" / name
-                service_home.mkdir(parents=True, exist_ok=True)
-                argv = ["sh", "-c", polite_cmd]
-                cwd_arg = workdir if (workdir and Path(workdir).is_dir()) else str(service_home)
-
             started = time.monotonic()
             proc: subprocess.Popen[bytes] | None = None
             try:
+                if use_chroot:
+                    chroot_env = {**svc.env, **runtime_sec} if runtime_sec else svc.env
+                    argv = build_chroot_argv(cpath, polite_cmd, env=chroot_env, workdir=workdir or None)
+                    cwd_arg = None
+                else:
+                    service_home = self.state_dir / "services" / name
+                    service_home.mkdir(parents=True, exist_ok=True)
+                    argv = ["sh", "-c", polite_cmd]
+                    cwd_arg = workdir if (workdir and Path(workdir).is_dir()) else str(service_home)
                 proc = subprocess.Popen(
                     argv,
                     cwd=cwd_arg,
@@ -3984,14 +3985,20 @@ class ServiceSupervisor:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 logger.write_line(f"Failed spawning '{name}': {exc}")
+                # Short of memory or processes, often the very reason why the app just died: that passes.
+                passes = isinstance(exc, OSError) and exc.errno in _SHORTAGE_ERRNOS
                 with self._lock:
+                    if stop_ev.is_set():
+                        return
                     svc = self._services.get(name)
                     if svc is not None:
-                        svc.status = "failed"
+                        svc.status = "restarting" if passes else "failed"
                         svc.last_error = str(exc)[:200]
-                return
+                if not passes or stop_ev.wait(BACKOFF_STEPS_SEC[-1]):
+                    return
+                continue
 
             killed_early = False
             with self._lock:
