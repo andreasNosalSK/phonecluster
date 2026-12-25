@@ -48,6 +48,46 @@ class RestoredVersionTests(Cluster):
         self.assertEqual(self.restored_image(None), "db:1")
 
 
+class FullDiskTests(Cluster):
+    """An SD card that is full or turned read-only is when alerts matter most."""
+
+    def full(self):
+        return mock.patch.object(failover.FailoverStateStore, "edit", side_effect=OSError(28, "No space left on device"))
+
+    def test_the_owner_still_hears_that_an_app_is_down_and_it_is_noted_once_there_is_room(self) -> None:
+        for app in ("db", "sensor"):
+            self.place(app, "w1")
+        self.ctrl.config.failover["apps"] = {"sensor": "pinned"}
+        self.poll()
+        with self.full(), self.assertLogs(failover.LOG, "WARNING"):
+            self.go_down("w1")
+        self.assertEqual({"failover:db:down", "failover:sensor:pinned"} - set(self.alerts.keys()), set())
+        self.assertEqual(self.fo_state()["pending"], {})
+        self.poll()
+        self.assertEqual(list(self.fo_state()["pending"]), ["db"])
+        sent = len(self.alerts.sent)
+        self.poll(3)
+        self.assertEqual(len(self.alerts.sent), sent)
+
+    def test_an_app_without_data_is_moved_once_there_is_room(self) -> None:
+        self.place("web", "w1")
+        self.poll()
+        with self.full(), self.assertLogs(failover.LOG, "WARNING"):
+            self.go_down("w1")
+        self.assertIn("failover:web:failed", self.alerts.keys())
+        self.assertEqual(self.record("web")["node_id"], "w1")
+        self.assertFalse(self.cluster.services["w2"])
+        self.poll()
+        self.assertEqual(self.record("web")["node_id"], "w2")
+
+    def test_the_owner_hears_that_failover_is_on_hold(self) -> None:
+        self.poll()
+        with self.full(), self.assertLogs(failover.LOG, "WARNING"):
+            self.cluster.online["w2"] = self.cluster.online["w3"] = False
+            self.go_down("w1")
+        self.assertIn("failover:held", self.alerts.keys())
+
+
 class PhoneSwitchedOffOnPurposeTests(Cluster):
     def test_its_apps_move_once_the_charger_is_on_again_and_it_still_does_not_answer(self) -> None:
         self.place("web", "w1")

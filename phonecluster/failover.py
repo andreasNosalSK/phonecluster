@@ -360,6 +360,7 @@ class FailoverManager:
         self._store: FailoverStateStore | None = None
         # Queued moves held at run time because too many phones were offline: (app, from_node) -> job.
         self._held_moves: dict[tuple[str, str], dict[str, Any]] = {}
+        self._unsaved_offers: list[dict[str, Any]] = []  # the disk was full; written down as soon as there is room
 
     # -- plumbing ---------------------------------------------------------
 
@@ -401,10 +402,14 @@ class FailoverManager:
         return {"at": int(self._now()), "kind": kind, "message": message, **{k: v for k, v in fields.items() if v is not None}}
 
     def _event(self, kind: str, message: str, **fields: Any) -> dict[str, Any]:
+        """Add a line to the history. A full or read-only disk must not stop what comes after it, such as the alert."""
         ev = self._new_event(kind, message, **fields)
-        with self.store().edit() as st:
-            st["events"].append(ev)
         LOG.info("Failover: %s", message)
+        try:
+            with self.store().edit() as st:
+                st["events"].append(ev)
+        except (OSError, ValueError) as exc:
+            LOG.warning("Could not note in the failover history: %s (%s)", message, exc)
         return ev
 
     @contextmanager
@@ -508,6 +513,7 @@ class FailoverManager:
 
         if not pol.enabled:
             return self._drain(planned)
+        self._save_waiting_offers()
         down = [n for n in workers if self.tracker.nodes.get(n, NodeWatch()).state in (DOWN, SUSPECT)]
         unhandled = [n for n in sorted(workers) if (w := self.tracker.nodes.get(n)) and w.state == DOWN and not w.handled]
         with self._queued_lock:
@@ -626,19 +632,37 @@ class FailoverManager:
             self._save_offers(offers)  # also when a later app failed
         return planned
 
-    def _save_offers(self, offers: list[dict[str, Any]]) -> None:
+    def _save_waiting_offers(self) -> None:
+        if not self._unsaved_offers:
+            return
+        with self._queued_lock:
+            offers, self._unsaved_offers = self._unsaved_offers, []
+        self._save_offers([
+            o for o in offers if self._still_down(o["row"]["from_node"])
+            and record_generation(self._apps_on(o["row"]["from_node"]).get(o["row"]["app"])) == o["row"]["generation"]
+        ], tell=False)
+
+    def _save_offers(self, offers: list[dict[str, Any]], *, tell: bool = True) -> None:
         """Record the offers of one round with a single write: the health loop waits for the SD card here."""
         if not offers:
             return
         saved = []
-        with self.store().edit() as st:
-            for offer in offers:
-                app = offer["row"]["app"]
-                if st["pending"].get(app, {}).get("uncertain_target"):
-                    continue  # Keep the more urgent possible duplicate visible.
-                st["pending"][app] = offer["row"]
-                st["events"].append(offer["event"])
-                saved.append(offer)
+        try:
+            with self.store().edit() as st:
+                for offer in offers:
+                    app = offer["row"]["app"]
+                    if st["pending"].get(app, {}).get("uncertain_target"):
+                        continue  # Keep the more urgent possible duplicate visible.
+                    st["pending"][app] = offer["row"]
+                    st["events"].append(offer["event"])
+                    saved.append(offer)
+        except OSError as exc:
+            LOG.warning("Could not note which apps are down: %s", exc)
+            saved = offers  # the owner must hear about it all the same
+            with self._queued_lock:
+                self._unsaved_offers += [o for o in offers if o not in self._unsaved_offers]
+        if not tell:
+            return
         for offer in saved:
             app, msg = offer["row"]["app"], offer["event"]["message"]
             LOG.info("Failover: %s", msg)
@@ -802,14 +826,15 @@ class FailoverManager:
             raise _HeldForOutage(held)
         return pol
 
-    def _hold_move(self, action: str, app: str, from_node: str, generation: str | None, why: str) -> dict[str, Any]:
+    def _hold_move(self, action: str, app: str, from_node: str, generation: str | None, why: str,
+                   until: str = "It runs once fewer phones are offline") -> dict[str, Any]:
         with self._queued_lock:
             first = (app, from_node) not in self._held_moves
             self._held_moves[(app, from_node)] = {"action": action, "generation": generation}
         if first:
             what = "restore" if action == "restore" else "move"
             self._event("held", f"Held the queued {what} of '{app}' off {from_node}: {why}. "
-                                "It runs once fewer phones are offline", app=app, node_id=from_node)
+                                f"{until}", app=app, node_id=from_node)
         return {"ok": False, "skipped": True, "held": True}
 
     def _release_move(self, app: str, from_node: str) -> None:
@@ -833,6 +858,11 @@ class FailoverManager:
                 self._event("skipped", f"Did not move '{app}' off {from_node}: {exc}; left in place",
                             app=app, node_id=from_node)
                 return {"ok": False, "skipped": True}
+            except OSError as exc:  # nothing may start before it is written down; tried again every round
+                self._alert(f"failover:{app}:failed", f"Failover of '{app}' waits",
+                            f"Cannot move '{app}' off {from_node} yet: {exc}. Check the storage of the Master",
+                            severity="critical", node_id=from_node)
+                return self._hold_move("redeploy", app, from_node, generation, str(exc), "It is tried again every round")
             self._release_move(app, from_node)
         if res.get("ok"):
             msg = (f"'{app}' was moved from {from_node} (offline) to {res['node_id']}. "
