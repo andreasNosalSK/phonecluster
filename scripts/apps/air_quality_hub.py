@@ -179,6 +179,10 @@ _POLLUTANT_METRICS = frozenset(
     }
 )
 
+# A sensor with a loose wire reports values like -273.15 or -127 degrees, or a huge number.
+CELSIUS_RANGE = (-100.0, 300.0)
+MAX_METRIC_VALUE = 1e7
+
 HIGH_VOC_MATERIALS = frozenset({"ABS", "ASA", "RESIN", "NYLON", "PC", "POLYCARBONATE", "HIPS"})
 VALID_OCCUPANCY = frozenset({"occupied", "empty", "unknown"})
 VALID_DEVICE_TYPES = frozenset({"pwm_fan", "slow_pwm_fan", "air_purifier", "air_sanitizer", "wled_hud"})
@@ -1714,7 +1718,11 @@ class AirQualityHub:
             if canon == "humidity_pct":
                 fv = max(0.0, min(100.0, fv))
             elif canon in _POLLUTANT_METRICS:
-                fv = max(0.0, fv)
+                fv = max(0.0, min(MAX_METRIC_VALUE, fv))
+            elif canon.endswith("_c") and not CELSIUS_RANGE[0] < fv < CELSIUS_RANGE[1]:
+                continue  # the same as no reading; the formulas divide by zero near absolute zero
+            elif abs(fv) > MAX_METRIC_VALUE:
+                continue
             parsed_metrics[canon] = fv
 
         # Convert between hcho_ugm3 and hcho_ppb cleanly when only one is supplied
@@ -2040,6 +2048,14 @@ class AirQualityHub:
         self._notify_subscribers(snap)
         return snap
 
+    def watch(self, interval_sec: float = 15.0) -> None:
+        """Call `tick()` until the hub closes. It ends sanitizer runs, so no error may end this loop."""
+        while not self._stop.wait(interval_sec):
+            try:
+                self.tick()
+            except Exception as exc:
+                print(f"WARN: watchdog: {type(exc).__name__}: {exc}", flush=True)
+
     # ------------------------------------------------------------------
     # Bidirectional Home Assistant MQTT Discovery
     # ------------------------------------------------------------------
@@ -2226,6 +2242,8 @@ class AirQualityHub:
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                     )
                     self._mqtt_proc = proc
                     assert proc.stdout is not None
@@ -2237,8 +2255,8 @@ class AirQualityHub:
                             continue
                         topic, raw_msg = parts[0], parts[1].strip()
                         self.handle_mqtt_message(topic, raw_msg)
-                except OSError:
-                    pass
+                except Exception as exc:  # one odd message must not end the listener for good
+                    print(f"WARN: MQTT listener starts again: {type(exc).__name__}", flush=True)
                 finally:
                     if proc is not None:
                         if proc.stdout is not None:
@@ -2287,7 +2305,7 @@ class AirQualityHub:
                 if "source" not in obj and "zone" not in obj:
                     obj["zone"] = topic.rsplit("/", 1)[-1] or "mqtt"
                 self.ingest(obj)
-        except (ValueError, TypeError, json.JSONDecodeError, PermissionError):
+        except (ValueError, TypeError, ArithmeticError, RecursionError, PermissionError):
             pass
 
     def render_prometheus(self) -> str:
@@ -2859,13 +2877,7 @@ def main() -> None:
         tcp_srv.start()
 
     # Background 15s watchdog tick for staleness, sanitizer max runtime & post-purge completion
-    def _watchdog() -> None:
-        while not hub._stop.is_set():
-            hub._stop.wait(15.0)
-            if not hub._stop.is_set():
-                hub.tick()
-
-    threading.Thread(target=_watchdog, name="airq-watchdog", daemon=True).start()
+    threading.Thread(target=hub.watch, name="airq-watchdog", daemon=True).start()
 
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(hub))
     print(

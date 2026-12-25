@@ -177,6 +177,35 @@ class TestAirHub(unittest.TestCase):
         srv.stop()
         self.assertFalse(thread.is_alive())
 
+    def test_a_broken_sensor_ends_neither_the_watchdog_nor_the_mqtt_listener(self) -> None:
+        hub = self._hub(logging_enabled=False)
+        hub.ingest({"zone": "lab", "pm2_5": 900, "temp_c": 21, "humidity_pct": 40})
+        for value in (-273.15, -243.04, -243.6, -127.0, 1e308):
+            with self.subTest(value=value):
+                hub.handle_mqtt_message("printfarm/air/lab", json.dumps({"temp_c": value, "humidity_pct": 40}))
+                snap = hub.tick()
+                self.assertEqual((snap["target_pct"], snap["fused_metrics"]["temp_c"]), (100, 21.0))
+        json.dumps(hub.ingest({"pm2_5": 1e308, "pressure_hpa": 1e308}), allow_nan=False)
+        hub.handle_mqtt_message("phonecluster/aq/cmd/fan/percentage", "inf")
+        hub.handle_mqtt_message("printfarm/air/lab", "[" * 100_000)
+
+    def test_the_watchdog_goes_on_after_an_error(self) -> None:
+        hub = self._hub(logging_enabled=False)
+        second = threading.Event()
+
+        def tick() -> None:
+            if hub.tick.call_count > 1:
+                second.set()
+            raise ZeroDivisionError("float division by zero")
+
+        with mock.patch.object(hub, "tick", side_effect=tick), mock.patch("builtins.print"):
+            thread = threading.Thread(target=hub.watch, args=(0.001,), daemon=True)
+            thread.start()
+            self.assertTrue(second.wait(10))
+            hub._stop.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()
