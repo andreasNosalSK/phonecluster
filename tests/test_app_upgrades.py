@@ -562,6 +562,15 @@ class UpgradeTests(MasterFixture):
         self.assertTrue(self.up.upgrade_app("web")["ok"])
         self.assertGreater(self.clock.t - start, 200)
 
+    def test_the_new_version_is_watched_for_ten_seconds_and_not_longer(self) -> None:
+        self.deploy("web")
+        self.pin("web", "web:1.1")
+        slept: list[float] = []
+        self.up._sleep = lambda sec: (slept.append(sec), self.clock.sleep(sec))
+        self.assertTrue(self.up.upgrade_app("web")["ok"])
+        self.assertAlmostEqual(sum(slept), app_upgrades.STABLE_SEC)
+        self.assertEqual(sum(p.endswith("/action") for p, _ in self.calls), 7)  # before, after, and five times until it is stable
+
     def test_a_port_that_never_answered_is_not_held_against_the_new_version(self) -> None:
         self.eng.behaviour = {"web:1.0": {"answers": False}, "web:1.1": {"answers": False}}
         self.deploy("web")

@@ -666,7 +666,7 @@ class AppUpgradeManager:
         restarts, gone = 0, 0
         while True:
             seen, now = self._look(node, app, profile, before["modern"]), self._clock()
-            state, why = "bad", ""
+            state, why, pause = "bad", "", POLL_SEC
             if seen is None:
                 state, why, steady = "unknown", f"{node.id} does not answer. Check the phone", None
             elif seen["deployment_id"] != deployment_id:
@@ -686,11 +686,13 @@ class AppUpgradeManager:
                 if not why and steady is None:
                     steady = now
                 restarts = count
-                if steady is not None and now - steady >= (STABLE_AFTER_RESTART_SEC if count else STABLE_SEC):
+                left = POLL_SEC if steady is None else steady + (STABLE_AFTER_RESTART_SEC if count else STABLE_SEC) - now
+                if left <= 0:
                     return "ok", ""
+                pause = min(POLL_SEC, left)  # look again exactly when it has been up long enough
             if now - start >= wait:
                 return state, why or "it did not stay up long enough"
-            self._sleep(POLL_SEC)
+            self._sleep(pause)
 
     # -- going back -------------------------------------------------------------
 
