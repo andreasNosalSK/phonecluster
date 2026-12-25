@@ -17077,6 +17077,12 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             self._release_ip_slot(ip_key)
             slot.release()
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exc_info()[1], OSError):  # the visitor went away: no stack trace for the journal
+            LOG.debug("dashboard connection of %s ended early", client_address)
+            return
+        super().handle_error(request, client_address)
+
     def shutdown(self) -> None:
         try:
             self.socket.shutdown(socket.SHUT_RDWR)  # wakes `serve_forever` now instead of at its next poll
@@ -17750,7 +17756,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self._response_sent = False
         try:
             fn()
-        except Exception:
+        except Exception as exc:
+            if self._response_sent and isinstance(exc, OSError):
+                return  # the visitor did not wait for the answer
             LOG.exception("Unhandled error in dashboard %s %s", self.command, self.path)
             if not getattr(self, "_response_sent", False):
                 try:

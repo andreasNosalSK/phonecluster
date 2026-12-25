@@ -1,9 +1,12 @@
 """Who can get into the dashboard, who can keep its owner out, and what a stranger can make it write or hold."""
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -169,6 +172,19 @@ class DashboardLoginTest(unittest.TestCase):
             self.assertEqual(self.ask(token="wrong"), 401)
         self.wait_until("its last request has ended", lambda: len(self.server._ip_conns) == 1)
         self.assertEqual(self.ask(), 429)
+
+    def test_a_visitor_who_goes_away_leaves_no_stack_trace(self) -> None:
+        errors = io.StringIO()
+        ended = []
+        end = self.server.shutdown_request
+        with contextlib.redirect_stderr(errors), \
+                mock.patch.object(self.server, "shutdown_request", lambda request: (end(request), ended.append(1))):
+            sock = self.open_half()
+            self.wait_until("the connection is taken", lambda: self.server._ip_conns)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            sock.close()  # a reset, as when a phone leaves the Wi-Fi
+            self.wait_until("the connection has ended", lambda: ended)
+        self.assertEqual(errors.getvalue(), "")
 
 
 if __name__ == "__main__":
