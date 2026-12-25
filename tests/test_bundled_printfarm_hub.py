@@ -17,10 +17,18 @@ from typing import Any
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
-_spec = importlib.util.spec_from_file_location("bundled_printfarm_hub", REPO / "scripts" / "apps" / "printfarm_hub.py")
-assert _spec is not None and _spec.loader is not None
-hub_mod: Any = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(hub_mod)
+
+
+def _load(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(f"bundled_{name}", REPO / "scripts" / "apps" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hub_mod = _load("printfarm_hub")
+fleet_mod = _load("printfarm_fleet_ai")
 
 FULL_REPORT = {
     "gcode_state": "RUNNING", "nozzle_temper": 215.0, "bed_temper": 60.0, "mc_percent": 42,
@@ -404,6 +412,54 @@ class TestUploads(unittest.TestCase):
         self.assertEqual(len(self.driver.prints), 1)
         self.hub.start_queued_job(job)  # printing it again afterwards is fine
         self.assertEqual(len(self.driver.prints), 2)
+
+
+class TestOddAnswersFromOtherServices(unittest.TestCase):
+    """The AI phones and the air quality hub answer with numbers that are none."""
+
+    def _hub(self, answer: str) -> Any:
+        hub = hub_mod.PrintFarmHub(
+            allow_loopback_urls=True, air_quality_hub_url="http://127.0.0.1:9", http_client_fn=lambda *_args: (200, answer)
+        )
+        hub.upsert_printer({"id": "a", "driver": "moonraker", "host": "127.0.0.1", "port": 9})
+        return hub
+
+    def _assert_a_browser_can_read(self, status: dict[str, Any]) -> None:
+        def refuse(word: str) -> None:
+            raise AssertionError(f"{word} is no JSON: the status page stays empty")
+
+        json.loads(json.dumps(status), parse_constant=refuse)
+
+    def test_an_ai_phone_does_not_break_the_status_page(self) -> None:
+        for latency in ("NaN", "1e999", "1" + "0" * 400, "null", '"fast"'):
+            with self.subTest(latency=latency[:9]):
+                hub = self._hub(f'{{"score": 0.1, "latency_ms": {latency}}}')
+                hub.register_ai_worker({"url": "http://127.0.0.1:9"})
+                hub.run_ai_check("a", image_bytes=b"\xff\xd8" + bytes(5000))
+                self.assertEqual(len(hub.status()["ai_history"]), 1)
+                self._assert_a_browser_can_read(hub.status())
+
+    def test_nonsense_from_an_ai_phone_is_replaced_by_the_hubs_own_check(self) -> None:
+        for answer in ("[" * 30000, '{"score": 1' + "0" * 400 + "}"):
+            with self.subTest(answer=answer[:12]):
+                hub = self._hub(answer)
+                hub.register_ai_worker({"url": "http://127.0.0.1:9"})
+                self.assertIn("stdlib", hub.run_ai_check("a", image_bytes=b"\xff\xd8" + bytes(5000))["backend"])
+
+    def test_the_batch_message_is_not_lost(self) -> None:
+        for values in ('"severity": NaN', '"severity": null', '"target_pct": null', '"target_pct": 1e999'):
+            for make in (
+                self._hub,
+                lambda answer: fleet_mod.PrintFarmFleetAI(
+                    air_quality_hub_url="http://127.0.0.1:9", http_client_fn=lambda *_args: (200, answer)
+                ),
+            ):
+                with self.subTest(values=values):
+                    hub = make(f'{{"safe_to_enter": true, {values}}}')
+                    alert = hub._check_batch_finished_air_safety()
+                    self.assertIsNone(alert["safe_to_enter"])
+                    self.assertIn("verify ventilation", alert["message"])
+                    self._assert_a_browser_can_read(hub.status())
 
 
 if __name__ == "__main__":

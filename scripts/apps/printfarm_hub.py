@@ -2508,7 +2508,7 @@ def _safe_float(val: Any, default: float | None = None) -> float | None:
     try:
         f = float(val)
         return round(f, 2) if math.isfinite(f) else default
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -2517,7 +2517,7 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         return default
     try:
         return int(float(val))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -4416,7 +4416,12 @@ class PrintFarmHub:
             hub_st = json.loads(txt)
             if not isinstance(hub_st, dict) or "safe_to_enter" not in hub_st:
                 raise ValueError("malformed air hub response")
-        except ValueError:
+            # A missing value or "not a number" is no measurement: it must not lose this alert or break the status page.
+            target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
+            severity = float(hub_st.get("severity", 1.0))
+            if not math.isfinite(severity):
+                raise ValueError("malformed air hub severity")
+        except (ValueError, TypeError, OverflowError):
             alert = self._emit_alert(
                 "batch_complete",
                 "Batch complete — air quality hub returned invalid telemetry; verify ventilation before entering.",
@@ -4427,8 +4432,6 @@ class PrintFarmHub:
             return alert
 
         safe = bool(hub_st.get("safe_to_enter", False))
-        target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
-        severity = float(hub_st.get("severity", 1.0))
         dominant = str(hub_st.get("dominant_pollutant") or "None")
         purge_active = bool(hub_st.get("purge_active", False))
 
@@ -5320,7 +5323,7 @@ class PrintFarmHub:
                         conf_raw = resp_obj.get("confidence", score if is_fail else (1.0 - score))
                         conf = max(0.0, min(1.0, float(conf_raw))) if not isinstance(conf_raw, bool) else score
                         backend = str(resp_obj.get("backend") or resp_obj.get("model") or default_backend)[:48]
-                        lat = float(resp_obj.get("latency_ms", elapsed_ms))
+                        lat = _safe_float(resp_obj.get("latency_ms"), elapsed_ms) or 0.0
                         with self._lock:
                             if wid in self.ai_workers:
                                 self.ai_workers[wid]["healthy"] = True
@@ -5338,7 +5341,7 @@ class PrintFarmHub:
                             "backend": backend,
                             "latency_ms": round(lat, 1),
                         }
-                    except (ValueError, TypeError) as exc:
+                    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                         err_txt = f"Invalid AI worker JSON: {exc}"
                 else:
                     err_txt = f"HTTP {code}: {txt[:120]}"

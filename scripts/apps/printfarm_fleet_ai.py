@@ -691,7 +691,12 @@ class PrintFarmFleetAI:
             hub_st = json.loads(txt)
             if not isinstance(hub_st, dict) or "safe_to_enter" not in hub_st:
                 raise ValueError("malformed air hub status response")
-        except ValueError:
+            # A missing value or "not a number" is no measurement: it must not lose this alert or break the status page.
+            target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
+            severity = float(hub_st.get("severity", 1.0))
+            if not math.isfinite(severity):
+                raise ValueError("malformed air hub severity")
+        except (ValueError, TypeError, OverflowError):
             # Fail closed: never report "lab air is clean" on corrupted/incomplete hub telemetry
             alert = self._emit_alert(
                 "batch_complete",
@@ -703,8 +708,6 @@ class PrintFarmFleetAI:
             return alert
 
         safe = bool(hub_st.get("safe_to_enter", False))
-        target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
-        severity = float(hub_st.get("severity", 1.0))
         dominant = str(hub_st.get("dominant_pollutant") or "None")
         purge_active = bool(hub_st.get("purge_active", False))
 
