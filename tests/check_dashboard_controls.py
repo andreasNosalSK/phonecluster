@@ -1329,7 +1329,7 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator("#conn-banner")).to_be_hidden()
         self.assertEqual(self.page.evaluate("[window.draws, lastLive === window.shown]"), [0, True])
         self.page.evaluate("refreshLive()")
-        self.assertEqual(asked, [("", None, True), ("", '"one"', True), ("fresh=1", None, True)])
+        self.assertEqual(asked, [("", None, True), ("history=new", '"one"', True), ("fresh=1", None, True)])
         self.page.evaluate("lastLive = null")
         self.page.evaluate(poll)
         self.assertEqual(asked.pop()[1], None)
@@ -1342,7 +1342,7 @@ class DashboardControls(unittest.TestCase):
         del asked[:]
         self.page.evaluate(poll)
         self.page.evaluate(poll)  # read-only from here on, with an answer of its own
-        self.assertEqual(asked, [("", None, False), ("", '"one"', False)])
+        self.assertEqual(asked, [("", None, False), ("history=new", '"one"', False)])
 
         self.page.unroute("**/api/live*")
         self.page.route("**/api/live*", lambda route: route.fulfill(status=401, json={"error": "locked"}))
@@ -1366,6 +1366,34 @@ class DashboardControls(unittest.TestCase):
             return seen;
         }""")
         self.assertEqual(writes, [])
+
+    def test_new_chart_points_join_the_ones_the_page_has(self):
+        def point(ts):
+            return {"ts": ts, "cpu_pct": ts, "ram_pct": 1, "net_rx_kbps": 1, "net_tx_kbps": 1}
+
+        whole = {"cluster": [point(1), point(2), point(3)], "nodes": {"phone-a": [point(2), point(3)], "gone": [point(3)]}}
+        new = {"added": True, "keep": 3, "cluster": [point(4)], "nodes": {"phone-a": [point(4)], "constructor": [point(4)]}}
+        base = {**self.page.evaluate("lastLive"), "history": whole}
+        self.page.evaluate("lastLive = null; liveText = ''")
+
+        def live(route):
+            known = route.request.headers.get("if-none-match")
+            route.fulfill(headers={"ETag": '"two"' if known else '"one"'}, json={**base, "history": new} if known else base)
+
+        self.page.route("**/api/live*", live)
+        times = "() => [lastLive.history.cluster, lastLive.history.nodes['phone-a'], lastLive.history.nodes.constructor].map(s => Array.isArray(s) ? s.map(p => p.ts) : null)"
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.assertEqual(self.page.evaluate(times), [[1, 2, 3], [2, 3], None])
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.assertEqual(self.page.evaluate(times), [[2, 3, 4], [2, 3, 4], [4]])
+        self.assertEqual(self.page.evaluate("Object.keys(lastLive.history.nodes)"), ["phone-a", "constructor"])
+        # A sample that could not be shown is not built upon: the next poll asks for everything.
+        new["cluster"] = [point(5)]
+        self.page.evaluate("() => { window.draw = renderOverview; renderOverview = () => { throw new Error('test'); }; }")
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.assertEqual(self.page.evaluate("liveTag"), "")
+        self.page.evaluate("renderOverview = window.draw; refreshLive({fresh: false})")
+        self.assertEqual(self.page.evaluate(times), [[1, 2, 3], [2, 3], None])
 
     def test_a_304_nobody_asked_for_is_an_error_not_a_sample(self):
         self.page.route("**/api/live*", lambda route: route.fulfill(status=304))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import copy
 import dataclasses
@@ -5337,6 +5338,14 @@ let liveText = '';  // the last answer: the phones are sampled less often than t
 let liveTag = '';  // the Master's name for that answer; sent along, so that it need not send the same one again
 let liveTagToken = '';  // the login it was given to
 
+// The charts' points come once. A later answer brings those since the last one and says how many to keep.
+function joinHistory(have, add) {
+  const join = (a, b) => (a || []).concat(b).slice(-add.keep);
+  const nodes = {};
+  for (const id of Object.keys(add.nodes)) nodes[id] = join(hasOwn(have.nodes, id) ? have.nodes[id] : [], add.nodes[id]);
+  return { cluster: join(have.cluster, add.cluster), nodes };
+}
+
 async function refreshLive(opts) {
   const wantFresh = !(opts && opts.fresh === false);
   if (liveInFlight) {
@@ -5358,7 +5367,7 @@ async function refreshLive(opts) {
   try {
     const early = !wantFresh && earlyLive && earlyLive.token === token ? earlyLive : null;
     earlyLive = null;
-    r = early ? await early.reply : await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live',
+    r = early ? await early.reply : await apiFetch(wantFresh ? '/api/live?fresh=1' : (tag ? '/api/live?history=new' : '/api/live'),
       { timeoutMs: 15000, headers: tag ? { 'If-None-Match': tag } : {} });
     const waitedSec = early && early.arrivedMs ? (performance.now() - early.arrivedMs) / 1000 : 0;  // here before this script was
     if (!current()) return;
@@ -5406,6 +5415,10 @@ async function refreshLive(opts) {
       scheduleRefresh();
     }
     document.body.classList.remove('locked');
+    if (!sameSample) {
+      liveTag = '';  // until this sample is shown, so that a failure asks for everything again
+      if (live.history && live.history.added) live.history = joinHistory(lastLive.history, live.history);
+    }
     lastLive = live;
     noteLiveResult(true);
     updateDocTitle();
@@ -15176,7 +15189,8 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         self._live_sample_gen: int = 0
         self._live_cached_obj_id: int = 0
         self._live_cached_cfg_sig: tuple[Any, ...] = ()
-        self._live_json_cache: dict[tuple[int, bool], bytes] = {}
+        self._live_json_cache: dict[tuple[int, bool, int], bytes] = {}  # (sample, access, sample the page has)
+        self._live_histories: collections.deque[tuple[int, Any]] = collections.deque(maxlen=8)  # of the last samples
         self._catalog_cache_lock = threading.Lock()
         self._catalog_cache: tuple[Any, bytes, bytes] | None = None
         self._live_sample_lock = threading.Lock()
@@ -15434,6 +15448,8 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             self._live_cached_obj_id = id(live)
             self._live_cached_cfg_sig = cfg_sig
             self._live_json_cache.clear()
+            self._live_gzip_cache.clear()
+            self._live_histories.append((self._live_sample_gen, live.get("history")))
             return True
 
     def get_live_snapshot(self, fresh: bool = False) -> dict[str, Any] | None:
@@ -15567,13 +15583,54 @@ class DashboardHTTPServer(NoLookupHTTPServer):
                 self._digest_report = kept
         return kept[1]
 
-    def live_etag(self, raw: bytes, *, is_authed: bool, gzipped: bool) -> str:
-        """Names a `/api/live` body by its sample, or "" when `raw` is no longer the current one."""
-        with self._live_state_lock:
-            gen = self._live_sample_gen
-            if self._live_json_cache.get((gen, bool(is_authed))) is not raw:
-                return ""
+    def _live_tag(self, gen: int, *, is_authed: bool, gzipped: bool) -> str:
+        """The ETag of `/api/live` for sample number `gen`."""
         return f'"{self._live_etag_salt}-{gen}{"-all" if is_authed else "-public"}{"-gz" if gzipped else ""}"'
+
+    def _added_history(self, since: int, gen: int) -> dict[str, Any] | None:
+        """The chart points that sample `gen` has and sample `since` had not, or None when that is not known.
+
+        Caller holds `_live_state_lock`. The points are half of `/api/live`, and a page has all but the newest.
+        """
+        kept = dict(self._live_histories)
+        old, new = kept.get(since), kept.get(gen)
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return None
+
+        def added(before: list[Any], now: list[Any]) -> list[Any]:
+            for i in range(len(now), 0, -1):
+                if before and now[i - 1] is before[-1]:
+                    return now[i:]
+            if before:
+                raise LookupError  # another series, such as a phone that was removed and added again
+            return now
+
+        try:
+            return {
+                "added": True, "keep": len(new["cluster"]), "cluster": added(old["cluster"], new["cluster"]),
+                "nodes": {nid: added(old["nodes"].get(nid) or [], points) for nid, points in new["nodes"].items()},
+            }
+        except LookupError:
+            return None
+
+    def live_answer(
+        self, *, is_authed: bool, gzipped: bool, fresh: bool = False, known: str = "", only_new_history: bool = False,
+    ) -> tuple[bytes, float, str] | None:
+        """(body, monotonic sample time, ETag) of `/api/live`.
+
+        `known` is the ETag of the sample the page has. With `only_new_history` the body then brings only the chart
+        points since that sample, marked `added`. For the sample it has already, only the ETag of the answer counts.
+        """
+        since = 0
+        if only_new_history:
+            with self._live_state_lock:
+                since = next((gen for gen, _ in self._live_histories
+                              if self._live_tag(gen, is_authed=is_authed, gzipped=gzipped) == known), 0)
+        found = self._live_json(is_authed=is_authed, fresh=fresh, since=since)
+        if found is None:
+            return None
+        body, sampled_mono, gen = found
+        return body, sampled_mono, self._live_tag(gen, is_authed=is_authed, gzipped=gzipped)
 
     def get_live_json_bytes(self, *, is_authed: bool, fresh: bool = False) -> bytes | None:
         """Return strict UTF-8 JSON bytes for `/api/live`, cached by immutable sample generation and access level."""
@@ -15582,6 +15639,11 @@ class DashboardHTTPServer(NoLookupHTTPServer):
 
     def get_live_json_response(self, *, is_authed: bool, fresh: bool = False) -> tuple[bytes, float] | None:
         """Pair the cached payload with the same generation's monotonic sample time."""
+        found = self._live_json(is_authed=is_authed, fresh=fresh)
+        return found[:2] if found is not None else None
+
+    def _live_json(self, *, is_authed: bool, fresh: bool = False, since: int = 0) -> tuple[bytes, float, int] | None:
+        """The payload, its sample time and sample number. For the chart history see `live_answer`."""
         reloaded = self.maybe_reload_config()
         if reloaded:
             fresh = True
@@ -15618,24 +15680,28 @@ class DashboardHTTPServer(NoLookupHTTPServer):
                 self._live_json_cache.clear()
             sample_gen = self._live_sample_gen
             sampled_mono = self._live_sampled_mono
-            cached = self._live_json_cache.get((sample_gen, access_key))
+            added = self._added_history(since, sample_gen) if since else None
+            key = (sample_gen, access_key, since if added is not None else 0)
+            cached = self._live_json_cache.get(key)
+            if cached is None and since == sample_gen:  # it has this sample, so any form of it will do
+                cached = next((body for k, body in self._live_json_cache.items() if k[:2] == key[:2]), None)
             if cached is not None:
-                return cached, sampled_mono
+                return cached, sampled_mono, sample_gen
 
-        payload = live
+        payload = live if added is None else {**live, "history": added}
         if not access_key and isinstance(live, dict) and isinstance(live.get("summary"), dict):
-            payload = {**live, "summary": _redact_unauthenticated_summary(live["summary"])}
+            payload = {**payload, "summary": _redact_unauthenticated_summary(live["summary"])}
         encoded = safe_json_dumps(payload).encode("utf-8")
         with self._live_state_lock:
             if self._live_sample_gen == sample_gen and self.latest_live is live:
-                # Keep cache strictly bounded to the current immutable sample generation (at most 2 access levels)
-                if len(self._live_json_cache) >= 2 and (sample_gen, access_key) not in self._live_json_cache:
+                # Only the current sample is kept: 2 access levels, each whole and for a page that has the one before.
+                if len(self._live_json_cache) >= 4 and key not in self._live_json_cache:
                     self._live_json_cache.clear()
-                self._live_json_cache[(sample_gen, access_key)] = encoded
-        return encoded, sampled_mono
+                self._live_json_cache[key] = encoded
+        return encoded, sampled_mono, sample_gen
 
     def gzip_live(self, raw: bytes) -> bytes:
-        """`raw` (a body from `get_live_json_response`) compressed, once per sample for all viewers.
+        """`raw` (a body from `live_answer`) compressed, once per sample for all viewers.
 
         The chart history makes it over 100 KB, sent every few seconds to every open dashboard. It holds
         no login or token, and nothing from the request, so compressing it cannot leak one.
@@ -17097,15 +17163,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/live":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 want_fresh = str((qs.get("fresh") or [""])[0]).strip().lower() in {"1", "true", "yes"}
-                response = self.server.get_live_json_response(is_authed=is_authed, fresh=want_fresh)
+                use_gz = _accepts_gzip(self.headers.get("Accept-Encoding"))
+                response = self.server.live_answer(
+                    is_authed=is_authed, gzipped=use_gz, fresh=want_fresh, known=str(self.headers.get("If-None-Match") or ""),
+                    only_new_history=qs.get("history") == ["new"],
+                )
                 if response is None:
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Waiting for first health sample"})
                 else:
-                    live_bytes, sampled_mono = response
-                    self.server.note_viewer()
                     # The ETag is for clients that remember it themselves: "no-store" keeps this out of browser caches.
-                    use_gz = _accepts_gzip(self.headers.get("Accept-Encoding"))
-                    etag = self.server.live_etag(live_bytes, is_authed=is_authed, gzipped=use_gz)
+                    live_bytes, sampled_mono, etag = response
+                    self.server.note_viewer()
                     self._send(
                         HTTPStatus.OK, "application/json",
                         self.server.gzip_live(live_bytes) if use_gz else live_bytes,
