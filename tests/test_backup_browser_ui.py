@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import test_failover_backups as fixtures
 from phonecluster import dashboard
+from phonecluster.backup_offsite import OffsiteManager
+from phonecluster.offsite_targets import LocalDirTarget
+from phonecluster.state_vault import init_vault_keyfile
 
 OP = "a" * 32
 
@@ -291,6 +296,38 @@ class BackupScreens(fixtures.DashboardActionTests):
         self.assertEqual(code, 409)
         self.assertIn("Wait for it to finish", out["error"])
         self.assertEqual(self.req("/api/failover/reconcile", {"app": "../x"})[0], 400)
+
+    def test_with_the_real_offsite_copies(self) -> None:
+        """No stand-in: a backup goes from the button to a (pretend) drive and shows up as copied."""
+        self.place("db", "w1")
+        self.back_up(b"precious", verify=True)
+        with tempfile.TemporaryDirectory(dir=self.root) as td:
+            drive = Path(td) / "drive"
+            offsite = self.ctrl.offsite = OffsiteManager(
+                self.ctrl, config_path=self.cfg_path, now_fn=self.clock, mount_check=lambda _path, _own: "",
+                target_factory=lambda pol: LocalDirTarget(Path(pol.path), own_dir=self.root, mount_check=lambda _p, _o: ""))
+            self.assertEqual(self.req("/api/backup/offsite/push", {})[0], 409)  # not set up yet
+            self.ctrl.config.backups["offsite"] = {"type": "local_dir", "path": str(drive)}
+            code, out = self.req("/api/backup/offsite/test", {})
+            self.assertEqual((code, out["ok"]), (200, False))
+            self.assertIn("pc auto-update backups init-key", out["error"])  # nothing leaves without a key
+
+            key = self.root / "keys" / "backup.key"
+            init_vault_keyfile(str(key))
+            self.ctrl.config.auto_update.backup_key_file = str(key)
+            code, out = self.req("/api/backup/offsite/test", {})
+            self.assertTrue(out["ok"], out)
+            self.assertEqual({"name", "ok", "detail"}, set(out["steps"][0]))
+            self.assertEqual(self.req("/api/backup/offsite/push", {"app": "db"})[0], 202)
+            offsite._thread.join(10)
+
+            row = self.listed()[0]
+            self.assertEqual((row["state"], bool(row["offsite_synced_at"])), ("ready", True))
+            shown = self.req("/api/reliability")[1]["offsite"]
+            self.assertEqual((shown["apps"]["db"]["copies"], shown["last_error"], shown["key_saved"]), (1, "", False))
+            stored, = drive.iterdir()
+            self.assertNotIn(b"precious", stored.read_bytes())
+            self.assertNotIn(key.read_bytes().hex(), json.dumps(shown))
 
 
 if __name__ == "__main__":
