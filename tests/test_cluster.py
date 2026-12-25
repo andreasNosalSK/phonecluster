@@ -4324,16 +4324,16 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 for _ in range(20):
                     try:
                         os.kill(gc_pid, 0)
+                        st_txt = Path(f"/proc/{gc_pid}/stat").read_text(encoding="utf-8", errors="ignore")
                     except ProcessLookupError:
                         alive = False
                         break
-                    stat_path = Path(f"/proc/{gc_pid}/stat")
-                    if stat_path.exists():
-                        st_txt = stat_path.read_text(encoding="utf-8", errors="ignore")
-                        rp = st_txt.rfind(")")
-                        if rp != -1 and st_txt[rp + 2 : rp + 3] in {"Z", "X"}:
-                            alive = False
-                            break
+                    except FileNotFoundError:  # it vanished between the two lines; the next os.kill() tells
+                        st_txt = ""
+                    rp = st_txt.rfind(")")
+                    if rp != -1 and st_txt[rp + 2 : rp + 3] in {"Z", "X"}:
+                        alive = False
+                        break
                     time.sleep(0.05)
                 self.assertFalse(alive, f"SIGTERM-ignoring grandchild PID {gc_pid} survived timeout!")
 
