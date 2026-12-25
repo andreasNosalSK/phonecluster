@@ -1669,17 +1669,27 @@ class StateVault:
     ) -> dict[str, Any]:
         """Create coordinated pre-update snapshot across Master and Workers per `backup_target`."""
         with update_operation_lock(self.state_dir, reason="vault_snapshot"):
-            return self._create_pre_update_snapshot_locked(
-                from_ref=from_ref,
-                to_ref=to_ref,
-                nodes=nodes,
-                running_profiles_by_node=running_profiles_by_node,
-                current_version=current_version,
-                app_filter=app_filter,
-            )
+            unrecorded: list[Path] = []
+            try:
+                return self._create_pre_update_snapshot_locked(
+                    unrecorded,
+                    from_ref=from_ref,
+                    to_ref=to_ref,
+                    nodes=nodes,
+                    running_profiles_by_node=running_profiles_by_node,
+                    current_version=current_version,
+                    app_filter=app_filter,
+                )
+            except BaseException:
+                # Half a snapshot is in no list. Left behind, it would take the place of a whole one.
+                for path in unrecorded:
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+                raise
 
     def _create_pre_update_snapshot_locked(
         self,
+        unrecorded: list[Path],
         *,
         from_ref: str = "",
         to_ref: str = "",
@@ -1737,6 +1747,7 @@ class StateVault:
             key_bytes=enc_key_bytes,
             skip_prune=True,
         )
+        unrecorded.append(Path(master_meta["archive_path"]))
         locations: list[str] = [f"master:{master_meta['archive_path']}"]
         worker_results: dict[str, dict[str, Any]] = {}
         warnings: list[str] = []
@@ -1825,6 +1836,7 @@ class StateVault:
                 if target_mode in {"both", "master"}:
                     dest_arc = master_dir / f"{snap_id}-{node.id}{ext}"
                     _atomic_write_bytes(dest_arc, raw_arc, mode=0o600)
+                    unrecorded.append(dest_arc)
                     loc = f"master:{dest_arc}"
                     locations.append(loc)
                     node_locs.append(loc)
@@ -1884,22 +1896,6 @@ class StateVault:
                 "locations": node_locs,
             }
 
-        # Prune Master backup directory ONCE after all workers finish so current multi-node snapshot
-        # is never self-pruned and encrypted rollback baselines are protected via snapshots_index.
-        prot_ids: set[str] = {snap_id}
-        if current_version:
-            for prev_rec in self._load_index():
-                if str(prev_rec.get("from_ref") or "") == current_version or str(prev_rec.get("to_ref") or "") == current_version:
-                    psid = str(prev_rec.get("snapshot_id") or "").strip()
-                    if psid:
-                        prot_ids.add(psid)
-        prune_old_snapshots(
-            master_dir,
-            keep_backups=au.keep_backups,
-            protected_refs={current_version} if current_version else None,
-            protected_snapshot_ids=prot_ids,
-        )
-
         record = {
             "snapshot_id": snap_id,
             "created_at": int(time.time()),
@@ -1919,6 +1915,23 @@ class StateVault:
         idx = self._load_index()
         idx.append(record)
         self._save_index(idx)
+        unrecorded.clear()
+
+        # Prune Master backup directory ONCE, after all workers finish and the snapshot is recorded, so current multi-node snapshot
+        # is never self-pruned and encrypted rollback baselines are protected via snapshots_index.
+        prot_ids: set[str] = {snap_id}
+        if current_version:
+            for prev_rec in idx:
+                if str(prev_rec.get("from_ref") or "") == current_version or str(prev_rec.get("to_ref") or "") == current_version:
+                    psid = str(prev_rec.get("snapshot_id") or "").strip()
+                    if psid:
+                        prot_ids.add(psid)
+        prune_old_snapshots(
+            master_dir,
+            keep_backups=au.keep_backups,
+            protected_refs={current_version} if current_version else None,
+            protected_snapshot_ids=prot_ids,
+        )
         return record
 
     def list_snapshots(self) -> list[dict[str, Any]]:

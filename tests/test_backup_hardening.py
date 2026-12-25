@@ -12,6 +12,7 @@ import time
 import tracemalloc
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -203,7 +204,7 @@ class WrongClockRetentionTests(OffsiteFixture):
                          ["snap-b-master.tar.gz", "snap-c-master.tar.gz"])
 
 
-class VaultTests(ClusterFixture):
+class VaultFixture(ClusterFixture):
     """The snapshots of all phones (`pc apps backup`, and before every update)."""
 
     PHONES = ("w1", "w2")
@@ -252,7 +253,30 @@ class VaultTests(ClusterFixture):
         return [Path(f).is_file() for f in [snapshot["master"]["archive_path"], *files]]
 
 
-class VaultPhoneNamesTests(VaultTests):
+class VaultTests(VaultFixture):
+    def test_a_full_disk_while_recording_a_snapshot_costs_no_old_one(self):
+        self.ctrl.config.auto_update.keep_backups = 1
+        first = self.vault.create_pre_update_snapshot()
+        with mock.patch.object(StateVault, "_save_index", side_effect=OSError("No space left on device")):
+            with self.assertRaises(OSError):
+                self.vault.create_pre_update_snapshot()
+        self.assertEqual(self.there(first), [True] * 3)
+        self.assertEqual([s["snapshot_id"] for s in self.vault.list_snapshots()], [first["snapshot_id"]])
+
+    def test_failed_attempts_do_not_push_out_good_snapshots(self):
+        first = self.vault.create_pre_update_snapshot()
+        files = set((self.root / "backups").iterdir())
+        self.offline = {"w2"}
+        for _ in range(3):
+            with self.assertRaisesRegex(RuntimeError, "w2"):
+                self.vault.create_pre_update_snapshot()
+        self.assertEqual(set((self.root / "backups").iterdir()), files)
+        self.offline = set()
+        self.vault.create_pre_update_snapshot()
+        self.assertEqual(self.there(first), [True] * 3)
+
+
+class VaultPhoneNamesTests(VaultFixture):
     PHONES = ("attic-1", "bath-2", "cellar-3", "kitchen-4")
 
     def test_a_snapshot_of_phones_with_a_dash_in_their_name_is_kept_whole(self):
