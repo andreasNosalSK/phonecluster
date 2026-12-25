@@ -305,5 +305,19 @@ class NonsenseAnswerTests(UpdateFixture):
         self.assertEqual(res["status"], "updated", res)
 
 
+class NewerThanTheLastReleaseTests(UpdateFixture):
+    def test_a_master_updated_by_hand_is_not_moved_back_to_an_older_release(self) -> None:
+        self.engine().run(trigger="timer")  # writes down that v1.0.0 is installed
+        self.release("v1.1.0")
+        self.release("v1.2.0")
+        self.git(self.author, "push", "-q", "origin", ":refs/tags/v1.2.0")  # main is ahead of the last release
+        self.git(self.master, "fetch", "-q", "origin")
+        self.git(self.master, "checkout", "-q", "--detach", self.commits["v1.2.0"])  # pc update --ref main
+        with mock.patch("phonecluster.autoupdate.PACKAGE_VERSION", "1.2.0"):
+            res = self.engine().run(trigger="timer")
+        self.assertEqual(res["status"], "up_to_date", res)
+        self.assertEqual(self.head(), self.commits["v1.2.0"])
+
+
 if __name__ == "__main__":
     unittest.main()

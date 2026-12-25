@@ -676,7 +676,10 @@ class AutoUpdateEngine:
         blocked = set(state.get("blocked_refs") or [])
         cur_semver = parse_semver_tag(str(state.get("current_version") or ""))
         floor_semver = parse_semver_tag(str(state.get("min_allowed_version") or ""))
-        effective_floor = max((v for v in (cur_semver, floor_semver) if v is not None), default=(0, 0, 0))
+        # The state file does not know about `pc update`: the code that runs may be newer than it says. After an
+        # interrupted update it is the other way round, and the running version still has to reach the phones.
+        running = None if state.get("in_progress") else parse_semver_tag(normalize_version_tag(PACKAGE_VERSION))
+        effective_floor = max((v for v in (cur_semver, floor_semver, running) if v is not None), default=(0, 0, 0))
 
         if target_ref:
             clean_ref = str(target_ref).strip()
