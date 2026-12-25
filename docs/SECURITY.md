@@ -354,6 +354,17 @@ PhoneCluster's opt-in auto-updater (`phonecluster/autoupdate.py` + `phonecluster
 6. **Dashboard Auth Lockout:** All mutating `/api/autoupdate/*` endpoints require Same-Origin + Bearer token **and** return `HTTP 403 Forbidden` unless dashboard login is on (`pc dashboard-login on`, or the dashboard was started with `--require-auth`).
 7. **Privilege Separation:** `scripts/install_autoupdate_timer.sh` defaults to rootless `--user` systemd units and refuses `root` in `--system` mode with full systemd sandboxing (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `CapabilityBoundingSet=`). `scripts/install_apt_hook.sh` drops privileges to a non-root user and always exits `0`. Debian `.deb` packages built by `scripts/build_deb.sh` contain zero CI signing keys and a non-networked, non-destructive `postinst`.
 
+### Offsite copies of app backups
+
+`pc backup offsite` ([how to](SETUP_GUIDE.md#offsite-copies-pc-backup-offsite)) is off until you set it up. Then:
+
+- **Only encrypted archives leave the Master** (AES-256-CBC, then HMAC-SHA256, checked before anything is decrypted). Without a backup key nothing is sent. The key is never sent, and is shown only by `pc backup offsite key`, on a terminal or with `--show`.
+- **What the storage provider sees:** app names, backup times and IDs, sizes. Not the contents, phones or logins. A provider can withhold or delete copies, but a changed or swapped one is refused: the seal, the app, the snapshot ID and every file are checked. An older copy under its own name is genuine, so look at the date you restore.
+- **Restoring keeps its checks.** Each name carries a keyed tag over the app, snapshot and installation. Only a copy whose tag matches the installation this Master has on record can be used by `pc failover restore`, after its own test restore.
+- **Credentials:** the S3 secret is in the encrypted secret store, `cluster.json` only names it (`secret://backup-offsite-s3`), and a secret written there by mistake is refused. Give the access key rights for that one bucket only.
+- **Connections:** S3 over HTTPS with certificate check, no redirects, no link-local or metadata addresses, and plain HTTP only if you allow it and only to private addresses. SFTP with keys only and strict host key checking.
+- **`--include-settings on`** also stores `cluster.json`, which holds the tokens of all phones. It is encrypted, but then the backup key alone protects control over your cluster. That is why it is off by default.
+
 ---
 
 ## 9. Mode-Aware USB Hardening & Socket-Isolated Watchdog

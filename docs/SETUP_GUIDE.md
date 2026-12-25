@@ -476,7 +476,7 @@ What happens on each run:
    `auto_update.max_app_backup_mb`) and streams it to the Master over pinned TLS with that phone's own token.
 2. The Master checks the archive's checksum, encrypts it when `auto_update.encrypt_backups` is on, and writes it
    once, mode `0600`. Backups always land on the Master: a copy kept only on the phone it protects is useless
-   when that phone dies. Use `pc backup sync` to copy the folder off-site.
+   when that phone dies. [Offsite copies](#offsite-copies-pc-backup-offsite) protect them from the Master dying.
 3. If the app's files have not changed since the last archive, nothing is written; the run is still recorded
    as a success. With the status file only rewritten when something changes, an idle cluster barely touches the SD card.
 4. Verification restores the app's files into a private throwaway folder (never over the live app) and checks
@@ -520,6 +520,90 @@ The dashboard shows the same per-app table, including last backup and last verif
 which belong to an earlier installation, and which are also offsite. The line under the table shows the offsite place,
 the last copy and any problem, with buttons to copy everything now and to test the connection. Set the place up on the
 Master with `pc backup offsite config`.
+
+#### Offsite copies (`pc backup offsite`)
+
+All backups are on the Master. If its SD card dies, they are gone. `pc backup offsite` keeps encrypted copies
+somewhere else: on a USB drive or network folder (`local`), on an SFTP server or storage box (`sftp`), or in S3
+storage such as Backblaze B2, Cloudflare R2, Wasabi, MinIO or Garage (`s3`). It sends each new backup by itself, reads
+every copy back, keeps the newest 7 per app (`--keep`), and never deletes files it did not record as its own.
+
+```bash
+# 1. The key that encrypts the copies. Skip this if you already have one.
+pc auto-update backups init-key ~/.phonecluster/backup.key --enable-encryption
+
+# 2. Where the copies go: one of these
+pc backup offsite config --type local --path /mnt/usb-backup/phonecluster
+pc backup offsite config --type sftp --host u12345.your-storagebox.de --port 23 --user u12345 \
+  --path phonecluster --ssh-key ~/.ssh/storagebox
+pc backup offsite config --type s3 --endpoint https://s3.eu-central-003.backblazeb2.com \
+  --region eu-central-003 --bucket my-backups --access-key-id 0031234   # asks for the secret
+
+# 3. Save the key somewhere else, then try it out
+pc backup offsite key
+pc backup offsite test
+pc backup offsite push
+```
+
+> **Save the key.** It exists only on the Master. If the Master dies, nobody can open the copies without it, and nobody
+> can recover it for you. `pc backup offsite key` shows it as 14 short groups for your password manager or a sheet of
+> paper. The reminder stays until you have confirmed that. After a new key, save that one too.
+
+- **Local drive:** it must be mounted. If it is unplugged, nothing is written, because the empty folder is on the SD
+  card. Folders outside `/mnt`, `/media` and your home folder need an entry in `auto_update.extra_backup_roots`.
+- **SFTP:** log in once by hand as the user that runs the dashboard (`sftp -P 23 u12345@...`), compare the fingerprint
+  with the one your provider shows, and answer `yes`. An unknown or changed host key is refused. Only an SSH key
+  without a passphrase works, no password.
+- **S3:** make a private bucket and an access key for that bucket alone (list, read, write, delete). Cloudflare R2 uses
+  `--region auto`. If your bucket keeps old versions (the default at Backblaze), set its lifecycle to keep only the last
+  one, or deleted copies still cost money. For storage at home without a certificate add `--allow-http on`.
+- Anyone who can see the storage learns the names of your apps and when they were backed up, but not what is in them.
+- Copies wait during a power cut. After an error they are tried again, first after 5 minutes, then less often.
+  `pc backup offsite status` and **Needs attention** show errors and copies that are more than a day behind.
+- `pc backup sync` is the older command. It copies a folder as it is, without encrypting or checking it.
+
+**Copy the settings too (recommended, off by default):** `pc backup offsite config --include-settings on` adds
+`cluster.json`, the list of apps, the routes and your custom profiles, encrypted like the rest. They contain the phones'
+credentials and `app_secret_key`, from which the generated logins are made. **A restored database only accepts its old
+password, so without that key the app cannot log in to its own data.** If you leave this off, keep a copy of
+`cluster.json` in a safe place yourself. Secrets stored with `pc secrets set` are not included.
+
+##### Recovery on a new Master
+
+Give the new Pi the address of the old one if you can, and never let both run at once.
+
+```bash
+pc init-config                                                   # an empty cluster, if there is none yet
+pc backup offsite key --enter ~/.phonecluster/backup.key         # type in the key you saved
+pc backup offsite config --type ...                              # the same place as before
+pc backup offsite list                                           # what is stored there
+pc backup offsite pull --settings                                # phones, apps, logins and routes (dashboard stopped)
+```
+
+Then start the dashboard. Phones that survived answer again, with their apps and data, and need nothing more. `pc sync` works
+again once you have added the new Pi's SSH key to the phones. For an app whose phone is gone as well:
+
+```bash
+pc backup offsite pull homeassistant <snapshot id from the list> # fetched, decrypted, test-restored
+pc failover restore homeassistant --to node2 --snapshot <snapshot id>
+```
+
+The usual rules for a restore apply: the old phone must be off, and the new one must not have data of that app yet.
+The new Master does not delete the copies the old one made. Remove them yourself once you no longer need them.
+
+**Without the settings copy** the new Master cannot tell which installation a backup belongs to, so it does not restore
+it by itself. Add your phones again. If you saved the old `cluster.json`, put its `app_secret_key` into the new one
+*before* you deploy anything. Then restore by hand, with the app from the same template and on the same kind of phone:
+
+```bash
+pc apps deploy homeassistant --node node2 && pc apps stop homeassistant --node node2
+pc backup offsite pull homeassistant <snapshot id> --extract-to ~/restore-ha
+# Empty ~/phonecluster/docker-data/homeassistant on the phone, copy the contents of ~/restore-ha/docker-data
+# into it, and check who owns the files (see "Moving Home Assistant or another app" above). Then:
+pc apps start homeassistant --node node2
+```
+
+Try the recovery once while everything still works: `pull ... --extract-to` changes nothing in the cluster.
 
 **Upgrading an existing cluster.** Preserve an independent tested copy first. Upgrade the
 workers and Master together, then run `pc backup run <app>` and `pc backup verify <app>`
