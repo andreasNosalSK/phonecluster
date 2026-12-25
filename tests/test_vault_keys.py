@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +42,32 @@ class TestVaultKeys(unittest.TestCase):
         for data, key in ((sealed, b"x" * 32), (sealed[:-1] + bytes([sealed[-1] ^ 1]), b"k" * 32)):
             with self.assertRaisesRegex(ValueError, "HMAC"):
                 decrypt_vault_bytes(data, key)
+
+    def test_the_format_on_disk_stays_the_same(self) -> None:
+        """Written by PhoneCluster 0.2.0. Old archives must open for ever, and new ones on a Master with an old version."""
+        key, plain = bytes(range(32)), b"PhoneCluster test vector"
+        sealed = bytes.fromhex(
+            "5043454e433100015353535353535353535353535353535349494949494949494949494949494949f1c13e57934ce78c2b680d0c7d03"
+            "a7a08bd0364ff72956c09e1e581d8620c26474cc740b84921021ae64802962f622816f216e3cb8dbe99dc5b3358065157628")
+        self.assertEqual(decrypt_vault_bytes(sealed, key), plain)
+        with mock.patch.object(state_vault.secrets, "token_bytes", side_effect=[b"S" * 16, b"I" * 16]):
+            self.assertEqual(encrypt_vault_bytes(plain, key), sealed)
+        large = hashlib.shake_128(b"x").digest(5_000_001)  # far more than a pipe holds
+        with mock.patch.object(state_vault.secrets, "token_bytes", side_effect=[b"S" * 16, b"I" * 16]):
+            sealed = encrypt_vault_bytes(large, key)
+        self.assertEqual(hashlib.sha256(sealed).hexdigest()[:24], "4f115c7c3c9356ed21254f47")
+        self.assertEqual(decrypt_vault_bytes(sealed, key), large)
+
+    def test_an_openssl_that_fails_or_hangs_gives_an_error_and_no_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "openssl"
+            for script, error in (("echo broken >&2; exit 1", ValueError), ("exec sleep 60", subprocess.TimeoutExpired)):
+                fake.write_text(f"#!/bin/sh\n{script}\n")
+                fake.chmod(0o755)
+                with self.subTest(script), mock.patch.object(shutil, "which", return_value=str(fake)), \
+                        mock.patch.object(state_vault, "_OPENSSL_TIMEOUT_SEC", 0.2 if "sleep" in script else 60), \
+                        self.assertRaises(error):
+                    encrypt_vault_bytes(bytes(1_000_000), b"k" * 32)
 
 
 if __name__ == "__main__":

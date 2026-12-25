@@ -142,6 +142,8 @@ _VAULT_ENC_SALT_LEN = 16
 _VAULT_ENC_IV_LEN = 16
 _VAULT_ENC_MAC_LEN = 32
 _VAULT_ENC_PBKDF2_ITERS = 200_000
+_OPENSSL_BLOCK = 64 * 1024  # what a pipe holds
+_OPENSSL_TIMEOUT_SEC = 60.0
 
 
 def validate_vault_keyfile(raw_path: str, *, repo_root: Path | None = None) -> Path:
@@ -219,59 +221,93 @@ def _derive_vault_keys(key_bytes: bytes, salt: bytes) -> tuple[bytes, bytes]:
 
 
 def _run_openssl_enc_fd(
-    data: bytes,
+    data: Any,
+    out: Callable[[bytes], Any],
     *,
     enc_key: bytes,
     salt: bytes,
     iv: bytes,
     decrypt: bool,
-) -> bytes:
-    """Invoke `openssl enc -aes-256-cbc` passing the derived key via an anonymous pipe FD (NEVER on argv)."""
+) -> None:
+    """Invoke `openssl enc -aes-256-cbc` passing the derived key via an anonymous pipe FD (NEVER on argv).
+
+    The result goes to `out` piece by piece. It counts only once this returns.
+    """
     openssl_bin = shutil.which("openssl")
     if not openssl_bin:
         raise RuntimeError("openssl binary is required for encrypted Profile Vault backups")
+    argv = [
+        openssl_bin,
+        "enc",
+        *(["-d"] if decrypt else []),
+        "-aes-256-cbc",
+        "-pbkdf2",
+        "-iter",
+        "1",
+        "-S",
+        salt[:8].hex(),
+        "-iv",
+        iv.hex(),
+        "-bufsize",
+        str(_OPENSSL_BLOCK),
+    ]
     r_fd, w_fd = os.pipe()
     try:
-        os.write(w_fd, enc_key.hex().encode("ascii") + b"\n")
-        os.close(w_fd)
-        w_fd = -1
-        argv = [
-            openssl_bin,
-            "enc",
-            *(["-d"] if decrypt else []),
-            "-aes-256-cbc",
-            "-pbkdf2",
-            "-iter",
-            "1",
-            "-S",
-            salt[:8].hex(),
-            "-iv",
-            iv.hex(),
-            "-pass",
-            f"fd:{r_fd}",
-        ]
-        res = subprocess.run(
-            argv,
-            input=data,
-            shell=False,
-            capture_output=True,
-            pass_fds=(r_fd,),
-            timeout=60.0,
-        )
-        if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip()[:200]
-            raise ValueError(f"openssl {'decryption' if decrypt else 'encryption'} failed: {err}")
-        return bytes(res.stdout)
-    finally:
-        if w_fd >= 0:
-            try:
-                os.close(w_fd)
-            except OSError:
-                pass
         try:
-            os.close(r_fd)
-        except OSError:
-            pass
+            os.write(w_fd, enc_key.hex().encode("ascii") + b"\n")
+        finally:
+            os.close(w_fd)
+        proc = subprocess.Popen(
+            [*argv, "-pass", f"fd:{r_fd}"],
+            bufsize=0,
+            shell=False,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(r_fd,),
+        )
+    finally:
+        os.close(r_fd)
+
+    # `subprocess.run` hands over 4 KB at a time and keeps several copies, which costs a Pi more than the encryption.
+    def feed() -> None:
+        with contextlib.suppress(OSError), proc.stdin:  # if openssl gave up, its exit code says so
+            rest = memoryview(data)
+            while rest:
+                rest = rest[proc.stdin.write(rest):]
+
+    timed_out = threading.Event()
+
+    def stop() -> None:
+        timed_out.set()
+        proc.kill()
+
+    feeder = threading.Thread(target=feed, name="vault-openssl", daemon=True)
+    timer = threading.Timer(_OPENSSL_TIMEOUT_SEC, stop)
+    timer.daemon = True
+    try:
+        timer.start()
+        feeder.start()
+        while True:
+            chunk = proc.stdout.read(_OPENSSL_BLOCK)
+            if not chunk:
+                break
+            out(chunk)
+        err = proc.stderr.read(4096).decode("utf-8", errors="replace").strip()[:200]
+        proc.wait()
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if feeder.ident is not None:
+            feeder.join()
+        proc.stdout.close()
+        proc.stderr.close()
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(argv, _OPENSSL_TIMEOUT_SEC)
+    if proc.returncode != 0:
+        raise ValueError(f"openssl {'decryption' if decrypt else 'encryption'} failed: {err}")
 
 
 def encrypt_vault_bytes(plaintext: bytes, key_bytes: bytes) -> bytes:
@@ -281,9 +317,19 @@ def encrypt_vault_bytes(plaintext: bytes, key_bytes: bytes) -> bytes:
     salt = secrets.token_bytes(_VAULT_ENC_SALT_LEN)
     iv = secrets.token_bytes(_VAULT_ENC_IV_LEN)
     enc_key, mac_key = _derive_vault_keys(bytes(key_bytes), salt)
-    ciphertext = _run_openssl_enc_fd(plaintext, enc_key=enc_key, salt=salt, iv=iv, decrypt=False)
-    tag = hmac.new(mac_key, VAULT_ENC_MAGIC + salt + iv + ciphertext, hashlib.sha256).digest()
-    return VAULT_ENC_MAGIC + salt + iv + tag + ciphertext
+    head = VAULT_ENC_MAGIC + salt + iv
+    mac = hmac.new(mac_key, head, hashlib.sha256)
+    envelope = io.BytesIO()
+    envelope.write(head + bytes(_VAULT_ENC_MAC_LEN))  # room for the MAC, which is known last
+
+    def take(chunk: bytes) -> None:
+        mac.update(chunk)
+        envelope.write(chunk)
+
+    _run_openssl_enc_fd(plaintext, take, enc_key=enc_key, salt=salt, iv=iv, decrypt=False)
+    envelope.seek(len(head))
+    envelope.write(mac.digest())
+    return envelope.getvalue()
 
 
 def decrypt_vault_bytes(envelope: bytes, key_bytes: bytes) -> bytes:
@@ -291,7 +337,7 @@ def decrypt_vault_bytes(envelope: bytes, key_bytes: bytes) -> bytes:
     min_len = len(VAULT_ENC_MAGIC) + _VAULT_ENC_SALT_LEN + _VAULT_ENC_IV_LEN + _VAULT_ENC_MAC_LEN + 16
     if not isinstance(envelope, (bytes, bytearray)) or len(envelope) < min_len:
         raise ValueError("Encrypted backup archive is truncated or malformed")
-    raw = bytes(envelope)
+    raw = bytes(envelope)  # no copy if it is `bytes` already
     if not raw.startswith(VAULT_ENC_MAGIC):
         raise ValueError("Encrypted backup archive has unrecognized magic header")
     off = len(VAULT_ENC_MAGIC)
@@ -301,13 +347,16 @@ def decrypt_vault_bytes(envelope: bytes, key_bytes: bytes) -> bytes:
     off += _VAULT_ENC_IV_LEN
     tag = raw[off : off + _VAULT_ENC_MAC_LEN]
     off += _VAULT_ENC_MAC_LEN
-    ciphertext = raw[off:]
+    ciphertext = memoryview(raw)[off:]
 
     enc_key, mac_key = _derive_vault_keys(bytes(key_bytes), salt)
-    expected_tag = hmac.new(mac_key, VAULT_ENC_MAGIC + salt + iv + ciphertext, hashlib.sha256).digest()
-    if not hmac.compare_digest(tag, expected_tag):
+    mac = hmac.new(mac_key, VAULT_ENC_MAGIC + salt + iv, hashlib.sha256)
+    mac.update(ciphertext)
+    if not hmac.compare_digest(tag, mac.digest()):
         raise ValueError("Encrypted backup HMAC verification failed (tampered archive or wrong key)")
-    return _run_openssl_enc_fd(ciphertext, enc_key=enc_key, salt=salt, iv=iv, decrypt=True)
+    plain = io.BytesIO()
+    _run_openssl_enc_fd(ciphertext, plain.write, enc_key=enc_key, salt=salt, iv=iv, decrypt=True)
+    return plain.getvalue()
 
 
 def is_encrypted_vault_file(path: Path) -> bool:
