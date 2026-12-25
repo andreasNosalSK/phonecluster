@@ -268,6 +268,27 @@ class TestAirHub(unittest.TestCase):
                 hub.control_sanitizer("ozone", "start")
         self.assertEqual((self.commands, hub.status()["sanitizers"]["ozone"]["active"]), ([], False))
 
+    def test_a_corrected_system_clock_neither_ends_a_purge_nor_prolongs_a_run(self) -> None:
+        answers = {"http_dispatch_fn": lambda *_a: (200, "{}"), "logging_enabled": False}
+        with mock.patch.object(self.mod.time, "time", return_value=self.now) as clock:
+            hub = self.mod.AirQualityHub(self.db, **answers)
+            self.addCleanup(hub.close)
+            self._start_ozone(hub)
+            hub.close()
+            hub = self.mod.AirQualityHub(self.db, **answers)  # after a power cut: OFF, then a purge of 20 minutes
+            self.addCleanup(hub.close)
+            hub.ingest({"pm2_5": 4})
+            clock.return_value += 3 * 3600  # now the time arrives from the network
+            snap = hub.tick()
+            self.assertEqual((snap["safe_to_enter"], snap["purge_active"], snap["stale_sources"]), (False, True, []))
+            hub.close()
+            clock.return_value -= 30 * 86400
+            hub = self.mod.AirQualityHub(self.db, **answers)
+            self.addCleanup(hub.close)
+            left = hub._sanitizer_state["ozone"]["purge_until"] - hub._clock()
+            self.assertTrue(0 < left <= 20 * 60, left)
+            self.assertAlmostEqual(hub.ingest({"pm2_5": 4})["latest"]["ts"], clock.return_value, delta=1)
+
 
 if __name__ == "__main__":
     unittest.main()

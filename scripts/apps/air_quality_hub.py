@@ -362,6 +362,13 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
+def steady_clock() -> Callable[[], float]:
+    """Seconds that go on evenly, also when the system clock is corrected: a Pi has the wrong time after a power cut."""
+    source = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)  # BOOTTIME also counts while a phone sleeps
+    offset = time.time() - time.clock_gettime(source)
+    return lambda: offset + time.clock_gettime(source)
+
+
 def _validate_mqtt_topic(topic: str, *, allow_internal: bool = False) -> str:
     t = str(topic or "").strip()
     if not _MQTT_TOPIC_RE.fullmatch(t) or "+" in t or "#" in t or "\x00" in t or t.startswith(("-", "$")):
@@ -706,7 +713,8 @@ class AirQualityHub:
         self.ha_mqtt_discovery = bool(ha_mqtt_discovery)
         self.logging_enabled = bool(logging_enabled)
         self.allow_public_urls = bool(allow_public_urls)
-        self._clock = clock or time.time
+        self._clock = clock or steady_clock()  # for everything that is measured
+        self._wall_clock = clock or time.time  # for everything that is shown or stored with a date
         self._mqtt_publish_override = mqtt_publish_fn
         self._http_dispatch_override = http_dispatch_fn
         if async_dispatch is None:
@@ -808,13 +816,18 @@ class AirQualityHub:
                 st["active"] = False
                 st["armed"] = False
                 st["last_abort_reason"] = "hub_restart_failsafe"
+                st["off_retry_at"] = 0.0
                 if dev.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES:
                     purge_sec = max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
                     st["state"] = "purging"
-                    st["purge_until"] = max(float(st.get("purge_until") or 0.0), now + purge_sec)
+                    st["purge_until"] = now + purge_sec
                 else:
                     st["state"] = "idle"
                 self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "startup_failsafe"}, force=True)
+                changed = True
+            elif st and st.get("state") == "purging":
+                # The saved time may come from a wrong clock. A full purge is right with any clock.
+                st["purge_until"] = now + max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
                 changed = True
         if changed:
             self._save_sanitizer_state_locked()
@@ -879,7 +892,7 @@ class AirQualityHub:
                     rows,
                 )
                 # Never later than the server clock, so a future-dated packet cannot wipe history
-                cutoff_ts = min(self._clock(), max(row[0] for row in rows)) - RETENTION_SEC
+                cutoff_ts = min(self._wall_clock(), max(row[0] for row in rows)) - RETENTION_SEC
                 self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff_ts,))
         except sqlite3.Error as exc:
             print(f"WARN: could not save {len(rows)} readings: {exc}", flush=True)
@@ -1071,7 +1084,7 @@ class AirQualityHub:
                 "printing_count": printing,
                 "paused_or_failed": paused_failed,
                 "active_materials": mats,
-                "updated_at": round(now, 2),
+                "updated_at": round(self._wall_clock(), 2),
             }
             snap = self._evaluate_and_dispatch_locked(now)
         self._publish_ha_if_enabled(snap)
@@ -1440,7 +1453,7 @@ class AirQualityHub:
                             self._note_sanitizer_off_locked(str(item[0].get("id")), False)
                         self.dispatch_log.appendleft(
                             {
-                                "ts": round(self._clock(), 2),
+                                "ts": round(self._wall_clock(), 2),
                                 "device_id": item[0].get("id", "?"),
                                 "type": item[0].get("type"),
                                 "transport": item[0].get("transport"),
@@ -1583,7 +1596,7 @@ class AirQualityHub:
                 )
 
         entry = {
-            "ts": round(self._clock(), 2),
+            "ts": round(self._wall_clock(), 2),
             "device_id": dev_id,
             "type": dev.get("type"),
             "transport": transport,
@@ -1652,7 +1665,7 @@ class AirQualityHub:
             self._last_fan_duty = target_pct
             self._mqtt_publish(
                 "printfarm/fan/cmd",
-                json.dumps({"fan_duty_pct": target_pct, "reason": advisory, "ts": int(self._clock())}),
+                json.dumps({"fan_duty_pct": target_pct, "reason": advisory, "ts": int(self._wall_clock())}),
             )
             if self.ha_mqtt_discovery:
                 self._mqtt_publish("phonecluster/aq/fan/percentage", str(target_pct), retain=True)
@@ -1729,7 +1742,7 @@ class AirQualityHub:
             return fv
 
         ts_opt = _opt_float(payload.get("ts"), "ts")
-        ts = ts_opt if ts_opt is not None else now_clock
+        ts = ts_opt if ts_opt is not None else self._wall_clock()
         raw_src = str(payload.get("zone") or payload.get("source") or "default").strip()[:48]
         source = raw_src if _ZONE_ID_RE.fullmatch(raw_src) else re.sub(r"[^A-Za-z0-9._-]", "_", raw_src)[:48] or "default"
 
