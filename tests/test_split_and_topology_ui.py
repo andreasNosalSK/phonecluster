@@ -138,7 +138,7 @@ class ComposeTests(Server):
         self.assertTrue(parts["cache"]["ports"][0]["inside_only"])
         self.assertFalse(parts["web"]["ports"][0]["inside_only"])
         self.assertEqual((plan["deploy"], plan["exists"], plan["fits"]), ("shop-stack", [], True))
-        self.assertEqual(sorted(self.inspected), sorted(["example/shop:1.0", "example/shop:1.0", "postgres:16", "redis:7"]))
+        self.assertEqual(sorted(self.inspected), ["example/shop:1.0", "postgres:16", "redis:7"], "each image once")
 
     def test_no_answer_holds_a_password(self) -> None:
         env = "DB_PASS=hunter2hunter2\nMAIL_URL=smtp://me:mailsecret@mail.example\nTAG=16\n"

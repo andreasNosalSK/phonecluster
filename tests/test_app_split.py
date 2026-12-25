@@ -7,6 +7,7 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -157,6 +158,18 @@ class TestSplit(unittest.TestCase):
             raise OSError("no network")
 
         self.assertTrue(any("could not check" in w for w in split(inspect=offline)["warnings"]))
+
+    def test_each_image_is_looked_up_once_and_side_by_side(self) -> None:
+        both, asked = threading.Barrier(2), []
+
+        def inspect(image: str) -> dict:
+            asked.append(image)
+            both.wait(10)  # fails when the second question only comes after the first answer
+            return {"arm64": True, "ports": [], "user": "1000"}
+
+        plan = split("services:\n  a:\n    image: x/a:1\n  b:\n    image: x/b:1\n  c:\n    image: x/a:1\n", inspect=inspect)
+        self.assertEqual(sorted(asked), ["x/a:1", "x/b:1"])
+        self.assertFalse(any("could not check" in w for w in plan["warnings"]))
 
     def test_ports_the_image_names(self) -> None:
         info = {"arm64": True, "ports": [7000], "user": "1000"}
