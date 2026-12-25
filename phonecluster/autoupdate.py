@@ -737,6 +737,66 @@ class AutoUpdateEngine:
         )
         if res.returncode != 0:
             raise RuntimeError(f"Master git checkout '{commit_sha[:12]}' failed: {(res.stderr or res.stdout).strip()[:300]}")
+        if hasattr(os, "sync"):
+            os.sync()  # git leaves the files it wrote in memory: a power cut soon after would leave them empty
+
+    def _repair_checkout(self, head: str, from_sha: str, to_sha: str) -> None:
+        """Finish or undo a switch between two versions that stopped halfway, so that the files match `head`.
+
+        Only files that differ between the two versions are touched. Git had already checked that the owner had
+        not changed those, or it would have refused to start.
+        """
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return run_hardened_git(
+                self.repo_root, ["--literal-pathspecs", *args], allow_local_remote=self.allow_local_remote)
+
+        index = self.repo_root / git("rev-parse", "--git-path", "index").stdout.strip()
+        index.with_name("index.lock").unlink(missing_ok=True)
+        if git("reset", "--quiet").returncode != 0:
+            index.unlink(missing_ok=True)  # damaged as well; git writes a new one
+            git("reset", "--quiet")
+        diff = git("diff", "--name-only", "--no-renames", "-z", from_sha, to_sha)
+        tree = git("ls-tree", "-r", "--name-only", "-z", head)
+        if diff.returncode != 0 or tree.returncode != 0:
+            raise RuntimeError(f"Cannot repair the interrupted update: {(diff.stderr or tree.stderr).strip()[:300]}")
+        wanted = set(tree.stdout.split("\0"))
+        changed = [name for name in diff.stdout.split("\0") if name]
+        for name in changed:
+            if name not in wanted:
+                (self.repo_root / name).unlink(missing_ok=True)
+        restore = [name for name in changed if name in wanted]
+        for start in range(0, len(restore), 200):
+            res = git("checkout", "--quiet", head, "--", *restore[start:start + 200])
+            if res.returncode != 0:
+                raise RuntimeError(f"Cannot repair the interrupted update: {(res.stderr or res.stdout).strip()[:300]}")
+
+    def _return_master_to(self, prev_sha: str, new_sha: str) -> None:
+        """Check out the previous version, also when git was stopped (a timeout) while it wrote the new one."""
+        try:
+            self._checkout_master_commit(prev_sha)
+        except RuntimeError:
+            head = self._git_head_sha()
+            if head not in {prev_sha, new_sha}:
+                raise
+            self._repair_checkout(head, prev_sha, new_sha)
+            self._checkout_master_commit(prev_sha)
+
+    def _interrupted_update(self, state: dict[str, Any]) -> dict[str, Any]:
+        """The update that a power cut or crash stopped, after repairing the files; {} when there is none."""
+        started = state.get("in_progress")
+        if not isinstance(started, dict):
+            state.pop("in_progress", None)
+            return {}
+        from_sha, to_sha = str(started.get("from_sha") or ""), str(started.get("to_sha") or "")
+        head = self._git_head_sha()
+        if not head:
+            return {}
+        if not _GIT_SHA_RE.fullmatch(from_sha) or not _GIT_SHA_RE.fullmatch(to_sha) or head not in {from_sha, to_sha}:
+            state.pop("in_progress")  # somebody chose another version by hand since then
+            return {}
+        LOG.warning("The update to %s was interrupted; repairing the files first.", started.get("to_ref"))
+        self._repair_checkout(head, from_sha, to_sha)
+        return started
 
     def _run_master_compile_and_import_gate(self) -> tuple[bool, str]:
         """Verify all Python modules compile cleanly and import in a fresh subprocess."""
@@ -880,6 +940,7 @@ class AutoUpdateEngine:
         self,
         *,
         prev_sha: str,
+        new_sha: str,
         prev_version: str,
         touched_nodes: list[NodeConfig],
         baseline_profiles: dict[str, list[str]],
@@ -890,7 +951,7 @@ class AutoUpdateEngine:
         rb: dict[str, Any] = {"master_reverted": False, "workers": {}, "vault_restored": False}
         if prev_sha:
             try:
-                self._checkout_master_commit(prev_sha)
+                self._return_master_to(prev_sha, new_sha)
                 rb["master_reverted"] = True
             except Exception as exc:
                 rb["master_error"] = str(exc)
@@ -988,6 +1049,8 @@ class AutoUpdateEngine:
             if unattended and not au.enabled and not force:
                 return {"ok": True, "status": "disabled", "message": "Auto-update is disabled (auto_update.enabled=false)"}
 
+            unfinished = {} if dry_run else self._interrupted_update(state)
+
             guard = getattr(self.controller, "ups_guard", None)
             power = guard.hold_reason() if guard is not None and unattended and not force else ""
             if power:
@@ -1046,7 +1109,8 @@ class AutoUpdateEngine:
                     raise RuntimeError(f"Cannot resolve commit SHA for tag '{selected_tag}'")
                 sig_detail = "unsigned_allowed_by_config"
 
-            prev_sha = self._git_head_sha() or str(state.get("current_sha") or "")
+            # After an interrupted update HEAD may already be the new version: go back to the one before it.
+            prev_sha = str(unfinished.get("from_sha") or "") or self._git_head_sha() or str(state.get("current_sha") or "")
             prev_ver = str(state.get("current_version") or normalize_version_tag(PACKAGE_VERSION))
 
             # Step 3: Probe online workers over strict pinned TLS + record active profiles
@@ -1125,7 +1189,12 @@ class AutoUpdateEngine:
             )
             snapshot_id = snapshot_rec["snapshot_id"]
 
-            # Step 5: Master checkout + compile/import sanity gate
+            # Step 5: Master checkout + compile/import sanity gate. Write down first where to go back to.
+            state["in_progress"] = {
+                "from_ref": prev_ver, "from_sha": prev_sha, "to_ref": selected_tag, "to_sha": target_sha,
+                "started_at": int(time.time()),
+            }
+            self._save_state(state)
             try:
                 self._checkout_master_commit(target_sha)
                 if getattr(au, "run_checks_before_sync", True):
@@ -1137,7 +1206,7 @@ class AutoUpdateEngine:
                 rb_err = ""
                 if prev_sha:
                     try:
-                        self._checkout_master_commit(prev_sha)
+                        self._return_master_to(prev_sha, target_sha)
                     except Exception as rb_exc:
                         rb_ok = False
                         rb_err = str(rb_exc)
@@ -1147,7 +1216,9 @@ class AutoUpdateEngine:
                     blocked.append(selected_tag)
                 state["blocked_refs"] = blocked
                 msg = f"Master pre-rollout check failed for {selected_tag}: {exc}"
-                if not rb_ok:
+                if rb_ok:
+                    state.pop("in_progress", None)
+                else:
                     msg += f" (CRITICAL: Master rollback to {prev_sha[:12]} also failed: {rb_err})"
                 self._record_alert(state, "master_update_failed", msg, ref=selected_tag)
                 out = {
@@ -1185,12 +1256,19 @@ class AutoUpdateEngine:
                     if au.rollback_on_health_failure:
                         rb_info = self._rollback_master_and_workers(
                             prev_sha=prev_sha,
+                            new_sha=target_sha,
                             prev_version=prev_ver,
                             touched_nodes=touched_workers,
                             baseline_profiles=baseline_profiles,
                             snapshot_id=snapshot_id,
                             health_timeout_sec=float(au.health_timeout_sec),
                         )
+                    master_back = not au.rollback_on_health_failure or bool(rb_info.get("master_reverted"))
+                    if master_back:
+                        state.pop("in_progress", None)
+                    else:
+                        msg += (f" (CRITICAL: the Master could not go back to {prev_ver}: "
+                                f"{rb_info.get('master_error') or 'its previous version is unknown'})")
                     blocked = list(state.get("blocked_refs") or [])
                     if selected_tag not in blocked:
                         blocked.append(selected_tag)
@@ -1198,7 +1276,8 @@ class AutoUpdateEngine:
                     self._record_alert(state, "canary_rollback", msg, ref=selected_tag, node_id=node.id)
                     out = {
                         "ok": False,
-                        "status": "rolled_back" if au.rollback_on_health_failure else "failed",
+                        "status": ("rollback_failed" if not master_back else
+                                   "rolled_back" if au.rollback_on_health_failure else "failed"),
                         "from_ref": prev_ver,
                         "to_ref": selected_tag,
                         "snapshot_id": snapshot_id,
@@ -1215,6 +1294,7 @@ class AutoUpdateEngine:
                 updated_ids.append(node.id)
 
             # Step 7: Success — monotonically advance min_allowed_version
+            state.pop("in_progress", None)
             state["current_version"] = selected_tag
             state["current_sha"] = target_sha
             new_sv = parse_semver_tag(selected_tag)
@@ -1271,11 +1351,14 @@ class AutoUpdateEngine:
         if True:
             au = self._au_cfg()
             state = self.load_state()
+            unfinished = self._interrupted_update(state)
             snap_rec: dict[str, Any] | None = None
             if snapshot_id:
                 snap_rec = self.vault.get_snapshot(snapshot_id)
                 if not to_ref:
                     to_ref = str(snap_rec.get("from_ref") or "")
+            if not to_ref:
+                to_ref = str(unfinished.get("from_ref") or "")
             if not to_ref:
                 # Pick previous ref from last_run or latest snapshot
                 lr = state.get("last_run") or {}
@@ -1324,6 +1407,7 @@ class AutoUpdateEngine:
                 sid = snapshot_id or str(snap_rec["snapshot_id"])  # type: ignore[index]
                 vault_res = self.vault.restore_snapshot(sid, source="auto")
 
+            state.pop("in_progress", None)
             state["current_version"] = to_ref
             state["current_sha"] = target_sha
             vault_ok = True if vault_res is None else bool(vault_res.get("ok"))

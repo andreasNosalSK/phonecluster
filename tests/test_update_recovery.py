@@ -140,6 +140,108 @@ class RenamedTagTests(UpdateFixture):
         self.assertIn("v1.1.0", detail)
 
 
+class InterruptedUpdateTests(UpdateFixture):
+    def _cut_power_at(self, wanted_path: str) -> None:
+        def cut(node, path, payload):
+            if path == wanted_path:
+                raise PowerCut
+        self.hook = cut
+        with self.assertRaises(PowerCut):
+            self.engine().run(trigger="timer")
+        self.hook = lambda node, path, payload: None
+
+    def _half_written(self) -> None:
+        """What git leaves behind when it dies while it writes files: new files, old index, its lock."""
+        (self.master / "phonecluster" / "__init__.py").write_text("", encoding="utf-8")
+        (self.master / "phonecluster" / "new_in_v1_1_0.py").write_text("half", encoding="utf-8")
+        (self.master / ".git" / "index.lock").write_text("", encoding="utf-8")
+
+    def test_a_failed_retry_after_a_power_cut_goes_back_to_the_version_before_both(self) -> None:
+        self.release("v1.1.0")
+        self._cut_power_at("/update/apply")
+
+        def broken(node, path, payload):
+            if path == "/health" and self.phones[node.id] == self.commits["v1.1.0"]:
+                return 500, {"error": "does not start"}
+        self.hook = broken
+        with mock.patch("phonecluster.autoupdate.PACKAGE_VERSION", "1.1.0"):  # the Master restarted on the new code
+            res = self.engine().run(trigger="timer")
+        self.assertEqual(res["status"], "rolled_back", res)
+        self.assertEqual(self.head(), self.commits["v1.0.0"])
+        self.assertIn("1.0.0", self.code_on_disk())
+        self.assertEqual(self.phones["phone1"], self.commits["v1.0.0"])
+
+    def test_the_next_run_finishes_an_update_that_a_power_cut_stopped(self) -> None:
+        self.release("v1.1.0")
+        self._cut_power_at("/update/reload")
+        with mock.patch("phonecluster.autoupdate.PACKAGE_VERSION", "1.1.0"):
+            res = self.engine().run(trigger="timer")
+        self.assertEqual(res["status"], "updated", res)
+        self.assertEqual(set(self.phones.values()), {self.commits["v1.1.0"]})
+        self.assertNotIn("in_progress", self.engine().load_state())
+
+    def test_a_checkout_cut_halfway_does_not_stop_later_updates(self) -> None:
+        self.release("v1.1.0")
+        engine = self.engine()
+
+        def half_checkout(sha: str) -> None:
+            self._half_written()
+            raise PowerCut
+
+        (self.master / "notes.txt").write_text("mine", encoding="utf-8")
+        with mock.patch.object(engine, "_checkout_master_commit", side_effect=half_checkout), self.assertRaises(PowerCut):
+            engine.run(trigger="timer")
+        res = self.engine().run(trigger="timer")
+        self.assertEqual(res["status"], "updated", res)
+        self.assertEqual(self.head(), self.commits["v1.1.0"])
+        self.assertIn("1.1.0", self.code_on_disk())
+        self.assertEqual(self.git(self.master, "status", "--porcelain"), "?? notes.txt")
+
+
+    def test_git_stopped_by_its_time_limit_is_undone_at_once(self) -> None:
+        self.release("v1.1.0")
+        engine = self.engine()
+        real, calls = engine._checkout_master_commit, []
+
+        def checkout(sha: str) -> None:
+            calls.append(sha)
+            if len(calls) == 1:
+                self._half_written()
+                raise subprocess.TimeoutExpired("git", 30)
+            real(sha)
+
+        with mock.patch.object(engine, "_checkout_master_commit", side_effect=checkout):
+            res = engine.run(trigger="timer")
+        self.assertEqual(res["status"], "rolled_back", res)
+        self.assertIn("1.0.0", self.code_on_disk())
+        self.assertEqual(self.git(self.master, "status", "--porcelain"), "")
+
+    def test_the_owners_own_change_survives_a_refused_update(self) -> None:
+        self.release("v1.1.0")
+        (self.master / "phonecluster" / "__init__.py").write_text("# mine\n", encoding="utf-8")
+        res = self.engine().run(trigger="timer")
+        self.assertEqual(res["status"], "rolled_back", res)
+        self.assertEqual(self.code_on_disk(), "# mine\n")
+
+    def test_a_master_that_cannot_go_back_says_so_and_is_repaired_by_the_next_run(self) -> None:
+        self.release("v1.1.0")
+        self.hook = lambda node, path, payload: (500, {"error": "no"}) if path == "/update/apply" else None
+        engine = self.engine()
+        with mock.patch.object(engine, "_return_master_to", side_effect=RuntimeError("disk is read-only")):
+            res = engine.run(trigger="timer")
+        self.assertEqual((res["ok"], res["status"]), (False, "rollback_failed"), res)
+        self.assertIn("disk is read-only", res["message"])
+        self.assertEqual(self.engine().load_state()["in_progress"]["from_sha"], self.commits["v1.0.0"])
+
+    def test_rollback_after_an_interrupted_update_goes_to_the_version_before_it(self) -> None:
+        self.release("v1.1.0")
+        self._cut_power_at("/update/apply")
+        res = self.engine().rollback()
+        self.assertEqual((res["ok"], res["to_ref"]), (True, "v1.0.0"), res)
+        self.assertEqual(self.head(), self.commits["v1.0.0"])
+        self.assertNotIn("in_progress", self.engine().load_state())
+
+
 class NonsenseAnswerTests(UpdateFixture):
     def test_half_an_answer_while_the_phone_restarts_is_asked_again(self) -> None:
         self.release("v1.1.0")
