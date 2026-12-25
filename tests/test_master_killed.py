@@ -1,4 +1,4 @@
-"""The Master is killed at every single step of an upgrade, a rollback and a failover, and then started again.
+"""The Master is killed at every single step of an upgrade, a rollback, a failover and a move, and then started again.
 
 "Step" means each file it writes and each request to a phone, once just before it and once just after it.
 """
@@ -9,10 +9,12 @@ import unittest
 from typing import Any, Callable
 from unittest import mock
 
+import test_app_moves as moves
 import test_app_upgrades as upgrades
 import test_failover_backups as failovers
 from phonecluster import app_backups, apps, failover, state_vault
 from phonecluster.app_upgrades import UpgradeRefused
+from phonecluster.config import load_config, save_config
 
 
 class Killed(BaseException):
@@ -168,6 +170,57 @@ class FailoverKilledTests(unittest.TestCase):
 
     def test_restore(self) -> None:
         self.assertGreater(self.check("db"), 10)
+
+
+class MoveKilledTests(unittest.TestCase):
+    def test_move(self) -> None:
+        for at in range(1, 200):
+            fx = moves.MoveTests()
+            fx.setUp()
+            try:
+                fx.ctrl.config.ingress_routes = [fx.route(29120, enabled=False)]
+                save_config(fx.ctrl.config, fx.path)
+                killer = Killer(at)
+                ask = fx.apps._worker_request
+                with killer:
+                    fx.apps._worker_request = killer.wrap(ask)
+                    fx.move(save_config_fn=killer.wrap(lambda: save_config(fx.ctrl.config, fx.path)))
+                fx.apps._worker_request = ask
+                if not killer.dead:
+                    self.assertGreater(at, 10)
+                    return
+                with self.subTest(killed_at=at):
+                    self.after_restart(fx)
+            finally:
+                fx.doCleanups()
+        raise AssertionError("it never ended")
+
+    def after_restart(self, fx: Any) -> None:
+        """The owner repeats the command, and does what the answer says."""
+        fx.ctrl.config = load_config(fx.path)
+        rec = fx.record()
+        self.assertIsNotNone(fx.workers[rec["node_id"]])  # the app is where the Master looks for it
+        if rec.get("pending_move"):
+            with self.assertRaisesRegex(ValueError, "Use --finish or --cancel"):
+                fx.move()
+            if fx.workers["new"] is None:  # it never got there, so there is nothing to finish
+                self.assertFalse(fx.move(finish=True)["ok"])
+                self.assertTrue(fx.move(cancel=True)["ok"])
+                self.assertEqual((fx.record()["node_id"], fx.workers["old"]["status"]), ("old", "running"))
+                self.assertTrue(fx.move()["ok"])
+            else:
+                self.assertTrue(fx.move(finish=True)["ok"])
+        elif rec.get("previous_copy"):
+            with self.assertRaisesRegex(ValueError, "pc apps remove example --node old"):
+                fx.move(target_node="old")
+            fx.apps.service_action("example", "remove", node_id="old", config_path=fx.path, ingress_manager=fx.manager)
+        elif rec["node_id"] == "old":
+            self.assertTrue(fx.move()["ok"])
+        self.assertEqual((fx.workers["old"], fx.workers["new"]["status"]), (None, "running"))
+        rec = fx.record()
+        self.assertEqual((rec["node_id"], rec["deployment_id"]), ("new", fx.workers["new"]["deployment_id"]))
+        self.assertFalse({"pending_move", "previous_copy"} & set(rec), rec)
+        self.assertEqual([r.target_node for r in load_config(fx.path).ingress_routes], ["new"])
 
 
 if __name__ == "__main__":
