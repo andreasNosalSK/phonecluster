@@ -333,9 +333,18 @@ class SelfTest:
         while True:
             after = self.ops.health(node)
             instance = str(after.health.get("worker_instance") or "") if after.online else ""
-            if after.online and (not old_instance or (instance and instance != old_instance)):
+            back = after.online and (not old_instance or bool(instance and instance != old_instance))
+            # A phone answers before its apps are up, and says which ones still wait for their turn.
+            starting = sorted(str(s.get("name")) for s in (after.health.get("managed_services") or [])
+                              if isinstance(s, dict) and s.get("starting")) if back else []
+            if back and not starting:
                 break
             if self.clock() >= deadline:
+                if back:
+                    self._add(STEP_RESTART, FAIL, node.id,
+                              f"Back online, but still starting after {self.restart_timeout:.0f}s: {', '.join(starting)}",
+                              f"Wait a few minutes, then check `pc apps ps` and `pc apps logs <app> --node {node.id}`.")
+                    return
                 why = after.error if not after.online else "it still reports the old daemon instance"
                 self._add(STEP_RESTART, FAIL, node.id, f"The worker did not come back within {self.restart_timeout:.0f}s: {why}",
                           f"Look at the phone (Termux open? `pc doctor`), then `pc sync --node {node.id}`.")

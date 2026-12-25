@@ -56,6 +56,7 @@ class FakeWorker:
     restart_ok: bool = True
     comes_back: bool = True
     services_resume: bool = True
+    starting_polls: int = 0  # so many health answers after a restart say that the apps still start
     instance: str = "a1"
     app_running: bool = False
     services: list[str] = field(default_factory=lambda: ["homeassistant"])
@@ -95,6 +96,9 @@ class FakeOps:
         if not w.online:
             return Health(False, error=w.error or "timed out")
         svcs = [{"name": s, "status": "running"} for s in w.services]
+        if w.starting_polls and w.instance == "b2":  # restarted, and its apps take a while
+            w.starting_polls -= 1
+            svcs = [{"name": s, "status": "restarting", "starting": True} for s in w.services]
         if w.app_running:
             svcs.append({"name": TEST_APP_NAME, "status": "running"})
         h = {"worker_instance": w.instance, "managed_services": svcs}
@@ -332,6 +336,18 @@ class SelfTestRunnerTests(unittest.TestCase):
         # The restart happens while the app is deployed, and the app is removed afterwards.
         order = [c for c in ops.calls if c[0] in MUTATING and c[1] == "node1"]
         self.assertEqual([c[0] for c in order], ["deploy_test_app", "run_job", "restart_worker", "remove_test_app"])
+
+    def test_reboot_test_waits_for_apps_that_are_still_starting(self):
+        ops = FakeOps(FakeWorker("node1", starting_polls=3))
+        report, _ = run(ops, reboot_test=True)
+        self.assertEqual(statuses(report, STEP_RESTART), {"node1": PASS})
+        self.assertEqual(ops.workers["node1"].starting_polls, 0)
+        ops = FakeOps(FakeWorker("node1", starting_polls=999))
+        report, _ = run(ops, reboot_test=True, restart_timeout=0)
+        restart = next(r for r in report["results"] if r["step"] == STEP_RESTART)
+        self.assertEqual(restart["status"], FAIL)
+        self.assertIn("still starting", restart["detail"])
+        self.assertIn("homeassistant", restart["detail"])
 
     def test_reboot_test_failures(self):
         for worker, phrase in (
