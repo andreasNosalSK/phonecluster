@@ -73,6 +73,7 @@ ANALYTICS_ROWS = 120  # readings behind the averages, the forecast and the graph
 DB_FLUSH_SEC = 300.0  # readings go to the database in one write per 5 minutes, to spare the phone's flash
 HA_STATE_REPEAT_SEC = 300.0  # an unchanged state goes to MQTT again after this long (the broker may have restarted)
 HA_STATE_RETRY_SEC = 10.0
+SANITIZER_OFF_RETRY_SEC = 10.0
 REDACTED_VALUE = "***REDACTED***"
 
 _DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -776,30 +777,34 @@ class AirQualityHub:
         if self.ha_mqtt_discovery and self.mqtt_host:
             self.publish_ha_discovery()
 
-    def _save_sanitizer_state_locked(self) -> None:
+    def _save_sanitizer_state_locked(self) -> bool:
         try:
             _atomic_write_json(self.sanitizer_state_path, self._sanitizer_state, mode=0o600)
+            return True
         except OSError:
-            pass
+            return False
 
     def _load_sanitizer_state_and_failsafe(self) -> None:
         now = self._clock()
-        if self.sanitizer_state_path.is_file():
-            try:
-                raw = json.loads(self.sanitizer_state_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for dev_id, st in raw.items():
-                        if isinstance(st, dict) and dev_id in self.devices:
-                            self._sanitizer_state[dev_id] = dict(st)
-            except (OSError, ValueError):
-                pass
+        try:
+            raw = json.loads(self.sanitizer_state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON object")
+        except FileNotFoundError:
+            raw = {}
+        except (OSError, ValueError) as exc:
+            print(f"WARN: {self.sanitizer_state_path.name} is damaged ({exc}); switching every sanitizer off", flush=True)
+            raw = {k: {"active": True} for k, dev in self.devices.items() if dev.get("type") == "air_sanitizer"}
+        for dev_id, st in raw.items():
+            if isinstance(st, dict) and dev_id in self.devices:
+                self._get_sanitizer_state_locked(dev_id).update(st)
         # Fail-safe startup: send OFF to any previously active sanitizer & preserve active purge window
         changed = False
         for dev_id, dev in self.devices.items():
             if dev.get("type") != "air_sanitizer":
                 continue
             st = self._sanitizer_state.get(dev_id)
-            if st and st.get("active"):
+            if st and (st.get("active") or st.get("off_failed")):
                 st["active"] = False
                 st["armed"] = False
                 st["last_abort_reason"] = "hub_restart_failsafe"
@@ -1272,6 +1277,7 @@ class AirQualityHub:
                 "max_stop_at": 0.0,
                 "purge_until": 0.0,
                 "last_abort_reason": "",
+                "off_failed": False,  # the last OFF did not arrive: it is sent again until it does
             }
         return self._sanitizer_state[dev_id]
 
@@ -1333,6 +1339,10 @@ class AirQualityHub:
                 st["max_stop_at"] = now + max_rt_sec
                 st["purge_until"] = 0.0
                 st["last_abort_reason"] = ""
+                if not self._save_sanitizer_state_locked():
+                    # After a power cut nobody would know that it has to be switched off.
+                    st.update(active=False, state="idle", last_abort_reason="state_not_saved")
+                    raise PermissionError(f"Sanitizer '{clean_id}' not started: its state cannot be saved (disk full or read-only?)")
                 self._dispatch_device_locked(
                     dev,
                     {"on": True, "state": "on", "max_runtime_min": dev.get("max_runtime_min", 15.0)},
@@ -1399,6 +1409,14 @@ class AirQualityHub:
                     st["state"] = "idle"
                     st["purge_until"] = 0.0
                     changed = True
+            if st.get("off_failed") and not st["active"]:
+                # It may still be running, so no timer makes the room safe.
+                if is_open_hazard:
+                    any_purge = True
+                    safe_to_enter = False
+                if dispatch and now >= st.get("off_retry_at", 0.0):
+                    st["off_retry_at"] = now + SANITIZER_OFF_RETRY_SEC
+                    self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "off_retry"}, force=True)
         if changed:
             self._save_sanitizer_state_locked()
         return any_purge, safe_to_enter
@@ -1418,6 +1436,8 @@ class AirQualityHub:
                     self._execute_device_dispatch(item[0], item[1], item[2])
                 except Exception as exc:
                     with self._lock:
+                        if item[0].get("type") == "air_sanitizer" and item[1].get("on") is False:
+                            self._note_sanitizer_off_locked(str(item[0].get("id")), False)
                         self.dispatch_log.appendleft(
                             {
                                 "ts": round(self._clock(), 2),
@@ -1573,9 +1593,25 @@ class AirQualityHub:
         }
         with self._lock:
             self.dispatch_log.appendleft(entry)
+            if dev.get("type") == "air_sanitizer" and cmd_payload.get("on") is False:
+                self._note_sanitizer_off_locked(dev_id, ok)
             if not ok and self._last_dispatched_sig.get(dev_id) == sig:
                 # Allow retry on next cycle if this dispatch failed transiently
                 self._last_dispatched_sig.pop(dev_id, None)
+
+    def _note_sanitizer_off_locked(self, dev_id: str, ok: bool) -> None:
+        """Remember an OFF that did not arrive. Once it does, the purge starts anew: the device ran until now."""
+        dev, st = self.devices.get(dev_id), self._sanitizer_state.get(dev_id)
+        if dev is None or st is None or st.get("active") or bool(st.get("off_failed")) == (not ok):
+            return
+        now = self._clock()
+        st["off_failed"] = not ok
+        if not ok:
+            st["off_retry_at"] = now + SANITIZER_OFF_RETRY_SEC
+        elif dev.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES:
+            st["state"] = "purging"
+            st["purge_until"] = now + max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+        self._save_sanitizer_state_locked()
 
     def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any], *, force: bool = False) -> bool:
         """Dispatch command via device's configured transport with duplicate-command suppression."""
@@ -1972,7 +2008,13 @@ class AirQualityHub:
         )
 
         # Build human-readable advisory
-        if any_purge:
+        not_off = [
+            k for k, st in self._sanitizer_state.items()
+            if st.get("off_failed") and not st["active"] and self.devices.get(k, {}).get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES
+        ]
+        if not_off:
+            advisory = f"SANITIZER {', '.join(not_off)} DID NOT TAKE THE OFF COMMAND and may still run — DO NOT ENTER; cut its power by hand."
+        elif any_purge:
             advisory = "POST-SANITIZATION PURGE ACTIVE — Exhaust forced to 100%; DO NOT ENTER until purge completes."
         elif emergency_override:
             advisory = f"EMERGENCY HAZARD OVERRIDE ({dominant}) — Overrode manual hold; exhaust at 100%."

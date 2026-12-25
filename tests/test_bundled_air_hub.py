@@ -206,6 +206,68 @@ class TestAirHub(unittest.TestCase):
             thread.join(10)
         self.assertFalse(thread.is_alive())
 
+    def _ozone_hub(self, answers: Any, **kwargs: Any) -> Any:
+        """A hub whose ozone generator records each command it gets; `answers()` says whether it is reachable."""
+        def http(_method: str, _url: str, _headers: Any, body: bytes) -> tuple[int, str]:
+            if not answers():
+                return 503, "unreachable"
+            self.commands.append(json.loads(body)["on"])
+            return 200, "{}"
+
+        self.commands: list[bool] = []
+        return self._hub(http_dispatch_fn=http, logging_enabled=False, **kwargs)
+
+    @staticmethod
+    def _start_ozone(hub: Any) -> None:
+        hub.register_device({
+            "id": "ozone", "type": "air_sanitizer", "sanitizer_type": "ozone_open", "transport": "http_rest",
+            "url": "http://192.168.1.9/relay", "max_runtime_min": 15, "exhaust_purge_min": 20,
+        })
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("ozone", "arm")
+        hub.control_sanitizer("ozone", "start")
+
+    def test_an_off_command_that_got_lost_is_sent_again_and_the_room_is_not_called_safe(self) -> None:
+        reachable = True
+        hub = self._ozone_hub(lambda: reachable)
+        self._start_ozone(hub)
+        reachable = False
+        for _ in range(8):  # two hours, far longer than the purge
+            self.now += 900
+            snap = hub.tick()
+        self.assertEqual(self.commands, [True])
+        self.assertEqual((snap["safe_to_enter"], snap["target_pct"]), (False, 100))
+        self.assertIn("DO NOT ENTER", snap["advisory"])
+
+        again = self._ozone_hub(lambda: reachable)  # a restart does not forget it either
+        self.assertFalse(again.tick()["safe_to_enter"])
+        reachable = True
+        self.now += 60
+        again.tick()
+        self.assertEqual(self.commands, [False])
+        self.now += 19 * 60
+        self.assertFalse(again.tick()["safe_to_enter"])  # the purge counts from the moment it was really off
+        self.now += 2 * 60
+        self.assertTrue(again.tick()["safe_to_enter"])
+        self.assertEqual(self.commands, [False])
+
+    def test_a_damaged_state_file_switches_the_sanitizer_off(self) -> None:
+        self._start_ozone(self._ozone_hub(lambda: True))
+        for damage in ("", "[]", '{"ozone": {"acti'):
+            with self.subTest(damage=damage), mock.patch("builtins.print"):
+                (self.db.parent / "sanitizer_state.json").write_text(damage, encoding="utf-8")
+                hub = self._ozone_hub(lambda: True)
+                self.assertEqual(self.commands, [False])
+                self.assertFalse(hub.status()["safe_to_enter"])
+
+    def test_a_sanitizer_does_not_start_when_its_state_cannot_be_saved(self) -> None:
+        hub = self._ozone_hub(lambda: True)
+        with mock.patch.object(self.mod, "_atomic_write_json", side_effect=OSError(28, "No space left on device")):
+            hub.devices["ozone"] = {"id": "ozone", "type": "air_sanitizer", "transport": "http_rest", "url": "http://192.168.1.9/relay"}
+            with self.assertRaisesRegex(PermissionError, "disk full"):
+                hub.control_sanitizer("ozone", "start")
+        self.assertEqual((self.commands, hub.status()["sanitizers"]["ozone"]["active"]), ([], False))
+
 
 if __name__ == "__main__":
     unittest.main()
