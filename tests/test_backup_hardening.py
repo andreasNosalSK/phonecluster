@@ -5,6 +5,7 @@ import base64
 import gzip
 import io
 import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -19,9 +20,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_backup_offsite import KEY, OffsiteFixture  # noqa: E402
 from test_failover_backups import ClusterFixture  # noqa: E402
 
-from phonecluster.backup_verify import verify_backup_archive  # noqa: E402
+from phonecluster.backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups  # noqa: E402
 from phonecluster.config import NodeConfig  # noqa: E402
 from phonecluster.master import NodeSnapshot  # noqa: E402
+from phonecluster.master_standby import StandbyConfig, sync_to_standby  # noqa: E402
 from phonecluster.secrets_store import EncryptedSecretsStore, reconcile_secret_hydration  # noqa: E402
 from phonecluster.state_vault import (  # noqa: E402
     StateVault,
@@ -376,6 +378,31 @@ class AppBackupTests(OffsiteFixture):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["snapshot_id"], settings.name.split(".")[1])
         self.assertFalse(self.off.fetch_settings(snap)["ok"])
+
+
+class StandbyTests(ClusterFixture):
+    def test_damaged_settings_do_not_replace_the_good_copy_on_the_standby(self):
+        sent = []
+
+        def sync():
+            return sync_to_standby(None, StandbyConfig(standby_host="127.0.0.1"), config_dir=self.cfg_path.parent,
+                                   key_bytes=KEY, transport_fn=lambda _cfg, data, _sha: sent.append(data) or {"ok": True})
+
+        self.place("db", "w1")
+        self.assertTrue(sync()["ok"])
+        for name in ("cluster.json", "apps_state.json"):
+            path = self.cfg_path.parent / name
+            good = path.read_bytes()
+            for bad in (b"", bytes(len(good)), good[:-9], b"[]"):
+                with self.subTest(name, bad=bad[:20]):
+                    path.write_bytes(bad)
+                    with self.assertRaisesRegex(ValueError, name):
+                        sync()
+            path.write_bytes(good)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sync()["ok"])
+
+
 
 
 if __name__ == "__main__":

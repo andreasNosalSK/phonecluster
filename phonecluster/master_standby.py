@@ -208,6 +208,18 @@ def _read_regular_file(path: Path) -> bytes | None:
     return path.read_bytes()
 
 
+def _require_readable(path: Path, data: bytes) -> None:
+    """The standby keeps one copy. A damaged file must not take the place of the last good one."""
+    try:
+        raw = json.loads(data.decode("utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("it holds no settings")
+        if path.name == "cluster.json":
+            ClusterConfig.from_dict(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{path} is damaged, so the standby keeps its last copy: {exc}") from None
+
+
 def build_standby_bundle(
     config_dir: Path | str,
     *,
@@ -234,6 +246,8 @@ def build_standby_bundle(
             if s_root.is_dir() and not s_root.is_symlink():
                 data = _read_regular_file(s_root / fname)
         if data is not None:
+            if fname.endswith(".json"):
+                _require_readable(cfg_root / fname, data)
             entries[f"config/{fname}"] = data
 
     if "config/cluster.json" not in entries:
