@@ -98,7 +98,7 @@ host = "" if closing else argv[argv.index("--") + 1]
 batch = "BatchMode=yes" in argv
 with open(root / "calls", "a") as fh:
     fcntl.flock(fh, fcntl.LOCK_EX)
-    fh.write(json.dumps({"host": host, "path": str(path), "batch": batch, "limit": "ConnectTimeout=10" in argv, "command": argv[-1]}) + chr(10))
+    fh.write(json.dumps({"host": host, "path": str(path), "batch": batch, "limit": "ConnectTimeout=10" in argv and "ServerAliveInterval=15" in argv, "command": argv[-1]}) + chr(10))
 if closing:
     path.unlink()
     sys.exit(0)
@@ -110,6 +110,18 @@ if not path.exists():
 sys.stdin.buffer.read()
 if does == "full":
     sys.exit("No space left on " + host)
+if does.startswith("floods ") and does[7:] in argv[-1]:  # stops by itself, so that the test ends either way
+    sent = 0
+    try:
+        while sent < 40_000_000:
+            sent += os.write(1, b"a" * 65536)
+    except OSError:
+        pass
+    (root / "sent").write_text(str(sent))
+    sys.exit(1)
+if does == "controls the terminal":
+    for fd in (1, 2) if argv[-1].startswith("bash -s") else ():
+        os.write(fd, b"before\\x1b]52;c;ZXZpbA==\\x07 after\\xc2\\x9b2J" + bytes([10]))
 if does == "hang":
     while path.exists():
         time.sleep(0.02)
@@ -136,6 +148,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
 
     def _start(self, count: int, phones: dict[str, str]) -> subprocess.Popen:
         self.hosts = [f"192.0.2.{20 + i}" for i in range(count)]
+        self.cfg.unlink(missing_ok=True)
         save_config(create_default_config(master_host="192.0.2.10", worker_hosts=self.hosts), self.cfg)
         env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.root / "t"),
                "PC_TEST_ROOT": str(self.root), "PC_TEST_PHONES": json.dumps(phones)}
@@ -188,6 +201,39 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         self.assertIn("sync failed for: node1 node3 (", err.splitlines()[-1])  # not buried under the later phones
         self.assertEqual(lines, self._report(1)[:1] + self._report(2) + self._report(3)[:1] + self._report(4))
         self.assertEqual({c["host"] for c in self._calls()} - {""}, set(self.hosts[:4]))
+
+    def test_a_phone_that_never_stops_sending_cannot_fill_the_master(self) -> None:
+        for command in ("config_transfer", "workertls ensure", "bash -s"):
+            for count in (1, 2):  # alone, and side by side with another phone
+                if (count, command) == (1, "bash -s"):
+                    continue  # goes to the terminal, nothing is kept
+                with self.subTest(command, phones=count):
+                    self._sync(count, {"192.0.2.20": "floods " + command})
+                    self.assertLess(int((self.root / "sent").read_text()), 20_000_000)
+
+    def test_a_phone_cannot_control_the_terminal(self) -> None:
+        for count in (1, 2):
+            with self.subTest(phones=count):
+                proc = self._start(count, {"192.0.2.20": "controls the terminal"})
+                out, err = proc.communicate(timeout=60)
+                for text in (out, err):
+                    self.assertIn("before", text)
+                    self.assertIn("after", text)
+                    self.assertNotIn("\x1b", text)
+                    self.assertNotIn("\x9b", text)
+
+    def test_progress_is_shown_while_the_sync_still_runs(self) -> None:
+        proc = self._start(1, {"192.0.2.20": "hang"})
+        try:
+            self.assertIn("Syncing 'node1'", proc.stdout.readline())  # the phone hangs until its socket goes
+            self.assertIsNone(proc.poll())
+        finally:
+            end = time.monotonic() + 30
+            while not (socks := list((self.root / "t").glob("pcs.*/[0-9]"))) and time.monotonic() < end:
+                time.sleep(0.02)
+            for sock in socks:
+                sock.unlink()
+            proc.communicate(timeout=60)
 
     def test_an_interrupted_sync_closes_every_connection(self) -> None:
         proc = self._start(3, dict.fromkeys(("192.0.2.20", "192.0.2.21", "192.0.2.22"), "hang"))
