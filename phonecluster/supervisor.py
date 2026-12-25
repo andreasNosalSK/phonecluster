@@ -4368,8 +4368,17 @@ class ServiceSupervisor:
                     self._await_start_locked(svc)
                 to_start = []
         for name in to_start:
+            op_lock = self._service_op_lock(name)
+            if not op_lock.acquire(timeout=APP_BUSY_WAIT_SEC):
+                continue  # somebody deploys, starts or removes it right now
             try:
-                self._start_service_internal(name)
+                with self._lock:
+                    svc = self._services.get(name)
+                    wanted = svc is not None and svc.desired_state == "running" and svc.status == "stopped"
+                if wanted:
+                    self._start_service_internal(name)
             except Exception as exc:
                 LOG.warning("Post-reload reconcile start failed for '%s': %s", name, exc)
+            finally:
+                op_lock.release()
         return {"reconciled": True, "services": self.list_services()}

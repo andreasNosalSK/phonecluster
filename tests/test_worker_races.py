@@ -70,5 +70,36 @@ class HotPhoneTests(test_worker_start.StartFixture):
         self.assertEqual((self.eng.begun, self.status()["web"]), ([], "stopped"))
 
 
+class ReloadTests(test_worker_start.StartFixture):
+    def test_a_reload_leaves_an_app_alone_that_is_being_deployed(self) -> None:
+        gate = self.eng.gates["web"] = threading.Event()
+        self.addCleanup(gate.set)
+        deploy = threading.Thread(target=self.deploy, args=(self.sup, "web", "web:2"), daemon=True)
+        deploy.start()
+        soon(lambda: "web" in self.eng.begun, "the deploy")
+        with mock.patch.object(supervisor, "APP_BUSY_WAIT_SEC", 0.05):
+            t = threading.Thread(target=self.sup.reconcile_from_disk, daemon=True)
+            t.start()
+            soon(lambda: not t.is_alive() or self.eng.begun.count("web") > 1, "the reload")
+        self.assertEqual(self.eng.begun.count("web"), 1, "two starts of one app at the same time")
+        gate.set()
+        deploy.join(5)
+
+    def test_a_reload_does_not_start_an_app_that_was_stopped_meanwhile(self) -> None:
+        real = self.sup._start_service_internal
+
+        def start(name: str, **kw):
+            if name == "api":  # the first one to start; meanwhile somebody stops the next
+                self.sup.service_action("web", {"action": "stop"})
+            return real(name, **kw)
+
+        with mock.patch.object(self.sup, "_start_service_internal", start):
+            for name in ("api", "web", "zdb"):
+                self.sup._services[name].status = "stopped"
+            self.sup._services = {n: self.sup._services[n] for n in ("api", "web", "zdb")}
+            self.sup.reconcile_from_disk()
+        self.assertEqual(self.eng.begun, ["api", "zdb"])
+
+
 if __name__ == "__main__":
     unittest.main()
