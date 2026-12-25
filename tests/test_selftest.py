@@ -260,8 +260,47 @@ class SelfTestRunnerTests(unittest.TestCase):
             test = SelfTest(ops, sleep=lambda _s: None, poll_interval=0)
             with self.assertRaises(type(exc)):
                 test.run()
-            self.assertEqual(ops.called("remove_test_app"), ["node1"])
-            self.assertFalse(ops.workers["node1"].app_running)
+            # node2 is tested at the same time; wherever the app was installed, it is removed again.
+            self.assertIn("node1", ops.called("remove_test_app"))
+            self.assertEqual(sorted(ops.called("remove_test_app")), sorted(ops.called("deploy_test_app")))
+            self.assertFalse(any(w.app_running for w in ops.workers.values()))
+
+    def test_four_phones_are_tested_at_once_and_reported_in_order(self):
+        class Ops(FakeOps):
+            together = threading.Barrier(4)
+
+            def deploy_test_app(self, node, port):
+                self.together.wait(timeout=20)  # returns only when four installs run at the same time
+                return super().deploy_test_app(node, port)
+
+        ops = Ops(*(FakeWorker(f"node{i}") for i in range(1, 9)))
+        report, _ = run(ops)
+        self.assertTrue(report["ok"], report)
+        nodes = [f"node{i}" for i in range(1, 9)]
+        for step in (STEP_APP, STEP_CLEANUP):
+            self.assertEqual([r["node"] for r in report["results"] if r["step"] == step], nodes)
+        self.assertEqual(ops.together.n_waiting, 0)
+
+    def test_nothing_is_installed_after_an_interrupt(self):
+        started, interrupted = threading.Event(), threading.Event()
+
+        class Ops(FakeOps):
+            def test_app_present(self, node):
+                if node.id == "node1":
+                    started.wait(20)
+                    raise KeyboardInterrupt
+                started.set()
+                interrupted.wait(20)  # node2 is still being looked at when Ctrl-C arrives
+                return super().test_app_present(node)
+
+        ops = Ops(*(FakeWorker(f"node{i}") for i in range(1, 9)))
+        test = SelfTest(ops, sleep=lambda _s: None, poll_interval=0)
+        real_set = test._stop.set
+        with mock.patch.object(test._stop, "set", lambda: (real_set(), interrupted.set())), \
+                self.assertRaises(KeyboardInterrupt):
+            test.run()
+        self.assertEqual(ops.called("deploy_test_app"), [])
+        self.assertEqual(ops.called("remove_test_app"), [])
 
     def test_job_failure(self):
         ops = FakeOps(FakeWorker("node1", job_ok=False), FakeWorker("node2"))

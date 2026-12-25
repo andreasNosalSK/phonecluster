@@ -5,7 +5,7 @@ Steps, in order:
 1. **Nodes**: every selected node answers ``/health`` over pinned TLS with its own token and runs
    the same PhoneCluster version as the Master.
 2. **Test app**: a throwaway HTTP echo service (``pc-selftest``) is deployed to each worker (or the
-   ``--node`` ones) and must answer a random path through a temporary Master ingress relay.
+   ``--node`` ones), up to four at a time, and must answer a random path through a temporary Master ingress relay.
 3. **Jobs**: one small command runs on every node and its output must come back.
 4. **Restart** (``--reboot-test`` only): one worker's daemon is restarted (``pc sync --node``); the
    worker must come back as a new process and the test app on it must answer again.
@@ -28,10 +28,12 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import queue
 import secrets
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -44,6 +46,8 @@ from . import __version__
 TEST_APP_NAME = "pc-selftest"
 DEFAULT_APP_PORT = 18799
 MAX_BODY_BYTES = 64 * 1024
+APPS_AT_ONCE = 4  # like `pc sync` and `pc adb setup`
+STOP_WAIT_SEC = 15.0
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -170,6 +174,7 @@ class SelfTest:
         self.results: list[StepResult] = []
         self.nonce = secrets.token_hex(8)
         self.not_ready: dict[str, list[str]] = {}
+        self._stop = threading.Event()  # set once no more test apps may be installed
 
     # --- helpers ---------------------------------------------------------------------------
     def _add(self, step: str, status: str, node: str = "", detail: str = "", fix: str = "") -> StepResult:
@@ -193,7 +198,8 @@ class SelfTest:
     def _app_path(self, node_id: str) -> str:
         return f"/pc-selftest/{self.nonce}/{node_id}"
 
-    def _wait_for_app(self, node: Any, worker_port: int, timeout: float) -> tuple[bool, str]:
+    def _wait_for_app(self, node: Any, worker_port: int, timeout: float,
+                      stop: threading.Event | None = None) -> tuple[bool, str]:
         deadline = self.clock() + timeout
         path = self._app_path(node.id)
         last = "no answer yet"
@@ -202,7 +208,7 @@ class SelfTest:
             if ok and path in body:
                 return True, ""
             last = err or (f"unexpected answer: {_short(body, 120)}" if ok else "no answer")
-            if self.clock() >= deadline:
+            if self.clock() >= deadline or (stop is not None and stop.is_set()):
                 return False, last
             self.sleep(self.poll_interval)
 
@@ -274,31 +280,74 @@ class SelfTest:
         workers = [n for n in nodes if getattr(n, "role", "worker") != "master"]
         return workers or nodes
 
-    def deploy_and_probe(self, node: Any, deployed: dict[str, DeployResult]) -> None:
+    def deploy_and_probe(self, nodes: list[Any], deployed: dict[str, DeployResult]) -> None:
+        """Try the test app on up to `APPS_AT_ONCE` nodes at a time, and report node by node in order.
+
+        `deployed` gets a node before anything is installed there, so that the cleanup knows it after a failure
+        half-way or Ctrl-C. When this returns or raises, no further node is started.
+        """
+        answers: dict[str, queue.SimpleQueue[Any]] = {n.id: queue.SimpleQueue() for n in nodes}
+        waiting = iter(nodes)
+        lock = threading.Lock()
+
+        def may_install(node: Any) -> bool:
+            with lock:
+                if self._stop.is_set():
+                    return False
+                deployed[node.id] = DeployResult(False)
+                return True
+
+        def work() -> None:
+            while True:
+                with lock:
+                    node = None if self._stop.is_set() else next(waiting, None)
+                if node is None:
+                    return
+                try:
+                    answers[node.id].put(self._deploy_and_probe_one(node, deployed, may_install))
+                except BaseException as exc:  # raised again below, where the cleanup follows
+                    answers[node.id].put(exc)
+
+        # Daemon threads: after Ctrl-C the program must not wait for a phone that is still busy.
+        threads = [threading.Thread(target=work, name="selftest-app", daemon=True)
+                   for _ in range(min(APPS_AT_ONCE, len(nodes)))]
+        for thread in threads:
+            thread.start()
+        try:
+            for node in nodes:
+                answer = answers[node.id].get()
+                if isinstance(answer, BaseException):
+                    raise answer
+                self._add(STEP_APP, answer[0], node.id, *answer[1:])
+        finally:
+            with lock:
+                self._stop.set()
+            give_up = time.monotonic() + STOP_WAIT_SEC  # let installs that already run finish, then clean up
+            for thread in threads:
+                thread.join(max(0.0, give_up - time.monotonic()))
+
+    def _deploy_and_probe_one(self, node: Any, deployed: dict[str, DeployResult],
+                              may_install: Callable[[Any], bool]) -> tuple[str, str, str]:
+        """Returns the status, detail and fix to report."""
         if self.ops.test_app_present(node):
-            self._add(STEP_APP, FAIL, node.id,
-                      f"A '{TEST_APP_NAME}' service is already on {node.id} (left by an interrupted self-test?). "
-                      "It was not touched.",
-                      f"Remove it with `pc selftest --cleanup --node {node.id}`, then run the self-test again.")
-            return
-        # Recorded before deploying so a failure half-way (or Ctrl-C) still triggers the cleanup.
-        deployed[node.id] = DeployResult(False)
+            return (FAIL, f"A '{TEST_APP_NAME}' service is already on {node.id} (left by an interrupted self-test?). "
+                          "It was not touched.",
+                    f"Remove it with `pc selftest --cleanup --node {node.id}`, then run the self-test again.")
+        if not may_install(node):
+            return SKIP, "Stopped before the test app was installed.", ""
         res = self.ops.deploy_test_app(node, self.app_port)
         deployed[node.id] = res
         if not res.ok:
-            self._add(STEP_APP, FAIL, node.id, f"Deploy failed: {res.error}", self._work_fix(
+            return FAIL, f"Deploy failed: {res.error}", self._work_fix(
                 node.id, res.error,
                 f"Check `pc doctor` and `pc apps logs {TEST_APP_NAME} --node {node.id}`; port {self.app_port} "
-                "must be free on the phone (choose another with --app-port)."))
-            return
-        ok, err = self._wait_for_app(node, res.worker_port, self.app_timeout)
+                "must be free on the phone (choose another with --app-port).")
+        ok, err = self._wait_for_app(node, res.worker_port, self.app_timeout, stop=self._stop)
         if ok:
-            self._add(STEP_APP, PASS, node.id,
-                      f"{res.adapter or 'app'} on port {res.worker_port} answered through a Master ingress relay")
-        else:
-            self._add(STEP_APP, FAIL, node.id, f"Deployed, but no answer through the Master relay: {err}",
-                      f"Check the phone's firewall / Network Guard for port {res.worker_port} and "
-                      f"`pc apps logs {TEST_APP_NAME} --node {node.id}`.")
+            return PASS, f"{res.adapter or 'app'} on port {res.worker_port} answered through a Master ingress relay", ""
+        return (FAIL, f"Deployed, but no answer through the Master relay: {err}",
+                f"Check the phone's firewall / Network Guard for port {res.worker_port} and "
+                f"`pc apps logs {TEST_APP_NAME} --node {node.id}`.")
 
     def run_jobs(self, nodes: list[Any]) -> None:
         def one(node: Any) -> tuple[Any, bool, str, str]:
@@ -369,20 +418,28 @@ class SelfTest:
         resumed = f"{len(old_services)} service(s) resumed" + (", test app answers again" if dep is not None and dep.ok else "")
         self._add(STEP_RESTART, PASS, node.id, f"Daemon restarted and came back; {resumed}")
 
-    def cleanup(self, nodes_by_id: dict[str, Any], deployed: dict[str, DeployResult]) -> None:
-        for node_id in list(deployed):
-            node = nodes_by_id[node_id]
-            try:
-                ok, detail = self.ops.remove_test_app(node)
-            except Exception as exc:  # cleanup must report every node, whatever one of them does
-                ok, detail = False, str(exc)
-            if ok:
-                self._add(STEP_CLEANUP, PASS, node_id, detail or "removed")
-            else:
-                again = f"run `pc selftest --cleanup --node {node_id}`"
-                fix = (f"{docker_fix(node_id)} Then {again}." if "docker" in str(detail).lower()
-                       else f"When {node_id} is reachable again, {again}.")
-                self._add(STEP_CLEANUP, FAIL, node_id, f"Could not remove the test app: {detail}", fix)
+    def _remove(self, node: Any) -> tuple[str, str, str]:
+        try:
+            ok, detail = self.ops.remove_test_app(node)
+        except Exception as exc:  # cleanup must report every node, whatever one of them does
+            ok, detail = False, str(exc)
+        if ok:
+            return PASS, detail or "removed", ""
+        again = f"run `pc selftest --cleanup --node {node.id}`"
+        fix = (f"{docker_fix(node.id)} Then {again}." if "docker" in str(detail).lower()
+               else f"When {node.id} is reachable again, {again}.")
+        return FAIL, f"Could not remove the test app: {detail}", fix
+
+    def _report_each(self, step: str, nodes: list[Any], check: Callable[[Any], tuple[str, str, str]]) -> None:
+        """Run `check` for all nodes side by side and report the results in order."""
+        if not nodes:
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+            for node, (status, detail, fix) in zip(nodes, pool.map(check, nodes)):
+                self._add(step, status, node.id, detail, fix)
+
+    def cleanup(self, nodes: list[Any], deployed: dict[str, DeployResult]) -> None:
+        self._report_each(STEP_CLEANUP, [n for n in nodes if n.id in deployed], self._remove)
 
     def check_backups(self, nodes: list[Any], online: dict[str, Health]) -> None:
         res = self.ops.probe_master_backup(write_test=not self.dry_run)
@@ -392,16 +449,15 @@ class SelfTest:
         else:
             self._add(STEP_BACKUP, FAIL, "master", f"{res.get('path') or 'backup folder'}: {res.get('error') or 'not writable'}",
                       "Pick a writable folder with free space: pc auto-update config --master-backup-dir <path>")
-        for node in nodes:
-            if getattr(node, "role", "worker") == "master" or node.id not in online:
-                continue
+
+        def probe(node: Any) -> tuple[str, str, str]:
             res = self.ops.probe_worker_backup(node)
             if res.get("ok"):
-                self._add(STEP_BACKUP, PASS, node.id, f"{res.get('path')}: writable, {res.get('free_mb', '?')} MB free")
-            else:
-                self._add(STEP_BACKUP, FAIL, node.id, f"{res.get('path') or 'backup folder'}: {res.get('error') or 'not writable'}",
-                          "Free some space on the phone or set another folder: "
-                          "pc auto-update config --worker-backup-dir <path>")
+                return PASS, f"{res.get('path')}: writable, {res.get('free_mb', '?')} MB free", ""
+            return (FAIL, f"{res.get('path') or 'backup folder'}: {res.get('error') or 'not writable'}",
+                    "Free some space on the phone or set another folder: pc auto-update config --worker-backup-dir <path>")
+
+        self._report_each(STEP_BACKUP, [n for n in nodes if getattr(n, "role", "worker") != "master" and n.id in online], probe)
 
     # --- driver ----------------------------------------------------------------------------
     def run(self) -> dict[str, Any]:
@@ -429,8 +485,8 @@ class SelfTest:
                     self._add(STEP_APP, SKIP, node.id,
                               f"Dry run: would deploy '{TEST_APP_NAME}' on port {self.app_port}, fetch "
                               f"{self._app_path(node.id)} through a temporary Master relay, then remove it.")
-                else:
-                    self.deploy_and_probe(node, deployed)
+            if not self.dry_run:
+                self.deploy_and_probe([n for n in targets if n.id in online], deployed)
 
             job_nodes = [n for n in nodes if n.id in online]
             if self.dry_run:
@@ -450,7 +506,7 @@ class SelfTest:
                 else:
                     self.restart_test(reboot_target, deployed)
         finally:
-            self.cleanup(nodes_by_id, deployed)
+            self.cleanup(nodes, deployed)
 
         self.check_backups(nodes, online)
         counts = {s: sum(1 for r in self.results if r.status == s) for s in (PASS, FAIL, SKIP)}
@@ -464,19 +520,19 @@ class SelfTest:
 
     def cleanup_only(self) -> dict[str, Any]:
         """`pc selftest --cleanup`: remove a leftover test app from the selected nodes."""
-        nodes = self._select_nodes()
-        for node in nodes:
+
+        def clean(node: Any) -> tuple[str, str, str]:
             try:
                 present = self.ops.test_app_present(node)
             except Exception as exc:
-                self._add(STEP_CLEANUP, FAIL, node.id, f"Could not list services: {exc}", health_fix(node.id, str(exc)))
-                continue
+                return FAIL, f"Could not list services: {exc}", health_fix(node.id, str(exc))
             if not present:
-                self._add(STEP_CLEANUP, PASS, node.id, f"No '{TEST_APP_NAME}' service here.")
-            elif self.dry_run:
-                self._add(STEP_CLEANUP, SKIP, node.id, f"Dry run: would remove '{TEST_APP_NAME}'.")
-            else:
-                self.cleanup({node.id: node}, {node.id: DeployResult(True)})
+                return PASS, f"No '{TEST_APP_NAME}' service here.", ""
+            if self.dry_run:
+                return SKIP, f"Dry run: would remove '{TEST_APP_NAME}'.", ""
+            return self._remove(node)
+
+        self._report_each(STEP_CLEANUP, self._select_nodes(), clean)
         counts = {s: sum(1 for r in self.results if r.status == s) for s in (PASS, FAIL, SKIP)}
         return {"ok": counts[FAIL] == 0, "dry_run": self.dry_run, "counts": counts,
                 "results": [r.to_dict() for r in self.results]}
