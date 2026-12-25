@@ -4787,7 +4787,7 @@ class PrintFarmHub:
 
         if enqueue:
             with self._lock:
-                if len(self.queue) >= MAX_QUEUE_ITEMS:
+                if not self._room_in_queue_locked():
                     raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
                 self.queue.append(job_rec)
                 self._save_queue_locked()
@@ -4837,6 +4837,15 @@ class PrintFarmHub:
         with self._lock:
             return [{k: v for k, v in item.items() if k != "archived_path"} for item in self.queue]
 
+    def _room_in_queue_locked(self) -> bool:
+        """Jobs that were sent to a printer stay listed, but the oldest of them make room for new ones."""
+        while len(self.queue) >= MAX_QUEUE_ITEMS:
+            done = next((item for item in self.queue if item.get("status") in {"printing", "uploaded"}), None)
+            if done is None:
+                return False
+            self.queue.remove(done)
+        return True
+
     def enqueue_job(self, raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise ValueError("Queue payload must be a JSON object")
@@ -4876,7 +4885,7 @@ class PrintFarmHub:
             "created_at": int(time.time()),
         }
         with self._lock:
-            if len(self.queue) >= MAX_QUEUE_ITEMS:
+            if not self._room_in_queue_locked():
                 raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
             self.queue.append(job_rec)
             self._save_queue_locked()

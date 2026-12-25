@@ -458,6 +458,18 @@ class TestUploads(unittest.TestCase):
                 answer = self.hub.handle_upload("a", f"{name}.3mf", bytes(data), enqueue=True)
                 self.assertTrue(answer["ok"])
 
+    def test_a_queue_full_of_printed_jobs_takes_new_ones(self) -> None:
+        jobs = [self.hub.handle_upload("a", f"{n}.gcode", b"G28\n", enqueue=True)["job"]["id"] for n in range(3)]
+        with mock.patch.object(hub_mod, "MAX_QUEUE_ITEMS", 3):
+            with self.assertRaisesRegex(ValueError, "limit reached"):  # all of them still wait
+                self.hub.handle_upload("a", "new.gcode", b"G28\n", enqueue=True)
+            self.hub.start_queued_job(jobs[1])
+            self.hub.handle_upload("a", "new.gcode", b"G28\n", enqueue=True)
+            self.assertEqual([j["filename"] for j in self.hub.list_queue()], ["0.gcode", "2.gcode", "new.gcode"])
+            self.hub.start_queued_job(jobs[0])
+            self.hub.enqueue_job({"printer_id": "a", "filename": "1.gcode"})
+            self.assertEqual([j["filename"] for j in self.hub.list_queue()], ["2.gcode", "new.gcode", "1.gcode"])
+
 
 class TestOddAnswersFromOtherServices(unittest.TestCase):
     """The AI phones and the air quality hub answer with numbers that are none."""
@@ -505,6 +517,7 @@ class TestOddAnswersFromOtherServices(unittest.TestCase):
                     self.assertIsNone(alert["safe_to_enter"])
                     self.assertIn("verify ventilation", alert["message"])
                     self._assert_a_browser_can_read(hub.status())
+
 
 
 if __name__ == "__main__":
