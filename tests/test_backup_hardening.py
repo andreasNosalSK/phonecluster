@@ -181,6 +181,8 @@ class WrongClockTests(ClusterFixture):
 class WrongClockRetentionTests(OffsiteFixture):
     def test_copies_from_the_future_do_not_keep_new_ones_out(self):
         self.place("db", "w1", dict(self.DATA))
+        real = time.strftime  # the IDs carry the same time as the Master's clock
+        self._patch(time, "strftime", side_effect=lambda fmt, *_a: real(fmt, time.gmtime(self.clock())))
         self.clock.advance(4000 * DAY)
         old = [self.backup(value=b"%d" % n, verify=True) for n in range(2)]
         self.assertTrue(self.off.push()["ok"])
