@@ -8,8 +8,14 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from phonecluster import ingress_hostname as mod
+from phonecluster.config import ClusterConfig, NodeConfig
+from phonecluster.forward_auth import ForwardAuthManager
+from phonecluster.ingress import IngressManager
+from phonecluster.tls_ca import LocalCAError
 
 HOST = "app.home.arpa"
 
@@ -36,7 +42,7 @@ class _RawApp:
     def _serve(self, conn: socket.socket) -> None:
         got = b""
         with conn:
-            conn.settimeout(10.0)
+            conn.settimeout(60.0)
             try:
                 while b"\r\n\r\n" not in got:
                     piece = conn.recv(65536)
@@ -124,6 +130,112 @@ class SmugglingTests(_NameCase):
         got = self.app.next_request()
         self.assertNotIn(b"192.0.2.9", got)
         self.assertIn(b"\r\nX_Other: kept\r\n", got)
+
+
+class ManagerTests(_NameCase):
+    """`IngressManager` applies every change of the saved routes to the running listener."""
+
+    OLD, NEW = "o" * 40, "n" * 40
+
+    def _manager(self, *routes: mod.HostnameRoute) -> IngressManager:
+        cfg = ClusterConfig(cluster_name="t", auth_token=self.OLD,
+                            nodes=[NodeConfig(id="master", host="127.0.0.1", role="master")])
+        cfg.hostname_routes = [r.to_dict() for r in routes]
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            cfg.hostname_https_port = free.getsockname()[1]
+        manager = IngressManager(SimpleNamespace(config=cfg, config_lock=threading.RLock(), transport=None),
+                                 ca_dir=self.ca)
+        self.addCleanup(manager.stop_all)
+        return manager
+
+    def _route(self, hostname: str = HOST, **kw) -> mod.HostnameRoute:
+        return mod.HostnameRoute(hostname, "x", "127.0.0.1", self.app.port, **kw)
+
+    def _websocket(self, manager: IngressManager, cookie: str = "") -> ssl.SSLSocket:
+        self.app.answer = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        self.addCleanup(setattr, self.app, "answer", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+        sock = self._open(manager._hostname_server)
+        sock.sendall(f"GET /ws HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                     f"Cookie: {cookie}\r\n\r\n".encode())
+        self.assertTrue(sock.recv(4096).startswith(b"HTTP/1.1 101"))
+        return sock
+
+    def test_a_replaced_token_counts_although_a_certificate_fails(self) -> None:
+        manager = self._manager(self._route(require_cluster_login=True))
+        manager.start_hostname_listener(bind_host="127.0.0.1")
+        manager.controller.config.auth_token = self.NEW
+        with mock.patch.object(mod, "mint_hostname_leaf_cert", side_effect=LocalCAError("disk full")):
+            manager.sync_with_config()
+        login = manager._hostname_server._forward_auth
+        self.assertEqual((login.verify_master_token(self.OLD), login.verify_master_token(self.NEW)), (False, True))
+
+    def test_new_settings_count_although_a_certificate_fails(self) -> None:
+        manager = self._manager(self._route())
+        manager.start_hostname_listener(bind_host="127.0.0.1")
+        manager.controller.config.hostname_routes = [self._route(require_cluster_login=True).to_dict()]
+        with mock.patch.object(mod, "mint_hostname_leaf_cert", side_effect=LocalCAError("disk full")):
+            manager.sync_with_config()
+        self.assertTrue(manager._hostname_router.get_route(HOST)[0].require_cluster_login)
+
+    def test_one_bad_route_does_not_stop_the_others(self) -> None:
+        real = mod.mint_hostname_leaf_cert
+
+        def mint(hostname, **kw):
+            if hostname.startswith("bad"):
+                raise LocalCAError("no certificate")
+            return real(hostname, **kw)
+
+        manager = self._manager(self._route("bad.home.arpa"), self._route())
+        with mock.patch.object(mod, "mint_hostname_leaf_cert", mint):
+            manager.start_hostname_listener(bind_host="127.0.0.1")
+        self.assertEqual(manager._hostname_router.hostnames(), [HOST])
+        self.assertTrue(manager._hostname_server.is_running)
+
+    def test_a_name_of_a_removed_phone_is_no_longer_served(self) -> None:
+        manager = self._manager(self._route())
+        manager.start_hostname_listener(bind_host="127.0.0.1")
+        manager.controller.config.nodes = [NodeConfig(id="master", host="192.0.2.1", role="master")]
+        manager.sync_with_config()
+        self.assertEqual(manager._hostname_router.hostnames(), [])
+
+    def test_a_route_that_could_not_be_saved_is_not_served(self) -> None:
+        manager = self._manager()
+        full = mock.Mock(side_effect=OSError("disk full"))
+        with self.assertRaises(OSError):
+            manager.register_hostname_route(self._route().to_dict(), save_fn=full)
+        self.assertEqual(manager._hostname_router.hostnames(), [])
+        manager.register_hostname_route(self._route(require_cluster_login=True).to_dict())
+        with self.assertRaises(OSError):
+            manager.register_hostname_route(self._route().to_dict(), save_fn=full)
+        self.assertTrue(manager._hostname_router.get_route(HOST)[0].require_cluster_login)
+
+    def test_open_websockets_end_with_their_login_or_route(self) -> None:
+        def token(cfg):
+            cfg.auth_token = self.NEW
+
+        def removed(cfg):
+            cfg.hostname_routes = []
+
+        def restricted(cfg):
+            cfg.hostname_routes = [self._route(require_cluster_login=True, allow_from=["192.0.2.1"]).to_dict()]
+
+        cookie = ForwardAuthManager(self.OLD).issue_host_cookie(HOST)[1].split(";")[0]
+        for change in (token, removed, restricted):
+            with self.subTest(change.__name__):
+                manager = self._manager(self._route(require_cluster_login=True))
+                manager.start_hostname_listener(bind_host="127.0.0.1")
+                sock = self._websocket(manager, cookie)
+                manager.sync_with_config()  # nothing changed: it stays open
+                sock.settimeout(0.05)
+                with self.assertRaises(socket.timeout):
+                    sock.recv(1)
+                sock.settimeout(10.0)
+                change(manager.controller.config)
+                manager.sync_with_config()
+                try:
+                    self.assertEqual(sock.recv(1), b"")
+                except ssl.SSLError:
+                    pass
 
 
 if __name__ == "__main__":

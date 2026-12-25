@@ -664,7 +664,11 @@ class HostnameHTTPSRouter:
         return resolve_ca_dir(self._ca_dir)
 
     def register_route(self, route: HostnameRoute, *, force_cert: bool = False) -> dict[str, Any]:
-        """Validate `route`, mint its exact-hostname leaf cert, and insert it into the route table."""
+        """Validate `route`, mint its exact-hostname leaf cert, and insert it into the route table.
+
+        A name that is already served keeps its certificate when a new one cannot be made, so that the
+        route's other settings (login, `allow_from`, target) still take effect.
+        """
         if not isinstance(route, HostnameRoute):
             raise ValueError("route must be a HostnameRoute instance")
         if self._auto_init_ca:
@@ -672,14 +676,24 @@ class HostnameHTTPSRouter:
             if not ((ca_path / CA_CERT_FILENAME).is_file() and (ca_path / CA_KEY_FILENAME).is_file()):
                 init_local_cluster_ca(ca_dir=ca_path, openssl_bin=self._openssl_bin)
 
-        minted = mint_hostname_leaf_cert(
-            route.hostname,
-            ca_dir=self._ca_dir,
-            valid_days=self._valid_days,
-            force=force_cert,
-            openssl_bin=self._openssl_bin,
-        )
-        ctx = build_hostname_ssl_context(minted["cert_path"], minted["key_path"])
+        try:
+            minted = mint_hostname_leaf_cert(
+                route.hostname,
+                ca_dir=self._ca_dir,
+                valid_days=self._valid_days,
+                force=force_cert,
+                openssl_bin=self._openssl_bin,
+            )
+            ctx = build_hostname_ssl_context(minted["cert_path"], minted["key_path"])
+        except (LocalCAError, OSError, subprocess.SubprocessError) as exc:
+            with self._lock:
+                served = self._routes.get(route.hostname)
+            if served is None or force_cert:
+                raise
+            LOG.warning("%s keeps its current certificate: %s", route.hostname, exc)
+            ctx = served.ssl_context
+            minted = {"cert_path": served.cert_path, "key_path": served.key_path,
+                      "fingerprint_sha256": served.fingerprint_sha256, "created": False}
         allowlist = (
             SourceAllowlist(route.allow_from, field_name="hostname_route.allow_from")
             if route.allow_from
@@ -1463,6 +1477,7 @@ class HostnameHTTPSServer:
         self._accept_thread: threading.Thread | None = None
         # Sockets of open websocket relays and of browsers between two requests: stop() wakes them.
         self._waiting: set[socket.socket] = set()
+        self._websockets: dict[socket.socket, tuple[str, socket.socket]] = {}  # browser -> (hostname, app)
 
         self.bound_port = self.listen_port
         self.active_connections = 0
@@ -1482,6 +1497,13 @@ class HostnameHTTPSServer:
     def set_forward_auth(self, forward_auth: ForwardAuthManager) -> None:
         """Use another login manager from the next request on."""
         self._forward_auth = forward_auth
+
+    def close_websockets(self, hostname: str) -> None:
+        """End the open websockets of one name. Unlike requests, they are checked only when they start."""
+        with self._lock:
+            socks = [s for client, (name, app) in self._websockets.items() if name == hostname for s in (client, app)]
+        for s in socks:
+            _shutdown(s, socket.SHUT_RDWR)
 
     def register_route(self, route: HostnameRoute, *, force_cert: bool = False) -> dict[str, Any]:
         return self.router.register_route(route, force_cert=force_cert)
@@ -1820,6 +1842,7 @@ class HostnameHTTPSServer:
                     self.websocket_upgrades += 1
                     self.bytes_in += len(resp_head_bytes)
                     self._waiting.update((tls_sock, upstream))
+                    self._websockets[tls_sock] = (route.hostname, upstream)
                 try:
                     b_in, b_out = _relay_bidirectional(
                         tls_sock,
@@ -1832,6 +1855,7 @@ class HostnameHTTPSServer:
                 finally:
                     with self._lock:
                         self._waiting.difference_update((tls_sock, upstream))
+                        self._websockets.pop(tls_sock, None)
                 with self._lock:
                     self.bytes_in += b_in
                     self.bytes_out += b_out
