@@ -303,6 +303,18 @@ class VaultTests(VaultFixture):
         self.assertTrue(self.vault.restore_snapshot(snap["snapshot_id"], restore_master=False)["ok"])
         self.assertEqual(self.restored["w2"], genuine)
 
+    def test_a_damaged_list_of_snapshots_is_not_started_anew(self):
+        self.vault.create_pre_update_snapshot()
+        index = self.root / "state" / "snapshots_index.json"
+        damaged = index.read_bytes()[:-20]
+        index.write_bytes(damaged)
+        with self.assertRaisesRegex(ValueError, "snapshots_index.json"):
+            self.vault.create_pre_update_snapshot()
+        self.assertEqual(index.read_bytes(), damaged)
+        self.assertEqual(self.vault.list_snapshots(), [])
+        index.unlink()
+        self.vault.create_pre_update_snapshot()
+
 
 class VaultPhoneNamesTests(VaultFixture):
     PHONES = ("attic-1", "bath-2", "cellar-3", "kitchen-4")

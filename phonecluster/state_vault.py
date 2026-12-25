@@ -1551,17 +1551,20 @@ class StateVault:
     def _index_path(self) -> Path:
         return self.state_dir / "snapshots_index.json"
 
-    def _load_index(self) -> list[dict[str, Any]]:
+    def _load_index(self, *, strict: bool = False) -> list[dict[str, Any]]:
         p = self._index_path()
-        if not p.is_file():
-            return []
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                return [item for item in raw if isinstance(item, dict)]
-        except (OSError, ValueError):
-            pass
-        return []
+            if not isinstance(raw, list):
+                raise ValueError("it holds no list")
+            return [item for item in raw if isinstance(item, dict)]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"The list of snapshots cannot be read, so no new one is made: {p} ({exc}). Restore that "
+                                 "file, or move it away to start a new list") from None
+            return []
 
     def _save_index(self, records: list[dict[str, Any]]) -> None:
         ensure_secure_dir(self.state_dir)
@@ -1703,6 +1706,7 @@ class StateVault:
         if target_mode not in VALID_BACKUP_TARGETS:
             raise ValueError(f"Unsupported backup_target: {target_mode!r}")
 
+        self._load_index(strict=True)  # a new list would forget the old snapshots
         snap_id = generate_snapshot_id(from_ref, to_ref)
         master_dir = self.resolve_master_backup_dir()
 
@@ -1913,7 +1917,7 @@ class StateVault:
             "warnings": warnings,
             "app_filter": app_filter,
         }
-        idx = self._load_index()
+        idx = self._load_index(strict=True)
         idx.append(record)
         self._save_index(idx)
         unrecorded.clear()
