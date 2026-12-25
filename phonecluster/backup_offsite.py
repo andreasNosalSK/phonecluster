@@ -1165,6 +1165,11 @@ class OffsiteManager:
             if not names:
                 raise OffsiteError("There is no copy of the settings here. They are only stored if this was turned on "
                                    "before: pc backup offsite config --include-settings on")
+            # The storage chooses the names. Only the tag proves that a Master stored this as its settings, not as an app.
+            names = [n for n in names if hmac.compare_digest(n[2].split(".")[-2], _tag(key, "settings", n[1]))]
+            if not names:
+                raise OffsiteError("The copies of the settings here were made with another backup key. Enter the key of the "
+                                   "Master that made them: pc backup offsite key --enter <file>")
             created, snap_id, name = names[0]
             sealed, plain = self._fetch_plain(target, name, key)
             manifest, files = scan_snapshot_bytes(plain, keep=lambda rel: rel.startswith("config/"))

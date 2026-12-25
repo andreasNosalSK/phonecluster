@@ -359,6 +359,24 @@ class AppBackupTests(OffsiteFixture):
         res = self.backups.run_verify("db")
         self.assertTrue(res["ok"], res)
 
+    def test_an_app_backup_cannot_pass_for_the_settings_of_the_master(self):
+        """A taken-over phone writes its backup, and the storage can rename what is stored there."""
+        self.use({"type": "local_dir", "path": str(self.usb), "include_settings": True})
+        self.place("db", "w1", dict(self.DATA))
+        self.backup()
+        self.off.push()
+        settings = next(p for p in self.usb.iterdir() if "_settings." in p.name)
+        self.assertTrue(self.off.fetch_settings()["ok"])
+        snap = "snap-20991225T000000Z-manual-to-db-0011"
+        tag = settings.name.split(".")[-2]
+        forged, _ = _build_tar_gz({"config/cluster.json": self.cfg_path.read_bytes()},
+                                  {"snapshot_id": snap, "scope": "master"})
+        (self.usb / f"pcbackup1_settings.{snap}.{tag}.pcenc").write_bytes(encrypt_vault_bytes(forged, KEY))
+        res = self.off.fetch_settings()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["snapshot_id"], settings.name.split(".")[1])
+        self.assertFalse(self.off.fetch_settings(snap)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
