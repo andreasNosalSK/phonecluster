@@ -5825,6 +5825,20 @@ async function apiFetch(url, opts) {
   return await fetch(url, { headers });
 }
 
+// Like apiFetch, but gives null when you locked the page or logged in again before the whole answer was here: it belongs
+// to the session that asked.
+async function sessionFetch(url, opts) {
+  const current = appRequestGuard(true);
+  try {
+    const r = await apiFetch(url, opts);
+    const text = await r.text();
+    return current() ? { ok: r.ok, status: r.status, text: async () => text } : null;
+  } catch (e) {
+    if (!current()) return null;
+    throw e;
+  }
+}
+
 function renderOverview(live) {
   overviewStale = false;
   const d = live.summary;
@@ -7590,9 +7604,10 @@ function downloadLastMapJson() {
 }
 
 async function loadWorkloads() {
-  await withBusyAction('load-workloads', null, '', async () => {
+  await withBusyAction('load-workloads:' + appSession, null, '', async () => {
     try {
-      const r = await apiFetch('/api/workloads', { timeoutMs: 20000 });
+      const r = await sessionFetch('/api/workloads', { timeoutMs: 20000 });
+      if (!r) return;
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -7906,7 +7921,8 @@ async function pollPairingStatus() {
     return;
   }
   try {
-    const r = await apiFetch('/api/pair/status', { timeoutMs: 8000 });
+    const r = await sessionFetch('/api/pair/status', { timeoutMs: 8000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -7929,7 +7945,8 @@ async function scanLan() {
   await withBusyAction('scan-lan', null, '', async () => {
     box.innerHTML = 'Scanning Wi-Fi (2 seconds)...';
     try {
-      const r = await apiFetch('/api/discover', { timeoutMs: 12000 });
+      const r = await sessionFetch('/api/discover', { timeoutMs: 12000 });
+      if (!r) return;
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8017,7 +8034,8 @@ async function removeNode(nodeId) {
 async function loadSafetySettings() {
   if (!getToken() || authLockedByServer) return;
   try {
-    const r = await apiFetch('/api/settings', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/settings', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8108,7 +8126,8 @@ async function loadThermalControls() {
     return;
   }
   try {
-    const r = await apiFetch('/api/thermal', { timeoutMs: 12000 });
+    const r = await sessionFetch('/api/thermal', { timeoutMs: 12000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8244,7 +8263,8 @@ async function runDoctorUi() {
   await withBusyAction('run-doctor', 'btn-run-doctor', 'Running Doctor...', async () => {
     box.innerHTML = 'Running diagnostics...';
     try {
-      const r = await apiFetch('/api/doctor', { timeoutMs: 45000 });
+      const r = await sessionFetch('/api/doctor', { timeoutMs: 45000 });
+      if (!r) return;
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8330,7 +8350,8 @@ async function loadNetworkAudit() {
     return;
   }
   try {
-    const r = await apiFetch('/api/network/audit', { timeoutMs: 20000 });
+    const r = await sessionFetch('/api/network/audit', { timeoutMs: 20000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8522,7 +8543,8 @@ async function loadUsbHub(opts) {
     return;
   }
   try {
-    const r = await apiFetch('/api/usb-hub', { timeoutMs: 20000 });
+    const r = await sessionFetch('/api/usb-hub', { timeoutMs: 20000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8792,7 +8814,8 @@ async function loadTransportStatus() {
     return;
   }
   try {
-    const r = await apiFetch('/api/transport', { timeoutMs: 15000 });
+    const r = await sessionFetch('/api/transport', { timeoutMs: 15000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -9003,7 +9026,8 @@ async function loadGatewayStatus() {
     return;
   }
   try {
-    const r = await apiFetch('/api/gateway/status', { timeoutMs: 12000 });
+    const r = await sessionFetch('/api/gateway/status', { timeoutMs: 12000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -11095,7 +11119,8 @@ async function addRemoteDevice() {
 async function loadRemotePanel() {
   if (!getToken()) return;
   try {
-    const r = await apiFetch('/api/remote-access', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/remote-access', { timeoutMs: 10000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     if (!r.ok || !d) {
       const body = document.getElementById('remote-body');
@@ -11263,7 +11288,8 @@ async function showRadioDeployHint(name) {
   let v = _radioView;
   if (!v) {
     try {
-      const r = await apiFetch('/api/serial-bridges', { timeoutMs: 8000 });
+      const r = await sessionFetch('/api/serial-bridges', { timeoutMs: 8000 });
+      if (!r) return;
       v = r.ok ? await readJsonSafe(r) : null;
       if (v) _radioView = v;
     } catch (_e) { v = null; }
@@ -11305,7 +11331,8 @@ async function showRadioDeployHint(name) {
 async function loadRadiosPanel() {
   if (!getToken()) return;
   try {
-    const r = await apiFetch('/api/serial-bridges', { timeoutMs: 8000 });
+    const r = await sessionFetch('/api/serial-bridges', { timeoutMs: 8000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     if (!r.ok || !d) {
       const wrap = document.getElementById('radios-bridges');
@@ -12154,7 +12181,8 @@ async function loadIngressRoutes() {
   const tbl = document.getElementById('ingress-routes-table');
   if (!tbl || !getToken()) return;
   try {
-    const r = await apiFetch('/api/ingress', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/ingress', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -12277,7 +12305,8 @@ async function loadAutoUpdateSection() {
   if (!getToken()) return;
   const tbl = document.getElementById('au-snapshots-table');
   try {
-    const r = await apiFetch('/api/autoupdate/status', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/autoupdate/status', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const b = await readJsonSafe(r);
       handleAuthFailure(r.status, b && b.retry_after_sec);
@@ -12365,7 +12394,8 @@ async function loadAutoUpdateBackups() {
   const tbl = document.getElementById('au-snapshots-table');
   if (!tbl || !getToken()) return;
   try {
-    const r = await apiFetch('/api/autoupdate/backups', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/autoupdate/backups', { timeoutMs: 10000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     if (!r.ok || !d) {
       tbl.innerHTML = '<p class="hint">Snapshots error: ' + esc((d && d.error) || ('HTTP ' + r.status)) + '</p>';
@@ -12697,7 +12727,8 @@ async function loadUsbHardening() {
   if (!getToken()) return;
   const wrap = document.getElementById('usbh-nodes-table');
   try {
-    const r = await apiFetch('/api/usb-hardening/status', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/usb-hardening/status', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const b = await readJsonSafe(r);
       handleAuthFailure(r.status, b && b.retry_after_sec);
@@ -12724,7 +12755,8 @@ async function previewUsbHardeningArtifact(kind) {
   const code = document.getElementById('usbh-preview-code');
   if (!wrap || !code) return;
   try {
-    const r = await apiFetch('/api/usb-hardening/preview?kind=' + encodeURIComponent(kind), { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/usb-hardening/preview?kind=' + encodeURIComponent(kind), { timeoutMs: 10000 });
+    if (!r) return;
     const data = await readJsonSafe(r);
     if (!r.ok || !data || data.error) {
       showToast('Preview failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -12890,7 +12922,8 @@ async function loadAlertsSection() {
   if (!getToken()) return;
   const wrap = document.getElementById('al-history-table');
   try {
-    const r = await apiFetch('/api/alerts', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/alerts', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const b = await readJsonSafe(r);
       handleAuthFailure(r.status, b && b.retry_after_sec);
@@ -12983,7 +13016,8 @@ async function drainNodeApps(nodeId) {
 
 async function exportClusterStackUi() {
   await withBusyAction('stack-export', 'btn-stack-export', 'Exporting...', async () => {
-    const r = await apiFetch('/api/stack/export', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/stack/export', { timeoutMs: 10000 });
+    if (!r) return;
     const data = await readJsonSafe(r);
     if (!r.ok || !data || data.error) {
       showToast('Stack export failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -13001,7 +13035,8 @@ async function exportClusterStackUi() {
 
 async function planClusterStackUi() {
   await withBusyAction('stack-plan', 'btn-stack-plan', 'Planning...', async () => {
-    const r = await apiFetch('/api/stack/plan', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/stack/plan', { timeoutMs: 10000 });
+    if (!r) return;
     const data = await readJsonSafe(r);
     if (!r.ok || !data || data.error) {
       showToast('Stack plan failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -13074,9 +13109,10 @@ async function loadHardeningSuiteSection() {
   if (!getToken()) return;
   try {
     const [rTls, rSt] = await Promise.all([
-      apiFetch('/api/ingress/tls', { timeoutMs: 10000 }),
-      apiFetch('/api/storage/audit', { timeoutMs: 10000 }),
+      sessionFetch('/api/ingress/tls', { timeoutMs: 10000 }),
+      sessionFetch('/api/storage/audit', { timeoutMs: 10000 }),
     ]);
+    if (!rTls || !rSt) return;
     const tlsData = rTls.ok ? await readJsonSafe(rTls) : null;
     const storageData = rSt.ok ? await readJsonSafe(rSt) : null;
     if (tlsData || storageData) renderHardeningSuitePanel(tlsData || {}, storageData || {});
@@ -13109,7 +13145,8 @@ async function initLocalCaUi(forceRegen) {
 
 async function exportCaddyfileUi() {
   await withBusyAction('ca-caddy', 'btn-ca-caddy', 'Exporting...', async () => {
-    const r = await apiFetch('/api/ingress/caddyfile', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/ingress/caddyfile', { timeoutMs: 10000 });
+    if (!r) return;
     const data = await readJsonSafe(r);
     if (!r.ok || !data || data.error) {
       showToast('Caddyfile export failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -13271,9 +13308,10 @@ async function loadWave1OpsSection() {
   if (!getToken()) return;
   try {
     const [rPow, rPn] = await Promise.all([
-      apiFetch('/api/power', { timeoutMs: 10000 }),
-      apiFetch('/api/phone-native/status', { timeoutMs: 10000 }),
+      sessionFetch('/api/power', { timeoutMs: 10000 }),
+      sessionFetch('/api/phone-native/status', { timeoutMs: 10000 }),
     ]);
+    if (!rPow || !rPn) return;
     const powData = rPow.ok ? await readJsonSafe(rPow) : null;
     const pnData = rPn.ok ? await readJsonSafe(rPn) : null;
     if (powData || pnData) renderWave1OpsPanel(powData || {}, pnData || {});
@@ -13616,11 +13654,12 @@ async function loadWave2ResilienceSection() {
   if (!getToken()) return;
   try {
     const [rSec, rCron, rStby, rHost] = await Promise.all([
-      apiFetch('/api/secrets', { timeoutMs: 10000 }),
-      apiFetch('/api/cron', { timeoutMs: 10000 }),
-      apiFetch('/api/standby', { timeoutMs: 10000 }),
-      apiFetch('/api/ingress/hostnames', { timeoutMs: 10000 }),
+      sessionFetch('/api/secrets', { timeoutMs: 10000 }),
+      sessionFetch('/api/cron', { timeoutMs: 10000 }),
+      sessionFetch('/api/standby', { timeoutMs: 10000 }),
+      sessionFetch('/api/ingress/hostnames', { timeoutMs: 10000 }),
     ]);
+    if (!rSec || !rCron || !rStby || !rHost) return;
     const secData = rSec.ok ? await readJsonSafe(rSec) : null;
     const cronData = rCron.ok ? await readJsonSafe(rCron) : null;
     const stbyData = rStby.ok ? await readJsonSafe(rStby) : null;
@@ -13658,7 +13697,8 @@ async function registerHostnameRouteUi() {
 
 async function previewDnsRewritesUi() {
   if (!getToken()) { showToast('Unlock dashboard first.', 'warn'); return; }
-  const r = await apiFetch('/api/ingress/dns-rewrites', { timeoutMs: 10000 });
+  const r = await sessionFetch('/api/ingress/dns-rewrites', { timeoutMs: 10000 });
+  if (!r) return;
   const data = await readJsonSafe(r);
   if (!r.ok || !data || data.error) {
     showToast('DNS preview failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -15476,7 +15516,8 @@ async function setupNotifyPhone(newTopic) {
 async function loadNotifyCard() {
   if (!getToken()) return;
   try {
-    const r = await apiFetch('/api/notify-phone', { timeoutMs: 8000 });
+    const r = await sessionFetch('/api/notify-phone', { timeoutMs: 8000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     if (r.ok && d) renderNotifyCard(d);
   } catch (_e) { /* keep the last state */ }
@@ -15558,7 +15599,8 @@ async function installDashboardApp() {
 async function loadAppInstallHttpsUrl() {
   if (window.isSecureContext || !getToken()) return;
   try {
-    const r = await apiFetch('/api/remote-access', { timeoutMs: 8000 });
+    const r = await sessionFetch('/api/remote-access', { timeoutMs: 8000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     const srv = d && d.tailscale && (d.tailscale.serve || [])[0];
     _installHttpsUrl = srv && /^https:\/\/[^\s"<>]+$/.test(srv.url) ? srv.url : '';

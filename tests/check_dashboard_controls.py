@@ -913,6 +913,106 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator("#app-logs-viewer")).to_be_empty()
         self.assertEqual(self.page.evaluate("deployedServicesCache.length"), 0)
 
+    # What the panels load, with a word in every answer that must not outlive the session.
+    PANEL_ANSWERS = {
+        "loadWorkloads()": {"/api/workloads": {
+            "distcc_hosts": "leaked", "llama_rpc": "leaked", "mpi_hostfile": "leaked", "docker_nodes": ["leaked"],
+            "services_info": {"env": {"DB_PASSWORD": "leaked"}, "dns_hosts": "leaked",
+                              "services": [{"name": "leaked", "node_id": "leaked", "tier": 1, "host": "leaked", "port": 80}]}}},
+        "pollPairingStatus()": {"/api/pair/status": {
+            "active": True, "pin": "leaked", "fingerprint": "leaked", "attempts_left": 5, "remaining_slots": 1, "expires_in_sec": 60}},
+        "scanLan()": {"/api/discover": {"discovered": [{"host": "leaked", "worker_port": 8765, "ssh_port": 8022}]}},
+        "loadSafetySettings()": {"/api/settings": {"battery_webhook_url": "leaked"}},
+        "loadThermalControls()": {"/api/thermal": {"nodes": [{"id": "leaked"}]}},
+        "runDoctorUi()": {"/api/doctor": {"checks": [{"status": "fail", "name": "leaked", "detail": "leaked"}]}},
+        "loadNetworkAudit()": {"/api/network/audit": {
+            "score": 50, "grade": "leaked", "host_info": {"lan_subnet": "leaked"}, "adguard_url": "http://leaked", "adguard_node": "leaked",
+            "nodes": [{"id": "leaked", "host": "leaked", "transport": "http"}], "adguard_snippets": {"rewrites_yaml": "leaked"},
+            "hardening": {"lan_subnet": "leaked", "adguard_url": "http://leaked"}, "checks": [{"name": "leaked", "detail": "leaked"}]}},
+        "loadUsbHub()": {"/api/usb-hub": {"topology": {"adb_devices": [{"serial": "leaked", "state": "device"}]}}},
+        "loadTransportStatus()": {"/api/transport": {
+            "mode": "auto", "nodes": [{"node_id": "leaked", "control_host": "leaked"}], "events": [{"node_id": "leaked", "reason": "leaked"}]}},
+        "loadGatewayStatus()": {"/api/gateway/status": {
+            "enabled": True, "running": True, "port": 8888, "mode": "leaked", "allowed_domains": ["leaked"], "blocked_domains": ["leaked"],
+            "presets": {"p": {"label": "leaked", "domains": ["leaked"]}}, "events": [{"node_id": "leaked", "host": "leaked"}]}},
+        "loadRemotePanel()": {"/api/remote-access": {
+            "login_required": True, "service": {}, "wireguard": {"endpoint": "leaked", "dashboard_url": "leaked"}, "devices": [{"name": "leaked"}]}},
+        "loadRadiosPanel()": {"/api/serial-bridges": {"master_hosts": ["leaked"], "bridges": [{"name": "leaked", "device": "leaked"}]}},
+        "loadIngressRoutes()": {"/api/ingress": {"routes": [{"listen_port": 9000, "target_node": "leaked"}]}},
+        "loadAutoUpdateSection()": {
+            "/api/autoupdate/status": {"config": {"enabled": True, "schedule": "daily", "maintenance_window": "leaked", "worker_backup_dir": "leaked"},
+                                       "workers": [{"id": "leaked"}], "state": {"current_version": "leaked", "blocked_refs": ["leaked"]}},
+            "/api/autoupdate/backups": {"snapshots": [{"snapshot_id": "leaked"}]}},
+        "loadUsbHardening()": {"/api/usb-hardening/status": {"audit": {"nodes": [{"node_id": "leaked"}]}}},
+        "previewUsbHardeningArtifact('udev')": {"/api/usb-hardening/preview": {"text": "leaked"}},
+        "loadAlertsSection()": {"/api/alerts": {
+            "config": {"enabled": True, "ntfy_url": "http://leaked", "telegram_chat_id": "leaked", "webhook_configured": True, "webhook_url": "leaked"},
+            "history": [{"title": "leaked", "message": "leaked"}]}},
+        "exportClusterStackUi()": {"/api/stack/export": {"apps": [{"app": "leaked"}]}},
+        "planClusterStackUi()": {"/api/stack/plan": {"apps": [{"app": "leaked"}]}},
+        "loadHardeningSuiteSection()": {"/api/ingress/tls": {"ca": {"initialized": True, "ca_fingerprint_sha256": "leaked"}}, "/api/storage/audit": {}},
+        "exportCaddyfileUi()": {"/api/ingress/caddyfile": {"caddyfile": "leaked"}},
+        "loadWave1OpsSection()": {"/api/power": {}, "/api/phone-native/status": {
+            "ups_guard": {"config": {"critical_apps": ["leaked"], "nut_ups": "leaked"}}, "wan_failover": {"enabled": True, "state": "leaked"}}},
+        "loadWave2ResilienceSection()": {"/api/secrets": {}, "/api/cron": {}, "/api/standby": {"enabled": True, "standby_host": "leaked"},
+                                         "/api/ingress/hostnames": {"routes": [{"hostname": "leaked"}]}},
+        "previewDnsRewritesUi()": {"/api/ingress/dns-rewrites": {"adguard_rewrites": ["leaked"]}},
+        "loadNotifyCard()": {"/api/notify-phone": {"configured": True, "topic_url": "http://leaked"}},
+    }
+    # Every place in the page and in the script where that word still is.
+    LEAKS = """() => {
+      const found = [], has = v => /leaked/i.test(v || '');
+      for (const el of document.body.querySelectorAll('*')) {
+        if (el.tagName === 'SCRIPT') continue;
+        const own = [el.value, el._html, ...[...el.attributes].map(a => a.value),
+          ...[...el.childNodes].filter(n => n.nodeType === 3).map(n => n.nodeValue)];
+        if (own.some(v => has(String(v ?? '')))) found.push((el.closest('[id]') || el).id || el.tagName);
+      }
+      const kept = { lastGwStatus, gwPresetsCache, lastGwEvents, lastNetAudit, lastDoctorChecks, lastExportedStack, _radioView, _notifyView, _wave1PhoneNativeState };
+      for (const name in kept) if (has(JSON.stringify(kept[name]))) found.push(name);
+      return found;
+    }"""
+
+    def test_late_answers_of_the_panels_stay_out_after_lock(self):
+        for call, answers in self.PANEL_ANSWERS.items():
+            with self.subTest(call):
+                self.page.goto("http://dashboard.test/")
+                self.page.wait_for_function("liveTag !== undefined && !liveInFlight")
+                held = []
+                for path in answers:
+                    self.page.route("**" + path + "*", held.append)
+                self.page.evaluate("() => { window.loaded = false; %s.finally(() => { window.loaded = true; }); }" % call)
+                first = len(answers) if call != "loadAutoUpdateSection()" else 1  # that one asks for the second after the first
+                while len(held) < first:
+                    self.page.wait_for_timeout(5)  # lets the browser talk to us
+                self.page.evaluate("clearToken(true)")
+                for route in held:
+                    route.fulfill(json=answers[urlsplit(route.request.url).path])
+                self.page.wait_for_function("window.loaded")
+                self.assertEqual(self.page.evaluate(self.LEAKS), [])
+                self.assertTrue(self.page.evaluate("pairPollTimer === null && _radioPollTimer === null && _remotePollTimer === null"))
+                for path in answers:
+                    self.page.unroute("**" + path + "*")
+
+    def test_a_new_session_does_not_wait_for_the_old_answer(self):
+        held = []
+
+        def workloads(route):
+            if not held:
+                held.append(route)
+            else:
+                route.fulfill(json={"distcc_hosts": "new-session"})
+
+        self.page.route("**/api/workloads", workloads)
+        self.open_advanced_tab("workloads")
+        expect(self.page.locator("#wl-distcc")).not_to_contain_text("new-session")
+        self.page.evaluate("clearToken(true)")
+        self.page.evaluate("safeStoreSet('session', 'pc_token', 'second'); authLockedByServer = false; loadWorkloads()")
+        expect(self.page.locator("#wl-distcc")).to_contain_text("new-session")
+        held[0].fulfill(json={"distcc_hosts": "leaked"})
+        self.page.wait_for_function("!Array.from(inFlightActions).some(k => k.startsWith('load-workloads'))")
+        expect(self.page.locator("#wl-distcc")).to_contain_text("new-session")
+
     def test_app_list_loaded_for_the_logs_is_drawn_when_the_apps_are_opened(self):
         self.get_json["/api/apps/deployed"] = {"services": [
             {"name": "web", "node_id": "phone-a", "status": "running", "ports": [{"internal": 80, "expose": 8080}]}]}
