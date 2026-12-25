@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import tempfile
+import threading
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import test_failover_backups as fixtures
-from phonecluster import failover
+from phonecluster import charge_loop, failover
+from phonecluster.config import ClusterConfig, NodeConfig
 
 
 class Cluster(fixtures.ClusterFixture):
@@ -87,6 +92,108 @@ class ClockJumpTests(Cluster):
         self.clock.advance(-5 * 3600)
         self.poll(7)
         self.assertNotIn("web", self.cluster.services["w1"])
+
+
+class ChargerTests(unittest.TestCase):
+    """A charger the Master switched off must come on again, whatever happened to the Master in between."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.node = NodeConfig(id="p1", host="192.168.9.2")
+        self.config = ClusterConfig(cluster_name="c", auth_token="local-test-token-0123456789", nodes=[self.node])
+        self.config._source = (self.dir / "cluster.json", None)
+        self.config.charge_loop = {"enabled": True, "backend": "uhubctl_socket", "node_plugs": {"p1": {"serial": "SER1"}}}
+        self.alerts = fixtures.FakeAlerts()
+        self.power = True
+        self.asked: list[tuple[str, str, int]] = []
+        self.loop = self.start()
+
+    def start(self) -> charge_loop.ChargeLoopController:
+        """A new Master process. Without power the phone is no longer on the USB hub."""
+        def verify(_serial, **_kw):
+            return {"safe": True, "hub_location": "1-1.4", "port": 3} if self.power else {
+                "safe": False, "reason": "USB device serial 'SER1' is not present in sysfs"}
+
+        def call(_path, payload, _timeout):
+            self.asked.append((payload["action"], payload["hub_location"], payload["port"]))
+            self.power = payload["action"] == "uhubctl_on"
+            return {"ok": True}
+
+        ctrl = SimpleNamespace(config=self.config, config_lock=threading.RLock(), alerts=self.alerts, transport=None)
+        return charge_loop.ChargeLoopController(ctrl, verify_uhubctl_fn=verify, socket_call_fn=call)
+
+    def tick(self, pct: int | None, now: float, *, online: bool = True, status: str = "DISCHARGING") -> list[str]:
+        snap = SimpleNamespace(node=self.node, online=online, health={"battery_pct": pct, "battery_status": status})
+        return [a["action"] for a in self.loop.tick([snap], now=now)["actions"]] if self.loop.anything_to_do() else []
+
+    def test_a_restarted_master_remembers_and_can_switch_the_port_on_again(self) -> None:
+        self.assertEqual(self.tick(61, 1000, status="CHARGING"), ["uhubctl_off"])
+        self.loop = self.start()
+        self.assertTrue(self.loop.is_node_intentionally_off("p1"))  # or the guard takes it for a power cut
+        self.assertEqual(self.tick(50, 2000), ["hold_band"])
+        self.tick(45, 3000)
+        self.assertEqual((self.power, self.asked[-1]), (True, ("uhubctl_on", "1-1.4", 3)))
+
+    def test_turning_the_loop_off_turns_the_chargers_on(self) -> None:
+        self.tick(61, 1000, status="CHARGING")
+        self.config.charge_loop["enabled"] = False
+        self.loop = self.start()
+        self.tick(55, 2000)
+        self.assertTrue(self.power)
+        self.assertEqual(self.tick(55, 2010), [])
+        self.loop.set_manual_power("p1", False, now=2020)  # by hand it stays off
+        self.tick(55, 9000)
+        self.assertFalse(self.power)
+
+    def test_a_phone_that_cannot_be_read_gets_its_charger_back_and_keeps_it(self) -> None:
+        for lost in ({"online": False, "pct": 60}, {"pct": None}):
+            with self.subTest(lost):
+                self.power = True
+                self.loop = self.start()
+                (self.dir / charge_loop.STATE_FILENAME).unlink(missing_ok=True)
+                self.tick(61, 1000, status="CHARGING")
+                self.tick(now=1010, **lost)
+                self.tick(now=1120, **lost)
+                self.assertFalse(self.power)
+                self.tick(now=1131, **lost)
+                self.assertTrue(self.power)
+                self.assertFalse(self.loop.is_node_intentionally_off("p1"))
+                self.assertIn("charge_loop:p1:back_on", self.alerts.keys())
+                self.assertEqual(self.tick(70, 5000, status="CHARGING"), ["hold_on"])
+                self.assertEqual(self.tick(70, 30000, status="CHARGING"), ["uhubctl_off"])
+
+    def test_a_plug_that_came_on_by_itself_is_switched_off_again(self) -> None:
+        self.tick(61, 1000, status="CHARGING")
+        self.power = True
+        self.assertEqual(self.tick(80, 1200, status="CHARGING"), ["hold_off"])
+        self.assertEqual(self.tick(90, 4700, status="CHARGING"), ["uhubctl_off"])
+        self.power = True
+        self.loop = self.start()
+        self.assertEqual(self.tick(90, 4710, status="CHARGING"), ["uhubctl_off"])
+
+    def test_a_damaged_state_file_is_ignored_and_another_process_is_noticed(self) -> None:
+        for text in ("", "[", "[]", '{"intentionally_off": 5, "hub_ports": {"p1": [1]}, "events": {}, "node_power_state": []}'):
+            (self.dir / charge_loop.STATE_FILENAME).write_text(text)
+            self.loop = self.start()
+            with mock.patch.object(charge_loop.LOG, "warning"):
+                self.assertFalse(self.loop.is_node_intentionally_off("p1"))
+        self.start().set_manual_power("p1", False, now=1000)
+        self.assertTrue(self.loop.is_node_intentionally_off("p1"))
+
+    def test_the_cooldown_does_not_wait_for_a_clock_that_was_set_back(self) -> None:
+        wall, steady = [1_800_000_000.0], [50.0]
+        with mock.patch.object(charge_loop.time, "time", lambda: wall[0]), \
+                mock.patch.object(charge_loop.time, "monotonic", lambda: steady[0]):
+            self.loop = self.start()
+            snap = SimpleNamespace(node=self.node, online=True, health={"battery_pct": 61, "battery_status": "CHARGING"})
+            self.loop.tick([snap])
+            wall[0] -= 6 * 3600
+            steady[0] += 200
+            snap.health = {"battery_pct": 40, "battery_status": "DISCHARGING"}
+            self.assertEqual(self.loop.tick([snap])["actions"][0]["action"], "uhubctl_on")
+        self.assertTrue(self.power)
 
 
 if __name__ == "__main__":

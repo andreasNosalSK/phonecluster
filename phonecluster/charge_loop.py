@@ -11,6 +11,8 @@ Zero external dependencies (Python 3.9+ stdlib only).
   2. `uhubctl_socket`: Runs `verify_uhubctl_safety(serial)` first (preserving ganged-hub,
      host-Ethernet, and mounted-disk refusal guards) and delegates `uhubctl_off` / `uhubctl_on`
      via `send_socket_recovery_request()` to `/run/phonecluster/usb-recover.sock` (ZERO `sudo`).
+- Remembers across a restart of the Master which chargers are off. A phone that cannot be read, and every phone once
+  the loop is turned off, gets its charger back.
 - Coordinates Dual-Plane Wi-Fi failover during intentional USB/charger off-cycles and exposes
   `is_node_intentionally_off(node_id)` for `UsbFreezeWatchdog` and `ClusterUpsGuard`.
 """
@@ -81,6 +83,12 @@ _IPV4_THIS_NET = ipaddress.IPv4Network("0.0.0.0/8")
 
 _PLUG_OPENER = _build_lan_opener(allow_loopback=False)
 MAX_CHARGE_EVENTS = 80
+STATE_FILENAME = "charge_state.json"  # next to cluster.json
+# A phone whose charger is off and whose battery cannot be read for this long gets its charger back, and keeps it for a
+# while. Otherwise it would run empty unseen. Shorter than the usual grace period of failover.
+BLIND_SEC = 120.0
+KEEP_ON_SEC = 6 * 3600.0
+RESEND_SEC = 3600.0  # a plug may be on again after a power cut: how often a phone that charges anyway is switched off again
 
 HttpRequestFn = Callable[[str, str, dict[str, str], Optional[bytes], float], tuple[bool, int, str]]  # evaluated at import: no `X | None` on 3.9
 SocketCallFn = Callable[[str, dict[str, Any], float], dict[str, Any]]
@@ -422,11 +430,17 @@ class ChargeLoopController:
         self._environ = environ
         self._state_path = Path(state_path) if state_path is not None else None
         self._now_fn = now_fn or time.time
+        self._steady_fn = now_fn or time.monotonic  # for waiting times: the time of day of a Raspberry Pi can jump
 
         self._lock = threading.RLock()
+        self._loaded_stamp: tuple[int, int, int] | None = None  # which version of the state file is in memory
         self._node_power_state: dict[str, str] = {}  # node_id -> "on" | "off"
         self._intentionally_off: set[str] = set()
+        self._manual_off: set[str] = set()  # part of `_intentionally_off`: by hand, so only the battery level ends it
         self._last_toggle_ts: dict[str, float] = {}
+        self._last_toggle_at: dict[str, float] = {}  # the same on the steady clock
+        self._blind_since: dict[str, float] = {}
+        self._keep_on_until: dict[str, float] = {}
         self._last_telemetry: dict[str, dict[str, Any]] = {}
         self._failover_hints: dict[str, str] = {}
         self._verified_hub_ports: dict[str, tuple[str, int]] = {}
@@ -457,7 +471,65 @@ class ChargeLoopController:
         if not clean:
             return False
         with self._lock:
+            self._load_locked()
             return clean in self._intentionally_off
+
+    def anything_to_do(self) -> bool:
+        """Whether a health round needs `tick`: the loop is on, or was turned off while chargers are off."""
+        if self._get_config().enabled:
+            return True
+        with self._lock:
+            self._load_locked()
+            return bool(self._intentionally_off - self._manual_off)
+
+    def state_path(self) -> Path | None:
+        if self._state_path is not None:
+            return self._state_path
+        src = getattr(getattr(self.controller, "config", None), "_source", None)
+        return Path(src[0]).parent / STATE_FILENAME if src else None
+
+    def _stamp(self, path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return st.st_ino, st.st_mtime_ns, st.st_size
+
+    def _load_locked(self) -> None:
+        """Read the state file when it is new or another process (`pc charge-loop off`) changed it."""
+        path = self.state_path()
+        stamp = self._stamp(path) if path is not None else None
+        if path is None or stamp is None or stamp == self._loaded_stamp:
+            return
+        self._loaded_stamp = stamp
+        try:
+            if path.is_symlink():
+                raise ValueError("it is a symlink")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("unexpected content")
+        except (OSError, ValueError, RecursionError) as exc:
+            LOG.warning("Ignoring unreadable charge loop state %s: %s", path, exc)
+            return
+
+        def names(key: str) -> set[str]:
+            raw = data.get(key)
+            return {n for n in raw if isinstance(n, str)} if isinstance(raw, list) else set()
+
+        def table(key: str) -> dict[str, Any]:
+            raw = data.get(key)
+            return raw if isinstance(raw, dict) else {}
+
+        self._node_power_state = {n: v for n, v in table("node_power_state").items() if v in ("on", "off")}
+        self._intentionally_off = names("intentionally_off")
+        self._manual_off = names("manual_off") & self._intentionally_off
+        self._failover_hints = {n: v for n, v in table("failover_hints").items() if isinstance(v, str)}
+        self._verified_hub_ports = {
+            n: (v[0], v[1]) for n, v in table("hub_ports").items()
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and isinstance(v[1], int) and not isinstance(v[1], bool)
+        }
+        raw_events = data.get("events")
+        self._events = [e for e in raw_events if isinstance(e, dict)][-MAX_CHARGE_EVENTS:] if isinstance(raw_events, list) else []
 
     def _lookup_node(self, node_id: str) -> Any | None:
         cfg_obj = getattr(self.controller, "config", None)
@@ -596,7 +668,11 @@ class ChargeLoopController:
                 }
         else:
             with self._lock:
+                known = self._verified_hub_ports.get(node_id)
                 self._verified_hub_ports[node_id] = (hub_loc, port_num)
+                if not on and known != (hub_loc, port_num):
+                    # Without power the phone is gone from the hub, and only this says where to switch it on again.
+                    self._persist_transition_state_locked()
 
         action = "uhubctl_on" if on else "uhubctl_off"
         payload = {
@@ -620,22 +696,26 @@ class ChargeLoopController:
         }
 
     def _persist_transition_state_locked(self) -> None:
-        if self._state_path is None:
+        path = self.state_path()
+        if path is None:
             return
         payload = {
             "node_power_state": dict(self._node_power_state),
             "intentionally_off": sorted(self._intentionally_off),
+            "manual_off": sorted(self._manual_off),
+            "hub_ports": {n: list(v) for n, v in self._verified_hub_ports.items()},
             "failover_hints": dict(self._failover_hints),
             "events": list(self._events[-25:]),
         }
         try:
-            ensure_secure_dir(self._state_path.parent)
+            ensure_secure_dir(path.parent)
             _atomic_write_bytes(
-                self._state_path,
+                path,
                 (json.dumps(payload, indent=2) + "\n").encode("utf-8"),
                 mode=0o600,
             )
-        except OSError as exc:
+            self._loaded_stamp = self._stamp(path)
+        except (OSError, ValueError) as exc:
             LOG.warning("Failed persisting charge loop transition state: %s", exc)
 
     def _execute_power_change(
@@ -647,7 +727,10 @@ class ChargeLoopController:
         ts: float,
         node: Any | None = None,
         cfg: ChargeLoopConfig | None = None,
+        steady: float | None = None,
     ) -> dict[str, Any]:
+        with self._lock:
+            self._load_locked()
         eff_cfg = cfg if cfg is not None else self._get_config()
         plug_cfg = dict(eff_cfg.node_plugs.get(node_id) or {})
         eff_backend = str(plug_cfg.get("backend") or eff_cfg.backend).strip().lower()
@@ -679,9 +762,14 @@ class ChargeLoopController:
                 self._node_power_state[node_id] = "on" if on else "off"
                 if on:
                     self._intentionally_off.discard(node_id)
+                    self._manual_off.discard(node_id)
                 else:
                     self._intentionally_off.add(node_id)
+                    if reason == "manual_override":
+                        self._manual_off.add(node_id)
+                self._blind_since.pop(node_id, None)
                 self._last_toggle_ts[node_id] = ts
+                self._last_toggle_at[node_id] = float(self._steady_fn()) if steady is None else steady
                 ev = {
                     "ts": int(ts),
                     "node_id": node_id,
@@ -761,10 +849,12 @@ class ChargeLoopController:
             reason="manual_override",
             ts=ts,
             node=node,
+            steady=now,
         )
 
     def _run_switches(
-        self, switches: list[tuple[int, Any, bool, str]], actions: list[dict[str, Any]], ts: float, cfg: ChargeLoopConfig
+        self, switches: list[tuple[int, Any, bool, str]], actions: list[dict[str, Any]], ts: float, cfg: ChargeLoopConfig,
+        steady: float,
     ) -> None:
         """Switch the phones' power and fill in `actions`.
 
@@ -775,7 +865,8 @@ class ChargeLoopController:
 
         def switch(item: tuple[int, Any, bool, str]) -> None:
             pos, node, on, reason = item
-            actions[pos].update(self._execute_power_change(node.id, on, reason=reason, ts=ts, node=node, cfg=cfg))
+            actions[pos].update(self._execute_power_change(node.id, on, reason=reason, ts=ts, node=node, cfg=cfg,
+                                                            steady=steady))
 
         plugs: list[tuple[int, Any, bool, str]] = []
         ports: list[tuple[int, Any, bool, str]] = []
@@ -790,19 +881,68 @@ class ChargeLoopController:
         for item in ports:
             switch(item)
 
+    def _power_back_on(self, snapshots: list[Any], off_by_loop: set[str], cfg: ChargeLoopConfig, steady: float,
+                       actions: list[dict[str, Any]], switches: list[tuple[int, Any, bool, str]]) -> None:
+        """Plan the chargers this loop switched off and must not leave off: nobody would notice an empty battery."""
+        for snap in snapshots or []:
+            node = getattr(snap, "node", None)
+            nid = str(getattr(node, "id", "") or "")
+            if nid not in off_by_loop:
+                continue
+            health = getattr(snap, "health", None) if getattr(snap, "online", False) else None
+            blind = extract_battery_details(health).get("battery_pct") is None
+            with self._lock:
+                if not blind:
+                    self._blind_since.pop(nid, None)
+                    since = steady
+                else:
+                    since = self._blind_since.setdefault(nid, steady)
+                if not cfg.enabled:
+                    # A plug that does not answer is not asked again in every round.
+                    if steady - self._last_toggle_at.get(nid, steady - BLIND_SEC) < BLIND_SEC:
+                        continue
+                    self._last_toggle_at[nid] = steady
+                    reason = "the charge loop was turned off"
+                elif steady - since >= BLIND_SEC:
+                    self._blind_since[nid] = steady  # if switching fails, the next try is this much later
+                    self._keep_on_until[nid] = steady + KEEP_ON_SEC
+                    reason = f"its battery could not be read for {int(steady - since)}s while charging was off"
+                else:
+                    continue
+            switches.append((len(actions), node, True, reason))
+            actions.append({"action": "turn_on", "battery_pct": None if blind else extract_battery_details(health)["battery_pct"]})
+
+    def _tell_back_on(self, node_id: str) -> None:
+        alerts_mgr = getattr(self.controller, "alerts", None)
+        if alerts_mgr is None:
+            return
+        try:
+            alerts_mgr.dispatch(
+                f"charge_loop:{node_id}:back_on", f"Charging of {node_id} is on again",
+                f"The Master had switched the charger of {node_id} off and then could not read its battery any more. The charger "
+                f"is on again, so that the phone does not run empty, and stays on for {KEEP_ON_SEC / 3600:g} hours. If this "
+                "happens again, the phone may lose its connection without power: then leave it out of the charge loop.",
+                severity="warning", node_id=node_id)
+        except Exception as exc:
+            LOG.warning("Charge loop alert failed: %s", exc)
+
     def tick(self, snapshots: list[Any], *, now: float | None = None) -> dict[str, Any]:
         """Evaluate one non-blocking charge hysteresis cycle across configured nodes."""
         ts = float(self._now_fn() if now is None else now)
+        steady = float(self._steady_fn() if now is None else now)
         cfg = self._get_config()
-        if not cfg.enabled:
-            return {
-                "enabled": False,
-                "actions": [],
-                "intentionally_off": sorted(self._intentionally_off),
-            }
-
         actions: list[dict[str, Any]] = []
         switches: list[tuple[int, Any, bool, str]] = []  # position in `actions`, phone, on or off, why
+        with self._lock:
+            self._load_locked()
+            off_by_loop = self._intentionally_off - self._manual_off
+        self._power_back_on(snapshots, off_by_loop, cfg, steady, actions, switches)
+        n_back_on = len(switches)
+        if not cfg.enabled:
+            self._run_switches(switches, actions, ts, cfg, steady)
+            with self._lock:
+                return {"enabled": False, "actions": actions, "intentionally_off": sorted(self._intentionally_off)}
+
         for snap in snapshots or []:
             node = getattr(snap, "node", None)
             if node is None or not getattr(snap, "online", False):
@@ -835,12 +975,17 @@ class ChargeLoopController:
                 }
                 cur_state = self._node_power_state.get(nid, "")
                 is_off = nid in self._intentionally_off
-                last_t = self._last_toggle_ts.get(nid, 0.0)
-                cooldown_rem = (float(cfg.min_toggle_interval_sec) - (ts - last_t)) if last_t > 0.0 else 0.0
+                last_t = self._last_toggle_at.get(nid)
+                cooldown_rem = 0.0 if last_t is None else float(cfg.min_toggle_interval_sec) - (steady - last_t)
+                keep_on = steady < self._keep_on_until.get(nid, 0.0)
 
             if pct >= cfg.high_pct:
-                if is_off and cur_state == "off":
+                if is_off and cur_state == "off" and (
+                        bstatus not in {"CHARGING", "FULL"} or (last_t is not None and steady - last_t < RESEND_SEC)):
                     actions.append({"node_id": nid, "action": "hold_off", "battery_pct": pct, "ok": True})
+                    continue
+                if keep_on:
+                    actions.append({"node_id": nid, "action": "hold_on", "battery_pct": pct, "ok": True})
                     continue
                 if cooldown_rem > 0.0:
                     actions.append(
@@ -877,7 +1022,11 @@ class ChargeLoopController:
             else:
                 actions.append({"node_id": nid, "action": "hold_band", "battery_pct": pct, "ok": True})
 
-        self._run_switches(switches, actions, ts, cfg)
+        rescued = [switch[0] for switch in switches[:n_back_on]]
+        self._run_switches(switches, actions, ts, cfg, steady)
+        for act in (actions[pos] for pos in rescued):
+            if act.get("ok"):
+                self._tell_back_on(act["node_id"])
 
         with self._lock:
             off_list = sorted(self._intentionally_off)
@@ -895,6 +1044,7 @@ class ChargeLoopController:
         """Return live charge-loop status, configured nodes (secret-free), and recent transitions."""
         cfg = self._get_config()
         with self._lock:
+            self._load_locked()
             nodes_view: dict[str, dict[str, Any]] = {}
             all_nids = sorted(set(cfg.node_plugs.keys()) | set(self._node_power_state.keys()) | set(self._last_telemetry.keys()))
             for nid in all_nids:
