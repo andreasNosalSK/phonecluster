@@ -606,6 +606,42 @@ class DashboardControls(unittest.TestCase):
         self.page.keyboard.press("Escape")
         expect(modal).to_be_hidden()
 
+    def test_a_refresh_with_the_same_answers_leaves_the_apps_tab_alone(self):
+        self.get_json["/api/reliability"] = {
+            "backups": {"now": 100000, "enabled": True, "apps": [
+                {"app": "db", "deployed": True, "node_id": "phone-a", "health": "ok", "archives": 4, "last_success_at": 90000, "usable_verified_at": 90000}]},
+            "failover": {"enabled": True, "nodes": {"phone-a": {"state": "online"}}, "events": [{"at": 90000, "message": "phone-a is back"}],
+                         "pending": [{"app": "web", "from_node": "phone-b", "backup_snapshot_id": "s1", "backup_created_at": 90000}]}}
+        self.open_apps_with_upgrades()
+        expect(self.page.get_by_role("button", name="Update available: db")).to_be_visible()
+        checks = self.page.locator("#reliability-backups").get_by_role("button", name="Check")
+        expect(checks).to_be_visible()
+        checks.focus()
+        again = """async () => {
+            const seen = [];
+            const watch = new MutationObserver(all => seen.push(...all.map(m => m.type + ' ' + m.target.nodeName + ' ' + m.target.className)));
+            for (const id of ['apps-home-grid', 'apps-deployed-table', 'reliability-card']) {
+                watch.observe(document.getElementById(id), { childList: true, characterData: true, attributes: true, subtree: true });
+            }
+            await Promise.all([loadDeployedServices(), loadAppUpgrades(), loadReliabilityPanel()]);
+            await new Promise(done => setTimeout(done, 0));
+            return seen.filter(m => !m.includes('offsite'));
+        }"""
+        self.assertEqual(self.page.evaluate(again), [])
+        # A finished job changes its own row, and the keyboard stays where it was.
+        self.get_json["/api/reliability"]["jobs"] = [{"app": "db", "kind": "verify", "state": "failed", "error": "bad"}]
+        self.page.evaluate(again)
+        expect(self.page.locator("#reliability-backups")).to_contain_text("Last verify failed")
+        expect(checks).to_be_focused()
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.calls[-1], ("/api/backup/verify", {"app": "db"}))
+        search, rows = self.page.locator("#apps-deployed-search"), self.page.locator("#apps-deployed-table tr[data-key]")
+        search.fill("nothing like it")
+        expect(rows).to_have_count(0)
+        search.fill("")
+        expect(rows).to_have_count(1)
+        expect(self.page.locator(".upg-mark")).to_have_count(1)
+
     def test_only_one_dialog_is_open_after_a_search_and_lock_closes_every_kind(self):
         self.open_apps_with_upgrades()
         self.get_json["/api/backup/snapshots"] = {"app": "db", "snapshots": []}

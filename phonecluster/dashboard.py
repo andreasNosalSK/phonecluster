@@ -3475,6 +3475,14 @@ function patchHtml(el, html) {
   patchInto(el, t.content, true);
 }
 
+// For long lists that seldom change: does nothing when the same markup is still there. Use it for every patch of `el`.
+function patchHtmlIfNew(el, html) {
+  if (!el || (el._html === html && el.firstChild && el.firstChild === el._htmlStart)) return;
+  patchHtml(el, html);
+  el._html = html;
+  el._htmlStart = el.firstChild;
+}
+
 /* ---------------- LCD numerals ---------------- */
 // Each glyph: width in pixels, then seven rows as base-32 digits (one bit per pixel).
 const PX_GLYPHS = {
@@ -4426,6 +4434,7 @@ function scrubSensitiveDom(scrubFleet) {
   const gwIso = document.getElementById('gw-isolation-box');
   if (gwIso) gwIso.innerHTML = '';
   const appDep = document.getElementById('apps-deployed-table');
+  if (appDep) appDep._html = '';
   if (appDep) appDep.innerHTML = '<p class="hint">Log in (top of the page) to manage supervised services.</p>';
   appCatalogCache = [];
   _catalogEtag = '';
@@ -9571,9 +9580,10 @@ function renderReliabilityPanel(data) {
   const now = Number(b.now || f.now || Date.now() / 1000);
   const jobs = {};
   (Array.isArray(data && data.jobs) ? data.jobs : []).forEach(j => { if (j && j.app) jobs[j.app] = j; });
-  const chips = document.getElementById('reliability-chips');
-  if (chips) {
-    chips.replaceChildren();
+  // Asked for every 3 seconds while a job runs, so each part is built aside and only what differs is put on the page.
+  const chipsBox = document.getElementById('reliability-chips');
+  if (chipsBox) {
+    const chips = document.createDocumentFragment();
     chips.appendChild(_usbhPill(b.enabled ? 'ok' : 'neutral', 'Scheduled backups: ' + (b.enabled ? 'on' : 'off')));
     chips.appendChild(_usbhPill(f.enabled ? 'ok' : 'neutral', 'Automatic failover: ' + (f.enabled ? 'on' : 'off')));
     Object.entries(f.nodes || {}).forEach(([nid, info]) => {
@@ -9584,10 +9594,10 @@ function renderReliabilityPanel(data) {
       chips.appendChild(_usbhPill(tone, label));
     });
     [b.policy_error, f.policy_error].filter(Boolean).forEach(err => chips.appendChild(_usbhPill('bad', 'Settings problem: ' + err)));
+    patchInto(chipsBox, chips);
   }
   const wrap = document.getElementById('reliability-backups');
   if (wrap) {
-    wrap.replaceChildren();
     const rows = Array.isArray(b.apps) ? b.apps : [];
     if (!rows.length) {
       wrap.textContent = 'No deployed apps yet.';
@@ -9605,6 +9615,7 @@ function renderReliabilityPanel(data) {
       const modes = f.app_modes || {};
       rows.forEach(r => {
         const tr = _usbhEl('tr');
+        tr.dataset.key = r.app;
         tr.appendChild(_usbhEl('td', 'mono', r.app));
         const nodeTd = _usbhEl('td');
         if (r.node_id) {
@@ -9652,13 +9663,15 @@ function renderReliabilityPanel(data) {
           if (r.deployed && r.health !== 'off') {
             const bBtn = _usbhEl('button', 'small', 'Back up now');
             bBtn.title = 'Back up ' + r.app + ' from ' + (r.node_id || 'its phone') + ' now';
-            bBtn.addEventListener('click', () => startReliabilityAction('/api/backup/run', { app: r.app }, 'Backup of ' + r.app + ' started'));
+            bBtn.dataset.key = 'run';
+            bBtn.onclick = () => startReliabilityAction('/api/backup/run', { app: r.app }, 'Backup of ' + r.app + ' started');
             act.appendChild(bBtn);
           }
           if (r.archives) {
             const vBtn = _usbhEl('button', 'small', 'Check');
             vBtn.title = 'Test-restore the newest backup of ' + r.app + ' into a throwaway folder';
-            vBtn.addEventListener('click', () => startReliabilityAction('/api/backup/verify', { app: r.app }, 'Checking the newest backup of ' + r.app));
+            vBtn.dataset.key = 'check';
+            vBtn.onclick = () => startReliabilityAction('/api/backup/verify', { app: r.app }, 'Checking the newest backup of ' + r.app);
             act.appendChild(vBtn);
           }
           if (job && job.state === 'failed') {
@@ -9671,7 +9684,8 @@ function renderReliabilityPanel(data) {
           const sBtn = _usbhEl('button', 'small', 'See backups');
           sBtn.title = 'Which backups of ' + r.app + ' exist and which can be restored';
           sBtn.dataset.relKey = 'copies:' + r.app;
-          sBtn.addEventListener('click', () => openBackupDialog('copies', r.app));
+          sBtn.dataset.key = 'copies';
+          sBtn.onclick = () => openBackupDialog('copies', r.app);
           act.appendChild(sBtn);
         }
         tr.appendChild(act);
@@ -9680,21 +9694,24 @@ function renderReliabilityPanel(data) {
       });
       table.appendChild(tb);
       box.appendChild(table);
-      wrap.appendChild(box);
+      const next = document.createDocumentFragment();
+      next.appendChild(box);
+      patchInto(wrap, next);
     }
   }
-  const waiting = document.getElementById('reliability-waiting');
-  if (waiting) {
-    waiting.replaceChildren();
+  const waitingBox = document.getElementById('reliability-waiting');
+  if (waitingBox) {
+    const waiting = document.createDocumentFragment();
     (f.pending || []).forEach(p => {
       const line = _usbhEl('p', 'hint');
+      line.dataset.key = 'waiting:' + p.app;
       if (p.uncertain_target) {
         line.appendChild(_usbhPill('bad', 'CHECK BOTH COPIES'));
         line.appendChild(document.createTextNode(' ' + p.app + ' on ' + p.from_node + ' and ' +
           p.uncertain_target + '. The destination is unconfirmed. Automatic retries are paused. '));
         const cBtn = _usbhEl('button', 'small', 'Check both copies…');
         cBtn.dataset.relKey = 'incident:' + p.app;
-        cBtn.addEventListener('click', () => openBackupDialog('incident', p.app));
+        cBtn.onclick = () => openBackupDialog('incident', p.app);
         line.appendChild(cBtn);
         waiting.appendChild(line);
         return;
@@ -9716,21 +9733,23 @@ function renderReliabilityPanel(data) {
           rBtn.disabled = true;
           rBtn.title = 'Restoring from the dashboard needs dashboard login: pc dashboard-login on';
         }
-        rBtn.addEventListener('click', () => restoreFromDashboard(p, target, now));
+        rBtn.onclick = () => restoreFromDashboard(p, target, now);
         line.appendChild(rBtn);
       }
       waiting.appendChild(line);
     });
     (f.stale_copies || []).forEach(c => {
       const line = _usbhEl('p', 'hint');
+      line.dataset.key = 'old:' + c.app + '@' + c.node_id;
       line.appendChild(_usbhPill('warn', 'OLD COPY'));
       line.appendChild(document.createTextNode(' ' + c.app + ' on ' + c.node_id + (c.stopped ? ' was stopped; remove it once checked.' : ' will be stopped when that phone returns.')));
       waiting.appendChild(line);
     });
+    patchInto(waitingBox, waiting);
   }
-  const evWrap = document.getElementById('reliability-events');
-  if (evWrap) {
-    evWrap.replaceChildren();
+  const eventsBox = document.getElementById('reliability-events');
+  if (eventsBox) {
+    const evWrap = document.createDocumentFragment();
     const evs = Array.isArray(f.events) ? f.events.slice(0, 8) : [];
     if (evs.length) {
       evWrap.appendChild(_usbhEl('h3', '', 'Recent failover events'));
@@ -9741,6 +9760,7 @@ function renderReliabilityPanel(data) {
       });
       evWrap.appendChild(ul);
     }
+    patchInto(eventsBox, evWrap);
   }
   renderOffsiteLine();
   if (_relDialog && _relDialog.kind === 'copies') {
@@ -10782,7 +10802,7 @@ function renderAppsHome(svcs) {
     const up = st === 'running' || st === 'starting' || st === 'restarting';
     return { s, st, up, href: up ? appWebHref(s) : null };
   }).sort((a, b) => (b.href ? 1 : 0) - (a.href ? 1 : 0) || String(a.s.name).localeCompare(String(b.s.name)) || String(a.s.node_id).localeCompare(String(b.s.node_id)));
-  patchHtml(document.getElementById('apps-home-grid'), items.map(({ s, st, up, href }) => {
+  patchHtmlIfNew(document.getElementById('apps-home-grid'), items.map(({ s, st, up, href }) => {
     const mark = st === 'failed' ? '<span class="mark">!</span>' : (st === 'thermal_paused' ? '<span class="mark warn">°</span>' : '');
     const stTxt = st === 'thermal_paused' ? 'cooling' : st.replace(/_/g, ' ');
     const tip = s.name + ' on ' + s.node_id + ' (' + stTxt + '). ' + (href ? 'Opens in a new tab' : 'Show it in the list');
@@ -10815,7 +10835,7 @@ function renderDeployedServices() {
   if (!svcs.length) {
     if (sumEl) { sumEl.replaceChildren(); sumEl.hidden = true; }
     if (fbar) fbar.hidden = true;
-    patchHtml(tbl, emptyStateHtml('📦', 'Nothing deployed yet',
+    patchHtmlIfNew(tbl, emptyStateHtml('📦', 'Nothing deployed yet',
       'Pick an app or a ready-made stack from the catalog. It is placed on the best phone automatically.',
       '<button class="small primary" onclick="selectTab(\'deploy\', { fromUser: true })">Browse apps</button>'));
     return;
@@ -10869,12 +10889,12 @@ function renderDeployedServices() {
     return true;
   });
   if (!filtered.length) {
-    patchHtml(tbl, emptyStateHtml('🔎', 'No deployed apps match this filter',
+    patchHtmlIfNew(tbl, emptyStateHtml('🔎', 'No deployed apps match this filter',
       'Try clearing the search box or switching status/phone filters.',
       '<button class="small primary" onclick="clearDeployedFilters()">Clear filters</button>'));
     return;
   }
-  patchHtml(tbl, '<div style="overflow-x:auto;"><table class="svc-table"><thead><tr>'
+  patchHtmlIfNew(tbl, '<div style="overflow-x:auto;"><table class="svc-table"><thead><tr>'
     + '<th>App</th><th>Phone</th><th>Status</th><th>Ports</th><th>Actions</th>'
     + '</tr></thead><tbody>'
     + filtered.map(s => {
@@ -10965,17 +10985,23 @@ async function loadAppUpgrades() {
 }
 
 // These sit next to what renderDeployedServices() draws and survive its refreshes (_keep).
-function _upgSlot(parent, cls, build) {
-  let slot = Array.from(parent.children).find(c => c.classList.contains(cls));
-  if (!build) { slot?.remove(); return; }
+function _upgButton(parent, slotCls, app, cls, text) {
+  let slot = Array.from(parent.children).find(c => c.classList.contains(slotCls));
+  if (!text) { slot?.remove(); return; }
   if (!slot) {
-    slot = _usbhEl('span', cls);
+    slot = _usbhEl('span', slotCls);
     slot._keep = true;
+    const b = _usbhEl('button');
+    b.type = 'button';
+    b.onclick = () => openUpgradeDialog(app);
+    slot.appendChild(b);
     parent.appendChild(slot);
   }
-  const next = document.createDocumentFragment();
-  build(next);
-  patchInto(slot, next);
+  const b = slot.firstChild;
+  if (b.className === cls && b.textContent === text) return;
+  b.className = cls;
+  b.textContent = text;
+  b.setAttribute('aria-label', text + ': ' + app);
 }
 
 function markAppUpgrades() {
@@ -10988,17 +11014,10 @@ function markAppUpgrades() {
     const job = _upgJob(app);
     const busy = (job && job.state === 'running') || (row && row.upgrade_running);
     const label = !mine ? '' : (busy ? 'Upgrading…' : (row.interrupted ? 'Upgrade interrupted' : (row.update_available ? 'Update available' : '')));
-    const button = (cls, text) => to => {
-      const b = _usbhEl('button', cls, text);
-      b.type = 'button';
-      b.setAttribute('aria-label', text + ': ' + app);
-      b.onclick = () => openUpgradeDialog(app);
-      to.appendChild(b);
-    };
     const cell = tr.cells[0];
     const more = tr.querySelector('.svc-more');
-    if (cell) _upgSlot(cell, 'upg-mark', label ? button('pill copyable ' + (row.interrupted && !busy ? 'warn' : 'accent'), label) : null);
-    if (more) _upgSlot(more, 'upg-more', mine ? button('small', 'Version') : null);
+    if (cell) _upgButton(cell, 'upg-mark', app, 'pill copyable ' + (label && row.interrupted && !busy ? 'warn' : 'accent'), label);
+    if (more) _upgButton(more, 'upg-more', app, 'small', mine ? 'Version' : '');
   });
 }
 
