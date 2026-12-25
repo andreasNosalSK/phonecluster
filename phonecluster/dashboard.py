@@ -14102,6 +14102,7 @@ function chooseSearchResult(idx) {
   closeSearch(false);
   if (_phonePageId) closePhonePage();
   closeBackupDialog();
+  closeUpgradeDialog();
   closeSplitDialog();
   const detail = document.getElementById('app-detail');
   if (detail && !detail.hidden) closeAppDetail();
