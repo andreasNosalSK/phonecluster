@@ -17080,6 +17080,21 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             super().server_close()
 
 
+class _StreamEnd:
+    """The stop event of a live stream: set when the dashboard stops or the token the stream was opened with is replaced."""
+
+    def __init__(self, server: DashboardHTTPServer) -> None:
+        self._server = server
+        self._token = server.controller.config.auth_token
+
+    def is_set(self) -> bool:
+        return self._server._shutdown_event.is_set() or self._server.controller.config.auth_token != self._token
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self._server._shutdown_event.wait(timeout)
+        return self.is_set()
+
+
 class DashboardRequestHandler(BaseHTTPRequestHandler):
     server: DashboardHTTPServer
     timeout = 15.0
@@ -17963,7 +17978,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 stream_sse_response(
                     self,
                     self.server.controller.log_stream,
-                    stop_event=self.server._shutdown_event,
+                    stop_event=_StreamEnd(self.server),
                     limiter=self.server.sse_limiter,
                     stack=stack_q,
                     node_id=node_q,

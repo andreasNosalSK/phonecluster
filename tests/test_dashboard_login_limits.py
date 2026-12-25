@@ -72,6 +72,20 @@ class DashboardLoginTest(unittest.TestCase):
         self.assertEqual(self.ask(change, method="POST"), 401)
         self.assertEqual(self.ask(change, token=NEW_TOKEN, method="POST"), 200)
 
+    def test_a_replaced_token_ends_open_log_streams(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20.0)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/logs/stream", headers={"Authorization": f"Bearer {TOKEN}"})
+        stream = conn.getresponse()
+        self.assertEqual(stream.status, 200)
+        self.assertEqual(stream.readline(), b": connected\n")
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.path.write_text(json.dumps({**saved, "auth_token": NEW_TOKEN}), encoding="utf-8")
+        self.assertEqual(self.ask(token=NEW_TOKEN), 200)
+        for line in stream:  # until the dashboard ends the stream
+            self.assertNotIn(b"heartbeat", line)
+        self.assertEqual(self.server.sse_limiter.active_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
