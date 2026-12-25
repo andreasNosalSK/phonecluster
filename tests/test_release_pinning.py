@@ -737,6 +737,34 @@ class InstallerUpdateTests(_UpdateScenarios, unittest.TestCase):
         self.assertEqual(list(empty_dir.iterdir()), [])
         self.assertFalse((Path(fx.env["HOME"]) / ".local" / "bin" / "pc").exists())
 
+    def test_an_install_cut_off_halfway_can_be_run_again(self):
+        fx = self.fx
+        fx.tag("v1.0.0", fx.commit("release"))
+        fx.push()
+
+        def cloned(target: Path) -> None:
+            _run(["git", "clone", "-q", "--no-checkout", str(fx.origin), str(target)], fx.env)
+
+        def writing_files(target: Path) -> None:
+            cloned(target)
+            (target / "phonecluster_cli.py").write_text("# hal", encoding="utf-8")
+            (target / ".git" / "index.lock").write_text("", encoding="utf-8")
+
+        def downloading(target: Path) -> None:
+            _run(["git", "init", "-q", str(target)], fx.env)
+            fx.git(target, "remote", "add", "origin", str(fx.origin))
+
+        for stopped_while in (cloned, writing_files, downloading):
+            with self.subTest(stopped_while.__name__):
+                target = fx.root / stopped_while.__name__
+                stopped_while(target)
+                (target / "mine.txt").write_text("keep", encoding="utf-8")
+                proc = _run_installer(fx, target)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(fx.git(target, "describe", "--tags", "HEAD"), "v1.0.0")
+                self.assertIn("# revision 1", (target / "phonecluster_cli.py").read_text(encoding="utf-8"))
+                self.assertEqual(fx.git(target, "status", "--porcelain"), "?? mine.txt")
+
     def test_an_old_signed_release_under_a_newer_name_is_refused(self):
         self.requireSshSigning()
         fx = self.fx

@@ -271,10 +271,18 @@ pc_print_incoming() {  # <from> <to>
   pc_git diff --shortstat "$1" "$2" | pc_clean
 }
 
-# $1: "fresh" for a new --no-checkout clone, "existing" for an installed checkout.
+# $1: "fresh" for a new --no-checkout clone, "existing" for an installed checkout, "resume" for a first
+# install that was cut off (power, a closed terminal) before git had written all files.
 pc_checkout_release() {
-  local mode="$1" head="" signed=0 fetch_log ahead
-  if [[ "${mode}" == "existing" ]]; then
+  local mode="$1" head="" signed=0 fetch_log ahead force=()
+  if [[ "${mode}" == "resume" ]]; then
+    force=(--force)  # over the half-written files of that attempt; other files are left alone
+    rm -f -- "${INSTALL_DIR}/.git/index.lock"
+    pc_git init --quiet || return 1
+    pc_git config remote.origin.url >/dev/null || pc_git config remote.origin.url "${REPO_URL}" || return 1
+    pc_git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || return 1
+  fi
+  if [[ "${mode}" != "fresh" ]]; then
     echo "Fetching PhoneCluster releases from origin..."
     if ! fetch_log="$(pc_git fetch --tags origin 2>&1)"; then
       if [[ "${fetch_log}" == *"would clobber existing tag"* ]]; then
@@ -287,7 +295,7 @@ pc_checkout_release() {
       printf '%s\n' "${fetch_log}" | pc_indent >&2
       return 1
     fi
-    if ! head="$(pc_git rev-parse --verify --quiet HEAD)"; then
+    if [[ "${mode}" == "existing" ]] && ! head="$(pc_git rev-parse --verify --quiet HEAD)"; then
       echo "Error: ${INSTALL_DIR} has no checked-out commit." >&2
       return 1
     fi
@@ -320,7 +328,7 @@ pc_checkout_release() {
     pc_verify_signature commit || pc_untrusted_signature 0 || return 1
   fi
 
-  if [[ "${mode}" == "fresh" ]]; then
+  if [[ "${mode}" != "existing" ]]; then
     [[ "${signed}" -eq 1 ]] || echo "Note: ${PC_NAME} is unsigned; a fresh install has no earlier checkout to compare it with."
     pc_git log -1 --no-decorate --date=short --format='  %h %ad %s (%an)' "${PC_COMMIT}" | pc_clean
   elif [[ "${head}" == "${PC_COMMIT}" ]]; then
@@ -352,7 +360,7 @@ pc_checkout_release() {
     echo "Error: ${INSTALL_DIR} has local changes to tracked files; commit or stash them first." >&2
     return 1
   fi
-  pc_git checkout --quiet --detach "${PC_COMMIT}" || return 1
+  pc_git checkout --quiet ${force[@]+"${force[@]}"} --detach "${PC_COMMIT}" || return 1
   echo "PhoneCluster is now at ${PC_NAME} (${PC_COMMIT:0:12})."
 }
 
@@ -470,7 +478,17 @@ if [[ "${INSTALL_DIR}" == *$'\n'* || "${INSTALL_DIR}" == *'"'* || "${INSTALL_DIR
   exit 2
 fi
 
-if [[ -d "${INSTALL_DIR}/.git" ]]; then
+if [[ -d "${INSTALL_DIR}/.git" && ! -e "${INSTALL_DIR}/.git/index" ]] && command -v git >/dev/null 2>&1; then
+  echo "An earlier installation in ${INSTALL_DIR} was not finished. Continuing it..."
+  if ! pc_valid_repo_url "${REPO_URL}"; then
+    echo "Error: Invalid PHONECLUSTER_REPO_URL '${REPO_URL}'." >&2
+    exit 2
+  fi
+  if ! pc_checkout_release resume; then
+    echo "Error: the installation in ${INSTALL_DIR} could not be finished. Check the internet connection and run this again." >&2
+    exit 1
+  fi
+elif [[ -d "${INSTALL_DIR}/.git" ]]; then
   if command -v git >/dev/null 2>&1; then
     echo "Existing installation found at ${INSTALL_DIR} — updating..."
     # `pc update require-signed on` (or `pc update trust-key --require-signed`) stores this in the checkout.
