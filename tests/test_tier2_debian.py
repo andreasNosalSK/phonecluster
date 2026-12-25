@@ -1245,6 +1245,54 @@ class TestMigrateTermuxToDebian(unittest.TestCase):
             self.assertFalse(res["termux_uninstalled"])
             self.assertEqual(uninstall_calls, [])
 
+    def _run_migration_script(self, root: Path, procs: dict[int, tuple[int, str]]) -> None:
+        """Run the script for the phone on folders under `root`, with `procs` as {pid: (uid, command line)}."""
+        cfg_path, cache_file, scripts = root / "cluster.json", root / DEFAULT_ROOTFS_CACHE_FILENAME, []
+        cache_file.write_bytes(b"cached-debian13")
+        cfg_path.unlink(missing_ok=True)
+        self._make_termux_worker_cfg(cfg_path)
+
+        def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            inp = str(kwargs.get("input") or "")
+            if "THOME=" in inp:
+                scripts.append(inp)
+            return _cp(argv, 0, stdout=DEBIAN13_OS_RELEASE if argv[0] == "ssh" else UID0_ONLY_PROCS)
+
+        migrate_termux_to_debian("SERMIG01", "usb1", cfg_path, ssh_pubkey=FAKE_PUBKEY, cache_path=cache_file, cmd_runner=runner)
+        script = scripts[0].replace("/data/data/com.termux/files/home", f"{root}/termux").replace("/data/local/debian", f"{root}/debian")
+        script = script.replace("/proc/", f"{root}/proc/").replace("export PATH=", f"export PATH={root}/bin:$PATH:")
+        self.assertNotIn("/data/", script.replace("/data/adb", ""))
+        (root / "bin").mkdir(exist_ok=True)
+        for tool in ("chown", "sleep"):
+            (root / "bin" / tool).write_text("#!/bin/sh\nexit 0\n")
+            (root / "bin" / tool).chmod(0o755)
+        for pid, (uid, cmd) in procs.items():
+            (root / "proc" / str(pid)).mkdir(parents=True, exist_ok=True)
+            (root / "proc" / str(pid) / "status").write_text(f"Name:\tx\nPPid:\t1\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+            (root / "proc" / str(pid) / "cmdline").write_bytes(cmd.replace(" ", "\0").encode())
+        done = subprocess.run(["sh"], input=script, text=True, capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_second_migration_keeps_what_the_phone_saved_since_the_first(self) -> None:
+        worker = "python3 /root/phonecluster/phonecluster_cli.py --config x worker --node-id usb1"
+        nobody = 99999999  # above every real PID, because the script stops such processes
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("phonecluster/docker-data/web", ".phonecluster"):
+                (root / "termux" / name).mkdir(parents=True)
+                (root / "termux" / name / "state").write_text("termux")
+            (root / "debian").mkdir()
+            moved = [root / "debian/root" / name / "state" for name in ("phonecluster/docker-data/web", ".phonecluster")]
+            self._run_migration_script(root, {nobody: (10123, worker)})
+            self.assertEqual([p.read_text() for p in moved], ["termux"] * 2)
+            for p in moved:
+                p.write_text("debian")
+            self._run_migration_script(root, {nobody: (0, worker), nobody - 1: (0, "/usr/sbin/sshd")})
+            self.assertEqual([p.read_text() for p in moved], ["debian"] * 2)
+            # The first attempt failed and the phone went on with Termux: then that is the newer copy.
+            self._run_migration_script(root, {nobody: (0, worker), nobody - 1: (10123, worker)})
+            self.assertEqual([p.read_text() for p in moved], ["termux"] * 2)
+
 
 class TestEdgeCasesAndInvariants(unittest.TestCase):
     def test_rootfs_arm64_missing_debootstrap_and_unsupported_arch_and_existing_ssh_key(self) -> None:
