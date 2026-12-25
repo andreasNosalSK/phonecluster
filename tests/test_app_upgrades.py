@@ -956,6 +956,7 @@ class ApiTests(MasterFixture):
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.ctrl.config.dashboard_require_auth = True
 
     def req(self, path: str, body=None, **headers) -> tuple[int, dict]:
         data = None if body is None else json.dumps(body).encode()
@@ -988,6 +989,17 @@ class ApiTests(MasterFixture):
                 self.assertEqual(self.req(path, body, Origin="http://evil.example")[0], 403, path)
                 self.assertEqual(self.req(path, {"app": "../etc"})[0], 400, path)
         self.assertEqual(self.req("/api/apps/upgrade", {"app": "web", "allow_major": "yes"})[0], 400)
+        self.assertEqual(self.eng.calls, [])
+
+    def test_without_dashboard_login_only_looking_is_allowed(self) -> None:
+        self.deploy("web")
+        self.pin("web", "web:1.1")
+        self.ctrl.config.dashboard_require_auth = False
+        self.assertEqual(self.req("/api/apps/upgrades")[0], 200)
+        self.assertEqual(self.req("/api/apps/upgrade", {"app": "web", "dry_run": True})[0], 200)
+        for path in ("/api/apps/upgrade", "/api/apps/rollback"):
+            code, reply = self.req(path, {"app": "web"})
+            self.assertEqual((code, "dashboard login" in reply["error"]), (403, True), path)
         self.assertEqual(self.eng.calls, [])
 
     def test_an_upgrade_runs_in_the_background_and_its_result_stays(self) -> None:
