@@ -59,7 +59,8 @@
     "QDB_PG_USER": "phonecluster",
     "QDB_PG_PASSWORD": "{{secret:questdb}}",
     "QDB_TELEMETRY_ENABLED": "false",
-    "QDB_SHARED_WORKER_COUNT": "2"
+    "QDB_SHARED_WORKER_COUNT": "2",
+    "QDB_METRICS_PERSIST_ENABLED": "false"
   },
   "adapters": {
     "tier3_docker": {

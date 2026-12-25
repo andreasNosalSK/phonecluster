@@ -1,0 +1,33 @@
+"""Settings that keep apps quiet while nobody uses them (measured in real containers, see the commit of each)."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from typing import Any
+
+APPS = Path(__file__).resolve().parent.parent / "apps"
+
+
+def profile(name: str) -> dict[str, Any]:
+    return json.loads((APPS / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def seconds(value: str) -> int:
+    return int(value[:-1]) * {"s": 1, "m": 60}[value[-1]]
+
+
+class TestQuietWhileIdle(unittest.TestCase):
+    def test_databases_do_not_write_about_themselves(self) -> None:
+        # QuestDB stored its own metrics in a table every second; Kafka wrote an empty record twice a second
+        self.assertEqual(profile("questdb")["env_defaults"]["QDB_METRICS_PERSIST_ENABLED"], "false")
+        self.assertEqual(profile("kafka")["env_defaults"]["KAFKA_METADATA_MAX_IDLE_INTERVAL_MS"], "0")
+
+    def test_surrealdb_renews_its_membership_well_before_it_expires(self) -> None:
+        # SurrealDB counts a node as gone 30 seconds after its last sign of life (NODE_LIVENESS in its source)
+        self.assertLessEqual(3 * seconds(profile("surrealdb")["env_defaults"]["SURREAL_NODE_MEMBERSHIP_REFRESH_INTERVAL"]), 30)
+
+
+if __name__ == "__main__":
+    unittest.main()

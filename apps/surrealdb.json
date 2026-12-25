@@ -42,6 +42,7 @@
     "SURREAL_PATH": "rocksdb:/data/db",
     "SURREAL_LOG": "info",
     "SURREAL_NO_BANNER": "true",
+    "SURREAL_NODE_MEMBERSHIP_REFRESH_INTERVAL": "10s",
     "TZ": "UTC"
   },
   "adapters": {
