@@ -1,7 +1,7 @@
 """Master-generated credentials for catalog apps (MQTT, Redis, code-server, Grafana, ...).
 
 App and stack profiles never ship a shared default password. Instead, an env value can be a
-full-value placeholder that names a secret label::
+placeholder that names a secret label, as the whole value or inside a connection string::
 
     "env_defaults": {"PASSWORD": "{{secret:code-server}}"}
 
@@ -37,6 +37,8 @@ from typing import Any
 
 # `{{secret:<label>}}` or `{{secret:<label>:<format>}}`; see SECRET_FORMATS.
 SECRET_REF_RE = re.compile(r"^\{\{secret:([a-z0-9][a-z0-9._-]{0,63}(?::(?:ntfy-token|sk-key|strong))?)\}\}$")
+# The same placeholder inside a longer value, for connection strings: postgres://app:{{secret:db}}@host/app
+_SECRET_IN_TEXT_RE = re.compile(SECRET_REF_RE.pattern.strip("^$"))
 # Publicly known defaults that older profiles (and copies of them in apps/custom/) shipped.
 LEGACY_DEFAULT_PASSWORDS = frozenset({"change-me-phonecluster"})
 APP_SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -103,9 +105,19 @@ def secret_label_for(app_name: str, env_key: str, value: Any) -> str | None:
     return None
 
 
+def is_generated_ref(value: str) -> bool:
+    """True when `value` is a placeholder, or a connection string whose only password is one.
+
+    Such a value can be stored and shown: it names a generated login without containing it."""
+    if SECRET_REF_RE.fullmatch(value):
+        return True
+    rest = _SECRET_IN_TEXT_RE.sub("", value)
+    return rest != value and "://" in rest and not re.search(r"://[^/@\s]*:[^/@\s]+@", rest)
+
+
 def is_unresolved_secret_ref(value: Any) -> bool:
     """True when `value` is still a placeholder (e.g. it reached a worker without resolution)."""
-    return isinstance(value, str) and (bool(SECRET_REF_RE.fullmatch(value)) or value in LEGACY_DEFAULT_PASSWORDS)
+    return isinstance(value, str) and (bool(_SECRET_IN_TEXT_RE.search(value)) or value in LEGACY_DEFAULT_PASSWORDS)
 
 
 def collect_secret_refs(app_name: str, env: Mapping[str, Any]) -> dict[str, str]:
@@ -130,13 +142,16 @@ def resolve_secret_refs(
     the sorted list of env keys that received a generated value.
     """
     refs = collect_secret_refs(app_name, env)
+    texts = [k for k, v in env.items() if k not in refs and isinstance(v, str) and _SECRET_IN_TEXT_RE.search(v)]
     resolved = dict(env)
-    if not refs:
+    if not refs and not texts:
         return resolved, []
     key = key_provider()
+    for env_key in texts:
+        resolved[env_key] = _SECRET_IN_TEXT_RE.sub(lambda m: derive_secret_value(key, m.group(1)), env[env_key])
     for env_key, ref in refs.items():
         resolved[env_key] = derive_secret_value(key, ref)
-    return resolved, sorted(refs)
+    return resolved, sorted([*refs, *texts])
 
 
 def profile_secret_env(profile: Mapping[str, Any]) -> dict[str, str]:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -181,6 +182,35 @@ def validate_relative_subpath(raw: str, *, field_name: str = "subpath") -> str:
     if any(p in {"", ".", ".."} for p in parts) or not _SAFE_REL_SUBPATH_RE.fullmatch(clean):
         raise ValueError(f"Unsafe {field_name}: {raw!r}")
     return clean
+
+
+# Names under which a container finds other apps: "db=192.168.1.20 redis=phone4.lan". Written by `pc apps split`,
+# for apps that expect the service names of their compose file.
+HOSTS_ENV = "PHONECLUSTER_HOSTS"
+_HOST_ALIAS_RE = re.compile(r"[a-z0-9](?:[a-z0-9_.-]{0,62}[a-z0-9])?", re.IGNORECASE)
+
+
+def container_host_args(raw: str) -> list[str]:
+    """`--add-host` options for `HOSTS_ENV`. Raises ValueError for anything that is not name=address."""
+    args: list[str] = []
+    for item in str(raw).split():
+        name, sep, host = item.partition("=")
+        host = host.strip("[]")
+        if not sep or not _HOST_ALIAS_RE.fullmatch(name) or name.lower() == "localhost" or not host or len(args) >= 64:
+            raise ValueError(f"{HOSTS_ENV}: {item[:80]!r} is not name=address")
+        if host in {"host.docker.internal", "host.containers.internal"}:
+            address = "host-gateway"
+        else:
+            try:
+                address = str(ipaddress.ip_address(host))
+            except ValueError:
+                try:
+                    found = [str(info[4][0]) for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
+                    address = next((a for a in found if ":" not in a), found[0])
+                except (OSError, UnicodeError) as exc:
+                    raise ValueError(f"{HOSTS_ENV}: cannot find the address of {host[:80]!r}: {exc}") from exc
+        args += ["--add-host", f"{name}:{address}"]
+    return args
 
 
 def resolve_snap_safe_data_dir(
@@ -2905,6 +2935,7 @@ class ServiceSupervisor:
         if adapter_cfg["network_mode"] == "host":
             cmd.extend(["--network", "host"])
             return cmd
+        cmd.extend(container_host_args(svc.env.get(HOSTS_ENV, "")))
         for idx, p in enumerate(ports):
             internal = int(p["internal"])
             expose = int(p["expose"]) if p.get("expose") else internal

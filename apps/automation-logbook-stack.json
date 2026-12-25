@@ -8,7 +8,7 @@
     "grafana",
     "stack"
   ],
-  "hardware_notes": "Let your n8n workflows send a line to Loki with an HTTP Request step; Grafana is already connected to Loki. Open n8n first: the first visitor becomes the owner. Loki has no login, so limit it with --allow-from.",
+  "hardware_notes": "In n8n, an HTTP Request step posts a line to Loki (3100, /loki/api/v1/push, time in nanoseconds); Grafana already shows Loki. Open n8n first: the first visitor becomes the owner. Loki has no login, so use --allow-from.",
   "description": "A searchable record of what your automations did",
   "spread": true,
   "services": [

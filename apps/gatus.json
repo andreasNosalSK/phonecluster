@@ -10,7 +10,7 @@
     "monitoring",
     "health"
   ],
-  "hardware_notes": "Developer health dashboard and automated status page (8115/tcp). Public status view by design (use --allow-from for LAN-only); edit config in the app's config folder. ~32 MB RAM.",
+  "hardware_notes": "Developer health dashboard and automated status page (8115/tcp). Public status view by design (use --allow-from for LAN-only); put your checks in checks.yaml in its config folder (picked up in 30 s). ~32 MB RAM.",
   "description": "Gatus Automated Developer Health Dashboard & Status Page (8115/tcp)",
   "arch": "any",
   "arches": [
@@ -37,13 +37,16 @@
     "interval_sec": 30
   },
   "env_defaults": {
+    "GATUS_CONFIG_PATH": "/config",
     "TZ": "UTC"
   },
   "adapters": {
     "tier3_docker": {
       "image": "twinproduction/gatus:v5.38.0",
+      "install_script": "scripts/apps/gatus_starter.yaml",
       "network_mode": "bridge",
       "mounts": [
+        { "subpath": "config", "container": "/config" },
         {
           "subpath": "data",
           "container": "/data"

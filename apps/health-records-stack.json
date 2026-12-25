@@ -8,7 +8,7 @@
     "papra",
     "stack"
   ],
-  "hardware_notes": "Grist is a table for readings with charts, Memos a symptom diary, Papra the store for letters. First make a Grist table with date and value,.",
+  "hardware_notes": "Grist is a table for readings with charts, Memos a symptom diary, Papra the store for letters. First make a Grist table with date and value.",
   "description": "Blood pressure, symptoms and doctors' letters, kept at home",
   "spread": true,
   "services": [

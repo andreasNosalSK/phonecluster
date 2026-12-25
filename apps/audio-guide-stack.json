@@ -8,7 +8,7 @@
     "static-site",
     "stack"
   ],
-  "hardware_notes": "LibreTranslate translates your texts, Kokoro speaks them (English, Spanish, French), the static site plays the files on visitors' phones. Needs two phones with free memory. First: write one short text.",
+  "hardware_notes": "LibreTranslate translates your texts, Kokoro (/web) speaks them (English, Spanish, French), the static site plays the files on visitors' phones. Needs two phones with free memory. First: write one short text.",
   "description": "A spoken guide in several languages for a small museum or trail",
   "spread": true,
   "services": [

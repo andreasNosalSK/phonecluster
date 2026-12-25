@@ -1010,7 +1010,7 @@ class TestHardenedThirdPartyProfiles(unittest.TestCase):
                              "--address", "0.0.0.0", "--port", "8080", "--root", "/srv"]),
             "caddy-local-https": ("caddy_start.sh", "/opt/phonecluster",
                                   ["sh", "/opt/phonecluster/caddy_start.sh", "/etc/caddy/Caddyfile", "caddy", "run",
-                                   "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]),
+                                   "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile", "--watch"]),
             "forgejo-runner": ("forgejo_runner_start.sh", "/opt/phonecluster",
                                ["sh", "/opt/phonecluster/forgejo_runner_start.sh", "/data"]),
         }

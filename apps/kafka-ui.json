@@ -9,7 +9,7 @@
     "admin",
     "web-ui"
   ],
-  "hardware_notes": "Browse topics, messages and consumers of the kafka app, found at kafka.cluster:9289 (pc services --hosts sets up .cluster names). Login: pc apps credentials kafka-ui.",
+  "hardware_notes": "Browse topics, messages and consumers of the kafka app, which it finds through the Master (port 9289). Login: pc apps credentials kafka-ui.",
   "description": "Kafka UI: look into Kafka topics (9290/tcp, generated login)",
   "arch": "any",
   "arches": [
@@ -47,7 +47,7 @@
     "SPRING_SECURITY_USER_NAME": "phonecluster",
     "SPRING_SECURITY_USER_PASSWORD": "{{secret:kafka-ui}}",
     "KAFKA_CLUSTERS_0_NAME": "phonecluster",
-    "KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS": "kafka.cluster:9289"
+    "KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS": "{{master:host}}:9289"
   },
   "adapters": {
     "tier3_docker": {

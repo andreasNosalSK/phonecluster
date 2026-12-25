@@ -8,7 +8,7 @@
     "n8n",
     "stack"
   ],
-  "hardware_notes": "Keep customers and jobs in Grist. Build a flow in n8n that reads the table, fills an HTML page and sends it to Gotenberg, which returns a PDF. Open n8n first to claim it, then add the Gotenberg login there.",
+  "hardware_notes": "Keep customers and jobs in Grist. An n8n flow you build reads them, fills a page named index.html and gets a PDF from Gotenberg. Open n8n first to claim it, then add the Gotenberg login and a Grist API key there.",
   "description": "Turn a table of customers and jobs into PDF invoices",
   "spread": true,
   "services": [

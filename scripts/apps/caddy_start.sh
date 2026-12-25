@@ -25,6 +25,12 @@ if [ ! -f "${CADDYFILE}" ]; then
 	admin off
 	https_port 8444
 	http_port 8082
+	auto_https disable_redirects
+}
+
+# Caddy itself would send visitors to port 443
+:8082 {
+	redir https://{host}:8444{uri}
 }
 
 :8444 {

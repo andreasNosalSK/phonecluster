@@ -8,7 +8,7 @@
     "shiori",
     "stack"
   ],
-  "hardware_notes": "Donetick repeats the watering, Homebox has a photo and QR label per plant, Shiori saves care pages to read offline. First add your own account in Shiori, as its first login is public.",
+  "hardware_notes": "Donetick repeats the watering, Homebox has a photo and QR label per plant, Shiori saves care pages to read offline. First sign in to Shiori as shiori / gopher and change that password.",
   "description": "Houseplants: when to water each one, with photos and care guides",
   "spread": true,
   "services": [

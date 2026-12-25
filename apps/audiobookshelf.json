@@ -31,7 +31,7 @@
       "mounts": [
         { "subpath": "config", "container": "/config" },
         { "subpath": "metadata", "container": "/metadata" },
-        { "subpath": "audiobooks", "container": "/audiobooks", "read_only": true },
+        { "subpath": "audiobooks", "container": "/audiobooks" },
         { "subpath": "podcasts", "container": "/podcasts" }
       ],
       "env": {

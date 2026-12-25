@@ -8,7 +8,7 @@
     "uptime-kuma",
     "stack"
   ],
-  "hardware_notes": "go-httpbin gives errors or slow answers on request, Uptime Kuma notices, Mailpit catches the alert mails. First add an e-mail notification in Uptime Kuma with the Mailpit phone and port 1025.",
+  "hardware_notes": "go-httpbin gives errors or slow answers on request (/status/500, /delay/9). First add an e-mail notification in Uptime Kuma with the Mailpit phone and port 1025. For slow answers, set the check's request timeout to 5 seconds.",
   "description": "Practise outage alerts without breaking anything real",
   "spread": true,
   "services": [

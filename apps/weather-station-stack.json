@@ -8,7 +8,7 @@
     "grafana",
     "stack"
   ],
-  "hardware_notes": "Connect the station to Home Assistant, for example with its Ecowitt integration. Add the InfluxDB integration there with the login from pc apps credentials influxdb. Grafana already knows InfluxDB.",
+  "hardware_notes": "Connect the station to Home Assistant, for example with Ecowitt. Add InfluxDB there as version 2: port 8075, organization phonecluster, bucket cluster, token from pc apps credentials influxdb. Grafana shows the values.",
   "description": "Your own weather station with charts of rain, wind and heat",
   "spread": true,
   "services": [

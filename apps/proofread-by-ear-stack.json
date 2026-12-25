@@ -8,7 +8,7 @@
     "libreoffice",
     "stack"
   ],
-  "hardware_notes": "Enter LanguageTool's address in LibreOffice's language settings to check grammar as you type. Paste the text into Kokoro's web page to hear what still sounds wrong. Each app wants about 1 GB RAM, so use three phones.",
+  "hardware_notes": "Enter LanguageTool's address in LibreOffice's language settings to check grammar as you type. Paste the text into Kokoro's page (/web) to hear what still sounds wrong. Each app wants about 1 GB RAM, so use three phones.",
   "description": "Check a text for mistakes, then have it read to you",
   "spread": true,
   "services": [

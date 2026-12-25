@@ -136,6 +136,8 @@ pc apps                       # categories, counts and how to browse
 pc apps search minecraft      # search names, tags and descriptions (every word must match)
 pc apps list --category home --type stack   # categories: pc apps categories
 pc apps import docker-compose.yml --service app   # turn any compose app into a hardened profile (preview; --write saves)
+pc apps split docker-compose.yml                  # too big for one phone? one part per phone (preview; --deploy starts it)
+pc apps split https://.../model.gguf              # the same for an AI model: its layers over several phones
 pc apps info mosquitto        # ports, tiers, generated logins, what deploy will do — and which phone it would use now
 pc apps deploy mosquitto      # deploy (add --dry-run to only show the plan, --node/--tier to choose)
 pc apps ps                    # what is running where

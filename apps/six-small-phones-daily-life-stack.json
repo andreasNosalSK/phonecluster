@@ -11,7 +11,7 @@
     "glance",
     "stack"
   ],
-  "hardware_notes": "For 6 phones with 1 GB; the largest apps take up to 384 MB. Radicale, ezBookkeeping, Donetick, flatnotes, Shiori and Glance each do one job. First add your own account in Shiori, its default login is public.",
+  "hardware_notes": "For 6 phones with 1 GB; the largest apps take up to 384 MB. Radicale, ezBookkeeping, Donetick, flatnotes, Shiori and Glance each do one job. First sign in to Shiori as shiori / gopher and change that password.",
   "description": "Six very old phones: dates, money, chores, notes, bookmarks and weather",
   "spread": true,
   "services": [

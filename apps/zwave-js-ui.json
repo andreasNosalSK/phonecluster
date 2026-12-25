@@ -11,7 +11,7 @@
     "iot",
     "smart-home"
   ],
-  "hardware_notes": "Z-Wave panel (8958) and Home Assistant server (8959, turn on in Settings). Share the hub's stick: pc serial-bridge add zwave <dev> --port 6639, then set ZWAVE_PORT=tcp://<master-ip>:6639. LAN only; turn on its login in Settings.",
+  "hardware_notes": "Z-Wave panel (8958) and Home Assistant server (8959, already on). Share the hub's stick: pc serial-bridge add zwave <dev> --port 6639, then set ZWAVE_PORT=tcp://<master-ip>:6639. LAN only; turn on its login in Settings.",
   "description": "Z-Wave JS UI Z-Wave Control Panel & Home Assistant Server (8958/tcp UI, 8959/tcp websocket)",
   "arch": "any",
   "arches": [
@@ -58,12 +58,15 @@
     "TZ": "UTC",
     "SESSION_SECRET": "{{secret:zwave-js-ui}}",
     "STORE_DIR": "/usr/src/app/store",
+    "ZWAVE_EXTERNAL_SETTINGS": "/usr/src/app/store/phonecluster.json",
     "ZWAVEJS_EXTERNAL_CONFIG": "/usr/src/app/store/.config-db"
   },
   "require_cluster_login": true,
   "adapters": {
     "tier3_docker": {
       "image": "zwavejs/zwave-js-ui:11.28.1",
+      "entrypoint": "/bin/sh",
+      "command": ["-c", "printf '{\"serverEnabled\": true, \"serverPort\": 3000}\\n' > /usr/src/app/store/phonecluster.json && exec node server/bin/www"],
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

@@ -9,7 +9,7 @@
     "gotify",
     "stack"
   ],
-  "hardware_notes": "Domoticz reads MQTT door and motion sensors through mosquitto and has an alarm panel. Add Gotify in its notification settings; go2rtc shows the cameras. Change the login admin / domoticz first.",
+  "hardware_notes": "In Domoticz add MQTT Auto Discovery Client Gateway for the sensors. For Gotify use Custom HTTP: URL http://<phone>:8070/message?token=<app token>, POST data {\"message\":\"#MESSAGE\"}. go2rtc shows the cameras.",
   "description": "A small burglar alarm for weak phones: sensors, cameras, messages",
   "spread": true,
   "services": [

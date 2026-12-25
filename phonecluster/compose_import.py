@@ -43,6 +43,7 @@ from .scaffold import (
 )
 
 MAX_COMPOSE_BYTES = 256 * 1024
+MAX_ALIAS_VALUES = 20_000
 
 
 class ComposeError(ValueError):
@@ -54,6 +55,8 @@ class ComposeError(ValueError):
 # ---------------------------------------------------------------------------
 
 _KEY_RE = re.compile(r"""^(?P<key>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s'"#\[\]{},][^#]*?)\s*:(?:\s+|$)""")
+_ANCHOR_RE = re.compile(r"&([A-Za-z0-9_.-]{1,64})(?:\s+(.*))?")
+_ALIAS_RE = re.compile(r"\*([A-Za-z0-9_.-]{1,64})")
 _UNSUPPORTED_START = ("&", "*", "!", "<<", "%", "@", "`")
 
 
@@ -95,7 +98,7 @@ def _scalar(raw: str, line_no: int) -> Any:
         return None
     if raw.startswith(_UNSUPPORTED_START) or raw.startswith("<<"):
         raise ComposeError(
-            f"line {line_no}: YAML anchors, aliases, merge keys and tags ({raw[:12]!r}) are not supported; "
+            f"line {line_no}: YAML tags, and anchors inside [ ] or {{ }}, are not supported ({raw[:12]!r}); "
             "write the values out in full or convert the file to JSON (docker compose config --format json)"
         )
     if raw[0] in "\"'":
@@ -179,6 +182,23 @@ class _Lines:
                 continue
             self.items.append((no, len(content) - len(content.lstrip()), stripped))
         self.pos = 0
+        self.anchors: dict[str, Any] = {}
+        self.copied = 0  # values created by aliases, so a small file cannot unfold into a huge one
+
+    def alias(self, name: str, line_no: int) -> Any:
+        if name not in self.anchors:
+            raise ComposeError(f"line {line_no}: *{name} is used before &{name} is defined")
+        return self._copy(self.anchors[name], line_no)
+
+    def _copy(self, value: Any, line_no: int) -> Any:
+        self.copied += 1
+        if self.copied > MAX_ALIAS_VALUES:
+            raise ComposeError(f"line {line_no}: the YAML aliases unfold into more than {MAX_ALIAS_VALUES} values")
+        if isinstance(value, dict):
+            return {k: self._copy(v, line_no) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._copy(v, line_no) for v in value]
+        return value
 
     def peek(self) -> tuple[int, int, str] | None:
         return self.items[self.pos] if self.pos < len(self.items) else None
@@ -216,6 +236,14 @@ def _block_text(lines: _Lines, style: str, parent_indent: int, line_no: int) -> 
 
 
 def _value_after_key(lines: _Lines, rest: str, indent: int, line_no: int) -> Any:
+    anchor = _ANCHOR_RE.fullmatch(rest)
+    if anchor:
+        value = _value_after_key(lines, anchor.group(2) or "", indent, line_no)
+        lines.anchors[anchor.group(1)] = value
+        return value
+    alias = _ALIAS_RE.fullmatch(rest)
+    if alias:
+        return lines.alias(alias.group(1), line_no)
     if rest in {"|", "|-", "|+", ">", ">-", ">+"}:
         return _block_text(lines, rest, indent, line_no)
     if rest:
@@ -239,26 +267,42 @@ def _block(lines: _Lines, indent: int) -> Any:
     return _mapping(lines, indent)
 
 
+def _merge_key(lines: _Lines, rest: str, line_no: int) -> dict[str, Any]:
+    """`<<: *a` or `<<: [*a, *b]`: the maps whose keys are added; the first one wins."""
+    names = _split_flow(rest[1:-1], line_no) if rest.startswith("[") and rest.endswith("]") else [rest]
+    merged: dict[str, Any] = {}
+    for name in names:
+        alias = _ALIAS_RE.fullmatch(name)
+        value = lines.alias(alias.group(1), line_no) if alias else None
+        if not isinstance(value, dict):
+            raise ComposeError(f"line {line_no}: '<<' must name a map, such as <<: *common")
+        merged = {**value, **merged}
+    return merged
+
+
 def _mapping(lines: _Lines, indent: int) -> dict[str, Any]:
     out: dict[str, Any] = {}
+    merged: dict[str, Any] = {}
     while True:
         cur = lines.peek()
-        if cur is None or cur[1] < indent:
-            return out
+        if cur is None or cur[1] < indent or (cur[1] == indent and (cur[2] == "-" or cur[2].startswith("- "))):
+            return {**merged, **out}
         line_no, ind, content = cur
         if ind > indent:
             raise ComposeError(f"line {line_no}: unexpected indentation")
-        if content == "-" or content.startswith("- "):
-            return out
         if content.startswith("? "):
             raise ComposeError(f"line {line_no}: complex YAML keys ('? ') are not supported")
         m = _KEY_RE.match(content + " ")
         if not m:
             raise ComposeError(f"line {line_no}: expected 'key: value', got {content[:40]!r}")
         key = str(_unquote(m.group("key").strip(), line_no))
-        if key.startswith(_UNSUPPORTED_START):
-            raise ComposeError(f"line {line_no}: YAML merge keys and anchors are not supported ({key[:12]!r})")
         rest = content[m.end():].strip()
+        if key == "<<":
+            lines.pos += 1
+            merged = {**_merge_key(lines, rest, line_no), **merged}
+            continue
+        if key.startswith(_UNSUPPORTED_START):
+            raise ComposeError(f"line {line_no}: YAML tags and anchors cannot be used in a key ({key[:12]!r})")
         lines.pos += 1
         if key in out:
             raise ComposeError(f"line {line_no}: duplicate key {key!r}")
@@ -289,6 +333,8 @@ def _sequence(lines: _Lines, indent: int) -> list[Any]:
             lines.pos -= 1
             lines.items[lines.pos] = (line_no, item_indent, rest)
             out.append(_mapping(lines, item_indent))
+        elif rest.startswith(("&", "*")):
+            out.append(_value_after_key(lines, rest, ind, line_no))
         else:
             out.append(_scalar(rest, line_no))
 

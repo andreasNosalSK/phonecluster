@@ -9,7 +9,7 @@
     "nodered-plc-lab",
     "stack"
   ],
-  "hardware_notes": "An accelerometer, for example in an old phone, sends readings to the vibration app. Build a Node-RED flow that reads its peaks, stores them in QuestDB and sends an ntfy message. Record a healthy machine first.",
+  "hardware_notes": "Build Node-RED flows: turn accelerometer or phone readings into sample_rate_hz, x, y, z and post them to the vibration app with its token, then store its peaks in QuestDB and send an ntfy message. Record a healthy machine first.",
   "description": "Notice a worn bearing by its vibration before the machine stops",
   "spread": true,
   "services": [

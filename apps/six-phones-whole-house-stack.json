@@ -11,7 +11,7 @@
     "adguard-home",
     "stack"
   ],
-  "hardware_notes": "For 6 phones, two with 4 GB for Home Assistant and Jellyfin (up to 2048 MB each). First add the MQTT integration in Home Assistant with Mosquitto's address. Then set AdGuard Home as DNS server.",
+  "hardware_notes": "For 6 phones, two with 4 GB for Home Assistant and Jellyfin (up to 2048 MB each). First add MQTT in Home Assistant with Mosquitto's address and login (pc apps credentials mosquitto). Then set AdGuard Home as DNS server.",
   "description": "Six phones for the whole house: smart home, films, papers, shopping, no ads",
   "spread": true,
   "services": [

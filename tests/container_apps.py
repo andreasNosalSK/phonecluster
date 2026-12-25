@@ -45,6 +45,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -64,8 +65,8 @@ if str(REPO) not in sys.path:
 from phonecluster.apps import AppCatalog, apply_limits, validate_profile  # noqa: E402
 from phonecluster.appsecrets import resolve_secret_refs  # noqa: E402
 from phonecluster.scheduling_rules import topological_deploy_order  # noqa: E402
-from phonecluster.service_refs import resolve_service_refs  # noqa: E402
-from phonecluster.supervisor import ServiceSupervisor, chroot_exec, resolve_snap_safe_data_dir  # noqa: E402
+from phonecluster.service_refs import resolve_service_refs, service_refs  # noqa: E402
+from phonecluster.supervisor import HOSTS_ENV, ServiceSupervisor, chroot_exec, resolve_snap_safe_data_dir  # noqa: E402
 
 ENABLE_ENV = "PHONECLUSTER_CONTAINER_TESTS"
 APPS_ENV = "PHONECLUSTER_CONTAINER_APPS"
@@ -740,6 +741,9 @@ def check_beszel(ctx: Ctx) -> None:
 def check_caddy(ctx: Ctx) -> None:
     code = wait_http(ctx.base(8082) + "/", 60)
     ctx.expect("HTTP port answers", 0 < code < 500, f"HTTP {code}")
+    code, _, headers = http("GET", ctx.base(8082) + "/page", follow=False)
+    target = next((v for k, v in headers if k.lower() == "location"), "")
+    ctx.expect("HTTP leads to the HTTPS port", code == 302 and target.endswith(":8444/page"), f"HTTP {code} {target}")
     status, body = poll(lambda: https_get(ctx.ports[8444]), lambda r: r[0] == 200, 60)
     ctx.expect("HTTPS serves the starter site with an internal certificate",
                status == 200 and "PhoneCluster Local HTTPS Ready" in body, f"HTTP {status} {body[-160:]!r}")
@@ -1515,6 +1519,14 @@ def check_wikijs(ctx: Ctx) -> None:
     code = poll(lambda: http("GET", base + "/")[0], lambda c: c == 200, 180, 3)
     body = http("GET", base + "/")[1]
     ctx.expect("fresh install opens the setup page", code == 200 and "setup" in body.lower(), f"HTTP {code}")
+    password = os.urandom(12).hex()
+    code, body, _ = http("POST", base + "/finalize", {"adminEmail": "admin@example.com", "adminPassword": password,
+                                                      "adminPasswordConfirm": password, "siteUrl": base, "telemetry": False}, timeout=90)
+    ctx.expect("setup finishes", code == 200 and '"ok":true' in body.replace(" ", ""), f"HTTP {code} {body[:200]}")
+    code = poll(lambda: http("GET", base + "/login")[0], lambda c: c == 200, 90, 3)
+    ctx.expect("the wiki runs after its setup", code == 200, f"HTTP {code}")
+    mounts = ctx.exec(["cat", "/proc/mounts"]).stdout
+    ctx.expect("uploaded files outlive the container", " /wiki/data " in mounts and _kept(ctx, "/wiki/data/uploads"), "")
 
 
 def check_whoami(ctx: Ctx) -> None:
@@ -1697,6 +1709,8 @@ def check_gatus(ctx: Ctx) -> None:
     ctx.expect("status page answers /health", wait_http(base + "/health", 60) == 200)
     code, body, _ = http("GET", base + "/api/v1/endpoints/statuses")
     ctx.expect("statuses API answers JSON", code == 200 and body.strip().startswith("["), f"HTTP {code}")
+    names = [e.get("name") for e in json.loads(body)] if body.strip().startswith("[") else []
+    ctx.expect("runs the checks of its own config folder, not the image's examples", names == ["gatus"], str(names)[:200])
 
 
 def check_verdaccio(ctx: Ctx) -> None:
@@ -1990,6 +2004,8 @@ def check_magicmirror(ctx: Ctx) -> None:
     ctx.expect("display page answers", wait_http(base + "/", 240) == 200)
     code, body, _ = http("GET", base + "/")
     ctx.expect("serves the MagicMirror page", code == 200 and "magicmirror" in body.lower(), f"HTTP {code}")
+    code, body, _ = http("GET", base + "/css/main.css")
+    ctx.expect("serves its style sheet", code == 200 and "color" in body, f"HTTP {code}")
     # Other screens on the home network must be let in: every address, and the private ranges allowed.
     cfg = ctx.exec(["cat", "/opt/magic_mirror/config/config.js"]).stdout
     allow = re.search(r"ipWhitelist:\s*\[([^\]]*)\]", cfg)
@@ -2238,6 +2254,7 @@ def check_zwave_js_ui(ctx: Ctx) -> None:
     ctx.expect("serves Z-Wave JS UI", code == 200 and "z-wave" in body.lower(), f"HTTP {code}")
     res = ctx.exec(["sh", "-c", "touch /usr/src/app/store/.w && echo ok"])
     ctx.expect("its store is writable", res.stdout.strip() == "ok", (res.stdout + res.stderr)[-200:])
+    ctx.expect("the Home Assistant server is turned on", "Loaded external Z-Wave settings" in ctx.logs(), "")
     errors = permission_errors(ctx.logs())
     ctx.expect("no permission errors", not errors, "; ".join(errors)[:300])
 
@@ -2690,8 +2707,8 @@ def check_audiobookshelf(ctx: Ctx) -> None:
     code, body, _ = http("POST", base + "/api/libraries", {"name": "Books", "folders": [{"fullPath": "/audiobooks"}], "mediaType": "book"},
                          headers=_bearer(token))
     ctx.expect("creates a library on the audiobooks folder", code == 200 and "/audiobooks" in body, f"HTTP {code} {body[:160]}")
-    res = ctx.exec(["sh", "-c", "touch /podcasts/check && rm /podcasts/check && echo writable"])
-    ctx.expect("can save podcasts", "writable" in res.stdout, (res.stdout + res.stderr)[-160:])
+    res = ctx.exec(["sh", "-c", "touch /podcasts/check /audiobooks/check && rm /podcasts/check /audiobooks/check && echo writable"])
+    ctx.expect("can save podcasts and uploaded books", "writable" in res.stdout, (res.stdout + res.stderr)[-160:])
 
 
 def check_canbus(ctx: Ctx) -> None:
@@ -2861,6 +2878,52 @@ def check_homepage(ctx: Ctx) -> None:
                (res.stdout + res.stderr)[-200:])
 
 
+def tiny_zim() -> bytes:
+    """A complete .zim file with one page, in the format Kiwix downloads have (ZIM 5, uncompressed)."""
+    title = "PhoneCluster check"
+    page = f"<html><head><title>{title}</title></head><body>phonecluster-check</body></html>"
+    # (namespace, address, title, MIME type, content), sorted by namespace and address
+    entries = [("A", "Main", title, 0, page), ("M", "Creator", "", 1, "PhoneCluster"), ("M", "Date", "", 1, "2026-12-24"),
+               ("M", "Description", "", 1, "One page"), ("M", "Language", "", 1, "eng"), ("M", "Name", "", 1, "phonecluster_check"),
+               ("M", "Publisher", "", 1, "PhoneCluster"), ("M", "Title", "", 1, title)]
+    count = len(entries)
+    blobs = [e[4].encode() for e in entries]
+    offsets = [4 * (count + 1)]
+    for blob in blobs:
+        offsets.append(offsets[-1] + len(blob))
+    cluster = b"\x01" + struct.pack(f"<{count + 1}I", *offsets) + b"".join(blobs)
+    dirents = [struct.pack("<HBcIII", mime, 0, ns.encode(), 0, 0, idx) + f"{url}\0{text}\0".encode()
+               for idx, (ns, url, text, mime, _) in enumerate(entries)]
+    mimes = b"text/html\0text/plain\0\0"
+    url_pos = 80 + len(mimes)
+    title_pos = url_pos + 8 * count
+    positions = [title_pos + 4 * count]
+    for dirent in dirents:
+        positions.append(positions[-1] + len(dirent))
+    cluster_list = positions.pop()
+    end = cluster_list + 8 + len(cluster)
+    by_title = sorted(range(count), key=lambda i: entries[i][0] + (entries[i][2] or entries[i][1]))
+    raw = struct.pack("<IHH16sIIQQQQIIQ", 72173914, 5, 0, b"phonecluster-zim", count, 1, url_pos, title_pos, cluster_list, 80,
+                      0, 0xFFFFFFFF, end)
+    raw += mimes + struct.pack(f"<{count}Q", *positions) + struct.pack(f"<{count}I", *by_title) + b"".join(dirents)
+    raw += struct.pack("<Q", cluster_list + 8) + cluster
+    return raw + hashlib.md5(raw).digest()  # noqa: S324 - the checksum the format asks for
+
+
+def seed_zim(data_dir: Path) -> None:
+    (data_dir / "zim").mkdir(parents=True, exist_ok=True)
+    (data_dir / "zim" / "check.zim").write_bytes(tiny_zim())
+    (data_dir / "zim" / "check.zim").chmod(0o644)
+
+
+def check_kiwix(ctx: Ctx) -> None:
+    base = ctx.base(8080)
+    body = poll(lambda: http("GET", base + "/catalog/v2/entries")[1], lambda t: "PhoneCluster check" in t, 60)
+    ctx.expect("lists the .zim file", "PhoneCluster check" in body, body[:200])
+    code, body, _ = http("GET", base + "/content/check/A/Main")
+    ctx.expect("shows its page", code == 200 and "phonecluster-check" in body, f"HTTP {code} {body[:160]}")
+
+
 def check_karakeep(ctx: Ctx) -> None:
     base = ctx.base(3000)
     code = poll(lambda: http("GET", base + "/api/health")[0], lambda c: c == 200, 180, 3)
@@ -2931,6 +2994,8 @@ def check_luanti(ctx: Ctx) -> None:
     ctx.expect("answers a player's connect packet", answer.startswith(bytes.fromhex("4f457403")), answer[:16].hex() or "no answer")
     res = ctx.exec(["sh", "-c", "find /config/.minetest -name map.sqlite -o -name world.mt | head -n 1"])
     ctx.expect("keeps its world in the mounted folder", bool(res.stdout.strip()), (res.stdout + res.stderr)[-160:])
+    res = ctx.exec(["sh", "-c", "cat /config/.minetest/worlds/*/world.mt"])
+    ctx.expect("runs the real game, not the developers' test world", "minetest" in res.stdout, (res.stdout + res.stderr)[-160:])
 
 
 def check_mealie(ctx: Ctx) -> None:
@@ -3608,6 +3673,18 @@ def saved_check(internal: int, needle: str, *files: str, path: str = "/", wait: 
     return web_check(internal, needle, path=path, wait=wait, also=also)
 
 
+def check_domoticz(ctx: Ctx) -> None:
+    saved_check(8080, "domoticz", "/opt/domoticz/userdata/domoticz.db")(ctx)
+    api = ctx.base(8080) + "/json.htm?type=command&param="
+    done = poll(lambda: http("GET", api + "getsetuprequired")[1], lambda b: '"SetupRequired" : false' in b, 90)
+    ctx.expect("its admin exists before the first visitor", '"SetupRequired" : false' in done, done[:200])
+    user = base64.b64encode(ctx.env["DOMOTICZ_USERNAME"].encode()).decode()
+    for label, password, good in (("generated login is accepted", ctx.env["DOMOTICZ_PASSWORD"], True), ("public login is refused", "domoticz", False)):
+        digest = hashlib.md5(password.encode()).hexdigest()  # noqa: S324 - what Domoticz's own login page sends
+        code, body, _ = http("GET", f"{api}logincheck&username={urllib.parse.quote(user)}&password={digest}")
+        ctx.expect(label, (code == 200 and '"status" : "OK"' in body) == good, f"HTTP {code} {body[:120]}")
+
+
 def basic_page_check(internal: int, user_key: str, password_key: str, path: str = "/", wait: float = 120.0) -> Callable[[Ctx], None]:
     def check(ctx: Ctx) -> None:
         url = ctx.base(internal) + path
@@ -3875,6 +3952,14 @@ def check_prefect(ctx: Ctx) -> None:
 
 def _flipt(ctx: Ctx, base: str) -> None:
     _says(ctx, "the API answers", "GET", base + "/api/v2/environments", "default")
+    path = base + "/api/v2/environments/default/namespaces/default/resources"
+    revision = _json(http("GET", path + "/flipt.core.Flag")[1]).get("revision", "")
+    code, body, _ = http("POST", path, {"key": "check", "revision": revision, "payload": {
+        "@type": "flipt.core.Flag", "key": "check", "name": "Check", "type": "BOOLEAN_FLAG_TYPE", "enabled": True}})
+    assert ctx.engine is not None
+    ctx.engine.cli("restart", ctx.container)
+    kept = poll(lambda: http("GET", path + "/flipt.core.Flag")[1], lambda b: '"check"' in b, 40)
+    ctx.expect("a flag outlives a restart", code == 200 and '"check"' in kept, f"HTTP {code} {body[:120]} {kept[:120]}")
 
 
 def check_moto(ctx: Ctx) -> None:
@@ -4065,6 +4150,8 @@ def check_dbgate(ctx: Ctx) -> None:
     for label, pw, good in (("wrong password is refused", "wrong-password", False), ("generated login is accepted", ctx.env["PASSWORD"], True)):
         code, body, _ = http("POST", base + "/auth/login", {"amoid": "logins", "login": ctx.env["LOGIN"], "password": pw})
         ctx.expect(label, ("accessToken" in body) == good, f"HTTP {code} {body[:120] if not good else ''}")
+    res = ctx.exec(["sh", "-c", "NODE_OPTIONS='--require /tmp/user.js' node -p 'require(\"os\").userInfo().username'"])
+    ctx.expect("drivers can ask for the user's name", res.returncode == 0 and bool(res.stdout.strip()), (res.stdout + res.stderr)[-200:])
 
 
 def check_sqlite_web(ctx: Ctx) -> None:
@@ -4101,7 +4188,7 @@ def prepare_karma(alertmanager: Ctx) -> dict[str, str]:
 def _karma(ctx: Ctx, base: str) -> None:
     body = poll(lambda: http("POST", base + "/alerts.json", {"filters": [], "gridLabel": "", "gridSortReverse": False, "gridLimits": {},
                                                              "sortOrder": "", "sortLabel": "", "sortReverse": False, "defaultGroupLimit": 5,
-                                                             "groupLimits": {}})[1], lambda b: "CheckAlert" in b, 40)
+                                                             "groupLimits": {}})[1], lambda b: "CheckAlert" in b, 90)  # it asks once a minute
     ctx.expect("shows an alert from Alertmanager", "CheckAlert" in body, body[:200])
 
 
@@ -4194,7 +4281,7 @@ BATCH9_SPECS: dict[str, AppSpec] = {
     "goatcounter": AppSpec(check=web_check(8080, "goatcounter")),
     "liwan": AppSpec(check=web_check(9042, "liwan")),
     "openhab": AppSpec(check=saved_check(8080, "openhab", "/openhab/userdata/etc", wait=300), settle=300),
-    "domoticz": AppSpec(check=saved_check(8080, "domoticz", "/opt/domoticz/userdata/domoticz.db")),
+    "domoticz": AppSpec(check=check_domoticz),
     "keycloak": AppSpec(check=web_check(8080, "master", path="/realms/master", wait=240, also=_keycloak), settle=300),
     "cowrie-honeypot": AppSpec(check=check_cowrie),
     "openbao": AppSpec(check=check_openbao),
@@ -4250,7 +4337,7 @@ SPECS: dict[str, AppSpec] = {
     "forgejo-runner": AppSpec(check=check_forgejo_runner, needs="devops-forgejo", prepare=prepare_forgejo_runner),
     "homebox": AppSpec(check=check_homebox),
     "jellyfin": AppSpec(check=check_jellyfin, settle=300),
-    "kiwix-offline-wiki": AppSpec(tiers=(3, 2), known_issue="kiwix-serve exits until a .zim file is added"),
+    "kiwix-offline-wiki": AppSpec(tiers=(3, 2), check=check_kiwix, seed=seed_zim),
     "librespeed": AppSpec(check=check_librespeed),
     "memos-notes": AppSpec(check=check_memos),
     "meilisearch": AppSpec(check=check_meilisearch),
@@ -4433,7 +4520,7 @@ SPECS: dict[str, AppSpec] = {
     "mongodb": AppSpec(check=check_mongodb, settle=240),
     "semaphore": AppSpec(check=check_semaphore, settle=240),
     "opengist": AppSpec(check=check_opengist),
-    "zwave-js-ui": AppSpec(check=check_zwave_js_ui, ready=(8091,)),  # 3000 opens once the HA server is turned on
+    "zwave-js-ui": AppSpec(check=check_zwave_js_ui, ready=(8091,)),  # 3000 opens once a stick is connected
     "dosbox-staging": AppSpec(check=selkies_web_check("DOSBox Staging"), settle=300),
     "mongo-express": AppSpec(check=check_mongo_express, needs="mongodb", prepare=prepare_mongo_express),
     "otterwiki": AppSpec(check=check_otterwiki),
@@ -4774,13 +4861,15 @@ STACK_TRIGGERS = {"pi5-smart-home-stack": "mqtt-recorder", "air-quality-home-sta
 
 
 def _deploy_tier3(app: str, engine: Engine, workdir: Path, extra_env: dict[str, str],
-                  started: list[tuple[str, str]], limits: dict[str, Any] | None = None) -> tuple[Ctx, dict[str, Any]]:
+                  started: list[tuple[str, str]], limits: dict[str, Any] | None = None,
+                  own_ports: bool = False) -> tuple[Ctx, dict[str, Any]]:
     profile = apply_limits(load_profile(app), limits)
     image = profile["adapters"]["tier3_docker"]["image"]
     engine.ensure_image(image)
     host_ports: dict[int, int] = {}
     for port in profile.get("ports") or []:
-        host_ports.setdefault(int(port["internal"]), free_port())
+        # The parts of a split app know each other's port numbers, so those cannot be random
+        host_ports.setdefault(int(port["internal"]), int(port["expose"]) if own_ports else free_port())
     payload = master_payload(profile, "tier3_docker", extra_env)
     if payload["adapters"]["tier3_docker"].get("network_mode") == "host":
         # Host networking would take fixed ports (and scan the LAN and Bluetooth) of the machine running the test
@@ -4834,6 +4923,64 @@ def run_tier3(app: str, engine: Engine) -> Outcome:
                 engine.remove_image(image)
 
 
+# Opens a TCP connection from inside a container, with whatever its image has.
+_REACH = r"""
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c 'import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 5).close()' "$1" "$2"
+elif command -v node >/dev/null 2>&1; then
+  exec node -e 'const [h,p]=process.argv.slice(-2); require("net").connect(+p,h,()=>process.exit(0)).on("error",e=>{console.error(e.message);process.exit(1)}); setTimeout(()=>process.exit(2),5000)' "$1" "$2"
+elif command -v nc >/dev/null 2>&1; then exec nc -z -w 5 "$1" "$2"
+elif command -v bash >/dev/null 2>&1; then exec bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2"
+fi
+echo "the image has no tool to open a connection"; exit 3
+"""
+_REACH_NODE = "require('net').connect(+process.argv[2],process.argv[1],()=>process.exit(0)).on('error',()=>process.exit(1))"
+
+
+def _check_link(consumer: Ctx, provider: Ctx) -> None:
+    """The app must reach the one a template connected it to: with its own checks, or at least over the network."""
+    app, target = consumer.app, provider.app
+    spec = spec_for(app)
+    source = {"prometheus": "pc-prometheus", "loki": "pc-loki", "influxdb": "pc-influxdb"}.get(target)
+    if app == "grafana" and source:
+        login = basic("admin", consumer.env["GF_SECURITY_ADMIN_PASSWORD"])
+        code, body, _ = poll(lambda: http("GET", f"{consumer.base(3000)}/api/datasources/uid/{source}/health", headers=login),
+                             lambda r: '"OK"' in r[1], 60, 3)
+        consumer.expect(f"its {target} data source works", '"OK"' in body, f"HTTP {code} {body[:200]}")
+    elif app == "prometheus" and target == "alertmanager":
+        found = poll(lambda: http("GET", consumer.base(9090) + "/api/v1/alertmanagers")[1], lambda b: "/api/v2/alerts" in b, 60)
+        consumer.expect("sends its alerts to alertmanager", "/api/v2/alerts" in found, found[:200])
+    elif app == "prometheus":
+        port = f":{next(iter(provider.ports.values()))}/"
+
+        def target_state() -> str:
+            active = (_json(http("GET", consumer.base(9090) + "/api/v1/targets")[1]).get("data") or {}).get("activeTargets") or []
+            return next((f"{t['health']} {t.get('lastError', '')}" for t in active if port in str(t.get("scrapeUrl"))), "not listed")
+
+        state = poll(target_state, lambda s: s.startswith("up"), 90, 3)
+        consumer.expect(f"collects numbers from {target}", state.startswith("up"), state)
+    elif app == "pgweb":
+        login = basic(consumer.env["PGWEB_AUTH_USER"], consumer.env["PGWEB_AUTH_PASS"])
+        code, body, _ = http("POST", consumer.base(8081) + "/api/connect", b"bookmark_id=postgres-db", headers={
+            **login, "Content-Type": "application/x-www-form-urlencoded", "x-session-id": "check"})
+        consumer.expect("its bookmark connects to PostgreSQL", code == 200 and "labdb" in body, f"HTTP {code} {body[:200]}")
+    elif spec.needs == target and spec.check is not None:
+        if spec.prepare is not None:  # such as sending the alert that the check looks for
+            spec.prepare(provider)
+        spec.check(consumer)
+    else:
+        assert consumer.engine is not None
+        host, port_no = consumer.engine.host_alias(), str(next(iter(provider.ports.values())))
+        res = consumer.exec(["sh", "-c", _REACH, "sh", host, port_no])
+        if res.returncode == 127 or "executable file" in res.stderr:  # an image without a shell
+            res = consumer.exec(["/bin/node", "-e", _REACH_NODE, host, port_no])
+        values = [str(v) for v in consumer.env.values()]
+        used = any(f"{host}:{port_no}" in v for v in values) or (host in values and port_no in values)
+        used = used or f"={host}" in consumer.env.get(HOSTS_ENV, "")  # a split app knows it by its compose name
+        consumer.expect(f"has the address of {target} and reaches it", res.returncode == 0 and used,
+                        f"exit {res.returncode} {(res.stdout + res.stderr)[-200:]}, in its settings: {used}")
+
+
 def run_stack(name: str, engine: Engine) -> Outcome:
     """Deploy every app of a template the way the Master does, addresses and limits included, then check them together."""
     stack = load_profile(name)
@@ -4842,6 +4989,7 @@ def run_stack(name: str, engine: Engine) -> Outcome:
     up: dict[str, Ctx] = {}
     results: list[Check] = []
     waiting: list[threading.Thread] = []
+    links: list[tuple[str, str]] = []
 
     def address(app: str, port: int | None) -> tuple[str, int]:
         internal = port if port is not None else next(iter(up[app].ports))
@@ -4849,16 +4997,27 @@ def run_stack(name: str, engine: Engine) -> Outcome:
 
     try:
         catalog = AppCatalog()
+        split = any(HOSTS_ENV in (s.get("env") or {}) for s in stack["services"])
         for step in topological_deploy_order(stack["services"], catalog=catalog):
             app = step["app"]
+            links.extend((app, other) for other in sorted(service_refs(step.get("env") or {})))
+            for other in [*(load_profile(app).get("depends_on_health") or []), *(step.get("depends_on_health") or [])]:  # as the Master does
+                if other in up:
+                    poll(lambda port=next(iter(up[other].ports.values())): tcp_ready(port), bool, 120)
             env = resolve_service_refs(step.get("env") or {}, address, engine.host_alias)
-            ctx, profile = _deploy_tier3(app, engine, workdir, env, started, limits=step.get("limits"))
+            ctx, profile = _deploy_tier3(app, engine, workdir, env, started, limits=step.get("limits"), own_ports=split)
             up[app] = ctx
             if ctx.results[0].ok:
                 waiting.append(threading.Thread(target=_settle, args=(ctx, spec_for(app), profile), daemon=True))
                 waiting[-1].start()
         for thread in waiting:
             thread.join()
+        for app, other in links:
+            if all(c.ok for c in up[app].results + up[other].results):
+                try:
+                    _check_link(up[app], up[other])
+                except Exception as exc:  # noqa: BLE001 - report it as a failed check
+                    up[app].expect(f"checks with {other} run to the end", False, f"{type(exc).__name__}: {exc}")
         check = STACK_CHECKS.get(name)
         if check is not None:
             try:
@@ -4915,6 +5074,8 @@ def _tier2_inside(app: str) -> int:
     if not os.path.lexists(TIER2_CHROOT):
         os.symlink("/", TIER2_CHROOT)
     profile = load_profile(app)
+    if spec.seed is not None:
+        spec.seed(Path("/srv/phonecluster") / app)
     payload = master_payload(profile, "tier2_debian", chroot_path=TIER2_CHROOT)
     root = Path("/var/lib/phonecluster-test")
     supervisor = ServiceSupervisor(_TestWorker(), state_dir=root / "state", docker_data_root=root / "docker-data", load_persisted=False)

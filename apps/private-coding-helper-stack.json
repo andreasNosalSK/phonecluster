@@ -8,7 +8,7 @@
     "devops-forgejo",
     "stack"
   ],
-  "hardware_notes": "Pull a small coding model (1-3B) in Ollama, add an extension that supports Ollama in code-server and enter the address. Forgejo keeps your code. Good for short questions; long answers are slow on a phone.",
+  "hardware_notes": "Pull a small coding model (1-3B) in Ollama. Extensions with a chat panel, such as Continue, only work when code-server has an HTTPS name (pc ingress hostname-add). Forgejo keeps your code. Long answers are slow on a phone.",
   "description": "Write code in the browser with an AI helper that stays at home",
   "spread": true,
   "services": [

@@ -8,7 +8,7 @@
     "mailpit",
     "stack"
   ],
-  "hardware_notes": "RabbitMQ holds the orders, an n8n workflow you build takes each one and mails a receipt, Mailpit catches the mail. Open n8n right after deploying: the first visitor becomes the owner.",
+  "hardware_notes": "First add a queue on RabbitMQ's page (15672). An n8n flow you build takes each order from it and mails a receipt to Mailpit (1025, SSL/TLS off). Open n8n right after deploying: the first visitor becomes the owner.",
   "description": "Learn message queues: an order goes in, a mail comes out",
   "spread": true,
   "services": [

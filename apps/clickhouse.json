@@ -10,7 +10,7 @@
     "database",
     "sql"
   ],
-  "hardware_notes": "Column-store analytics database (HTTP 8124, native 9004). The default user needs the generated password (pc apps credentials clickhouse). 1 GB+ RAM; fast on big tables.",
+  "hardware_notes": "Column-store analytics database (HTTP 8124, native 9004). The default user needs the generated password (pc apps credentials clickhouse). 1 GB+ RAM; fast on big tables. Needs an ARMv8.2 phone (not a Raspberry Pi 4).",
   "description": "ClickHouse Analytics Database (8124 HTTP, 9004 native, generated password)",
   "arch": "any",
   "arches": [

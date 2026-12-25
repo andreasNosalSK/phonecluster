@@ -7,7 +7,7 @@
     "gotify",
     "stack"
   ],
-  "hardware_notes": "Home Assistant reads a smart plug that measures power and sees when the machine stops. Create an app token in Gotify and add it to Home Assistant as a REST notification.",
+  "hardware_notes": "Home Assistant sees on a metering plug when the machine stops. Create an app token in Gotify, add a REST notify entry with it to Home Assistant's configuration.yaml and restart Home Assistant.",
   "description": "A message when the washing machine or dryer has finished",
   "spread": true,
   "services": [

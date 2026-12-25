@@ -10,7 +10,7 @@
     "messaging",
     "uniza-fri"
   ],
-  "hardware_notes": "Message log for learning and small projects. Clients must reach it as kafka.cluster (pc services --hosts); to use an address instead, change KAFKA_ADVERTISED_LISTENERS. No login: limit it with --allow-from.",
+  "hardware_notes": "Message log for learning and small projects. Clients connect to the Master's address, port 9289; other addresses only answer the first call. No login: limit it with --allow-from.",
   "description": "Apache Kafka: event streams on one phone (9289/tcp)",
   "arch": "any",
   "arches": [
@@ -47,7 +47,7 @@
     "KAFKA_NODE_ID": "1",
     "KAFKA_PROCESS_ROLES": "broker,controller",
     "KAFKA_LISTENERS": "PLAINTEXT://:9092,LOCAL://127.0.0.1:19092,CONTROLLER://127.0.0.1:9093",
-    "KAFKA_ADVERTISED_LISTENERS": "PLAINTEXT://kafka.cluster:9289,LOCAL://127.0.0.1:19092",
+    "KAFKA_ADVERTISED_LISTENERS": "PLAINTEXT://{{master:host}}:9289,LOCAL://127.0.0.1:19092",
     "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": "PLAINTEXT:PLAINTEXT,LOCAL:PLAINTEXT,CONTROLLER:PLAINTEXT",
     "KAFKA_CONTROLLER_LISTENER_NAMES": "CONTROLLER",
     "KAFKA_INTER_BROKER_LISTENER_NAME": "LOCAL",

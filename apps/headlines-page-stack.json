@@ -8,7 +8,7 @@
     "shiori",
     "stack"
   ],
-  "hardware_notes": "Light enough for very old phones. Glance is the start page, Fusion reads your feeds and Shiori keeps pages offline. First add your own Shiori account, because it starts with a public login.",
+  "hardware_notes": "Light enough for very old phones. Glance is the start page, Fusion reads your feeds and Shiori keeps pages offline. First sign in to Shiori as shiori / gopher and change that password.",
   "description": "Headlines and weather on one page, plus a feed reader",
   "spread": true,
   "services": [

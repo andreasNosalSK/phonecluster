@@ -36,7 +36,7 @@
     "interval_sec": 30
   },
   "env_defaults": {
-    "DEFAULT_DOMAIN": "shlink.cluster",
+    "DEFAULT_DOMAIN": "{{master:host}}:8106",
     "IS_HTTPS_ENABLED": "false",
     "INITIAL_API_KEY": "{{secret:shlink-api}}",
     "DB_DRIVER": "sqlite",

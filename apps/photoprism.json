@@ -49,6 +49,7 @@
     "PHOTOPRISM_HTTP_PORT": "2342",
     "PHOTOPRISM_SITE_URL": "http://{{master:host}}:2342/",
     "PHOTOPRISM_DISABLE_TLS": "true",
+    "PHOTOPRISM_UPLOAD_ARCHIVES": "true",
     "PHOTOPRISM_INIT": "",
     "HOME": "/photoprism/storage",
     "TZ": "UTC"

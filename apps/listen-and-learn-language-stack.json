@@ -8,7 +8,7 @@
     "flatnotes",
     "stack"
   ],
-  "hardware_notes": "Translate in LibreTranslate, paste the sentence into Kokoro's web page to hear it, and keep new words in flatnotes. English, Spanish and French suit both. Models download first; use two phones with free memory.",
+  "hardware_notes": "Translate in LibreTranslate, paste the sentence into Kokoro's page (/web) to hear it, and keep new words in flatnotes. English, Spanish and French suit both. Models download first; use two phones with free memory.",
   "description": "Translate a sentence, hear it spoken and keep a word list",
   "spread": true,
   "services": [

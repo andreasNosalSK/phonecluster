@@ -3973,6 +3973,141 @@ def _apps_import_compose(args: argparse.Namespace, src: Path) -> int | None:
     return 0
 
 
+def _part_numbers(raw: list[str] | None, option: str, unit: Callable[[str], int] = int) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for item in raw or []:
+        part, sep, value = str(item).partition("=")
+        try:
+            number = unit(value)
+        except (TypeError, ValueError):
+            number = 0
+        if not sep or not part or number <= 0:
+            raise ValueError(f"{option} needs PART=NUMBER, got {item!r}")
+        out[part.strip()] = number
+    return out
+
+
+def _part_settings(raw: list[str] | None) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for item in raw or []:
+        match = re.fullmatch(r"([^:=\s]+):([A-Za-z_][A-Za-z0-9_]*)=(.*)", str(item), re.DOTALL)
+        if not match:
+            raise ValueError(f"--set needs PART:KEY=VALUE, got {item!r}")
+        out.setdefault(match.group(1), {})[match.group(2)] = match.group(3)
+    return out
+
+
+def _model_app_name(source: str) -> str:
+    stem = re.sub(r"[^a-z0-9]+", "-", re.split(r"[/\\]", source.split("?")[0])[-1].lower().removesuffix(".gguf")).strip("-")
+    return stem[:38].strip("-") or "split-model"
+
+
+def _apps_split_model(args: argparse.Namespace) -> int:
+    """`pc apps split <model.gguf>`: the layers of one AI model over the phones that have room for them."""
+    from .app_split import write_split
+    from .model_split import build_model_profiles, phones_from_snapshots, plan_model_split, read_gguf_info
+
+    save, name = bool(args.write or args.deploy), args.name or _model_app_name(args.file)
+    try:
+        # Everything about compose files would be ignored here, so it is refused instead.
+        extra = [flag for flag, value in (("--memory", args.memory), ("--scale", args.scale), ("--port", args.port), ("--set", args.set),
+                                          ("--skip", args.skip), ("--own-folders", args.own_folders), ("--skip-files", args.skip_files)) if value]
+        if extra:
+            raise ValueError(f"{', '.join(extra)}: only for compose files, not for models")
+        info = read_gguf_info(args.file)
+        url, sha256 = info["pinned_url"], info["sha256"] or args.sha256
+        if save and not url:
+            raise ValueError("the phones download the model themselves, so give its https address instead of a local file")
+        if save and not sha256:
+            raise ValueError("this site does not tell the file's checksum; add it with --sha256")
+        _load_modules("master")
+        cfg = load_config(resolve_config_path(args.config))
+        phones = phones_from_snapshots(MasterController(cfg).poll_health(), quarantined=cfg.gateway.quarantined_nodes)
+        plan = plan_model_split(info, phones, ctx=args.ctx)
+        built = build_model_profiles(plan, name, url, sha256) if save and plan["ok"] else []
+        stack = built.pop() if len(built) > 1 else None
+        saved = write_split({"profiles": built, "stack": stack, "unpinned": []}, overwrite=args.overwrite) if built else []
+    except (OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 2
+        return _print_err(str(exc))
+    target = [stack["name"]] if stack else [name, "--node", plan["head"]["node_id"]] if plan["ok"] else []
+    if args.json:
+        print(json.dumps({**plan, "name": name, "saved": [str(p) for p in saved]}, indent=2))
+    else:
+        print("\n".join(plan["explanation"]))
+        if saved:
+            print(f"\nSaved {len(saved)} profiles to apps/custom/.")
+            if not args.deploy:
+                print(f"Start it: pc apps deploy {' '.join(target)}")
+            print(f"Its login key: pc apps credentials {name}")
+        elif plan["ok"]:
+            print("\nPreview only. Add --write to save it, or --deploy to save and start it.")
+    if not plan["ok"]:
+        return 1
+    if not args.deploy:
+        return 0
+    return main([*(["--config", str(args.config)] if getattr(args, "config", None) else []), "apps", "deploy", *target])
+
+
+def _apps_split(args: argparse.Namespace) -> int:
+    """`pc apps split <compose file>`: a whole multi-container app over several phones."""
+    if args.file.split("?")[0].lower().endswith(".gguf"):
+        return _apps_split_model(args)
+    from .app_split import split_compose, write_split
+    from .compose_import import MAX_COMPOSE_BYTES, ComposeError, _mem_mb, parse_compose
+    from .image_info import inspect_image
+
+    src = Path(args.file).expanduser()
+    try:
+        with src.open("rb") as fh:
+            raw = fh.read(MAX_COMPOSE_BYTES + 1)
+        if len(raw) > MAX_COMPOSE_BYTES:
+            raise ComposeError(f"the compose file is larger than {MAX_COMPOSE_BYTES // 1024} KB")
+        config_path, members = resolve_config_path(args.config), []
+        if config_path.is_file():
+            _load_modules("master")
+            from .model_split import host_addresses
+            members = host_addresses(MasterController(load_config(config_path)).cluster_hosts())
+        elif args.write or args.deploy:
+            raise ValueError("no cluster is set up here yet; the parts need its addresses to keep other devices out")
+        plan = split_compose(
+            parse_compose(raw.decode("utf-8")), members=members, name=args.name or src.resolve().parent.name, base=src.resolve().parent,
+            category=args.category, scale=_part_numbers(args.scale, "--scale"), ports=_part_numbers(args.port, "--port"),
+            memory=_part_numbers(args.memory, "--memory", lambda v: _mem_mb(v if v[-1:].isalpha() else v + "m") or 0), skip=tuple(args.skip or ()),
+            settings=_part_settings(args.set),
+            own_folders=args.own_folders, skip_files=args.skip_files, inspect=None if args.offline else inspect_image)
+        saved = write_split(plan, overwrite=args.overwrite, allow_latest=args.allow_latest) if args.write or args.deploy else []
+    except (ComposeError, OSError, UnicodeDecodeError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 2
+        return _print_err(str(exc))
+    stack = plan["stack"]["name"]
+    if args.json:
+        print(json.dumps({"ok": True, **plan, "saved": [str(p) for p in saved]}, indent=2))
+    else:
+        print(f"{plan['name']}: {len(plan['profiles'])} parts, {plan['total_mb']} MB in total\n")
+        for profile in plan["profiles"]:
+            ports = ", ".join(str(p["expose"]) for p in profile["ports"]) or "none"
+            print(f"  {profile['name']:<34} needs {profile['min_ram_mb']:>5} MB, may use {profile['max_ram_mb']:>5} MB   ports: {ports}")
+        for label, lines in (("WARN", plan["warnings"]), ("Note", plan["notes"])):
+            for line in lines:
+                print(f"{label}: {line}")
+        if len(plan["profiles"]) == 1:
+            print("\nThis app is one container, so it runs on one phone. One program cannot be cut over several.")
+        if saved:
+            print(f"\nSaved {len(saved)} profiles to apps/custom/. See where each part goes: pc apps info {stack}")
+            if not args.deploy:
+                print(f"Start it: pc apps deploy {stack}")
+        else:
+            print("\nPreview only. Add --write to save it, or --deploy to save and start it.")
+    if not args.deploy:
+        return 0
+    return main(["--config", str(args.config), "apps", "deploy", stack] if getattr(args, "config", None) else ["apps", "deploy", stack])
+
+
 def _print_err(msg: str) -> int:
     print(f"Error: {msg}", file=sys.stderr)
     return 2
@@ -3988,6 +4123,8 @@ def _cmd_apps(args: argparse.Namespace) -> int:
 
     if action in {"overview", "list", "search", "categories", "tags"}:
         return _apps_browse(args, action)
+    if action == "split":
+        return _apps_split(args)
 
     _load_modules("apps")
 
@@ -7982,6 +8119,34 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_apps_imp.add_argument("--write", action="store_true", help="Compose: save the converted profile to apps/custom/")
     p_apps_imp.add_argument("--allow-latest", action="store_true", help="Compose: save even if the image is :latest or untagged")
     p_apps_imp.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_apps_split = apps_sub.add_parser(
+        "split",
+        help="Split a big app (docker-compose file) or a big AI model (.gguf) over phones",
+        description=(
+            "Every service of the compose file becomes its own app on its own phone; the largest gets the strongest phone. "
+            "The parts keep finding each other under their compose names. Reads .env next to the file. Shows a preview "
+            "unless --write or --deploy is given. One container cannot be cut in two. For an AI model, give the https address "
+            "of its .gguf file: its layers go to the fewest phones that have enough free memory together."
+        ),
+    )
+    p_apps_split.add_argument("file", help="docker-compose.yml (max 256 KB), or the https address of a .gguf model")
+    p_apps_split.add_argument("--ctx", type=int, default=2048, help="Models: how many tokens a conversation can hold (default: 2048)")
+    p_apps_split.add_argument("--sha256", default=None, help="Models: checksum of the file, for sites other than Hugging Face")
+    p_apps_split.add_argument("--name", default=None, help="Name of the app (default: the folder's name)")
+    p_apps_split.add_argument("--memory", action="append", metavar="PART=MB", help="Memory a part needs, such as server=2048 or server=2g (repeatable)")
+    p_apps_split.add_argument("--scale", action="append", metavar="PART=N", help="Run N copies of a worker part, each on another phone (repeatable)")
+    p_apps_split.add_argument("--port", action="append", metavar="PART=PORT", help="A port the parts use that the file does not mention (repeatable)")
+    p_apps_split.add_argument("--set", action="append", metavar="PART:KEY=VALUE", help="Add or change a setting of a part (repeatable)")
+    p_apps_split.add_argument("--skip", action="append", metavar="PART", help="Leave a part out (repeatable)")
+    p_apps_split.add_argument("--own-folders", action="store_true", help="Parts that share a folder each get their own instead")
+    p_apps_split.add_argument("--skip-files", action="store_true", help="Leave out single files mounted from your computer")
+    p_apps_split.add_argument("--offline", action="store_true", help="Do not ask the registries whether the images run on ARM64")
+    p_apps_split.add_argument("--category", default=DEFAULT_CATEGORY, help=f"Catalog category (default: {DEFAULT_CATEGORY})")
+    p_apps_split.add_argument("--write", action="store_true", help="Save the parts and the template to apps/custom/")
+    p_apps_split.add_argument("--deploy", action="store_true", help="Save them and start the app")
+    p_apps_split.add_argument("--overwrite", action="store_true", help="Replace an earlier split of the same name")
+    p_apps_split.add_argument("--allow-latest", action="store_true", help="Save even if an image is :latest or untagged")
+    p_apps_split.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_del = apps_sub.add_parser("delete-profile", help="Delete a user-imported custom profile from apps/custom/")
     p_apps_del.add_argument("name", help="Custom profile name")
     p_apps_del.add_argument("--json", action="store_true", help="Output raw JSON")

@@ -8,7 +8,7 @@
     "caddy-local-https",
     "stack"
   ],
-  "hardware_notes": "Vaultwarden and Actual Budget only work fully over HTTPS, and Caddy provides it on port 8444. First add a route for each app to the Caddyfile, then trust Caddy's certificate on your devices.",
+  "hardware_notes": "Both only work fully over HTTPS. Give each a name and a route in Caddy's Caddyfile (port 8444), then install Caddy's root.crt (in its data/caddy/pki/authorities/local folder) on your devices. Vaultwarden: invite people from /admin.",
   "description": "Passwords and household budget over a secure connection",
   "spread": true,
   "services": [

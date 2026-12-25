@@ -8,7 +8,7 @@
     "papra",
     "stack"
   ],
-  "hardware_notes": "Wallos lists contracts with cost and dates, Papra keeps the papers, ntfy brings reminders to your phone. Create the Wallos admin first and add ntfy in its settings.",
+  "hardware_notes": "Wallos lists contracts with cost and dates, Papra keeps the papers, ntfy brings reminders to your phone. Create the Wallos admin first, then add ntfy there with the host http://user:password@address:8094 and any topic.",
   "description": "Never miss the date to cancel or renew a contract",
   "spread": true,
   "services": [
@@ -20,7 +20,9 @@
     },
     {
       "app": "wallos",
-      "env": {},
+      "env": {
+        "SSRF_ALLOWLIST": "{{service:ntfy-alerts}}"
+      },
       "node": null,
       "tier": null
     },

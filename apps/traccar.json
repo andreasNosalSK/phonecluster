@@ -11,7 +11,7 @@
     "vehicles",
     "family"
   ],
-  "hardware_notes": "GPS tracking for phones and vehicles (8961). Install Traccar Client on a phone and point it at http://<phone-ip>:8969. The first account you register is the admin; then turn off registration in Settings.",
+  "hardware_notes": "GPS tracking for phones and vehicles (8961). Install Traccar Client on a phone and point it at http://<phone-ip>:8969. The first account you register is the admin; after that registration is closed.",
   "description": "Traccar GPS Tracking for Phones & Vehicles (8961/tcp web, 8969/tcp phone app)",
   "arch": "any",
   "arches": [

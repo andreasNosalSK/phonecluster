@@ -8,7 +8,7 @@
     "donetick",
     "stack"
   ],
-  "hardware_notes": "Radicale holds the timetable, Donetick the daily jobs, MagicMirror is the wall screen. First add the Radicale calendar address and login to MagicMirror's config.js, so lessons show up.",
+  "hardware_notes": "Radicale holds the timetable, Donetick the daily jobs, MagicMirror is the wall screen. First add the Radicale calendar address and login to MagicMirror's config.js and restart it, so lessons show up.",
   "description": "School mornings: timetable on the wall, and who packs what",
   "spread": true,
   "services": [

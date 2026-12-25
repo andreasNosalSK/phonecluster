@@ -9,7 +9,7 @@
     "sillytavern",
     "stack"
   ],
-  "hardware_notes": "Pull a small model in Ollama first. In SillyTavern enter the addresses of Ollama, Kokoro (speech) and LibreTranslate (translation). Three heavy apps, so use three phones; replies come slowly.",
+  "hardware_notes": "Pull a small model in Ollama first. In SillyTavern choose Ollama; for speech OpenAI Compatible with http://<phone>:8880/v1/audio/speech; for translation Libre with http://<phone>:5012/translate. Use three phones; replies come slowly.",
   "description": "Make up stories with a local AI, translated and read aloud",
   "spread": true,
   "services": [

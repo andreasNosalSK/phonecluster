@@ -8,7 +8,7 @@
     "n8n",
     "stack"
   ],
-  "hardware_notes": "Build an n8n workflow that sends each file to Tika for its text and then to Solr's ready 'lab' collection. Search on Solr's query page. Create the n8n owner first; Tika and Solr have no login.",
+  "hardware_notes": "Build an n8n flow: each file goes to Tika for its text, then to field text of Solr's ready 'lab' collection. On Solr's query page search with text:word. Scanned pages are not read. Create the n8n owner first; Tika and Solr have no login.",
   "description": "Build your own search engine for a pile of PDF files",
   "spread": true,
   "services": [

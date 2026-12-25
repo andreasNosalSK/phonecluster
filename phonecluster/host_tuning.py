@@ -62,6 +62,12 @@ def on_sd_card(path: Path | str, root: Path = _ROOT) -> bool | None:
     return kind == "SD" if kind else None
 
 
+def file_watchers(root: Path = _ROOT) -> int | None:
+    """How many programs of one user may watch files at once. All containers of Docker share root's number."""
+    raw = _read(root / "proc/sys/fs/inotify/max_user_instances")
+    return int(raw) if raw.isdigit() else None
+
+
 def read_host_facts(data_root: Path | str | None = None, root: Path = _ROOT) -> dict[str, Any]:
     """The facts behind `host_advice`. Reads a handful of small files, so it can run with every health check."""
     facts: dict[str, Any] = {
@@ -69,6 +75,7 @@ def read_host_facts(data_root: Path | str | None = None, root: Path = _ROOT) -> 
         "page_kb": int(os.sysconf("SC_PAGE_SIZE")) // 1024,
         "memory_limits": memory_limits_enforced(root),
         "undervoltage": undervoltage(root),
+        "file_watchers": file_watchers(root),
         "sd_card": on_sd_card(data_root, root) if data_root else None,
     }
     return {k: v for k, v in facts.items() if v not in (None, "")}
@@ -90,6 +97,12 @@ def host_advice(facts: Any) -> list[tuple[str, str, str, str]]:
             "Memory Limits", "warn", "The kernel ignores memory limits, so one app can use up all memory",
             "Add `cgroup_enable=memory cgroup_memory=1` to the end of the single line in /boot/firmware/cmdline.txt, then reboot."
             if is_pi else "Start the kernel with `cgroup_enable=memory`, then reboot.",
+        ))
+    watchers = facts.get("file_watchers")
+    if isinstance(watchers, int) and not isinstance(watchers, bool) and watchers < 256:
+        out.append((
+            "File Watchers", "info", f"Only {watchers} programs may watch files at once; with many apps some fail to start (EMFILE, inotify)",
+            "echo fs.inotify.max_user_instances=1024 | sudo tee /etc/sysctl.d/60-phonecluster-watchers.conf && sudo sysctl --system",
         ))
     page_kb = facts.get("page_kb")
     if isinstance(page_kb, int) and not isinstance(page_kb, bool) and page_kb > 4:

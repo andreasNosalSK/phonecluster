@@ -17,7 +17,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Collection
+from typing import Any, Callable, Collection, Iterable
 
 from .alerts import AlertManager
 from .apps import AppManager
@@ -2106,6 +2106,12 @@ class MasterController:
         (every node address, Master's RNDIS `/30` gateways, `network.allowed_master_ips`) plus the
         operator's extra inference hosts in `network.llama_rpc_clients`.
         """
+        with self.config_lock:
+            clients = list(self.config.network.llama_rpc_clients)
+        return ",".join(self.cluster_hosts(master_lan_host, extra=clients)[:128])
+
+    def cluster_hosts(self, master_lan_host: str | None = None, *, extra: Iterable[str] = ()) -> list[str]:
+        """Every host name or address a member of this cluster may connect from, without loopback."""
         eff_master = master_lan_host if master_lan_host is not None else self._resolve_master_lan_host_unlocked()
         raw: list[str] = [eff_master] if eff_master else []
         with self.config_lock:
@@ -2115,14 +2121,13 @@ class MasterController:
                 if rndis_gw:
                     raw.append(rndis_gw)
             raw.extend(self.config.network.allowed_master_ips)
-            raw.extend(self.config.network.llama_rpc_clients)
         out: list[str] = []
-        for entry in raw:
+        for entry in [*raw, *extra]:
             host = normalize_host(entry)
             # Loopback is always admitted by the guard; unspecified addresses can never be a peer.
             if host and not is_loopback_or_unspecified_host(host) and host not in out:
                 out.append(host)
-        return ",".join(out[:128])
+        return out
 
     def start_llama_rpc(self, spec: JobSpec) -> list[JobOutcome]:
         snapshots = self.poll_health()

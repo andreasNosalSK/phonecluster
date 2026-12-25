@@ -10,7 +10,7 @@
     "grafana",
     "stack"
   ],
-  "hardware_notes": "Domoticz needs little memory. Send its values to InfluxDB under Setup, Data push. Change Domoticz's public default login first.",
+  "hardware_notes": "Domoticz needs little memory. Send its values to InfluxDB under Setup, Data push. Domoticz login: pc apps credentials domoticz.",
   "description": "Light home automation with energy charts",
   "same_node": true,
   "services": [

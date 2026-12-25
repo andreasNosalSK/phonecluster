@@ -8,7 +8,7 @@
     "grafana",
     "stack"
   ],
-  "hardware_notes": "In openHAB, install the JDBC persistence add-on and enter the TimescaleDB address and login. Add the same database to Grafana as a PostgreSQL source. Open openHAB first to create its admin.",
+  "hardware_notes": "Open openHAB first to create its admin. Install JDBC Persistence (PostgreSQL), set its URL to jdbc:postgresql://ADDRESS:9285/labdb plus the login, and choose what to save under Settings > Persistence. Add the database to Grafana too.",
   "description": "Years of openHAB values in an SQL database, with charts",
   "spread": true,
   "services": [

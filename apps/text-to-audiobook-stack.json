@@ -8,7 +8,7 @@
     "audiobookshelf",
     "stack"
   ],
-  "hardware_notes": "Stirling-PDF gets the text out of a PDF, Kokoro's web page reads it into a sound file, and you upload that to Audiobookshelf. Go chapter by chapter, as speech is slow to make. Kokoro is a 3 GB download.",
+  "hardware_notes": "Stirling-PDF turns a PDF into text, Kokoro's web page (port 8880, path /web) reads it into a sound file, and you upload that to Audiobookshelf. Go chapter by chapter, as speech is slow to make. Kokoro is a 3 GB download.",
   "description": "Turn PDFs and your own texts into audiobooks",
   "spread": true,
   "services": [

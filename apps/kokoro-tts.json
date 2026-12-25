@@ -11,7 +11,7 @@
     "openai",
     "open-webui"
   ],
-  "hardware_notes": "Natural text-to-speech with an OpenAI-style API (8880); Open WebUI and other apps read answers aloud with it. The model and its voices are in the ~3 GB image, so nothing downloads at start. LAN only, no login.",
+  "hardware_notes": "Natural text-to-speech: web page at port 8880, path /web, and an OpenAI-style API that Open WebUI and other apps use to read aloud. Model and voices are in the ~3 GB image. LAN only, no login.",
   "description": "Kokoro TTS Local Text-to-Speech with an OpenAI-style API (8880/tcp)",
   "arch": "any",
   "arches": [

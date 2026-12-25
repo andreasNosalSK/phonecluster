@@ -163,6 +163,19 @@ class SpreadTests(Cluster):
         self.assertEqual(nodes[0], "p2")
         self.assertEqual(nodes[3], "p2")
 
+    def test_the_hungriest_app_gets_the_strongest_phone(self) -> None:
+        self.profiles["heavy-stack"] = _stack("heavy-stack", {"app": "broker"}, {"app": "notes"}, {"app": "big"}, spread=True)
+        self.free = {"p1": 1000, "p2": 4000, "p3": 1500}
+        self.temp = {"p1": 25.0, "p2": 33.0, "p3": 30.0}  # the strongest phone is not the coolest, and "big" starts last
+        self.deploy("heavy-stack")
+        self.assertEqual({a: n for n, a, _ in self.sent}, {"big": "p2", "broker": "p3", "notes": "p1"})
+
+    def test_a_phone_that_fills_up_meanwhile_is_replaced(self) -> None:
+        with mock.patch.object(self.apps, "_plan_spread", return_value={"broker": "p1", "flows": "gone"}):
+            self.free["p1"] = 10
+            self.deploy("wide-stack")
+        self.assertNotIn("p1", {n for n, _, _ in self.sent})
+
     def test_without_spread_the_coolest_phone_gets_all(self) -> None:
         self.temp["p2"] = 20.0
         self.deploy("second-stack")

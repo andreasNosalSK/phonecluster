@@ -41,6 +41,7 @@
     "N8N_VERSION_NOTIFICATIONS_ENABLED": "false",
     "N8N_TEMPLATES_ENABLED": "true",
     "N8N_SECURE_COOKIE": "false",
+    "WEBHOOK_URL": "http://{{master:host}}:5678/",
     "N8N_RUNNERS_ENABLED": "true",
     "N8N_ENCRYPTION_KEY": "{{secret:n8n-encryption}}",
     "GENERIC_TIMEZONE": "UTC",

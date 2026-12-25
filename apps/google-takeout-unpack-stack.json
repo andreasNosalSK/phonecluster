@@ -8,7 +8,7 @@
     "radicale",
     "stack"
   ],
-  "hardware_notes": "Copyparty takes the big zip files and carries on after a broken upload. Unpack them, then add the pictures to PhotoPrism and the contacts and calendars to Radicale. PhotoPrism wants a phone with 2 GB free.",
+  "hardware_notes": "Upload the photo zip files as they are in PhotoPrism; it unpacks them. Copyparty keeps the other zips and carries on after a broken upload. Import contacts and calendars in Radicale. PhotoPrism wants a phone with 2 GB free.",
   "description": "Do something useful with the big export from your Google account",
   "spread": true,
   "services": [

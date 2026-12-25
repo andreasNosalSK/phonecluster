@@ -9,7 +9,7 @@
     "gotify",
     "stack"
   ],
-  "hardware_notes": "OpenTTD builds railways, Mindustry defends a base. In Uptime Kuma add TCP checks for ports 3979 and 6567, then add Gotify as a notification to get messages on your phone.",
+  "hardware_notes": "OpenTTD builds railways, Mindustry defends a base. In Uptime Kuma add TCP checks for ports 3979 and 6567 on the phones' own addresses; on the Master's address they always look fine. Then add Gotify as a notification.",
   "description": "Two free game servers and a message when one goes down",
   "spread": true,
   "services": [

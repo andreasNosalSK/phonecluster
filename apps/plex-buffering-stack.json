@@ -8,7 +8,7 @@
     "myspeed",
     "stack"
   ],
-  "hardware_notes": "Tautulli shows who plays what on your Plex server, LibreSpeed tests the Wi-Fi where the TV stands, MySpeed logs your internet speed. First: connect Tautulli to Plex and set a login there.",
+  "hardware_notes": "Tautulli shows who plays what on your Plex server, LibreSpeed tests the Wi-Fi where the TV stands, MySpeed logs your internet speed. First: pc apps logs tautulli shows the first Tautulli login; then connect it to Plex.",
   "description": "Find out why Plex keeps stopping to load",
   "spread": true,
   "services": [

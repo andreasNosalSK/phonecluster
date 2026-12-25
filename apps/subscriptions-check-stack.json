@@ -12,19 +12,21 @@
   "description": "Find the subscriptions you forgot about",
   "services": [
     {
-      "app": "wallos",
+      "app": "ntfy-alerts",
       "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "wallos",
+      "env": {
+        "SSRF_ALLOWLIST": "{{service:ntfy-alerts}}"
+      },
       "node": null,
       "tier": null
     },
     {
       "app": "actual-budget",
-      "env": {},
-      "node": null,
-      "tier": null
-    },
-    {
-      "app": "ntfy-alerts",
       "env": {},
       "node": null,
       "tier": null

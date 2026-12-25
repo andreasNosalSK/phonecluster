@@ -8,7 +8,7 @@
     "grafana",
     "stack"
   ],
-  "hardware_notes": "An n8n workflow you build fetches the rates (needs internet) and saves them in QuestDB; Grafana charts them. Create the n8n owner first, then add QuestDB in Grafana as PostgreSQL on port 9284.",
+  "hardware_notes": "Create the n8n owner first. Save the rates (needs internet) with n8n's QuestDB node as Execute Query; its Insert fails. n8n and Grafana (as PostgreSQL) use port 9284, database qdb, TLS off. In Grafana write the query as Code.",
   "description": "Collect exchange rates every day and chart how they move",
   "spread": true,
   "services": [

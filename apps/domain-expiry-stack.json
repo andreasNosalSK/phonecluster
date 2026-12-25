@@ -8,7 +8,7 @@
     "wallos",
     "stack"
   ],
-  "hardware_notes": "Uptime Kuma warns before a site's certificate ends, Wallos lists domain renewal dates and costs. Open Wallos first: the first visitor becomes admin. Then add ntfy as a notification in both.",
+  "hardware_notes": "Uptime Kuma warns before a site's certificate ends, Wallos lists renewal dates and costs. Open Wallos first: the first visitor becomes admin. Add ntfy in both; in Wallos the host is http://user:password@address:8094.",
   "description": "Never let a domain or certificate run out",
   "spread": true,
   "services": [
@@ -26,7 +26,9 @@
     },
     {
       "app": "wallos",
-      "env": {},
+      "env": {
+        "SSRF_ALLOWLIST": "{{service:ntfy-alerts}}"
+      },
       "node": null,
       "tier": null
     }

@@ -8,7 +8,7 @@
     "documents",
     "archive"
   ],
-  "hardware_notes": "Stores, tags and searches documents, lighter than Paperless. Create your account on the first visit. Open it at the Master's address, as the dashboard does; for another address change APP_BASE_URL.",
+  "hardware_notes": "Stores, tags and searches documents, lighter than Paperless. Create your account right after deploying: the first one is the admin. Open it at the Master's address, as the dashboard does; for another address change APP_BASE_URL.",
   "description": "Papra: a simple archive for documents and receipts (9220/tcp)",
   "arch": "any",
   "arches": [

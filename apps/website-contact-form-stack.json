@@ -8,7 +8,7 @@
     "n8n",
     "stack"
   ],
-  "hardware_notes": "The static site shows the form, an n8n webhook receives it and Gotify tells your Android phone. Create the n8n owner first, then connect the three with a webhook address and a Gotify app token.",
+  "hardware_notes": "Put a page with your form in the static site's html folder. It sends to an n8n webhook, and n8n passes it to Gotify with an app token. Open n8n first: the first visitor becomes the owner.",
   "description": "A contact form for your website with a message on your phone",
   "spread": true,
   "services": [

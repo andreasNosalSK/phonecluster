@@ -9,7 +9,7 @@
     "statistics",
     "website"
   ],
-  "hardware_notes": "Counts visitors without cookies. The first visit creates your site and account, so open it right after deploying.",
+  "hardware_notes": "Counts visitors without cookies. The first visit creates your site and account, so open it right after deploying. In the script it shows, write http instead of https; at home also add data-goatcounter-settings='{\"allow_local\": true}'.",
   "description": "GoatCounter: simple website statistics without tracking (9253/tcp)",
   "arch": "any",
   "arches": [
@@ -56,7 +56,8 @@
         }
       ],
       "env": {
-        "GOATCOUNTER_EMAIL_FROM": "goatcounter@localhost"
+        "GOATCOUNTER_EMAIL_FROM": "goatcounter@localhost",
+        "GOATCOUNTER_PUBLIC_PORT": "9253"
       },
       "no_new_privileges": true,
       "pids_limit": 256,

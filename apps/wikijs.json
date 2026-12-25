@@ -48,6 +48,10 @@
         {
           "subpath": "data",
           "container": "/data"
+        },
+        {
+          "subpath": "files",
+          "container": "/wiki/data"
         }
       ],
       "env": {

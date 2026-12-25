@@ -8,7 +8,7 @@
     "shiori",
     "stack"
   ],
-  "hardware_notes": "Make one SiYuan page per person and link them, file certificates in Papra, save web pages in Shiori. Replace Shiori's public login shiori / gopher first,.",
+  "hardware_notes": "Make one SiYuan page per person and link them, file certificates in Papra, save web pages in Shiori. First sign in to Shiori as shiori / gopher and change that password.",
   "description": "Genealogy: linked pages for people, old certificates and saved web finds",
   "spread": true,
   "services": [

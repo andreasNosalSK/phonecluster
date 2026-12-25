@@ -10,7 +10,7 @@
     "web-ui",
     "sql"
   ],
-  "hardware_notes": "Connect to any PostgreSQL server, run queries and export results, in about 20 MB RAM. Login: pc apps credentials pgweb.",
+  "hardware_notes": "Connect to any PostgreSQL server, run queries and export results, in about 20 MB RAM. Login: pc apps credentials pgweb. For the postgres-db app, set SSL Mode to disable.",
   "description": "pgweb: a tiny PostgreSQL browser (9295/tcp, generated login)",
   "arch": "any",
   "arches": [
@@ -64,9 +64,8 @@
       "tmpfs": [
         "/tmp:rw,nosuid,nodev"
       ],
-      "command": [
-        "--sessions"
-      ]
+      "entrypoint": "/bin/sh",
+      "command": ["-c", "if [ -n \"$PGWEB_BOOKMARK_URL\" ]; then mkdir -p /tmp/.pgweb/bookmarks && printf 'url = \"%s\"\\n' \"$PGWEB_BOOKMARK_URL\" > /tmp/.pgweb/bookmarks/postgres-db.toml; fi; exec /usr/bin/pgweb --bind=0.0.0.0 --listen=8081 --sessions"]
     }
   }
 }

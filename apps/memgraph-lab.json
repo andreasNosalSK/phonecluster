@@ -11,7 +11,7 @@
     "visualization",
     "uniza-fri"
   ],
-  "hardware_notes": "Web IDE for the memgraph app (8971): write Cypher, see the graph, import data. It connects to memgraph.cluster:7687 with memgraph's generated login. It keeps no data; LAN only and behind the cluster login.",
+  "hardware_notes": "Web IDE for the memgraph app (8971): write Cypher, see the graph, import data. Pick New connection, Memgraph instance, Username/password with memgraph's login (pc apps credentials memgraph). It keeps no data; LAN only.",
   "description": "Memgraph Lab Graph Query and Visualization IDE (8971/tcp)",
   "arch": "any",
   "arches": [

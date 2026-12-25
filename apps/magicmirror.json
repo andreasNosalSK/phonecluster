@@ -12,7 +12,7 @@
     "calendar",
     "weather"
   ],
-  "hardware_notes": "Turns an old phone or tablet into a wall display (8942): open http://<phone>:8942 in its browser for a clock, calendar, news and weather. Edit the modules in ~/phonecluster/docker-data/magicmirror/config/config.js. No login: anyone on your network can view it, nobody can change it from the page.",
+  "hardware_notes": "Turns an old phone or tablet into a wall display (8942): open http://<phone>:8942 there for clock, calendar, news and weather. Edit config.js (own styles: custom.css) in ~/phonecluster/docker-data/magicmirror/config. No login: anyone on your network can view it, nobody can change it.",
   "description": "MagicMirror² Wall Display for old phones and tablets (8942/tcp)",
   "arch": "any",
   "arches": [
@@ -62,10 +62,6 @@
         {
           "subpath": "config",
           "container": "/opt/magic_mirror/config"
-        },
-        {
-          "subpath": "css",
-          "container": "/opt/magic_mirror/css"
         }
       ],
       "run_as_worker_user": true

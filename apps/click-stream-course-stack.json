@@ -9,7 +9,7 @@
     "dbgate",
     "stack"
   ],
-  "hardware_notes": "Kafka takes the events, Kafka UI shows them, a ClickHouse Kafka table reads them and DbGate runs the reports. First set up the .cluster names (pc services --hosts); needs two phones with 2 GB RAM or more.",
+  "hardware_notes": "Kafka takes the events, Kafka UI shows them, a ClickHouse Kafka table reads them (broker: the Master's address, port 9289), DbGate runs the reports. Needs two phones with 2 GB RAM or more, ClickHouse one with ARMv8.2.",
   "description": "Follow website clicks from an event stream into SQL reports",
   "spread": true,
   "services": [

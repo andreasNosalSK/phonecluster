@@ -10,7 +10,7 @@
     "restic-rest-server",
     "stack"
   ],
-  "hardware_notes": "For 5 phones with 1 to 2 GB; the largest app takes up to 768 MB. Ad blocking, passwords, SSH in the browser, outage checks and a restic backup server. First add the other four apps in Uptime Kuma.",
+  "hardware_notes": "For 5 phones with 1 to 2 GB; the largest app takes up to 768 MB. Ad blocking, passwords, SSH in the browser, outage checks and a restic backup server. First add the other four in Uptime Kuma; for restic accept status 401.",
   "description": "Five phones for whoever looks after the family's computers",
   "spread": true,
   "services": [

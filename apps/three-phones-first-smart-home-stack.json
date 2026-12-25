@@ -8,7 +8,7 @@
     "kitchenowl",
     "stack"
   ],
-  "hardware_notes": "For 3 phones with 1 to 2 GB; the largest app takes up to 512 MB. First change Domoticz's login admin / domoticz, then add Mosquitto there as MQTT gateway. KitchenOwl keeps the shopping list.",
+  "hardware_notes": "For 3 phones with 1 to 2 GB; the largest app takes up to 512 MB. In Domoticz add MQTT Auto Discovery Client Gateway with mosquitto's address and login. KitchenOwl keeps the shopping list.",
   "description": "Three small phones: a first smart home and the shopping list",
   "spread": true,
   "services": [

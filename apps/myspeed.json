@@ -50,6 +50,8 @@
   "adapters": {
     "tier3_docker": {
       "image": "germannewsmaker/myspeed:1.0.9",
+      "entrypoint": "/bin/sh",
+      "command": ["-c", "sed -i 's/{15}/{15,200}/' /myspeed/server/integrations/gotify.js && exec node server"],
       "network_mode": "bridge",
       "mounts": [
         {

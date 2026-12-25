@@ -8,7 +8,7 @@
     "mediamtx-cam-hub",
     "stack"
   ],
-  "hardware_notes": "Wiki-Go holds rules and phone numbers, Baby Buddy the feeds and sleep, MediaMTX shows a camera that sends RTSP video. First change the public admin / admin login in Wiki-Go and Baby Buddy.",
+  "hardware_notes": "Wiki-Go holds rules, Baby Buddy feeds and sleep. A camera app sends RTSP video to MediaMTX (port 8555, path /cam); watch at port 8886, path /cam, with its login. First change admin / admin in Wiki-Go and Baby Buddy.",
   "description": "For the babysitter: house rules, last feed and a baby camera",
   "spread": true,
   "services": [

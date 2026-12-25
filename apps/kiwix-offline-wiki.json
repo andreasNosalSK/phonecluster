@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "notes",
   "tags": ["kiwix", "wikipedia", "offline", "zim", "knowledge"],
-  "hardware_notes": "Offline Wikipedia/ArchWiki/docs ZIM server (8087/tcp). Place .zim files in ~/phonecluster/docker-data/kiwix-offline-wiki/zim (Tier 3) or /srv/phonecluster/kiwix-offline-wiki/zim (Tier 2).",
+  "hardware_notes": "Offline Wikipedia/ArchWiki/docs ZIM server (8087/tcp). Place .zim files in ~/phonecluster/docker-data/kiwix-offline-wiki/zim (Tier 3) or /srv/phonecluster/kiwix-offline-wiki/zim (Tier 2); it finds them within a minute.",
   "description": "Kiwix Offline Wikipedia & Technical Docs ZIM Server (8087/tcp, Tier 3 Docker & Tier 2 Debian)",
   "arch": "arm64",
   "min_ram_mb": 128,
@@ -27,7 +27,9 @@
       "cap_drop": ["ALL"],
       "no_new_privileges": true,
       "pids_limit": 128,
-      "command": ["/data/*.zim"],
+      "install_script": "scripts/apps/kiwix_start.sh",
+      "entrypoint": "/bin/sh",
+      "command": ["/data/kiwix_start.sh", "/data", "8080"],
       "mounts": [
         { "subpath": "zim", "container": "/data", "read_only": true }
       ],
@@ -36,7 +38,8 @@
     "tier2_debian": {
       "apt": ["kiwix-tools"],
       "workdir": "/srv/phonecluster/kiwix-offline-wiki",
-      "start_cmd": "mkdir -p /srv/phonecluster/kiwix-offline-wiki/zim && set -- /srv/phonecluster/kiwix-offline-wiki/zim/*.zim && [ -e \"$1\" ] || { echo 'Add at least one .zim file to /srv/phonecluster/kiwix-offline-wiki/zim' >&2; exit 1; }; exec kiwix-serve --port \"${KIWIX_PORT:-8087}\" \"$@\""
+      "install_script": "scripts/apps/kiwix_start.sh",
+      "start_cmd": "mkdir -p /srv/phonecluster/kiwix-offline-wiki/zim && export KIWIX_LIBRARY=/srv/phonecluster/kiwix-offline-wiki/library.xml && exec sh /srv/phonecluster/kiwix-offline-wiki/kiwix_start.sh /srv/phonecluster/kiwix-offline-wiki/zim \"${KIWIX_PORT:-8087}\""
     }
   }
 }

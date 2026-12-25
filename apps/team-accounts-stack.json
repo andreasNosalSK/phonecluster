@@ -8,7 +8,7 @@
     "wikijs",
     "stack"
   ],
-  "hardware_notes": "LLDAP keeps the list of people. Create them there first, then add LLDAP (port 3890) as an LDAP sign-in on the admin pages of Forgejo and Wiki.js. Finish the Wiki.js setup page right after deploying.",
+  "hardware_notes": "Create people in LLDAP first, then add it (port 3890, base dc=phonecluster,dc=lan) as an LDAP sign-in on the admin pages of Forgejo and Wiki.js; in Wiki.js also allow self-registration there. Finish the Wiki.js setup right after deploying.",
   "description": "One user name and password for the team's wiki and code",
   "spread": true,
   "services": [

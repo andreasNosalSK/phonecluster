@@ -134,6 +134,63 @@ Use RPC on a trusted, isolated network. Build compatible versions on the inferen
    ```
 4. Use **Stop All** to stop services started by the helper. Upgrade the workers before using this action so it can reach phones during a job or thermal block.
 
+### One big model, split over several phones automatically
+
+If a model does not fit in the memory of one phone, PhoneCluster can put some of its layers on other phones. `phonecluster/model_split.py` reads the header of the model file (not the whole file), picks the fewest phones with enough free memory, and makes normal supervised apps from the result:
+
+- `<name>` runs on the **head** phone. It stores the model file, computes the first layers and answers the chat page and OpenAI-compatible API on port 8117, with a generated key (`pc apps credentials <name>`).
+- `<name>-part-1`, `<name>-part-2`, ... lend the memory of the other phones and compute the layers they hold.
+- `<name>-stack` starts them all on the planned phones.
+
+```bash
+pc apps split https://huggingface.co/<owner>/<model>/resolve/main/<file>.gguf
+```
+
+This only shows the plan: which phones it would use and what each needs. Add `--deploy` to start it, and `--ctx 4096` for longer conversations.
+
+**This adds memory, not speed.** The phones work one after another, so an answer takes at least as long as on one phone that had enough memory. If the model fits on one phone, the planner says so and does not split it. A smaller model on one phone is almost always the better choice; split only when you want the bigger model.
+
+#### What was measured
+
+Tested with llama.cpp b13681 in containers on one x86 laptop that was busy with other work, not on real phones. Each container had a hard memory limit and no swap, and the file cache was emptied first. The ARM64 build of the same version exists but was not run.
+
+| Test | Result |
+| --- | --- |
+| SmolLM2 360M Q8 (386 MB file), whole, limit 256 MB | Stopped by the memory limit while loading (with memory mapping off) |
+| The same model, whole, no tight limit | 526 MB used |
+| The same model over a head and 3 parts, 256 MB each | Works. Parts peaked at 147, 148 and 187 MB. The head used 42 MB plus file cache up to its limit |
+| Answers at temperature 0, whole and split | Identical text, for 2 prompts with this model and 2 with Qwen3 0.6B Q4_0 |
+| Qwen3 0.6B, one CPU core per container | Whole: about 16 to 21 tokens/s. Split over 4: 11 to 12. Split with the link limited to 300 Mbit/s and about 1 ms round trip: 9 |
+
+| Network use | Amount |
+| --- | --- |
+| Loading | The size of the layers on the other phones, once per start. SmolLM2 sent 287 MB in about 9 seconds at 300 Mbit/s. An 8B model with 2.5 GB on other phones needs at least 70 seconds |
+| Per generated token, 3 parts | About 45 KB (SmolLM2) and 50 KB (Qwen3), in about 120 small packets |
+| Per generated token if the output matrix were on a part | About 236 KB (SmolLM2), because a number for every word in the vocabulary comes back. So it stays on the head |
+
+At 300 Mbit/s, 50 KB take about 1.5 ms. On a phone that needs 300 ms or more per token, the USB link is therefore not the slow part. The phone processors are.
+
+#### When a phone goes away
+
+llama.cpp cannot continue without one of its parts. It either stops at once or waits forever. The start script (`scripts/apps/llama_split_start.sh`) handles both:
+
+- The app on a part restarts: the running answer is lost, and the head loads the model again. This took 8 seconds in the test with a small model.
+- A part disappears without a goodbye (cable pulled, phone off): the head notices that no step finishes (after 5 minutes, or about a minute when data stays unanswered), stops the server and waits. When the phone is back, it loads the model again without help.
+- The head disappears: a part notices the new connection behind the dead one and starts over for it.
+
+An idle head sends itself a one-word request every 10 minutes. It keeps the connections open and finds a lost phone before you do.
+
+#### Limits
+
+- **RPC has no login and is not made for open networks.** Each part's port has an `allow_from` list with only the addresses of the head's phone, and no port on the Master. Other apps on the head's phone can still reach it, and the traffic is not encrypted. The planner therefore needs phones that can enforce `allow_from`: Tier 3, or Tier 2 with Podman.
+- If the head's phone gets another IP address, the parts refuse it. Give it a fixed address, or plan the split again. The same goes for moving one of the apps by hand.
+- The phones need IPv4 between them. llama.cpp RPC does not connect to IPv6 addresses.
+- The published llama.cpp images are built without RPC. Every phone downloads the official release build of the same version instead (20 to 25 MB, checked against a fixed SHA-256). Do not mix versions.
+- The head needs free storage for the whole model file. A broken download continues, and the file is checked against its SHA-256.
+- Only single-file GGUF models without a login. Not supported: embedding and encoder models, picture or speech parts, and families that keep a running state (Mamba, RWKV, Jamba, Falcon-H1, Granite hybrid, LFM2, Qwen3-Next). Other families were not all tried.
+- One conversation at a time.
+- The layer cache of llama.cpp (`-c` on the parts) is not used. It only stores tensors larger than 10 MB, which leaves out part of a typical model, needs that space on every phone, and a file cut off by a power loss would be loaded without a check. Loading again over USB is slower but safe.
+
 ---
 
 ## 4. OpenMPI Parallel Computing

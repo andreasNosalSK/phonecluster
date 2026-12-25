@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "gaming",
   "tags": ["luanti", "minetest", "udp", "gaming"],
-  "hardware_notes": "Uses UDP 30000 via Master Dynamic UDP Ingress.",
+  "hardware_notes": "Block world for the Luanti app (30000/udp, through the Master). The first start downloads Minetest Game (3 MB). Anyone who reaches the port can join.",
   "description": "Luanti (Minetest) Open-Source Voxel Game Server (UDP 30000 — ideal for ARM64 & UDP Ingress)",
   "arch": "arm64",
   "min_ram_mb": 512,
@@ -23,6 +23,8 @@
   "adapters": {
     "tier3_docker": {
       "image": "lscr.io/linuxserver/luanti:latest",
+      "entrypoint": "/bin/sh",
+      "command": ["-c", "# The image brings only \"devtest\", a test world for developers. Fetch the real game once (3 MB)\nG=/config/.minetest/games\nif [ ! -d $G/minetest_game ]; then\n  mkdir -p $G && cd /tmp &&\n  curl -fsSL -o g.zip https://cdn.content.luanti.org/uploads/c1c185d0c4.zip &&\n  echo '5b364f6b0cf31ec336319492e14106d932eb86b65a91ded99f4b25f4876519dc  g.zip' | sha256sum -c - &&\n  rm -rf g && mkdir g && unzip -q g.zip -d g && mv g/minetest_game $G/minetest_game ||\n  { echo 'Could not download Minetest Game; trying again. The first start needs internet.' >&2; sleep 10; exit 1; }\nfi\ncd / && exec /init"],
       "network_mode": "bridge",
       "mounts": [{ "subpath": "config", "container": "/config/.minetest" }],
       "env": {}

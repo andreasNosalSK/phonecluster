@@ -8,7 +8,7 @@
     "papra",
     "stack"
   ],
-  "hardware_notes": "Radicale shows who visits when, Jotty has the daily checklists, Papra stores doctors' letters. Create the Jotty admin first,.",
+  "hardware_notes": "Radicale shows who visits when, Jotty has the daily checklists, Papra stores doctors' letters. Create the Jotty admin first.",
   "description": "Share the care of an elderly parent: visits, daily lists and letters",
   "spread": true,
   "services": [

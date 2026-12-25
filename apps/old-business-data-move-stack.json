@@ -8,7 +8,7 @@
     "dbgate",
     "stack"
   ],
-  "hardware_notes": "Firebird holds a copy of the old data, MariaDB is the new home and DbGate opens both in the browser. Add the two connections in DbGate first, and only ever work on a copy.",
+  "hardware_notes": "Firebird holds a copy of the old data, MariaDB is the new home and DbGate opens both. Add the two connections in DbGate first; Firebird's file is /var/lib/firebird/data/labdb.fdb. Only ever work on a copy.",
   "description": "Move tables from an old Firebird program to MariaDB",
   "spread": true,
   "services": [

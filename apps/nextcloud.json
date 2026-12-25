@@ -47,6 +47,8 @@
   "adapters": {
     "tier3_docker": {
       "image": "nextcloud:35.0.3-apache",
+      "entrypoint": "/bin/sh",
+      "command": ["-c", "/cron.sh & exec /entrypoint.sh apache2-foreground"],
       "network_mode": "bridge",
       "mounts": [
         {

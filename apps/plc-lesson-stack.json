@@ -9,7 +9,7 @@
     "hedgedoc",
     "stack"
   ],
-  "hardware_notes": "Pupils build flows in Node-RED, already connected to the Mosquitto broker. They draw the plant in draw.io and write the report together in HedgeDoc. Import the starter flows from examples/nodered first.",
+  "hardware_notes": "Import examples/nodered/mechatronics_plc_and_printlab_flows.json in Node-RED; it is already connected to Mosquitto. Disable its 15 s poll, those apps are not in this set. Draw the plant in draw.io, write the report in HedgeDoc.",
   "description": "PLC lesson: build a control flow, draw the plant, write the report",
   "spread": true,
   "services": [

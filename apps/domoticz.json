@@ -9,7 +9,7 @@
     "smarthome",
     "sensors"
   ],
-  "hardware_notes": "Switches, sensors and scripts in about 60 MB RAM. Starts with the public login admin / domoticz: change it right after deploying.",
+  "hardware_notes": "Switches, sensors and scripts in about 60 MB RAM. The admin is created on first start (pc apps credentials domoticz).",
   "description": "Domoticz: light home automation (9256/tcp)",
   "arch": "any",
   "arches": [
@@ -44,7 +44,9 @@
   },
   "env_defaults": {
     "TZ": "UTC",
-    "WWW_PORT": "8080"
+    "WWW_PORT": "8080",
+    "DOMOTICZ_USERNAME": "admin",
+    "DOMOTICZ_PASSWORD": "{{secret:domoticz}}"
   },
   "adapters": {
     "tier3_docker": {
@@ -56,6 +58,9 @@
           "container": "/opt/domoticz/userdata"
         }
       ],
+      "install_script": "scripts/apps/domoticz_start.sh",
+      "entrypoint": "/bin/sh",
+      "command": ["/opt/domoticz/userdata/domoticz_start.sh"],
       "env": {},
       "no_new_privileges": true,
       "pids_limit": 256,

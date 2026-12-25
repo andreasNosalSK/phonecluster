@@ -46,7 +46,7 @@ NEW_APPS: dict[str, tuple[str, ...]] = {
 }
 
 NEW_STACKS = {
-    "prometheus-alerting-stack": ["prometheus", "alertmanager", "blackbox-exporter", "pushgateway", "grafana"],
+    "prometheus-alerting-stack": ["alertmanager", "prometheus", "blackbox-exporter", "pushgateway", "grafana"],
     "dev-registries-stack": ["docker-registry", "verdaccio", "pypiserver", "seaweedfs"],
     "ai-search-stack": ["ollama", "typesense", "weaviate", "open-webui"],
     "maker-iot-stack": ["mosquitto", "mqttx-web", "nodered-plc-lab", "esphome-builder"],

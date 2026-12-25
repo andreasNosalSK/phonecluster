@@ -15,7 +15,7 @@ ALL = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted(APPS.gl
 SPREAD = {n: d for n, d in ALL.items() if d.get("spread")}
 # Apps that start with a login everybody knows, and how the notes call them
 PUBLIC_LOGIN = {
-    "babybuddy": "Baby Buddy", "calibre-web": "Calibre-Web", "domoticz": "Domoticz", "grocy": "Grocy", "kanboard": "Kanboard",
+    "babybuddy": "Baby Buddy", "calibre-web": "Calibre-Web", "grocy": "Grocy", "kanboard": "Kanboard",
     "mealie": "Mealie", "pigallery2": "PiGallery", "shiori": "Shiori", "wiki-go": "Wiki-Go",
 }
 
@@ -56,8 +56,7 @@ class SpreadTemplates(unittest.TestCase):
                     # `.cluster` names need a DNS server, so a template with both apps fills in the address
                     wanted = {m for v in (ALL[step["app"]].get("env_defaults") or {}).values()
                               for m in re.findall(r"([a-z0-9-]+)\.cluster", str(v))} & earlier
-                    if step["app"] != "kafka-ui":  # Kafka itself only answers to its .cluster name
-                        self.assertLessEqual(wanted, service_refs(step["env"]))
+                    self.assertLessEqual(wanted, service_refs(step["env"]))
                 earlier.add(step["app"])
 
     def test_public_logins_are_mentioned(self) -> None:
@@ -65,7 +64,7 @@ class SpreadTemplates(unittest.TestCase):
             for app in {s["app"] for s in raw["services"]} & set(PUBLIC_LOGIN):
                 with self.subTest(name, app=app):
                     self.assertIn(PUBLIC_LOGIN[app].lower(), raw["hardware_notes"].lower().replace("pigallery 2", "pigallery"))
-                    self.assertRegex(raw["hardware_notes"], r"login|admin / |account")
+                    self.assertRegex(raw["hardware_notes"], r"login|admin / |shiori / gopher|account")
 
 
 class AddressTests(unittest.TestCase):
@@ -83,7 +82,8 @@ class AddressTests(unittest.TestCase):
             for value in (raw.get("env_defaults") or {}).values():
                 for port in re.findall(r"\{\{master:host\}\}:(\d+)", str(value)):
                     seen += 1
-                    self.assertIn(int(port), [p["expose"] for p in raw["ports"]], name)
+                    owner = ALL["kafka"] if name == "kafka-ui" else raw  # the only app that opens another one's address
+                    self.assertIn(int(port), [p["expose"] for p in owner["ports"]], name)
         self.assertGreaterEqual(seen, 8)
 
     def test_miniflux_comes_with_its_database(self) -> None:

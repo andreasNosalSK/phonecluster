@@ -8,7 +8,7 @@
     "n8n",
     "stack"
   ],
-  "hardware_notes": "Build the workflow in n8n, let it call WireMock in place of the real service and send its mail to Mailpit on port 1025. Open n8n first: the first visitor becomes the owner.",
+  "hardware_notes": "Build the workflow in n8n: call WireMock (port 9266) in place of the real service and send mail to Mailpit on port 1025, with SSL/TLS switched off in the mail login. Open n8n first: the first visitor becomes the owner.",
   "description": "Try automations safely before they reach real customers",
   "spread": true,
   "services": [

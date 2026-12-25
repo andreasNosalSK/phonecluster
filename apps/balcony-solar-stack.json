@@ -8,7 +8,7 @@
     "grist",
     "stack"
   ],
-  "hardware_notes": "Let the inverter or OpenDTU report to mosquitto and add MQTT in Domoticz to see it. Enter monthly totals and the price in Grist to follow the payback. Change the login admin / domoticz first.",
+  "hardware_notes": "Let the inverter or OpenDTU report to mosquitto. In Domoticz add MQTT Auto Discovery Client Gateway with mosquitto's address and login to see it. Enter monthly totals and the price in Grist to follow the payback.",
   "description": "Balcony solar panel: what it makes and when it has paid off",
   "spread": true,
   "services": [

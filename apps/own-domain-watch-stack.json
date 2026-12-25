@@ -8,7 +8,7 @@
     "gotify",
     "stack"
   ],
-  "hardware_notes": "DDNS Updater follows your changing internet address; put your domain in its config.json first. Uptime Kuma checks your site and its certificate. Add Gotify as a notification in Uptime Kuma.",
+  "hardware_notes": "DDNS Updater follows your changing internet address; first put your domain in its config.json, then run pc apps restart ddns-updater. Uptime Kuma checks your site and its certificate. Add Gotify there as a notification.",
   "description": "Keep your web address pointing home and hear when it breaks",
   "spread": true,
   "services": [

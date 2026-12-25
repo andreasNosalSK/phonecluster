@@ -9,7 +9,7 @@
     "drawio",
     "stack"
   ],
-  "hardware_notes": "PostgreSQL holds the practice tables, pgweb runs queries in the browser, HedgeDoc has the worksheets and draw.io the table plans. First connect pgweb to PostgreSQL with its login (pc apps credentials postgres-db).",
+  "hardware_notes": "PostgreSQL holds the practice tables, pgweb runs queries in the browser, HedgeDoc has the worksheets and draw.io the table plans. In pgweb, open Bookmarks and pick postgres-db: it is connected already.",
   "description": "An SQL class with worksheets, table drawings and a practice server",
   "spread": true,
   "services": [
@@ -21,7 +21,9 @@
     },
     {
       "app": "pgweb",
-      "env": {},
+      "env": {
+        "PGWEB_BOOKMARK_URL": "postgres://phonecluster:{{secret:postgres-db}}@{{service:postgres-db}}/labdb?sslmode=disable"
+      },
       "node": null,
       "tier": null
     },

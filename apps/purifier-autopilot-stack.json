@@ -8,7 +8,7 @@
     "usb-pm-sds011-bridge",
     "stack"
   ],
-  "hardware_notes": "Needs an SDS011 USB dust sensor and a Tuya purifier with its local key. The sensor reports to the air hub by itself. Add the purifier in the Tuya bridge, then register it in the air hub through its web API.",
+  "hardware_notes": "Needs an SDS011 USB dust sensor and a Tuya purifier with its local key. Add the purifier in the Tuya bridge, then with the same id in the air hub (POST /api/devices, type air_purifier, transport tuya_bridge).",
   "description": "Air purifier that speeds up when dust rises, without a cloud",
   "spread": true,
   "services": [
@@ -20,7 +20,9 @@
     },
     {
       "app": "air-quality-ai-guardian",
-      "env": {},
+      "env": {
+        "TUYA_BRIDGE_URL": "http://{{service:tuya-local-bridge}}"
+      },
       "node": null,
       "tier": null
     },

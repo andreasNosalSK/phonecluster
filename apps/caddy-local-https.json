@@ -35,7 +35,7 @@
       "no_new_privileges": true,
       "pids_limit": 128,
       "install_script": "scripts/apps/caddy_start.sh",
-      "command": ["sh", "/opt/phonecluster/caddy_start.sh", "/etc/caddy/Caddyfile", "caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"],
+      "command": ["sh", "/opt/phonecluster/caddy_start.sh", "/etc/caddy/Caddyfile", "caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile", "--watch"],
       "mounts": [
         { "subpath": "launcher", "container": "/opt/phonecluster" },
         { "subpath": "config", "container": "/config" },
@@ -46,7 +46,7 @@
     },
     "tier2_debian": {
       "apt": ["caddy"],
-      "install_cmd": "mkdir -p /srv/phonecluster/caddy-local-https/config /srv/phonecluster/caddy-local-https/data && [ -f /srv/phonecluster/caddy-local-https/Caddyfile ] || printf '{\\n    admin off\\n    https_port 8444\\n    http_port 8082\\n}\\n:8444 {\\n    tls internal {\\n        on_demand\\n    }\\n    respond \"PhoneCluster Local HTTPS Ready\" 200\\n}\\n' > /srv/phonecluster/caddy-local-https/Caddyfile",
+      "install_cmd": "mkdir -p /srv/phonecluster/caddy-local-https/config /srv/phonecluster/caddy-local-https/data && [ -f /srv/phonecluster/caddy-local-https/Caddyfile ] || printf '{\\n    admin off\\n    https_port 8444\\n    http_port 8082\\n    auto_https disable_redirects\\n}\\n:8082 {\\n    redir https://{host}:8444{uri}\\n}\\n:8444 {\\n    tls internal {\\n        on_demand\\n    }\\n    respond \"PhoneCluster Local HTTPS Ready\" 200\\n}\\n' > /srv/phonecluster/caddy-local-https/Caddyfile",
       "workdir": "/srv/phonecluster/caddy-local-https",
       "start_cmd": "caddy run --config /srv/phonecluster/caddy-local-https/Caddyfile --adapter caddyfile"
     }

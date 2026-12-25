@@ -8,7 +8,7 @@
     "flowise",
     "stack"
   ],
-  "hardware_notes": "Install a small chat model and an embedding model in LocalAI. In Flowise upload the PDFs, store them in Qdrant and connect LocalAI. Reading in many pages takes hours. Open Flowise first: the first visitor becomes admin.",
+  "hardware_notes": "Install a chat and an embedding model in LocalAI. In Flowise connect LocalAI and Qdrant, each with its key, and set Qdrant's vector dimension to the embedding model's (often 384). Open Flowise first: the first visitor becomes admin.",
   "description": "Ask questions about your manuals and house rules",
   "spread": true,
   "services": [

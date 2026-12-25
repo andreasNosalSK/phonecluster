@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "media",
   "tags": ["kavita", "ebooks", "manga", "comics", "epub"],
-  "hardware_notes": "Fast cross-device ebook, manga & comic reader (5000/tcp). Built-in admin registration on first launch; place books in ~/phonecluster/docker-data/kavita/library.",
+  "hardware_notes": "Fast ebook, manga & comic reader (5000/tcp). The first visitor registers the admin. Put books in subfolders of ~/phonecluster/docker-data/kavita/library (loose files there are skipped), then add /library in Kavita.",
   "description": "Kavita Self-Hosted Ebook, Manga, Comic & PDF Reading Server (5000/tcp)",
   "arch": "arm64",
   "arches": ["arm64", "amd64"],

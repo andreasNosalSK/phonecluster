@@ -55,7 +55,9 @@
         }
       ],
       "env": {
-        "HOME": "/data"
+        "HOME": "/data",
+        "FLIPT_STORAGE_DEFAULT_BACKEND_TYPE": "local",
+        "FLIPT_STORAGE_DEFAULT_BACKEND_PATH": "/data/flags"
       },
       "no_new_privileges": true,
       "pids_limit": 256,

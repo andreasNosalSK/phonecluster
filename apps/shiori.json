@@ -8,7 +8,7 @@
     "bookmarks",
     "read-later"
   ],
-  "hardware_notes": "Saves bookmarks with a readable offline copy of each page. Until you add an account it accepts the public login shiori / gopher: add your own under Settings right away.",
+  "hardware_notes": "Saves bookmarks with a readable offline copy of each page. Starts with the public login shiori / gopher, which keeps working after you add an account: change its password under Settings right away.",
   "description": "Shiori bookmark manager with offline copies (9210/tcp)",
   "arch": "any",
   "arches": [

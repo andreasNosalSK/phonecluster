@@ -9,7 +9,7 @@
     "statistics",
     "media"
   ],
-  "hardware_notes": "Watches a Plex server you already have: who plays what, history and notifications. The first visit runs a setup wizard; set a login there.",
+  "hardware_notes": "Watches a Plex server you already have: who plays what, history and notifications. The first login is in pc apps logs tautulli; then a setup wizard runs.",
   "description": "Tautulli: what your Plex server is playing, with history and alerts (9205/tcp)",
   "arch": "any",
   "arches": [

@@ -218,6 +218,7 @@ Only needed if you switched these on. Run them **before** deleting `pc`. It asks
 | Update after `apt upgrade` (APT hook) | `sudo bash ~/phonecluster/scripts/install_apt_hook.sh --uninstall` |
 | Internet through the Master (`pc gateway`) | on each phone that used it: `sudo rm -f /etc/apt/apt.conf.d/99-phonecluster-proxy` |
 | App ports below 1024 | `sudo rm -f /etc/sysctl.d/99-phonecluster-ports.conf`, then restart |
+| More file watchers (`pc doctor` advice) | `sudo rm -f /etc/sysctl.d/60-phonecluster-watchers.conf`, then restart |
 | `pc ssh --write-ssh-config` | `rm -f ~/.ssh/config.d/phonecluster` |
 | Files under `/etc/phonecluster` | `sudo rm -rf /etc/phonecluster` 🗑 (may hold a backup key) |
 

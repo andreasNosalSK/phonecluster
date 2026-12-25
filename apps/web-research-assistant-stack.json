@@ -26,7 +26,10 @@
     },
     {
       "app": "flowise",
-      "env": {},
+      "env": {
+        "HTTP_SECURITY_CHECK": "false",
+        "HTTP_DENY_LIST": "127.0.0.0/8,169.254.169.254,::1,0.0.0.0"
+      },
       "node": null,
       "tier": null
     }

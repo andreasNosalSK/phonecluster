@@ -7,7 +7,7 @@
     "shlink",
     "stack"
   ],
-  "hardware_notes": "Edit the page in Flame in your browser and mark the links guests may see as public. Shlink makes the short links through its API; set DEFAULT_DOMAIN to the address visitors use.",
+  "hardware_notes": "Edit the page in Flame and mark links guests may see as public. Make a short link by opening http://<phone>:8106/rest/v3/short-urls/shorten?apiKey=KEY&longUrl=ADDRESS (key: pc apps credentials shlink).",
   "description": "One page with all your links, plus short links that count visits",
   "spread": true,
   "services": [

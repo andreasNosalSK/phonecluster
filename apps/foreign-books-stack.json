@@ -8,7 +8,7 @@
     "libretranslate",
     "stack"
   ],
-  "hardware_notes": "Read in Kavita, look up words in a Wiktionary file in Kiwix and translate sentences in LibreTranslate. First copy books to Kavita's library folder and a Wiktionary .zim file to Kiwix's zim folder.",
+  "hardware_notes": "Read in Kavita, look up words in a Wiktionary file in Kiwix, translate sentences in LibreTranslate. First copy books into subfolders of Kavita's library folder (it skips loose files) and a .zim file into Kiwix's zim folder.",
   "description": "Read novels in another language with a dictionary beside you",
   "spread": true,
   "services": [

@@ -70,11 +70,7 @@
       "tmpfs": [
         "/tmp:rw,nosuid,nodev"
       ],
-      "command": [
-        "node",
-        "bundle.js",
-        "--listen-api"
-      ]
+      "command": ["sh", "-c", "# The Firebird driver asks for the user's name, which a numeric user does not have\necho \"const os = require('os'), real = os.userInfo; os.userInfo = (...a) => { try { return real(...a); } catch { return { uid: process.getuid(), gid: process.getgid(), username: 'dbgate', homedir: process.env.HOME, shell: null }; } };\" > /tmp/user.js\nNODE_OPTIONS='--require /tmp/user.js' exec node bundle.js --listen-api"]
     }
   }
 }

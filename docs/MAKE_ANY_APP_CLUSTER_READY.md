@@ -83,9 +83,54 @@ login and allowlist, and does not even restart when the stack changes nothing ab
 stops before it starts anything. To place it elsewhere on purpose, use `pc apps move` or name a phone with `--node`.
 
 Compose YAML is read without any extra package. The usual subset works: maps, lists, quoted strings,
-`[a, b]` lists, `- KEY=VALUE` environment lists, `|` / `>` text and comments. YAML anchors (`&`, `*`,
-`<<:`) and multiple documents are refused with the line number; run `docker compose config --format
+`[a, b]` lists, `- KEY=VALUE` environment lists, `|` / `>` text, anchors (`&`, `*`, `<<:`) and comments. Multiple
+documents are refused with the line number; run `docker compose config --format
 json > compose.json` and import the JSON instead.
+
+### Split a big app over several phones
+
+`pc apps split` turns a **whole** compose file into one app per service plus a `spread` template, and picks the phones:
+the part that needs the most memory gets the strongest phone.
+
+```bash
+pc apps split ~/immich/docker-compose.yml --memory immich-server=1g            # preview, saves nothing
+pc apps split ~/immich/docker-compose.yml --memory immich-server=1g --deploy   # save the parts and start them
+```
+
+What it does for you:
+
+- reads `.env` and `env_file:` next to the compose file, YAML anchors and `${VARIABLES}`;
+- asks the registries whether every image runs on ARM64, and which ports it uses;
+- keeps the service names working: in each container, `db` or `redis` leads to the phone that part runs on, also after
+  a move or failover (the setting `PHONECLUSTER_HOSTS="db=<address> ..."` becomes the container's `/etc/hosts`);
+- replaces the passwords in the file by generated ones, also inside addresses such as `postgres://app:password@db/app`;
+- starts databases first, pages for people last;
+- keeps strangers out: ports the file does not publish under `ports:`, such as Redis without a password, only take
+  connections from your cluster's own addresses. After adding a phone, run the split again with `--overwrite`.
+
+Two real apps were split this way and used, with every part in its own container on one x86 computer (not on phones yet):
+**Immich** in 4 parts (account, photo upload, thumbnail, the AI part reached by name) and **n8n** in queue mode in 7
+parts (webhook jobs shared by two workers, code run in a separate runner).
+
+**What cannot be split.** A service is one program, and its threads share memory. Reading memory takes about 0.1
+millionths of a second; asking another phone takes thousands of times longer, even over USB. So one container
+always runs on one phone, and the largest part has to fit on your strongest phone. An app that is a single container
+stays whole. Language models are the exception, because their layers are computed one after the other: see
+[WORKLOADS.md](WORKLOADS.md).
+
+| Option | Use it when |
+|---|---|
+| `--memory PART=MB` | You know what a part needs. Without a limit in the file, 512 MB is assumed, which is too little for many servers |
+| `--scale PART=N` | A background worker should run on several phones at once |
+| `--own-folders` | Parts share a folder in the file but do not exchange files in it. If they do, the app will not work split |
+| `--skip-files` | The app also works without the single files the compose file mounts from your computer |
+| `--port PART=NUMBER` | A part listens on a port that neither the file nor its image names |
+| `--set PART:KEY=VALUE` | A part needs another setting, such as `--set n8n:N8N_SECURE_COOKIE=false` to log in to n8n without HTTPS |
+| `--skip PART` | Leave out a part you do not need |
+
+Traffic between the parts crosses your network unencrypted. Use it at home, not in a network you share with strangers.
+Passwords written into
+a *command* are kept as they are.
 
 ## 3. First login
 

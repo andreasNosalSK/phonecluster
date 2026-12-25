@@ -9,7 +9,7 @@
     "storage",
     "encryption"
   ],
-  "hardware_notes": "Encrypted Restic REST backup server (8000/tcp) with fail-closed --private-repos auth (`pc apps credentials restic-rest-server`). Non-browser API (require_cluster_login=false).",
+  "hardware_notes": "Restic backup server. Address for restic: rest:http://phonecluster:<password>@<phone>:8000/phonecluster/ (without the last part it answers 401). Password: pc apps credentials restic-rest-server.",
   "description": "Restic REST Server Encrypted Deduplicated Backup Target (8000/tcp, --private-repos)",
   "arch": "any",
   "arches": [

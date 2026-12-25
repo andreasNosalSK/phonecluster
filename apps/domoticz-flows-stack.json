@@ -10,7 +10,7 @@
     "mqttx-web",
     "stack"
   ],
-  "hardware_notes": "Turn on the MQTT gateway in Domoticz. Change its public default login first.",
+  "hardware_notes": "In Domoticz, add MQTT Auto Discovery Client Gateway with mosquitto's address and login. Domoticz login: pc apps credentials domoticz.",
   "description": "Domoticz with Node-RED for the difficult automations",
   "same_node": true,
   "services": [

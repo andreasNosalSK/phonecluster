@@ -8,7 +8,7 @@
     "n8n",
     "stack"
   ],
-  "hardware_notes": "RSS-Bridge turns supported advert sites into feeds, an n8n workflow you build reads them and sends new ones to Gotify. Open n8n first: the first visitor becomes the owner. Needs internet.",
+  "hardware_notes": "RSS-Bridge makes feeds of some advert sites: Craigslist worked, eBay and others may refuse or stay empty, so look at the feed first. Then build an n8n flow that sends new ones to Gotify. Open n8n first to claim it. Needs internet.",
   "description": "A phone message when a second-hand advert appears",
   "spread": true,
   "services": [

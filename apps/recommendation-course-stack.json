@@ -9,7 +9,7 @@
     "memgraph-lab",
     "stack"
   ],
-  "hardware_notes": "Keep orders in PostgreSQL, export them as CSV with pgweb and import them in Memgraph Lab to follow the links. Memgraph Lab already knows its database; connect pgweb to PostgreSQL first.",
+  "hardware_notes": "Keep orders in PostgreSQL, export them as CSV with pgweb (bookmark postgres-db) and import them in Memgraph Lab. There pick New connection, Memgraph instance, Username/password: the address is filled in.",
   "description": "Learn how shops find 'others also bought' with tables and a graph",
   "spread": true,
   "services": [
@@ -21,7 +21,9 @@
     },
     {
       "app": "pgweb",
-      "env": {},
+      "env": {
+        "PGWEB_BOOKMARK_URL": "postgres://phonecluster:{{secret:postgres-db}}@{{service:postgres-db}}/labdb?sslmode=disable"
+      },
       "node": null,
       "tier": null
     },

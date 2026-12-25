@@ -7,7 +7,7 @@
     "kafka-ui",
     "stack"
   ],
-  "hardware_notes": "Run pc services --hosts first: both apps find each other as kafka.cluster. Kafka wants a phone with 2 GB RAM.",
+  "hardware_notes": "Kafka takes messages at the Master's address, port 9289, and Kafka UI shows them. Kafka wants a phone with 2 GB RAM. Login: pc apps credentials kafka-ui.",
   "description": "Event streaming with a page to look inside",
   "services": [
     {

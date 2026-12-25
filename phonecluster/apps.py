@@ -29,7 +29,7 @@ from typing import Any, Callable, Iterator
 
 from .allowfrom import format_allow_from, merge_allow_from, validate_allow_from
 from .appsecrets import (
-    SECRET_REF_RE,
+    is_generated_ref,
     describe_app_credentials,
     generate_app_secret_key,
     resolve_secret_refs,
@@ -134,7 +134,7 @@ def _read_http_error(exc: urllib.error.HTTPError) -> str:
 def _generated_refs(env: dict[str, str] | None) -> dict[str, str]:
     """`{{secret:...}}` values of `env`. They name a generated login without containing it, and a template's
     apps need them again after a move or a failover."""
-    return {k: v for k, v in (env or {}).items() if SECRET_REF_RE.fullmatch(str(v))}
+    return {k: v for k, v in (env or {}).items() if is_generated_ref(str(v))}
 
 
 def validate_limits(raw: Any, *, field: str = "limits") -> dict[str, Any]:
@@ -877,6 +877,37 @@ def select_spread_node(
     return select_node_for_app(profile, snapshots, config, exclude_nodes=excluded or None, **kwargs)
 
 
+def plan_spread(
+    steps: list[dict[str, Any]], get_profile: Callable[[str], dict[str, Any]], snapshots: list[Any], config: Any, used: list[str],
+    **kwargs: Any,
+) -> dict[str, str]:
+    """Device for each app of a `spread` template, the hungriest app first: it gets the strongest phone.
+
+    In start order a small database would take that phone, because databases start first. Apps that fit nowhere,
+    are pinned or have rules of their own are left out; they are placed when their turn comes."""
+    from dataclasses import replace
+
+    todo = [(apply_limits(get_profile(s["app"]), s.get("limits")), s) for s in steps
+            if not s.get("node") and get_profile(s["app"])["type"] == "app"]
+    todo.sort(key=lambda t: -int(t[0].get("min_ram_mb") or 0))
+    snapshots, used, planned = list(snapshots), list(used), {}
+    for profile, step in todo:
+        if profile.get("anti_affinity"):
+            continue
+        try:
+            snap, _adapter, _reason = select_spread_node(
+                profile, snapshots, config, used, strongest=True, **{**kwargs, "target_tier": step.get("tier") or kwargs.get("target_tier")})
+        except ValueError:
+            continue
+        planned[step["app"]] = snap.node.id
+        used.append(snap.node.id)
+        free = int(snap.health.get("mem_available_mb") or 0)
+        if free:
+            health = {**snap.health, "mem_available_mb": max(1, free - int(profile.get("min_ram_mb") or 0))}
+            snapshots[snapshots.index(snap)] = replace(snap, health=health)
+    return planned
+
+
 def select_node_for_app(
     profile: dict[str, Any],
     snapshots: list[Any],
@@ -885,6 +916,7 @@ def select_node_for_app(
     target_node: str | None = None,
     target_tier: int | None = None,
     exclude_nodes: set[str] | None = None,
+    strongest: bool = False,
 ) -> tuple[Any, str, str]:
     """Select the optimal `(NodeSnapshot, adapter_name, placement_reason)` for deploying `profile`.
 
@@ -893,6 +925,7 @@ def select_node_for_app(
     - Matching tier adapter (`tier3_docker`, `tier2_debian`, `tier1_termux`)
     - Available RAM after subtracting already-reserved managed services (`mem_available_mb - ram_reserved_mb >= min_ram_mb`)
     - `preferred_tiers` priority, thermal headroom, free RAM headroom, and low CPU load
+    - `strongest`: free RAM counts before temperature, as long as the phone is not close to its heat limit
     - Ports with `allow_from`: only `tier3_docker` on workers that advertise the `port_allow_from` feature
     """
     from .routing import resolve_node_tier_and_pool
@@ -996,8 +1029,11 @@ def select_node_for_app(
 
         # Lower tuple is better: real runtimes before the Tier 2 Podman fallback, then the preferred tier,
         # then thermal+RAM headroom, then lowest load
-        score_key = (1 if podman_fallback else 0, tier_rank, -round(thermal_headroom, 1), -ram_headroom,
-                     cpu_load + svc_cnt * 10.0)
+        warmth = -round(thermal_headroom, 1)
+        if strongest:
+            score_key = (1 if podman_fallback else 0, tier_rank, 1.0 if thermal_headroom < 8.0 else 0.0, -ram_headroom, warmth)
+        else:
+            score_key = (1 if podman_fallback else 0, tier_rank, warmth, -ram_headroom, cpu_load + svc_cnt * 10.0)
         engine_txt = f"{adapter} via Podman, no Tier 3 phone fits" if podman_fallback else adapter
         reason = (
             f"Tier {eff_tier} ({engine_txt}), {eff_free_ram} MB free RAM, "
@@ -1573,6 +1609,30 @@ class AppManager:
             }
         return out
 
+    def _plan_spread(self, steps: list[dict[str, Any]], snapshots: list[Any], used: list[str], target_tier: int | None,
+                     exclude_nodes: set[str] | None, config_path: Path | str | None) -> dict[str, str]:
+        """See `plan_spread`. Apps that a rule keeps away from a phone are left for their own turn."""
+        from .scheduling_rules import anti_affinity_excluded_nodes
+
+        state = self.load_apps_state(config_path=config_path, strict=False) if config_path is not None else {}
+        free = [s for s in steps if not (state and anti_affinity_excluded_nodes(s["app"], [], state)[0])]
+        with self.controller.config_lock:
+            return plan_spread(free, self.catalog.get_profile, snapshots, self.controller.config, used,
+                               target_tier=target_tier, exclude_nodes=exclude_nodes)
+
+    def _still_fits(self, step: dict[str, Any], node_id: str | None, off: list[Any]) -> str | None:
+        """`node_id` while it can still take the app: minutes may pass between the plan and this app's turn."""
+        if not node_id or any(s.node.id == node_id for s in off):
+            return None
+        try:
+            with self.controller.config_lock:
+                config = self.controller.config
+            select_node_for_app(apply_limits(self.catalog.get_profile(step["app"]), step.get("limits")),
+                                self.controller.poll_health(node_ids=[node_id]), config, target_node=node_id)
+        except (KeyError, ValueError):
+            return None
+        return node_id
+
     def _prefetch_stack_images(
         self, steps: list[dict[str, Any]], *, target_node: str | None, target_tier: int | None,
         exclude_nodes: set[str] | None, snapshots: list[Any] | None = None,
@@ -1791,6 +1851,8 @@ class AppManager:
             shared = {} if target_node or create_only else self._running_members(ordered_services, snapshots, config_path=config_path)
             new_steps = [s for s in ordered_services if s["app"] not in shared]
             spread_used = [m["node_id"] for m in shared.values()] if profile.get("spread") else None
+            planned = (self._plan_spread(new_steps, snapshots, spread_used, target_tier, exclude_nodes, config_path)
+                       if spread_used is not None and not target_node else {})
             if one_node and new_steps:
                 target_node = self._one_node_for_stack(new_steps, target_tier=target_tier, exclude_nodes=exclude_nodes,
                                                        snapshots=snapshots, prefer={m["node_id"] for m in shared.values()})
@@ -1815,7 +1877,7 @@ class AppManager:
                                 timeout_sec=1.5,
                             ).get("reachable")
                         ),
-                        timeout_sec=30.0,
+                        timeout_sec=120.0,  # an old phone needs a while to set up a new database
                         poll_interval=0.5,
                     )
                     if not wait_res.get("ok"):
@@ -1841,9 +1903,10 @@ class AppManager:
                            "ingress_routes": self._routes_of(step["app"]),
                            "placement_reason": "already running there; this template shares it"}
                 else:
+                    pinned = member["node_id"] if member is not None else step.get("node") or target_node
                     res = self.deploy(
                         step["app"],
-                        target_node=member["node_id"] if member is not None else step.get("node") or target_node,
+                        target_node=pinned or self._still_fits(step, planned.get(step["app"]), off),
                         target_tier=None if member is not None else step.get("tier") or target_tier,
                         env_overrides=merged_env,
                         ports_override=ports_now or None,
@@ -2253,6 +2316,8 @@ class AppManager:
         else:
             steps = [(profile["name"], target_node, target_tier, None)]
         spread_used = [m["node_id"] for m in shared.values()]
+        planned = (self._plan_spread([s for s in ordered if s["app"] not in shared], snapshots, spread_used, target_tier, None, config_path)
+                   if profile["type"] == "stack" and profile.get("spread") and not target_node else {})
         out: list[dict[str, Any]] = []
         for app_name, node_pin, tier_pin, caps in steps:
             if app_name in shared:
@@ -2269,7 +2334,7 @@ class AppManager:
                 with self.controller.config_lock:
                     snap, adapter, reason = select_spread_node(
                         member, snapshots, self.controller.config, spread_used if profile.get("spread") else [],
-                        target_node=node_pin, target_tier=tier_pin
+                        target_node=node_pin or planned.get(app_name), target_tier=tier_pin
                     )
             except (KeyError, ValueError) as exc:
                 out.append({"app": app_name, "error": str(exc).strip("'\"")})

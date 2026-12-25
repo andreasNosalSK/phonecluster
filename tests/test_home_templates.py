@@ -199,6 +199,10 @@ class HostAdviceTests(unittest.TestCase):
         self.assertIn("cmdline.txt", found[1][3])
         self.assertTrue(all(a[3] for a in found))
 
+    def test_few_file_watchers(self) -> None:
+        self.assertEqual(self.topics(file_watchers=128), ["File Watchers"])
+        self.assertEqual(self.topics(file_watchers=1024), [])
+
     def test_a_phone_is_not_told_to_edit_pi_files(self) -> None:
         found = host_advice({"model": "Pixel", "page_kb": 16, "memory_limits": False, "sd_card": True})
         self.assertNotIn("/boot/firmware", str(found))

@@ -7,7 +7,7 @@
     "readeck",
     "stack"
   ],
-  "hardware_notes": "Readeck saves the article, and Kokoro speaks the text with a natural voice.",
+  "hardware_notes": "Readeck saves the article, and Kokoro speaks the text with a natural voice on its page (port 8880, path /web).",
   "description": "Have articles read aloud",
   "services": [
     {

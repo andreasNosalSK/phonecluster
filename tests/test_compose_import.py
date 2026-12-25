@@ -101,7 +101,8 @@ class TestComposeReader(unittest.TestCase):
 
     def test_unsupported_yaml_fails_with_a_line_number(self) -> None:
         cases = {
-            "anchor": "x-common: &common\n  restart: always\nservices:\n  a:\n    <<: *common\n    image: a:1\n",
+            "unknown alias": "services:\n  a:\n    <<: *common\n    image: a:1\n",
+            "tag": "services:\n  a:\n    image: !secret a\n",
             "tab": "services:\n\ta:\n\t\timage: a:1\n",
             "two documents": "services:\n  a:\n    image: a:1\n---\nservices: {}\n",
             "unterminated quote": 'services:\n  a:\n    image: "a:1\n',

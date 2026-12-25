@@ -8,7 +8,7 @@
     "it-tools",
     "stack"
   ],
-  "hardware_notes": "Put your page in the static site's html folder, shorten its address with Shlink's API and turn the short link into a QR code in IT-Tools. First set Shlink's DEFAULT_DOMAIN to an address guests can reach.",
+  "hardware_notes": "Put your page in the static site's html folder. Shorten its address by opening http://<phone>:8106/rest/v3/short-urls/shorten?apiKey=KEY&longUrl=ADDRESS (key: pc apps credentials shlink), then make the QR code in IT-Tools.",
   "description": "QR codes for posters and menus, with a count of the visits",
   "spread": true,
   "services": [

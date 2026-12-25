@@ -8,7 +8,7 @@
     "pigallery2",
     "stack"
   ],
-  "hardware_notes": "Send an IP camera or a phone camera app to MediaMTX with its generated login. Note species and dates in Grist, copy good pictures into PiGallery 2. First change PiGallery's public login admin / admin.",
+  "hardware_notes": "A phone camera app sends RTSP video to MediaMTX (port 8555, path /cam); watch at port 8886, path /cam, with its login. Note species in Grist, copy good pictures into PiGallery 2. First change PiGallery's login admin / admin.",
   "description": "Bird watching: live nest box camera, sightings list and best pictures",
   "spread": true,
   "services": [

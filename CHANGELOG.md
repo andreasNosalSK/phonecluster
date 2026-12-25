@@ -19,6 +19,10 @@ and the `pc` command. Nothing before it was published as a release.
 from then on, trust the release key once: see [release keys](docs/release-keys/README.md).
 
 ### Added
+- **Split a big app over several phones, `pc apps split docker-compose.yml`:** every service of a compose file becomes its own app on its own phone, and the largest gets the strongest phone. The parts keep finding each other under their old names, passwords are generated, and images that do not run on ARM64 are refused. Inner parts, such as a database, only take connections from your cluster. One container cannot be cut in two; [the guide](docs/MAKE_ANY_APP_CLUSTER_READY.md#split-a-big-app-over-several-phones) says why.
+- **Split an AI model over several phones, `pc apps split <address of a .gguf file>`:** when no phone has enough free memory for a model, its layers go to the fewest phones that have enough together. One of them answers the chat page and API. This makes room, not speed, so a model that fits on one phone stays there. Measurements and limits are in [the guide](docs/WORKLOADS.md#one-big-model-split-over-several-phones-automatically).
+- **Compose files with YAML anchors** (`&name`, `*name`, `<<:`) can be imported.
+- **Generated passwords inside longer settings,** such as `postgres://app:{{secret:db}}@host/app`.
 - **Templates share apps:** an app that already runs is not started a second time. It stays on its phone with its data, login and allowlist, and does not restart when the template changes nothing about it. If that phone is off, the template stops before it starts anything. The deploy preview shows which apps are shared.
 - **Templates for several phones:** `"spread": true` puts each app on another phone; with fewer phones than apps they share.
 - **300 templates to spread over old phones**, all from apps with a container check. The notes say what each app is for and what to set up first:
@@ -378,6 +382,23 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Lighter workers, faster Master and CLI:** the worker's 3-second health sample reads the process table straight from `/proc` instead of starting `ps` (which stays as the fallback), reuses tool lookups until a PATH directory changes, and reads only CPU thermal zones for the CPU temperature, so an idle worker uses about 55 % less CPU. The health sampler, the service status refresher and the SIGTERM watcher sleep for their whole interval instead of waking every 0.25 s (about 80 % fewer wakeups). The app catalog is parsed again only when a profile file changes, the dashboard page and the full catalog are sent gzip-compressed when the browser accepts it (473 KB → 110 KB and 367 KB → 64 KB), and `pc` builds only the parser of the command being run (about 30 % faster start).
 
 ### Fixed
+- **The new templates, tried as complete sets.** All 300 `spread` templates were started for real, and most of the connections their notes promise were tried by hand. What that turned up:
+  - **Lost data:** Flipt forgot its flags at every restart, and files uploaded to Wiki.js were gone with its container; its setup page did not finish either.
+  - **Domoticz** has no public default login any more in its current version: whoever came first became the admin. PhoneCluster now creates the admin with a generated login.
+  - **Addresses nobody could open:** n8n showed webhook addresses with `localhost`, Shlink made links to `shlink.cluster`, GoatCounter left out its port, and Tinyauth in `login-gate-lab-stack` sent people to the wrong port.
+  - **Reminders that never came:** Wallos and Healthchecks refused to send to an ntfy on your own network, and MySpeed did not accept Gotify's tokens.
+  - **Uploads:** Audiobookshelf could not save an uploaded book, and PhotoPrism ignored zip files such as Google Takeout.
+  - **Luanti** ran a test world for developers; it now fetches the real Minetest Game on its first start.
+  - **Gatus** ignored your checks and showed its examples. Put them in `checks.yaml` in its `config` folder.
+  - **Kafka** announces the Master's address instead of `kafka.cluster`, which only worked with a DNS setup.
+  - **Prometheus** has a setting for its Alertmanager, and both alerting templates use it.
+  - **Caddy** (`caddy-local-https`) takes over a saved Caddyfile by itself, and its port 8082 leads to the HTTPS port that answers (8444).
+  - **AI helpers:** Flowise and SillyTavern refused to talk to apps on your own network, and Nextcloud's Assistant never answered because its background jobs did not run.
+  - **DbGate** crashed when connecting to Firebird; **MagicMirror** had lost its style sheets; **Kiwix** did not start without a `.zim` file and now finds new ones within a minute.
+  - **Ready to use:** pgweb has a bookmark for the PostgreSQL of its template, Z-Wave JS UI has its Home Assistant server turned on, and Grafana also charts what Home Assistant writes to InfluxDB.
+  - The notes of about 60 apps and templates now say which login, port or option a connection really needs.
+- **Templates wait up to two minutes for a database** (30 seconds before) until the apps that need it start: an old phone needs that long to set one up.
+- **`pc doctor` warns about the kernel's limit for watched files,** which makes some apps fail with `EMFILE` when many run on one computer.
 - **Deploying a template no longer starts an empty second copy** of an app that already ran on another phone. The old copy kept the data, but the Master forgot about it.
 - **Apps that sent the browser to `localhost`** now use the Master's address, where the dashboard opens them: HedgeDoc, Papra, Wishlist, Ghost, Karakeep, Liwan, Healthchecks and PhotoPrism. Redeploy them to get it.
 - **Miniflux** gets its database login by itself, and `read-later-stack` now includes that database. Before, it could not start.

@@ -14,14 +14,16 @@
   "description": "Prometheus Probing & Alerting: Prometheus + Alertmanager + Blackbox + Pushgateway + Grafana",
   "services": [
     {
-      "app": "prometheus",
+      "app": "alertmanager",
       "env": {},
       "node": null,
       "tier": null
     },
     {
-      "app": "alertmanager",
-      "env": {},
+      "app": "prometheus",
+      "env": {
+        "ALERTMANAGER_ADDRESS": "{{service:alertmanager}}"
+      },
       "node": null,
       "tier": null
     },

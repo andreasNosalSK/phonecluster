@@ -9,7 +9,7 @@
     "nodered-plc-lab",
     "stack"
   ],
-  "hardware_notes": "Add a camera in go2rtc and a small vision model in LocalAI. A Node-RED flow fetches a picture, asks LocalAI about it and sends the answer to ntfy. A picture can take minutes, so this is no alarm system.",
+  "hardware_notes": "Add a camera in go2rtc and a small vision model in LocalAI. A Node-RED flow fetches a picture, asks LocalAI and sends the answer to ntfy; each needs its login or key in the flow. A picture can take minutes, so this is no alarm system.",
   "description": "A phone message that says in words what the camera sees",
   "spread": true,
   "services": [

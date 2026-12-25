@@ -331,7 +331,8 @@ class TestNewArm64ProfilesAndStack(unittest.TestCase):
 
         kw = validate_profile(_load_raw("kiwix-offline-wiki"))
         self.assertIn("kiwix-tools", kw["adapters"]["tier2_debian"]["apt"])
-        self.assertIn("kiwix-serve", kw["adapters"]["tier2_debian"]["start_cmd"])
+        self.assertIn("kiwix_start.sh", kw["adapters"]["tier2_debian"]["start_cmd"])
+        self.assertIn("kiwix-serve --port", (REPO_ROOT / "scripts" / "apps" / "kiwix_start.sh").read_text(encoding="utf-8"))
 
         nv = validate_profile(_load_raw("navidrome"))
         music_mount = next(m for m in nv["adapters"]["tier3_docker"]["mounts"] if m["container"] == "/music")

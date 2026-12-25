@@ -11,7 +11,7 @@
     "python",
     "sqlite"
   ],
-  "hardware_notes": "Relational spreadsheet with Python formulas on SQLite (8484/tcp). Protected by LAN allow_from + cluster login; session secret is generated (pc apps credentials grist). ~384 MB RAM.",
+  "hardware_notes": "Relational spreadsheet with Python formulas on SQLite (8484/tcp). No login of its own: everyone who reaches the port is its admin, so limit it with allow-from. The cluster login guards only the HTTPS address. ~384 MB RAM.",
   "description": "Grist Self-Hosted Relational Spreadsheet & Airtable Alternative (8484/tcp, Python formulas)",
   "arch": "any",
   "arches": [

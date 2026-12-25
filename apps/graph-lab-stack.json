@@ -10,7 +10,7 @@
     "uniza-fri",
     "stack"
   ],
-  "hardware_notes": "A graph database lab: Memgraph (Bolt 7687) and the Memgraph Lab IDE (8971) already pointed at it. Sign in with memgraph's generated login (pc apps credentials memgraph).",
+  "hardware_notes": "Memgraph (Bolt 7687) and its web page Memgraph Lab (8971). In Lab pick New connection, Memgraph instance, Username/password: the address is filled in, the login is in pc apps credentials memgraph.",
   "description": "Graph Lab Stack: Memgraph + Memgraph Lab",
   "services": [
     {

@@ -8,7 +8,7 @@
     "vaultwarden",
     "stack"
   ],
-  "hardware_notes": "Needs a Z-Wave stick, shared with pc serial-bridge. Set ZWAVE_PORT, turn on the Home Assistant server in Z-Wave JS UI and add it in Home Assistant. Vaultwarden keeps the codes and needs HTTPS.",
+  "hardware_notes": "Needs a Z-Wave stick, shared with pc serial-bridge. Set ZWAVE_PORT, then add Z-Wave JS in Home Assistant with ws://<phone>:8959. Vaultwarden keeps the codes and needs HTTPS.",
   "description": "Z-Wave door locks, with the door codes kept safe",
   "spread": true,
   "services": [

@@ -8,7 +8,7 @@
     "picoshare",
     "stack"
   ],
-  "hardware_notes": "Kavita is the bookshelf, Kiwix shows Wikipedia without internet and PicoShare gives out worksheets by link. First copy books into Kavita's library folder and a .zim file into Kiwix's zim folder.",
+  "hardware_notes": "Kavita is the bookshelf, Kiwix shows Wikipedia without internet, PicoShare gives out worksheets by link. First copy books into subfolders of Kavita's library folder (it skips loose files) and a .zim file into Kiwix's zim folder.",
   "description": "Books, an offline encyclopedia and handouts for a class",
   "spread": true,
   "services": [

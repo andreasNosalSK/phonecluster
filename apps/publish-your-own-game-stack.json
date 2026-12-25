@@ -8,7 +8,7 @@
     "goatcounter",
     "stack"
   ],
-  "hardware_notes": "The static site serves your game from its html folder, PocketBase can store high scores, GoatCounter counts players. You add both to the game's code. First create the GoatCounter account.",
+  "hardware_notes": "The static site serves the game from its html folder, PocketBase can store scores. GoatCounter counts players: in its script write http, not https, and at home add data-goatcounter-settings='{\"allow_local\": true}'.",
   "description": "Put your own browser game online at home, with scores and visitors",
   "spread": true,
   "services": [

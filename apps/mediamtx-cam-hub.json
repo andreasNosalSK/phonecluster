@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "smarthome",
   "tags": ["mediamtx", "rtsp", "hls", "webrtc", "camera"],
-  "hardware_notes": "Ultra-lightweight ~30 MB ARM64 RTSP/HLS/WebRTC media router (8555 RTSP, 8886 HLS, 8887 WebRTC — zero collision with go2rtc/Jupyter/Network Guard). Publishing and viewing need the generated login (`pc apps credentials mediamtx-cam-hub`).",
+  "hardware_notes": "Small RTSP/HLS video router. Send video to port 8555, watch in the browser at port 8886, path /<stream name>. The WebRTC page (8887) opens but does not play. Both need the login from pc apps credentials mediamtx-cam-hub.",
   "description": "MediaMTX Zero-Dependency ARM64 RTSP/HLS/WebRTC Camera Streaming Hub (8555/8886/8887 tcp, read-only container)",
   "arch": "arm64",
   "min_ram_mb": 96,

@@ -1,0 +1,11 @@
+# PhoneCluster writes this file again at every deploy. Put your own checks in another file
+# in this folder, for example checks.yaml; Gatus picks up changes within about 30 seconds.
+storage:
+  type: sqlite
+  path: /data/gatus.db
+endpoints:
+  - name: gatus
+    url: "http://127.0.0.1:8080/health"
+    interval: 5m
+    conditions:
+      - "[STATUS] == 200"

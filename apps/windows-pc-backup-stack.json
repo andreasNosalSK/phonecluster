@@ -8,7 +8,7 @@
     "ntfy-alerts",
     "stack"
   ],
-  "hardware_notes": "Install Duplicati on the PC and send to SFTPGo over SFTP (port 2022). Let it ping Healthchecks after each run, and add ntfy as an integration there. First create a user for the PC in SFTPGo.",
+  "hardware_notes": "Install Duplicati on the PC, create a user for it in SFTPGo and send over SFTP (port 2022). Let it ping Healthchecks after each run. Add ntfy there with the token and topic from pc apps credentials ntfy-alerts.",
   "description": "Back up a Windows PC to an old phone, with a warning when it stops",
   "spread": true,
   "services": [

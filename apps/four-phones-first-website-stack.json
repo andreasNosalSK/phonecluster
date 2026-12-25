@@ -9,7 +9,7 @@
     "goatcounter",
     "stack"
   ],
-  "hardware_notes": "For 4 phones, one with 4 GB for code-server (up to 1536 MB). Write there, keep versions in Forgejo, copy pages to the static site by hand. First open GoatCounter, then add its script to your pages.",
+  "hardware_notes": "For 4 phones, one with 4 GB for code-server. Write there, copy pages to the static site by hand. GoatCounter's script needs http instead of https and, at home, data-goatcounter-settings='{\"allow_local\": true}'.",
   "description": "Four phones: write, keep and show your first website, and count visitors",
   "spread": true,
   "services": [
