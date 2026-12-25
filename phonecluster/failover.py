@@ -35,7 +35,8 @@ Hysteresis: a phone must be unreachable for `grace_sec` AND `min_failed_polls` p
 (a reboot or a Wi-Fi blip clears the counter), and a Master restart starts the timers again. If
 most workers vanish together the Master assumes its own network is down and does nothing.
 
-All timing uses an injectable clock; tests never sleep. Python 3.9+ standard library only.
+Waiting times are measured with the monotonic clock: a Raspberry Pi has no clock battery, so its time of day jumps
+by hours when the network comes up. Both clocks are injectable; tests never sleep. Python 3.9+ standard library only.
 """
 
 from __future__ import annotations
@@ -189,8 +190,9 @@ class NodeWatch:
 class NodeHealthTracker:
     """Turn raw online/offline polls into debounced `down` / `returned` / `recovered` events."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] | None = None) -> None:
         self.nodes: dict[str, NodeWatch] = {}
+        self._clock = clock  # the one `observe` is fed from, whatever time `describe` is asked with
 
     def observe(self, node_id: str, online: bool, now: float, pol: FailoverPolicy, error: str = "",
                 *, unreachable: bool = True) -> str | None:
@@ -236,6 +238,8 @@ class NodeHealthTracker:
         w = self.nodes.get(node_id)
         if w is None:
             return {"state": "unknown"}
+        if self._clock is not None:
+            now = float(self._clock())
         out: dict[str, Any] = {"state": w.state, "missed_polls": w.fail_count}
         if w.state == SUSPECT:
             out["offline_for_sec"] = int(now - w.first_fail_at)
@@ -338,10 +342,11 @@ class FailoverManager:
     ) -> None:
         self.controller = controller
         self._config_path = Path(config_path) if config_path is not None else None
-        self._now = now_fn or time.time
+        self._now = now_fn or time.time  # for what is written down
+        self._steady = now_fn or time.monotonic  # for waiting
         self._backups = backups
         self._run_async = run_async
-        self.tracker = NodeHealthTracker()
+        self.tracker = NodeHealthTracker(self._steady)
         self._known_deployments: dict[tuple[str, str], str] = {}
         self._queue: "queue.Queue[tuple[str, dict[str, Any]]]" = queue.Queue()
         self._queued: set[tuple[str, str, str]] = set()
@@ -452,7 +457,7 @@ class FailoverManager:
 
     def tick(self, snapshots: list[Any]) -> list[tuple[str, str]]:
         """Feed one round of health polls. Returns the `(action, app)` work queued this round."""
-        now = float(self._now())
+        now, steady = float(self._now()), float(self._steady())
         try:
             pol = self.policy()
             st = self.store().load(strict=True)
@@ -483,7 +488,7 @@ class FailoverManager:
                     if (isinstance(svc, dict) and isinstance(svc.get("name"), str)
                             and svc["name"] not in pending and svc.get("deployment_id")):
                         self._known_deployments[(nid, str(svc["name"]))] = str(svc["deployment_id"])
-            change = self.tracker.observe(nid, bool(snap.online), now, pol, error=getattr(snap, "error", "") or "",
+            change = self.tracker.observe(nid, bool(snap.online), steady, pol, error=getattr(snap, "error", "") or "",
                                           unreachable=source_unreachable(snap))
             if pol.enabled and change == "down":
                 self._event("node_down", f"{nid} has been unreachable for {pol.grace_sec}s or more", node_id=nid)
@@ -493,8 +498,8 @@ class FailoverManager:
             elif pol.enabled and change in ("returned", "returned+recovered"):
                 self._event("node_returned", f"{nid} is reachable again", node_id=nid)
             # Fence first, on the very first successful contact: before both copies can serve.
-            if snap.online and nid in stale_nodes and now >= self._fence_next.get(nid, 0.0):
-                self._fence_next[nid] = now + FENCE_RETRY_SEC
+            if snap.online and nid in stale_nodes and steady >= self._fence_next.get(nid, 0.0):
+                self._fence_next[nid] = steady + FENCE_RETRY_SEC
                 planned += self._enqueue("fence", nid, {"node_id": nid})
             # A service can start later than its phone. Retry while the incident remains open.
             if pending and snap.online and self.tracker.nodes[nid].state == ONLINE:
