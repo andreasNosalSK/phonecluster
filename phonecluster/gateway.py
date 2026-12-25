@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -29,7 +30,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .auth import AuthRateLimiter
 from .config import (
@@ -479,6 +480,29 @@ def domain_matches(host: str, pattern: str) -> bool:
     return h == p
 
 
+@functools.lru_cache(maxsize=16)
+def _rule_index(patterns: tuple[str, ...]) -> dict[str, int]:
+    """Position of each normalized pattern. The whole list is the cache key, so a changed list is a new one."""
+    index: dict[str, int] = {}
+    for i, pattern in enumerate(patterns):
+        index.setdefault(pattern.strip().lower().rstrip("."), i)
+    index.pop("", None)
+    return index
+
+
+def first_matching_rule(host: str, patterns: Iterable[str]) -> str | None:
+    """The first of `patterns` that `domain_matches(host, ...)`, without trying them one by one."""
+    rules = tuple(patterns)
+    if not rules:
+        return None
+    index = _rule_index(rules)
+    h = host.strip().lower().rstrip(".")
+    # What could match: the name itself, and "*." in front of each of its parent domains.
+    names = [h, *("*" + h[i:] for i in range(1, len(h)) if h[i] == ".")]
+    found = [index[n] for n in names if n in index]
+    return rules[min(found)] if found else None
+
+
 def evaluate_policy(host: str, port: int, gw: GatewayConfig) -> tuple[bool, str]:
     """Evaluate Network Guard port/domain/mode policy for `(host, port)`."""
     if not _is_safe_ascii_host(str(host or "").strip()):
@@ -489,17 +513,17 @@ def evaluate_policy(host: str, port: int, gw: GatewayConfig) -> tuple[bool, str]
     if port not in gw.allowed_ports:
         return False, f"port {port} blocked (allowed: {','.join(str(p) for p in gw.allowed_ports)})"
 
-    for pat in gw.blocked_domains:
-        if domain_matches(clean_host, pat):
-            return False, f"blocked domain rule '{pat}'"
+    pat = first_matching_rule(clean_host, gw.blocked_domains)
+    if pat is not None:
+        return False, f"blocked domain rule '{pat}'"
 
     if gw.mode == "block_all":
         return False, "strict air-gap mode (block_all)"
 
     if gw.mode == "allowlist":
-        for pat in gw.allowed_domains:
-            if domain_matches(clean_host, pat):
-                return True, f"allowlist match '{pat}'"
+        pat = first_matching_rule(clean_host, gw.allowed_domains)
+        if pat is not None:
+            return True, f"allowlist match '{pat}'"
         return False, "domain not in allowlist"
 
     # monitor mode
@@ -1896,20 +1920,20 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
                 except ValueError:
                     pass
                 for cand_ip in ip_cands:
-                    for pat in gw.blocked_domains:
-                        if domain_matches(cand_ip, pat):
-                            blk_reason = f"resolved IP {cand_ip} matched blocked rule '{pat}'"
-                            self.server.audit_log.record(
-                                node_id=node_id,
-                                client_ip=client_ip,
-                                method=method_u,
-                                host=dest_host,
-                                port=dest_port,
-                                action="block",
-                                reason=blk_reason,
-                            )
-                            _send_proxy_error(conn, 403, "Forbidden", blk_reason)
-                            return
+                    pat = first_matching_rule(cand_ip, gw.blocked_domains)
+                    if pat is not None:
+                        blk_reason = f"resolved IP {cand_ip} matched blocked rule '{pat}'"
+                        self.server.audit_log.record(
+                            node_id=node_id,
+                            client_ip=client_ip,
+                            method=method_u,
+                            host=dest_host,
+                            port=dest_port,
+                            action="block",
+                            reason=blk_reason,
+                        )
+                        _send_proxy_error(conn, 403, "Forbidden", blk_reason)
+                        return
 
         if not self.server.try_acquire_node_conn(node_id):
             self.server.audit_log.record(
