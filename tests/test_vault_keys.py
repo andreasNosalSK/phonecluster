@@ -37,6 +37,13 @@ class TestVaultKeys(unittest.TestCase):
             self.assertEqual(store.get_secret("api"), "two")
             self.assertEqual(self.derived.call_count, 2)
 
+    def test_the_nightly_check_of_many_archives_derives_each_key_once(self) -> None:
+        sealed = [encrypt_vault_bytes(b"app %d" % i, b"k" * 32) for i in range(40)]
+        for _night in range(2):
+            for i, data in enumerate(sealed):
+                self.assertEqual(decrypt_vault_bytes(data, b"k" * 32), b"app %d" % i)
+        self.assertEqual(self.derived.call_count, 40)
+
     def test_wrong_key_and_changed_data_are_refused_after_a_good_read(self) -> None:
         sealed = encrypt_vault_bytes(b"secret", b"k" * 32)
         self.assertEqual(decrypt_vault_bytes(sealed, b"k" * 32), b"secret")
