@@ -7,6 +7,7 @@ import socket
 import threading
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from phonecluster import gateway
 from phonecluster.config import NodeConfig
@@ -156,6 +157,30 @@ class TestTunnel(unittest.TestCase):
         self.assertEqual(upstream.recv(64), b"")
         t.join(timeout=5.0)
         self.assertFalse(t.is_alive())
+
+
+class TestOwnNetwork(unittest.TestCase):
+    def test_public_addresses_of_the_home_are_not_the_internet(self) -> None:
+        """The kernel answers which address it would send from; here a stand-in with one IPv6 and one IPv4."""
+        probe = mock.MagicMock()
+        probe.__enter__.return_value = probe
+
+        def make(family, kind):
+            self.assertEqual(kind, socket.SOCK_DGRAM)
+            source = "2a00:1450:1:2::10" if family == socket.AF_INET6 else "93.184.216.34"
+            probe.getsockname.return_value = (source, 1)
+            return probe
+
+        def allowed(ip: str, block: bool = True) -> bool:
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            return gateway.resolve_and_validate_target(
+                ip, 443, block, lookup=lambda _h, _p: [(family, socket.SOCK_STREAM, 6, "", (ip, 443))])[0] is not None
+
+        with mock.patch.object(gateway.socket, "socket", make):
+            for ip, want in (("2a00:1450:1:2::10", False), ("2a00:1450:1:2::1", False), ("93.184.216.34", False),
+                             ("2a00:1450:1:3::1", True), ("93.184.216.35", True)):
+                self.assertEqual(allowed(ip), want, ip)
+            self.assertTrue(allowed("2a00:1450:1:2::1", block=False))
 
 
 class TestQuarantinedSource(unittest.TestCase):

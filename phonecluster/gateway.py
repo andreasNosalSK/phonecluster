@@ -584,6 +584,22 @@ def _is_disallowed_ip(ip_str: str) -> bool:
     return _is_disallowed_addr(addr)
 
 
+def _is_own_network(ip_str: str) -> bool:
+    """True for the Master's own public addresses and the public IPv6 network of the home around it.
+
+    With IPv6 the router, the NAS and the Master have addresses that look like any other on the internet.
+    A connected UDP socket sends nothing; it only shows from which address the Master would send.
+    """
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        with socket.socket(socket.AF_INET6 if addr.version == 6 else socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((str(addr), 9))
+            source = ipaddress.ip_address(str(probe.getsockname()[0]).split("%", 1)[0])
+    except (OSError, ValueError):
+        return False
+    return source == addr or (addr.version == source.version == 6 and int(addr) >> 64 == int(source) >> 64)
+
+
 def resolve_and_validate_target(
     host: str, port: int, block_private_ips: bool = True, *, lookup: Callable[[str, int], list[Any]] | None = None
 ) -> tuple[list[tuple[int, tuple[Any, ...]]] | None, str]:
@@ -605,7 +621,7 @@ def resolve_and_validate_target(
     seen: set[tuple[int, tuple[Any, ...]]] = set()
     for fam, _stype, _proto, _canon, sockaddr in infos:
         ip_str = str(sockaddr[0])
-        if block_private_ips and _is_disallowed_ip(ip_str):
+        if block_private_ips and (_is_disallowed_ip(ip_str) or _is_own_network(ip_str)):
             return None, f"private/LAN IP {ip_str} blocked by SSRF guard"
         pair = (fam, sockaddr)
         if pair not in seen:
@@ -1503,7 +1519,7 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
         for upstream, conn, target in stale:
             node_id, host, port, ip = target
             allowed, reason = evaluate_policy(host, port, gw)
-            if allowed and gw.block_private_ips and _is_disallowed_ip(ip):
+            if allowed and gw.block_private_ips and (_is_disallowed_ip(ip) or _is_own_network(ip)):
                 allowed, reason = False, f"private/LAN IP {ip} blocked by SSRF guard"
             if allowed and first_matching_rule(ip, gw.blocked_domains) is not None:
                 allowed, reason = False, f"resolved IP {ip} matched a blocked rule"
