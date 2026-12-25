@@ -40,7 +40,7 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
             radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
             nodes: list[dict[str, Any]] | None = None, power: dict[str, Any] | None = None,
             offsite: dict[str, Any] | None = None, upgrades: list[dict[str, Any]] | None = None,
-            now: float | None = None) -> list[dict[str, Any]]:
+            volume_report: dict[str, Any] | None = None, now: float | None = None) -> list[dict[str, Any]]:
     """Problems worth the owner's time, worst first. Inputs that are None were not available."""
     t = time.time() if now is None else float(now)
     items: list[dict[str, Any]] = []
@@ -215,13 +215,76 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
                            ", ".join(outdated[:6]) + (f" and {len(outdated) - 6} more" if len(outdated) > 6 else ""),
                            command="pc apps upgrade", tab="apps"))
 
+    if isinstance(volume_report, dict):
+        seen_vol_ids: set[str] = set()
+        fix_cmd = "pc storage-audit --volumes"
+        for vol in volume_report.get("volumes") or []:
+            if not isinstance(vol, dict):
+                continue
+            status = str(vol.get("status") or "").strip().lower()
+            if status not in ("over_quota", "disk_low"):
+                continue
+            app_name = str(vol.get("app") or "?").strip() or "?"
+            node_id = str(vol.get("node_id") or "").strip()
+            vkey = f"{node_id}:{app_name}" if node_id else app_name
+            where = f" on {node_id}" if node_id else ""
+            try:
+                mb_f = float(vol.get("mb") or 0.0)
+            except (TypeError, ValueError):
+                mb_f = 0.0
+            if status == "over_quota":
+                item_id = f"volume-quota:{vkey}"
+                if item_id in seen_vol_ids:
+                    continue
+                seen_vol_ids.add(item_id)
+                try:
+                    quota_f = float(vol.get("quota_mb") or 0.0)
+                except (TypeError, ValueError):
+                    quota_f = 0.0
+                pct_val = vol.get("quota_pct")
+                pct_str = f" ({float(pct_val):.1f}%)" if isinstance(pct_val, (int, float)) and not isinstance(pct_val, bool) else ""
+                detail = (
+                    f"Using {mb_f:.1f} MB of {quota_f:.1f} MB quota{pct_str}. Prune app data or raise its disk quota."
+                    if quota_f > 0.0
+                    else f"Using {mb_f:.1f} MB and exceeded its disk quota. Prune app data or adjust the quota."
+                )
+                items.append({
+                    **_item(item_id, "bad", f"{app_name}{where} is over its disk quota", detail,
+                            command=fix_cmd, tab="apps"),
+                    "fix": fix_cmd,
+                })
+            elif status == "disk_low":
+                item_id = f"volume-disk:{vkey}"
+                if item_id in seen_vol_ids:
+                    continue
+                seen_vol_ids.add(item_id)
+                raw_free = vol.get("mount_free_mb")
+                raw_used = vol.get("mount_used_pct")
+                free_f = float(raw_free) if isinstance(raw_free, (int, float)) and not isinstance(raw_free, bool) else None
+                used_f = float(raw_used) if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool) else None
+                is_critical = (free_f is not None and free_f < 256.0) or (used_f is not None and used_f >= 95.0)
+                parts = [f"App volume uses {mb_f:.1f} MB"]
+                if free_f is not None and used_f is not None:
+                    parts.append(f"mount has {free_f:.1f} MB free ({used_f:.1f}% used)")
+                elif free_f is not None:
+                    parts.append(f"mount has {free_f:.1f} MB free")
+                elif used_f is not None:
+                    parts.append(f"mount is {used_f:.1f}% full")
+                detail = "; ".join(parts) + ". Free up storage before apps fail."
+                items.append({
+                    **_item(item_id, "bad" if is_critical else "warn", f"Low disk space for {app_name}{where}", detail,
+                            command=fix_cmd, tab="apps"),
+                    "fix": fix_cmd,
+                })
+
     items.sort(key=lambda i: (_RANK.get(i["severity"], 9), i["id"]))
     return items
 
 
 def gather(controller: Any, *, login_required: bool | None = None, nodes: list[dict[str, Any]] | None = None,
            radios_view: Callable[[Any], dict[str, Any]] | None = None,
-           remote_view: Callable[[Any], dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+           remote_view: Callable[[Any], dict[str, Any]] | None = None,
+           volume_report: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Collect from a running Master. A source that fails is left out instead of failing the list."""
     cfg = controller.config
 
@@ -238,6 +301,11 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
         from .remote_access import dashboard_view as remote_view
     backups = safe("backups", lambda: controller.app_backups.status()) if hasattr(controller, "app_backups") else None
     failover = safe("failover", lambda: controller.failover.status(event_limit=1)) if hasattr(controller, "failover") else None
+    cached_volumes = volume_report
+    if cached_volumes is None:
+        raw_cached = getattr(controller, "_last_volume_report", None)
+        if isinstance(raw_cached, dict):
+            cached_volumes = raw_cached
     return collect(
         login_required=bool(cfg.dashboard_require_auth) if login_required is None else login_required,
         backups=backups, failover=failover,
@@ -248,6 +316,7 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
         power=safe("power", lambda: controller.ups_guard.status()) if hasattr(controller, "ups_guard") else None,
         upgrades=(safe("upgrades", lambda: controller.app_upgrades.check_deployed_upgrades(ask_workers=False))
                   if hasattr(controller, "app_upgrades") else None),
+        volume_report=cached_volumes,
     )
 
 
