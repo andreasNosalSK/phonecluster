@@ -218,6 +218,17 @@ def verify_git_tag_signature(
     if t_res.returncode != 0 or t_res.stdout.strip() != "tag":
         return False, "", f"Tag '{clean_tag}' is not a signed annotated tag object"
 
+    # The signature covers the name inside the tag object, not the ref it was fetched as. Without this check a
+    # server could offer a genuine but old (vulnerable) release under a newer version number.
+    o_res = run_hardened_git(
+        repo_root,
+        ["cat-file", "tag", f"refs/tags/{clean_tag}"],
+        allow_local_remote=allow_local_remote,
+    )
+    signed_names = [ln[4:] for ln in o_res.stdout.split("\n\n", 1)[0].splitlines() if ln.startswith("tag ")]
+    if o_res.returncode != 0 or signed_names != [clean_tag]:
+        return False, "", f"Tag '{clean_tag}' was signed as {', '.join(signed_names)[:120]!r}: refusing a renamed release"
+
     # Peel tag to commit SHA
     c_res = run_hardened_git(
         repo_root,

@@ -1,0 +1,144 @@
+"""Automatic updates: renamed release tags, interrupted updates and phones that answer nonsense."""
+
+from __future__ import annotations
+
+import functools
+import http.client
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from phonecluster.autoupdate import AutoUpdateEngine, run_hardened_git, verify_git_tag_signature
+from phonecluster.config import ClusterConfig
+
+
+class PowerCut(BaseException):
+    """The Master stops here: nothing after this line runs."""
+
+
+def _run(cmd: list[str], env: dict[str, str]) -> str:
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if proc.returncode != 0:
+        raise AssertionError(f"{cmd} failed ({proc.returncode}): {proc.stderr}{proc.stdout}")
+    return proc.stdout.strip()
+
+
+@functools.lru_cache(maxsize=None)
+def _ssh_signing_works() -> bool:
+    if not shutil.which("ssh-keygen"):
+        return False
+    out = subprocess.run(["git", "version"], capture_output=True, text=True).stdout.split()
+    return tuple(int(p) for p in out[2].split(".")[:2]) >= (2, 34)
+
+
+class UpdateFixture(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="pc-upd-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        home = self.root / "home"
+        home.mkdir(mode=0o700)
+        self.env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), GIT_CONFIG_NOSYSTEM="1")
+        (home / ".gitconfig").write_text("[user]\n\tname = T\n\temail = t@example.invalid\n", encoding="utf-8")
+        installed = mock.patch("phonecluster.autoupdate.PACKAGE_VERSION", "1.0.0")
+        installed.start()
+        self.addCleanup(installed.stop)
+
+        self.author = self.root / "author"
+        self.origin = self.root / "origin.git"
+        _run(["git", "init", "-q", "--bare", str(self.origin)], self.env)
+        _run(["git", "init", "-q", "-b", "main", str(self.author)], self.env)
+        self.git(self.author, "remote", "add", "origin", str(self.origin))
+        self.commits: dict[str, str] = {}
+        self.release("v1.0.0")
+        self.master = self.root / "master"
+        _run(["git", "clone", "-q", str(self.origin), str(self.master)], self.env)
+        self.git(self.master, "checkout", "-q", "--detach", "v1.0.0")
+
+        cfg = ClusterConfig.from_dict({
+            "cluster_name": "test", "auth_token": "tok_secret_1234567890",
+            "nodes": [{"id": n, "host": "127.0.0.1", "role": "worker", "auth_token": f"token_{n}_0123456789"}
+                      for n in ("phone1", "phone2")],
+            "auto_update": {"enabled": True, "maintenance_window": "", "require_signed_tags": False, "run_checks_before_sync": False},
+        })
+        cfg.auto_update.health_timeout_sec = 0  # one look at the phone is enough: nothing here starts slowly
+        self.phones = {"phone1": self.commits["v1.0.0"], "phone2": self.commits["v1.0.0"]}
+        self.hook = lambda node, path, payload: None
+        self.controller = SimpleNamespace(config=cfg, config_lock=threading.RLock())
+
+    def git(self, repo: Path, *args: str) -> str:
+        return _run(["git", "-C", str(repo), *args], self.env)
+
+    def release(self, tag: str) -> None:
+        (self.author / "phonecluster").mkdir(exist_ok=True)
+        (self.author / "phonecluster" / "__init__.py").write_text(f'__version__ = "{tag[1:]}"\n', encoding="utf-8")
+        (self.author / "phonecluster" / f"new_in_{tag.replace('.', '_')}.py").write_text("", encoding="utf-8")
+        self.git(self.author, "add", "-A")
+        self.git(self.author, "commit", "-q", "-m", tag)
+        self.git(self.author, "tag", "-a", "-m", tag, tag)
+        self.git(self.author, "push", "-q", "origin", "main", "--tags")
+        self.commits[tag] = self.git(self.author, "rev-parse", "HEAD")
+
+    def engine(self) -> AutoUpdateEngine:
+        """A new engine, as after a restart of the Master."""
+        engine = AutoUpdateEngine(
+            self.controller, config_path=self.root / "cluster.json", repo_root=self.master,
+            state_dir=self.root / "state", home_dir=self.root / "home", allow_local_remote=True,
+            worker_call_fn=self._phone)
+        engine.vault.create_pre_update_snapshot = lambda **_kw: {"snapshot_id": "snap"}
+        engine.vault.restore_snapshot = lambda *_a, **_kw: {"ok": True}
+        return engine
+
+    def _phone(self, node, method, path, payload, timeout):
+        answer = self.hook(node, path, payload)
+        if answer is not None:
+            return answer
+        if path == "/update/apply":
+            self.phones[node.id] = payload["commit_sha"]
+            return 200, {"applied": True}
+        if path == "/update/reload":
+            return 200, {"reloaded": True}
+        if path == "/health":
+            return 200, {"active_jobs": 0, "code_sha": self.phones[node.id]}
+        return 200, {"services": []}
+
+    def head(self) -> str:
+        return self.git(self.master, "rev-parse", "HEAD")
+
+    def code_on_disk(self) -> str:
+        return (self.master / "phonecluster" / "__init__.py").read_text(encoding="utf-8")
+
+
+class RenamedTagTests(UpdateFixture):
+    @unittest.skipUnless(_ssh_signing_works(), "needs git >= 2.34 and ssh-keygen")
+    def test_an_old_signed_release_published_under_a_newer_name_is_refused(self) -> None:
+        key = self.root / "key"
+        _run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], self.env)
+        signers = self.root / "allowed_signers"
+        signers.write_text("m@example.invalid " + (self.root / "key.pub").read_text(encoding="utf-8"), encoding="utf-8")
+        signers.chmod(0o600)
+        self.git(self.author, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
+                 "tag", "-s", "-m", "old release", "v1.1.0", self.commits["v1.0.0"])
+        # No key needed for this: the server only gives the genuine old tag object a second name.
+        self.git(self.author, "update-ref", "refs/tags/v9.9.9", "refs/tags/v1.1.0")
+        self.git(self.author, "push", "-q", "origin", "--tags")
+        run_hardened_git(self.master, ["fetch", "--tags", "origin"], allow_local_remote=True)
+
+        def verify(tag: str):
+            return verify_git_tag_signature(self.master, tag, allowed_signers_file=str(signers), allow_local_remote=True)
+
+        self.assertTrue(verify("v1.1.0")[0], verify("v1.1.0"))
+        ok, commit, detail = verify("v9.9.9")
+        self.assertFalse(ok, detail)
+        self.assertEqual(commit, "")
+        self.assertIn("v1.1.0", detail)
+
+
+if __name__ == "__main__":
+    unittest.main()

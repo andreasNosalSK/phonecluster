@@ -737,6 +737,27 @@ class InstallerUpdateTests(_UpdateScenarios, unittest.TestCase):
         self.assertEqual(list(empty_dir.iterdir()), [])
         self.assertFalse((Path(fx.env["HOME"]) / ".local" / "bin" / "pc").exists())
 
+    def test_an_old_signed_release_under_a_newer_name_is_refused(self):
+        self.requireSshSigning()
+        fx = self.fx
+        key = fx.ssh_key("release-key")
+        old = fx.commit("old release with a known hole")
+        fx.tag("v1.0.0", old, sign_key=key)
+        fx.commit("current release")
+        fx.tag("v2.0.0", "HEAD", sign_key=key)
+        fx.push()
+        fx.trust(None, key)
+        fx.git(fx.origin, "update-ref", "refs/tags/v9.9.9", "refs/tags/v1.0.0")  # needs no key
+        target = fx.root / "fresh"
+        with mock.patch.dict(fx.env, {"PHONECLUSTER_REPO_URL": str(fx.origin)}):
+            proc = _run_installer(fx, target)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("v9.9.9 was signed as 'v1.0.0'", proc.stderr)
+        self.assertFalse(target.exists())
+        with mock.patch.dict(fx.env, {"PHONECLUSTER_REPO_URL": str(fx.origin)}):
+            pinned = _run_installer(fx, target, "v2.0.0", require_signed=True)
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+
     def test_fresh_install_requiring_signatures_refuses_an_untrusted_key(self):
         self.requireSshSigning()
         fx = self.fx
