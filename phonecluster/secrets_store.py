@@ -476,7 +476,6 @@ class EncryptedSecretsStore:
         all_ok = True
 
         for app_name, rec, ref_env in affected:
-            resolved_env, _used_refs = self.resolve_env_secrets(ref_env)
             adapter = str(rec.get("adapter") or "")
             tier = int(rec.get("tier") or (3 if adapter == "tier3_docker" else 2))
             is_tier3 = adapter == "tier3_docker" or tier == 3
@@ -484,6 +483,7 @@ class EncryptedSecretsStore:
             node_id = str(rec.get("node_id") or "")
 
             try:
+                resolved_env, _used_refs = self.resolve_env_secrets(ref_env)
                 if recreate_fn is not None:
                     cb_res = recreate_fn(app_name, rec, resolved_env)
                     ok = bool(cb_res.get("ok", True)) if isinstance(cb_res, Mapping) else bool(cb_res)

@@ -114,6 +114,14 @@ class SecretsTests(unittest.TestCase):
         self.store.key_path.chmod(0o600)
         self.assertEqual(self.store.get_secret("db"), "the-value")
 
+    def test_rotation_reaches_the_other_apps_when_one_has_a_missing_secret(self):
+        apps = {"a": {"node_id": "w1", "env": {"P": "secret://db", "Q": "secret://gone"}},
+                "b": {"node_id": "w1", "env": {"P": "secret://db"}}}
+        res = self.store.rotate_secret("db", "newer", apps_state=apps, recreate_fn=lambda *_a: {"ok": True})
+        self.assertEqual(res["recreated_apps"], ["b"])
+        self.assertFalse(res["ok"])
+        self.assertIn("gone", res["results"][0]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
