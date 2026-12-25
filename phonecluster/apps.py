@@ -16,7 +16,6 @@ import os
 import re
 import socket
 import stat
-import tempfile
 import threading
 import time
 import urllib.error
@@ -746,23 +745,9 @@ class AppCatalog:
                     "saved": False,
                     "errors": [reason],
                 }
-            self.custom_dir.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=str(self.custom_dir))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    if hasattr(os, "fchmod"):
-                        try:
-                            os.fchmod(fh.fileno(), 0o600)
-                        except OSError:
-                            pass
-                    fh.write(json.dumps(clean, indent=2) + "\n")
-                os.replace(tmp, target)
-            except Exception:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            from .scaffold import _atomic_write_profile
+
+            _atomic_write_profile(self.custom_dir, target, json.dumps(clean, indent=2) + "\n")
         return {
             "valid": True,
             "saved": not dry_run,

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -169,6 +171,13 @@ class TestSavedProfiles(unittest.TestCase):
                 (self.custom / "odd.json").write_text(text)
                 self.assertEqual([p["name"] for p in self.catalog.list_profiles()], ["good"])
         self.assertFalse(self.catalog.import_profile(self.profile("odd", max_cpus=10**400), dry_run=True)["valid"])
+
+    def test_an_import_is_on_the_disk_before_it_replaces_the_old_file(self) -> None:
+        order = []
+        with mock.patch("os.fsync", side_effect=lambda fd: order.append(("sync", os.fstat(fd).st_size > 0))), \
+                mock.patch("os.replace", side_effect=lambda src, dst: order.append(("replace", Path(dst).name))):
+            self.catalog.import_profile(self.profile("game"))
+        self.assertEqual(order, [("sync", True), ("replace", "game.json")])
 
 
 if __name__ == "__main__":
