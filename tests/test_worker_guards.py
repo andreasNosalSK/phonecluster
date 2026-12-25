@@ -183,5 +183,12 @@ class CertificateTests(unittest.TestCase):
         self.assertEqual(workertls.load_worker_identity(self.dir).fingerprint, new)
 
 
+class OddInputTests(unittest.TestCase):
+    def test_a_log_line_from_the_edge_of_time_is_shown_like_any_other(self) -> None:
+        for line in ("9999-12-31T23:59:59-10:00 x", "0001-01-01T00:00:00+10:00 x"):
+            self.assertEqual(log_stream._parse_line_timestamp(line, 5.0), 5.0)
+            log_stream._format_iso_utc(log_stream._parse_line_timestamp(line, 5.0))
+
+
 if __name__ == "__main__":
     unittest.main()
