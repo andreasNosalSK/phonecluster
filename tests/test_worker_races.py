@@ -164,5 +164,50 @@ class HostNameTests(test_worker_start.StartFixture):
             self.assertNotEqual(s.connect_ex(("127.0.0.1", port)), 0, "nobody owns this open port any more")
 
 
+class ProcessTests(unittest.TestCase):
+    """Apps that are plain processes (Tier 1 and 2)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        state = SimpleNamespace(node_id="n1", on_battery=False, lock=threading.RLock(), safety=SafetyConfig(),
+                                get_health=lambda: {"temp_c": 30.0})
+        self.sup = ServiceSupervisor(state, state_dir=self.dir, docker_data_root=self.dir / "data")
+        self.addCleanup(self.sup.stop)
+
+    def deploy(self, cmd: str) -> tuple[int, dict]:
+        return self.sup.deploy_service({"name": "web", "adapter": "tier1_termux", "adapters": {"tier1_termux": {"start_cmd": cmd}}})
+
+    def child(self) -> int:
+        pid_file = self.dir / "services" / "web" / "pid"
+        soon(lambda: pid_file.is_file() and pid_file.read_text().strip(), "the app's own process")
+        pid = int(pid_file.read_text())
+        self.addCleanup(self.kill, pid)
+        return pid
+
+    @staticmethod
+    def kill(pid: int) -> None:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def test_stop_also_ends_an_app_whose_start_script_is_gone(self) -> None:
+        self.deploy("sleep 300 & echo $! > pid")
+        pid = self.child()
+        soon(lambda: self.sup._procs["web"].poll() is not None, "the start script")
+        self.sup.service_action("web", {"action": "stop"})
+        self.assertEqual(supervisor._process_start(pid), "", "stopped, but still running")
+
+    def test_stop_ends_an_app_that_ignores_the_request(self) -> None:
+        self.deploy("(trap '' TERM; echo ready > ready; while :; do sleep 1; done) & echo $! > pid; wait")
+        pid = self.child()
+        soon((self.dir / "services" / "web" / "ready").is_file, "the app")
+        with mock.patch.object(supervisor, "GROUP_STOP_SEC", 0.2):
+            self.sup.service_action("web", {"action": "stop"})
+        self.assertEqual(supervisor._process_start(pid), "", "stopped, but still running")
+
+
 if __name__ == "__main__":
     unittest.main()

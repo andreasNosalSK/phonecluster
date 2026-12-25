@@ -66,6 +66,7 @@ DEFAULT_CHROOT_CANDIDATES: tuple[str, ...] = (
 )
 BACKOFF_STEPS_SEC: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
 HEALTHY_UPTIME_RESET_SEC = 60.0
+GROUP_STOP_SEC = 10.0  # what an app's own processes get to save their data, as with `docker stop`
 MAX_LOG_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per file
 MAX_LOG_BACKUPS = 3
 MAX_LOG_TAIL_LINES = 1000
@@ -924,8 +925,27 @@ def read_tail_bounded(path: Path, tail: int = 200) -> str:
 
 
 def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
+    """Stop a process and everything it started. Its first process is often just the shell of the start command."""
+    if proc.poll() is None:
+        _terminate_leader(proc)
+        if proc.poll() is None:
+            return
+    elif _process_start(proc.pid):
+        return  # that number belongs to a new process by now, so nothing of ours is left
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + GROUP_STOP_SEC
+    try:
+        while time.monotonic() < deadline:
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass  # nothing left
+
+
+def _terminate_leader(proc: subprocess.Popen[bytes]) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
