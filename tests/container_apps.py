@@ -580,7 +580,7 @@ class Engine:
         return self.cli(*args, container, *argv, timeout=timeout)
 
     def remove(self, container: str) -> None:
-        self.cli("rm", "-f", container, timeout=120)
+        self.cli("rm", "-f", "-v", container, timeout=120)  # -v: also the unnamed volumes its image asked for
 
     def host_alias(self) -> str:
         """The address a container uses to reach a port published on this machine."""

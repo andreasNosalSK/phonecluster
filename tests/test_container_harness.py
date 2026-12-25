@@ -275,6 +275,12 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         sleep_mock.assert_not_called()
 
+    def test_a_removed_container_leaves_no_unnamed_volume(self) -> None:
+        eng = ca.Engine("podman")
+        with mock.patch.object(eng, "cli") as cli:
+            eng.remove("pc-app-check")
+        self.assertEqual(cli.call_args.args, ("rm", "-f", "-v", "pc-app-check"))
+
 
 if __name__ == "__main__":
     unittest.main()
