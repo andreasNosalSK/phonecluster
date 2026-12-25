@@ -1795,6 +1795,8 @@ class ServiceSupervisor:
                 if svc.adapter == "tier3_docker" and self._last_inspect_ok.get(svc.name) is False:
                     summaries[-1]["inspection_ok"] = False
                     continue
+                if svc.desired_state == "thermal_paused" and svc._runtime_secret_env:
+                    continue  # has them, and starts again by itself once the phone has cooled down
                 hydration_rows.append(svc.to_status_dict())
             count = len(self._services)
             refreshed_mono = self._status_refreshed_mono
@@ -2408,6 +2410,8 @@ class ServiceSupervisor:
                     return 404, {"error": f"Managed service '{clean_name}' not found on {self.worker_state.node_id}"}
                 svc._runtime_secret_env = dict(clean_env)
                 adapter = svc.adapter
+                # Paused by heat or a power cut, or stopped, since the Master looked: it gets them at its next start.
+                recreate = recreate and svc.desired_state == "running"
             if adapter != "tier3_docker" and clean_env:
                 try:
                     from .secrets_store import write_tier2_ephemeral_secret_env

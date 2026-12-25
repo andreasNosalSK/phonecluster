@@ -50,6 +50,25 @@ class HotPhoneTests(test_worker_start.StartFixture):
         with self.sup._service_op_lock("api"):
             self.assertEqual(self.check(20.0)["resumed"], ["web"])
 
+    def test_secrets_from_the_master_do_not_start_an_app_that_heat_paused(self) -> None:
+        self.deploy(self.sup, "web", thermal_pausable=True, secret_env={"TOKEN": "a"}, secret_refs=["tok"])
+        self.check(99.0)
+        self.assertEqual(self.status()["web"], "thermal_paused")
+        self.assertEqual(self.sup.health_snapshot()["needs_secret_hydration"], [])
+        self.eng.begun.clear()
+        code, body = self.sup.hydrate_service_secrets("web", {"TOKEN": "b"})
+        self.assertEqual((code, body["ok"], body["recreated"]), (200, True, False))
+        self.assertEqual((self.eng.begun, self.status()["web"]), ([], "thermal_paused"))
+        self.assertEqual(self.check(20.0)["resumed"], ["web"])
+        self.assertEqual(self.sup._services["web"]._runtime_secret_env, {"TOKEN": "b"})
+
+    def test_secrets_from_the_master_do_not_start_an_app_that_was_stopped_meanwhile(self) -> None:
+        self.deploy(self.sup, "web", secret_env={"TOKEN": "a"}, secret_refs=["tok"])
+        self.sup.service_action("web", {"action": "stop", "reason": "power"})
+        self.eng.begun.clear()
+        self.sup.hydrate_service_secrets("web", {"TOKEN": "b"})
+        self.assertEqual((self.eng.begun, self.status()["web"]), ([], "stopped"))
+
 
 if __name__ == "__main__":
     unittest.main()
