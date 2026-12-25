@@ -3506,6 +3506,11 @@ function pxSvg(text) {
   return '<svg class="px" viewBox="0 0 ' + Math.max(1, x - 1) + ' 7" preserveAspectRatio="xMinYMid" shape-rendering="crispEdges" aria-hidden="true"><path d="' + d + '"/></svg>';
 }
 
+// Writing a text again that is there already makes the browser lay out and paint that part of the page again.
+function setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
 function setPx(id, text) {
   const el = document.getElementById(id);
   if (!el) return;
@@ -3644,14 +3649,14 @@ function _fmtAge(sec) {
   return Math.round(sec / 3600) + ' h ago';
 }
 
-function renderLastUpdated() {
+function renderLastUpdated(goodSample) {
   const el = document.getElementById('last-updated');
   // Leave error and status messages alone until the next good sample replaces them.
-  if (!el || !_lastSampleRecvMs || !(el.textContent === '' || el.textContent.startsWith('Updated '))) return;
+  if (!el || !_lastSampleRecvMs || !(goodSample || el.textContent === '' || el.textContent.startsWith('Updated '))) return;
   // Wall time accounts for sleep on devices whose monotonic clock pauses. A
   // backwards date correction must never make this same sample look younger.
   const age = Math.max(0, Date.now() - _lastSampleRecvMs, performance.now() - _sampleMonotonicMs) / 1000;
-  el.textContent = 'Updated ' + _fmtAge(age) + (_lastSampleNote ? ' · ' + _lastSampleNote : '');
+  setText(el, 'Updated ' + _fmtAge(age) + (_lastSampleNote ? ' · ' + _lastSampleNote : ''));
 }
 
 function renderPoolStrip(summary) {
@@ -5409,7 +5414,7 @@ async function refreshLive(opts) {
     const d = live.summary;
     const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
 
-    document.getElementById('cluster-title').textContent = d.cluster_name || 'PhoneCluster';
+    setText(document.getElementById('cluster-title'), d.cluster_name || 'PhoneCluster');
     const serverNow = Date.parse(r.headers.get('Date') || '') / 1000;
     const sampledAt = Number(d.timestamp);
     // Both timestamps use the Master's clock. HTTP Date drops fractional seconds.
@@ -5422,12 +5427,12 @@ async function refreshLive(opts) {
     _sampleMonotonicMs = performance.now() - (ageAtReceipt || 0) * 1000;
     _lastSampleNote = (d.nodes_online ?? 0) + '/' + (d.nodes_total ?? nodesArr.length) + ' phones connected';
     const luEl = document.getElementById('last-updated');
-    luEl.textContent = ageAtReceipt == null ? 'Sample age unknown · ' + _lastSampleNote : '';
-    renderLastUpdated();
+    if (ageAtReceipt == null) setText(luEl, 'Sample age unknown · ' + _lastSampleNote);
+    else renderLastUpdated(true);
     // The browser's first date formatting is slow (some 100 ms on an old phone), so the numbers go first.
     afterPaint(() => {
       luEl.title = Number.isFinite(sampledAt) && sampledAt > 0 ? 'Sampled ' + new Date(sampledAt * 1000).toLocaleString() : '';
-      document.getElementById('lcd-clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      setText(document.getElementById('lcd-clock'), new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
     });
     if (sameSample) { keepTag(); return; }
 

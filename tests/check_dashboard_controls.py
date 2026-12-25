@@ -1349,6 +1349,24 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate(poll)
         self.assertEqual(self.page.evaluate("[liveTag, liveText]"), ["", ""])
 
+    def test_a_header_that_says_the_same_is_not_written_again(self):
+        sample = self.page.evaluate("lastLive")
+        self.page.route("**/api/live*", lambda route: route.fulfill(
+            status=304 if route.request.headers.get("if-none-match") else 200, json=sample,
+            headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": "200"}))
+        self.page.evaluate("refreshLive({fresh: false})")
+        expect(self.page.locator("#last-updated")).to_contain_text("Updated 3 min ago")
+        writes = self.page.evaluate("""async () => {
+            const seen = [];
+            const watch = new MutationObserver(all => seen.push(...all.map(m => m.target.id)));
+            for (const id of ['last-updated', 'cluster-title']) watch.observe(document.getElementById(id), { childList: true, characterData: true, subtree: true });
+            await refreshLive({ fresh: false });
+            renderLastUpdated();
+            await new Promise(done => setTimeout(done, 0));
+            return seen;
+        }""")
+        self.assertEqual(writes, [])
+
     def test_a_304_nobody_asked_for_is_an_error_not_a_sample(self):
         self.page.route("**/api/live*", lambda route: route.fulfill(status=304))
         self.page.evaluate("refreshLive({fresh: false})")
