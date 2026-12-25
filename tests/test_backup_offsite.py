@@ -598,6 +598,38 @@ class PushTests(OffsiteFixture):
         self.assertIn("No drive is mounted", self.off.push()["error"])
         self.assertFalse(self.usb.exists())
 
+    def test_a_run_reads_the_index_once_and_writes_it_only_for_a_change(self):
+        for app in ("web", "sensor", "db"):
+            self.place(app, "w1", self.DATA)
+            self.backup(app, app.encode(), verify=True)
+        self.assertTrue(self.off.push()["ok"])
+        store = self.backups.store()
+        before = store.path.stat().st_ino
+        with mock.patch.object(type(store), "load", autospec=True, side_effect=type(store).load) as load, \
+                mock.patch.object(type(store), "update_app") as update:
+            res = self.off.push()
+        self.assertEqual([r["skipped"] for r in res["results"]], [True] * 3)
+        self.assertEqual(load.call_count, 2)  # once to decide what to do, once for all apps
+        update.assert_not_called()
+        self.assertEqual(store.path.stat().st_ino, before)
+
+    def test_a_change_made_during_the_run_counts_for_the_apps_still_to_come(self):
+        for app in ("db", "web"):
+            self.place(app, "w1", self.DATA)
+            self.backup(app, app.encode())
+        target = self.off._open_target(self.off.policy())
+        put, sent = target.put, []
+
+        def during(name, data):
+            if not sent:  # another process finds the archive of the next app damaged
+                self.backups.store().update_app("web", lambda e: e["archives"][0].update(verified_ok=False))
+            sent.append(name.split(".")[1])
+            put(name, data)
+
+        with mock.patch.object(target, "put", during), mock.patch.object(self.off, "_open_target", return_value=target):
+            self.off.push()
+        self.assertEqual(sent, ["db"])
+
     def test_only_one_run_at_a_time(self):
         self.place("db", "w1", dict(self.DATA))
         self.backup()
