@@ -30,7 +30,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .config import DEFAULT_USB_RECOVER_SOCKET, validate_node_id
+from .config import DEFAULT_USB_RECOVER_SOCKET, GatewayConfig, validate_node_id
 from .state_vault import _atomic_write_bytes, ensure_secure_dir
 from .usb_hardening import (
     node_pinned_iface,
@@ -92,6 +92,14 @@ CELLULAR_BLOCKED_DOMAINS: tuple[str, ...] = (
 _IFACE_SAFE_RE = re.compile(r"^[a-zA-Z0-9._-]{1,15}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
 MAX_WAN_EVENTS = 60
+STATE_FILENAME = "wan_failover_state.json"
+_MAX_STATE_BYTES = 512 * 1024
+_MAX_RATE_SEC = 300.0  # a longer pause between two samples is a gap or a clock that was set, not traffic
+# Network Guard settings that the emergency policy replaces, and that come back afterwards.
+_GUARD_FIELDS: tuple[str, ...] = (
+    "enabled", "mode", "allowed_domains", "blocked_domains", "allowed_ports", "block_private_ips",
+    "inject_proxy_env", "max_requests_per_min_per_node",
+)
 
 ProbeFn = Callable[[str, float], bool]
 SocketCallFn = Callable[[str, dict[str, Any], float], dict[str, Any]]
@@ -140,13 +148,33 @@ def parse_probe_target(raw: str) -> tuple[str, int]:
     return host, port
 
 
-def _default_tcp_probe(target: str, timeout_sec: float) -> bool:
+def _default_tcp_probe(target: str, timeout_sec: float, cellular_ip: str = "") -> bool:
+    """True when `target` answers, but not over the SIM phone (whose cable has `cellular_ip` on this end)."""
     host, port = parse_probe_target(target)
     try:
-        with socket.create_connection((host, port), timeout=max(0.5, float(timeout_sec))):
-            return True
+        with socket.create_connection((host, port), timeout=max(0.5, float(timeout_sec))) as sock:
+            return not cellular_ip or sock.getsockname()[0] != cellular_ip
     except OSError:
         return False
+
+
+def _guard_settings(gateway: Any) -> dict[str, Any]:
+    out = {name: getattr(gateway, name) for name in _GUARD_FIELDS}
+    return {name: list(value) if isinstance(value, list) else value for name, value in out.items()}
+
+
+def _policy_settings(policy: dict[str, Any]) -> dict[str, Any]:
+    """The Network Guard settings of an emergency policy."""
+    return {
+        "enabled": bool(policy.get("enabled", True)),
+        "mode": str(policy.get("mode") or "allowlist"),
+        "allowed_domains": list(policy.get("allowed_domains") or []),
+        "blocked_domains": list(policy.get("blocked_domains") or []),
+        "allowed_ports": list(policy.get("allowed_ports") or [443]),
+        "block_private_ips": bool(policy.get("block_private_ips", True)),
+        "inject_proxy_env": bool(policy.get("inject_proxy_env", True)),
+        "max_requests_per_min_per_node": int(policy.get("max_requests_per_min_per_node") or 30),
+    }
 
 
 def build_cellular_netguard_policy(
@@ -397,7 +425,7 @@ class WanFailoverController:
         self.controller = controller
         self._config = config
         self._socket_call_fn = socket_call_fn or send_socket_recovery_request
-        self._probe_fn = probe_fn or _default_tcp_probe
+        self._probe_fn = probe_fn or self._probe_primary
         self._byte_reader_fn = byte_reader_fn
         self._apply_netguard_fn = apply_netguard_fn
         self._state_path = Path(state_path) if state_path is not None else None
@@ -414,6 +442,12 @@ class WanFailoverController:
         self._auto_update_paused: bool = False
         self._active_netguard_policy: dict[str, Any] | None = None
         self._saved_gateway_snapshot: dict[str, Any] | None = None
+        self._applied_settings: list[dict[str, Any]] = []  # of the emergency policies of this failover
+        self._policy_gateway: Any = None  # the settings object that has the policy, and its config
+        self._policy_config: Any = None
+        self._state_loaded = False
+        self._route_unsure = False  # taken over from the state file: a reboot has removed the route
+        self._bytes_saved = 0
         self._last_probe_results: dict[str, bool] = {}
         self._last_transition_ts: int = 0
         self._last_tick_ts: int = 0
@@ -433,6 +467,15 @@ class WanFailoverController:
         if isinstance(cfg, dict):
             return WanFailoverConfig.from_dict(cfg)
         return WanFailoverConfig()
+
+    def _probe_primary(self, target: str, timeout_sec: float) -> bool:
+        cellular_ip = ""
+        try:
+            node = self.controller.config.get_node(self._get_config().sim_node_id)
+            cellular_ip = node_usb_subnet_info(node, fallback_index=1)[2]
+        except Exception:
+            pass
+        return _default_tcp_probe(target, timeout_sec, cellular_ip)
 
     def is_auto_update_blocked(self) -> bool:
         """Return True while on metered cellular failover so `AutoUpdateEngine` pauses updates."""
@@ -507,36 +550,17 @@ class WanFailoverController:
 
         def _mutate() -> None:
             if active:
+                settings = _policy_settings(policy)
                 if self._saved_gateway_snapshot is None:
-                    self._saved_gateway_snapshot = {
-                        "enabled": bool(gw.enabled),
-                        "mode": str(gw.mode),
-                        "allowed_domains": list(gw.allowed_domains),
-                        "blocked_domains": list(gw.blocked_domains),
-                        "allowed_ports": list(gw.allowed_ports),
-                        "block_private_ips": bool(gw.block_private_ips),
-                        "inject_proxy_env": bool(gw.inject_proxy_env),
-                        "max_requests_per_min_per_node": int(gw.max_requests_per_min_per_node),
-                    }
-                gw.enabled = bool(policy.get("enabled", True))
-                gw.mode = str(policy.get("mode") or "allowlist")
-                gw.allowed_domains = list(policy.get("allowed_domains") or [])
-                gw.blocked_domains = list(policy.get("blocked_domains") or [])
-                gw.allowed_ports = list(policy.get("allowed_ports") or [443])
-                gw.block_private_ips = bool(policy.get("block_private_ips", True))
-                gw.inject_proxy_env = bool(policy.get("inject_proxy_env", True))
-                gw.max_requests_per_min_per_node = int(policy.get("max_requests_per_min_per_node") or 30)
-            elif self._saved_gateway_snapshot is not None:
-                snap = self._saved_gateway_snapshot
-                gw.enabled = snap["enabled"]
-                gw.mode = snap["mode"]
-                gw.allowed_domains = list(snap["allowed_domains"])
-                gw.blocked_domains = list(snap["blocked_domains"])
-                gw.allowed_ports = list(snap["allowed_ports"])
-                gw.block_private_ips = snap["block_private_ips"]
-                gw.inject_proxy_env = snap["inject_proxy_env"]
-                gw.max_requests_per_min_per_node = snap["max_requests_per_min_per_node"]
-                self._saved_gateway_snapshot = None
+                    self._saved_gateway_snapshot = _guard_settings(gw)
+                if settings not in self._applied_settings:
+                    self._applied_settings.append(settings)
+                self._policy_gateway, self._policy_config = gw, cfg_obj
+            else:
+                settings = self._saved_gateway_snapshot or {}
+                self._saved_gateway_snapshot = self._policy_gateway = self._policy_config = None
+            for name, value in settings.items():
+                setattr(gw, name, list(value) if isinstance(value, list) else value)
 
         if lock is not None:
             with lock:
@@ -544,6 +568,98 @@ class WanFailoverController:
         else:
             _mutate()
         return {"ok": True, "applied": True, "mode": gw.mode}
+
+    def _own_guard_settings(self, gateway: Any) -> dict[str, Any]:
+        """The owner's Network Guard settings: whatever in `gateway` does not come from an emergency policy."""
+        saved = self._saved_gateway_snapshot or {}
+        return {
+            name: saved[name] if name in saved and any(p[name] == value for p in self._applied_settings) else value
+            for name, value in _guard_settings(gateway).items()
+        }
+
+    def _follow_config_locked(self) -> None:
+        """During a failover the Network Guard settings may be replaced: by a reload, or by the owner's edit."""
+        cfg_obj = getattr(self.controller, "config", None)
+        gw = getattr(cfg_obj, "gateway", None)
+        if gw is None or gw is self._policy_gateway or not self._active_netguard_policy or self._apply_netguard_fn:
+            return
+        self._saved_gateway_snapshot = self._own_guard_settings(gw)
+        if cfg_obj is self._policy_config:
+            self._policy_gateway = gw  # changed in the dashboard: stays in force
+        else:
+            self._apply_netguard(self._active_netguard_policy, active=True)
+        self._persist_transition_state_locked()
+
+    def _load_state_locked(self) -> None:
+        """Carry on with a failover that a restart or a power cut interrupted.
+
+        The config on disk may have been saved meanwhile, with the emergency policy in it. Only the state
+        file then still knows the owner's own Network Guard settings.
+        """
+        if self._state_loaded:
+            return
+        if self._state_path is None:
+            if getattr(self.controller, "reliability_daemon", False) is not True:
+                return  # a `pc` command, not the Master itself
+            self._state_path = Path.home() / ".phonecluster" / STATE_FILENAME
+        self._state_loaded = True
+        try:
+            if self._state_path.stat().st_size > _MAX_STATE_BYTES:
+                raise ValueError("file too large")
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            state = data["state"]
+            if state not in {"primary", "cellular_failover", "cellular_cap_exceeded"}:
+                raise ValueError("unknown state")
+            applied = [_policy_settings(p) for p in data.get("applied_settings") or []]
+            saved = data.get("saved_gateway")
+            if saved is not None:
+                clean = _guard_settings(GatewayConfig.from_dict(saved))
+                saved = {name: clean[name] for name in _GUARD_FIELDS if name in saved}
+            used = max(0, int(data.get("cellular_bytes_used") or 0))
+            events = [e for e in data.get("events") or [] if isinstance(e, dict)]
+            changed_at = int(data.get("last_transition_ts") or 0)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as exc:
+            LOG.warning("Ignoring the unreadable WAN failover state in %s: %s", self._state_path, exc)
+            return
+        self._events, self._last_transition_ts = events, changed_at
+        self._applied_settings, self._saved_gateway_snapshot = applied, saved
+        gw = getattr(getattr(self.controller, "config", None), "gateway", None)
+        if state == "primary":
+            # Over, but the config on disk can still be the one that was saved during the failover.
+            if gw is not None and any(
+                all(getattr(gw, n) == p[n] for n in ("mode", "allowed_domains", "blocked_domains")) for p in applied
+            ):
+                self._saved_gateway_snapshot = self._own_guard_settings(gw)
+                self._apply_netguard({}, active=False)
+            self._saved_gateway_snapshot = None
+            return
+        cfg = self._get_config()
+        self._state = state
+        self._cap_exceeded = state == "cellular_cap_exceeded"
+        self._auto_update_paused = True
+        self._route_unsure = True
+        self._cellular_bytes_used = self._bytes_saved = used
+        self._active_netguard_policy = build_cellular_netguard_policy(
+            cfg.allowed_cellular_services, alert_domains=self._extract_alert_domains(), cap_exceeded=self._cap_exceeded,
+        )
+        LOG.info("Cellular WAN failover was active before the restart: carrying on with it")
+
+    def _route_payload(self, action: str, cfg: WanFailoverConfig) -> dict[str, Any]:
+        serial, iface = self._resolve_sim_node_metadata(cfg.sim_node_id)
+        return {"action": action, "node_id": cfg.sim_node_id, "serial": serial, "iface": iface,
+                "metric": cfg.fallback_metric}
+
+    def _end_failover_locked(self, ts: float, detail: str) -> str:
+        prev, self._state = self._state, "primary"
+        self._consecutive_failures = self._consecutive_recoveries = 0
+        self._cap_exceeded = self._auto_update_paused = self._route_unsure = False
+        self._active_netguard_policy = None
+        saved = self._saved_gateway_snapshot
+        self._apply_netguard({}, active=False)
+        self._record_event_locked(ts, prev, "primary", detail, saved_gateway=saved)
+        return f"{prev}->primary"
 
     def _read_sim_bytes(
         self,
@@ -579,7 +695,7 @@ class WanFailoverController:
                 rx_kbps = health.get("net_rx_kbps")
                 tx_kbps = health.get("net_tx_kbps")
                 if isinstance(rx_kbps, (int, float)) and isinstance(tx_kbps, (int, float)):
-                    dt = max(0.0, ts - self._last_byte_ts) if self._last_byte_ts > 0.0 else 0.0
+                    dt = min(_MAX_RATE_SEC, max(0.0, ts - self._last_byte_ts)) if self._last_byte_ts > 0.0 else 0.0
                     self._last_byte_ts = ts
                     est = int(max(0.0, (float(rx_kbps) + float(tx_kbps)) * 1024.0 * dt))
                     return est
@@ -627,15 +743,18 @@ class WanFailoverController:
         except Exception as exc:
             LOG.warning("WAN failover alert dispatch failed: %s", exc)
 
-    def _persist_transition_state_locked(self) -> None:
+    def _persist_transition_state_locked(self, saved_gateway: dict[str, Any] | None = None) -> None:
         if self._state_path is None:
             return
+        self._bytes_saved = self._cellular_bytes_used
         payload = {
             "state": self._state,
             "last_transition_ts": self._last_transition_ts,
             "cellular_bytes_used": self._cellular_bytes_used,
             "cap_exceeded": self._cap_exceeded,
             "auto_update_paused": self._auto_update_paused,
+            "saved_gateway": saved_gateway or self._saved_gateway_snapshot,
+            "applied_settings": self._applied_settings,
             "events": list(self._events[-20:]),
         }
         try:
@@ -648,7 +767,9 @@ class WanFailoverController:
         except OSError as exc:
             LOG.warning("Failed persisting WAN failover state: %s", exc)
 
-    def _record_event_locked(self, ts: float, from_state: str, to_state: str, detail: str) -> None:
+    def _record_event_locked(
+        self, ts: float, from_state: str, to_state: str, detail: str, *, saved_gateway: dict[str, Any] | None = None,
+    ) -> None:
         self._last_transition_ts = int(ts)
         self._events.append(
             {
@@ -660,7 +781,7 @@ class WanFailoverController:
             }
         )
         self._events = self._events[-MAX_WAN_EVENTS:]
-        self._persist_transition_state_locked()
+        self._persist_transition_state_locked(saved_gateway)
 
     def tick(
         self,
@@ -672,13 +793,20 @@ class WanFailoverController:
         """Execute one non-blocking WAN health probe & anti-flap cellular failover evaluation."""
         ts = float(self._now_fn() if now is None else now)
         cfg = self._get_config()
-        if not cfg.enabled:
-            with self._lock:
+        with self._lock:
+            self._load_state_locked()
+            if not cfg.enabled:
+                ended = None
+                if self._state != "primary":  # switched off during a failover
+                    self._socket_call_fn(cfg.socket_path, self._route_payload("wan_route_disable", cfg), 15.0)
+                    ended = self._end_failover_locked(ts, "WAN failover was switched off: Network Guard policy restored.")
                 return {
                     "enabled": False,
                     "state": self._state,
-                    "transition": None,
+                    "transition": ended,
                 }
+            if self._state != "primary":
+                self._follow_config_locked()
 
         # Enforce >= 2 independent target hosts to prevent single-endpoint outage false failover
         independent_hosts: dict[str, str] = {}
@@ -735,14 +863,7 @@ class WanFailoverController:
                                 "consecutive_failures": self._consecutive_failures,
                                 "error": "wan_failover.sim_node_id is not configured",
                             }
-                        serial, iface = self._resolve_sim_node_metadata(cfg.sim_node_id)
-                        req_payload = {
-                            "action": "wan_route_enable",
-                            "node_id": cfg.sim_node_id,
-                            "serial": serial,
-                            "iface": iface,
-                            "metric": cfg.fallback_metric,
-                        }
+                        req_payload = self._route_payload("wan_route_enable", cfg)
                         route_response = self._socket_call_fn(cfg.socket_path, req_payload, 15.0)
                         if route_response.get("ok"):
                             prev = self._state
@@ -761,6 +882,8 @@ class WanFailoverController:
                                 cap_exceeded=False,
                             )
                             self._active_netguard_policy = policy
+                            self._applied_settings = []
+                            self._route_unsure = False
                             self._apply_netguard(policy, active=True)
                             transition = f"{prev}->cellular_failover"
                             detail = (
@@ -801,6 +924,12 @@ class WanFailoverController:
                 added_bytes = self._read_sim_bytes(cfg.sim_node_id, snapshots, ts=ts)
                 if added_bytes > 0:
                     self._cellular_bytes_used += added_bytes
+                    if self._cellular_bytes_used - self._bytes_saved >= cap_bytes // 100:
+                        self._persist_transition_state_locked()
+                if primary_failed and self._route_unsure:
+                    route_response = self._socket_call_fn(
+                        cfg.socket_path, self._route_payload("wan_route_enable", cfg), 15.0)
+                    self._route_unsure = not route_response.get("ok")
 
                 if (not self._cap_exceeded) and self._cellular_bytes_used >= cap_bytes:
                     prev = self._state
@@ -836,32 +965,18 @@ class WanFailoverController:
                     self._consecutive_recoveries += 1
                     self._consecutive_failures = 0
                     if self._consecutive_recoveries >= cfg.recover_threshold:
-                        serial, iface = self._resolve_sim_node_metadata(cfg.sim_node_id)
-                        req_payload = {
-                            "action": "wan_route_disable",
-                            "node_id": cfg.sim_node_id,
-                            "serial": serial,
-                            "iface": iface,
-                            "metric": cfg.fallback_metric,
-                        }
+                        req_payload = self._route_payload("wan_route_disable", cfg)
                         route_response = self._socket_call_fn(cfg.socket_path, req_payload, 15.0)
-                        if route_response.get("ok"):
-                            prev = self._state
-                            self._state = "primary"
-                            self._consecutive_failures = 0
-                            self._consecutive_recoveries = 0
-                            self._cap_exceeded = False
-                            self._auto_update_paused = False
-                            self._active_netguard_policy = None
-                            self._apply_netguard({}, active=False)
-                            transition = f"{prev}->primary"
+                        # Already gone after a reboot or when the phone was unplugged: nothing left to remove.
+                        gone = any(t in str(route_response.get("error")) for t in ("No such process", "Cannot find device"))
+                        if route_response.get("ok") or gone:
                             used_mb = round(self._cellular_bytes_used / (1024.0 * 1024.0), 2)
                             detail = (
                                 f"Primary WAN recovered for {cfg.recover_threshold} consecutive probes. "
                                 f"Disabled cellular fallback route on '{cfg.sim_node_id}' "
                                 f"(session usage: {used_mb} MB) and restored Network Guard policy."
                             )
-                            self._record_event_locked(ts, prev, "primary", detail)
+                            transition = self._end_failover_locked(ts, detail)
                             self._dispatch_alert(
                                 "wan:failover",
                                 "Primary WAN Restored — Cellular Failover Ended",
