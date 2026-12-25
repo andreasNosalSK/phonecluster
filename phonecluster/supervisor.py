@@ -1679,11 +1679,9 @@ class ServiceSupervisor:
         return None
 
     def _thermal_pause_service(self, name: str, temp_c: float, limit_c: float) -> bool:
-        with self._lock:
-            waiting = name in self._starting
         op_lock = self._service_op_lock(name)
-        # An app that is just starting can take minutes. The other hot apps do not wait for it; the next check gets it.
-        if not op_lock.acquire(blocking=not waiting):
+        # An app that starts or is deployed can take minutes. The other hot apps do not wait for it; the next check gets it.
+        if not op_lock.acquire(blocking=False):
             return False
         try:
             return self._thermal_pause_locked(name, temp_c, limit_c)
@@ -1716,7 +1714,10 @@ class ServiceSupervisor:
         return False
 
     def _thermal_resume_service(self, name: str, temp_c: float, resume_c: float) -> bool:
-        with self._service_op_lock(name):
+        op_lock = self._service_op_lock(name)
+        if not op_lock.acquire(blocking=False):
+            return False  # as above
+        try:
             with self._lock:
                 svc = self._services.get(name)
                 if svc is None or svc.status != "thermal_paused" or svc.desired_state != "thermal_paused":
@@ -1730,6 +1731,8 @@ class ServiceSupervisor:
             with self._lock:
                 self._mark_service_mutated_locked(name)
             return ok
+        finally:
+            op_lock.release()
 
     # ------------------------------------------------------------------
     # Public Service API (wired to Worker HTTP endpoints)
