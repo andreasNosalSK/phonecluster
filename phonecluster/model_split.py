@@ -17,6 +17,7 @@ before it is used, and at most `MAX_HEADER_BYTES` are read. Python standard libr
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import math
 import re
@@ -30,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .allowfrom import validate_allow_from
+from .auth import build_public_https_opener
 from .config import is_loopback_or_unspecified_host, validate_app_name, validate_node_id
 
 # The start script runs the official llama.cpp release build of this version on every phone, because the
@@ -50,6 +52,7 @@ _MAX_ARRAY = 2_000_000
 _MAX_KEY_BYTES = 1024
 _MAX_LAYERS = 1024
 _HTTP_TIMEOUT_SEC = 30.0
+_PUBLIC_LIMIT_SEC = 60.0  # for all requests of one header together
 
 _BATCH = 128  # --ubatch-size of the start script
 _PART_BASE_MB = 64
@@ -251,10 +254,10 @@ def _check_https(url: str) -> urllib.parse.SplitResult:
     return parts
 
 
-def _http_reader(url: str) -> tuple[Fetch, int, dict[str, str]]:
+def _http_reader(url: str, public_only: bool = False) -> tuple[Fetch, int, dict[str, str]]:
     """`(fetch, size of the file, facts from Hugging Face)` for a web address."""
     redirects = _HttpsOnly()
-    opener = urllib.request.build_opener(redirects)
+    opener = build_public_https_opener(redirects, limit_sec=_PUBLIC_LIMIT_SEC) if public_only else urllib.request.build_opener(redirects)
 
     def get(offset: int, length: int) -> tuple[bytes, int]:
         req = urllib.request.Request(url, headers={
@@ -271,6 +274,10 @@ def _http_reader(url: str) -> tuple[Fetch, int, dict[str, str]]:
             exc.close()
             hint = " (it may need a login or an accepted licence, which is not supported)" if code in (401, 403) else ""
             raise ValueError(f"The server refused the model file: HTTP {code}{hint}") from None
+        except TimeoutError:
+            raise ValueError("The server of the model file is too slow; try again later or use another address") from None
+        except http.client.HTTPException:
+            raise ValueError("The server of the model file did not answer properly; try again later") from None
         except (urllib.error.URLError, OSError) as exc:
             raise ValueError(f"Could not reach the model file: {getattr(exc, 'reason', exc)}") from None
 
@@ -287,15 +294,17 @@ def _http_reader(url: str) -> tuple[Fetch, int, dict[str, str]]:
     return fetch, size, redirects.facts
 
 
-def read_gguf_info(source: str | Path) -> dict[str, Any]:
+def read_gguf_info(source: str | Path, *, public_only: bool = False) -> dict[str, Any]:
     """Facts about a GGUF model from a local file or an https address, without downloading the model.
 
     Besides the header facts of `parse_gguf_header`: `source`, `pinned_url` (an address whose content cannot
     change, for Hugging Face) and `sha256` (from Hugging Face, else None: the caller must then ask for it).
+    `public_only` is for a source somebody typed into a web page: no local files, no private addresses (also not
+    after a redirect), and an end after `_PUBLIC_LIMIT_SEC` seconds.
     Raises ValueError with a readable message.
     """
     text = str(source)
-    if "://" not in text:
+    if "://" not in text and not public_only:
         path = Path(text).expanduser()
         try:
             with path.open("rb") as fh:
@@ -313,7 +322,7 @@ def read_gguf_info(source: str | Path) -> dict[str, Any]:
     parts = _check_https(text)
     hf = _HF_PATH_RE.match(parts.path) if parts.hostname == "huggingface.co" else None
     url = f"https://huggingface.co/{hf.group(1)}/resolve/{hf.group(2)}/{hf.group(3)}" if hf else text
-    fetch, size, facts = _http_reader(url)
+    fetch, size, facts = _http_reader(url, public_only)
     info = parse_gguf_header(fetch, size)
     sha, commit = facts.get("X-Linked-ETag", ""), facts.get("X-Repo-Commit", "")
     if hf and _COMMIT_RE.fullmatch(commit):
@@ -511,6 +520,41 @@ def plan_model_split(info: Mapping[str, Any], phones: Iterable[Mapping[str, Any]
 # ---------------------------------------------------------------------------
 # From the cluster to the planner, and from the plan to apps
 # ---------------------------------------------------------------------------
+
+def model_app_name(source: str) -> str:
+    """A name for the app from the name of the model file."""
+    stem = re.sub(r"[^a-z0-9]+", "-", re.split(r"[/\\]", source.split("?")[0])[-1].lower().removesuffix(".gguf")).strip("-")
+    return stem[:38].strip("-") or "split-model"
+
+
+def download_source(info: Mapping[str, Any], sha256: str | None = None) -> tuple[str, str]:
+    """The address and checksum the head phone needs to download the model itself."""
+    if not info.get("pinned_url"):
+        raise ValueError("the phones download the model themselves, so give its https address instead of a local file")
+    checksum = info.get("sha256") or sha256
+    if not checksum:
+        raise ValueError("this site does not tell the file's checksum; add it with --sha256")
+    return str(info["pinned_url"]), str(checksum)
+
+
+def model_apps(plan: Mapping[str, Any], name: str, model_url: str, sha256: str) -> dict[str, Any]:
+    """The apps of an accepted plan the way `app_split.write_split` saves them. A model on one phone has no `stack`."""
+    built = build_model_profiles(plan, name, model_url, sha256)
+    stack = built.pop() if len(built) > 1 else None
+    return {"profiles": built, "stack": stack, "unpinned": []}
+
+
+def plan_still_fits(plan: Mapping[str, Any], phones: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether every phone of an accepted plan can still take its layers and has the address the plan counts on."""
+    now = {str(p["node_id"]): p for p in phones}
+    file_mb = math.ceil(int(plan["model"]["size_bytes"]) / MIB)
+    for member in (plan["head"], *plan["parts"]):
+        phone = now.get(member["node_id"])
+        if phone is None or _unusable_reason(phone) or _usable_mb(phone) < member["need_mb"] or list(phone.get("addresses") or []) != member["addresses"]:
+            return False
+    disk = now[plan["head"]["node_id"]].get("disk_free_mb")
+    return disk is None or disk >= file_mb + 512
+
 
 def node_addresses(node: Any) -> list[str]:
     """Every address a phone may connect from, for `allow_from`."""

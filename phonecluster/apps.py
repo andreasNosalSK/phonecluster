@@ -137,6 +137,13 @@ def _generated_refs(env: dict[str, str] | None) -> dict[str, str]:
     return {k: v for k, v in (env or {}).items() if is_generated_ref(str(v))}
 
 
+def private_env_names(env: dict[str, str] | None) -> list[str]:
+    """Names of settings whose values are passwords and so stay out of the Master's record. The phone has them."""
+    from .stack_sync import sanitize_env_for_export
+
+    return sorted(set(env or {}) - set(sanitize_env_for_export(env)) - set(_generated_refs(env)))
+
+
 def validate_limits(raw: Any, *, field: str = "limits") -> dict[str, Any]:
     """`{"max_ram_mb": 512, "max_cpus": 1.5}`: a template's own caps for one of its apps. Both are optional."""
     if raw is None:
@@ -1215,6 +1222,7 @@ class AppManager:
         deployment_id: str | None = None,
         limits: dict[str, Any] | None = None,
         image: str | None = None,
+        private_env: list[str] | None = None,
         config_path: Path | str | None = None,
     ) -> None:
         from .stack_sync import sanitize_env_for_export
@@ -1239,6 +1247,8 @@ class AppManager:
                 entry["limits"] = dict(limits)  # kept for a move or a failover
             if image is not None:
                 entry["image"] = image  # tells a template that shares this app whether it is up to date
+            # Names only. An upgrade asks the phone to keep these values, because they are nowhere else.
+            entry["private_env"] = sorted({*private_env_names(env_overrides), *(private_env or [])})
             cur[app_name] = entry
 
     def _ensure_installation_id(self, name: str, config_path: Path, record: dict[str, Any]) -> str:
@@ -1785,6 +1795,7 @@ class AppManager:
         ports_override: list[dict[str, Any]] | None = None,
         allow_from: list[str] | None = None,
         limits: dict[str, Any] | None = None,
+        placement: dict[str, str] | None = None,
         exclude_nodes: set[str] | None = None,
         expose: bool = True,
         ingress_manager: Any | None = None,
@@ -1800,11 +1811,13 @@ class AppManager:
         _room_checked: bool = False,
         _off: list[Any] | None = None,
         _spread_used: list[str] | None = None,
+        _upgrade: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Deploy an `"app"` or ordered `"stack"` profile with smart placement and optional Ingress exposure.
 
         `allow_from` (IPs / CIDRs) replaces the source allowlist of every published port (for a stack:
         of every service that publishes one). Placements that cannot enforce it are refused.
+        `placement` puts apps of a stack on exactly these phones (`{app: node_id}`), this time only.
         """
         profile = self.catalog.get_profile(profile_name)
         if _failover_check is not None and (profile["type"] != "app" or profile["name"] != profile_name):
@@ -1816,6 +1829,11 @@ class AppManager:
         clean_limits = validate_limits(limits)
         if clean_limits and profile["type"] == "app":
             profile = apply_limits(profile, clean_limits)
+        if _upgrade is not None:  # see app_upgrades.py: the same app on the same phone, with another image
+            if profile["type"] != "app" or not target_node:
+                raise ValueError("Only an app that runs on a known phone can be upgraded")
+            docker = {**profile["adapters"]["tier3_docker"], "image": _upgrade["image"]}
+            profile = {**profile, "adapters": {**profile["adapters"], "tier3_docker": docker}}
 
         if profile["type"] == "stack":
             visited = _visited_stacks or frozenset()
@@ -1827,6 +1845,8 @@ class AppManager:
             from .scheduling_rules import topological_deploy_order, wait_for_dependencies_healthy
 
             ordered_services = topological_deploy_order(profile["services"], catalog=self.catalog)
+            if placement:
+                ordered_services = [{**s, "node": s.get("node") or placement.get(s["app"])} for s in ordered_services]
             # Check every service's allowlist before deploying any, so an unenforceable one cannot
             # leave the stack half deployed.
             step_allow: dict[int, list[str]] = {}
@@ -1963,15 +1983,15 @@ class AppManager:
         if ports_need_guard(profile.get("ports")):
             check_allow_from_supported(profile, target_tier=target_tier)
 
-        # Failover already holds this same non-reentrant lock across planning and data restore.
-        with (nullcontext() if _failover_check is not None else self._app_operation(profile["name"], config_path)):
+        # Failover and upgrades already hold this same non-reentrant lock across all of their steps.
+        with (nullcontext() if _failover_check is not None or _upgrade is not None else self._app_operation(profile["name"], config_path)):
             return self._deploy_one(
                 profile, clean_env_ov, target_node=target_node, target_tier=target_tier, exclude_nodes=exclude_nodes,
                 expose=expose, ingress_manager=ingress_manager, save_config_fn=save_config_fn,
                 start_ingress_listener=start_ingress_listener, config_path=config_path, stack_services=_stack_services,
                 create_only=create_only, move_id=_move_id, relay_ingress=_relay_ingress,
                 failover_check=_failover_check, limits=clean_limits, room_checked=_room_checked, off=_off,
-                spread_used=_spread_used,
+                spread_used=_spread_used, upgrade=_upgrade,
             )
 
     def _deploy_one(
@@ -1985,6 +2005,7 @@ class AppManager:
         room_checked: bool = False,
         off: list[Any] | None = None,
         spread_used: list[str] | None = None,
+        upgrade: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         guarded = ports_need_guard(profile.get("ports"))
         if config_path is not None:
@@ -2032,6 +2053,8 @@ class AppManager:
             snapshots = self.controller.poll_health()  # perhaps the phone it needs is back by now
             snap, adapter, reason = place(snapshots)
         node = snap.node
+        if upgrade is not None and adapter != "tier3_docker":
+            raise ValueError(f"{node.id} would now run '{profile['name']}' as {adapter} instead of a container")
         with self.controller.config_lock:
             # Include Gateway proxy env vars automatically when Network Guard is ON
             from .gateway import build_worker_proxy_env
@@ -2083,6 +2106,9 @@ class AppManager:
             "env": combined_env,
             "chroot_path": node.chroot_path,
         }
+        if upgrade is not None and upgrade.get("request"):
+            deploy_payload["upgrade"] = upgrade["request"]
+        keep_routes = upgrade is not None and bool(upgrade.get("keep_routes"))
         if transient_secret_env:
             deploy_payload["secret_env"] = transient_secret_env
             deploy_payload["secret_refs"] = list(referenced_secret_names)
@@ -2118,7 +2144,7 @@ class AppManager:
 
         # An app that used to run on a phone may still be relayed by this Master on the port it now needs here.
         released = 0
-        if ingress_manager is not None and not create_only and is_same_host_endpoint(node.host) and node.adb is None:
+        if ingress_manager is not None and not create_only and not keep_routes and is_same_host_endpoint(node.host) and node.adb is None:
             released = ingress_manager.release_app_ports(profile["name"])
         path = "/services/deploy-new" if create_only else "/services/deploy"
         if move_id is not None:
@@ -2130,6 +2156,9 @@ class AppManager:
             # A timeout may mean the worker already started the service. Never replay it.
             code, resp = self._worker_request(node, "POST", path, payload=deploy_payload,
                                               timeout_sec=320.0, max_attempts=1)
+        elif upgrade is not None:
+            # An upgrade finds out what a lost reply meant instead of sending the request again.
+            code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0, max_attempts=1)
         else:
             code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0)
         if code != 200 or not resp.get("deployed"):
@@ -2158,8 +2187,8 @@ class AppManager:
         if guarded and not create_only:
             missing = unconfirmed_guards(profile, resp.get("service"))
             if missing:
-                if failover_check is not None:
-                    # The failover manager performs identity-conditional rollback and tracks uncertainty.
+                if failover_check is not None or (upgrade is not None and upgrade.get("request")):
+                    # Failover and upgrades perform an identity-conditional rollback and track uncertainty.
                     return {"ok": False, "record_failed": True, "service": resp["service"], "node_id": node.id,
                             "error": f"{node.id} did not confirm allow_from enforcement for {', '.join(missing)}"}
                 # Never leave a port running that should be restricted but is not confirmed to be.
@@ -2215,12 +2244,13 @@ class AppManager:
                     secret_refs=secret_ref_map or None, config_path=config_path, limits=limits,
                     deployment_id=(resp.get("service") or {}).get("deployment_id"),
                     image=str(ad_cfg.get("image") or ""),
+                    private_env=[*((upgrade or {}).get("private_env") or []), *((resp.get("service") or {}).get("kept_env") or [])],
                 )
             except (OSError, ValueError) as exc:
                 return {**result, "ok": False, "record_failed": True,
                         "error": f"Service deployed on {node.id}. Saving its master record failed: {exc}"}
 
-        if expose and ingress_manager is not None:
+        if expose and ingress_manager is not None and not keep_routes:
             for p in profile.get("ports") or []:
                 ex_port = p.get("expose")
                 if not ex_port:
@@ -2646,6 +2676,7 @@ class AppManager:
                                  "installation_id": current.get("installation_id") or uuid.uuid4().hex,
                                  "revision": uuid.uuid4().hex, "deployment_id": pending["deployment_id"],
                                  "env": pending["env"], "ports": ports, "expose": current.get("expose", True),
+                                 **{k: current[k] for k in ("limits", "secret_refs") if current.get(k)},
                                  "updated_at": int(time.time()),
                                  "previous_copy": {"node_id": src, "deployment_id": pending["source_deployment_id"]}}
             remove_cmd = f"pc apps remove {name} --node {src}"

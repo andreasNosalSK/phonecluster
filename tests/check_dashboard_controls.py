@@ -367,7 +367,181 @@ class DashboardControls(unittest.TestCase):
         waiting = self.page.locator("#reliability-waiting")
         expect(waiting).to_contain_text("CHECK BOTH COPIES")
         expect(waiting).to_contain_text("db on w1 and w2")
-        expect(waiting.locator("button")).to_have_count(0)
+        expect(waiting.locator("button")).to_have_text(["Check both copies…"])
+
+    def backups_fixture(self, **offsite):
+        self.get_json["/api/reliability"] = {
+            "can_restore": True, "jobs": [], "failover": {"nodes": {"w1": {"state": "online"}}},
+            "backups": {"enabled": True, "now": 100000, "apps": [
+                {"app": "db", "deployed": True, "node_id": "w1", "health": "ok", "archives": 4}]}}
+        if offsite:
+            self.get_json["/api/reliability"]["offsite"] = {
+                "configured": True, "enabled": True, "target": {"label": "Bucket"}, "last_push_at": 96400,
+                "key_saved": True, "apps": {}, **offsite}
+        copy = {"size_bytes": 2048, "node_id": "w1", "encrypted": True, "check_error": "", "offsite_synced_at": None}
+        self.get_json["/api/backup/snapshots"] = {
+            "app": "db", "now": 100000, "deployed": True, "node_id": "w1", "last_success_at": 99000, "snapshots": [
+                {**copy, "snapshot_id": "s4", "created_at": 96400, "state": "unchecked"},
+                {**copy, "snapshot_id": "s3", "created_at": 86400, "state": "failed", "check_error": "<b>damaged</b>"},
+                {**copy, "snapshot_id": "s2", "created_at": 76400, "state": "ready", "offsite_synced_at": 96400},
+                {**copy, "snapshot_id": "s1", "created_at": 6400, "state": "earlier"}]}
+        self.page.locator("#tab-apps").click()
+        expect(self.page.locator("#reliability-backups")).to_contain_text("db")
+
+    def test_backups_dialog_tells_the_copies_apart_and_lock_clears_it(self):
+        self.backups_fixture(last_error="no write access")
+        offsite = self.page.locator("#reliability-offsite")
+        expect(offsite).to_contain_text("Bucket, last copy 60 min ago")
+        expect(offsite).to_contain_text("Last copy failed: no write access")
+        opener = self.page.get_by_role("button", name="See backups")
+        opener.click()
+        dialog = self.page.get_by_role("dialog", name="Backups of db")
+        expect(dialog.locator(".copy-list .pill")).to_have_text(
+            ["Not checked yet", "Check failed", "Checked, can be restored", "From an earlier installation"])
+        expect(dialog).to_contain_text("nothing had changed since the newest copy")
+        expect(dialog).to_contain_text("<b>damaged</b>. It cannot be restored.")
+        expect(dialog.locator("li").nth(2)).to_contain_text("copied offsite 60 min ago")
+        expect(dialog.locator("li").nth(0)).to_contain_text("not offsite yet")
+        self.responses["/api/backup/offsite/push"] = {"started": True}
+        dialog.get_by_role("button", name="Copy offsite").click()
+        expect(self.page.locator("#toast-msg")).to_contain_text("Copying the backups of db offsite")
+        self.assertIn(("/api/backup/offsite/push", {"app": "db"}), self.calls)
+        self.page.set_viewport_size({"width": 320, "height": 640})
+        self.assertEqual(self.page.evaluate("""() => {
+            const card = document.querySelector('#backup-modal .modal-card');
+            return card.scrollWidth - card.clientWidth;
+        }"""), 0)
+        self.page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        expect(opener).to_be_focused()  # although the table was drawn again
+        opener.click()
+        expect(self.page.locator("#backup-body")).to_contain_text("Check failed")
+        self.page.evaluate("clearToken(true)")
+        expect(self.page.locator("#backup-modal")).to_be_hidden()
+        expect(self.page.locator("#backup-body")).to_be_empty()
+        expect(offsite).to_be_empty()
+        self.assertIsNone(self.page.evaluate("_relData"))
+
+    def test_an_unreadable_backup_list_is_not_shown_as_no_backups(self):
+        self.backups_fixture()
+        expect(self.page.locator("#reliability-offsite")).to_contain_text("pc backup offsite config")
+        self.page.route("**/api/backup/snapshots*", lambda route: route.fulfill(
+            status=503, json={"error": "The list of backups on the Master is unreadable"}))
+        self.page.get_by_role("button", name="See backups").click()
+        body = self.page.locator("#backup-body")
+        expect(body).to_contain_text("The list of backups on the Master is unreadable")
+        expect(body).not_to_contain_text("no backups of")
+        self.page.unroute("**/api/backup/snapshots*")
+        body.get_by_role("button", name="Try again").click()
+        expect(body.locator(".copy-list > li")).to_have_count(4)
+
+    def test_backups_dialog_follows_a_job_and_asks_nothing_once_closed(self):
+        self.backups_fixture()
+        self.page.clock.install()
+        asked = []
+        self.page.on("request", lambda req: asked.append(urlsplit(req.url).path))
+        self.page.get_by_role("button", name="See backups").click()
+        body = self.page.locator("#backup-body")
+        expect(body.locator(".copy-list > li")).to_have_count(4)
+        self.get_json["/api/reliability"]["jobs"] = [{"app": "db", "kind": "verify", "state": "running"}]
+        body.get_by_role("button", name="Check newest").click()
+        expect(body).to_contain_text("Checking…")
+        self.get_json["/api/reliability"]["jobs"] = [{"app": "db", "kind": "verify", "state": "done"}]
+        self.get_json["/api/backup/snapshots"]["snapshots"][0]["state"] = "ready"
+        self.page.clock.run_for(3100)
+        expect(body.locator(".copy-list .pill").first).to_have_text("Checked, can be restored")
+        self.page.keyboard.press("Escape")
+        asked.clear()
+        self.page.clock.run_for(20000)
+        self.assertEqual([path for path in asked if "backup" in path or "reliability" in path], [])
+
+    def incident_fixture(self, answer):
+        """`answer(body)` gives the reply to each /api/failover/reconcile."""
+        self.backups_fixture()
+        self.get_json["/api/reliability"]["failover"]["pending"] = [
+            {"app": "db", "from_node": "w1", "uncertain_target": "w2", "operation_id": "op-1", "since": 96400}]
+        self.checks = []
+
+        def reconcile(route):
+            self.checks.append(route.request.post_data_json)
+            status, reply = answer(self.checks[-1])
+            route.fulfill(status=status, json=reply)
+
+        self.page.route("**/api/failover/reconcile", reconcile)
+
+    def test_both_copies_are_looked_at_first_and_confirmed_on_purpose(self):
+        shown = {"app": "db", "owner": "w1", "from_node": "w1", "target": "w2", "operation_id": "op-1", "cleared": False}
+        self.incident_fixture(lambda body: (200, {**shown, "cleared": body["confirm"]}))
+        self.page.locator("#tab-overview").click()
+        self.page.wait_for_function("() => !_attentionBusy")
+        self.get_json["/api/attention"] = {"items": [{
+            "id": "failover:db", "severity": "bad", "title": "Check both copies of db", "tab": "apps",
+            "action": "check-copies:db", "command": "pc failover reconcile db"}]}
+        self.page.evaluate("loadAttentionPanel(true)")
+        self.page.locator("#attention-list").get_by_role("button", name="Check both copies").click()
+        dialog = self.page.get_by_role("dialog", name="Check both copies of db")
+        expect(dialog).to_contain_text("Moving db from w1 to w2 was interrupted")
+        expect(dialog).to_contain_text("w2 has no copy registered")
+        dialog.get_by_role("button", name="Open w2").click()  # look at the phone, then come back
+        expect(self.page.locator("#phone-modal")).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#phone-modal")).to_be_hidden()
+        expect(dialog.get_by_role("button", name="Open w2")).to_be_focused()
+        self.assertEqual(self.checks, [{"app": "db", "confirm": False}])
+
+        dialog.get_by_role("button", name="I looked at both").click()
+        confirm = dialog.get_by_role("button", name="Confirm: db belongs on w1")
+        expect(dialog.get_by_role("heading", name="Step 2 of 2")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(confirm).to_be_disabled()
+        for _ in range(3):
+            expect(confirm).to_be_disabled()
+            self.page.keyboard.press("Tab")
+            self.page.keyboard.press("Space")
+        expect(confirm).to_be_enabled()
+        self.assertEqual(len(self.checks), 1)
+        confirm.click()
+        expect(dialog).to_be_hidden()
+        expect(self.page.locator("#toast-msg")).to_contain_text("db belongs on w1")
+        self.assertEqual(self.checks[1:], [{"app": "db", "confirm": True, "expected_operation_id": "op-1"}])
+
+    def test_a_refused_check_offers_no_confirmation_and_a_stale_one_starts_again(self):
+        shown = {"app": "db", "owner": "w1", "from_node": "w1", "target": "w2", "operation_id": "op-1", "cleared": False}
+        replies = [(409, {"error": "An instance is still registered on w2. Inspect both copies"}), (200, shown),
+                   (409, {"error": "This is not the interrupted recovery of 'db' you looked at."})]
+        self.incident_fixture(lambda body: replies.pop(0))
+        self.page.evaluate("loadReliabilityPanel()")
+        self.page.locator("#reliability-waiting").get_by_role("button", name="Check both copies").click()
+        dialog = self.page.locator("#backup-modal")
+        expect(dialog).to_contain_text("An instance is still registered on w2. Inspect both copies")
+        expect(dialog.get_by_role("button", name="continue")).to_have_count(0)
+        dialog.get_by_role("button", name="Check again").click()
+        dialog.get_by_role("button", name="I looked at both").click()
+        for box in dialog.get_by_role("checkbox").all():
+            box.check()
+        # The panel behind the dialog already knows a newer incident: what was shown is what is sent.
+        self.get_json["/api/reliability"]["failover"]["pending"][0]["operation_id"] = "op-2"
+        self.page.evaluate("loadReliabilityPanel()")
+        dialog.get_by_role("button", name="Confirm: db").click()
+        expect(dialog).to_contain_text("not the interrupted recovery of 'db' you looked at")
+        expect(dialog).to_contain_text("Step 1 of 2")
+        expect(dialog.get_by_role("checkbox")).to_have_count(0)
+        self.assertEqual(self.checks[-1]["expected_operation_id"], "op-1")
+
+    def test_lock_closes_the_incident_and_a_late_answer_stays_out(self):
+        self.backups_fixture()
+        self.get_json["/api/reliability"]["failover"]["pending"] = [
+            {"app": "db", "from_node": "w1", "uncertain_target": "w2", "operation_id": "op-1"}]
+        self.hold_paths.add("/api/failover/reconcile")
+        with self.page.expect_request("**/api/failover/reconcile"):
+            self.page.evaluate("() => { openBackupDialog('incident', 'db'); }")
+        expect(self.page.locator("#backup-body")).to_contain_text("Asking the phones")
+        self.page.evaluate("clearToken(true); sessionStorage.setItem('pc_token', 'fixture')")
+        self.held[0].fulfill(json={"app": "db", "owner": "w1", "from_node": "w1", "target": "w2", "operation_id": "op-1"})
+        self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(self.page.locator("#backup-modal")).to_be_hidden()
+        expect(self.page.locator("#backup-body")).to_be_empty()
+        expect(self.page.locator("#backup-title")).to_have_text("Backups")
 
     def test_lock_clears_backup_reasons_and_discards_late_reliability_response(self):
         self.get_json["/api/reliability"] = {"backups": {"now": 100000, "apps": [
@@ -385,6 +559,124 @@ class DashboardControls(unittest.TestCase):
         self.held[0].fulfill(json=self.get_json["/api/reliability"])
         self.page.evaluate("window.pending")
         expect(table).not_to_contain_text("partial archive")
+
+    def open_apps_with_upgrades(self, **row):
+        """The Apps tab with one deployed database; `row` changes what the version check says about it."""
+        base = {"app": "db", "node_id": "phone-a", "applicable": True, "running_version": "16.1", "target_version": "16.2",
+                "up_to_date": False, "update_available": True, "major": False, "reason": "16.1 → 16.2."}
+        self.get_json["/api/apps/deployed"] = {"services": [
+            {"name": "db", "node_id": "phone-a", "status": "running", "adapter": "tier3_docker", "ports": []}]}
+        self.get_json["/api/apps/upgrades"] = {"apps": [{**base, **row}], "jobs": []}
+        self.responses["/api/apps/upgrade"] = {
+            "ok": True, "dry_run": True, "app": "db", "target_version": "16.2", "backup": True, "warnings": [],
+            "steps": ["Download 16.2 on phone-a while 16.1 keeps running.", "Back up the app's data to the Master and check that backup."],
+            "needs_confirmation": bool(row.get("major")), "reason": row.get("reason", base["reason"])}
+        self.page.locator("#tab-apps").click()
+        return self.page.locator("#upgrade-modal")
+
+    def test_an_outdated_app_shows_a_pill_and_its_dialog_upgrades_it(self):
+        modal = self.open_apps_with_upgrades()
+        pill = self.page.get_by_role("button", name="Update available: db")
+        expect(pill).to_be_visible()
+        self.page.evaluate("renderDeployedServices()")  # a refresh keeps it, once
+        expect(self.page.locator(".upg-mark")).to_have_count(1)
+        pill.focus()
+        self.page.keyboard.press("Enter")
+        expect(modal).to_contain_text("Runs 16.1 on phone-a. The catalog has 16.2.")
+        expect(modal).to_contain_text("Download 16.2 on phone-a")
+        expect(modal).to_contain_text("A backup is made and checked first.")
+        self.assertEqual(self.calls[-1], ("/api/apps/upgrade", {"app": "db", "dry_run": True}))
+        self.get_json["/api/apps/upgrades"]["jobs"] = [{"app": "db", "kind": "upgrade", "state": "running", "phase": "Backing up"}]
+        modal.get_by_role("button", name="Upgrade to 16.2").click()
+        expect(modal).to_contain_text("Backing up…")
+        expect(self.page.get_by_role("button", name="Upgrading…: db")).to_have_count(1)
+        self.assertEqual(self.calls[-1], ("/api/apps/upgrade", {"app": "db"}))
+        self.get_json["/api/apps/upgrades"] = {"apps": [{
+            **self.get_json["/api/apps/upgrades"]["apps"][0], "running_version": "16.2", "up_to_date": True, "update_available": False,
+            "reason": "Up to date.", "rollback": {"version": "16.1", "warnings": ["16.1 sees the files as the new version left them."]}}],
+            "jobs": [{"app": "db", "kind": "upgrade", "state": "done", "message": "db now runs 16.2 on phone-a."}]}
+        expect(modal).to_contain_text("db now runs 16.2 on phone-a.", timeout=6000)
+        expect(self.page.locator(".upg-mark")).to_have_count(0)
+        modal.get_by_role("button", name="Go back to 16.1").click()
+        expect(modal).to_contain_text("sees the files as the new version left them")
+        self.assertEqual([c for c in self.calls if c[0] == "/api/apps/rollback"], [])
+        modal.get_by_role("button", name="Go back to 16.1").click()
+        expect(modal).to_contain_text("db now runs")  # the fixture answers with the finished job again
+        self.assertIn(("/api/apps/rollback", {"app": "db"}), self.calls)
+        self.page.keyboard.press("Escape")
+        expect(modal).to_be_hidden()
+
+    def test_only_one_dialog_is_open_after_a_search_and_lock_closes_every_kind(self):
+        self.open_apps_with_upgrades()
+        self.get_json["/api/backup/snapshots"] = {"app": "db", "snapshots": []}
+        openers = {"#upgrade-modal": "openUpgradeDialog('db')", "#split-modal": "openSplitDialog('compose')", "#backup-modal": "openBackupDialog('backups', 'db')"}
+        for shown, opener in openers.items():
+            self.page.evaluate(opener)
+            expect(self.page.locator(shown)).to_be_visible()
+            self.page.keyboard.press("Escape")
+            expect(self.page.locator(shown)).to_be_hidden()
+            self.page.evaluate(opener)
+            self.page.keyboard.press("Control+k")
+            self.page.locator("#search-input").fill("Cluster map")
+            self.page.keyboard.press("Enter")
+            expect(self.page.locator("#topo-card")).to_have_attribute("open", "")
+            self.assertEqual(self.page.locator(".modal-backdrop:visible").count(), 0, shown)
+            self.page.evaluate("selectTab('apps')")
+        for opener in openers.values():
+            self.page.evaluate(opener)
+        self.page.evaluate("clearToken(true)")
+        self.assertEqual(self.page.locator(".modal-backdrop:visible").count(), 0)
+        for body in ("#upgrade-body", "#split-form", "#split-plan", "#topo-map"):
+            self.assertEqual(self.page.locator(body).inner_text(), "", body)
+
+    def test_a_long_connection_summary_does_not_widen_the_page(self):
+        self.page.evaluate("const b = document.getElementById('overview-transport-pill'); b.style.display = '';"
+                           " b.textContent = '1 phone on USB, 12 phones on Wi-Fi'")
+        for width in (900, 768, 641, 320):
+            self.page.set_viewport_size({"width": width, "height": 800})
+            self.page.wait_for_timeout(100)
+            self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
+
+    def test_a_big_step_needs_a_second_click_and_a_refusal_is_shown(self):
+        modal = self.open_apps_with_upgrades(target_version="17.0", major=True, reason="Big step: the new version may not read the old files.")
+        self.page.get_by_role("button", name="Update available: db").click()
+        modal.get_by_role("button", name="Upgrade to 16.2").click()
+        expect(modal).to_contain_text("Read the release notes of db first.")
+        self.assertEqual([c for c in self.calls if "dry_run" not in c[1] and c[0] == "/api/apps/upgrade"], [])
+        modal.get_by_role("button", name="Not now").click()
+        modal.get_by_role("button", name="Upgrade to 16.2").click()
+        self.responses["/api/apps/upgrade"] = {"error": "Not now: a power cut is in progress."}
+        modal.get_by_role("button", name="Upgrade anyway").click()
+        expect(modal).to_contain_text("a power cut is in progress")
+        self.assertEqual(self.calls[-1], ("/api/apps/upgrade", {"app": "db", "allow_major": True}))
+
+    def test_lock_clears_the_version_dialog_and_a_late_answer(self):
+        modal = self.open_apps_with_upgrades()
+        self.hold_paths.add("/api/apps/upgrade")
+        with self.page.expect_request("**/api/apps/upgrade"):
+            self.page.get_by_role("button", name="Update available: db").click()
+        expect(modal).to_contain_text("Checking phone-a")
+        self.page.evaluate("clearToken(true)")
+        expect(modal).to_be_hidden()
+        self.held[0].fulfill(json={**self.responses["/api/apps/upgrade"], "steps": ["late secret step"]})
+        self.page.wait_for_timeout(100)
+        self.assertEqual(self.page.locator("#upgrade-body").inner_text(), "")
+        self.assertEqual(self.page.evaluate("Object.keys(_upgrades.apps).length"), 0)
+        expect(self.page.locator(".upg-mark")).to_have_count(0)
+
+    def test_the_version_dialog_fits_a_small_phone(self):
+        self.page.set_viewport_size({"width": 320, "height": 640})
+        modal = self.open_apps_with_upgrades()
+        self.page.get_by_role("button", name="Update available: db").click()
+        expect(modal.get_by_role("button", name="Upgrade to 16.2")).to_be_visible()
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= 320 && "
+                                           "document.querySelector('#upgrade-modal .modal-card').scrollWidth <= 320"))
+
+    def test_updates_are_a_quiet_notice(self):
+        self.page.evaluate("renderAttentionPanel([{id: 'app-updates', severity: 'info', title: '3 apps have updates', tab: 'apps'}])")
+        expect(self.page.locator("#attention-title")).to_have_text("All good")
+        expect(self.page.locator("#attention-list .att-item.info")).to_contain_text("3 apps have updates")
+        self.assertEqual(self.page.evaluate("_attentionCount"), 0)
 
     def test_503_distinguishes_startup_from_stale_telemetry_and_recovers(self):
         self.page.route("**/api/live*", lambda route: route.fulfill(status=503, json={"error": "unavailable"}))
@@ -1205,6 +1497,218 @@ class DashboardControls(unittest.TestCase):
         box = cancel.bounding_box()
         self.assertLessEqual(box["x"] + box["width"], 360)
         expect(cancel).to_be_in_viewport(ratio=1)
+
+    SPLIT_PLAN = {
+        "ok": True, "kind": "compose", "plan_id": "plan-1", "name": "shop", "deploy": "shop-stack", "services": ["web", "db", "cache"],
+        "skipped": [], "warnings": ["db: db.env was not read"], "notes": [], "unpinned": [], "total_mb": 768, "exists": [], "builtin": [], "fits": True,
+        "parts": [
+            {"app": "shop-db", "service": "db", "image": "postgres:16", "need_mb": 512, "limit_mb": 512, "node_id": "phone-a", "free_mb": 2000,
+             "fits": True, "shared": False, "problem": "", "ports": [{"port": 5432, "inside_only": True}], "connects_to": [], "logins": ["POSTGRES_PASSWORD"]},
+            {"app": "shop-web", "service": "web", "image": "example/shop:1.0", "need_mb": 256, "limit_mb": 256, "node_id": "phone-b", "free_mb": 900,
+             "fits": True, "shared": False, "problem": "", "ports": [{"port": 8000, "inside_only": False}], "connects_to": ["shop-db"], "logins": []}]}
+
+    def split_calls(self, kind="compose"):
+        return [body for path, body in self.calls if path == "/api/apps/split-" + kind]
+
+    def test_splitting_an_app_shows_the_plan_and_starts_that_plan_once(self):
+        path = "/api/apps/split-compose"
+        page = self.page
+        page.set_viewport_size({"width": 320, "height": 640})
+        self.responses[path] = {"ok": False, "error": "not split:\n- one common folder", "services": ["web", "db", "cache"], "fixes": ["own_folders"]}
+        page.locator("#tab-deploy").click()
+        page.locator("#btn-split-app").click()
+        dialog = page.get_by_role("dialog", name="Split a big app")
+        expect(page.locator("#split-yaml")).to_be_focused()
+        page.locator("#split-yaml").fill("services: <img src=x onerror=alert(1)>")
+        page.get_by_text("The app has a .env file").click()
+        page.locator("#split-env").fill("DB_PASSWORD=s3cret")
+        page.locator("#btn-split-preview").click()
+        expect(page.locator("#split-error")).to_contain_text("Give the app a name")
+        self.assertEqual(self.calls, [])
+        page.locator("#split-name").fill("shop")
+        page.locator("#btn-split-preview").click()
+        expect(page.locator("#split-error")).to_contain_text("one common folder")
+        dialog.get_by_label("Give each part its own folder").check()
+        dialog.get_by_label("cache").check()
+        self.responses[path] = self.SPLIT_PLAN
+        page.locator("#btn-split-preview").click()
+        expect(page.locator("#split-plan h3")).to_be_focused()
+        self.assertEqual(self.split_calls()[-1], {
+            "mode": "preview", "compose": "services: <img src=x onerror=alert(1)>", "env": "DB_PASSWORD=s3cret", "name": "shop",
+            "memory": {}, "skip": ["cache"], "own_folders": True, "skip_files": False})
+        plan = page.locator("#split-plan")
+        for text in ("phone-b", "Connects to db", "Opens on port 8000", "New password for POSTGRES_PASSWORD", "db.env was not read"):
+            expect(plan).to_contain_text(text)
+        self.assertFalse(page.evaluate("document.querySelector('.split-card').scrollWidth > document.querySelector('.split-card').clientWidth"))
+
+        # A changed number needs a new plan before anything can start.
+        page.get_by_label("Change web").click()
+        page.locator("#split-mem-shop-web").fill("300")
+        expect(page.locator("#btn-split-start")).to_be_hidden()
+        page.locator("#btn-split-update").click()
+        expect(page.locator("#btn-split-start")).to_be_visible()
+        self.assertEqual(self.split_calls()[-1]["memory"], {"web": 300})
+
+        # The phones changed: the new plan is shown and nothing starts by itself.
+        moved = {**self.SPLIT_PLAN, "plan_id": "plan-2", "parts": [{**p, "node_id": "phone-c"} for p in self.SPLIT_PLAN["parts"]]}
+        self.responses[path] = {"ok": False, "code": "plan_changed", "error": "The phones changed. This is the new plan.", "plan": moved}
+        page.locator("#btn-split-start").click()
+        expect(plan.get_by_role("alert")).to_contain_text("This is the new plan")
+        expect(plan).to_contain_text("phone-c")
+
+        self.hold_paths.add(path)
+        before = len(self.calls)
+        page.evaluate("() => { const b = document.getElementById('btn-split-start'); b.click(); b.click(); confirmSplit('deploy'); }")
+        expect(page.locator("#btn-split-start")).to_be_disabled()
+        self.assertEqual([c[1] for c in self.calls[before:] if c[0] == path],
+                         [{"mode": "deploy", "plan_id": "plan-2", "overwrite": False, "allow_latest": False}])
+        self.held.pop().fulfill(json={"ok": True, "name": "shop", "deploy": "shop-stack", "saved": 3, "started": True,
+                                      "services": [{"ok": True, "name": "shop-db", "node_id": "phone-c", "error": "", "shared": False}]})
+        expect(page.locator("#split-plan h3")).to_have_text("shop is running")
+        page.locator("#btn-split-close").click()
+        expect(dialog).to_be_hidden()
+        expect(page.locator("#btn-split-app")).to_be_focused()
+
+    def test_closing_or_locking_clears_what_was_typed_for_a_split(self):
+        page = self.page
+        for close in ("closeSplitDialog()", "clearToken(true)"):
+            page.evaluate("selectTab('deploy'); openSplitDialog('compose')")
+            page.locator("#split-yaml").fill("services: {}")
+            page.evaluate("document.getElementById('split-env').value = 'DB_PASSWORD=s3cret'; window._oldEnv = document.getElementById('split-env')")
+            page.evaluate(close)
+            expect(page.locator("#split-modal")).to_be_hidden()
+            self.assertEqual(page.evaluate("[window._oldEnv.value, document.getElementById('split-form').childNodes.length, _split]"), ["", 0, None])
+        page.evaluate("openSplitDialog('compose')")
+        expect(page.locator("#split-modal")).to_be_hidden()
+
+    def test_an_answer_that_comes_after_locking_is_not_shown(self):
+        path = "/api/apps/split-compose"
+        self.hold_paths.add(path)
+        self.page.evaluate("selectTab('deploy'); openSplitDialog('compose')")
+        self.page.locator("#split-yaml").fill("services: {}")
+        self.page.locator("#split-name").fill("shop")
+        self.page.locator("#btn-split-preview").click()
+        expect(self.page.locator("#btn-split-preview")).to_be_disabled()
+        self.page.evaluate("clearToken(true)")
+        self.held.pop().fulfill(json=self.SPLIT_PLAN)
+        self.page.wait_for_timeout(150)
+        expect(self.page.locator("#split-modal")).to_be_hidden()
+        self.assertEqual(self.page.locator("#split-plan").inner_html(), "")
+
+    def test_splitting_a_model_asks_for_a_missing_checksum_and_shows_layers(self):
+        path = "/api/apps/split-model"
+        page = self.page
+        page.set_viewport_size({"width": 320, "height": 640})
+        plan = {"ok": True, "kind": "model", "plan_id": "m-1", "name": "tiny-chat", "deploy": "tiny-chat-stack", "mode": "split",
+                "model": {"name": "Tiny Chat", "size_mb": 4800, "layers": 32}, "ctx": 4096, "needed_mb": 5000, "missing_mb": 0, "fits": True,
+                "summary": "Tiny Chat is split over 2 phones.", "explanation": ["phone-a is the head", "It does not make it faster."],
+                "needs_sha256": False, "exists": [], "builtin": [], "parts": [
+                    {"app": "tiny-chat", "node_id": "phone-a", "head": True, "first_layer": 1, "layers": 20, "need_mb": 2900, "free_mb": 3400},
+                    {"app": "tiny-chat-part-1", "node_id": "phone-b", "head": False, "first_layer": 21, "layers": 12, "need_mb": 1700, "free_mb": 2000}]}
+        self.responses[path] = {**plan, "plan_id": None, "needs_sha256": True}
+        page.evaluate("selectTab('deploy')")
+        page.locator("#btn-split-model").click()
+        page.locator("#split-url").fill("https://models.test/tiny.gguf")
+        page.locator("#split-ctx").select_option("4096")
+        page.locator("#split-url").press("Enter")
+        expect(page.locator("#split-sha")).to_be_focused()
+        page.locator("#split-sha").fill("a" * 64)
+        self.responses[path] = plan
+        page.locator("#btn-split-preview").click()
+        expect(page.get_by_role("img", name="Layers 1 to 20 on phone-a. Layers 21 to 32 on phone-b")).to_be_visible()
+        expect(page.locator("#split-plan")).to_contain_text("does not make it faster")
+        self.assertEqual(self.split_calls("model")[-1], {"mode": "preview", "url": "https://models.test/tiny.gguf", "name": "", "ctx": 4096, "sha256": "a" * 64})
+        self.assertFalse(page.evaluate("document.querySelector('.split-card').scrollWidth > document.querySelector('.split-card').clientWidth"))
+        page.keyboard.press("Escape")
+        expect(page.locator("#split-modal")).to_be_hidden()
+        expect(page.locator("#btn-split-model")).to_be_focused()
+
+    def topology(self, phones=3, apps=()):
+        phone = {"status": "ready", "master": False, "link": "usb", "temp_c": 31.0, "battery_pct": 60, "no_battery": False, "mem_free_mb": 1800, "mem_total_mb": 4000}
+        return {"name": "Drawer", "phones": [{**phone, "id": f"phone-{i}"} for i in range(1, phones + 1)],
+                "apps": [{"name": n, "node_id": p, "state": s} for n, p, s in apps], "links": []}
+
+    def test_cluster_map_is_loaded_on_open_and_works_by_keyboard(self):
+        page = self.page
+        asked = []
+        page.on("request", lambda r: asked.append(r.url) if "/api/topology" in r.url else None)
+        data = self.topology(3, [("web", "phone-1", "running"), ("db", "phone-2", "running"), ("cache", "phone-3", "off"), ("ghost", "", "missing")])
+        data["phones"][2]["status"] = "off"
+        data["links"] = [{"from": "web", "to": "db", "kind": "link", "ok": True}, {"from": "web", "to": "cache", "kind": "link", "ok": False},
+                         {"from": "db", "to": "web", "kind": "link", "ok": True}, {"from": "db", "to": "ghost", "kind": "hosts", "ok": False}]
+        self.get_json["/api/topology"] = data
+        page.evaluate("refreshLive()")
+        self.assertEqual(asked, [])
+        page.set_viewport_size({"width": 320, "height": 640})
+        page.locator("#topo-card > summary").click()
+        expect(page.locator(".topo-svg")).to_be_visible()
+        self.assertEqual(len(asked), 1)
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+        problems = page.locator("#topo-problems")
+        expect(problems).to_contain_text("web needs cache, which is on phone-3, and that phone is off.")
+        expect(problems).to_contain_text("db may need ghost, which is not installed.")
+        self.assertEqual(page.locator(".topo-svg .wire.bad path").count(), 2)
+        self.assertEqual(page.locator(".topo-svg [tabindex='0']").count(), 1)
+
+        page.locator(".topo-svg [tabindex='0']").focus()
+        self.assertEqual(page.evaluate("document.activeElement.dataset.key"), "phone:phone-1")
+        # every phone and every app can be reached with the arrow keys alone
+        self.assertEqual(page.evaluate("""() => {
+          const all = Array.from(document.querySelectorAll('.topo-svg [data-key]')), seen = new Set([document.activeElement]);
+          for (const at of seen) for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+            at.focus();
+            at.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+            seen.add(document.activeElement);
+          }
+          return all.filter(n => !seen.has(n)).map(n => n.dataset.key); }"""), [])
+        page.keyboard.press("Home")
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("Enter")
+        chosen = page.locator(".topo-svg [aria-pressed='true']")
+        expect(chosen).to_have_attribute("data-app", "web")
+        expect(chosen).to_be_focused()
+        info = page.locator("#topo-info")
+        expect(info.get_by_role("button", name="cache (not reachable)")).to_be_visible()
+        info.get_by_role("button", name="db", exact=True).first.click()
+        expect(chosen).to_have_attribute("data-app", "db")
+
+        page.get_by_text("As a list").click()
+        listed = page.locator("#topo-list")
+        expect(listed).to_contain_text("web on phone-1, running. Needs db, cache (not reachable). Needed by db.")
+        expect(listed).to_contain_text("Not on any phone")
+        page.locator(".topo-hit[data-key='phone:phone-1']").focus()
+        page.keyboard.press("Enter")
+        expect(page.locator("#phone-modal")).to_be_visible()
+
+    def test_locking_clears_the_cluster_map(self):
+        self.get_json["/api/topology"] = self.topology(1, [("private-notes", "phone-1", "running")])
+        self.page.locator("#topo-card > summary").click()
+        self.page.locator(".topo-app").click()
+        self.page.evaluate("clearToken(true)")
+        self.assertFalse(self.page.evaluate("document.getElementById('topo-card').open"))
+        self.assertEqual(self.page.evaluate("[_topo, _topoPick, document.getElementById('topo-card').textContent.includes('private-notes')]"), [None, "", False])
+
+    def test_cluster_map_stays_readable_with_many_phones_and_bad_data(self):
+        apps = [(f"application-{i}", f"phone-{i % 20 + 1}", "running") for i in range(60)]
+        data = self.topology(20, apps)
+        data["links"] = [{"from": f"application-{i}", "to": f"application-{(i + 7) % 60}", "kind": "link", "ok": True} for i in range(60)]
+        data["links"].append({"from": "nobody", "to": "application-1", "kind": "link", "ok": False})
+        self.get_json["/api/topology"] = data
+        self.page.locator("#topo-card > summary").click()
+        for width in (1280, 320):
+            self.page.set_viewport_size({"width": width, "height": 800})
+            expect(self.page.locator(".topo-svg")).to_have_attribute("width", str(self.page.evaluate("document.getElementById('topo-map').clientWidth")))
+            self.assertEqual(self.page.locator(".topo-app").count(), 60)
+            # no two phones overlap, and nothing sticks out
+            self.assertEqual(self.page.evaluate("""() => {
+              const all = Array.from(document.querySelectorAll('.topo-hit .shell'), e => e.getBoundingClientRect());
+              const map = document.getElementById('topo-map').getBoundingClientRect();
+              return all.filter((a, i) => a.left < map.left - 1 || a.right > map.right + 1
+                || all.some((b, j) => j > i && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)).length; }"""), 0)
+        expect(self.page.locator("#topo-quiet")).to_be_visible()
+        self.assertEqual(self.page.locator(".topo-svg .wire path").count(), 0)
+        self.page.evaluate("pickTopologyApp('application-7')")
+        self.assertEqual(self.page.locator(".topo-svg .wire.on path").count(), 2)
 
 
 if __name__ == "__main__":

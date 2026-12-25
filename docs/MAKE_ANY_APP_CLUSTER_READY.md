@@ -97,6 +97,12 @@ pc apps split ~/immich/docker-compose.yml --memory immich-server=1g            #
 pc apps split ~/immich/docker-compose.yml --memory immich-server=1g --deploy   # save the parts and start them
 ```
 
+In the dashboard: **Deploy > Split a big app**. Paste the compose file, look at the plan (which part goes to which phone,
+and whether it fits), then start it. If a phone filled up or went away in between, you see the new plan first. The
+Master opens no files because of the pasted text, so paste the content of a `.env` file too. For `--scale`, `--port` and
+`--set` use the command. **Split an AI model** next to it does the same for the address of a `.gguf` file. Afterwards
+**Health > Cluster map** shows which part runs where, and which connections are broken.
+
 What it does for you:
 
 - reads `.env` and `env_file:` next to the compose file, YAML anchors and `${VARIABLES}`;

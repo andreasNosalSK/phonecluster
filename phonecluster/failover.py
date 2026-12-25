@@ -899,8 +899,12 @@ class FailoverManager:
             incident.update(phase="check_destination", target_deployment_id=dep or incident["operation_id"], note=msg)
         self._event("cleanup_failed", msg, app=app, node_id=target)
 
-    def reconcile(self, app: str, *, confirmed: bool = False) -> dict[str, Any]:
-        """Check interrupted placement. Clear only the journal, never a service or its data."""
+    def reconcile(self, app: str, *, confirmed: bool = False,
+                  expected_operation_id: str | None = None) -> dict[str, Any]:
+        """Check interrupted placement. Clear only the journal, never a service or its data.
+
+        `expected_operation_id` is the operation the operator was shown; any other one is refused.
+        """
         app = validate_app_name(app)
         with self._app_lock(app):
             incident = self.store().load(strict=True)["pending"].get(app, {})
@@ -908,6 +912,9 @@ class FailoverManager:
             src = incident.get("from_node")
             if not target or not src or src == target or not incident.get("operation_id"):
                 raise ValueError(f"No identifiable interrupted recovery of '{app}'")
+            if expected_operation_id is not None and incident["operation_id"] != expected_operation_id:
+                raise ValueError(f"This is not the interrupted recovery of '{app}' you looked at. "
+                                 "Check both phones again")
             apps = self.controller.apps
             rec = apps.load_apps_state(config_path=self.config_path(), strict=True).get(app, {})
             owner = rec.get("node_id")

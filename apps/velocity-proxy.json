@@ -26,14 +26,15 @@
       "image": "itzg/mc-proxy:latest",
       "network_mode": "bridge",
       "mounts": [{ "subpath": "server", "container": "/server" }],
-      "env": { "TYPE": "VELOCITY" }
+      "env": { "TYPE": "VELOCITY" },
+      "command": ["/usr/bin/run-bungeecord.sh", "--port", "25577"]
     },
     "tier2_debian": {
-      "apt": ["openjdk-21-jre-headless", "curl", "jq", "ca-certificates"],
+      "apt": ["openjdk-25-jre-headless", "curl", "jq", "ca-certificates"],
       "install_script": "scripts/apps/install_velocity.sh",
       "install_cmd": "sh /srv/phonecluster/velocity-proxy/install_velocity.sh",
       "workdir": "/srv/phonecluster/velocity-proxy",
-      "start_cmd": "java -Xms256M -Xmx${MEMORY} -jar velocity.jar"
+      "start_cmd": "java -Xms256M -Xmx${MEMORY} -jar velocity.jar --port 25577"
     }
   }
 }

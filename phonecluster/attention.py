@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 LOG = logging.getLogger("phonecluster.attention")
 
-_RANK = {"bad": 0, "warn": 1}
+_RANK = {"bad": 0, "warn": 1, "info": 2}  # "info" is good to know: listed last, and never counted or coloured as a problem
 
 
 def _item(id_: str, severity: str, title: str, detail: str = "", *, command: str = "", tab: str = "") -> dict[str, Any]:
@@ -39,6 +39,7 @@ def _ago(ts: Any, now: float) -> str:
 def collect(*, login_required: bool, backups: dict[str, Any] | None = None, failover: dict[str, Any] | None = None,
             radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
             nodes: list[dict[str, Any]] | None = None, power: dict[str, Any] | None = None,
+            offsite: dict[str, Any] | None = None, upgrades: list[dict[str, Any]] | None = None,
             now: float | None = None) -> list[dict[str, Any]]:
     """Problems worth the owner's time, worst first. Inputs that are None were not available."""
     t = time.time() if now is None else float(now)
@@ -110,8 +111,9 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         if p.get("uncertain_target"):
             detail = (f"Inspect {p.get('from_node') or '?'} and {p['uncertain_target']}. "
                       "Automatic retries are paused until the placement is confirmed.")
-            items.append(_item(f"failover:{app}", "bad", f"Check both copies of {app}", detail,
-                               command=f"pc failover reconcile {shlex.quote(app)}", tab="apps"))
+            items.append({**_item(f"failover:{app}", "bad", f"Check both copies of {app}", detail,
+                                  command=f"pc failover reconcile {shlex.quote(app)}", tab="apps"),
+                          "action": f"check-copies:{app}"})
             continue
         target = str(p.get("suggested_node") or "")
         cmd = f"pc failover restore {shlex.quote(app)}" + (f" --to {shlex.quote(target)}" if target else " --to <phone>")
@@ -145,6 +147,23 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
                                command=f"pc backup run {shlex.quote(app)}", tab="apps"))
         elif health == "retrying":
             items.append(_item(f"backup:{app}", "warn", f"Backup of {app} failed, retrying", err[:200], tab="apps"))
+
+    off = offsite or {}
+    if off.get("configured") and off.get("policy_error"):
+        items.append(_item("offsite-config", "warn", "Offsite backup copies need a setting", str(off["policy_error"])[:300],
+                           command="pc backup offsite status", tab="apps"))
+    elif off.get("configured") and off.get("enabled"):
+        old = [app for app, row in sorted((off.get("apps") or {}).items()) if row.get("stale")]
+        err = str(off.get("last_error") or "")
+        if old or err:
+            what = f"No current copy of {', '.join(old[:4])}{' and others' if len(old) > 4 else ''}. " if old else ""
+            items.append(_item("offsite", "warn", "Offsite backup copies are out of date" if old
+                               else "Offsite backup copy failed, retrying", (what + err[:200]).strip(),
+                               command="pc backup offsite push", tab="apps"))
+    if off.get("configured") and not off.get("key_saved") and not off.get("policy_error"):
+        items.append(_item("offsite-key", "warn", "Save the backup key somewhere else",
+                           "It is only on this Master. If the Master dies, nobody can open the offsite copies without it.",
+                           command="pc backup offsite key", tab="apps"))
 
     rv = radios or {}
     bridges = rv.get("bridges") or []
@@ -190,6 +209,12 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
                                "Remote access over Tailscale doesn't work until it is.", command="sudo tailscale up",
                                tab="network"))
 
+    outdated = sorted(str(r["app"]) for r in upgrades or [] if r.get("update_available"))
+    if outdated:
+        items.append(_item("app-updates", "info", f"{len(outdated)} app{' has an update' if len(outdated) == 1 else 's have updates'}",
+                           ", ".join(outdated[:6]) + (f" and {len(outdated) - 6} more" if len(outdated) > 6 else ""),
+                           command="pc apps upgrade", tab="apps"))
+
     items.sort(key=lambda i: (_RANK.get(i["severity"], 9), i["id"]))
     return items
 
@@ -216,17 +241,20 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
     return collect(
         login_required=bool(cfg.dashboard_require_auth) if login_required is None else login_required,
         backups=backups, failover=failover,
+        offsite=safe("offsite", lambda: controller.offsite.status()) if hasattr(controller, "offsite") else None,
         radios=safe("radios", lambda: radios_view(cfg)),
         remote=safe("remote", lambda: remote_view(cfg)),
         nodes=nodes,
         power=safe("power", lambda: controller.ups_guard.status()) if hasattr(controller, "ups_guard") else None,
+        upgrades=(safe("upgrades", lambda: controller.app_upgrades.check_deployed_upgrades(ask_workers=False))
+                  if hasattr(controller, "app_upgrades") else None),
     )
 
 
 def summary_line(items: list[dict[str, Any]]) -> str:
     """'2 problems, 1 warning' style text for `pc top`; '' when nothing needs attention."""
     bad = sum(1 for i in items if i["severity"] == "bad")
-    warn = len(items) - bad
+    warn = sum(1 for i in items if i["severity"] == "warn")
     parts = []
     if bad:
         parts.append(f"{bad} problem{'s' if bad != 1 else ''}")

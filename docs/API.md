@@ -88,14 +88,19 @@ A port may carry a source allowlist, `"ports": [{"proto": "tcp", "internal": 102
 
 For `tier3_docker` the worker downloads the image before it stops the running version. If the download fails or takes longer than 270 seconds, it answers HTTP 500 and leaves the installed version alone. A slow download goes on in the background, so a later deploy continues from there.
 
+**Upgrades** (`service_features` lists `app_upgrade`): with `"upgrade": {"from_deployment_id", "deployment_id", "keep_env", "known_env"}` a `tier3_docker` deploy replaces exactly that deployment (409 when another one runs) and takes the new 32-character hexadecimal `deployment_id` from the Master. The worker keeps what it replaced, also across a restart, until the next deploy, `rollback` or removal; `GET /services` shows it as `previous` (`deployment_id`, `image`). `keep_env` names settings whose values only the phone has. `null` keeps every password-like value that the new definition would change or drop, except the names in `known_env`. The reply lists the kept names, never the values.
+
 ### `POST /services/prefetch` *(Auth required)*
 Downloads up to 32 images in the background, one after another: `{ "images": ["docker.io/library/redis:7-alpine"] }`. The Master sends this for the later apps of a template while the first ones start. It answers at once with `queued`. On battery the worker queues nothing.
+
+With `"wait_sec": 0-60` it starts the downloads, waits that long at most and adds `"images": {"<image>": {"state": "present|downloading|error", "error": "..."}}`. Ask again to go on waiting. Older workers ignore the field and send no `images`.
 
 ### `POST /services/<name>/action` *(Auth required)*
 Controls a deployed supervised service:
 ```json
 { "action": "start|stop|restart|remove", "purge_data": false }
 ```
+For container apps, `check` asks the engine and the app's TCP port right now: `{"check": {"deployment_id", "state", "restarts", "health", "port": {"port", "answers"}, "paused"}}`. `rollback` puts back what the last upgrade replaced. It needs `to_deployment_id` (the `previous` one) and a new `deployment_id`, and answers 409 when the worker no longer has it.
 
 ### `POST /services/deploy-new` and `POST /services/<name>/action-if-current` *(Auth required)*
 
@@ -205,12 +210,21 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `GET /api/apps/info?name=<profile>[&node_id=<id>][&tier=1\|2\|3]` | Bearer | What `pc apps info` shows: ports, tiers, generated login names (never their values), the deploy steps, and where it would be placed right now (`placement`, one entry per app or stack service). `404` for an unknown profile |
 | `GET /api/auth/status` | None | `{"login_required", "forced_by_flag", "enable_command", ...}`: whether dashboard login is on. Never returns a token |
 | `GET /api/apps/deployed` | Bearer | List supervised services across reachable nodes. Use `?node_id=<id>` to query one phone. Invalid or repeated IDs return 400, an unknown node returns 404, and an unavailable or malformed inventory returns 502. An empty list with 200 means the selected phone reported no services. Simultaneous requests for the same phone share one worker call (never cached afterwards). |
+| `GET /api/topology` | Bearer | The cluster map: `phones` (status, `usb` or `wifi`, temperature, battery, memory), `apps` with their state, and `links` from each app to the apps it needs (`ok: false` when the needed app does not run). From Master records and the last health data; no phone is asked, and no settings or addresses are returned |
 | `GET /api/phone/details?node_id=<id>` | Bearer | What the phone page shows, from Master records only (no worker is contacted): `recovery` (per app on that phone: the backup a restore would use, last attempt and check, and whether automatic failover would bring it back, or why not) and `connection` (control/data path, last good probe per link, fallback cause, last recovery time and a timeline of transport and USB watchdog events). Invalid or repeated IDs return 400, an unknown node 404. |
+| `GET /api/reliability` | Bearer | What **Apps → Backups & failover** shows: `backups`, `failover`, `offsite` (`null` when offsite copies are not available), running `jobs`, and `can_restore` (dashboard login is on) |
+| `GET /api/backup/snapshots?app=<name>` | Bearer | The backups kept for one app, newest first: `snapshot_id`, `created_at`, `size_bytes`, `node_id`, `encrypted`, `current_installation`, `offsite_synced_at` and `state`: `ready` (passed its restore test and may be restored), `unchecked`, `failed` (with `check_error` for the last check), `earlier` (another installation of the app), `unusable` (completeness not proven) or `missing` (file gone or changed size). No file paths or hashes. An unknown app returns 404, an unreadable index 503 instead of an empty list |
+| `POST /api/backup/run`, `POST /api/backup/verify` | Bearer | Back up one app (`{"app"}`), or test-restore its newest backup, in the background. Returns 202, or 409 while a job of that app runs |
 | `GET /api/apps/logs` | Bearer | Fetch bounded rolling logs for a deployed service (`?name=<app>&node_id=<id>&tail=200`) |
 | `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure; optional `allow_from` (list of IPs/CIDRs) restricts every published port and is refused where it cannot be enforced |
 | `POST /api/apps/credentials` | Bearer | Show the generated logins (`{"name": "<app or stack>"}`) derived from the Master-only `app_secret_key`, e.g. the MQTT password; never included in the unauthenticated `GET` endpoints |
 | `POST /api/apps/action` | Bearer | `start`, `stop`, `restart`, or `remove` a deployed supervised service (cleans up Ingress routes on `remove`) |
+| `GET /api/apps/upgrades` | Bearer | Deployed apps compared with the catalog: `apps` (`app`, `node_id`, `running_image`, `target_image`, `stateful`, `up_to_date` (`null` = cannot tell), `update_available`, `downgrade`, `major`, `reason`, `last`, `rollback`) and `jobs`, the upgrades started from the dashboard with their `state`, `phase` and `message`. A phone is asked only when the Master's record does not name the image |
+| `POST /api/apps/upgrade` | Bearer | `{"app": "<name>", "dry_run": false, "allow_major": false, "skip_backup": false}`. `dry_run` answers 200 with the steps, or 409 with the reason why not now. Otherwise it needs dashboard login (403 without) and answers 202: it runs in the background, and `GET /api/apps/upgrades` shows how it goes. 409 while another job of that app runs |
+| `POST /api/apps/rollback` | Bearer | `{"app": "<name>", "dry_run": false}`: back to the version before the last upgrade, in the same way |
 | `POST /api/apps/import` | Bearer | 2-step security review (`dry_run: true` → `dry_run: false`) custom profile import into `apps/custom/` (64 KB body cap) |
+| `POST /api/apps/split-compose` | Bearer | What `pc apps split <compose file>` does. `{"mode": "preview", "compose", "env", "name", "memory": {part: MB}, "skip": [part], "own_folders", "skip_files"}` saves nothing and returns `plan_id`, `fits` and `parts` (phone, memory, connections, open ports, names of generated logins). `env` is the text of a `.env` file; it is never logged or returned. `env_file:` and other files named in the YAML are reported, not opened. Then `{"mode": "save"\|"deploy", "plan_id", "overwrite", "allow_latest"}` carries out that plan. `409` with `code`: `plan_changed` (a part no longer fits on its phone, nothing was started, the new plan is in `plan`), `plan_unknown` (older than 30 minutes, or the Master restarted: preview again), `busy`, `exists`, `no_room` |
+| `POST /api/apps/split-model` | Bearer | The same for a `.gguf` model: `{"mode": "preview", "url", "name", "ctx", "sha256"}`, then the `plan_id`. Reads only the head of the file, over HTTPS and from public addresses only, for at most 60 seconds. `needs_sha256: true` means that the site does not tell the checksum. 16 KB body cap |
 | `POST /api/apps/profile/delete` | Bearer | Delete a custom profile from `apps/custom/` |
 | `GET /api/ingress` | Bearer | List active Master Dynamic TCP & UDP Ingress routes with live connection/session/byte counters, `allow_from`, and `denied_connections` |
 | `POST /api/ingress/expose` | Bearer | Start & persist a Master TCP/UDP Ingress route (SSRF-restricted to registered cluster nodes; blocks reserved ports); optional `allow_from` limits which peers it accepts |
@@ -340,6 +354,10 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 
 ### Dashboard Mutating Endpoints *(All enforce CSRF + Bearer + HTTP 403 unless `--require-auth`)*
 - `POST /api/ups/resume` — Start the apps that a power cut paused, without waiting for the batteries.
+- `POST /api/failover/restore` — Bring an app of an offline phone back on another phone. `confirm` must be the app name.
+- `POST /api/failover/reconcile` — "Check both copies" after an interrupted failover. `{"app", "confirm": false}` checks the records and the phones, changes nothing and returns `operation_id`, `owner`, `from_node` and `target`. `{"app", "confirm": true, "expected_operation_id"}` repeats the checks and clears the incident, only if it is still that operation. Neither changes a phone. A refused check returns 409 with the reason.
+- `POST /api/backup/offsite/push` — Copy the backups of one app (`{"app"}`) or of all (`{}`) offsite in the background (202). 409 when offsite copies are not set up or a copy is already running.
+- `POST /api/backup/offsite/test` — Test the offsite place: `{"ok", "steps", "error"}`. Answers within 25 seconds.
 - `POST /api/ups/config` (only the settings you send change), `POST /api/charge-loop/config`, `POST /api/charge-loop/toggle`, `POST /api/wan-failover/config`
 - `POST /api/cron/trigger` & `POST /api/cron/pause` *(Whitelisted built-in maintenance jobs ONLY; arbitrary shell cron jobs are strictly CLI-only)*
 - `POST /api/ingress/hostname/register` & `POST /api/ingress/hostname/remove` *(Shared SNI-strict HTTPS listener defaults to unprivileged reserved port `9443`, never `443` or `8443`; per-host isolated `__Host-pc_app_auth` forward-auth cookies with WebSocket/streaming passthrough)*

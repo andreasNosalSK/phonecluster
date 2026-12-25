@@ -175,8 +175,14 @@ def validate_vault_keyfile(raw_path: str, *, repo_root: Path | None = None) -> P
     return resolved
 
 
-def init_vault_keyfile(raw_path: str, *, repo_root: Path | None = None, overwrite: bool = False) -> Path:
-    """Create a 32-byte random backup encryption keyfile with strict `0600` permissions outside the repo."""
+def init_vault_keyfile(raw_path: str, *, repo_root: Path | None = None, overwrite: bool = False,
+                       key_bytes: bytes | None = None) -> Path:
+    """Create a 32-byte random backup encryption keyfile with strict `0600` permissions outside the repo.
+
+    `key_bytes` writes a key that already exists instead, such as one typed in on a replacement Master.
+    """
+    if key_bytes is not None and len(key_bytes) < 32:
+        raise ValueError("A backup key must have at least 32 bytes")
     raw = str(raw_path or "").strip()
     if not raw or any(c in raw for c in ("\x00", "\n", "\r")):
         raise ValueError("Keyfile path must be non-empty and free of control characters")
@@ -200,8 +206,7 @@ def init_vault_keyfile(raw_path: str, *, repo_root: Path | None = None, overwrit
     if resolved.exists() and not overwrite:
         raise FileExistsError(f"Backup keyfile already exists at {resolved} (pass overwrite=True to replace)")
     ensure_secure_dir(resolved.parent)
-    raw_key = secrets.token_bytes(32)
-    _atomic_write_bytes(resolved, raw_key, mode=0o600)
+    _atomic_write_bytes(resolved, key_bytes if key_bytes is not None else secrets.token_bytes(32), mode=0o600)
     return resolved
 
 

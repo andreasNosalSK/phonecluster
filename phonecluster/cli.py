@@ -186,6 +186,7 @@ class _SavedStateController:
         "apps": ("apps", "AppManager"),
         "charge_loop": ("charge_loop", "ChargeLoopController"),
         "cron": ("cluster_cron", "ClusterCronScheduler"),
+        "offsite": ("backup_offsite", "OffsiteManager"),
         "phone_sensors": ("phone_sensors", "PhoneSensorManager"),
         "ups_guard": ("ups_guard", "ClusterUpsGuard"),
         "wan_failover": ("wan_failover", "WanFailoverController"),
@@ -3997,17 +3998,12 @@ def _part_settings(raw: list[str] | None) -> dict[str, dict[str, str]]:
     return out
 
 
-def _model_app_name(source: str) -> str:
-    stem = re.sub(r"[^a-z0-9]+", "-", re.split(r"[/\\]", source.split("?")[0])[-1].lower().removesuffix(".gguf")).strip("-")
-    return stem[:38].strip("-") or "split-model"
-
-
 def _apps_split_model(args: argparse.Namespace) -> int:
     """`pc apps split <model.gguf>`: the layers of one AI model over the phones that have room for them."""
     from .app_split import write_split
-    from .model_split import build_model_profiles, phones_from_snapshots, plan_model_split, read_gguf_info
+    from .model_split import download_source, model_app_name, model_apps, phones_from_snapshots, plan_model_split, read_gguf_info
 
-    save, name = bool(args.write or args.deploy), args.name or _model_app_name(args.file)
+    save, name = bool(args.write or args.deploy), args.name or model_app_name(args.file)
     try:
         # Everything about compose files would be ignored here, so it is refused instead.
         extra = [flag for flag, value in (("--memory", args.memory), ("--scale", args.scale), ("--port", args.port), ("--set", args.set),
@@ -4015,24 +4011,19 @@ def _apps_split_model(args: argparse.Namespace) -> int:
         if extra:
             raise ValueError(f"{', '.join(extra)}: only for compose files, not for models")
         info = read_gguf_info(args.file)
-        url, sha256 = info["pinned_url"], info["sha256"] or args.sha256
-        if save and not url:
-            raise ValueError("the phones download the model themselves, so give its https address instead of a local file")
-        if save and not sha256:
-            raise ValueError("this site does not tell the file's checksum; add it with --sha256")
+        source = download_source(info, args.sha256) if save else ("", "")
         _load_modules("master")
         cfg = load_config(resolve_config_path(args.config))
         phones = phones_from_snapshots(MasterController(cfg).poll_health(), quarantined=cfg.gateway.quarantined_nodes)
         plan = plan_model_split(info, phones, ctx=args.ctx)
-        built = build_model_profiles(plan, name, url, sha256) if save and plan["ok"] else []
-        stack = built.pop() if len(built) > 1 else None
-        saved = write_split({"profiles": built, "stack": stack, "unpinned": []}, overwrite=args.overwrite) if built else []
+        built = model_apps(plan, name, *source) if save and plan["ok"] else None
+        saved = write_split(built, overwrite=args.overwrite) if built else []
     except (OSError, ValueError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
             return 2
         return _print_err(str(exc))
-    target = [stack["name"]] if stack else [name, "--node", plan["head"]["node_id"]] if plan["ok"] else []
+    target = [built["stack"]["name"]] if built and built["stack"] else [name, "--node", plan["head"]["node_id"]] if plan["ok"] else []
     if args.json:
         print(json.dumps({**plan, "name": name, "saved": [str(p) for p in saved]}, indent=2))
     else:
@@ -4111,6 +4102,94 @@ def _apps_split(args: argparse.Namespace) -> int:
 def _print_err(msg: str) -> int:
     print(f"Error: {msg}", file=sys.stderr)
     return 2
+
+
+def _print_upgrade_result(res: dict[str, Any]) -> None:
+    if res.get("dry_run"):
+        move = f": {res['running_version']} -> {res['target_version']}" if res.get("target_version") else ""
+        print(f"{res['app']}{move}" + ("" if res.get("changes", True) else " (up to date, nothing to do)"))
+        if res.get("needs_confirmation"):
+            print(f"  {res['reason']} Needs --allow-major.")
+        for i, step in enumerate(res["steps"] if res.get("changes", True) else [], 1):
+            print(f"  {i}. {step}")
+    elif res.get("ok"):
+        print(res.get("message") or f"{res['app']}: done.")
+    else:
+        print(f"{res['app']}: {res.get('error')}", file=sys.stderr)
+    for note in res.get("warnings") or []:
+        print(f"  NOTE: {note}", file=sys.stdout if res.get("ok") else sys.stderr)
+
+
+@_needs("ingress", "master")
+def _apps_upgrade(ctrl: MasterController, cfg_path: Path, args: argparse.Namespace) -> int:
+    """`pc apps upgrade` and `pc apps rollback`. 0 = done, 1 = failed, 2 = refused, 3 = the old version runs again."""
+    from .app_upgrades import DEFAULT_WAIT_SEC
+
+    mgr, as_json, app = ctrl.app_upgrades, bool(args.json), args.name or ""
+    how: dict[str, Any] = {
+        "dry_run": bool(args.dry_run), "health_timeout_sec": float(args.wait or DEFAULT_WAIT_SEC),
+        "ingress_manager": IngressManager(ctrl), "save_config_fn": lambda: save_config(ctrl.config, cfg_path),
+        "start_ingress_listener": False,
+    }
+    if not as_json:
+        how["progress"] = lambda text: print(f"  {text} ...", flush=True)
+
+    def code_for(res: dict[str, Any]) -> int:
+        return 0 if res.get("ok") else {"rolled_back": 3, "refused": 2}.get(str(res.get("result")), 1)
+
+    try:
+        if args.apps_action == "rollback":
+            res = mgr.rollback_app(app, **how)
+        elif args.all and (app or args.allow_major or args.check):
+            print("Error: --all cannot be combined with an app name, --check or --allow-major. Big steps are done one app at a time.",
+                  file=sys.stderr)
+            return 2
+        elif args.all:
+            res = mgr.upgrade_all(skip_backup=bool(args.skip_backup), **how)
+            if as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                for one in res["apps"]:
+                    _print_upgrade_result(one)
+                for row in res["skipped"]:
+                    print(f"Left out {row['app']}: {row['reason']}")
+                if not res["apps"] and not res["skipped"]:
+                    print("All apps are up to date.")
+            return code_for(next((r for r in res["apps"] if not r.get("ok")), {"ok": True}))
+        elif args.check or not app:
+            rows = [r for r in mgr.check_deployed_upgrades() if not app or r["app"] == app]
+            if app and not rows:
+                raise ValueError(f"'{app}' is not deployed. See `pc apps ps`")
+            if as_json:
+                print(json.dumps({"apps": rows}, indent=2))
+                return 0
+            shown = [r for r in rows if r["applicable"] or app]
+            if not shown:
+                print("No container apps are deployed. Debian and Termux apps are updated with their phone.")
+                return 0
+            print(_fmt_table(["APP", "NODE", "RUNS", "CATALOG", "NOTE"], [
+                [r["app"], r["node_id"], r["running_version"] or "?", r["target_version"] or "-",
+                 "An upgrade was interrupted" if r.get("interrupted") else "Being upgraded now" if r.get("upgrade_running") else r["reason"]]
+                for r in shown]))
+            if any(r["update_available"] for r in shown):
+                print("Upgrade one: pc apps upgrade <app>. All without big steps: pc apps upgrade --all")
+            for err in {r["history_error"] for r in rows if r.get("history_error")}:
+                print(err, file=sys.stderr)
+            return 0
+        else:
+            res = mgr.upgrade_app(app, skip_backup=bool(args.skip_backup), allow_major=bool(args.allow_major), **how)
+    except (KeyError, ValueError, RuntimeError, OSError) as exc:
+        message = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+        if as_json:
+            print(json.dumps({"ok": False, "app": app, "result": "refused", "error": message}, indent=2))
+        else:
+            print(f"Error: {message}", file=sys.stderr)
+        return 2
+    if as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        _print_upgrade_result(res)
+    return code_for(res)
 
 
 def _cmd_apps(args: argparse.Namespace) -> int:
@@ -4310,6 +4389,9 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             as_json=bool(getattr(args, "json", False)),
             config_path=cfg_path,
         )
+
+    if action in {"upgrade", "rollback"}:
+        return _apps_upgrade(ctrl, cfg_path, args)
 
     if action == "credentials":
         try:
@@ -6661,6 +6743,7 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
         print(f"Scheduled backups: {'ON' if st['enabled'] else off_hint}")
         if not st["apps"]:
             print("No deployed apps yet.")
+            _print_offsite_line(ctrl.offsite.status())
             return 0
         rows = [[
             r["app"], r["node_id"] or "-", r["schedule"] if r["enabled"] else "off", r["health"].upper(),
@@ -6677,6 +6760,7 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
             ct = r.get("last_container_test") or {}
             if r.get("container_test") and ct.get("result") in {"passed", "skipped"}:
                 print(f"  {r['app']}: container test {ct['result']}: {str(ct.get('detail') or '').splitlines()[0]}")
+        _print_offsite_line(ctrl.offsite.status())
         return 0
 
     target = str(getattr(args, "app", "") or "").strip()
@@ -6705,6 +6789,220 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
     return 0 if all(r.get("ok") for r in results) else 1
 
 
+def _print_offsite_line(st: dict[str, Any]) -> None:
+    from .app_backups import describe_age
+
+    if not st["configured"]:
+        print("Offsite copies: none. If this Master dies, its backups are gone too (pc backup offsite config --help)")
+        return
+    if st["policy_error"]:
+        print(f"Offsite copies: PAUSED. {st['policy_error']}")
+        return
+    when = describe_age(st["last_push_at"], time.time())
+    print(f"Offsite copies: {'ON' if st['enabled'] else 'OFF'}, to {st['target']['label']}, last complete run {when}")
+    if st["last_error"]:
+        print(f"  last error: {st['last_error']}")
+    if not st["key_saved"]:
+        print("  WARNING: the backup key is only on this Master. Without it the copies cannot be opened. "
+              "Save it now: pc backup offsite key")
+
+
+def _offsite_config(args: argparse.Namespace, mgr: Any) -> int:
+    import getpass
+
+    changes: dict[str, Any] = {}
+    kind = {"local": "local_dir"}.get(args.type or "", args.type)
+    if kind:
+        changes["type"] = kind
+    for key in ("path", "host", "port", "user", "endpoint", "region", "bucket", "prefix", "access_key_id"):
+        if getattr(args, key) is not None:
+            changes[key] = getattr(args, key)
+    if args.ssh_key is not None:
+        changes["key_file"] = args.ssh_key
+    if args.keep is not None:
+        changes["retention"] = args.keep
+    if args.address_style:
+        changes["path_style"] = args.address_style == "path"
+    for key in ("include_settings", "allow_http"):
+        if getattr(args, key):
+            changes[key] = getattr(args, key) == "on"
+    if args.enable or args.disable:
+        changes["enabled"] = bool(args.enable)
+    secret = ""
+    if args.secret_stdin:
+        secret = sys.stdin.read().strip()
+    elif kind == "s3" and sys.stdin.isatty():
+        secret = getpass.getpass("Secret access key (not shown; empty keeps the stored one): ").strip()
+    if changes or secret:
+        pol = mgr.configure(changes, s3_secret=secret)
+        print(f"Saved. Copies go to {pol.label}, {pol.retention} per app"
+              + (", with the cluster settings." if pol.include_settings else "."))
+    _print_offsite_line(mgr.status())
+    if changes or secret:
+        print("Next: pc backup offsite test, then: pc backup offsite push\n"
+              "A dashboard that is already running needs a restart, or Reload Config from Disk, to start copying by itself.")
+        st = mgr.status()
+        if sys.stdin.isatty() and sys.stdout.isatty() and not st["key_saved"] and not st["policy_error"]:
+            print()
+            _offsite_key(argparse.Namespace(enter="", saved=False, show=False), mgr, Path())
+    return 0
+
+
+def _offsite_key(args: argparse.Namespace, mgr: Any, cfg_path: Path) -> int:
+    from .backup_offsite import key_from_text, key_id
+    from .state_vault import init_vault_keyfile, validate_vault_keyfile
+
+    terminal = sys.stdin.isatty() and sys.stdout.isatty()
+    if args.enter:
+        dest = Path(args.enter).expanduser()
+        if terminal:
+            print("Type the key as you wrote it down. Spaces and small letters do not matter.")
+            text = input("Key: ")
+        else:
+            text = sys.stdin.read()
+        key = key_from_text(text)
+        if dest.exists():
+            if validate_vault_keyfile(str(dest), repo_root=REPO_ROOT).read_bytes() != key:
+                print(f"Error: {dest} holds another key. Choose a new file name.", file=sys.stderr)
+                return 1
+        else:
+            dest = init_vault_keyfile(str(dest), repo_root=REPO_ROOT, key_bytes=key)
+        cfg = mgr.controller.config
+        cfg.auto_update.backup_key_file = str(dest)
+        save_config(cfg, cfg_path)
+        mgr.mark_key_saved()  # it was just typed from a copy kept elsewhere
+        print(f"The key is correct and saved in {dest} (mode 0600). See what is stored: pc backup offsite list")
+        return 0
+    if args.saved:
+        mgr.mark_key_saved()
+        print("Noted: you have a copy of the backup key outside this Master.")
+        return 0
+    if not terminal and not args.show:
+        print("Error: the key is only shown on a terminal. In a script, use --show and mind where the output goes.",
+              file=sys.stderr)
+        return 2
+    text = mgr.key_text()
+    if not terminal:
+        print(text)
+        return 0
+    groups = text.split()
+    print("This key opens your offsite backups. Keep it in a password manager, or on paper, but not on this Master.\n"
+          "Anyone who has both the key and the copies can read your data.\n")
+    for i in range(0, len(groups), 7):
+        print("    " + " ".join(groups[i:i + 7]))
+    print("\nTo confirm that you saved it, type the last two groups from your copy (or press Enter to do this later).")
+    answer = "".join(input("Last two groups: ").split()).upper()
+    if answer != "".join(groups[-2:]):
+        print("Not confirmed. " + ("Compare your copy with the key above and run this again."
+                                   if answer else "The reminder stays until you run this again."))
+        return 1
+    mgr.mark_key_saved()
+    print("Confirmed. On a new Master you type it in with: pc backup offsite key --enter ~/.phonecluster/backup.key")
+    return 0
+
+
+def _offsite_pull_settings(args: argparse.Namespace, mgr: Any) -> int:
+    found = mgr.fetch_settings(str(args.app or ""))
+    if not found["ok"]:
+        print(f"Error: {found['error']}", file=sys.stderr)
+        return 1
+    print(f"Settings from {_ts_text(found['created_at'], time.time())}: {found['phones']} phones, {found['apps']} apps.")
+    print("They replace cluster.json, apps_state.json and the routes of this Master. Stop its dashboard first, and never\n"
+          "let the old Master run again beside it: both would control the same phones.")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("Re-run with --yes to confirm.", file=sys.stderr)
+            return 1
+        if input("Type 'yes' to replace them: ").strip().lower() != "yes":
+            print("Cancelled.")
+            return 1
+    done = mgr.apply_settings(found)
+    print(f"Done: {len(done['files'])} files restored. The previous ones are in {done['previous']}.\n"
+          "Check the Master's address in cluster.json, then start the dashboard and run: pc doctor")
+    return 0
+
+
+def _cmd_backup_offsite(args: argparse.Namespace) -> int:
+    from .app_backups import describe_age, describe_size
+
+    ctrl, cfg_path = _reliability_ctrl(args, saved_state_only=True)  # nothing here talks to a phone
+    mgr = ctrl.offsite
+    action = getattr(args, "offsite_action", None) or "status"
+    as_json = bool(getattr(args, "json", False))
+    app = str(getattr(args, "app", "") or "")
+    try:
+        if action == "config":
+            return _offsite_config(args, mgr)
+        if action == "key":
+            return _offsite_key(args, mgr, cfg_path)
+        if action == "pull" and args.settings:
+            return _offsite_pull_settings(args, mgr)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if action == "pull" and not (app and args.snapshot_id):
+        print("Error: name an app and a snapshot ID from `pc backup offsite list`, or use --settings.", file=sys.stderr)
+        return 2
+    if action == "status":
+        res = mgr.status()
+    elif action == "test":
+        res = mgr.test()
+    elif action == "push":
+        res = mgr.push(app or None)
+    elif action == "list":
+        res = mgr.list_remote(app or None)
+    else:
+        res = mgr.pull(app, args.snapshot_id, extract_to=args.extract_to or None)
+    ok = bool(res.get("ok", True))
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return 0 if ok else 1
+    now = time.time()
+    if action == "status":
+        _print_offsite_line(res)
+        if res["running"]:
+            print("  Copies are being made now.")
+        if res["apps"]:
+            print(_fmt_table(["APP", "COPIES", "LAST COPY", "STATE"], [
+                [name, str(row["copies"]), describe_age(row["last_synced_at"], now),
+                 "OLD" if row["stale"] else ("OK" if row["copies"] else "WAITING")] for name, row in res["apps"].items()]))
+    elif action == "test":
+        for step in res["steps"]:
+            print(f"{'OK  ' if step['ok'] else 'FAIL'}  {step['name']}" + (f": {step['detail']}" if step["detail"] else ""))
+        if ok:
+            print("Offsite copies can be stored and read back.")
+    elif action == "push":
+        for row in res["results"]:
+            state = "nothing new" if row["skipped"] else ("copied and read back" if row["ok"] else f"FAILED - {row['error']}")
+            print(f"{row['app']}: {state} ({row['snapshot_id']})")
+        if ok and not res["results"]:
+            print("There are no backups to copy yet. Make one: pc backup run")
+    elif action == "list":
+        rows = [[r["app"], r["snapshot_id"], describe_age(r["created_at"], now), describe_size(r["size_bytes"])]
+                for r in res["copies"]]
+        rows += [["(settings)", r["snapshot_id"], describe_age(r["created_at"], now), describe_size(r["size_bytes"])]
+                 for r in res["settings"]]
+        if rows:
+            print(_fmt_table(["APP", "SNAPSHOT ID", "MADE", "SIZE"], rows))
+        elif ok:
+            print("Nothing is stored there" + (f" for '{app}'." if app else "."))
+    elif ok:
+        print(f"{res['app']}: fetched and checked ({res['snapshot_id']})")
+        if res["extracted_to"]:
+            print(f"  Unpacked into {res['extracted_to']}. Copy it to the phone as described in the Setup Guide, "
+                  "\"Recovery on a new Master\".")
+        elif res["restorable"]:
+            print(f"  Bring the app back once its old phone is off: "
+                  f"pc failover restore {res['app']} --to <phone> --snapshot {res['snapshot_id']}")
+        else:
+            print(f"  Saved as {res['path']}.\n  This Master does not know the installation it belongs to, so it cannot be "
+                  "restored automatically.\n  Get the old settings back first (pc backup offsite pull --settings), or "
+                  "unpack it with --extract-to <new folder>.")
+    if not ok:
+        print(f"Error: {res['error']}", file=sys.stderr)
+    return 0 if ok else 1
+
+
 def _looks_like_archive(target: str) -> bool:
     from .backup_verify import _is_backup_archive_name
 
@@ -6715,6 +7013,8 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     action = getattr(args, "backup_action", None) or "status"
     if action in {"status", "run"}:
         return _cmd_app_backups(args, action)
+    if action == "offsite":
+        return _cmd_backup_offsite(args)
     from .backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups
     from .state_vault import validate_vault_keyfile
 
@@ -8212,6 +8512,26 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_apps_pin.add_argument("--refresh", action="store_true", help="Ask the registries again instead of using tag lists from the last 6 hours")
     p_apps_pin.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_pin.add_argument("--timeout", type=float, default=20.0, help="Per-request timeout in seconds (default: 20)")
+    p_apps_upg = apps_sub.add_parser(
+        "upgrade",
+        help="Show deployed apps that are behind the catalog, or upgrade them (with backup and automatic way back)",
+        description=(
+            "Without an app: list what runs and what the catalog has. With an app: download the new version, back up and check "
+            "the data, replace the app on its phone, and put the old version back if the new one does not work. "
+            "Exit codes: 0 done, 1 failed, 2 refused (nothing changed), 3 the old version runs again."
+        ),
+    )
+    p_apps_upg.add_argument("name", nargs="?", default="", help="The deployed app to upgrade")
+    p_apps_upg.add_argument("--check", action="store_true", help="Only compare the versions")
+    p_apps_upg.add_argument("--all", action="store_true", help="Every outdated app, one after another. Leaves out big steps, stops at the first failure")
+    p_apps_upg.add_argument("--skip-backup", action="store_true", help="Do not back up the app's data first (then there is no way back to it)")
+    p_apps_upg.add_argument("--allow-major", action="store_true", help="Also a big step that may not read the old data (read the app's release notes)")
+    p_apps_rbk = apps_sub.add_parser("rollback", help="Return an app to the version before its last upgrade (its files stay as they are now)")
+    p_apps_rbk.add_argument("name", help="The deployed app")
+    for p_up in (p_apps_upg, p_apps_rbk):
+        p_up.add_argument("--dry-run", action="store_true", help="Show the steps without doing them")
+        p_up.add_argument("--wait", type=int, default=0, metavar="SEC", help="How long the app may take to come up (30-3600, default: 300)")
+        p_up.add_argument("--json", action="store_true", help="Output raw JSON")
     p_apps_scf = apps_sub.add_parser("scaffold", help="Generate a Snap-confined, hardened custom app manifest in apps/custom/")
     p_apps_scf.add_argument("name", help="New custom app name (lowercase alphanumeric, '-' or '_')")
     p_apps_scf.add_argument("--image", required=True, help="Pinned Tier 3 Docker image (e.g. ghcr.io/org/app:1.2.3)")
@@ -8777,7 +9097,7 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_bench.add_argument("--json", action="store_true", help="Output raw JSON")
     p_bench.set_defaults(func=_cmd_bench)
 
-    p_bak = sub.add_parser("backup", help="Scheduled app backups: status, run now, verify by test restore; also off-site sync")
+    p_bak = sub.add_parser("backup", help="Scheduled app backups: status, run now, verify by test restore, encrypted offsite copies")
     bak_sub = p_bak.add_subparsers(dest="backup_action")
     p_bak_st = bak_sub.add_parser("status", help="Last backup, size and last verified time for each app")
     p_bak_st.add_argument("--json", action="store_true", help="Output raw JSON")
@@ -8794,7 +9114,65 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_bak_v.add_argument("--sha256", default="", help="Expected archive SHA-256 hex digest")
     p_bak_v.add_argument("--key-file", default="", help="External 0600 keyfile for PCENC1 encrypted archives")
     p_bak_v.add_argument("--json", action="store_true", help="Output raw JSON")
-    p_bak_s = bak_sub.add_parser("sync", help="Opt-in off-site backup sync via rclone or sftp (shell=False, zero secrets in argv)")
+    p_bak_o = bak_sub.add_parser(
+        "offsite", help="Encrypted, checked copies of the app backups on a drive, an SFTP server or S3 storage")
+    off_sub = p_bak_o.add_subparsers(dest="offsite_action")
+    p_off = off_sub.add_parser("config", help="Choose where the copies go", formatter_class=argparse.RawDescriptionHelpFormatter,
+                               epilog="""examples:
+  pc backup offsite config --type local --path /mnt/usb-backup/phonecluster
+  pc backup offsite config --type sftp --host u12345.your-storagebox.de --port 23 --user u12345 --path phonecluster
+  pc backup offsite config --type s3 --endpoint https://s3.eu-central-003.backblazeb2.com --region eu-central-003 \\
+      --bucket my-backups --access-key-id 0031234
+
+A backup key is needed first: pc auto-update backups init-key ~/.phonecluster/backup.key --enable-encryption""")
+    p_off.add_argument("--type", choices=["local", "sftp", "s3"], default=None, help="A mounted drive, SFTP, or S3 storage")
+    p_off.add_argument("--path", default=None, help="local: folder on the mounted drive; sftp: folder on the server")
+    p_off.add_argument("--host", default=None, help="sftp: server name")
+    p_off.add_argument("--port", type=int, default=None, help="sftp: port (default 22)")
+    p_off.add_argument("--user", default=None, help="sftp: login name")
+    p_off.add_argument("--ssh-key", default=None, help="sftp: private key file, mode 0600, without a passphrase")
+    p_off.add_argument("--endpoint", default=None, help="s3: address of the storage, https://...")
+    p_off.add_argument("--region", default=None, help="s3: region (default us-east-1; Cloudflare R2: auto)")
+    p_off.add_argument("--bucket", default=None, help="s3: bucket name")
+    p_off.add_argument("--prefix", default=None, help="s3: folder in the bucket (default: phonecluster)")
+    p_off.add_argument("--access-key-id", default=None, help="s3: access key ID. The secret is asked for, never an argument")
+    p_off.add_argument("--secret-stdin", action="store_true", help="s3: read the secret access key from standard input")
+    p_off.add_argument("--address-style", choices=["path", "host"], default=None,
+                       help="s3: bucket in the path (default, works almost everywhere) or in the host name")
+    p_off.add_argument("--allow-http", choices=["on", "off"], default=None, help="s3: http for storage in your own network")
+    p_off.add_argument("--keep", type=int, default=None, help="Copies to keep per app (default 7)")
+    p_off.add_argument("--include-settings", choices=["on", "off"], default=None,
+                       help="Also store cluster.json, the app list, routes and custom profiles, encrypted (default off)")
+    on_off = p_off.add_mutually_exclusive_group()
+    on_off.add_argument("--enable", action="store_true", help="Copy after each backup")
+    on_off.add_argument("--disable", action="store_true", help="Stop copying; keeps the settings and the copies")
+    p_off = off_sub.add_parser("status", help="Last copies per app, errors, and whether the key was saved")
+    p_off.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_off = off_sub.add_parser("test", help="Store, read back and delete a tiny file")
+    p_off.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_off = off_sub.add_parser("push", help="Copy what is missing now")
+    p_off.add_argument("app", nargs="?", default="", help="App name (omit for all)")
+    p_off.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_off = off_sub.add_parser("list", help="What is stored there. Works on a new Master too")
+    p_off.add_argument("app", nargs="?", default="", help="App name (omit for all)")
+    p_off.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_off = off_sub.add_parser("pull", help="Fetch and check one copy, ready for `pc failover restore`")
+    p_off.add_argument("app", nargs="?", default="", help="App name (with --settings: optionally a snapshot ID)")
+    p_off.add_argument("snapshot_id", nargs="?", default="", help="Snapshot ID from `pc backup offsite list`")
+    p_off.add_argument("--extract-to", default="", help="Unpack the app's files into this new folder instead")
+    p_off.add_argument("--settings", action="store_true", help="Fetch the settings of the old Master and use them here")
+    p_off.add_argument("--yes", action="store_true", help="With --settings: do not ask before replacing files")
+    p_off.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_off = off_sub.add_parser("key", help="Show the backup key to save it elsewhere, or type it in on a new Master")
+    p_key = p_off.add_mutually_exclusive_group()
+    p_key.add_argument("--show", action="store_true", help="Print the key even if the output is not a terminal")
+    p_key.add_argument("--saved", action="store_true", help="Record that you keep a copy of the key file elsewhere")
+    p_key.add_argument("--enter", metavar="FILE", default="", help="Type in the saved key and store it in this new file")
+    p_bak_s = bak_sub.add_parser(
+        "sync", help="Older: copy a whole folder with rclone or sftp, as it is. For app backups use `offsite`",
+        description="Copies a folder of archives with rclone or sftp, unchecked and not encrypted by itself. "
+                    "For the app backups use `pc backup offsite`: it encrypts, reads every copy back, keeps several "
+                    "versions, runs by itself after each backup and can restore on a new Master.")
     p_bak_s.add_argument("--backend", choices=["rclone", "sftp"], required=True, help="Off-site sync backend")
     p_bak_s.add_argument("--dest", required=True, help="Remote destination path")
     p_bak_s.add_argument("--source-dir", default="", help="Local backup directory (default: ~/.phonecluster/vault)")

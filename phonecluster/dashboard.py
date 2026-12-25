@@ -135,6 +135,7 @@ LOG = logging.getLogger("phonecluster.dashboard")
 
 MAX_DASHBOARD_BODY = 2 * 1024 * 1024
 MAX_PAIR_COMPLETE_BODY = 64 * 1024
+OFFSITE_TEST_MAX_SEC = 25
 MAX_CUSTOM_SERVICES = 64
 MAX_CLUSTER_NODES = 256
 MAX_GATEWAY_RULES = 500
@@ -824,7 +825,7 @@ function scriptMissing() {
   .lcd-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 16px; margin-top: 9px; font-size: 0.82rem; font-weight: 600; }
   .lcd-foot .pill { background: transparent; border: none; color: inherit; padding: 0; font-size: inherit; }
   .quick-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; padding: 10px 2px 0; }
-  .quick-strip button { background: var(--surface-2); border-radius: 14px; padding: 8px 12px; font-size: 0.9rem; }
+  .quick-strip button { background: var(--surface-2); border-radius: 14px; padding: 8px 12px; font-size: 0.9rem; min-width: 0; white-space: normal; }
   [data-theme="light"] .quick-strip button { background: var(--surface); }
   .quick-strip button.go { background: #1f7a45; border-color: transparent; color: #fff; }
   .quick-strip button.go:hover { background: #238a4e; }
@@ -835,6 +836,7 @@ function scriptMissing() {
   .att-text { flex: 1 1 200px; min-width: 0; }
   .att-text strong::before { content: ''; display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 3px; background: var(--warn); }
   .att-item.bad .att-text strong::before { background: var(--bad); border-radius: 50%; }
+  .att-item.info .att-text strong::before { background: var(--muted); }
   .att-item .hint { margin: 1px 0 0 17px; overflow-wrap: anywhere; }
   .att-item .row { margin: 0 0 0 11px; gap: 4px; }
   .progress { height: 6px; border-radius: 6px; background: var(--surface-3); overflow: hidden; margin: 2px 0 12px; }
@@ -1048,6 +1050,15 @@ function scriptMissing() {
   .search-label { font-weight: 600; overflow-wrap: anywhere; }
   .search-hint { color: var(--muted); font-size: 0.85rem; overflow-wrap: anywhere; }
   .search-flash { outline: 3px solid var(--accent-fill); outline-offset: 3px; transition: outline-color 1.2s; }
+  .backup-card { max-width: 640px; overflow-wrap: anywhere; }
+  .backup-card h3 { margin: 18px 0 6px; font-size: 1.05rem; }
+  .backup-card h3:focus { outline: none; }
+  .backup-card p { margin: 6px 0; }
+  .copy-list { list-style: none; margin: 10px 0 0; padding: 0; }
+  .copy-list > li { padding: 10px 0; border-top: 1px solid var(--border); }
+  .copy-list .row { margin: 0; gap: 6px 10px; }
+  .attest { display: flex; gap: 11px; align-items: flex-start; padding: 11px 0; border-top: 1px solid var(--border); cursor: pointer; color: var(--fg); font-size: 1rem; font-weight: 400; }
+  .attest input { flex: none; width: 20px; height: 20px; min-height: 0; margin: 2px 0 0; padding: 0; }
   .phone-card { max-width: 780px; }
   .phone-card h2 { font-size: 1.4rem; }
   .phone-card h3 { margin: 22px 0 8px; font-size: 1.05rem; }
@@ -1078,6 +1089,141 @@ function scriptMissing() {
   .login-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .login-row code { background: var(--surface-3); border-radius: 7px; padding: 3px 9px; user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; max-width: 100%; }
 
+  /* ---- Splitting an app or a model over phones ---- */
+  .split-card { max-width: 760px; }
+  .split-steps { display: flex; gap: 6px; list-style: none; margin: 2px 0 12px; padding: 0; font-size: 0.84rem; color: var(--muted); }
+  .split-steps li { flex: 1 1 0; padding: 0 0 5px; border-bottom: 3px solid var(--border); }
+  .split-steps li[aria-current] { color: var(--fg); font-weight: 700; border-color: var(--accent-fill); }
+  [data-theme="contrast"] .split-steps li:not([aria-current]) { border-color: #6b6b6b; }
+  #split-form .field { margin: 10px 0; }
+  #split-form textarea { width: 100%; }
+  #split-yaml { min-height: 210px; }
+  #split-env { min-height: 90px; }
+  .split-more { margin: 8px 0; font-size: 0.9rem; }
+  .split-more > summary { cursor: pointer; color: var(--accent); width: fit-content; padding: 3px 0; }
+  .split-more.warn { background: var(--warn-bg); border-radius: 12px; padding: 8px 13px; }
+  .split-more.warn > summary { color: var(--warn); font-weight: 700; }
+  .split-check { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; font-size: 0.9rem; overflow-wrap: anywhere; cursor: pointer; }
+  .split-check input { width: 1.05rem; height: 1.05rem; margin: 0.15em 0 0; flex: none; }
+  .split-error { background: var(--bad-bg); border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent); border-radius: 12px; padding: 10px 13px; margin: 10px 0; font-size: 0.9rem; }
+  .split-error-text { white-space: pre-line; overflow-wrap: anywhere; }
+  .split-parts-pick { border: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0 18px; }
+  .split-parts-pick legend { padding: 0; font-weight: 700; }
+  .split-problem { color: var(--bad); font-size: 0.88rem; overflow-wrap: anywhere; }
+  .split-actions { margin: 14px 0 0; }
+  .split-actions .primary { margin-left: auto; }
+  .split-foot { margin: 8px 0 0; }
+  .split-foot.split-problem { color: var(--bad); }
+  .split-summary { font-size: 1.1rem; margin: 4px 0 8px; overflow-wrap: anywhere; }
+  .split-summary:focus { outline: none; }
+  .split-phones, .split-parts { list-style: none; margin: 0; padding: 0; }
+  .split-phone { border: 1px solid var(--border); border-radius: 14px; background: var(--surface-3); padding: 11px 13px; margin: 0 0 10px; }
+  .split-phone.none { border: 1px dashed var(--bad); }
+  .split-phone-head { display: flex; align-items: center; gap: 11px; }
+  .split-phone-name { min-width: 0; line-height: 1.3; overflow-wrap: anywhere; }
+  .split-phone-name strong { display: block; font-family: var(--font-head); }
+  .split-phone-name .hint { margin: 0; font-size: 0.84rem; }
+  .split-handset { flex: none; width: 21px; height: 34px; border-radius: 6px; border: solid var(--shell); border-width: 5px 3px 7px; background: var(--lcd); }
+  [data-theme="contrast"] .split-handset { border-color: var(--shell-hi); }
+  .split-phone.none .split-handset { background: var(--lcd-off); transform: rotate(-6deg); }
+  .split-bar { display: flex; gap: 2px; height: 9px; margin: 9px 0 2px; border-radius: 5px; overflow: hidden; background: var(--surface-2); }
+  .split-bar span { background: var(--c-mem); }
+  .split-bar.over span { background: var(--bad); }
+  .split-part { display: flex; gap: 11px; padding: 10px 0 0; margin-top: 10px; border-top: 1px solid var(--border); }
+  .split-part.plain { border: none; margin: 0; padding-top: 6px; }
+  .split-part .app-icon { width: 34px; height: 34px; border-radius: 10px; font-size: 0.82rem; flex: none; }
+  .split-part-main { min-width: 0; flex: 1; }
+  .split-part-main > .hint { margin: 0; overflow-wrap: anywhere; font-size: 0.82rem; }
+  .split-part-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+  .split-part-top .hint { margin: 0; }
+  .split-facts { font-size: 0.86rem; overflow-wrap: anywhere; margin-top: 2px; }
+  .split-part .split-more { margin: 3px 0 0; font-size: 0.86rem; }
+  .split-tune { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 20px; padding: 4px 0; }
+  .split-tune .field { width: 150px; }
+  .split-skipped .split-check { padding: 0; }
+  .split-layers { display: flex; gap: 3px; margin: 6px 0 14px; }
+  .split-layers span { flex: 1 1 0; min-width: 42px; overflow: hidden; background: var(--lcd); color: var(--lcd-ink); padding: 7px 9px; line-height: 1.25; }
+  .split-layers span:first-child { border-radius: 10px 0 0 10px; } .split-layers span:last-child { border-radius: 0 10px 10px 0; }
+  .split-layers span:only-child { border-radius: 10px; }
+  .split-layers b { display: block; font: 700 1.1rem/1.2 var(--font-head); }
+  .split-layers i { display: block; font-style: normal; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .split-asks { margin: 10px 0 0; }
+
+  /* ---- Cluster map ---- */
+  .topo-problems { list-style: none; margin: 0 0 12px; padding: 0; font-size: 0.92rem; }
+  .topo-problems li { padding: 3px 0 3px 17px; position: relative; overflow-wrap: anywhere; }
+  .topo-problems li::before { content: ''; position: absolute; left: 0; top: 0.72em; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
+  .topo-problems li.bad::before { background: var(--bad); border-radius: 2px; }
+  .topo-problems li.warn::before { background: var(--warn); }
+  .topo-legend { display: flex; flex-wrap: wrap; gap: 3px 18px; margin: 10px 0 0; font-size: 0.82rem; color: var(--muted); }
+  .topo-legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .topo-legend i { width: 24px; border-top: 3px solid var(--shell-hi); }
+  .topo-legend i.wifi { border-top-style: dotted; }
+  .topo-legend i.need { border-top: 2px solid var(--accent); }
+  .topo-legend i.bad { border-top: 2px dashed var(--bad); }
+  .topo-svg { display: block; max-width: 100%; font-family: var(--font-ui); touch-action: manipulation; }
+  .topo-svg text { font-size: 12px; pointer-events: none; user-select: none; -webkit-user-select: none; }
+  .topo-svg .mid { text-anchor: middle; }
+  .topo-svg .shell { fill: var(--shell); stroke: var(--shell-hi); }
+  .topo-svg .part { fill: var(--shell-hi); }
+  .topo-svg .pins { stroke: var(--shell-hi); stroke-width: 4; stroke-dasharray: 3 3; }
+  .topo-svg .scr { fill: var(--scr); }
+  .topo-svg .ink { fill: var(--ink); }
+  .topo-svg .strong, .topo-svg .name { font-weight: 700; font-size: 13px; font-family: var(--font-head); }
+  .topo-svg .small { font-size: 11px; font-weight: 600; }
+  .topo-svg .glyph { fill: none; stroke: var(--ink); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .topo-svg .fill { fill: var(--ink); }
+  .topo-master, .topo-phone { --scr: var(--lcd); --ink: var(--lcd-ink); }
+  .topo-phone.warm { --scr: var(--lcd-warm); }
+  .topo-phone.off { --scr: var(--lcd-off); --ink: var(--fg); }
+  .topo-svg .name, .topo-svg .state { paint-order: stroke; stroke: var(--surface); stroke-width: 5; stroke-linejoin: round; }
+  .topo-svg .name { fill: var(--fg); }
+  .topo-svg .state { fill: var(--muted); }
+  .topo-svg .state.warn { fill: var(--warn); } .topo-svg .state.bad { fill: var(--bad); font-weight: 700; }
+  .topo-svg .area { fill: transparent; }
+  .topo-svg [role="button"] { cursor: pointer; outline: none; }
+  .topo-svg .topo-hit:hover .shell { stroke: var(--accent); }
+  .topo-svg .topo-hit:focus-visible .area { stroke: var(--focus); stroke-width: 3; }
+  .topo-app .line { fill: transparent; }
+  .topo-app .dot { fill: var(--ink); stroke: var(--ink); stroke-width: 1.5; }
+  .topo-app.stopped .dot, .topo-app.off .dot, .topo-app.unknown .dot, .topo-app.lost .dot { fill: none; }
+  .topo-app:hover .line { fill: color-mix(in srgb, var(--ink) 14%, transparent); }
+  .topo-app.near .line { fill: color-mix(in srgb, var(--ink) 16%, transparent); stroke: var(--ink); }
+  .topo-app.me .line { fill: var(--ink); }
+  .topo-app.me .ink { fill: var(--scr); font-weight: 700; }
+  .topo-app.me .dot { fill: var(--scr); stroke: var(--scr); }
+  .topo-app.dim { opacity: 0.7; }
+  .topo-app:focus-visible .line { stroke: var(--focus); stroke-width: 3; }
+  .topo-phone:not(.off) .topo-app:focus-visible .line { stroke: var(--ink); stroke-width: 2.5; }
+  .topo-app.lost { --ink: var(--fg); --scr: var(--surface); }
+  .topo-app.lost .line { stroke: var(--border-hi); stroke-dasharray: 4 3; }
+  .topo-app.lost.near .line, .topo-app.lost:focus-visible .line { stroke-dasharray: none; stroke: var(--focus); }
+  .topo-svg .alarm { fill: var(--bad); stroke: var(--surface); }
+  .topo-svg .alarm-text { fill: var(--surface); font-weight: 800; font-size: 12px; }
+  .topo-svg .tray { fill: none; stroke: var(--border-hi); stroke-width: 1.5; stroke-dasharray: 6 5; }
+  .topo-svg .tray-title { fill: var(--muted); font-weight: 600; }
+  .topo-cables path { fill: none; stroke: var(--shell-hi); stroke-width: 4; stroke-linecap: round; }
+  .topo-cables .wifi { stroke-dasharray: 0.1 6.2; }
+  .topo-cables .cut { stroke: var(--bad); stroke-width: 3; }
+  .wire path { fill: none; stroke: var(--accent); stroke-width: 1.5; opacity: 0.55; }
+  .wire circle { fill: var(--accent); }
+  .wire.dim { opacity: 0.25; }
+  .wire.bad path { stroke: var(--bad); stroke-width: 2.2; stroke-dasharray: 6 4; opacity: 1; }
+  .wire.bad circle { fill: var(--bad); }
+  .wire.on path { stroke-width: 3; opacity: 1; }
+  .wire.on:not(.bad) path { stroke-dasharray: 100; animation: wire-in .45s var(--ease); }
+  .wire.on.user:not(.bad) path { stroke: var(--accent-2); } .wire.on.user:not(.bad) circle { fill: var(--accent-2); }
+  @keyframes wire-in { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+  .topo-info { position: sticky; bottom: calc(var(--tabbar-h) + 8px); z-index: 5; margin: 10px 0 0; padding: 10px 13px 12px; border: 1px solid var(--border-hi); border-radius: 14px; background: var(--surface-2); box-shadow: var(--shadow-pop); }
+  .topo-info-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+  .topo-info-head .hint { margin: 0; }
+  .topo-info-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; max-height: 5.6rem; overflow-y: auto; }
+  .topo-info-row .hint { margin: 0; }
+  .topo-info-row button { overflow-wrap: anywhere; }
+  .topo-info-label { font-size: 0.84rem; font-weight: 700; padding-left: 9px; border-left: 4px solid var(--accent); }
+  .topo-info-row.users .topo-info-label { border-color: var(--accent-2); }
+  #topo-list ul { overflow-wrap: anywhere; }
+
   /* ---- Empty, locked and loading states ---- */
   .empty-state { text-align: center; padding: 26px 16px; }
   .empty-icon { font-size: 1.7rem; line-height: 1; width: 58px; height: 84px; margin: 0 auto 14px; border-radius: 12px; display: grid; place-items: center;
@@ -1099,6 +1245,8 @@ function scriptMissing() {
   .svc-sub { color: var(--muted); font-size: 0.78rem; }
   .svc-actions { white-space: nowrap; }
   .svc-actions button { margin: 2px 0; }
+  .rel-table .svc-actions > * { margin-right: 4px; white-space: nowrap; }
+  @media (max-width: 1100px) { .rel-table .svc-actions, .rel-table .svc-actions > * { white-space: normal; } }
   .svc-more { display: inline-block; vertical-align: top; }
   .svc-more > summary {
     display: inline-block; list-style: none; cursor: pointer; margin: 2px 0; padding: 5px 11px; border: 1px solid transparent; border-radius: var(--radius-s);
@@ -1276,6 +1424,8 @@ function scriptMissing() {
     .svc-table td.svc-actions { white-space: normal !important; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
     .svc-table td { white-space: normal; }
     .svc-table .svc-actions button { margin: 0; }
+    .rel-table td.svc-actions { grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); }
+    .rel-table .svc-actions > * { margin-right: 0; }
     .svc-more { text-align: center; }
     .svc-more[open] { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
     .svc-more > summary { grid-column: 1 / -1; padding: 7px 0; }
@@ -1317,6 +1467,16 @@ function scriptMissing() {
   </div>
 </div>
 
+<div id="backup-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="backup-title" hidden onclick="if(event.target===this)closeBackupDialog()">
+  <div class="modal-card backup-card">
+    <div class="row" style="justify-content:space-between; margin-bottom:4px; gap:8px; flex-wrap:nowrap; align-items:flex-start;">
+      <h2 id="backup-title" style="margin:0; flex:1 1 0; min-width:0;">Backups</h2>
+      <button id="backup-close" class="small ghost" onclick="closeBackupDialog()" aria-label="Close">✕</button>
+    </div>
+    <div id="backup-body"></div>
+  </div>
+</div>
+
 <div id="phone-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="phone-title" hidden onclick="if(event.target===this)closePhonePage()">
   <div class="modal-card phone-card">
     <div class="row" style="justify-content:space-between; margin-bottom:4px; gap:8px; flex-wrap:wrap;">
@@ -1328,6 +1488,28 @@ function scriptMissing() {
       </div>
     </div>
     <div id="phone-body"></div>
+  </div>
+</div>
+
+<div id="upgrade-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="upgrade-title" hidden onclick="if(event.target===this)closeUpgradeDialog()">
+  <div class="modal-card">
+    <div class="row" style="justify-content:space-between; margin-bottom:6px; gap:8px; flex-wrap:nowrap;">
+      <h2 id="upgrade-title" style="margin:0; min-width:0; overflow-wrap:anywhere;" tabindex="-1">Version</h2>
+      <button id="upgrade-close" class="small ghost" onclick="closeUpgradeDialog()" aria-label="Close version dialog">✕</button>
+    </div>
+    <div id="upgrade-body" aria-live="polite"></div>
+  </div>
+</div>
+
+<div id="split-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="split-title" hidden>
+  <div class="modal-card split-card">
+    <div class="row" style="justify-content:space-between; margin-bottom:6px; flex-wrap:nowrap;">
+      <h2 id="split-title" style="margin:0;">Split a big app</h2>
+      <button class="small ghost" onclick="closeSplitDialog()" aria-label="Close this window">✕</button>
+    </div>
+    <ol id="split-steps" class="split-steps"><li>1. Describe it</li><li>2. Check the plan</li></ol>
+    <div id="split-form"></div>
+    <div id="split-plan" hidden></div>
   </div>
 </div>
 
@@ -1538,6 +1720,19 @@ function scriptMissing() {
 
       <div id="nodes-grid" class="nodes-grid"><div class="card skeleton" aria-hidden="true"><i></i><i></i><i></i></div></div>
 
+      <details id="topo-card" class="card">
+        <summary><strong>Cluster map</strong> <span class="hint">(which app is where, and which other apps it needs)</span></summary>
+        <ul id="topo-problems" class="topo-problems" aria-live="polite"></ul>
+        <p id="topo-quiet" class="hint" hidden>Choose an app to see what it needs. Without a choice only broken links are drawn, because there are many.</p>
+        <div id="topo-map"></div>
+        <div id="topo-info" class="topo-info" aria-live="polite" hidden></div>
+        <div class="topo-legend">
+          <span><i></i> USB</span><span><i class="wifi"></i> Wi-Fi</span><span><i class="need"></i> needs the app at the dot</span><span><i class="bad"></i> cannot reach it</span>
+        </div>
+        <details class="split-more"><summary>As a list</summary><div id="topo-list"></div></details>
+        <button class="small" onclick="loadTopology()">Refresh the map</button>
+      </details>
+
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:10px;">
           <h2 style="margin:0;">Jobs and processes</h2>
@@ -1607,8 +1802,10 @@ function scriptMissing() {
         </div>
         <p class="hint" style="margin-top:0;">Scheduled backups are checked by restoring them into a throwaway folder. If a phone stays offline, apps without data move automatically; apps with data wait for <code class="mono">pc failover restore &lt;app&gt; --to &lt;node&gt;</code>. Settings: <code class="mono">"backups"</code> and <code class="mono">"failover"</code> in cluster.json.</p>
         <div id="reliability-chips" class="row" style="margin:0 0 8px 0;"></div>
+        <div id="reliability-waiting" style="margin-bottom:8px;"></div>
         <div id="reliability-backups" class="hint">Log in to see backup and failover status.</div>
-        <div id="reliability-waiting" style="margin-top:8px;"></div>
+        <div id="reliability-offsite" style="margin-top:10px;"></div>
+        <div id="offsite-test-result" class="hint" role="status"></div>
         <div id="reliability-events" style="margin-top:8px;"></div>
       </div>
       <div class="card" id="radios-card">
@@ -1630,6 +1827,8 @@ function scriptMissing() {
           <h2 style="margin:0;">Deploy an app or stack</h2>
           <div class="row" style="margin:0;">
             <button class="small" onclick="openImportCard('compose')">+ Import Compose / Custom</button>
+            <button id="btn-split-app" class="small" onclick="openSplitDialog('compose')">Split a big app</button>
+            <button id="btn-split-model" class="small" onclick="openSplitDialog('model')">Split an AI model</button>
             <button class="small" onclick="loadAppCatalog()">Refresh catalog</button>
           </div>
         </div>
@@ -3365,7 +3564,7 @@ function _makeCopyable(el, text, okMsg) {
 }
 
 function _syncModalBodyLock() {
-  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'app-detail'];
+  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'backup-modal', 'upgrade-modal', 'split-modal', 'app-detail'];
   const anyOpen = modalIds.some(id => {
     const el = document.getElementById(id);
     return Boolean(el && !el.hidden);
@@ -3374,7 +3573,7 @@ function _syncModalBodyLock() {
 }
 
 function _activeTopModal() {
-  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'app-detail']) {
+  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'backup-modal', 'upgrade-modal', 'split-modal', 'app-detail']) {
     const el = document.getElementById(id);
     if (el && !el.hidden) return el;
   }
@@ -4077,7 +4276,12 @@ function scrubSensitiveDom(scrubFleet) {
   const toastMsg = document.getElementById('toast-msg');
   if (toastMsg) toastMsg.textContent = '';
   if (_phonePageId) closePhonePage();
+  closeBackupDialog();
+  _relData = null;
   closeAppDetail();
+  clearAppUpgrades();
+  closeSplitDialog();
+  clearTopology();
   closeNodeTlsEditor();
   if (_wave1LogAbort) {
     try { _wave1LogAbort.abort(); } catch (_e) { /* already aborted */ }
@@ -4140,6 +4344,8 @@ function scrubSensitiveDom(scrubFleet) {
   const relBak = document.getElementById('reliability-backups');
   if (relBak) { relBak.replaceChildren(); relBak.textContent = 'Log in to see backup and failover status.'; }
   document.getElementById('reliability-waiting')?.replaceChildren();
+  document.getElementById('reliability-offsite')?.replaceChildren();
+  document.getElementById('offsite-test-result')?.replaceChildren();
   document.getElementById('reliability-events')?.replaceChildren();
   document.getElementById('radios-chips')?.replaceChildren();
   const radBr = document.getElementById('radios-bridges');
@@ -4622,8 +4828,13 @@ function initPreferences() {
       if (searchModal && !searchModal.hidden) { closeSearch(); return; }
       const modal = document.getElementById('shortcuts-modal');
       if (modal && !modal.hidden) { toggleShortcutsModal(false); return; }
+      const upg = document.getElementById('upgrade-modal');
+      if (upg && !upg.hidden) { closeUpgradeDialog(); return; }
       const phone = document.getElementById('phone-modal');
       if (phone && !phone.hidden) { closePhonePage(); return; }
+      if (_relDialog) { closeBackupDialog(); return; }
+      const split = document.getElementById('split-modal');
+      if (split && !split.hidden) { closeSplitDialog(); return; }
       const detail = document.getElementById('app-detail');
       if (detail && !detail.hidden) { closeAppDetail(); return; }
       const tlsEd = document.getElementById('node-tls-editor');
@@ -4863,7 +5074,7 @@ function selectTab(name, opts) {
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
-  if (name === 'apps') { loadDeployedServices(); loadReliabilityPanel(); loadRadiosPanel(); }
+  if (name === 'apps') { loadDeployedServices(); loadAppUpgrades(); loadReliabilityPanel(); loadRadiosPanel(); }
   if (name === 'deploy') {
     if (appCatalogCache.length && !_catalogLast) renderAppCatalog();  // the cards trimAppCatalog() took off
     loadAppCatalog();
@@ -9329,6 +9540,7 @@ const _REL_TONE = { ok: 'ok', unverified: 'warn', pending: 'neutral', retrying: 
 const _REL_MODE = { auto: 'moves automatically', manual: 'alert + restore offer', auto_restore: 'auto-restores from backup', pinned: 'pinned, stays down' };
 
 function renderReliabilityPanel(data) {
+  _relData = data;
   const b = (data && data.backups) || {};
   const f = (data && data.failover) || {};
   const now = Number(b.now || f.now || Date.now() / 1000);
@@ -9357,10 +9569,11 @@ function renderReliabilityPanel(data) {
     } else {
       const box = _usbhEl('div');
       box.style.overflowX = 'auto';
-      const table = _usbhEl('table');
+      const table = _usbhEl('table', 'svc-table rel-table');
       const thead = _usbhEl('thead');
       const hr = _usbhEl('tr');
-      ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Verified copy', 'If its phone dies', ''].forEach(h => hr.appendChild(_usbhEl('th', '', h)));
+      const heads = ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Verified copy', 'If its phone dies', ''];
+      heads.forEach(h => hr.appendChild(_usbhEl('th', '', h)));
       thead.appendChild(hr);
       table.appendChild(thead);
       const tb = _usbhEl('tbody');
@@ -9406,10 +9619,10 @@ function renderReliabilityPanel(data) {
         const modeTd = _usbhEl('td', '', needsFence ? 'alert + restore offer' : (_REL_MODE[modes[r.app]] || '-'));
         if (needsFence) modeTd.title = 'Automatic restore needs "fencing": "operator" in this app\'s failover settings';
         tr.appendChild(modeTd);
-        const act = _usbhEl('td');
+        const act = _usbhEl('td', 'svc-actions');
         const job = jobs[r.app];
         if (job && job.state === 'running') {
-          act.appendChild(_usbhPill('warn', ({ backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…' }[job.kind] || 'Working…')));
+          act.appendChild(_usbhPill('warn', ({ backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…', upgrade: 'Upgrading…', rollback: 'Going back…' }[job.kind] || 'Working…')));
         } else {
           if (r.deployed && r.health !== 'off') {
             const bBtn = _usbhEl('button', 'small', 'Back up now');
@@ -9420,18 +9633,24 @@ function renderReliabilityPanel(data) {
           if (r.archives) {
             const vBtn = _usbhEl('button', 'small', 'Check');
             vBtn.title = 'Test-restore the newest backup of ' + r.app + ' into a throwaway folder';
-            vBtn.style.marginLeft = '4px';
             vBtn.addEventListener('click', () => startReliabilityAction('/api/backup/verify', { app: r.app }, 'Checking the newest backup of ' + r.app));
             act.appendChild(vBtn);
           }
           if (job && job.state === 'failed') {
             const fail = _usbhPill('bad', 'Last ' + job.kind + ' failed');
             fail.title = job.error || '';
-            fail.style.marginLeft = '4px';
             act.appendChild(fail);
           }
         }
+        if (r.archives || r.health !== 'off') {
+          const sBtn = _usbhEl('button', 'small', 'See backups');
+          sBtn.title = 'Which backups of ' + r.app + ' exist and which can be restored';
+          sBtn.dataset.relKey = 'copies:' + r.app;
+          sBtn.addEventListener('click', () => openBackupDialog('copies', r.app));
+          act.appendChild(sBtn);
+        }
         tr.appendChild(act);
+        Array.from(tr.children).forEach((td, i) => { if (i && heads[i]) td.dataset.label = heads[i]; });
         tb.appendChild(tr);
       });
       table.appendChild(tb);
@@ -9447,7 +9666,11 @@ function renderReliabilityPanel(data) {
       if (p.uncertain_target) {
         line.appendChild(_usbhPill('bad', 'CHECK BOTH COPIES'));
         line.appendChild(document.createTextNode(' ' + p.app + ' on ' + p.from_node + ' and ' +
-          p.uncertain_target + '. The destination is unconfirmed. Automatic retries are paused.'));
+          p.uncertain_target + '. The destination is unconfirmed. Automatic retries are paused. '));
+        const cBtn = _usbhEl('button', 'small', 'Check both copies…');
+        cBtn.dataset.relKey = 'incident:' + p.app;
+        cBtn.addEventListener('click', () => openBackupDialog('incident', p.app));
+        line.appendChild(cBtn);
         waiting.appendChild(line);
         return;
       }
@@ -9493,6 +9716,405 @@ function renderReliabilityPanel(data) {
       });
       evWrap.appendChild(ul);
     }
+  }
+  renderOffsiteLine();
+  if (_relDialog && _relDialog.kind === 'copies') {
+    const busy = _copiesBusy(_relDialog.app);
+    if (_relDialog.wasBusy && !busy) loadCopies(); else renderCopies();
+    _relDialog.wasBusy = Boolean(busy);
+  }
+}
+
+let _relData = null;         // the last answer of /api/reliability
+let _relDialog = null;       // the open dialog: the backups of one app, or its interrupted move
+let _relReturnFocus = null;
+let _relReturnKey = '';
+const _LOGIN_NEEDED = 'This needs dashboard login. Turn it on with: pc dashboard-login on';
+
+function _offsite() {
+  const o = _relData && _relData.offsite;
+  return o && o.configured ? o : null;
+}
+
+function renderOffsiteLine() {
+  const wrap = document.getElementById('reliability-offsite');
+  if (!wrap) return;
+  const now = Number((_relData && _relData.backups && _relData.backups.now) || Date.now() / 1000);
+  const o = _offsite();
+  const frag = document.createDocumentFragment();
+  const line = _usbhEl('div', 'row');
+  line.style.margin = '0';
+  const btn = (label, fn, key) => {
+    const b = _usbhEl('button', 'small', label);
+    b.dataset.key = key;
+    b.onclick = fn;
+    line.appendChild(b);
+    return b;
+  };
+  if (!o) {
+    line.appendChild(_usbhPill('neutral', 'No offsite copies'));
+    line.appendChild(_usbhEl('span', 'hint', 'All backups are on the Master. A copy in another place also survives fire, theft and a broken Master. Set it up on the Master with pc backup offsite config'));
+    btn('Copy command', () => copyText('pc backup offsite config', 'Copied: pc backup offsite config'), 'off-cmd');
+    frag.appendChild(line);
+    patchInto(wrap, frag);
+    return;
+  }
+  const stale = Object.entries(o.apps || {}).filter(([, a]) => a && a.stale).map(([name]) => name);
+  const problems = [
+    o.policy_error && 'Settings problem: ' + o.policy_error,
+    o.last_error && 'Last copy failed: ' + o.last_error,
+    stale.length && 'Offsite copy too old: ' + stale.join(', '),
+    o.key_saved === false && 'Keep a copy of the backup key somewhere else too. Without it nobody can open the offsite copies if the Master is lost.',
+  ].filter(Boolean);
+  const target = o.target || {};
+  line.appendChild(_usbhPill(problems.length ? 'warn' : (o.enabled === false ? 'neutral' : 'ok'),
+    o.enabled === false ? 'Offsite copies: off' : 'Offsite copies'));
+  line.appendChild(_usbhEl('span', '', (target.label || target.type || 'Offsite') + ', last copy ' + _relAge(o.last_push_at, now)));
+  if (o.running) {
+    line.appendChild(_usbhPill('warn', 'Copying…'));
+  } else {
+    const all = btn('Copy all offsite now', () => startReliabilityAction('/api/backup/offsite/push', {}, 'Copying all backups offsite'), 'off-all');
+    const test = btn('Test', () => testOffsite(), 'off-test');
+    test.title = 'Check that the Master can write to, read from and clean up at the offsite place';
+    if (!_relData.can_restore) {
+      all.disabled = test.disabled = true;
+      line.appendChild(_usbhEl('span', 'hint', _LOGIN_NEEDED));
+    }
+  }
+  frag.appendChild(line);
+  problems.forEach(text => frag.appendChild(_usbhEl('p', 'hint', text)));
+  patchInto(wrap, frag);
+}
+
+async function testOffsite() {
+  const current = appRequestGuard();
+  const show = nodes => document.getElementById('offsite-test-result')?.replaceChildren(...nodes);
+  await withBusyAction('offsite-test', null, '', async () => {
+    show([_usbhEl('p', '', 'Testing. This can take half a minute…')]);
+    const res = await authPost('/api/backup/offsite/test', {});
+    if (!current()) return;
+    const head = _usbhEl('p');
+    head.appendChild(_usbhPill(res.ok && !res.error ? 'ok' : 'bad', res.ok && !res.error ? 'Test passed' : 'Test failed'));
+    if (res.error) head.appendChild(document.createTextNode(' ' + res.error));
+    const steps = _usbhEl('ul');
+    (Array.isArray(res.steps) ? res.steps : []).forEach(st => {
+      const text = typeof st === 'object' && st
+        ? [st.name || st.step || st.label, st.detail || st.error || (st.ok === false ? 'failed' : (st.ok ? 'ok' : ''))].filter(Boolean).join(': ')
+        : String(st);
+      steps.appendChild(_usbhEl('li', '', text));
+    });
+    show(steps.childNodes.length ? [head, steps] : [head]);
+  });
+}
+
+function openBackupDialog(kind, app) {
+  const modal = document.getElementById('backup-modal');
+  if (!modal || !getToken()) return;
+  _relReturnFocus = document.activeElement;
+  _relReturnKey = (_relReturnFocus && _relReturnFocus.dataset && _relReturnFocus.dataset.relKey) || kind + ':' + app;
+  _relDialog = { kind, app: String(app), busy: false, error: '' };
+  document.getElementById('backup-title').textContent = kind === 'incident' ? 'Check both copies of ' + app : 'Backups of ' + app;
+  modal.hidden = false;
+  _syncModalBodyLock();
+  modal.querySelector('.modal-card').scrollTop = 0;
+  document.getElementById('backup-close').focus();
+  if (kind === 'incident') inspectIncident(); else loadCopies();
+}
+
+function closeBackupDialog() {
+  const modal = document.getElementById('backup-modal');
+  if (!modal || !_relDialog) return;
+  _relDialog = null;
+  modal.hidden = true;
+  document.getElementById('backup-title').textContent = 'Backups';
+  document.getElementById('backup-body').replaceChildren();
+  _syncModalBodyLock();
+  // The table may have been drawn again behind the dialog, or the button is on a tab that is not shown now.
+  const back = _relReturnFocus && _relReturnFocus.isConnected && _relReturnFocus.offsetParent ? _relReturnFocus
+    : Array.from(document.querySelectorAll('#reliability-card [data-rel-key]')).find(el => el.dataset.relKey === _relReturnKey);
+  _relReturnFocus = null;
+  if (back && back.focus) back.focus({ preventScroll: true });
+}
+
+/* The backups of one app */
+const _COPY_STATE = {
+  ready: ['ok', 'Checked, can be restored', ''],
+  unchecked: ['warn', 'Not checked yet', ''],
+  failed: ['bad', 'Check failed', 'It cannot be restored.'],
+  earlier: ['neutral', 'From an earlier installation', 'The app was installed again since, or this copy is from an older PhoneCluster. Failover does not use it.'],
+  unusable: ['bad', 'Cannot be restored', 'It is not certain that this copy is complete.'],
+  missing: ['bad', 'File missing or damaged', 'The file on the Master is gone or has a different size.'],
+};
+
+function _copiesBusy(app) {
+  const job = ((_relData && _relData.jobs) || []).find(j => j && j.app === app);
+  if (job && job.state === 'running') return { backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…', upgrade: 'Upgrading…', rollback: 'Going back…' }[job.kind] || 'Working…';
+  const o = _offsite();
+  return o && o.running ? 'Copying offsite…' : '';
+}
+
+async function loadCopies() {
+  const dlg = _relDialog;
+  if (!dlg || dlg.kind !== 'copies') return;
+  const current = appRequestGuard();
+  const seq = dlg.seq = (dlg.seq || 0) + 1;
+  renderCopies();
+  let data = null;
+  let error = '';
+  try {
+    const r = await apiFetch('/api/backup/snapshots?app=' + encodeURIComponent(dlg.app), { timeoutMs: 12000 });
+    const d = await readJsonSafe(r);
+    if (!current() || _relDialog !== dlg || seq !== dlg.seq) return;
+    if (r.status === 401 || r.status === 429) { handleAuthFailure(r.status, d && d.retry_after_sec); return; }
+    if (r.ok && d && Array.isArray(d.snapshots)) data = d;
+    else error = (d && d.error) || 'Could not load the backups (HTTP ' + r.status + ')';
+  } catch (_e) {
+    if (!current() || _relDialog !== dlg || seq !== dlg.seq) return;
+    error = 'The Master did not answer.';
+  }
+  dlg.data = data;
+  dlg.error = error;
+  renderCopies();
+}
+
+function renderCopies() {
+  const dlg = _relDialog;
+  const body = document.getElementById('backup-body');
+  if (!dlg || dlg.kind !== 'copies' || !body) return;
+  const app = dlg.app;
+  const d = dlg.data;
+  const frag = document.createDocumentFragment();
+  const button = (parent, label, key, fn) => {
+    const b = _usbhEl('button', 'small', label);
+    b.dataset.key = key;
+    b.onclick = fn;
+    parent.appendChild(b);
+    return b;
+  };
+  if (dlg.error) {
+    const p = _usbhEl('p');
+    p.appendChild(_usbhPill('bad', 'Cannot show the backups'));
+    p.appendChild(document.createTextNode(' ' + dlg.error));
+    frag.appendChild(p);
+    button(frag, 'Try again', 'retry', () => { dlg.error = ''; loadCopies(); });
+  } else if (!d) {
+    frag.appendChild(_usbhEl('p', 'hint', 'Loading…'));
+  } else {
+    const o = _offsite();
+    const now = Number(d.now);
+    const newest = d.snapshots[0];
+    let intro = d.deployed ? app + ' runs on ' + d.node_id + '. ' : app + ' is not installed now. ';
+    if (newest && Number(d.last_success_at) > Number(newest.created_at)) {
+      intro += 'Last backup run ' + _relAge(d.last_success_at, now) + ': nothing had changed since the newest copy.';
+    } else if (newest) {
+      intro += 'Newest copy ' + _relAge(newest.created_at, now) + '.';
+    }
+    frag.appendChild(_usbhEl('p', 'hint', intro));
+    const acts = _usbhEl('div', 'row');
+    acts.dataset.key = 'acts';
+    const busy = _copiesBusy(app);
+    const start = (url, msg) => { dlg.wasBusy = true; startReliabilityAction(url, { app }, msg); };
+    if (busy) {
+      acts.appendChild(_usbhPill('warn', busy));
+    } else {
+      if (d.deployed) button(acts, 'Back up now', 'backup', () => start('/api/backup/run', 'Backup of ' + app + ' started'));
+      if (newest && d.deployed) button(acts, 'Check newest', 'check', () => start('/api/backup/verify', 'Checking the newest backup of ' + app))
+        .title = 'Test-restore the newest backup into a throwaway folder';
+      if (newest && o) {
+        button(acts, 'Copy offsite', 'offsite', () => start('/api/backup/offsite/push', 'Copying the backups of ' + app + ' offsite'))
+          .disabled = !_relData.can_restore;
+        if (!_relData.can_restore) acts.appendChild(_usbhEl('span', 'hint', 'Copy offsite: ' + _LOGIN_NEEDED));
+      }
+    }
+    frag.appendChild(acts);
+    const job = ((_relData && _relData.jobs) || []).find(j => j && j.app === app);
+    if (job && job.state === 'failed') {
+      frag.appendChild(_usbhEl('p', 'hint', 'Last ' + ({ verify: 'check', restore: 'restore', upgrade: 'upgrade', rollback: 'return to the previous version' }[job.kind] || 'backup') + ' failed: ' + (job.error || 'unknown reason')));
+    }
+    const off = o && o.apps && o.apps[app];
+    if (off && off.stale) frag.appendChild(_usbhEl('p', 'hint', 'The offsite copy is too old: ' + _relAge(off.last_synced_at, now) + '.'));
+    if (!newest) {
+      frag.appendChild(_usbhEl('p', '', 'There are no backups of ' + app + ' yet.'));
+    } else {
+      const list = _usbhEl('ul', 'copy-list');
+      d.snapshots.forEach((c, i) => {
+        const [tone, label, why] = _COPY_STATE[c.state] || ['neutral', String(c.state), ''];
+        const when = new Date(Number(c.created_at) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+        const li = _usbhEl('li');
+        li.dataset.key = 'copy-' + i + c.snapshot_id;
+        const head = _usbhEl('div', 'row');
+        head.style.justifyContent = 'space-between';
+        head.appendChild(_usbhEl('strong', '', when));
+        head.appendChild(_usbhPill(tone, label));
+        li.appendChild(head);
+        const facts = [_relAge(c.created_at, now), _relSize(c.size_bytes), 'from ' + c.node_id, c.encrypted ? 'encrypted' : 'not encrypted'];
+        if (c.offsite_synced_at) facts.push('copied offsite ' + _relAge(c.offsite_synced_at, now));
+        else if (o) facts.push('not offsite yet');
+        li.appendChild(_usbhEl('div', 'hint', facts.join(' · ')));
+        const notes = [c.check_error && c.check_error.replace(/\.$/, '') + '.', why];
+        if (!i && d.deployed) {  // what to do is worth saying once, for the copy that counts
+          if (c.state === 'unchecked') notes.push('Press “Check newest” to test it.');
+          else if (c.state !== 'ready') notes.push('Make a new backup.');
+        }
+        if (notes.some(Boolean)) li.appendChild(_usbhEl('div', 'hint', notes.filter(Boolean).join(' ')));
+        const id = _usbhEl('button', 'linklike', 'Copy ID');
+        id.style.fontSize = '0.82rem';
+        id.setAttribute('aria-label', 'Copy the ID of the backup from ' + when);
+        id.title = 'For pc failover restore ' + app + ' --snapshot <ID>';
+        id.onclick = () => copyText(c.snapshot_id, 'Copied the backup ID');
+        li.appendChild(id);
+        list.appendChild(li);
+      });
+      frag.appendChild(list);
+    }
+  }
+  patchInto(body, frag);
+  const modal = document.getElementById('backup-modal');
+  if (_activeTopModal() === modal && !modal.contains(document.activeElement)) document.getElementById('backup-close').focus({ preventScroll: true });
+}
+
+/* An interrupted move: look first (nothing changes), then confirm exactly what was shown */
+async function inspectIncident() {
+  const dlg = _relDialog;
+  if (!dlg || dlg.kind !== 'incident' || dlg.busy) return;
+  const current = appRequestGuard();
+  Object.assign(dlg, { busy: true, step: 1, result: null });
+  renderIncident();
+  await loadReliabilityPanel();
+  if (!current() || _relDialog !== dlg) return;
+  dlg.incident = (((_relData || {}).failover || {}).pending || []).find(p => p && p.app === dlg.app && p.uncertain_target) || null;
+  dlg.error = '';
+  if (_relData && !dlg.incident) {
+    dlg.gone = true;
+  } else if (_relData && !_relData.can_restore) {
+    dlg.error = _LOGIN_NEEDED;
+  } else {
+    const res = await authPost('/api/failover/reconcile', { app: dlg.app, confirm: false });
+    if (!current() || _relDialog !== dlg) return;
+    if (res.error || !res.operation_id) dlg.error = res.error || 'Unexpected answer from the Master.';
+    else dlg.result = res;
+  }
+  dlg.busy = false;
+  renderIncident();
+}
+
+async function confirmIncident(shown) {
+  const dlg = _relDialog;
+  if (!dlg || dlg.busy || dlg.result !== shown) return;
+  const current = appRequestGuard();
+  dlg.busy = true;
+  document.querySelectorAll('#backup-body button, #backup-body input').forEach(el => { el.disabled = true; });
+  const res = await authPost('/api/failover/reconcile', { app: shown.app, confirm: true, expected_operation_id: shown.operation_id });
+  if (!current()) return;
+  if (res.cleared) {
+    if (_relDialog === dlg) closeBackupDialog();
+    showToast('Done. ' + shown.app + ' belongs on ' + shown.owner + '. Nothing was changed on the phones.', 'ok');
+    loadReliabilityPanel();
+    loadAttentionPanel(true);
+    return;
+  }
+  const error = res.error || 'Unexpected answer from the Master.';
+  if (_relDialog !== dlg) { showToast('Not confirmed: ' + error, 'bad'); return; }
+  Object.assign(dlg, { busy: false, step: 1, result: null, error });
+  renderIncident(true);
+}
+
+function renderIncident(moveFocus) {
+  const dlg = _relDialog;
+  const body = document.getElementById('backup-body');
+  if (!dlg || dlg.kind !== 'incident' || !body) return;
+  const app = dlg.app;
+  const hadFocus = body.contains(document.activeElement);
+  body.replaceChildren();
+  const add = (tag, cls, text) => body.appendChild(_usbhEl(tag, cls, text));
+  const res = dlg.result;
+  // What the inspection reports counts; the panel only fills in while it runs or when it refuses.
+  const from = res ? res.from_node : (dlg.incident || {}).from_node;
+  const target = res ? res.target : (dlg.incident || {}).uncertain_target;
+  const heading = add('h3', '', dlg.step === 2 ? 'Step 2 of 2: confirm' : 'Step 1 of 2: look at both phones');
+  heading.tabIndex = -1;
+  const acts = _usbhEl('div', 'row');
+  acts.style.marginTop = '14px';
+  const button = (label, cls, fn) => {
+    const b = _usbhEl('button', cls, label);
+    b.onclick = fn;
+    acts.appendChild(b);
+    return b;
+  };
+  if (dlg.gone) {
+    heading.textContent = 'Nothing to check';
+    add('p', '', 'The interrupted move of ' + app + ' has been dealt with already.');
+    button('Close', '', () => closeBackupDialog());
+  } else if (dlg.step === 2 && res) {
+    add('p', '', 'The Master cannot see everything, so it relies on you. Tick each line only if you checked it yourself.');
+    const boxes = [
+      'The copy of ' + app + ' on ' + res.owner + ' is the right one, and no other copy is running. I looked at ' + from + ' and ' + target + '.',
+      'Nothing is still being copied to or started on ' + from + ' or ' + target + '.',
+      'Links and other apps that use ' + app + ' lead to ' + res.owner + '.',
+    ].map(text => {
+      const label = add('label', 'attest');
+      const box = _usbhEl('input');
+      box.type = 'checkbox';
+      label.appendChild(box);
+      label.appendChild(_usbhEl('span', '', text));
+      return box;
+    });
+    add('p', 'hint', 'This only clears the warning. It does not start, stop or delete anything on a phone. Automatic failover may move ' + app + ' again afterwards.');
+    button('Back', '', () => { dlg.step = 1; renderIncident(true); });
+    const ok = button('Confirm: ' + app + ' belongs on ' + res.owner, 'primary', () => {
+      if (boxes.every(b => b.checked)) confirmIncident(res);
+    });
+    ok.disabled = true;
+    boxes.forEach(b => { b.onchange = () => { ok.disabled = !boxes.every(x => x.checked); }; });
+  } else {
+    if (from && target) {
+      const since = dlg.incident && (!res || dlg.incident.operation_id === res.operation_id) && dlg.incident.since;
+      const now = Number(((_relData || {}).failover || {}).now || Date.now() / 1000);
+      add('p', '', 'Moving ' + app + ' from ' + from + ' to ' + target + ' was interrupted' + (since ? ' ' + _relAge(since, now) : '')
+        + '. The Master does not know whether ' + target + ' started it. Two running copies could each save different data, so ' + app + ' is not moved again until you have looked.');
+      const list = add('ul', 'copy-list');
+      [[from, app + ' was here before the move.'], [target, app + ' was being started here.']].forEach(([nid, text]) => {
+        const li = _usbhEl('li');
+        const row = _usbhEl('div', 'row');
+        row.style.justifyContent = 'space-between';
+        const left = _usbhEl('span');
+        left.appendChild(_usbhEl('strong', '', nid));
+        const st = ((((_relData || {}).failover || {}).nodes || {})[nid] || {}).state;
+        if (st && st !== 'unknown') {
+          left.appendChild(document.createTextNode(' '));
+          left.appendChild(_usbhPill(st === 'online' ? 'ok' : 'warn', st === 'online' ? 'answers' : 'not reliably reachable'));
+        }
+        row.appendChild(left);
+        const open = _usbhEl('button', 'small', 'Open ' + nid);
+        open.onclick = () => openPhonePage(nid);
+        row.appendChild(open);
+        li.appendChild(row);
+        li.appendChild(_usbhEl('div', 'hint', text));
+        list.appendChild(li);
+      });
+    }
+    add('h3', '', 'What the Master found');
+    const found = add('p');
+    found.setAttribute('role', 'status');
+    if (dlg.busy) {
+      found.textContent = 'Asking the phones…';
+    } else if (res) {
+      found.appendChild(_usbhPill('ok', res.owner === target ? 'One copy' : 'No copy on ' + target));
+      found.appendChild(document.createTextNode(res.owner === target
+        ? ' ' + app + ' runs once, on ' + target + ', and the Master has it recorded there. ' + from + ' has no copy registered.'
+        : ' The Master has ' + app + ' recorded on ' + from + ', and ' + target + ' has no copy registered. ' + from + ' itself was not asked, so check that one yourself.'));
+    } else {
+      found.appendChild(_usbhPill('bad', 'Not settled'));
+      found.appendChild(document.createTextNode(' ' + (dlg.error || '')));
+      add('p', 'hint', 'Nothing was changed. Sort this out first, then check again. The same check in a terminal: pc failover reconcile ' + app);
+    }
+    button('Check again', '', () => inspectIncident()).disabled = dlg.busy;
+    if (res) button('I looked at both, continue', 'primary', () => { dlg.step = 2; renderIncident(true); });
+  }
+  body.appendChild(acts);
+  if (moveFocus || hadFocus) {
+    heading.focus({ preventScroll: true });
+    if (moveFocus) document.querySelector('#backup-modal .modal-card').scrollTop = 0;
   }
 }
 
@@ -9653,16 +10275,17 @@ function renderAttentionPanel(items) {
   const title = document.getElementById('attention-title');
   if (!card || !list || !title) return;
   const bad = items.filter(i => i.severity === 'bad').length;
+  const problems = items.filter(i => i.severity !== 'info').length;
   card.style.display = '';
   card.classList.toggle('calm', !items.length);
   setAppBadgeCount(items.filter(i => i.severity === 'bad').length);
-  _attentionCount = items.length;
+  _attentionCount = problems;
   updateDocTitle();
-  title.textContent = !items.length ? 'All good' : (bad ? 'Needs attention (' : 'Worth a look (') + items.length + ')';
+  title.textContent = !problems ? 'All good' : (bad ? 'Needs attention (' : 'Worth a look (') + problems + ')';
   const next = document.createDocumentFragment();
   if (!items.length) next.appendChild(_usbhEl('div', 'hint', 'Nothing needs your attention: phones, backups, radios and remote access all look fine.'));
   items.forEach(it => {
-    const row = _usbhEl('div', 'att-item ' + (it.severity === 'bad' ? 'bad' : 'warn'));
+    const row = _usbhEl('div', 'att-item ' + (it.severity === 'bad' ? 'bad' : (it.severity === 'info' ? 'info' : 'warn')));
     row.dataset.key = String(it.id || it.title);
     const text = _usbhEl('div', 'att-text');
     text.appendChild(_usbhEl('strong', '', it.title));
@@ -9681,7 +10304,12 @@ function renderAttentionPanel(items) {
       pg.onclick = () => openPhonePage(nodeMatch[1]);
       acts.appendChild(pg);
     }
-    if (it.tab && it.tab !== 'overview') {
+    const copiesMatch = /^check-copies:(.+)$/.exec(it.action || '');
+    if (copiesMatch) {
+      const chk = _usbhEl('button', 'small primary', 'Check both copies');
+      chk.onclick = () => { selectTab('apps', { fromUser: true }); openBackupDialog('incident', copiesMatch[1]); };
+      acts.appendChild(chk);
+    } else if (it.tab && it.tab !== 'overview') {
       const go = _usbhEl('button', 'small ghost', 'Open ' + _tabLabel(it.tab));
       go.onclick = () => selectTab(it.tab, { fromUser: true });
       acts.appendChild(go);
@@ -10090,7 +10718,7 @@ async function loadReliabilityPanel() {
     renderReliabilityPanel(d);
     // While something started here is still running, refresh until it finishes.
     clearTimeout(_relPollTimer);
-    const busy = Array.isArray(d.jobs) && d.jobs.some(j => j && j.state === 'running');
+    const busy = (Array.isArray(d.jobs) && d.jobs.some(j => j && j.state === 'running')) || Boolean(d.offsite && d.offsite.running);
     if (busy && document.getElementById('panel-apps')?.classList.contains('active')) {
       _relPollTimer = setTimeout(() => whenShown(loadReliabilityPanel), 3000);
     }
@@ -10258,6 +10886,232 @@ function renderDeployedServices() {
           + '</td></tr>';
       }).join('')
     + '</tbody></table></div>');
+  markAppUpgrades();
+}
+
+/* ---------------- App versions: upgrade and go back ---------------- */
+let _upgrades = { apps: {}, jobs: {} };
+let _upgPollTimer = null;
+let _upgDialog = null;  // { app, plan, step: '' | 'upgrade' | 'rollback', error }
+let _upgReturnFocus = null;
+
+function clearAppUpgrades() {
+  clearTimeout(_upgPollTimer); _upgPollTimer = null;
+  _upgrades = { apps: {}, jobs: {} };
+  _upgReturnFocus = null;
+  closeUpgradeDialog();
+}
+
+function _upgJob(app) {
+  const j = _upgrades.jobs[app];
+  return j && (j.kind === 'upgrade' || j.kind === 'rollback') ? j : null;
+}
+
+async function loadAppUpgrades() {
+  if (!getToken()) return;
+  const current = appRequestGuard();
+  clearTimeout(_upgPollTimer);
+  let d = null;
+  try {
+    const r = await apiFetch('/api/apps/upgrades', { timeoutMs: 15000 });
+    d = r.ok ? await readJsonSafe(r) : null;
+  } catch (_e) { /* keep what is shown */ }
+  if (!current()) return;
+  const wasBusy = Object.keys(_upgrades.jobs).filter(a => _upgJob(a)?.state === 'running');
+  if (d && Array.isArray(d.apps)) {
+    _upgrades = { apps: {}, jobs: {} };
+    d.apps.forEach(a => { _upgrades.apps[a.app] = a; });
+    (d.jobs || []).forEach(j => { _upgrades.jobs[j.app] = j; });
+    markAppUpgrades();
+    renderUpgradeDialog();
+    if (wasBusy.some(a => _upgJob(a)?.state !== 'running')) {
+      loadDeployedServices();
+      loadReliabilityPanel();
+      if (_upgDialog && wasBusy.includes(_upgDialog.app)) loadUpgradePlan();
+    }
+  }
+  // Only while something is under way, and only while somebody can see it.
+  const busy = d ? Object.keys(_upgrades.jobs).some(a => _upgJob(a)?.state === 'running') : wasBusy.length > 0;
+  if (busy && (_upgDialog || document.getElementById('panel-apps')?.classList.contains('active'))) {
+    clearTimeout(_upgPollTimer);
+    _upgPollTimer = setTimeout(() => whenShown(loadAppUpgrades), 3000);
+  }
+}
+
+// These sit next to what renderDeployedServices() draws and survive its refreshes (_keep).
+function _upgSlot(parent, cls, build) {
+  let slot = Array.from(parent.children).find(c => c.classList.contains(cls));
+  if (!build) { slot?.remove(); return; }
+  if (!slot) {
+    slot = _usbhEl('span', cls);
+    slot._keep = true;
+    parent.appendChild(slot);
+  }
+  const next = document.createDocumentFragment();
+  build(next);
+  patchInto(slot, next);
+}
+
+function markAppUpgrades() {
+  document.querySelectorAll('#apps-deployed-table tr[data-key]').forEach(tr => {
+    const key = tr.dataset.key;
+    const cut = key.lastIndexOf('@');
+    const app = key.slice(0, cut);
+    const row = _upgrades.apps[app];
+    const mine = row && row.applicable && row.node_id === key.slice(cut + 1);
+    const job = _upgJob(app);
+    const busy = (job && job.state === 'running') || (row && row.upgrade_running);
+    const label = !mine ? '' : (busy ? 'Upgrading…' : (row.interrupted ? 'Upgrade interrupted' : (row.update_available ? 'Update available' : '')));
+    const button = (cls, text) => to => {
+      const b = _usbhEl('button', cls, text);
+      b.type = 'button';
+      b.setAttribute('aria-label', text + ': ' + app);
+      b.onclick = () => openUpgradeDialog(app);
+      to.appendChild(b);
+    };
+    const cell = tr.cells[0];
+    const more = tr.querySelector('.svc-more');
+    if (cell) _upgSlot(cell, 'upg-mark', label ? button('pill copyable ' + (row.interrupted && !busy ? 'warn' : 'accent'), label) : null);
+    if (more) _upgSlot(more, 'upg-more', mine ? button('small', 'Version') : null);
+  });
+}
+
+function closeUpgradeDialog() {
+  const modal = document.getElementById('upgrade-modal');
+  _upgDialog = null;
+  document.getElementById('upgrade-body')?.replaceChildren();
+  const title = document.getElementById('upgrade-title');
+  if (title) title.textContent = 'Version';
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  _syncModalBodyLock();
+  if (_upgReturnFocus && _upgReturnFocus.isConnected) _upgReturnFocus.focus();
+  _upgReturnFocus = null;
+}
+
+function openUpgradeDialog(app) {
+  const modal = document.getElementById('upgrade-modal');
+  if (!modal || !getToken() || !_upgrades.apps[app]) return;
+  if (modal.hidden) _upgReturnFocus = document.activeElement;
+  _upgDialog = { app, plan: null, step: '', error: '', loading: false };
+  modal.hidden = false;
+  _syncModalBodyLock();
+  renderUpgradeDialog();
+  document.getElementById('upgrade-close')?.focus();
+  loadUpgradePlan();
+}
+
+// The server checks the phone and says what it would do, or why not now.
+async function loadUpgradePlan() {
+  const dlg = _upgDialog;
+  const row = dlg && _upgrades.apps[dlg.app];
+  if (!row || !(row.update_available || row.downgrade || row.interrupted) || _upgJob(dlg.app)?.state === 'running') return;
+  dlg.loading = true;
+  renderUpgradeDialog();
+  const res = await authPost('/api/apps/upgrade', { app: dlg.app, dry_run: true });
+  if (_upgDialog !== dlg) return;
+  dlg.loading = false;
+  if (res.error) dlg.error = res.error; else dlg.plan = res;
+  renderUpgradeDialog();
+}
+
+async function startAppUpgrade(kind) {
+  const dlg = _upgDialog;
+  if (!dlg) return;
+  const payload = { app: dlg.app };
+  if (kind === 'upgrade' && dlg.step === 'upgrade') payload.allow_major = true;
+  await withBusyAction('app-' + kind + ':' + dlg.app, null, '', async () => {
+    const res = await authPost('/api/apps/' + kind, payload);
+    if (_upgDialog !== dlg) return;
+    if (res.error) { dlg.error = res.error; dlg.step = ''; renderUpgradeDialog(); return; }
+    dlg.step = '';
+    dlg.error = '';
+    dlg.plan = null;
+    _upgrades.jobs[dlg.app] = { app: dlg.app, kind, state: 'running', phase: 'Starting' };
+    renderUpgradeDialog();
+    markAppUpgrades();
+    document.getElementById('upgrade-close')?.focus();
+    loadAppUpgrades();
+  });
+}
+
+function renderUpgradeDialog() {
+  const dlg = _upgDialog;
+  const body = document.getElementById('upgrade-body');
+  const row = dlg && _upgrades.apps[dlg.app];
+  if (!row || !body) return;
+  const out = document.createDocumentFragment();
+  const say = (cls, text) => { const p = _usbhEl('p', cls, text); p.style.overflowWrap = 'anywhere'; out.appendChild(p); return p; };
+  const warn = text => { const p = say('hint', ''); p.appendChild(_usbhPill('warn', 'Note')); p.appendChild(document.createTextNode(' ' + text)); };
+  const buttons = _usbhEl('div', 'row');
+  const button = (key, cls, text, fn) => {
+    const b = _usbhEl('button', cls, text);
+    b.type = 'button';
+    b.dataset.key = key;
+    b.onclick = fn;
+    buttons.appendChild(b);
+  };
+  const setStep = step => { dlg.step = step; renderUpgradeDialog(); document.querySelector('#upgrade-body button')?.focus(); };
+  const job = _upgJob(dlg.app);
+  const busy = Boolean((job && job.state === 'running') || row.upgrade_running);
+  document.getElementById('upgrade-title').textContent = 'Version of ' + dlg.app;
+
+  const facts = say('', '');
+  facts.appendChild(document.createTextNode('Runs '));
+  facts.appendChild(_usbhEl('strong', 'mono', row.running_version || 'an unknown version'));
+  facts.appendChild(document.createTextNode(' on ' + row.node_id));
+  if (row.target_version && row.up_to_date !== true) {
+    facts.appendChild(document.createTextNode('. The catalog has '));
+    facts.appendChild(_usbhEl('strong', 'mono', row.target_version));
+  }
+  facts.appendChild(document.createTextNode('.'));
+
+  if (busy) {
+    say('', ((job && job.phase) || 'An upgrade is under way') + '…');
+    say('hint', 'This can take several minutes on an old phone. You can close this window, the result stays here.');
+  } else if (dlg.step === 'upgrade') {
+    const plan = dlg.plan || {};
+    say('', plan.reason || row.reason);
+    say('', 'Read the release notes of ' + dlg.app + ' first. ' + (plan.backup
+      ? 'A checked backup is made before the upgrade, but putting it back is work you do by hand.'
+      : 'If it does not start, the old version is started again.'));
+    button('back', 'small', 'Not now', () => setStep(''));
+    button('go-major', 'small danger', 'Upgrade anyway', () => startAppUpgrade('upgrade'));
+  } else if (dlg.step === 'rollback') {
+    const back = row.rollback || {};
+    say('', 'Stop ' + (row.running_version || 'the current version') + ' and start ' + back.version + ' with the settings it had before the upgrade?');
+    (back.warnings || []).forEach(warn);
+    button('back', 'small', 'Not now', () => setStep(''));
+    button('go-back', 'small danger', 'Go back to ' + back.version, () => startAppUpgrade('rollback'));
+  } else {
+    if (job && job.message) {
+      const p = say('', '');
+      p.appendChild(_usbhPill(job.state === 'done' ? 'ok' : 'bad', job.state === 'done' ? 'Done' : 'Failed'));
+      p.appendChild(document.createTextNode(' ' + job.message));
+      (job.warnings || []).forEach(warn);
+    } else if (row.last && row.last.message) {
+      say('hint', 'Last time (' + new Date(Number(row.last.at) * 1000).toLocaleString() + '): ' + row.last.message);
+    }
+    if (row.interrupted) say('', 'An earlier upgrade was interrupted. Finish it, or go back to ' + ((row.rollback || {}).version || 'the previous version') + '.');
+    else say(row.update_available ? '' : 'hint', row.reason);
+    if (row.history_error) warn(row.history_error);
+    if (dlg.loading) say('hint', 'Checking ' + row.node_id + '…');
+    if (dlg.error) { const p = say('', ''); p.appendChild(_usbhPill('bad', 'Not now')); p.appendChild(document.createTextNode(' ' + dlg.error)); }
+    const plan = dlg.plan;
+    if (plan) {
+      const list = _usbhEl('ol');
+      list.style.cssText = 'margin:0 0 10px; padding-left:22px;';
+      (plan.steps || []).forEach(t => { const li = _usbhEl('li', '', t); li.style.margin = '4px 0'; list.appendChild(li); });
+      out.appendChild(list);
+      if (!plan.interrupted) say('hint', plan.backup ? 'A backup is made and checked first.' : 'This app keeps no data, so no backup is made.');
+      (plan.warnings || []).forEach(warn);
+      const label = plan.interrupted ? 'Finish the upgrade' : (plan.downgrade ? 'Change to ' : 'Upgrade to ') + (plan.target_version || '');
+      button('go', 'small primary', label, () => plan.needs_confirmation ? setStep('upgrade') : startAppUpgrade('upgrade'));
+    }
+    if (row.rollback && row.rollback.version) button('to-back', 'small', 'Go back to ' + row.rollback.version, () => setStep('rollback'));
+  }
+  if (buttons.childNodes.length) out.appendChild(buttons);
+  patchInto(body, out);
 }
 
 function openAppFromRunning(name) {
@@ -12200,6 +13054,889 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).catch(() => {});
 }
 
+// ---- Split a big app or an AI model over several phones ----
+// Step 1 asks, step 2 shows the plan. The Master keeps the plan under an id, and confirming starts exactly that one.
+let _split = null;  // {kind, step, plan, skip, memory, own_folders, skip_files, dirty, running}
+let _splitReturnFocus = null;
+
+// Everything inside the dialog is built when it opens, so it is looked up there and may be missing.
+function _splitEl(id) {
+  return document.querySelector('#split-modal [id="' + id + '"]');
+}
+
+function _splitField(id, label, input, hint) {
+  const box = _usbhEl('div', 'field');
+  const lab = _usbhEl('label', '', label);
+  lab.htmlFor = id;
+  input.id = id;
+  box.append(lab, input);
+  if (hint) {
+    const h = _usbhEl('div', 'hint', hint);
+    h.id = id + '-hint';
+    input.setAttribute('aria-describedby', h.id);
+    box.appendChild(h);
+  }
+  return box;
+}
+
+function _splitInput(tag, props) {
+  const el = document.createElement(tag);
+  Object.assign(el, { autocomplete: 'off', spellcheck: false }, props);
+  return el;
+}
+
+function _splitCheck(text, checked, onChange) {
+  const lab = _usbhEl('label', 'split-check');
+  const box = _splitInput('input', { type: 'checkbox', checked: Boolean(checked) });
+  box.addEventListener('change', () => onChange(box.checked));
+  lab.append(box, _usbhEl('span', '', text));
+  return lab;
+}
+
+function _splitButton(id, text, cls, fn) {
+  const b = _usbhEl('button', cls, text);
+  b.type = 'button';
+  b.id = id;
+  b.addEventListener('click', fn);
+  return b;
+}
+
+function openSplitDialog(kind) {
+  const modal = document.getElementById('split-modal');
+  if (!modal) return;
+  if (!getToken()) { showToast('Log in first.', 'warn'); return; }
+  if (modal.hidden) _splitReturnFocus = document.activeElement;
+  _split = { kind, plan: null, skip: new Set(), memory: {}, own_folders: false, skip_files: false, dirty: false, running: false };
+  document.getElementById('split-title').textContent = kind === 'model' ? 'Split an AI model' : 'Split a big app';
+  document.getElementById('split-form').replaceChildren(...(kind === 'model' ? _splitModelForm() : _splitComposeForm()));
+  document.getElementById('split-plan').replaceChildren();
+  _splitStep(1);
+  modal.hidden = false;
+  _syncModalBodyLock();
+  _splitEl(kind === 'model' ? 'split-url' : 'split-yaml').focus();
+}
+
+function closeSplitDialog() {
+  const modal = document.getElementById('split-modal');
+  if (!modal || modal.hidden) return;
+  // The .env text may hold passwords, so nothing of the form stays in the page.
+  modal.querySelectorAll('input, textarea').forEach(el => { el.value = ''; });
+  document.getElementById('split-form').replaceChildren();
+  document.getElementById('split-plan').replaceChildren();
+  _split = null;
+  modal.hidden = true;
+  _syncModalBodyLock();
+  if (_splitReturnFocus && _splitReturnFocus.isConnected) _splitReturnFocus.focus();
+  _splitReturnFocus = null;
+}
+
+function _splitStep(step) {
+  document.getElementById('split-form').hidden = step !== 1;
+  document.getElementById('split-plan').hidden = step === 1;
+  document.querySelectorAll('#split-steps li').forEach((li, i) => {
+    if (i + 1 === step) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
+  });
+  document.querySelector('#split-modal .modal-card').scrollTop = 0;
+}
+
+function _splitComposeForm() {
+  const intro = _usbhEl('p', 'hint', 'Big apps often come in parts: a web page, a database, a cache. Each part gets its own phone here, '
+    + 'so together they can use the memory of several phones. Paste the docker-compose.yml of the app.');
+  const yaml = _splitInput('textarea', { placeholder: 'services:\n  web:\n    image: example/shop:1.0\n    ports: ["8000:8000"]\n  db:\n    image: postgres:16' });
+  const file = _splitInput('input', { type: 'file', accept: '.yml,.yaml,.json', className: 'sr-only' });
+  file.addEventListener('change', () => {
+    const f = file.files && file.files[0];
+    const mine = _split;
+    if (!f) return;
+    if (f.size > 256 * 1024) { _splitError('This file is larger than 256 KB.'); return; }
+    f.text().then(t => { if (mine && mine === _split) yaml.value = t; }).catch(() => _splitError('Could not read this file.'));
+  });
+  const load = _usbhEl('label', 'file-btn', 'Load a file');
+  load.appendChild(file);
+  const more = _usbhEl('details', 'split-more');
+  more.append(_usbhEl('summary', '', 'The app has a .env file'), _splitField('split-env', 'Content of the .env file',
+    _splitInput('textarea', { placeholder: 'DB_PASSWORD=...' }),
+    'Passwords in it are replaced by new ones made for you. This text is gone when you close the window.'));
+  const name = _splitField('split-name', 'Name of the app', _splitInput('input', { maxLength: 32, placeholder: 'shop' }));
+  const error = _usbhEl('div', 'split-error');
+  error.id = 'split-error';
+  error.setAttribute('role', 'alert');
+  error.hidden = true;
+  const row = _usbhEl('div', 'row split-actions');
+  row.appendChild(_splitButton('btn-split-preview', 'Show the plan', 'primary', previewSplit));
+  return [intro, _splitField('split-yaml', 'Compose file', yaml), load, more, name, error, row];
+}
+
+function _splitModelForm() {
+  const intro = _usbhEl('p', 'hint', 'A language model that is too big for one phone can lie in the memory of several. '
+    + 'That makes room for a bigger model. It does not make it faster, because the phones work one after another.');
+  const url = _splitInput('input', { type: 'url', maxLength: 2000, placeholder: 'https://huggingface.co/.../model-Q4_K_M.gguf' });
+  const ctx = document.createElement('select');
+  for (const [v, t] of [[1024, 'Short (1,024 tokens, a page or two)'], [2048, 'Normal (2,048 tokens, about 3 pages)'],
+    [4096, 'Long (4,096 tokens, about 6 pages)'], [8192, 'Very long (8,192 tokens, about 12 pages)'], [16384, 'Huge (16,384 tokens, about 25 pages)']]) {
+    const o = new Option(t, String(v), v === 2048, v === 2048);
+    ctx.appendChild(o);
+  }
+  const grid = _usbhEl('div', 'form-grid');
+  grid.append(_splitField('split-ctx', 'Length of a conversation', ctx, 'Longer needs more memory.'),
+    _splitField('split-name', 'Name (optional)', _splitInput('input', { maxLength: 38, placeholder: 'taken from the file' })));
+  const sha = _splitField('split-sha', 'SHA-256 checksum of the file', _splitInput('input', { maxLength: 64, placeholder: '64 characters' }),
+    'This site does not tell it. The phone needs it to check the download. The page you got the model from usually shows it.');
+  sha.id = 'split-sha-box';
+  sha.hidden = true;
+  const error = _usbhEl('div', 'split-error');
+  error.id = 'split-error';
+  error.setAttribute('role', 'alert');
+  error.hidden = true;
+  const row = _usbhEl('div', 'row split-actions');
+  row.appendChild(_splitButton('btn-split-preview', 'Show the plan', 'primary', previewSplit));
+  url.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); previewSplit(); } });
+  return [intro, _splitField('split-url', 'Address of the model file (.gguf)', url, 'Only its first few megabytes are read now. The download starts when you confirm.'),
+    grid, sha, error, row];
+}
+
+// `extra` may name the parts of the file and the ways around the problem.
+function _splitError(text, extra) {
+  const box = _splitEl('split-error');
+  if (!box || !_split) return;
+  box.replaceChildren(_usbhEl('div', 'split-error-text', text.replace(/^not split:/, 'This cannot be split as it is:')));
+  const fixes = (extra && extra.fixes) || [];
+  if (fixes.includes('own_folders') || _split.own_folders) {
+    box.appendChild(_splitCheck('Give each part its own folder', _split.own_folders, on => { _split.own_folders = on; }));
+  }
+  if (fixes.includes('skip_files') || _split.skip_files) {
+    box.appendChild(_splitCheck('Leave these files out', _split.skip_files, on => { _split.skip_files = on; }));
+  }
+  const parts = (extra && extra.services) || [];
+  if (parts.length > 1) {
+    const set = _usbhEl('fieldset', 'split-parts-pick');
+    set.appendChild(_usbhEl('legend', '', 'Leave out parts'));
+    for (const p of parts) set.appendChild(_splitCheck(p, _split.skip.has(p), on => { if (on) _split.skip.add(p); else _split.skip.delete(p); }));
+    box.appendChild(set);
+  }
+  box.hidden = !text;
+  if (text) box.scrollIntoView({ block: 'nearest' });
+}
+
+function _splitRequest() {
+  const val = id => (_splitEl(id)?.value || '').trim();
+  if (_split.kind === 'model') return { mode: 'preview', url: val('split-url'), name: val('split-name'), ctx: Number(val('split-ctx')), sha256: val('split-sha') };
+  return {
+    mode: 'preview', compose: _splitEl('split-yaml').value, env: _splitEl('split-env').value, name: val('split-name'),
+    memory: _split.memory, skip: Array.from(_split.skip), own_folders: _split.own_folders, skip_files: _split.skip_files,
+  };
+}
+
+async function previewSplit() {
+  const mine = _split;
+  if (!mine) return;
+  const fromPlan = document.getElementById('split-form').hidden;
+  const body = _splitRequest();
+  if (mine.kind === 'model' ? !body.url : !body.compose.trim()) {
+    _splitError(mine.kind === 'model' ? 'Give the address of a .gguf file first.' : 'Paste the compose file first.');
+    return;
+  }
+  if (mine.kind === 'compose' && !body.name) { _splitError('Give the app a name.'); _splitEl('split-name').focus(); return; }
+  if (!fromPlan) _splitEl('split-error').hidden = true;
+  await withBusyAction('split-preview', fromPlan ? 'btn-split-update' : 'btn-split-preview',
+    mine.kind === 'model' ? 'Reading the model file...' : 'Looking at the images...', async () => {
+      const d = await authPost('/api/apps/split-' + mine.kind, body);
+      if (_split !== mine) return;
+      if (!d || !d.ok) {
+        _splitStep(1);
+        _splitError(String((d && d.error) || 'That did not work. Try again.'), d);
+        return;
+      }
+      if (d.needs_sha256) {
+        _splitEl('split-sha-box').hidden = false;
+        _splitError('The model fits, but its checksum is missing.');
+        _splitEl('split-sha').focus();
+        return;
+      }
+      showSplitPlan(d);
+    });
+}
+
+function _splitMb(mb) {
+  return Number(mb).toLocaleString('en-US') + ' MB';
+}
+
+// One phone with the parts it gets. The bar is its free memory, filled with what each part needs.
+function _splitPhoneEl(nodeId, parts, rowOf) {
+  const li = _usbhEl('li', 'split-phone' + (nodeId ? '' : ' none'));
+  const head = _usbhEl('div', 'split-phone-head');
+  const icon = _usbhEl('span', 'split-handset');
+  icon.setAttribute('aria-hidden', 'true');
+  const need = parts.reduce((sum, p) => sum + (p.shared ? 0 : p.need_mb), 0);
+  const free = parts[0].free_mb;
+  const over = nodeId && free != null && need > free;
+  const text = _usbhEl('div', 'split-phone-name');
+  text.appendChild(_usbhEl('strong', '', nodeId || 'No phone'));
+  text.appendChild(_usbhEl('span', 'hint', !nodeId ? 'Nothing starts while a part has no phone.'
+    : _splitMb(need) + (free != null ? ' of ' + _splitMb(free) + ' free' : '') + (over ? ', too much' : '')));
+  head.append(icon, text);
+  li.appendChild(head);
+  if (nodeId && free) {
+    const bar = _usbhEl('div', 'split-bar' + (over ? ' over' : ''));
+    bar.setAttribute('aria-hidden', 'true');
+    for (const p of parts) {
+      if (p.shared) continue;
+      const seg = _usbhEl('span');
+      seg.style.width = Math.max(1.5, Math.min(100, p.need_mb / Math.max(free, need) * 100)) + '%';
+      bar.appendChild(seg);
+    }
+    li.appendChild(bar);
+  }
+  const list = _usbhEl('ul', 'split-parts');
+  for (const p of parts) list.appendChild(rowOf(p));
+  li.appendChild(list);
+  return li;
+}
+
+function _splitComposePart(p, plan) {
+  const li = _usbhEl('li', 'split-part');
+  const t = appTile(p.service);
+  const tile = _usbhEl('span', 'app-icon', t.text);
+  tile.style.setProperty('--h', t.hue);
+  tile.setAttribute('aria-hidden', 'true');
+  const main = _usbhEl('div', 'split-part-main');
+  const top = _usbhEl('div', 'split-part-top');
+  top.append(_usbhEl('strong', '', p.service), _usbhEl('span', 'mono hint', _splitMb(p.need_mb)));
+  if (p.shared) top.appendChild(_mkPill('runs already', 'ok'));
+  else if (!p.fits) top.appendChild(_mkPill('does not fit', 'bad'));
+  main.appendChild(top);
+  main.appendChild(_usbhEl('div', 'hint', p.image));
+  if (p.problem) main.appendChild(_usbhEl('div', 'split-problem', p.problem));
+  const byApp = {};
+  for (const x of plan.parts) byApp[x.app] = x.service;
+  const facts = [];
+  if (p.connects_to.length) facts.push('Connects to ' + p.connects_to.map(a => byApp[a] || a).join(', '));
+  const open = p.ports.filter(x => x.port && !x.inside_only).map(x => x.port);
+  if (open.length) facts.push('Opens on port ' + open.join(', '));
+  if (p.logins.length) facts.push('New password for ' + p.logins.join(', '));
+  if (facts.length) main.appendChild(_usbhEl('div', 'split-facts', facts.join(' · ')));
+  const tune = _usbhEl('details', 'split-more');
+  const sum = _usbhEl('summary', '', 'Change');
+  sum.setAttribute('aria-label', 'Change ' + p.service);
+  const mem = _splitInput('input', { type: 'number', min: 64, max: 65536, step: 64, value: _split.memory[p.service] || p.need_mb });
+  mem.addEventListener('input', () => {
+    const mb = Math.round(Number(mem.value));
+    const ok = mb >= 64 && mb <= 65536;
+    if (ok) _split.memory[p.service] = mb;
+    mem.setAttribute('aria-invalid', String(!ok));
+    _splitDirty();
+  });
+  const row = _usbhEl('div', 'split-tune');
+  row.appendChild(_splitField('split-mem-' + p.app, 'Memory it needs (MB)', mem));
+  if (plan.parts.length > 1) {
+    row.appendChild(_splitCheck('Leave this part out', _split.skip.has(p.service), on => {
+      if (on) _split.skip.add(p.service); else _split.skip.delete(p.service);
+      _splitDirty();
+    }));
+  }
+  tune.append(sum, row);
+  main.appendChild(tune);
+  li.append(tile, main);
+  return li;
+}
+
+function _splitDirty() {
+  _split.dirty = true;
+  const go = _splitEl('btn-split-start');
+  const save = _splitEl('btn-split-save');
+  if (go) go.hidden = true;
+  if (save) save.hidden = true;
+  const upd = _splitEl('btn-split-update');
+  if (upd) upd.hidden = false;
+}
+
+function _splitGroups(parts) {
+  const groups = new Map();
+  for (const p of parts) {
+    const key = p.fits === false ? '' : (p.node_id || '');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(p);
+  }
+  return Array.from(groups).sort((a, b) => (a[0] === '' ? 0 : 1) - (b[0] === '' ? 0 : 1));
+}
+
+function _splitLayersEl(plan) {
+  const wrap = _usbhEl('div', 'split-layers');
+  wrap.setAttribute('role', 'img');
+  wrap.setAttribute('aria-label', plan.parts.map(p => 'Layers ' + p.first_layer + ' to ' + (p.first_layer + p.layers - 1) + ' on ' + p.node_id).join('. '));
+  for (const p of plan.parts) {
+    const seg = _usbhEl('span', p.head ? 'head' : '');
+    seg.style.flexGrow = p.layers;
+    seg.append(_usbhEl('b', '', p.layers), _usbhEl('i', '', p.node_id));
+    wrap.appendChild(seg);
+  }
+  return wrap;
+}
+
+function _splitModelPart(p, plan) {
+  const li = _usbhEl('li', 'split-part plain');
+  li.appendChild(_usbhEl('div', 'split-facts', (p.layers ? 'Layers ' + p.first_layer + ' to ' + (p.first_layer + p.layers - 1) + '. ' : '')
+    + (p.head ? 'Stores the model file (' + _splitMb(plan.model.size_mb) + ') and answers the chat.' : 'Lends its memory.')));
+  return li;
+}
+
+function showSplitPlan(plan, message) {
+  if (!_split) return;
+  Object.assign(_split, { plan, dirty: false });
+  const box = document.getElementById('split-plan');
+  const model = plan.kind === 'model';
+  const phones = new Set(plan.parts.map(p => p.node_id).filter(Boolean));
+  const out = [];
+  if (message) {
+    const m = _usbhEl('div', 'split-error');
+    m.setAttribute('role', 'alert');
+    m.appendChild(_usbhEl('div', 'split-error-text', message));
+    out.push(m);
+  }
+  const many = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+  const head = _usbhEl('h3', 'split-summary', model ? plan.summary
+    : plan.name + ': ' + many(plan.parts.length, 'part') + ' on ' + many(phones.size, 'phone') + ', ' + _splitMb(plan.total_mb) + ' together');
+  head.tabIndex = -1;
+  out.push(head);
+  if (!model && plan.parts.length === 1) out.push(_usbhEl('p', 'hint', 'This app is one single part, so it runs on one phone. One program cannot be cut in pieces.'));
+  if (model && plan.mode === 'split') {
+    out.push(_usbhEl('div', 'hint', plan.model.layers + ' layers, in the order the phones work through them'), _splitLayersEl(plan));
+  }
+  const list = _usbhEl('ul', 'split-phones');
+  for (const [id, parts] of _splitGroups(plan.parts)) list.appendChild(_splitPhoneEl(id, parts, p => model ? _splitModelPart(p, plan) : _splitComposePart(p, plan)));
+  out.push(list);
+  if (!model && plan.skipped.length) {
+    const back = _usbhEl('div', 'row split-skipped');
+    back.appendChild(_usbhEl('span', 'hint', 'Left out:'));
+    for (const s of plan.skipped) back.appendChild(_splitCheck(s, true, on => { if (on) _split.skip.add(s); else _split.skip.delete(s); _splitDirty(); }));
+    out.push(back);
+  }
+  const lines = (title, items, open) => {
+    if (!items.length) return;
+    const d = _usbhEl('details', 'split-more' + (open ? ' warn' : ''));
+    d.open = open;
+    d.appendChild(_usbhEl('summary', '', title));
+    const ul = _usbhEl('ul', 'plain-list');
+    items.forEach(t => ul.appendChild(_usbhEl('li', '', t)));
+    d.appendChild(ul);
+    out.push(d);
+  };
+  if (model) {
+    // What each phone does is shown above already.
+    lines('What to expect', plan.explanation.filter(t => !plan.parts.some(p => t.startsWith(p.node_id + ' '))), true);
+    if (plan.mode !== 'refused')
+    out[out.length - 1].classList.remove('warn');
+  } else {
+    lines(many(plan.warnings.length, 'thing') + ' to know before you start', plan.warnings, true);
+    lines('Notes', plan.notes, false);
+  }
+  const taken = plan.builtin.length > 0;
+  const ask = _usbhEl('div', 'split-asks');
+  if (taken) ask.appendChild(_usbhEl('div', 'split-problem', 'The catalog has an app named ' + plan.builtin.join(', ') + '. Go back and take another name.'));
+  else if (plan.exists.length) ask.appendChild(Object.assign(_splitCheck('Replace the saved ' + (plan.exists.length === 1 ? 'app ' : 'apps ') + plan.exists.join(', '), false, _splitReady), { id: 'split-overwrite' }));
+  if (plan.unpinned && plan.unpinned.length) {
+    ask.appendChild(Object.assign(_splitCheck('Use images without a fixed version for ' + plan.unpinned.join(', ') + '. They may change on their own.', false, _splitReady), { id: 'split-latest' }));
+  }
+  if (ask.childNodes.length) out.push(ask);
+  const row = _usbhEl('div', 'row split-actions');
+  row.appendChild(_splitButton('btn-split-back', 'Back', '', () => { if (_split && !_split.running) { _splitStep(1); _splitEl('btn-split-preview').focus(); } }));
+  if (!model) {
+    const upd = _splitButton('btn-split-update', 'Show the new plan', 'primary', previewSplit);
+    upd.hidden = true;
+    row.appendChild(upd);
+  }
+  if (plan.plan_id && !taken) {
+    row.append(_splitButton('btn-split-save', 'Save without starting', '', () => confirmSplit('save')),
+      _splitButton('btn-split-start', plan.fits && phones.size ? 'Start it on ' + many(phones.size, 'phone') : 'Start it', 'primary', () => confirmSplit('deploy')));
+  }
+  out.push(row, _usbhEl('p', 'hint split-foot', 'Nothing has been changed yet. Starting can take several minutes, because the phones download the parts first.'));
+  box.replaceChildren(...out);
+  _splitStep(2);
+  _splitReady();
+  head.focus({ preventScroll: true });
+}
+
+function _splitReady() {
+  const plan = _split && _split.plan;
+  if (!plan) return;
+  const asked = ['split-overwrite', 'split-latest'].every(id => { const b = document.querySelector('#' + id + ' input'); return !b || b.checked; });
+  const go = _splitEl('btn-split-start');
+  const save = _splitEl('btn-split-save');
+  if (go) go.disabled = !asked || !plan.fits;
+  if (save) save.disabled = !asked;
+}
+
+async function confirmSplit(mode) {
+  const mine = _split;
+  if (!mine || !mine.plan || mine.running || mine.dirty) return;
+  mine.running = true;
+  const current = appRequestGuard();
+  const plan = mine.plan;
+  const checked = id => Boolean(document.querySelector('#' + id + ' input')?.checked);
+  const others = Array.from(document.querySelectorAll('#split-plan button, #split-plan input'));
+  const foot = document.querySelector('#split-plan .split-foot');
+  const was = others.map(el => el.disabled);
+  others.forEach(el => { el.disabled = true; });
+  if (foot && mode === 'deploy') foot.textContent = 'You can close this window. The start goes on, and a message tells you when it is done.';
+  let d = null;
+  await withBusyAction('split-confirm', mode === 'save' ? 'btn-split-save' : 'btn-split-start', mode === 'save' ? 'Saving...' : 'Starting...', async () => {
+    d = await authPost('/api/apps/split-' + mine.kind, { mode, plan_id: plan.plan_id, overwrite: checked('split-overwrite'), allow_latest: checked('split-latest') });
+  });
+  if (!current()) return;
+  mine.running = false;
+  const good = Boolean(d && d.ok);
+  if (good || (d && d.services)) { loadAppCatalog(); refreshLive(); }
+  if (_split !== mine) {  // closed in the meantime
+    showToast(good ? plan.name + (mode === 'save' ? ' is saved.' : ' is running.') : plan.name + ': ' + String((d && d.error) || 'it did not start'), good ? 'ok' : 'bad');
+    return;
+  }
+  if (good || (d && d.services)) { _splitDone(plan, d, mode); return; }
+  if (d && d.code === 'plan_changed' && d.plan) { showSplitPlan(d.plan, String(d.error)); return; }
+  others.forEach((el, i) => { el.disabled = was[i]; });
+  if (d && d.code === 'plan_unknown') { _splitStep(1); _splitError(String(d.error)); _splitEl('btn-split-preview').focus(); return; }
+  _splitReady();
+  if (foot) { foot.textContent = String((d && d.error) || 'That did not work. Try again.'); foot.classList.add('split-problem'); foot.setAttribute('role', 'alert'); }
+}
+
+function _splitDone(plan, d, mode) {
+  const box = document.getElementById('split-plan');
+  const head = _usbhEl('h3', 'split-summary', !d.ok ? plan.name + ' did not start completely' : (mode === 'save' ? plan.name + ' is saved' : plan.name + ' is running'));
+  head.tabIndex = -1;
+  const out = [head];
+  if (!d.ok) out.push(_usbhEl('div', 'split-problem', String(d.error || '')));
+  if (Array.isArray(d.services)) {
+    const ul = _usbhEl('ul', 'plain-list');
+    for (const s of d.services) ul.appendChild(_usbhEl('li', '', s.name + (s.node_id ? ' on ' + s.node_id : '') + (s.ok ? (s.shared ? ' (was running already)' : '') : ': ' + (s.error || 'did not start'))));
+    out.push(ul);
+  } else if (mode === 'save') {
+    out.push(_usbhEl('p', 'hint', 'Start it any time: it is in the list on this page as ' + d.deploy + '.'));
+  }
+  const logins = _usbhEl('div');
+  const row = _usbhEl('div', 'row split-actions');
+  row.append(_splitButton('btn-split-close', 'Close', '', closeSplitDialog),
+    _splitButton('btn-split-apps', mode === 'save' ? 'Look at it' : 'Go to my apps', 'primary', () => {
+      closeSplitDialog();
+      if (mode === 'save') openAppDetail(d.deploy); else selectTab('apps', { fromUser: true });
+    }));
+  out.push(logins, row);
+  box.replaceChildren(...out);
+  document.querySelector('#split-modal .modal-card').scrollTop = 0;
+  head.focus({ preventScroll: true });
+  if (d.ok && mode === 'deploy' && (plan.kind === 'model' || plan.parts.some(p => p.logins.length))) showDeployLogins(d.deploy, logins);
+}
+
+// ---- Cluster map ----
+// The Master on top, every phone on its cable with its apps as the menu on its screen, and lines from each app to the
+// apps it needs. Drawn when the section is opened and again when it is resized. Nothing is polled for it.
+let _topo = null;      // the last answer of /api/topology
+let _topoPick = '';    // the chosen app
+let _topoAt = '';      // the node the arrow keys are on
+let _topoWidth = 0;
+let _topoSeq = 0;
+
+function clearTopology() {
+  _topoSeq++;
+  _topo = null;
+  _topoPick = _topoAt = '';
+  _topoWidth = 0;
+  for (const id of ['topo-map', 'topo-problems', 'topo-info', 'topo-list']) document.getElementById(id)?.replaceChildren();
+  const quiet = document.getElementById('topo-quiet');
+  if (quiet) quiet.hidden = true;
+  const card = document.getElementById('topo-card');
+  if (card) card.open = false;
+}
+
+async function loadTopology() {
+  const box = document.getElementById('topo-map');
+  if (!box) return;
+  if (!getToken()) { box.replaceChildren(_usbhEl('p', 'hint', 'Log in to see the map.')); return; }
+  const current = appRequestGuard();
+  const seq = ++_topoSeq;
+  if (!_topo) box.replaceChildren(_usbhEl('p', 'hint', 'Drawing the map...'));
+  try {
+    const r = await apiFetch('/api/topology', { timeoutMs: 15000 });
+    const d = await readJsonSafe(r);
+    if (!current() || seq !== _topoSeq) return;
+    if (r.status === 401 || r.status === 429) { handleAuthFailure(r.status, d && d.retry_after_sec); return; }
+    if (!r.ok || !d || !Array.isArray(d.phones)) throw new Error((d && d.error) || ('HTTP ' + r.status));
+    _topo = d;
+    if (!d.apps.some(a => a.name === _topoPick)) _topoPick = '';
+    renderTopology();
+  } catch (e) {
+    if (!current() || seq !== _topoSeq) return;
+    const retry = _usbhEl('button', 'small', 'Try again');
+    retry.addEventListener('click', loadTopology);
+    box.replaceChildren(_usbhEl('p', 'hint', 'Could not load the map: ' + (e && e.message ? e.message : String(e))), retry);
+  }
+}
+
+function _svgEl(tag, attrs, text) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  if (text !== undefined) el.textContent = String(text);
+  return el;
+}
+
+const _TOPO_STATE = { ready: 'Ready', paused: 'Paused', off: 'Off', unknown: 'No health data', blocked: 'Quarantined' };
+
+// "db, which is stopped" and so on. `a` is the app that is needed.
+function _topoWhy(a) {
+  if (a.state === 'off') return 'which is on ' + a.node_id + ', and that phone is off';
+  if (a.state === 'stopped') return 'which is stopped on ' + a.node_id;
+  if (a.state === 'gone') return a.node_id ? 'which is no longer on ' + a.node_id : 'whose phone was removed';
+  return 'which is not installed';
+}
+
+function _topoLinks(name) {
+  return { needs: _topo.links.filter(l => l.from === name), users: _topo.links.filter(l => l.to === name) };
+}
+
+function _topoBroken(l) {
+  const from = _topo.apps.find(a => a.name === l.from);
+  return !l.ok && Boolean(from) && from.state === 'running';
+}
+
+function _topoAppLabel(a) {
+  const { needs, users } = _topoLinks(a.name);
+  const state = { running: 'running', stopped: 'stopped', off: 'its phone is off', gone: 'not found on its phone', missing: 'not installed', unknown: 'state unknown' }[a.state];
+  return a.name + (a.node_id ? ' on ' + a.node_id : '') + ', ' + state + '.'
+    + (needs.length ? ' Needs ' + needs.map(l => l.to + (l.ok ? '' : ' (not reachable)')).join(', ') + '.' : '')
+    + (users.length ? ' Needed by ' + users.map(l => l.from).join(', ') + '.' : '');
+}
+
+function _topoPhoneFacts(p) {
+  const facts = [_TOPO_STATE[p.status] || p.status];
+  if (p.link) facts.push(p.link === 'usb' ? 'USB' : 'Wi-Fi');
+  if (p.temp_c != null) facts.push(Math.round(p.temp_c) + '°');
+  if (p.battery_pct != null) facts.push('battery ' + Math.round(p.battery_pct) + '%');
+  if (p.mem_free_mb != null) facts.push(_topoGb(p.mem_free_mb) + ' free');
+  return facts;
+}
+
+function _topoGb(mb) {
+  return mb >= 1000 ? (mb / 1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
+}
+
+function renderTopology() {
+  const box = document.getElementById('topo-map');
+  if (!box || !_topo) return;
+  _topoProblems();
+  _topoList();
+  _topoInfo();
+  if (!_topo.phones.length) { box.replaceChildren(_usbhEl('p', 'hint', 'No phones yet. Add one and it shows up here.')); return; }
+  _topoWidth = box.clientWidth;
+  const hadFocus = box.contains(document.activeElement);
+  box.replaceChildren(_topoSvg(_topoWidth || 320));
+  if (hadFocus) box.querySelector('[tabindex="0"]')?.focus({ preventScroll: true });
+}
+
+function _topoSvg(width) {
+  const k = (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16;  // follows the text size setting
+  const W = width / k;
+  const pen = document.createElement('canvas').getContext('2d');
+  const font = getComputedStyle(document.body).fontFamily;
+  const fit = (text, room, size, weight) => {
+    let s = String(text);
+    if (!pen) return s;
+    pen.font = (weight || 400) + ' ' + size + 'px ' + font;
+    if (pen.measureText(s).width <= room) return s;
+    while (s.length > 1 && pen.measureText(s + '…').width > room) s = s.slice(0, -1);
+    return s + '…';
+  };
+
+  // --- places
+  const LINE = 24, HEAD = 34, FOOT = 17, STUB = 15, LABEL = 40;
+  const phones = _topo.phones;
+  const onPhone = {};
+  const lost = [];
+  const known = new Set(phones.map(p => p.id));
+  for (const a of _topo.apps) {
+    if (a.state === 'gone' || a.state === 'missing' || !known.has(a.node_id)) lost.push(a);
+    else (onPhone[a.node_id] = onPhone[a.node_id] || []).push(a);
+  }
+  const cols = Math.max(1, Math.min(phones.length, Math.floor((W - 12) / 124)));
+  const quiet = _topo.links.length > 4 * Math.max(3, cols);  // too many lines to follow: only the chosen app's and the broken ones
+  const cell = Math.min(224, (W - 12) / cols);
+  const left = phones.length > cols ? Math.max(12, (W - cols * cell) / 2 + 6) : (W - cols * cell) / 2;
+  const bodyW = Math.min(168, cell - 24);
+  const svg = _svgEl('svg', { class: 'topo-svg', role: 'group', 'aria-label': 'Map of the cluster. Arrow keys move, Enter opens.' });
+  const cables = _svgEl('g', { class: 'topo-cables', 'aria-hidden': 'true' });
+  const wires = _svgEl('g', { class: 'topo-wires', 'aria-hidden': 'true' });
+  const nodes = _svgEl('g', {});
+  const ends = _svgEl('g', { class: 'topo-wires', 'aria-hidden': 'true' });
+  svg.append(cables, wires, nodes, ends);  // lines pass behind the phones, never over a name
+
+  // --- the Master: a small board with a lit display
+  const mw = Math.min(230, W - 24), mh = 58, mx = W / 2 - mw / 2;
+  const reach = phones.filter(p => p.status !== 'off').length;
+  const master = _svgEl('g', { class: 'topo-master' });
+  master.append(_svgEl('rect', { class: 'shell', x: mx, y: 1, width: mw, height: mh, rx: 5 }),
+    _svgEl('line', { class: 'pins', x1: mx + 8, x2: mx + mw - 8, y1: 6, y2: 6 }),
+    _svgEl('rect', { class: 'scr', x: mx + 7, y: 11, width: mw - 14, height: mh - 17, rx: 4 }),
+    _svgEl('text', { class: 'ink strong', x: mx + 15, y: 28 }, fit(_topo.name || 'Cluster', mw - 30, 13, 700)),
+    _svgEl('text', { class: 'ink', x: mx + 15, y: 44 }, 'Master · ' + reach + ' of ' + phones.length + (phones.length === 1 ? ' phone on' : ' phones on')));
+  nodes.appendChild(master);
+
+  // --- phones, row by row, hanging on a rail
+  const spot = {};  // app -> its line on a screen
+  const railX = left - 7;
+  let y = 1 + mh + 16, rows = 0;
+  const order = [];  // [[phone, app, app], ...] for the arrow keys
+  for (let r = 0; r < phones.length; r += cols) {
+    const inRow = phones.slice(r, r + cols);
+    const railY = y;
+    const tall = Math.max(...inRow.map(p => HEAD + Math.max(1, (onPhone[p.id] || []).length) * LINE + FOOT));
+    const first = left + cell / 2, last = left + (inRow.length - 1) * cell + cell / 2;
+    if (rows) cables.appendChild(_svgEl('path', { class: 'rail', d: 'M' + railX + ' ' + (1 + mh + 16) + 'V' + railY }));
+    cables.appendChild(_svgEl('path', { class: 'rail', d: 'M' + (rows || phones.length > cols ? Math.min(railX, first) : Math.min(first, W / 2)) + ' ' + railY + 'H' + (rows ? last : Math.max(last, W / 2)) }));
+    inRow.forEach((p, i) => {
+      const cx = left + i * cell + cell / 2;
+      order.push(_topoPhone(p, onPhone[p.id] || [], { cx, top: railY + STUB, w: bodyW, room: cell - 8, railY, LINE, HEAD, FOOT, fit, tall }, cables, nodes, spot));
+    });
+    y = railY + STUB + tall + LABEL + 14;
+    rows++;
+  }
+  cables.appendChild(_svgEl('path', { class: 'rail', d: 'M' + W / 2 + ' ' + (mh + 1) + 'V' + (1 + mh + 16) }));
+
+  // --- apps that are nowhere
+  if (lost.length) {
+    const lc = Math.max(1, Math.min(lost.length, Math.floor((W - 36) / 130))), lw = Math.min(190, (W - 36) / lc);
+    const h = 32 + Math.ceil(lost.length / lc) * (LINE + 4) + 6;
+    nodes.append(_svgEl('rect', { class: 'tray', x: 6, y, width: W - 12, height: h, rx: 12 }), _svgEl('text', { class: 'tray-title', x: 18, y: y + 21 }, 'Not on any phone'));
+    order.push(lost.map((a, i) => _topoApp(a, { x: 18 + (i % lc) * lw, y: y + 30 + Math.floor(i / lc) * (LINE + 4), w: lw - 10, h: LINE, col: -1, row: -1, fit }, nodes, spot)));
+    y += h + 4;
+  }
+
+  // --- who needs whom
+  const picked = _topoPick;
+  for (const l of _topo.links) {
+    const a = spot[l.from], b = spot[l.to];
+    if (!a || !b) continue;
+    const bad = _topoBroken(l), mine = l.from === picked || l.to === picked;
+    if (quiet && !bad && !mine) continue;
+    let ax, bx, d;
+    if (a.col === b.col) {
+      const out = a.x + a.w + 20 < W ? 1 : -1;
+      ax = out > 0 ? a.x + a.w : a.x; bx = out > 0 ? b.x + b.w : b.x;
+      const bend = out * Math.min(18, 9 + Math.abs(a.y - b.y) / 14);
+      d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx + bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
+    } else {
+      const right = b.x > a.x;
+      ax = right ? a.x + a.w : a.x; bx = right ? b.x : b.x + b.w;
+      const bend = (right ? 1 : -1) * Math.max(14, Math.min(60, Math.abs(bx - ax) / 2));
+      d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx - bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
+    }
+    const cls = 'wire' + (bad ? ' bad' : '') + (mine ? ' on' + (l.to === picked ? ' user' : '') : (picked ? ' dim' : ''));
+    const line = _svgEl('g', { class: cls }), end = _svgEl('g', { class: cls });
+    const path = _svgEl('path', { d });
+    if (mine && !bad) path.setAttribute('pathLength', 100);  // for the drawing-in animation
+    line.appendChild(path);
+    end.appendChild(_svgEl('circle', { cx: bx, cy: b.mid, r: mine ? 4 : 3 }));
+    if (mine) wires.append(line); else wires.prepend(line);
+    ends.appendChild(end);
+  }
+  document.getElementById('topo-quiet').hidden = !quiet;
+  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + (y + 2));
+  svg.setAttribute('width', width);
+  svg.setAttribute('height', (y + 2) * k);
+
+  // --- one stop for the Tab key, arrows inside
+  const all = order.flat();
+  const start = all.find(n => n.dataset.key === _topoAt) || all[0];
+  if (start) start.setAttribute('tabindex', '0');
+  svg.addEventListener('focusin', e => {
+    const n = e.target.closest('[data-key]');
+    if (!n) return;
+    all.forEach(x => x.setAttribute('tabindex', x === n ? '0' : '-1'));
+    _topoAt = n.dataset.key;
+  });
+  svg.addEventListener('keydown', e => {
+    const n = e.target.closest && e.target.closest('[data-key]');
+    if (!n || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); n.dispatchEvent(new MouseEvent('click', { bubbles: true })); return; }
+    const c = order.findIndex(col => col.includes(n)), i = order[c].indexOf(n);
+    let to = null;
+    if (e.key === 'ArrowDown') to = order[c][i + 1] || (order[c + cols] || order[order.length - 1])[0];
+    else if (e.key === 'ArrowUp') to = order[c][i - 1] || (order[c - cols] || order[c]).slice(-1)[0];
+    else if (e.key === 'ArrowRight') to = order[c + 1] && (order[c + 1][i] || order[c + 1].slice(-1)[0]);
+    else if (e.key === 'ArrowLeft') to = order[c - 1] && (order[c - 1][i] || order[c - 1].slice(-1)[0]);
+    else if (e.key === 'Home') to = all[0];
+    else if (e.key === 'End') to = all[all.length - 1];
+    else return;
+    e.preventDefault();
+    if (to) { to.focus(); to.scrollIntoView({ block: 'nearest' }); }
+  });
+  return svg;
+}
+
+function _topoPhone(p, apps, g, cables, nodes, spot) {
+  const { cx, top, w, HEAD, FOOT, LINE, fit } = g;
+  const x = cx - w / 2, h = HEAD + Math.max(1, apps.length) * LINE + FOOT;
+  const dark = p.status === 'off' || p.status === 'unknown' || p.status === 'blocked';
+  const wrap = _svgEl('g', { class: 'topo-phone' + (dark ? ' off' : (p.status === 'paused' ? ' warm' : '')) });
+  // the cable: solid for USB, dotted for Wi-Fi, cut when the phone is off
+  if (p.status === 'off') {
+    cables.append(_svgEl('path', { class: 'cut', d: 'M' + cx + ' ' + g.railY + 'v5M' + (cx - 4) + ' ' + (g.railY + 11) + 'l8-6' }));
+  } else {
+    cables.append(_svgEl('path', { class: 'plug' + (p.link === 'usb' ? ' usb' : ' wifi'), d: 'M' + cx + ' ' + g.railY + 'V' + (top + 1) }));
+  }
+  const hit = _svgEl('g', { class: 'topo-hit', role: 'button', tabindex: '-1', 'data-key': 'phone:' + p.id,
+    'aria-label': 'Phone ' + p.id + ', ' + _topoPhoneFacts(p).join(', ') + ', ' + apps.length + (apps.length === 1 ? ' app' : ' apps') + '. Open phone page' });
+  hit.append(_svgEl('rect', { class: 'area', x: x - 4, y: top - 2, width: w + 8, height: h + 42, rx: 14 }),
+    _svgEl('rect', { class: 'shell', x, y: top, width: w, height: h, rx: p.no_battery ? 5 : 15 }));
+  if (p.no_battery) hit.append(_svgEl('line', { class: 'pins', x1: x + 10, x2: x + w - 10, y1: top + 5, y2: top + 5 }));
+  else hit.append(_svgEl('rect', { class: 'part', x: cx - 10, y: top + 5, width: 20, height: 2, rx: 1 }), _svgEl('rect', { class: 'part', x: cx - 11, y: top + h - 9, width: 22, height: 4, rx: 2 }));
+  hit.append(_svgEl('rect', { class: 'scr', x: x + 5, y: top + 12, width: w - 10, height: h - FOOT - 8, rx: 6 }));
+  // status line of the little screen
+  const sy = top + 27;
+  if (p.link === 'usb') hit.append(_svgEl('path', { class: 'glyph', d: 'M' + (x + 12) + ' ' + (sy - 4) + 'h9M' + (x + 21) + ' ' + (sy - 7) + 'v6h4v-6z' }));
+  else if (p.link) hit.append(_svgEl('path', { class: 'glyph', d: 'M' + (x + 12) + ' ' + (sy - 6) + 'q6 -5 12 0M' + (x + 15) + ' ' + (sy - 3) + 'q3 -2.5 6 0M' + (x + 17.5) + ' ' + (sy - 0.5) + 'h1' }));
+  else hit.append(_svgEl('text', { class: 'ink small', x: x + 12, y: sy }, p.status === 'unknown' ? '?' : 'OFF'));
+  if (p.temp_c != null) hit.append(_svgEl('text', { class: 'ink small mid', x: cx, y: sy }, Math.round(p.temp_c) + '°'));
+  if (p.battery_pct != null) {
+    const bw = Math.max(0, Math.min(100, p.battery_pct)) / 100 * 11;
+    hit.append(_svgEl('rect', { class: 'glyph', x: x + w - 27, y: sy - 8, width: 15, height: 8, rx: 1.5 }), _svgEl('rect', { class: 'fill', x: x + w - 25, y: sy - 6, width: bw, height: 4 }));
+  }
+  const ly = top + h + 16;
+  hit.append(_svgEl('text', { class: 'name mid', x: cx, y: ly }, fit(p.id, g.room, 13, 700)));
+  const say = p.status === 'ready' ? (p.mem_free_mb != null ? _topoGb(p.mem_free_mb) + ' free' : 'Ready') : _TOPO_STATE[p.status];
+  hit.append(_svgEl('text', { class: 'state mid' + (p.status === 'ready' ? '' : (p.status === 'paused' ? ' warn' : ' bad')), x: cx, y: ly + 15 }, fit(say, g.room, 12)));
+  hit.addEventListener('click', () => { hit.focus({ preventScroll: true }); openPhonePage(p.id); });
+  wrap.appendChild(hit);
+  if (!apps.length) wrap.appendChild(_svgEl('text', { class: 'ink small mid', x: cx, y: top + HEAD + 15, 'aria-hidden': 'true' }, 'no apps'));
+  const col = [hit];
+  apps.forEach((a, i) => col.push(_topoApp(a, { x: x + 5, y: top + HEAD + i * LINE - 1, w: w - 10, h: LINE, col: Math.round(cx), edge: 5, fit }, wrap, spot)));
+  nodes.appendChild(wrap);
+  return col;
+}
+
+function _topoApp(a, g, parent, spot) {
+  const { needs, users } = _topoLinks(a.name);
+  const near = _topoPick && (needs.some(l => l.to === _topoPick) || users.some(l => l.from === _topoPick));
+  const me = a.name === _topoPick;
+  const broken = needs.some(_topoBroken);
+  const node = _svgEl('g', { class: 'topo-app ' + a.state + (g.col < 0 ? ' lost' : '') + (me ? ' me' : (near ? ' near' : (_topoPick ? ' dim' : ''))),
+    role: 'button', tabindex: '-1', 'aria-pressed': String(me), 'data-key': 'app:' + a.name, 'data-app': a.name, 'aria-label': _topoAppLabel(a) });
+  const my = g.y + g.h / 2;
+  node.append(_svgEl('rect', { class: 'line', x: g.x + 2, y: g.y + 1, width: g.w - 4, height: g.h - 2, rx: 4 }),
+    _svgEl('circle', { class: 'dot', cx: g.x + 11.5, cy: my, r: 3.5 }),
+    _svgEl('text', { class: 'ink', x: g.x + 21, y: my + 4.2 }, g.fit(a.name, g.w - 26 - (broken ? 17 : 0), 12, me ? 700 : 500)));
+  if (broken) node.append(_svgEl('circle', { class: 'alarm', cx: g.x + g.w - 11, cy: my, r: 7 }), _svgEl('text', { class: 'alarm-text mid', x: g.x + g.w - 11, y: my + 4 }, '!'));
+  node.appendChild(_svgEl('title', {}, a.name));
+  node.addEventListener('click', () => pickTopologyApp(a.name === _topoPick ? '' : a.name));
+  parent.appendChild(node);
+  const edge = g.edge || 0;
+  spot[a.name] = { x: g.x - edge, w: g.w + 2 * edge, y: g.y, mid: my, col: g.col };
+  return node;
+}
+
+function pickTopologyApp(name) {
+  _topoPick = name;
+  if (name) _topoAt = 'app:' + name;
+  renderTopology();
+}
+
+function _topoProblems() {
+  const box = document.getElementById('topo-problems');
+  if (!box) return;
+  const apps = {};
+  for (const a of _topo.apps) apps[a.name] = a;
+  const broken = _topo.links.filter(_topoBroken);
+  const off = _topo.phones.filter(p => p.status === 'off').map(p => p.id);
+  const out = [];
+  const say = (tone, text, app) => {
+    const li = _usbhEl('li', tone);
+    li.append(_usbhEl('span', '', text));
+    if (app) {
+      const b = _usbhEl('button', 'linklike', 'Show');
+      b.setAttribute('aria-label', 'Show ' + app + ' on the map');
+      b.addEventListener('click', () => pickTopologyApp(app));
+      li.append(' ', b);
+    }
+    out.push(li);
+  };
+  for (const l of broken.slice(0, 4)) say('bad', l.from + (l.kind === 'hosts' ? ' may need ' : ' needs ') + l.to + ', ' + _topoWhy(apps[l.to] || { state: 'missing' }) + '.', l.from);
+  if (broken.length > 4) say('bad', 'And ' + (broken.length - 4) + ' more broken links, in red below.');
+  if (off.length) say('warn', (off.length === 1 ? off[0] + ' is off.' : off.length + ' phones are off: ' + off.slice(0, 6).join(', ') + (off.length > 6 ? ' and more' : '') + '.'));
+  if (!out.length) say('ok', _topo.links.length ? 'Every app reaches the apps it needs.' : (_topo.apps.length ? 'No app here needs another one.' : 'No apps yet.'));
+  box.replaceChildren(...out);
+}
+
+function _topoInfo() {
+  const box = document.getElementById('topo-info');
+  if (!box) return;
+  const a = _topo.apps.find(x => x.name === _topoPick);
+  box.hidden = !a;
+  if (!a) { box.replaceChildren(); return; }
+  const { needs, users } = _topoLinks(a.name);
+  const head = _usbhEl('div', 'topo-info-head');
+  const close = _usbhEl('button', 'small ghost', '✕');
+  close.setAttribute('aria-label', 'Stop highlighting ' + a.name);
+  close.addEventListener('click', () => { pickTopologyApp(''); document.querySelector('#topo-map [tabindex="0"]')?.focus({ preventScroll: true }); });
+  const title = _usbhEl('div');
+  const where = { running: 'runs on ', stopped: 'stopped on ', off: 'on a phone that is off: ', unknown: 'on ', gone: 'no longer on ' }[a.state];
+  title.append(_usbhEl('strong', '', a.name), ' ', _usbhEl('span', 'hint', a.state === 'missing' ? 'not installed' : (a.node_id ? where + a.node_id : 'its phone was removed')));
+  head.append(title, close);
+  const line = (label, links, end, cls) => {
+    const row = _usbhEl('div', 'topo-info-row ' + cls);
+    row.appendChild(_usbhEl('span', 'topo-info-label', label));
+    if (!links.length) row.appendChild(_usbhEl('span', 'hint', 'nothing'));
+    for (const l of links) {
+      const other = l[end], b = _usbhEl('button', 'small' + (_topoBroken(l) ? ' danger' : ''), other + (_topoBroken(l) ? ' (not reachable)' : ''));
+      b.addEventListener('click', () => { pickTopologyApp(other); document.querySelector('#topo-info button')?.focus({ preventScroll: true }); });
+      row.appendChild(b);
+    }
+    return row;
+  };
+  box.replaceChildren(head, line('Needs', needs, 'to', 'needs'), line('Needed by', users, 'from', 'users'));
+}
+
+function _topoList() {
+  const box = document.getElementById('topo-list');
+  if (!box) return;
+  const ul = _usbhEl('ul', 'plain-list');
+  const appsOf = list => {
+    const inner = _usbhEl('ul');
+    for (const a of list) inner.appendChild(_usbhEl('li', '', _topoAppLabel(a)));
+    return inner;
+  };
+  const known = new Set(_topo.phones.map(p => p.id));
+  for (const p of _topo.phones) {
+    const li = _usbhEl('li');
+    const b = _usbhEl('button', 'linklike', p.id);
+    b.setAttribute('aria-label', 'Open the page of ' + p.id);
+    b.addEventListener('click', () => openPhonePage(p.id));
+    const apps = _topo.apps.filter(a => a.node_id === p.id && a.state !== 'gone');
+    li.append(b, ': ' + _topoPhoneFacts(p).join(', ') + (apps.length ? '' : ', no apps'));
+    if (apps.length) li.appendChild(appsOf(apps));
+    ul.appendChild(li);
+  }
+  const lost = _topo.apps.filter(a => a.state === 'gone' || a.state === 'missing' || !known.has(a.node_id));
+  if (lost.length) {
+    const li = _usbhEl('li', '', 'Not on any phone');
+    li.appendChild(appsOf(lost));
+    ul.appendChild(li);
+  }
+  box.replaceChildren(ul);
+}
+
+function openTopology() {
+  const card = document.getElementById('topo-card');
+  if (!card) return;
+  card.open = true;
+  smoothScrollIntoView(card, 'start');
+}
+
+(function wireTopology() {
+  const card = document.getElementById('topo-card');
+  const box = document.getElementById('topo-map');
+  if (!card || !box) return;
+  card.addEventListener('toggle', () => { if (card.open) loadTopology(); });
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => { if (card.open && _topo && box.clientWidth && box.clientWidth !== _topoWidth) requestAnimationFrame(renderTopology); }).observe(box);
+  }
+})();
+
 // ---- Search (Ctrl+K) ----
 let _searchItems = [];
 let _searchSel = 0;
@@ -12276,6 +14013,9 @@ function _buildSearchIndex() {
     { label: 'Change the screen backlight', hint: 'Lime, amber, ice or paper', words: 'lcd color colour appearance theme amber blue', go: () => { selectTab('settings', { fromUser: true }); setTimeout(() => _flashElement(document.getElementById('appearance-card')), 60); } },
     { label: 'Run Health Check (Doctor)', hint: 'Inspect SSH, Termux:API, thermal, TLS and battery safety', words: 'doctor check diagnose', go: () => { selectTab('overview', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('doctor-card')); runDoctorUi(); }, 60); } },
     { label: 'Import Docker Compose', hint: 'Convert a docker-compose.yml into a hardened PhoneCluster profile', words: 'yaml compose custom profile', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openImportCard('compose'), 60); } },
+    { label: 'Split a big app', hint: 'Give each part of a docker-compose.yml its own phone', words: 'compose parts several phones memory', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openSplitDialog('compose'), 60); } },
+    { label: 'Split an AI model', hint: 'Lay a big language model over the memory of several phones', words: 'gguf llm llama chat layers', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openSplitDialog('model'), 60); } },
+    { label: 'Cluster map', hint: 'Which app is where, and which other apps it needs', words: 'topology graph links dependencies broken', go: () => { selectTab('overview', { fromUser: true }); setTimeout(openTopology, 60); } },
     { label: 'Start Live Cluster Log Stream', hint: 'Open Logs & logins and stream real-time cluster logs', words: 'logs tail stream sse', go: () => { selectTab('logs', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('cluster-logs-card')); if (!_wave1LogAbort) toggleClusterLogStream(); }, 60); } },
     { label: 'Keyboard shortcuts', hint: 'Show all dashboard hotkeys (?)', words: 'keys help hotkeys', go: () => toggleShortcutsModal(true) },
   ];
@@ -12361,6 +14101,9 @@ function chooseSearchResult(idx) {
   if (!it) return;
   closeSearch(false);
   if (_phonePageId) closePhonePage();
+  closeBackupDialog();
+  closeUpgradeDialog();
+  closeSplitDialog();
   const detail = document.getElementById('app-detail');
   if (detail && !detail.hidden) closeAppDetail();
   try { it.go(); } catch (_e) { /* the target went away */ }
@@ -13211,6 +14954,7 @@ function refreshAll() {
   if (document.getElementById('panel-apps')?.classList.contains('active')) {
     loadDeployedServices();
     loadReliabilityPanel();
+    loadAppUpgrades();
     loadRadiosPanel();
   }
   if (document.getElementById('panel-deploy')?.classList.contains('active')) loadAppCatalog();
@@ -13500,6 +15244,7 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         self.sse_limiter = SSEClientLimiter(max_clients=4)
         self.reliability_jobs: dict[str, dict[str, Any]] = {}  # dashboard-started backup/verify/restore per app
         self.reliability_jobs_lock = threading.Lock()
+        self.offsite_test_lock = threading.Lock()  # one connection test at a time
         self.adb_rndis_hook = AdbRndisRecoveryHook(
             self.autoupdate_engine.state_dir,
             enabled=bool(getattr(controller.config.usb_watchdog, "enabled", False)),
@@ -13648,6 +15393,13 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         with self._catalog_cache_lock:
             self._catalog_cache = (token, raw, gz)
         return raw, gz
+
+    @functools.cached_property
+    def split_plans(self) -> Any:
+        """Plans people look at in the two split dialogs. Loaded when somebody opens one."""
+        from .split_plans import SplitPlans
+
+        return SplitPlans()
 
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
@@ -14430,6 +16182,38 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
             def work() -> dict[str, Any]:
                 return ctrl.app_backups.run_backup(app)
+        elif path in {"/api/apps/upgrade", "/api/apps/rollback"}:
+            kind = path.rsplit("/", 1)[1]
+            flags = {k: body.get(k, False) for k in ("dry_run", "skip_backup", "allow_major")}
+            if not all(isinstance(v, bool) for v in flags.values()):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "dry_run, skip_backup and allow_major must be true or false"})
+                return
+            if kind == "rollback":
+                flags = {"dry_run": flags["dry_run"]}
+            change = ctrl.app_upgrades.upgrade_app if kind == "upgrade" else ctrl.app_upgrades.rollback_app
+            if flags["dry_run"]:
+                try:
+                    self._send_json(HTTPStatus.OK, change(app, **flags))
+                except (KeyError, ValueError, RuntimeError, OSError) as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc.args[0]) if exc.args else str(exc)})
+                return
+            if not self._require_strict_dashboard_auth_lock():  # looking is open, replacing an app is not
+                return
+
+            def save() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            def tell(text: str) -> None:
+                with self.server.reliability_jobs_lock:
+                    self.server.reliability_jobs[app]["phase"] = text
+
+            def work() -> dict[str, Any]:
+                try:
+                    return change(app, **flags, progress=tell, ingress_manager=self.server.ingress_manager,
+                                  save_config_fn=save, start_ingress_listener=True)
+                finally:
+                    self.server.invalidate_live()
         else:
             kind = "verify"
 
@@ -14445,14 +16229,20 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             jobs[app] = {"app": app, "kind": kind, "state": "running", "started_at": int(time.time())}
 
         def runner() -> None:
+            extra: dict[str, Any] = {}
             try:
                 res = work()
                 ok, err = bool(res.get("ok")), str(res.get("error") or "")
+                if kind in ("upgrade", "rollback"):
+                    extra = {"result": res.get("result"), "message": str(res.get("message") or err), "warnings": res.get("warnings") or []}
             except Exception as exc:  # reported on the card instead of a silent thread death
-                LOG.exception("Dashboard %s of %s failed", kind, app)
                 ok, err = False, str(exc)
+                if kind in ("upgrade", "rollback"):
+                    extra = {"message": err}
+                if not (extra and isinstance(exc, ValueError)):  # a refusal gives its reason in plain words
+                    LOG.exception("Dashboard %s of %s failed", kind, app)
             with self.server.reliability_jobs_lock:
-                jobs[app] = {"app": app, "kind": kind, "state": "done" if ok else "failed", "error": err[:300],
+                jobs[app] = {**extra, "app": app, "kind": kind, "state": "done" if ok else "failed", "error": err[:300],
                              "finished_at": int(time.time())}
 
         threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
@@ -14468,6 +16258,104 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         view["qr_svg"] = to_svg(qr_encode(view["topic_url"])) if view["topic_url"] else ""
         view["can_change"] = self.server.login_required()
         return view
+
+    def _offsite_status(self) -> dict[str, Any] | None:
+        offsite = getattr(self.server.controller, "offsite", None)
+        if offsite is None:
+            return None
+        try:
+            return offsite.status()
+        except (OSError, ValueError, RuntimeError) as exc:  # the local backups must stay visible
+            return {"configured": True, "policy_error": str(exc)}
+
+    def _handle_offsite_action(self, path: str, body: dict[str, Any]) -> None:
+        """Copy backups offsite in the background, or test the connection within `OFFSITE_TEST_MAX_SEC`."""
+        if not self._require_strict_dashboard_auth_lock():
+            return
+        ctrl = self.server.controller
+        offsite = getattr(ctrl, "offsite", None)
+        status = self._offsite_status() or {}
+        if not status.get("configured"):
+            self._send_json(HTTPStatus.CONFLICT, {
+                "error": "Offsite copies are not set up yet. Run `pc backup offsite config` on the Master"})
+            return
+        if path.endswith("/push"):
+            try:
+                app = None if body.get("app") in (None, "") else validate_app_name(str(body["app"]))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            try:
+                if app:
+                    ctrl.app_backups.snapshots(app)  # an unknown app or an unreadable list ends here
+                started = bool(offsite.push_async(app).get("started"))
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})
+                return
+            except (ValueError, OSError, RuntimeError) as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            if not started:
+                self._send_json(HTTPStatus.CONFLICT, {"error": "An offsite copy is already running"})
+                return
+            self._send_json(HTTPStatus.ACCEPTED, {"started": True, "app": app})
+            return
+
+        lock = self.server.offsite_test_lock
+        if not lock.acquire(blocking=False):
+            self._send_json(HTTPStatus.CONFLICT, {"error": "A test is still running. Try again in a minute"})
+            return
+        result: list[dict[str, Any]] = []
+
+        def runner() -> None:
+            try:
+                res = offsite.test()
+                result.append({"ok": bool(res.get("ok")), "steps": list(res.get("steps") or []),
+                               "error": str(res.get("error") or "")})
+            except Exception as exc:  # shown on the card instead of a silent thread death
+                LOG.exception("Offsite test failed")
+                result.append({"ok": False, "steps": [], "error": str(exc)})
+            finally:
+                lock.release()
+
+        thread = threading.Thread(target=runner, name="dash-offsite-test", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            lock.release()
+            raise
+        thread.join(OFFSITE_TEST_MAX_SEC)
+        self._send_json(HTTPStatus.OK, result[0] if result else {
+            "ok": False, "steps": [], "error": f"No answer within {OFFSITE_TEST_MAX_SEC} seconds. "
+                                               "Check the address and the Master's internet connection"})
+
+    def _handle_reconcile(self, body: dict[str, Any]) -> None:
+        """Look at an interrupted failover, or clear exactly the one that was shown. No worker is changed."""
+        if not self._require_strict_dashboard_auth_lock():
+            return
+        confirm, operation = body.get("confirm", False), body.get("expected_operation_id")
+        try:
+            app = validate_app_name(str(body.get("app") or ""))
+            if not isinstance(confirm, bool):
+                raise ValueError("confirm must be true or false")
+            if confirm and not (isinstance(operation, str) and operation):
+                raise ValueError("Look at both copies first. Confirming needs the expected_operation_id shown there")
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        with self.server.reliability_jobs_lock:
+            job = self.server.reliability_jobs.get(app) or {}
+        if job.get("state") == "running":
+            self._send_json(HTTPStatus.CONFLICT, {"error": f"A {job['kind']} of '{app}' is running. Wait for it to finish"})
+            return
+        try:
+            res = self.server.controller.failover.reconcile(
+                app, confirmed=confirm, expected_operation_id=operation if confirm else None)
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            self._send_json(HTTPStatus.CONFLICT, {"error": msg})
+            return
+        self._send_json(HTTPStatus.OK, res)
 
     def _require_strict_dashboard_auth_lock(self) -> bool:
         """Enforce HTTP 403 lockout on sensitive mutating routes unless `--require-auth` is enabled."""
@@ -14611,6 +16499,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/catalog",
             "/api/apps/info",
             "/api/apps/deployed",
+            "/api/apps/upgrades",
+            "/api/topology",
             "/api/phone/details",
             "/api/apps/logs",
             "/api/ingress",
@@ -14633,6 +16523,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/secrets",
             "/api/cron",
             "/api/reliability",
+            "/api/backup/snapshots",
             "/api/serial-bridges",
             "/api/remote-access",
             "/api/attention",
@@ -14778,9 +16669,32 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {
                     "backups": ctrl.app_backups.status(),
                     "failover": ctrl.failover.status(event_limit=20),
+                    "offsite": self._offsite_status(),
                     "jobs": jobs,
                     "can_restore": self.server.login_required(),
                 })
+            elif path == "/api/backup/snapshots":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                try:
+                    raw_app, = qs.get("app", [])
+                    app = validate_app_name(raw_app)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected one valid app name"})
+                    return
+                try:
+                    listed = self.server.controller.app_backups.snapshots(app)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0]})
+                    return
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, listed)
+            elif path == "/api/apps/upgrades":
+                rows = self.server.controller.app_upgrades.check_deployed_upgrades()
+                with self.server.reliability_jobs_lock:
+                    jobs = [dict(j) for j in self.server.reliability_jobs.values() if j["kind"] in ("upgrade", "rollback")]
+                self._send_json(HTTPStatus.OK, {"apps": rows, "jobs": jobs})
             elif path == "/api/serial-bridges":
                 from .serial_bridge import dashboard_view
 
@@ -15019,6 +16933,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.BAD_GATEWAY, {"error": "Service inventory unavailable"})
                         return
                 self._send_json(HTTPStatus.OK, {"services": services})
+            elif path == "/api/topology":
+                from .topology import build_topology
+
+                ctrl = self.server.controller
+                records = ctrl.apps.load_apps_state(config_path=self.server.config_path) if self.server.config_path is not None else {}
+                self._send_json(HTTPStatus.OK, build_topology(self.server.summary(), records))
             elif path == "/api/phone/details":
                 # Master-side records only: backups, failover readiness and the connection timeline.
                 from .phone_details import build as build_phone_details
@@ -15317,8 +17237,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/deploy",
             "/api/apps/action",
             "/api/apps/credentials",
+            "/api/apps/upgrade",
+            "/api/apps/rollback",
             "/api/apps/import",
             "/api/apps/import-compose",
+            "/api/apps/split-compose",
+            "/api/apps/split-model",
             "/api/apps/profile/delete",
             "/api/ingress/expose",
             "/api/ingress/unexpose",
@@ -15359,6 +17283,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/backup/run",
             "/api/backup/verify",
             "/api/failover/restore",
+            "/api/failover/reconcile",
+            "/api/backup/offsite/push",
+            "/api/backup/offsite/test",
             "/api/serial-bridges/add",
             "/api/serial-bridges/remove",
             "/api/remote-access/add",
@@ -15380,6 +17307,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         body_cap = (
             (MAX_PROFILE_BYTES + 4096)
             if path in {"/api/apps/import", "/api/apps/import-compose"}
+            else 16 * 1024 if path == "/api/apps/split-model"
             else MAX_DASHBOARD_BODY
         )
         body = self._read_json(max_bytes=body_cap)
@@ -17343,6 +19271,30 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 },
             )
 
+        elif path in {"/api/apps/split-compose", "/api/apps/split-model"}:
+            from .split_plans import PlanRefused
+
+            def _save_after_split() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            def _deploy_split(name: str, **where: Any) -> dict[str, Any]:
+                try:
+                    return ctrl.apps.deploy(
+                        name, ingress_manager=self.server.ingress_manager, save_config_fn=_save_after_split,
+                        start_ingress_listener=True, config_path=self.server.config_path, **where)
+                finally:
+                    self.server.invalidate_live()
+
+            try:
+                answer = self.server.split_plans.handle(
+                    path.rsplit("-", 1)[1], body, controller=ctrl, phones=self.server.polled_phones,
+                    config_path=self.server.config_path, deploy=_deploy_split)
+            except PlanRefused as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+                return
+            self._send_json(HTTPStatus.OK if answer["ok"] else HTTPStatus.BAD_GATEWAY, answer)
+
         elif path == "/api/apps/profile/delete":
             raw_name = body.get("name")
             if not isinstance(raw_name, str) or not raw_name.strip():
@@ -17971,8 +19923,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         return
             self._send_json(HTTPStatus.OK, {"ok": True, "wan_failover": ctrl.wan_failover.status()})
 
-        elif path in {"/api/backup/run", "/api/backup/verify", "/api/failover/restore"}:
+        elif path in {"/api/backup/run", "/api/backup/verify", "/api/failover/restore", "/api/apps/upgrade", "/api/apps/rollback"}:
             self._handle_reliability_action(path, body)
+
+        elif path == "/api/failover/reconcile":
+            self._handle_reconcile(body)
+
+        elif path in {"/api/backup/offsite/push", "/api/backup/offsite/test"}:
+            self._handle_offsite_action(path, body)
 
         elif path in {"/api/serial-bridges/add", "/api/serial-bridges/remove"}:
             # Sharing a radio opens a TCP port to it, so this needs dashboard login like other risky changes.

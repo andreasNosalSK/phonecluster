@@ -104,6 +104,14 @@ class TestImagesAndFolders(unittest.TestCase):
         # cocotb publishes no ARM64 wheel, so pip compiles it on the phone (PCs get a wheel, which hides a missing compiler).
         self.assertLessEqual({"g++", "python3-dev"}, set(PROFILES["vhdl-fpga-lab"]["adapters"]["tier2_debian"]["apt"]))
 
+    def test_velocity_is_told_its_port(self) -> None:
+        # Its own default is 25565. The settings file with 25577 is a download that can fail, and Debian never gets it.
+        raw = PROFILES["velocity-proxy"]
+        port = str(raw["ports"][0]["internal"])
+        self.assertEqual(raw["adapters"]["tier3_docker"]["command"][-2:], ["--port", port])
+        self.assertTrue(raw["adapters"]["tier2_debian"]["start_cmd"].endswith(f"--port {port}"))
+        self.assertIn("openjdk-25-jre-headless", raw["adapters"]["tier2_debian"]["apt"], "Velocity 4.4 does not start on Java 21")
+
     def test_calculix_download_is_pinned_and_verified(self) -> None:
         text = (REPO / "scripts" / "apps" / "install_calculix.sh").read_text(encoding="utf-8")
         self.assertRegex(text, r'MICROMAMBA_VERSION="[0-9.]+-[0-9]+"')

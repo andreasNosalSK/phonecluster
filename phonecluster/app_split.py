@@ -29,6 +29,7 @@ from .supervisor import HOSTS_ENV
 
 MAX_PARTS = 16
 MAX_COPIES = 8
+MAX_ENV_BYTES = 64 * 1024
 _VAR_RE = re.compile(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^${}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _ENV_LINE_RE = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
 # Ports of common helpers, for when the registry cannot be asked. Those marked True run as any user.
@@ -51,10 +52,15 @@ Inspector = Callable[[str], "dict[str, Any]"]
 
 def read_env_file(path: Path) -> dict[str, str]:
     """`KEY=value` lines the way compose reads them."""
+    if path.stat().st_size > MAX_ENV_BYTES:
+        raise ComposeError(f"{path.name} is larger than {MAX_ENV_BYTES // 1024} KB")
+    return parse_env_text(path.read_text(encoding="utf-8"))
+
+
+def parse_env_text(text: str) -> dict[str, str]:
+    """What `read_env_file` finds in the file, for text that comes from elsewhere."""
     out: dict[str, str] = {}
-    if path.stat().st_size > 64 * 1024:
-        raise ComposeError(f"{path.name} is larger than 64 KB")
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         match = _ENV_LINE_RE.fullmatch(line)
         if not match or line.lstrip().startswith("#"):
             continue
@@ -97,35 +103,45 @@ def _inside(base: Path, name: str) -> Path | None:
     return path if path.is_relative_to(base.resolve()) else None
 
 
-def load_settings(compose: dict[str, Any], base: Path | None) -> dict[str, Any]:
-    """The compose file with `.env`, `env_file:` and `${VARIABLES}` filled in, and every environment as a map."""
-    variables: dict[str, str] = {}
+def load_settings(compose: dict[str, Any], base: Path | None, env: Mapping[str, str] | None = None,
+                  missing: list[str] | None = None) -> dict[str, Any]:
+    """The compose file with `.env`, `env_file:` and `${VARIABLES}` filled in, and every environment as a map.
+
+    Without `base` no file is opened: `env` is the content of `.env` then. An `env_file` that is not at hand is an
+    error, or with `missing` it is listed there."""
+    variables: dict[str, str] = dict(env or {})
     if base is not None and (base / ".env").is_file():
         variables = read_env_file(base / ".env")
     out = _fill(compose, variables)
     for name, svc in out["services"].items():
         if not isinstance(svc, dict):
             raise ComposeError(f"service {name!r} must be a map of settings")
-        env: dict[str, Any] = {}
+        own: dict[str, Any] = {}
         files = svc.pop("env_file", None) or []
         for item in files if isinstance(files, list) else [files]:
             entry = str(item.get("path") if isinstance(item, dict) else item)
+            if base is None and env and entry.removeprefix("./") == ".env":
+                own.update(_fill(env, variables))
+                continue
             path = _inside(base, entry) if base is not None else None
             if path is None or not path.is_file():
                 if isinstance(item, dict) and item.get("required") is False:
                     continue
+                if missing is not None:
+                    missing.append(f"{name}: {entry}")
+                    continue
                 raise ComposeError(f"{name}: env_file {entry} was not found next to the compose file")
-            env.update(_fill(read_env_file(path), variables))
+            own.update(_fill(read_env_file(path), variables))
         raw = svc.get("environment") or {}
         if isinstance(raw, list):
             raw = {k: (v if sep else None) for k, sep, v in (str(i).partition("=") for i in raw)}
         for key, value in raw.items():
             if value is None:
                 if key in variables:
-                    env[key] = variables[key]
+                    own[key] = variables[key]
                 continue
-            env[key] = value
-        svc["environment"] = env
+            own[key] = value
+        svc["environment"] = own
     return out
 
 
@@ -263,6 +279,7 @@ def split_compose(
     *,
     name: str,
     base: Path | None = None,
+    env: Mapping[str, str] | None = None,
     category: str = DEFAULT_CATEGORY,
     scale: Mapping[str, int] | None = None,
     ports: Mapping[str, int] | None = None,
@@ -277,13 +294,16 @@ def split_compose(
 ) -> dict[str, Any]:
     """One profile per compose service, wired together in a template that spreads them over the phones.
 
+    `base` is the folder of the file, where `.env` and `env_file:` are read. Without it nothing is read from disk:
+    `env` holds the variables, and files the compose file names are only reported.
     `members` are the addresses of the cluster. Ports the file does not publish under `ports:` then take
     connections from them only: many such parts, like Redis, have no password.
     """
     app = _slug(name)[:32].strip("-")
     if not app:
         raise ComposeError("give the app a name with --name")
-    compose = load_settings(copy.deepcopy(compose), base)
+    missing: list[str] | None = [] if base is None else None
+    compose = load_settings(copy.deepcopy(compose), base, env, missing)
     services: dict[str, Any] = {str(k): v for k, v in compose["services"].items()}
     unknown = [s for s in (*skip, *(scale or {}), *(ports or {}), *(memory or {}), *(settings or {})) if s not in services]
     if unknown:
@@ -296,6 +316,9 @@ def split_compose(
         raise ComposeError("no service is left")
     warnings: list[str] = []
     notes: list[str] = []
+    for item in missing or []:
+        if item.split(":")[0] not in skip:
+            warnings.append(f"{item} was not read, so its settings are missing. Add its lines to the .env text or under environment:")
 
     # --- what the registries say
     images: dict[str, dict[str, Any]] = {}
@@ -470,7 +493,7 @@ def split_compose(
                     port["expose"] = next(p for p in range(8100, 9000) if p not in taken_ports and p not in catalog_ports)
                     taken_ports.add(port["expose"])
             steps.append({"app": part["name"], "env": dict(step_env), "node": None, "tier": None,
-                          **({"depends_on_health": waits} if waits else {}), "_profile": part, "_pinned": result["pinned"]})
+                          **({"depends_on_health": waits} if waits else {}), "_profile": part, "_pinned": result["pinned"], "_service": svc_name})
         for text in result["warnings"]:
             if not re.search(r"^ports: \d+ is already used|Exposes network port|pulls external image|custom container command", text):
                 warnings.append(f"{svc_name}: {text}")
@@ -486,6 +509,7 @@ def split_compose(
 
     profiles = [s.pop("_profile") for s in steps]
     unpinned = [p["name"] for s, p in zip(steps, profiles) if not s.pop("_pinned")]
+    services_of = {p["name"]: s.pop("_service") for s, p in zip(steps, profiles)}
     total, largest = sum(p["min_ram_mb"] for p in profiles), max(profiles, key=lambda p: p["min_ram_mb"])
     stack = {
         "name": f"{app}-stack", "type": "stack", "category": category, "tags": [app[:32], "custom", "split", "stack"],
@@ -501,7 +525,8 @@ def split_compose(
     from .apps import validate_profile
 
     return {"name": app, "stack": validate_profile(stack), "profiles": [validate_profile(p) for p in profiles], "unpinned": unpinned,
-            "warnings": list(dict.fromkeys(warnings)), "notes": list(dict.fromkeys(notes)), "total_mb": total}
+            "warnings": list(dict.fromkeys(warnings)), "notes": list(dict.fromkeys(notes)), "total_mb": total,
+            "services": services_of}
 
 
 def _choose_user(docker: dict[str, Any], image: str, info: Mapping[str, Any] | None, notes: list[str], name: str) -> None:
@@ -565,4 +590,4 @@ def write_split(plan: Mapping[str, Any], *, apps_dir: Path | str | None = None, 
     return [*saved, path]
 
 
-__all__ = ["load_settings", "read_env_file", "split_compose", "write_split"]
+__all__ = ["load_settings", "parse_env_text", "read_env_file", "split_compose", "write_split"]
