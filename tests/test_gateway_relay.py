@@ -9,6 +9,7 @@ import unittest
 from types import SimpleNamespace
 
 from phonecluster import gateway
+from phonecluster.config import NodeConfig
 
 _BULK = bytes((i * 11) % 251 for i in range(1024 * 1024)) * 4
 
@@ -159,14 +160,15 @@ class TestTunnel(unittest.TestCase):
 
 class TestQuarantinedSource(unittest.TestCase):
     def test_source_address_lookup(self) -> None:
-        nodes = [SimpleNamespace(id="m", host="10.0.0.1", role="master"),
-                 SimpleNamespace(id="w1", host="10.0.0.2", role="worker")]
+        nodes = [NodeConfig(id="m", host="10.0.0.1", role="master"),
+                 NodeConfig(id="w1", host="10.0.0.2", wifi_host="10.0.1.2")]
         gw = SimpleNamespace(quarantined_nodes=[])
         server = SimpleNamespace(cluster_config=SimpleNamespace(nodes=nodes, gateway=gw))
         lookup = gateway.NetworkGuardServer.is_quarantined_source_ip
         self.assertIsNone(lookup(server, "10.0.0.2"))
         gw.quarantined_nodes = ["w1"]
-        for ip, want in (("10.0.0.2", "w1"), ("::ffff:10.0.0.2", "w1"), ("10.0.0.3", None), ("127.0.0.1", None)):
+        for ip, want in (("10.0.0.2", "w1"), ("::ffff:10.0.0.2", "w1"), ("10.0.1.2", "w1"),
+                         ("10.0.0.3", None), ("127.0.0.1", None)):
             self.assertEqual(lookup(server, ip), want, ip)
 
 

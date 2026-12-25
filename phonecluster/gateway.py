@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import errno
 import functools
 import hashlib
 import hmac
@@ -566,6 +567,11 @@ def _is_disallowed_addr(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     )
 
 
+def _rules_of(gw: GatewayConfig) -> tuple[Any, ...]:
+    """Everything that decides whether a destination is allowed, to notice a change."""
+    return (gw.mode, gw.block_private_ips, tuple(gw.allowed_ports), tuple(gw.allowed_domains), tuple(gw.blocked_domains))
+
+
 def _is_disallowed_ip(ip_str: str) -> bool:
     """Block all non-public/internal IPs including LAN, loopback, link-local, site-local, Tailscale/CGNAT, NAT64, 6to4, Teredo, and scoped IPv6."""
     raw = str(ip_str or "").strip()
@@ -590,7 +596,7 @@ def resolve_and_validate_target(
         return None, "invalid non-ASCII destination host"
     try:
         infos = lookup(clean_host, port) if lookup else socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:  # UnicodeError: an empty label or one of more than 63 characters
         return None, f"DNS resolution failed: {exc}"
     if not infos:
         return None, "DNS returned no addresses"
@@ -1413,6 +1419,9 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
         self._active_node_sockets: dict[str, set[socket.socket]] = {}
         self._active_ip_sockets: dict[str, set[socket.socket]] = {}
         self._active_node_conns: dict[str, int] = {}
+        # Of every open connection, by its upstream socket: the phone's socket, (node, name, port, address)
+        # and the rules it was last checked against.
+        self._active_targets: dict[socket.socket, tuple[socket.socket, tuple[str, str, int, str], tuple[Any, ...]]] = {}
         self.names = NameCache()
         bind_host = normalize_host(str(addr[0])) or "0.0.0.0"
         if ":" in bind_host:
@@ -1476,8 +1485,52 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
                     if not ip_bucket:
                         self._active_ip_sockets.pop(ip_key, None)
 
+    def track_target(
+        self, conn: socket.socket, upstream: socket.socket, target: tuple[str, str, int, str], rules: tuple[Any, ...]
+    ) -> None:
+        with self._active_conns_lock:
+            self._active_targets[upstream] = (conn, target, rules)
+
+    def untrack_target(self, upstream: socket.socket) -> None:
+        with self._active_conns_lock:
+            self._active_targets.pop(upstream, None)
+
+    def _recheck_targets(self, gw: GatewayConfig) -> None:
+        """Cut what the current rules no longer allow: a tunnel can stay open for days."""
+        rules = _rules_of(gw)
+        with self._active_conns_lock:
+            stale = [(up, conn, t) for up, (conn, t, checked) in self._active_targets.items() if checked != rules]
+        for upstream, conn, target in stale:
+            node_id, host, port, ip = target
+            allowed, reason = evaluate_policy(host, port, gw)
+            if allowed and gw.block_private_ips and _is_disallowed_ip(ip):
+                allowed, reason = False, f"private/LAN IP {ip} blocked by SSRF guard"
+            if allowed and first_matching_rule(ip, gw.blocked_domains) is not None:
+                allowed, reason = False, f"resolved IP {ip} matched a blocked rule"
+            with self._active_conns_lock:
+                if upstream not in self._active_targets:
+                    continue  # ended meanwhile
+                self._active_targets[upstream] = (conn, target, rules)
+                for sock in () if allowed else (conn, upstream):
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            if not allowed:
+                self.audit_log.record(node_id=node_id, client_ip="", method="CLOSE", host=host, port=port,
+                                      action="block", reason=f"open connection closed, rules changed: {reason}")
+
+    def get_request(self) -> Any:
+        try:
+            return super().get_request()
+        except OSError as exc:
+            if exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM):
+                self.stop_event.wait(0.1)  # the caller still waits, so the server would try again at once
+            raise
+
     def service_actions(self) -> None:
-        """Cut open tunnels of quarantined or removed workers (called at least every `poll_interval`).
+        """Cut open tunnels of quarantined or removed workers, and those to a destination that is no longer
+        allowed (called at least every `poll_interval`).
 
         The dashboard also calls `disconnect_node` at once; this covers changes made by the `pc` command.
         """
@@ -1488,15 +1541,17 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
         cfg = self.cluster_config
         for node_id in active.difference(n.id for n in cfg.nodes).union(cfg.gateway.quarantined_nodes):
             self.disconnect_node(node_id)
+        self._recheck_targets(cfg.gateway)
 
     def disconnect_node(self, node_id: str) -> int:
         """Immediately sever all active proxy/CONNECT tunnels belonging to `node_id` or its non-loopback IP."""
         target_ips: set[str] = set()
         for node in list(self.cluster_config.nodes):
             if node.id == node_id and node.role != "master":
-                ip_k = self._canonical_ip_key(node.host)
-                if ip_k and not is_loopback_or_unspecified_host(ip_k):
-                    target_ips.add(ip_k)
+                for host in node.all_hosts():
+                    ip_k = self._canonical_ip_key(host)
+                    if ip_k and not is_loopback_or_unspecified_host(ip_k):
+                        target_ips.add(ip_k)
         with self._active_conns_lock:
             socks: set[socket.socket] = set(self._active_node_sockets.pop(node_id, set()))
             for ip_k in target_ips:
@@ -1560,17 +1615,17 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
         for node in list(self.cluster_config.nodes):
             if node.id not in q_ids or node.role == "master":
                 continue
-            nh = normalize_host(node.host)
-            if not nh or is_loopback_or_unspecified_host(nh):
-                continue
-            try:
-                n_addr = ipaddress.ip_address(nh)
-                if isinstance(n_addr, ipaddress.IPv6Address) and n_addr.ipv4_mapped is not None:
-                    n_addr = n_addr.ipv4_mapped
-                if n_addr == c_addr:
-                    return node.id
-            except ValueError:
-                continue
+            for nh in node.all_hosts():  # a phone with cable and Wi-Fi has two addresses
+                if is_loopback_or_unspecified_host(nh):
+                    continue
+                try:
+                    n_addr = ipaddress.ip_address(nh)
+                    if isinstance(n_addr, ipaddress.IPv6Address) and n_addr.ipv4_mapped is not None:
+                        n_addr = n_addr.ipv4_mapped
+                    if n_addr == c_addr:
+                        return node.id
+                except ValueError:
+                    continue
         return None
 
     def authenticate_worker(self, headers: dict[str, str], client_ip: str) -> tuple[str | None, str]:
@@ -1872,6 +1927,7 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
                 return
 
         # 3. Evaluate allowlist / blocklist / mode / port policy
+        rules = _rules_of(gw)
         allowed, policy_reason = evaluate_policy(dest_host, dest_port, gw)
         if not allowed:
             self.server.audit_log.record(
@@ -1994,6 +2050,8 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
                 self.server.names.forget(dest_host, dest_port)  # the service may have moved
                 raise last_conn_err or OSError("unable to connect to upstream")
 
+            target_ip = normalize_host(str(sockaddr[0]))
+            self.server.track_target(conn, upstream, (node_id, dest_host, dest_port, target_ip), rules)
             self.server.register_node_sockets(node_id, conn, upstream, client_ip=client_ip)
             if _is_quarantined_now():
                 self.server.audit_log.record(
@@ -2159,6 +2217,7 @@ class _NetworkGuardHandler(socketserver.BaseRequestHandler):
             self.server.release_node_conn(node_id)
             if upstream is not None:
                 self.server.unregister_node_sockets(node_id, conn, upstream, client_ip=client_ip)
+                self.server.untrack_target(upstream)
                 try:
                     upstream.close()
                 except OSError:

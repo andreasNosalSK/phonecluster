@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from types import SimpleNamespace
 from unittest import mock
 
 from phonecluster import gateway, ingress
@@ -115,6 +116,35 @@ class TestLiveRules(_ProxyCase):
                 self.assertLess(time.monotonic() - started, 3.0)
                 other.sendall(b"still open")
                 self.assertEqual(other_far.recv(64), b"still open")
+
+    def test_stricter_rules_cut_open_tunnels_that_they_forbid(self) -> None:
+        changes = ({"mode": "block_all"}, {"allowed_domains": ["example.org"]}, {"allowed_ports": [443]},
+                   {"blocked_domains": ["localhost"]}, {"blocked_domains": ["127.0.0.1"]}, {"block_private_ips": True})
+        for change in changes:
+            with self.subTest(change):
+                self._reload(self._config())
+                client, far = self._tunnel()
+                self._reload(self._config(max_requests_per_min_per_node=0))  # nothing that forbids it
+                client.sendall(b"still open")
+                self.assertEqual(far.recv(64), b"still open")
+                self._reload(self._config(**change))
+                self.assertEqual((client.recv(64), far.recv(64)), (b"", b""))
+
+    def test_a_name_that_cannot_exist_is_answered_and_logged(self) -> None:
+        for host in ("a..localhost", "a" * 64 + ".localhost"):
+            with self.subTest(host[:12]):
+                self._reload(self._config(allowed_domains=["*.localhost"]))
+                self.assertEqual(self._status(self._connect_request(host)), 502)
+                self.assertEqual(self.manager.audit_log.snapshot()["events"][0]["action"], "block")
+
+    def test_a_shortage_of_files_does_not_keep_the_processor_busy(self) -> None:
+        server = self.manager._server
+        waits = []
+        with mock.patch.object(gateway.socketserver.TCPServer, "get_request", side_effect=OSError(errno.EMFILE, "x")), \
+                mock.patch.object(server, "stop_event", SimpleNamespace(wait=waits.append)), \
+                self.assertRaises(OSError):
+            server.get_request()
+        self.assertEqual(len(waits), 1)
 
 
 class TestTunnels(_ProxyCase):
