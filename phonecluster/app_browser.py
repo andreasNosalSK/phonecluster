@@ -9,9 +9,8 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any, Callable, Iterable
 
-from .apps import VALID_APP_CATEGORIES
 from .appsecrets import _USERNAME_KEY_RE, _looks_like_username, collect_secret_refs, profile_secret_env
-from .categories import CATEGORIES, CUSTOM_LABEL, DEFAULT_CATEGORY, normalize_category
+from .categories import CATEGORIES, CATEGORY_IDS, CUSTOM_LABEL, DEFAULT_CATEGORY, normalize_category
 from .categories import category_label as _category_label
 from .platform_detect import SUPPORTED_ARCHES, normalize_profile_arches
 
@@ -116,7 +115,7 @@ def category_summary(profiles: Iterable[dict[str, Any]]) -> list[dict[str, Any]]
         tags_by_cat.setdefault(cat, Counter()).update(str(t) for t in (p.get("tags") or []))
         if p.get("source") == "custom":
             custom += 1
-    order = [c for c in VALID_APP_CATEGORIES if c in counts] + sorted(c for c in counts if c not in VALID_APP_CATEGORIES)
+    order = [c for c in CATEGORY_IDS if c in counts] + sorted(c for c in counts if c not in CATEGORY_IDS)
     out = [
         {
             "category": c,
