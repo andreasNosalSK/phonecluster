@@ -4130,6 +4130,7 @@ def _print_upgrade_result(res: dict[str, Any]) -> None:
         print(f"  NOTE: {note}", file=sys.stdout if res.get("ok") else sys.stderr)
 
 
+@_needs("ingress", "master")
 def _apps_upgrade(ctrl: MasterController, cfg_path: Path, args: argparse.Namespace) -> int:
     """`pc apps upgrade` and `pc apps rollback`. 0 = done, 1 = failed, 2 = refused, 3 = the old version runs again."""
     from .app_upgrades import DEFAULT_WAIT_SEC

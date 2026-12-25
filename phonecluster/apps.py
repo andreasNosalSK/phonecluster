@@ -2152,10 +2152,11 @@ class AppManager:
             # A timeout may mean the worker already started the service. Never replay it.
             code, resp = self._worker_request(node, "POST", path, payload=deploy_payload,
                                               timeout_sec=320.0, max_attempts=1)
-        else:
+        elif upgrade is not None:
             # An upgrade finds out what a lost reply meant instead of sending the request again.
-            code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0,
-                                              max_attempts=2 if upgrade is None else 1)
+            code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0, max_attempts=1)
+        else:
+            code, resp = self._worker_request(node, "POST", path, payload=deploy_payload, timeout_sec=320.0)
         if code != 200 or not resp.get("deployed"):
             if released:
                 ingress_manager.sync_with_config()

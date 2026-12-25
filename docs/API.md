@@ -88,14 +88,19 @@ A port may carry a source allowlist, `"ports": [{"proto": "tcp", "internal": 102
 
 For `tier3_docker` the worker downloads the image before it stops the running version. If the download fails or takes longer than 270 seconds, it answers HTTP 500 and leaves the installed version alone. A slow download goes on in the background, so a later deploy continues from there.
 
+**Upgrades** (`service_features` lists `app_upgrade`): with `"upgrade": {"from_deployment_id", "deployment_id", "keep_env", "known_env"}` a `tier3_docker` deploy replaces exactly that deployment (409 when another one runs) and takes the new 32-character hexadecimal `deployment_id` from the Master. The worker keeps what it replaced, also across a restart, until the next deploy, `rollback` or removal; `GET /services` shows it as `previous` (`deployment_id`, `image`). `keep_env` names settings whose values only the phone has. `null` keeps every password-like value that the new definition would change or drop, except the names in `known_env`. The reply lists the kept names, never the values.
+
 ### `POST /services/prefetch` *(Auth required)*
 Downloads up to 32 images in the background, one after another: `{ "images": ["docker.io/library/redis:7-alpine"] }`. The Master sends this for the later apps of a template while the first ones start. It answers at once with `queued`. On battery the worker queues nothing.
+
+With `"wait_sec": 0-60` it starts the downloads, waits that long at most and adds `"images": {"<image>": {"state": "present|downloading|error", "error": "..."}}`. Ask again to go on waiting. Older workers ignore the field and send no `images`.
 
 ### `POST /services/<name>/action` *(Auth required)*
 Controls a deployed supervised service:
 ```json
 { "action": "start|stop|restart|remove", "purge_data": false }
 ```
+For container apps, `check` asks the engine and the app's TCP port right now: `{"check": {"deployment_id", "state", "restarts", "health", "port": {"port", "answers"}, "paused"}}`. `rollback` puts back what the last upgrade replaced. It needs `to_deployment_id` (the `previous` one) and a new `deployment_id`, and answers 409 when the worker no longer has it.
 
 ### `POST /services/deploy-new` and `POST /services/<name>/action-if-current` *(Auth required)*
 
@@ -213,6 +218,9 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure; optional `allow_from` (list of IPs/CIDRs) restricts every published port and is refused where it cannot be enforced |
 | `POST /api/apps/credentials` | Bearer | Show the generated logins (`{"name": "<app or stack>"}`) derived from the Master-only `app_secret_key`, e.g. the MQTT password; never included in the unauthenticated `GET` endpoints |
 | `POST /api/apps/action` | Bearer | `start`, `stop`, `restart`, or `remove` a deployed supervised service (cleans up Ingress routes on `remove`) |
+| `GET /api/apps/upgrades` | Bearer | Deployed apps compared with the catalog: `apps` (`app`, `node_id`, `running_image`, `target_image`, `stateful`, `up_to_date` (`null` = cannot tell), `update_available`, `downgrade`, `major`, `reason`, `last`, `rollback`) and `jobs`, the upgrades started from the dashboard with their `state`, `phase` and `message`. A phone is asked only when the Master's record does not name the image |
+| `POST /api/apps/upgrade` | Bearer | `{"app": "<name>", "dry_run": false, "allow_major": false, "skip_backup": false}`. `dry_run` answers 200 with the steps, or 409 with the reason why not now. Otherwise 202: it runs in the background, and `GET /api/apps/upgrades` shows how it goes. 409 while another job of that app runs |
+| `POST /api/apps/rollback` | Bearer | `{"app": "<name>", "dry_run": false}`: back to the version before the last upgrade, in the same way |
 | `POST /api/apps/import` | Bearer | 2-step security review (`dry_run: true` → `dry_run: false`) custom profile import into `apps/custom/` (64 KB body cap) |
 | `POST /api/apps/profile/delete` | Bearer | Delete a custom profile from `apps/custom/` |
 | `GET /api/ingress` | Bearer | List active Master Dynamic TCP & UDP Ingress routes with live connection/session/byte counters, `allow_from`, and `denied_connections` |

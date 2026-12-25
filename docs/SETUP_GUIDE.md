@@ -771,6 +771,58 @@ What it cannot do: a phone whose battery reached 0% may stay in Android's chargi
 the [Android guide](ANDROID_BEGINNER_GUIDE.md)), and a phone without a battery stops the moment the power does. Put
 the Master, the router and the USB hub on a small UPS if apps must stay reachable during a cut.
 
+### 2d. Upgrade a Deployed App, and Go Back (`pc apps upgrade`)
+
+`pc update` brings newer app versions into the catalog. Apps that already run stay on their version until you say so.
+
+```bash
+pc apps upgrade                    # what runs, and what the catalog has
+pc apps upgrade postgres --dry-run # the steps, without doing them
+pc apps upgrade postgres           # do it
+pc apps upgrade --all              # every outdated app, one after another
+pc apps rollback postgres          # back to the version before the last upgrade
+```
+
+In the dashboard, an outdated app shows **Update available** under **Apps**. **More → Version** opens the same window for every container app.
+
+What happens:
+
+1. The phone downloads the new version while the old one keeps running.
+2. An app that keeps data is backed up to the Master, and that backup is checked. If either fails, nothing is changed. `--skip-backup` leaves this out; then there is no way back to the old data. The backup is made while the app runs, like the scheduled ones.
+3. The new version replaces the old one on the same phone, with the same settings, logins, limits, ports and routes.
+4. The Master waits up to 5 minutes (`--wait SECONDS`) until it stays up, answers on its port and passes its own health check.
+5. If it does not, the phone puts back exactly what ran before.
+
+**Big steps** need `--allow-major`, or a second click in the dashboard, and `--all` leaves them out: the app keeps data and the first number of its version changes, below 1.0 also the second, or the size of the step cannot be told. The new version often cannot read the old files then. Read the app's release notes first; many databases need an export and import.
+
+An upgrade is refused during a power cut, during an unfinished move or failover of the app, and when its phone is off, too hot or has less than 1 GB of free storage. `--all` stops at the first app that fails.
+
+Exit codes: `0` done or nothing to do, `1` failed and needs you, `2` refused and nothing changed, `3` the new version did not work and the old one runs again.
+
+If the Master stops in the middle, run `pc apps upgrade <app>` to finish or `pc apps rollback <app>` to go back. Both look at what the phone really runs first.
+
+#### Put the data from before an upgrade back
+
+Going back changes the version, never the files. The old version then sees what the new one left. If it cannot read that, put the backup from before the upgrade back. The result of the upgrade names the snapshot. Changes made after that backup are lost.
+
+1. Stop the app: `pc apps stop postgres`
+2. On the Master, in the PhoneCluster folder, unpack the snapshot. This checks it, and decrypts it if needed:
+
+   ```bash
+   umask 077
+   python3 -c "import sys; from phonecluster.config import load_config; from phonecluster.master import MasterController; b = MasterController(load_config()).app_backups; a = [x for x in b.store().load()['apps'][sys.argv[1]]['archives'] if x['snapshot_id'] == sys.argv[2]][0]; open('before.tar.gz', 'wb').write(b.read_archive_plain(a))" postgres <snapshot>
+   tar -xzf before.tar.gz appdata/postgres/docker-data
+   ```
+3. Copy `appdata/postgres/docker-data` to the phone, for example with `scp -r`. On the phone, set the current files aside, put the copy in their place as `~/phonecluster/docker-data/postgres`, and give it the same owner:
+
+   ```bash
+   cd ~/phonecluster/docker-data
+   sudo mv postgres postgres.after-upgrade
+   mv ~/docker-data postgres
+   for d in postgres/*; do sudo chown -R --reference="postgres.after-upgrade/${d#postgres/}" "$d"; done
+   ```
+4. Start the app: `pc apps start postgres`. Delete `postgres.after-upgrade` and the unpacked copy when everything works.
+
 ### 3. Declarative Cluster-as-Code (`pc stack`)
 Export a 100% secret-free `cluster-stack.json` suitable for Git, preview drift, and rebuild a cluster idempotently:
 
