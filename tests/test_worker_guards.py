@@ -103,6 +103,46 @@ class ConnectionTests(unittest.TestCase):
             go.set()
             soon(lambda: not srv._ip_conns, "the place")
 
+    def test_large_unproven_requests_do_not_fill_the_memory(self) -> None:
+        srv = self.server()
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 10)
+        self.addCleanup(srv.shutdown)
+        go, lock, asked, now, most = threading.Event(), threading.Lock(), [], [0], [0]
+        self.addCleanup(go.set)
+        real_scheme = worker.extract_auth_scheme
+
+        def scheme(headers):
+            asked.append(1)
+            return real_scheme(headers)
+
+        def read(handler, **_kw):
+            with lock:
+                now[0] += 1
+                most[0] = max(most[0], now[0])
+            go.wait(20)
+            with lock:
+                now[0] -= 1
+            return b"{}"
+
+        with mock.patch.object(worker, "extract_auth_scheme", scheme), \
+                mock.patch.object(worker.WorkerRequestHandler, "_read_raw_body", read), \
+                mock.patch.object(srv.state.rate_limiter, "is_blocked", return_value=(False, 0)):
+            socks = []
+            for i in range(9):
+                s = socket.create_connection(srv.server_address, timeout=20)
+                self.addCleanup(s.close)
+                s.sendall((f"POST /update/apply HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: 24000000\r\nAuthorization: "
+                           f"PC-HMAC-SHA256 ts={int(time.time())},nonce={i:032x},sig={'0' * 64}\r\n\r\n").encode())
+                socks.append(s)
+            soon(lambda: len(asked) == 9 and now[0] >= 4, "the requests")
+            go.set()
+            answers = [s.recv(12) for s in socks]
+        self.assertEqual(answers, [b"HTTP/1.0 401"] * 9)
+        self.assertLessEqual(most[0], 4)
+        self.assertEqual(srv._big_bodies, {})
+
 
 if __name__ == "__main__":
     unittest.main()

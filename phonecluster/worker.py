@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import contextlib
 import functools
 import hmac
 import http.client
@@ -31,7 +32,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import __version__ as PHONECLUSTER_VERSION
 from .auth import (
@@ -122,6 +123,7 @@ _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 MAX_OUTPUT_BYTES = 512 * 1024  # 512 KiB per stream to protect 4 GB phones from OOM
 MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB max JSON payload (allows inline scripts)
+MAX_BIG_BODIES_PER_IP = 4  # requests above MAX_REQUEST_BYTES in memory at once whose signature is not checked yet
 MAX_UPDATE_REQUEST_BYTES = 24 * 1024 * 1024  # 24 MiB ceiling ONLY for /update/apply & /backup/* transfers
 _MAX_HEALTH_PART_BYTES = 256 * 1024
 _MAX_JOBS_PART_BYTES = 512 * 1024
@@ -2077,6 +2079,8 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
         self._conn_sem = threading.BoundedSemaphore(max(64, int(state.max_concurrency) * 2 + 16))
         self._ip_conns_lock = threading.Lock()
         self._ip_conns: dict[str, int] = {}
+        self._big_bodies: dict[str, int] = {}
+        self._big_bodies_changed = threading.Condition()
         self._conn_keys: dict[Any, str] = {}  # which place each open connection holds
         self._max_conns_per_ip = max(16, int(state.max_concurrency) + 16)
         self._max_conns_loopback = max(48, int(state.max_concurrency) * 2 + 16)
@@ -2444,6 +2448,24 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
             self._ip_conns[key] = cur + 1
             return key
 
+    @contextlib.contextmanager
+    def big_body_place(self, client_ip: str, wait_sec: float) -> Iterator[bool]:
+        """Wait for one of the few places for a large body of this address; yields False when none got free."""
+        with self._big_bodies_changed:
+            ok = self._big_bodies_changed.wait_for(
+                lambda: self._big_bodies.get(client_ip, 0) < MAX_BIG_BODIES_PER_IP, timeout=wait_sec)
+            if ok:
+                self._big_bodies[client_ip] = self._big_bodies.get(client_ip, 0) + 1
+        try:
+            yield ok
+        finally:
+            if ok:
+                with self._big_bodies_changed:
+                    self._big_bodies[client_ip] -= 1
+                    if not self._big_bodies[client_ip]:
+                        del self._big_bodies[client_ip]
+                    self._big_bodies_changed.notify_all()
+
     def _release_ip_slot(self, key: str) -> None:
         with self._ip_conns_lock:
             cur = self._ip_conns.get(key, 0)
@@ -2663,18 +2685,27 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self.server.state.rate_limiter.record_failure(norm_ip)
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": f"unauthorized: {reason}"})
                 return False, b""
-            raw_body = self._read_raw_body(deadline_sec=body_deadline_sec, max_bytes=max_body_bytes) if read_body else b""
-            if raw_body is None:
-                self.server.state.rate_limiter.record_failure(norm_ip)
-                return False, b""
-            ok, reason = verify_hmac_request(
-                self.headers,
-                method,
-                path,
-                raw_body,
-                self.server.state.auth_token,
-                replay_cache=self.server.state.replay_cache,
-            )
+            size, _status, _msg = parse_strict_content_length(self.headers, max_body_bytes)
+            big = read_body and (size or 0) > MAX_REQUEST_BYTES
+            # Anybody can send 24 MiB with a made-up signature, and the whole body is needed to check it.
+            with self.server.big_body_place(norm_ip, body_deadline_sec) if big else contextlib.nullcontext(True) as place:
+                if not place:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "too many large transfers at once"})
+                    return False, b""
+                raw_body = self._read_raw_body(deadline_sec=body_deadline_sec, max_bytes=max_body_bytes) if read_body else b""
+                if raw_body is None:
+                    self.server.state.rate_limiter.record_failure(norm_ip)
+                    return False, b""
+                ok, reason = verify_hmac_request(
+                    self.headers,
+                    method,
+                    path,
+                    raw_body,
+                    self.server.state.auth_token,
+                    replay_cache=self.server.state.replay_cache,
+                )
+                if not ok:
+                    raw_body = b""
             if not ok:
                 if "clock skew" not in reason:
                     self.server.state.rate_limiter.record_failure(norm_ip)
