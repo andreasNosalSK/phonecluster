@@ -223,6 +223,29 @@ class ProcessTests(unittest.TestCase):
             self.child()
         self.assertEqual(self.sup._services["web"].status, "running")
 
+    def test_a_download_can_be_tried_again_after_the_phone_was_short_of_processes(self) -> None:
+        eng = SimpleNamespace(argv=lambda args: ["engine", *args])
+        self.sup._cmd_runner = lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.sup._container_engine = lambda: eng  # type: ignore[method-assign]
+        self.sup._image_present = lambda *_a: False  # type: ignore[method-assign]
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            for ask in (lambda: self.sup._pull(eng, "a:1"), lambda: self.sup.prefetch_images({"images": ["b:1"]})):
+                try:
+                    ask()
+                except RuntimeError:
+                    pass
+        self.assertTrue(self.sup._pull(eng, "a:1").done.wait(5), "the download never ends")
+        self.sup.prefetch_images({"images": ["b:1"]})
+        soon(lambda: self.sup._prefetch_thread is None and not self.sup._prefetch_queue, "the download ahead of time")
+
+    def test_an_app_without_a_thread_is_not_shown_as_running(self) -> None:
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            try:
+                self.deploy("exec sleep 300")
+            except RuntimeError:
+                pass
+        self.assertEqual(self.sup._services["web"].status, "failed")
+
     def test_nothing_starts_any_more_once_the_worker_stops(self) -> None:
         self.sup.stop()
         code, body = self.deploy("echo $$ > pid; exec sleep 300")

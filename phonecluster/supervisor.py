@@ -2848,7 +2848,13 @@ class ServiceSupervisor:
                             self._pull_errors.pop(next(iter(self._pull_errors)))
                 pull.done.set()
 
-        threading.Thread(target=run, name="image-pull", daemon=True).start()
+        try:
+            threading.Thread(target=run, name="image-pull", daemon=True).start()
+        except RuntimeError as exc:  # the phone is short of processes: the next request may try again
+            with self._lock:
+                self._pulls.pop(image, None)
+            pull.error = str(exc)
+            pull.done.set()
         return pull
 
     def _fetch_image(self, image: str) -> str:
@@ -2886,8 +2892,13 @@ class ServiceSupervisor:
             fresh = [i for i in dict.fromkeys(images) if i not in self._prefetch_queue and i not in self._pulls]
             self._prefetch_queue.extend(fresh)
             if fresh and self._prefetch_thread is None:
-                self._prefetch_thread = threading.Thread(target=self._prefetch_loop, name="image-prefetch", daemon=True)
-                self._prefetch_thread.start()
+                thread = threading.Thread(target=self._prefetch_loop, name="image-prefetch", daemon=True)
+                try:
+                    thread.start()
+                    self._prefetch_thread = thread
+                except RuntimeError as exc:  # short of processes: each deploy downloads its image itself
+                    LOG.warning("Cannot download images ahead of time: %s", exc)
+                    self._prefetch_queue.clear()
         return 200, {"ok": True, "queued": len(fresh)}
 
     def _await_images(self, images: list[str], wait_sec: float) -> dict[str, dict[str, str]]:
@@ -3925,8 +3936,14 @@ class ServiceSupervisor:
                 name=f"svc-{name}",
                 daemon=True,
             )
+            try:
+                t.start()
+            except RuntimeError as exc:  # the phone is short of processes
+                self._stop_events.pop(name, None)
+                svc.status = "failed"
+                svc.last_error = str(exc)
+                return False, svc.last_error
             self._threads[name] = t
-            t.start()
         return True, ""
 
     def _stop_local_supervisor_thread(self, name: str) -> None:
