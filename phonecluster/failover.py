@@ -1006,6 +1006,11 @@ class FailoverManager:
         self._record_stale_copy(app, from_node, reason, rec)
         ingress, save = self._ingress_and_save()
         ports = rec.get("ports") if isinstance(rec.get("ports"), list) and rec.get("ports") else None
+        same_version: dict[str, Any] = {}
+        if (plan or {}).get("backup") and target_node and rec.get("image") and rec.get("adapter") == plan["adapter"] == "tier3_docker":
+            # The catalog may have moved on, and a newer version often cannot read the restored files. Only
+            # `pc apps upgrade` changes the version of an app that keeps data.
+            same_version["_upgrade"] = {"image": str(rec["image"]), "request": None, "keep_routes": False}
         try:
             res = self.controller.apps.deploy(
                 app, target_node=target_node, target_tier=target_tier,
@@ -1013,7 +1018,7 @@ class FailoverManager:
                 ports_override=ports, limits=rec.get("limits"), exclude_nodes={from_node},
                 expose=bool(rec.get("expose", True)), ingress_manager=ingress, save_config_fn=save,
                 start_ingress_listener=getattr(self.controller, "_battery_ingress_manager", None) is not None,
-                config_path=self.config_path(), _failover_check=recheck,
+                config_path=self.config_path(), _failover_check=recheck, **same_version,
             )
         except _StaleAutoRestore:
             self._drop_stale_copy(app, from_node)
