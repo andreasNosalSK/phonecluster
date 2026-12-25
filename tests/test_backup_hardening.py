@@ -275,6 +275,18 @@ class VaultTests(VaultFixture):
         self.vault.create_pre_update_snapshot()
         self.assertEqual(self.there(first), [True] * 3)
 
+    def test_the_last_snapshot_of_every_phone_and_app_stays(self):
+        self.place("app-w1", "w1")
+        self.place("app-w2", "w2")
+        full = self.vault.create_pre_update_snapshot()
+        node = self.ctrl.config.get_node("w1")
+        only_one = [self.vault.create_pre_update_snapshot(nodes=[node], app_filter="app-w1") for _ in range(4)]
+        self.assertEqual(self.there(full), [True] * 3)
+        self.assertEqual([self.there(s)[0] for s in only_one], [False, False, True, True])
+        for _ in range(2):
+            self.vault.create_pre_update_snapshot()
+        self.assertEqual(self.there(full), [False] * 3)
+
 
 class VaultPhoneNamesTests(VaultFixture):
     PHONES = ("attic-1", "bath-2", "cellar-3", "kitchen-4")

@@ -1911,6 +1911,7 @@ class StateVault:
             },
             "workers": worker_results,
             "warnings": warnings,
+            "app_filter": app_filter,
         }
         idx = self._load_index()
         idx.append(record)
@@ -1926,6 +1927,7 @@ class StateVault:
                     psid = str(prev_rec.get("snapshot_id") or "").strip()
                     if psid:
                         prot_ids.add(psid)
+        prot_ids |= self._last_of_each(idx)
         prune_old_snapshots(
             master_dir,
             keep_backups=au.keep_backups,
@@ -1933,6 +1935,25 @@ class StateVault:
             protected_snapshot_ids=prot_ids,
         )
         return record
+
+    def _last_of_each(self, idx: list[dict[str, Any]]) -> set[str]:
+        """The newest snapshot of every phone and every deployed app. Phones that were off, or snapshots of a single
+        app, must not cost the others their only one."""
+        with self.controller.config_lock:
+            wanted = {("phone", n.id) for n in self.controller.config.nodes if n.role == "worker"}
+        wanted |= {("app", app) for app in self.controller.apps.load_apps_state(config_path=self.config_path)}
+        keep: set[str] = set()
+        for rec in reversed(idx):
+            one_app = rec.get("app_filter") or (rec.get("from_ref") == "manual-backup" and rec.get("to_ref") != "all-profiles")
+            found: set[tuple[str, str]] = set()
+            for nid, worker in (rec.get("workers") or {}).items():
+                found |= {("app", str(app)) for app in worker.get("running_profiles") or []}
+                if not one_app:
+                    found.add(("phone", nid))
+            if found & wanted:
+                keep.add(str(rec.get("snapshot_id") or ""))
+                wanted -= found
+        return keep
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         """List recorded snapshots newest-first."""
