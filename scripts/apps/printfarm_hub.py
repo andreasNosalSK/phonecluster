@@ -72,6 +72,8 @@ MAX_PRINTERS = 64
 MAX_QUEUE_ITEMS = 256
 MAX_AI_WORKERS = 32
 SNAPSHOT_CACHE_TTL_SEC = 2.0
+# Not image/svg+xml: opened on its own it runs the scripts of a hostile camera on the hub's own address.
+_PICTURE_TYPES = frozenset({"image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/avif"})
 PARALLEL_POLLS = 8  # printers asked at the same time
 PARALLEL_AI_CHECKS = 2  # one picture is judged while the next is fetched
 BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
@@ -5061,7 +5063,7 @@ class PrintFarmHub:
 
         if raw[:8] == b"\x89PNG\r\n\x1a\n":
             ctype = "image/png"
-        elif not ctype.startswith("image/"):
+        elif ctype.lower() not in _PICTURE_TYPES:
             ctype = "image/jpeg"
 
         with self._lock:

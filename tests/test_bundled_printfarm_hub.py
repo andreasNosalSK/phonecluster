@@ -332,6 +332,19 @@ class TestWebAnswers(unittest.TestCase):
                 self.assertEqual(headers["x-content-type-options"], "nosniff")
                 self.assertNotIn(b"very-secret", plain)
 
+    def test_a_camera_cannot_send_a_page_with_scripts_as_its_picture(self) -> None:
+        for sent, served in (
+            ("image/svg+xml", "image/jpeg"), ("IMAGE/SVG+XML", "image/jpeg"), ("text/html", "image/jpeg"),
+            ("image/webp", "image/webp"), ("image/jpg", "image/jpg"),
+        ):
+            with self.subTest(sent=sent):
+                self.hub._http_bytes_override = lambda *_args, kind=sent: (200, b"<svg onload='alert(1)'/>", kind)
+                self.hub._snapshot_cache.clear()
+                self.hub.printers["a"]["camera_url"] = "http://127.0.0.1:9/snap"
+                status, headers, _ = self._get("/api/printers/a/snapshot")
+                self.assertEqual((status, headers["content-type"]), (200, served))
+                self.assertEqual(headers["x-content-type-options"], "nosniff")
+
     def test_nothing_is_sent_again_until_it_changes(self) -> None:
         _, headers, _ = self._get("/")
         self.assertIn("default-src 'self'", headers["content-security-policy"])
