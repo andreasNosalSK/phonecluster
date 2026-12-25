@@ -59,6 +59,8 @@ LOG = logging.getLogger("phonecluster.apps")
 MAX_PROFILE_BYTES = 64 * 1024  # 64 KiB cap for custom profile JSON imports
 _MAX_WORKER_SVC_RESP_BYTES = 1024 * 1024  # 1 MiB cap (accommodates JSON-escaped ANSI log tails)
 _MOVE_READY_TIMEOUT = 20.0
+DOWNLOADS_AHEAD = 2  # phones that download for the next apps of a `spread` template while one starts
+SHARED_DOWNLOAD_WAIT_SEC = 900.0  # a phone alone gives a download 270 s; now up to three share the connection
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _GATEWAY_RESERVED_ENV_KEYS = frozenset(
@@ -1630,18 +1632,54 @@ class AppManager:
             return plan_spread(free, self.catalog.get_profile, snapshots, self.controller.config, used,
                                target_tier=target_tier, exclude_nodes=exclude_nodes)
 
-    def _still_fits(self, step: dict[str, Any], node_id: str | None, off: list[Any]) -> str | None:
-        """`node_id` while it can still take the app: minutes may pass between the plan and this app's turn."""
+    def _fit(self, step: dict[str, Any], node_id: str | None, off: list[Any]) -> tuple[NodeConfig, str] | None:
+        """`(phone, adapter)` while `node_id` can still take the app: minutes may pass between the plan and its turn."""
         if not node_id or any(s.node.id == node_id for s in off):
             return None
         try:
             with self.controller.config_lock:
                 config = self.controller.config
-            select_node_for_app(apply_limits(self.catalog.get_profile(step["app"]), step.get("limits")),
-                                self.controller.poll_health(node_ids=[node_id]), config, target_node=node_id)
+            snap, adapter, _why = select_node_for_app(
+                apply_limits(self.catalog.get_profile(step["app"]), step.get("limits")),
+                self.controller.poll_health(node_ids=[node_id]), config, target_node=node_id)
         except (KeyError, ValueError):
             return None
-        return node_id
+        return snap.node, adapter
+
+    def _still_fits(self, step: dict[str, Any], node_id: str | None, off: list[Any]) -> str | None:
+        return node_id if self._fit(step, node_id, off) is not None else None
+
+    def _download_ahead(self, steps: list[dict[str, Any]], planned: dict[str, str], off: list[Any],
+                        asked: dict[str, tuple[NodeConfig, str] | None]) -> None:
+        """Let the phones planned for the next apps of a `spread` template download while this one starts.
+
+        Only a few at a time, because all of them share the home's internet connection. Best effort: without it an app
+        downloads its image when its turn comes. `asked` remembers what was asked: `{app: (phone, image)}`.
+        """
+        for step in steps:
+            app = step["app"]
+            if app in asked or app not in planned:
+                continue
+            asked[app] = None
+            fit = self._fit(step, planned[app], off)
+            if fit is None or fit[1] != "tier3_docker":
+                continue
+            image = str(self.catalog.get_profile(app)["adapters"]["tier3_docker"]["image"])
+            code, _resp = self._worker_request(fit[0], "POST", "/services/prefetch", payload={"images": [image]},
+                                               timeout_sec=5.0, max_attempts=1)
+            if code == 200:
+                asked[app] = (fit[0], image)
+
+    def _await_download(self, node: NodeConfig, image: str) -> None:
+        """Wait for a download that shares the connection with others. The deploy that follows has less patience."""
+        deadline = time.monotonic() + SHARED_DOWNLOAD_WAIT_SEC
+        while time.monotonic() < deadline:
+            code, resp = self._worker_request(node, "POST", "/services/prefetch", payload={"images": [image], "wait_sec": 20},
+                                              timeout_sec=60.0, max_attempts=1)
+            states = resp.get("images") if code == 200 else None  # an older worker does not say
+            state = states.get(image) if isinstance(states, dict) else None
+            if not isinstance(state, dict) or state.get("state") != "downloading":
+                return  # it is here, or the deploy tries again and says what is wrong
 
     def _prefetch_stack_images(
         self, steps: list[dict[str, Any]], *, target_node: str | None, target_tier: int | None,
@@ -1883,8 +1921,11 @@ class AppManager:
             stack_services: dict[str, str] = dict(_stack_services or {})
             deployed_endpoints: dict[str, tuple[str, int]] = {}
             tcp_endpoints: set[str] = set()
+            asked: dict[str, tuple[NodeConfig, str] | None] = {}
             all_ok = True
             for idx, step in enumerate(ordered_services):
+                if planned and not create_only:
+                    self._download_ahead(ordered_services[idx:idx + 1 + DOWNLOADS_AHEAD], planned, off, asked)
                 step_prof_pre = self.catalog.get_profile(step["app"])
                 deps = list(step.get("depends_on_health") or step_prof_pre.get("depends_on_health") or [])
                 wait_deps = [d for d in deps if d in deployed_endpoints]
@@ -1929,6 +1970,9 @@ class AppManager:
                            "placement_reason": "already running there; this template shares it"}
                 else:
                     pinned = member["node_id"] if member is not None else step.get("node") or target_node
+                    download = asked.get(step["app"])
+                    if download is not None:
+                        self._await_download(*download)
                     res = self.deploy(
                         step["app"],
                         target_node=pinned or self._still_fits(step, planned.get(step["app"]), off),

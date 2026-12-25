@@ -201,6 +201,47 @@ class SpreadTests(Cluster):
             self.deploy("wide-stack")
         self.assertNotIn("p1", {n for n, _, _ in self.sent})
 
+    def downloads(self, name: str = "wide-stack", before=lambda: None) -> tuple[dict, list[tuple[str, str]]]:
+        """Deploy with phones that report downloads: the result, and what was asked for or started, in order."""
+        seen: list[tuple[str, str]] = []
+        self.states = {"broker:1": ["downloading", "downloading", "present"]}
+
+        def worker(node, method, path, payload=None, **kw):
+            if path != "/services/prefetch":
+                if path == "/services/deploy":
+                    seen.append(("start", payload["name"]))
+                    before()
+                return self.worker(node, method, path, payload, **kw)
+            image, = payload["images"]
+            if "wait_sec" not in payload:
+                seen.append((node.id, image))
+                return 200, {"ok": True, "queued": 1}
+            seen.append(("wait", image))
+            return 200, {"ok": True, "images": {image: {"state": (self.states.get(image) or ["present"]).pop(0)}}}
+
+        with mock.patch.object(self.apps, "_worker_request", side_effect=worker):
+            return self.deploy(name), seen
+
+    def test_the_next_phones_download_while_an_app_starts(self) -> None:
+        res, seen = self.downloads()
+        self.assertTrue(res["ok"], res)
+        nodes = {a: n for n, a, _ in self.sent}
+        asked = [(n, i) for n, i in seen if n in PHONES]
+        self.assertEqual(asked, [(nodes[a], f"{a}:1") for a in ("broker", "flows", "alerts", "notes")], "each once, on the phone that gets it")
+        self.assertEqual(seen.index(asked[2]), 2, "two ahead of the first app")
+        self.assertGreater(seen.index(asked[3]), seen.index(("start", "broker")), "and no more than two")
+        self.assertEqual(seen[3:7], [("wait", "broker:1")] * 3 + [("start", "broker")], "a slow download does not count against the start")
+
+    def test_a_phone_that_filled_up_meanwhile_does_not_download(self) -> None:
+        with mock.patch.object(self.apps, "_plan_spread", return_value={"broker": "p1", "flows": "p2", "alerts": "p2", "notes": "p3"}):
+            res, seen = self.downloads(before=lambda: self.free.update(p3=10))  # full by the time it would be asked
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn(("p3", "notes:1"), seen)
+        self.assertNotEqual({a: n for n, a, _ in self.sent}["notes"], "p3")
+
+    def test_only_spread_templates_download_on_several_phones(self) -> None:
+        self.assertEqual([s for s in self.downloads("second-stack")[1] if s[0] != "start"], [])
+
     def test_without_spread_the_coolest_phone_gets_all(self) -> None:
         self.temp["p2"] = 20.0
         self.deploy("second-stack")
