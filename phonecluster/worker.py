@@ -1969,7 +1969,9 @@ class BatteryGuardLoop(threading.Thread):
             def _stop_managed_services() -> list[dict[str, Any]]:
                 stopped: list[dict[str, Any]] = []
                 with self.state.supervisor.starts_paused(wait_sec=0):  # or the next app would start meanwhile
-                    for svc in self.state.supervisor.list_services():
+                    # An app that is being deployed comes last: the others must not wait for it on an empty battery.
+                    for svc in sorted(self.state.supervisor.list_services(),
+                                      key=lambda s: self.state.supervisor.is_busy(str(s.get("name") or ""))):
                         sname = str(svc.get("name") or "")
                         if sname and svc.get("status") not in {"stopped", "removed"}:
                             code, body = self.state.supervisor.service_action(sname, {"action": "stop", "reason": "power"})

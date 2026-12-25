@@ -1249,6 +1249,10 @@ class ServiceSupervisor:
                 self._op_locks[name] = lk
             return lk
 
+    def is_busy(self, name: str) -> bool:
+        """True while somebody deploys, starts or stops this app, which can take minutes."""
+        return self._service_op_lock(name).locked()
+
     def service_count(self) -> int:
         with self._lock:
             return len(self._services)
