@@ -910,7 +910,7 @@ def parse_gcode_metadata(filename: str, raw_bytes: bytes) -> dict[str, Any]:
                                     del tail_buf[:-65536]
                             if tail_buf:
                                 text_chunks.append(bytes(tail_buf[-65536:]).decode("utf-8", errors="ignore"))
-        except (zipfile.BadZipFile, OSError, ValueError):
+        except Exception:  # damaged, encrypted or an unknown compression: the details are optional, the answer is not
             pass
 
     if not text_chunks:
@@ -5615,7 +5615,11 @@ class PrintFarmHub:
             due = [pid for pid in printer_ids if pid not in busy]
             busy.update(due)
         for pid in due:
-            threading.Thread(target=run, args=(pid,), name=f"printfarm-check-{pid}", daemon=True).start()
+            try:
+                threading.Thread(target=run, args=(pid,), name=f"printfarm-check-{pid}", daemon=True).start()
+            except RuntimeError:  # the phone has no room for another thread now: this printer waits for the next round
+                with self._lock:
+                    busy.discard(pid)
 
     def _poll_loop(self) -> None:
         busy: set[str] = set()

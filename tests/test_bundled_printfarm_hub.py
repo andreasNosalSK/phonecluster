@@ -5,12 +5,14 @@ from __future__ import annotations
 import gzip
 import http.client
 import importlib.util
+import io
 import json
 import socket
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -271,6 +273,18 @@ class TestPolling(unittest.TestCase):
         self.assertEqual(finished, 30)
         self.assertLessEqual(most, hub_mod.PARALLEL_POLLS)
 
+    def test_polling_goes_on_after_the_phone_had_no_room_for_another_thread(self) -> None:
+        hub = hub_mod.PrintFarmHub(allow_loopback_urls=True)
+        polled: list[str] = []
+        busy: set[str] = set()
+        with mock.patch.object(hub_mod.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            hub._in_background(["a", "b"], busy, hub._poll_slots, polled.append)
+        self.assertEqual((polled, busy), ([], set()))
+        done = threading.Event()
+        hub._in_background(["a"], busy, hub._poll_slots, lambda pid: (polled.append(pid), done.set()))
+        self.assertTrue(done.wait(10))
+        self.assertEqual(polled, ["a"])
+
 
 class TestMemory(unittest.TestCase):
     def test_old_pictures_are_not_kept(self) -> None:
@@ -425,6 +439,24 @@ class TestUploads(unittest.TestCase):
         self.assertEqual(len(self.driver.prints), 1)
         self.hub.start_queued_job(job)  # printing it again afterwards is fine
         self.assertEqual(len(self.driver.prints), 2)
+
+    def test_a_damaged_project_file_gets_an_answer(self) -> None:
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("Metadata/plate_1.gcode", b"G1 X1 Y2\n" * 5000)
+        good = packed.getvalue()
+        flipped = bytearray(good)
+        flipped[60:90] = b"\xff" * 30
+        locked = bytearray(good)
+        for mark, at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+            locked[locked.index(mark) + at] |= 1  # says: encrypted
+        method = bytearray(good)
+        for mark, at in ((b"PK\x03\x04", 8), (b"PK\x01\x02", 10)):
+            method[method.index(mark) + at] = 99  # an unknown compression
+        for name, data in (("flipped", flipped), ("locked", locked), ("method", method)):
+            with self.subTest(name=name):
+                answer = self.hub.handle_upload("a", f"{name}.3mf", bytes(data), enqueue=True)
+                self.assertTrue(answer["ok"])
 
 
 class TestOddAnswersFromOtherServices(unittest.TestCase):
