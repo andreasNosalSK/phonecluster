@@ -397,7 +397,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
   - **DbGate** crashed when connecting to Firebird; **MagicMirror** had lost its style sheets; **Kiwix** did not start without a `.zim` file and now finds new ones within a minute.
   - **Ready to use:** pgweb has a bookmark for the PostgreSQL of its template, Z-Wave JS UI has its Home Assistant server turned on, and Grafana also charts what Home Assistant writes to InfluxDB.
   - The notes of about 60 apps and templates now say which login, port or option a connection really needs.
-- **Templates wait up to two minutes for a database** (30 seconds before) until the apps that need it start: an old phone needs that long to set one up.
+- **Templates wait up to two minutes for a database** (30 seconds before) until the apps that need it start: an old phone needs that long to set one up. An app that is given another one's address waits for it too, so RomM and Paperless no longer start before their database.
 - **`pc doctor` warns about the kernel's limit for watched files,** which makes some apps fail with `EMFILE` when many run on one computer.
 - **Deploying a template no longer starts an empty second copy** of an app that already ran on another phone. The old copy kept the data, but the Master forgot about it.
 - **Apps that sent the browser to `localhost`** now use the Master's address, where the dashboard opens them: HedgeDoc, Papra, Wishlist, Ghost, Karakeep, Liwan, Healthchecks and PhotoPrism. Redeploy them to get it.

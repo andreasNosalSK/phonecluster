@@ -1862,21 +1862,26 @@ class AppManager:
             step_results: list[dict[str, Any]] = []
             stack_services: dict[str, str] = dict(_stack_services or {})
             deployed_endpoints: dict[str, tuple[str, int]] = {}
+            tcp_endpoints: set[str] = set()
             all_ok = True
             for idx, step in enumerate(ordered_services):
                 step_prof_pre = self.catalog.get_profile(step["app"])
                 deps = list(step.get("depends_on_health") or step_prof_pre.get("depends_on_health") or [])
                 wait_deps = [d for d in deps if d in deployed_endpoints]
+
+                def answers(dep_name: str) -> bool:
+                    return bool(self.controller.probe_tcp_endpoint(*deployed_endpoints[dep_name], timeout_sec=1.5).get("reachable"))
+
+                if not create_only and step["app"] not in shared:
+                    # An app that gets another one's address usually connects at once, so let that one get ready first.
+                    # Most of them also cope without it: go on after a minute instead of giving up.
+                    linked = sorted(service_refs(step.get("env") or {}) & tcp_endpoints - set(deps))
+                    if linked:
+                        wait_for_dependencies_healthy(linked, probe_fn=answers, timeout_sec=60.0, poll_interval=0.5)
                 if wait_deps:
                     wait_res = wait_for_dependencies_healthy(
                         wait_deps,
-                        probe_fn=lambda dep_name: bool(
-                            self.controller.probe_tcp_endpoint(
-                                deployed_endpoints[dep_name][0],
-                                deployed_endpoints[dep_name][1],
-                                timeout_sec=1.5,
-                            ).get("reachable")
-                        ),
+                        probe_fn=answers,
                         timeout_sec=120.0,  # an old phone needs a while to set up a new database
                         poll_interval=0.5,
                     )
@@ -1943,6 +1948,8 @@ class AppManager:
                             w_port = self._worker_port_for_adapter(step_prof, str(res.get("adapter") or ""), ports[0])
                             stack_services[step["app"]] = f"http://{format_host_port(dep_host, w_port)}"
                             deployed_endpoints[step["app"]] = (dep_host, int(w_port))
+                            if str(ports[0].get("proto") or "tcp") == "tcp":
+                                tcp_endpoints.add(step["app"])
                 except Exception:
                     pass
             return {

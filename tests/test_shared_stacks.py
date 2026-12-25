@@ -47,6 +47,9 @@ class Cluster(unittest.TestCase):
                                                                          if k.get("node_ids") is None or n.id in k["node_ids"]])
         self.patch(self.ctrl, "check_node_health", side_effect=self.health)
         self.patch(self.apps, "_worker_request", side_effect=self.worker)
+        self.patch(self.ctrl, "probe_tcp_endpoint", side_effect=self.answers)  # nothing is contacted
+        self.probed: list[tuple[list[str], str, int]] = []  # apps sent so far, host, port
+        self.silent = 0  # so many probes stay without an answer
         self.off: set[str] = set()
         self.temp = dict.fromkeys(PHONES, 30.0)
         self.free = dict.fromkeys(PHONES, 2048)
@@ -65,6 +68,11 @@ class Cluster(unittest.TestCase):
             "mem_available_mb": self.free[node.id], "temp_c": self.temp[node.id], "tools": {"docker": True},
             "service_features": ["port_allow_from"],
             "managed_services": [{"name": a, "status": s} for a, s in self.running[node.id].items()]})
+
+    def answers(self, host: str, port: int, **_: object) -> dict:
+        self.probed.append(([a for _, a, _ in self.sent], host, port))
+        self.silent -= 1
+        return {"reachable": self.silent < 0}
 
     def worker(self, node, method, path, payload=None, **_):
         if path != "/services/deploy":
@@ -152,6 +160,23 @@ class SharedAppTests(Cluster):
         self.free["p1"] = 4096
         self.assertTrue(self.deploy("one-stack")["ok"])
         self.assertEqual([(n, a) for n, a, _ in self.sent], [("p3", "flows"), ("p3", "notes")])
+
+
+class WaitTests(Cluster):
+    def test_an_app_that_gets_the_address_of_another_waits_for_it(self) -> None:
+        self.silent = 1  # the broker needs a moment
+        self.assertTrue(self.deploy("second-stack")["ok"])
+        self.assertEqual(self.probed, [(["broker"], self.probed[0][1], 1884)] * 2, "asked twice, before flows started")
+        self.assertEqual([a for _, a, _ in self.sent], ["broker", "flows"])
+
+    def test_apps_without_a_link_do_not_wait(self) -> None:
+        self.assertTrue(self.deploy("first-stack")["ok"])
+        self.assertEqual(self.probed, [])
+
+    def test_a_silent_app_does_not_stop_the_template(self) -> None:
+        with mock.patch("phonecluster.scheduling_rules.wait_for_dependencies_healthy", return_value={"ok": False, "unhealthy": ["broker"]}) as wait:
+            self.assertTrue(self.deploy("second-stack")["ok"])
+        self.assertEqual(wait.call_args.args[0], ["broker"])
 
 
 class SpreadTests(Cluster):

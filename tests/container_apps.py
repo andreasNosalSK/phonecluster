@@ -26,6 +26,8 @@ Opt-in, because it pulls images and takes a while:
     python3 tests/container_apps.py list                list the apps with checks
     python3 tests/container_apps.py changed <git ref>   apps a change since <git ref> affects (CI)
     python3 tests/container_apps.py shards <apps|all> <tiers>   the apps split into equally long CI jobs, as JSON
+                                                    An app list may also name templates (something-stack), which
+                                                    then run as a whole; `templates` means every `spread` template
     python3 tests/container_apps.py run <app> [--tier 2] deploy one app and print its checks (any profile in
                                                     apps/ or apps/custom/; apps without SPECS get the common checks)
     python3 tests/container_apps.py stack <name>        deploy a whole template with its apps connected, and check it
@@ -379,8 +381,20 @@ def host_arch() -> str:
     return raw
 
 
+def is_template(name: str) -> bool:
+    return name.endswith("-stack") and profile_path(name) is not None and load_profile(name).get("type") == "stack"
+
+
+def spread_templates() -> list[str]:
+    paths = (REPO / "apps").glob("*-stack.json")
+    return sorted(p.stem for p in paths if json.loads(p.read_text(encoding="utf-8")).get("spread") is True)
+
+
 def app_arches(app: str) -> list[str]:
     profile = load_profile(app)
+    if profile.get("type") == "stack":  # it runs where all of its apps run
+        members = [app_arches(step["app"]) for step in profile["services"]]
+        return [arch for arch in ("arm64", "amd64") if all("any" in m or arch in m for m in members)]
     arches = profile.get("arches")
     if isinstance(arches, list) and arches:
         return [str(a).strip().lower() for a in arches if str(a).strip()]
@@ -4666,10 +4680,11 @@ def pick_cases(raw_apps: str, wanted_tiers: str) -> list[tuple[str, int]]:
         apps = sorted(SPECS)
     else:
         apps = [a.strip() for a in raw_apps.split(",") if a.strip()]
-        unknown = [a for a in apps if a not in SPECS]
+        unknown = [a for a in apps if a not in SPECS and not is_template(a)]
         if unknown:
             raise ValueError(f"no container checks for {', '.join(unknown)} (have: {', '.join(sorted(SPECS))})")
-    cases = [(app, tier) for app in dict.fromkeys(apps) for tier in tiers if tier in SPECS[app].tiers]
+    cases = [(app, tier) for app in dict.fromkeys(apps) for tier in tiers
+             if tier in (SPECS[app].tiers if app in SPECS else (3,))]
     if not cases:
         raise ValueError(f"No container checks match apps {raw_apps!r} and tiers {raw_tiers!r}")
     return cases
@@ -4693,6 +4708,7 @@ SLOW_APP_SEC = {
     "webtop-desktop": 51, "xemu": 46, "yamtrack": 52,
 }
 MAX_SHARDS = 6  # more would only hit registry rate limits and take the runners other workflows need
+MAX_TEMPLATE_SHARDS = 10  # all templates together take several times as long as all apps
 MIN_SHARD_SEC = 600  # below this, one more runner costs more than it saves
 
 
@@ -4700,15 +4716,18 @@ def expected_seconds(cases: list[tuple[str, int]]) -> dict[str, int]:
     """About how long each app in `cases` takes: all its tiers, plus the template tested along with it."""
     seconds: dict[str, int] = {}
     for app, tier in cases:
-        seconds[app] = seconds.get(app, 0) + SLOW_APP_SEC.get(app, USUAL_APP_SEC)
+        parts = [app] if app in SPECS else [step["app"] for step in load_profile(app)["services"]]
+        seconds[app] = seconds.get(app, 0) + sum(SLOW_APP_SEC.get(part, USUAL_APP_SEC) for part in parts)
     for stack, trigger in STACK_TRIGGERS.items():
         if (trigger, 3) in cases:
             seconds[trigger] += USUAL_APP_SEC * len(load_profile(stack)["services"])
     return seconds
 
 
-def split_into_shards(cases: list[tuple[str, int]], max_shards: int = MAX_SHARDS) -> list[list[str]]:
+def split_into_shards(cases: list[tuple[str, int]], max_shards: int | None = None) -> list[list[str]]:
     """Divide the apps in `cases` into lists that take about equally long; every app is in exactly one."""
+    if max_shards is None:
+        max_shards = MAX_SHARDS if all(app in SPECS for app, _ in cases) else MAX_TEMPLATE_SHARDS
     seconds = expected_seconds(cases)
     count = max(1, min(max_shards, len(seconds), math.ceil(sum(seconds.values()) / MIN_SHARD_SEC)))
     shards: list[list[str]] = [[] for _ in range(count)]
@@ -5000,8 +5019,9 @@ def run_stack(name: str, engine: Engine) -> Outcome:
         split = any(HOSTS_ENV in (s.get("env") or {}) for s in stack["services"])
         for step in topological_deploy_order(stack["services"], catalog=catalog):
             app = step["app"]
-            links.extend((app, other) for other in sorted(service_refs(step.get("env") or {})))
-            for other in [*(load_profile(app).get("depends_on_health") or []), *(step.get("depends_on_health") or [])]:  # as the Master does
+            refs = sorted(service_refs(step.get("env") or {}))
+            links.extend((app, other) for other in refs)
+            for other in dict.fromkeys([*(load_profile(app).get("depends_on_health") or []), *(step.get("depends_on_health") or []), *refs]):  # as the Master does
                 if other in up:
                     poll(lambda port=next(iter(up[other].ports.values())): tcp_ready(port), bool, 120)
             env = resolve_service_refs(step.get("env") or {}, address, engine.host_alias)
@@ -5137,7 +5157,7 @@ def main(argv: list[str]) -> int:
         if not raw_apps:
             print("")
             return 0
-        apps = sorted(SPECS) if raw_apps == "all" else [a.strip() for a in raw_apps.split(",") if a.strip()]
+        apps = sorted(SPECS) if raw_apps == "all" else spread_templates() if raw_apps == "templates" else [a.strip() for a in raw_apps.split(",") if a.strip()]
         print(",".join(filter_apps_for_arch(apps, exclusive=exclusive, skip_steam=skip_steam)))
         return 0
     if cmd == "shards" and len(rest) == 2:

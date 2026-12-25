@@ -102,6 +102,7 @@ class DeployTests(unittest.TestCase):
         self.prefetched: list[tuple[str, list[str]]] = []
         self.prefetch_answer: tuple[int, dict] = (200, {"ok": True})
         self.patch(self.apps, "_worker_request", side_effect=self.worker)
+        self.patch(self.ctrl, "probe_tcp_endpoint", return_value={"reachable": True})  # nothing is contacted
 
     def patch(self, obj: object, attr: str, **kwargs: object) -> mock.Mock:
         patcher = mock.patch.object(obj, attr, **kwargs)

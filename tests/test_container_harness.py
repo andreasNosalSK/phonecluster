@@ -110,6 +110,17 @@ class TestShards(unittest.TestCase):
                     self.assertEqual(len(self.assert_same_cases(apps, tiers)), 1)
         self.assertEqual(self.assert_same_cases("filebrowser,homebox", "2"), [["filebrowser"]])
 
+    def test_whole_templates_can_be_picked(self) -> None:
+        names = ca.spread_templates()
+        self.assertGreaterEqual(len(names), 300)
+        arm = ca.filter_apps_for_arch(names, arch="arm64")
+        self.assertEqual(ca.pick_cases("grafana,quiz-night-stack", "3,2")[-1], ("quiz-night-stack", 3), "templates only on Tier 3")
+        shards = ca.split_into_shards(ca.pick_cases(",".join(arm), "3"))
+        self.assertEqual(sorted(name for shard in shards for name in shard), sorted(arm))
+        self.assertLessEqual(len(shards), ca.MAX_TEMPLATE_SHARDS)
+        with self.assertRaises(ValueError):
+            ca.pick_cases("no-such-stack", "3")
+
     def test_shards_take_about_equally_long(self) -> None:
         cases = ca.pick_cases("all", "3,2")
         seconds = ca.expected_seconds(cases)

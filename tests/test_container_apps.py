@@ -56,13 +56,18 @@ def _add_stack_case(name: str) -> None:
             self.fail(f"{outcome.report()}\n--- log tail ---\n{outcome.logs[-6000:]}")
 
     test.__doc__ = f"{name} as a whole"
+    if not ca.app_supports_arch(name):
+        test = unittest.skip(f"an app of {name} does not run on {ca.host_arch()}")(test)
     setattr(ContainerAppTests, f"test_stack_{name.replace('-', '_')}", test)
 
 
 if ENABLED:
     _cases = ca.selected_cases()
     for _app, _tier in _cases:
-        _add_case(_app, _tier)
+        if _app in ca.SPECS:
+            _add_case(_app, _tier)
+        else:
+            _add_stack_case(_app)
     for _stack, _trigger in ca.STACK_TRIGGERS.items():
         if (_trigger, 3) in _cases:
             _add_stack_case(_stack)

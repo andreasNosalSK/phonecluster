@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       apps:
-        description: "Comma-separated apps, or all"
+        description: "Comma-separated apps or templates, all (every app), or templates (every spread template)"
         default: all
       tiers:
         description: "3, 2 or 3,2"
