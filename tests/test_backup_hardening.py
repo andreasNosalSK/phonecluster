@@ -402,6 +402,11 @@ class StandbyTests(ClusterFixture):
         self.assertEqual(len(sent), 1)
         self.assertTrue(sync()["ok"])
 
+    def test_a_failed_copy_says_why(self):
+        res = sync_to_standby(None, StandbyConfig(standby_host="127.0.0.1"), config_dir=self.cfg_path.parent, key_bytes=KEY,
+                              transport_fn=lambda *_a: {"ok": False, "detail": "ssh: no route to host"})
+        self.assertEqual(res["error"], "ssh: no route to host")
+
 
 
 

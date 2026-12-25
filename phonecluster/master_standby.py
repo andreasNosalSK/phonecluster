@@ -534,6 +534,7 @@ def sync_to_standby(
         "files": bundle["files"],
         "keyfile_transmitted": False,
         "detail": detail,
+        "error": "" if ok else detail or "the standby did not take the copy",
     }
 
 
