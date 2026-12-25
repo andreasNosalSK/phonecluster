@@ -389,6 +389,10 @@ class TcpIngressProxy:
     def is_running(self) -> bool:
         return self._sock is not None and not self._stop.is_set()
 
+    def use_ssl_context(self, ctx: "ssl.SSLContext") -> None:
+        """Use a renewed certificate for new connections."""
+        self._ssl_context = ctx
+
     def start(self) -> None:
         bind_h = normalize_host(self.route.bind_host) or "0.0.0.0"
         sock = _open_listen_socket(bind_h, socket.SOCK_STREAM, dual_stack=self._dual_stack)
@@ -1255,6 +1259,7 @@ class IngressManager:
         self._hostname_router: Any | None = None
         self._hostname_server: Any | None = None
         self._hostname_token = ""  # the cluster token its login page checks
+        self._certificates_checked_at: float | None = None
 
     @property
     def ca_dir(self) -> Path | None:
@@ -1507,6 +1512,40 @@ class IngressManager:
                 self._start_proxy_locked(route, ssl_context=ctx)
                 reloaded += 1
         return reloaded
+
+    def check_certificates_daily(self) -> None:
+        """Called in every health round: once a day, look in the background for certificates that end soon."""
+        now = time.monotonic()
+        with self._lock:
+            if self._certificates_checked_at is not None and now - self._certificates_checked_at < 86400.0:
+                return
+            self._certificates_checked_at = now
+        threading.Thread(target=self.renew_certificates, name="certificate-renewal", daemon=True).start()
+
+    def renew_certificates(self) -> int:
+        """Renew certificates in their last 30 days while everything keeps running. Returns how many.
+
+        Starting a listener does the same, but a Master can run for longer than that without a restart.
+        Open connections carry on; new ones get the new certificate.
+        """
+        renewed = 0
+        with self._lock:
+            proxies = [p for p in self._proxies.values() if isinstance(p, TcpIngressProxy) and p.route.tls]
+            router = self._hostname_router
+        try:
+            if proxies and server_cert_needs_care(ca_dir=self._ca_dir):
+                ctx = self._ensure_tls_context(proxies[0].route)
+                for proxy in proxies:
+                    proxy.use_ssl_context(ctx)
+                renewed += 1
+        except (LocalCAError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            LOG.warning("Could not renew the Ingress server certificate: %s", exc)
+        for hostname in router.hostnames() if router is not None else ():
+            try:
+                renewed += router.renew_certificate(hostname)
+            except (LocalCAError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                LOG.warning("Could not renew the certificate of %s: %s", hostname, exc)
+        return renewed
 
     def expose(
         self,

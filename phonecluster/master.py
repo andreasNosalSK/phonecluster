@@ -2333,6 +2333,8 @@ class MasterController:
                 self.offsite.tick()
             except Exception as exc:
                 LOG.warning("Offsite copy tick error: %s", exc)
+            if self._battery_ingress_manager is not None:
+                self._battery_ingress_manager.check_certificates_daily()
         try:
             if any(
                 snap.online and isinstance(snap.health, dict) and snap.health.get("needs_secret_hydration")

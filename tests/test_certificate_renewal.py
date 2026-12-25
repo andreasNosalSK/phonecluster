@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import socket
+import ssl
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -10,8 +13,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from phonecluster import ingress_hostname, tls_ca
-from phonecluster.config import ClusterConfig, IngressRouteConfig
-from phonecluster.ingress import IngressManager
+from phonecluster.config import ClusterConfig, IngressRouteConfig, NodeConfig
+from phonecluster.ingress import IngressManager, TcpIngressProxy
 
 DAY = 86400.0
 HOST = "app.home.arpa"
@@ -101,6 +104,54 @@ class HostnameCertificateTests(_CaCase):
         for problem in (mock.patch("subprocess.run", wrong_clock), self._full_disk()):
             with self._in(-8000), problem:
                 self.assertEqual(self._mint()["fingerprint_sha256"], first["fingerprint_sha256"])
+
+
+class RunningMasterTests(_CaCase):
+    """A Master can run through the last 30 days of a certificate without a restart."""
+
+    def _shown_by(self, port: int, name: str) -> bytes:
+        ctx = ssl.create_default_context(cafile=str(self.ca / tls_ca.CA_CERT_FILENAME))
+        ctx.check_hostname = False
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw, ctx.wrap_socket(raw, server_hostname=name) as tls:
+            return tls.getpeercert(binary_form=True)
+
+    def test_new_connections_get_the_renewed_certificate_without_a_restart(self) -> None:
+        cfg = ClusterConfig(cluster_name="t", auth_token="t" * 40, nodes=[NodeConfig(id="w1", host="127.0.0.1", ssh_port=0)])
+        controller = SimpleNamespace(config=cfg, config_lock=threading.RLock())
+        manager = IngressManager(controller, ca_dir=self.ca)
+        self.addCleanup(manager.stop_all)
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        route = IngressRouteConfig(port, "w1", 1, bind_host="127.0.0.1", tls=True)
+        proxy = TcpIngressProxy(route, lambda: ("127.0.0.1", 1), ssl_context=manager._ensure_tls_context(route))
+        proxy.start()
+        manager._proxies[("tcp", port)] = proxy
+        server = ingress_hostname.HostnameHTTPSServer(manager._ensure_hostname_router(), bind_host="127.0.0.1", listen_port=0)
+        server.register_route(ingress_hostname.HostnameRoute(HOST, "", "127.0.0.1", 18080))
+        server.start()
+        self.addCleanup(server.stop)
+        ports = (proxy.bound_port, server.bound_port)
+        first = [self._shown_by(port, HOST) for port in ports]
+
+        self.assertEqual(manager.renew_certificates(), 0)
+        self.assertEqual([self._shown_by(port, HOST) for port in ports], first)
+        with self._in(800):
+            self.assertEqual(manager.renew_certificates(), 2)
+        for old, new in zip(first, [self._shown_by(port, HOST) for port in ports]):
+            self.assertNotEqual(old, new)
+
+    def test_looks_once_a_day(self) -> None:
+        manager = IngressManager(SimpleNamespace(config=ClusterConfig(cluster_name="t", auth_token="t" * 40, nodes=[])), ca_dir=self.ca)
+        looked = threading.Semaphore(0)
+        with mock.patch.object(manager, "renew_certificates", looked.release):
+            manager.check_certificates_daily()
+            self.assertTrue(looked.acquire(timeout=10))
+            manager.check_certificates_daily()
+            self.assertFalse(looked.acquire(timeout=0.1))
+            manager._certificates_checked_at -= 86401
+            manager.check_certificates_daily()
+            self.assertTrue(looked.acquire(timeout=10))
 
 
 if __name__ == "__main__":

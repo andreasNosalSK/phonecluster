@@ -37,7 +37,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -732,6 +732,24 @@ class HostnameHTTPSRouter:
             "cert_created": minted["created"],
             "warning": warning,
         }
+
+    def renew_certificate(self, hostname: str) -> bool:
+        """Replace the certificate of a served name when it ends soon. Returns whether there is a new one."""
+        before = self.lookup_entry(hostname)
+        exe = find_openssl(self._openssl_bin)
+        if before is None or not exe or not needs_renewal(cert_validity(before.cert_path, exe)):
+            return False
+        minted = mint_hostname_leaf_cert(hostname, ca_dir=self._ca_dir, valid_days=self._valid_days, openssl_bin=exe)
+        if minted["fingerprint_sha256"] == before.fingerprint_sha256:
+            return False
+        ctx = build_hostname_ssl_context(minted["cert_path"], minted["key_path"])
+        with self._lock:
+            entry = self._routes.get(hostname)
+            if entry is None:
+                return False  # removed meanwhile
+            self._routes[hostname] = replace(entry, ssl_context=ctx, cert_path=minted["cert_path"],
+                                             key_path=minted["key_path"], fingerprint_sha256=minted["fingerprint_sha256"])
+        return True
 
     def unregister_route(self, hostname: str) -> bool:
         """Remove a route from the in-memory router table (returns True if present)."""
