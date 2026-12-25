@@ -351,6 +351,14 @@ class AppBackupTests(OffsiteFixture):
         self.assertIn(good[1], kept)
         self.assertTrue(Path(kept[good[1]]["path"]).is_file())
 
+    def test_encrypted_backups_stay_usable_after_encryption_is_turned_off(self):
+        self.ctrl.config.auto_update.encrypt_backups = True
+        self.place("db", "w1", dict(self.DATA))
+        self.backup(verify=True)
+        self.ctrl.config.auto_update.encrypt_backups = False
+        res = self.backups.run_verify("db")
+        self.assertTrue(res["ok"], res)
+
 
 if __name__ == "__main__":
     unittest.main()

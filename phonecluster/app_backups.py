@@ -820,9 +820,8 @@ class AppBackupManager:
         if sha256_bytes(data) != str(arc.get("sha256") or "").lower():
             raise ValueError(f"Backup file {path.name} changed since it was written (checksum mismatch)")
         if arc.get("encrypted"):
-            key = self._key_bytes()
-            if key is None:
-                raise ValueError("This backup is encrypted but no backup key file is configured")
+            # Also with encryption turned off meanwhile: that only decides how new backups are written.
+            key = self._vault()._load_encryption_key_bytes(require_if_configured=True)
             data = decrypt_vault_bytes(data, key)
         return data
 
