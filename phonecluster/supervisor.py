@@ -1100,6 +1100,7 @@ def _engine_time(raw: str) -> float | None:
 
 IMAGE_PULL_TIMEOUT_SEC = 3600.0  # a large image on a slow line
 PULL_ERROR_KEEP_SEC = 30.0
+APP_BUSY_WAIT_SEC = 5.0  # at start-up, the next app goes first when somebody works on this one for longer
 IMAGE_WAIT_SEC = 270.0  # the Master waits 320 s for a deploy, and the app still has to start after this
 
 
@@ -1182,6 +1183,13 @@ class ServiceSupervisor:
         self._refresh_wake = threading.Event()
         self._refresh_thread: threading.Thread | None = None
         self._log_files: dict[str, tuple[int, Path | None]] = {}  # see `_podman_log_file`
+        # Apps that ran before this worker started and wait for their turn, or start right now. Their status is
+        # "restarting" meanwhile, which nobody takes for running, stopped or crashed.
+        self._starting: dict[str, ManagedService] = {}
+        self._start_thread: threading.Thread | None = None
+        self._start_gate = threading.Condition()  # guards the next two, see `starts_paused`
+        self._start_active = False
+        self._start_pauses = 0
         self._stop_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
@@ -1445,10 +1453,16 @@ class ServiceSupervisor:
     # ------------------------------------------------------------------
     # Lifecycle & Background Thermal Auto-Pause Monitor
     # ------------------------------------------------------------------
-    def start(self) -> None:
-        """Start background thermal monitor, status refresher, and persisted `autostart=True` services."""
+    def start(self, *, wait: bool = True) -> None:
+        """Start background thermal monitor, status refresher, and persisted `autostart=True` services.
+
+        With `wait=False` the services start in the background, so the worker can answer requests meanwhile.
+        """
         with self._lock:
             self._monitor_stop.clear()
+            for svc in self._services.values():
+                if svc.autostart and not svc.bootstrap_pending and svc.desired_state == "running" and svc.status != "running":
+                    self._await_start_locked(svc)
             if self._monitor_thread is None or not self._monitor_thread.is_alive():
                 t = threading.Thread(target=self._monitor_loop, name="service-supervisor-monitor", daemon=True)
                 t.start()
@@ -1460,20 +1474,114 @@ class ServiceSupervisor:
                 )
                 rt.start()
                 self._refresh_thread = rt
-            to_start = [
-                s.name for s in sorted(self._services.values(), key=_start_rank)
-                if s.autostart and not s.bootstrap_pending and s.desired_state == "running" and s.status != "running"
-            ]
-        try:
-            to_start = self._keep_running_containers(to_start)
-        except Exception as exc:
-            LOG.warning("Could not check for running containers: %s", exc)
-        for name in to_start:
+            if not wait and self._starting:
+                self._start_thread = threading.Thread(target=self._start_waiting_apps, name="service-start", daemon=True)
+                self._start_thread.start()
+        if wait:
+            self._start_waiting_apps()
+
+    def _await_start_locked(self, svc: ManagedService) -> None:
+        svc.status = "restarting"
+        self._starting[svc.name] = svc
+
+    def starting(self) -> bool:
+        """Whether apps still wait for their first start since this worker started."""
+        with self._lock:
+            return bool(self._starting)
+
+    def _start_waiting_apps(self) -> None:
+        """Start the waiting apps one after another, databases first.
+
+        Requests can change, stop or remove any of them meanwhile. Each start therefore holds the app's operation
+        lock and first looks whether the app still waits. An app that is busy (its new image downloads, say) does
+        not hold up the others.
+        """
+        with self._start_turn():
+            with self._lock:
+                names = [s.name for s in sorted(self._starting.values(), key=_start_rank)]
             try:
-                self._start_service_internal(name)
+                left = set(self._keep_running_containers(names))
             except Exception as exc:
-                LOG.warning("Autostart failed for service '%s': %s", name, exc)
+                LOG.warning("Could not check for running containers: %s", exc)
+                left = set(names)
+            with self._lock:
+                for name in set(names) - left:
+                    self._starting.pop(name, None)
+        busy: set[str] = set()
+        while not self._monitor_stop.is_set():
+            with self._start_turn():
+                with self._lock:
+                    waiting = sorted(self._starting.values(), key=lambda s: (s.name in busy, _start_rank(s)))
+                if not waiting:
+                    break
+                svc = waiting[0]
+                op_lock = self._service_op_lock(svc.name)
+                if not op_lock.acquire(timeout=APP_BUSY_WAIT_SEC):
+                    busy.add(svc.name)
+                    continue
+                try:
+                    self._start_waiting_app(svc)
+                except Exception as exc:
+                    LOG.warning("Autostart failed for service '%s': %s", svc.name, exc)
+                    with self._lock:
+                        if self._starting.get(svc.name) is svc:  # one try, like all the others
+                            del self._starting[svc.name]
+                            svc.status, svc.last_error = "failed", str(exc)[:300]
+                finally:
+                    op_lock.release()
         self._refresh_wake.set()
+
+    def _start_waiting_app(self, svc: ManagedService) -> None:
+        """Start one app that waits since the worker started. The caller holds the app's operation lock."""
+        name = svc.name
+        with self._lock:
+            if self._monitor_stop.is_set() or self._starting.get(name) is not svc:
+                return  # shutting down, or somebody started, stopped or replaced it meanwhile
+            if self._services.get(name) is not svc or svc.desired_state != "running":
+                del self._starting[name]
+                svc.status = "thermal_paused" if svc.desired_state == "thermal_paused" else "stopped"
+                self._mark_service_mutated_locked(name)
+                return
+        if svc.thermal_pausable:
+            temp_c, limit_c = self._current_temp_c(), float(self.worker_state.safety.pause_running_at_c)
+            if temp_c is not None and temp_c >= limit_c and self._thermal_pause_locked(name, temp_c, limit_c):
+                return
+        try:
+            self._start_service_internal(name)
+        finally:
+            with self._lock:
+                self._mark_service_mutated_locked(name)
+
+    @contextlib.contextmanager
+    def _start_turn(self) -> Iterator[None]:
+        with self._start_gate:
+            while self._start_pauses and not self._monitor_stop.is_set():
+                self._start_gate.wait(1.0)
+            self._start_active = True
+        try:
+            yield
+        finally:
+            with self._start_gate:
+                self._start_active = False
+                self._start_gate.notify_all()
+
+    @contextlib.contextmanager
+    def starts_paused(self, wait_sec: float = 60.0) -> Iterator[None]:
+        """Let no waiting app start in this block. One that is starting already gets `wait_sec` to finish.
+
+        With `wait_sec=0` the block does not care about that one and begins at once.
+        """
+        with self._start_gate:
+            self._start_pauses += 1
+        try:
+            with self._start_gate:
+                if wait_sec and not self._start_gate.wait_for(lambda: not self._start_active, wait_sec):
+                    raise TimeoutError("An app on this phone is still starting. Nothing was changed. Try again in a few minutes")
+            yield
+        finally:
+            with self._start_gate:
+                self._start_pauses -= 1
+                self._start_gate.notify_all()
 
     def stop(self) -> None:
         """Stop monitor/refresh threads and locally supervised process threads (Docker containers keep running).
@@ -1483,7 +1591,14 @@ class ServiceSupervisor:
         """
         self._monitor_stop.set()
         self._refresh_wake.set()
+        starter = self._start_thread
+        if starter is not None and starter is not threading.current_thread():
+            starter.join(timeout=APP_BUSY_WAIT_SEC + 1.0)  # so that no process starts after the ones below stopped
         with self._lock:
+            for svc in self._starting.values():
+                if svc.status == "restarting":
+                    svc.status = "stopped"
+            self._starting.clear()
             local = [(not _start_rank(s)[0], s.name) for s in self._services.values() if s.adapter != "tier3_docker"]
             guarded = list(self._guards.keys())
             rt = self._refresh_thread
@@ -1523,17 +1638,7 @@ class ServiceSupervisor:
     def check_thermal_once(self, temp_override_c: float | None = None) -> dict[str, Any]:
         """Auto-pause running `thermal_pausable` services at `pause_running_at_c` and resume at `resume_temp_c`."""
         with self._thermal_lock:
-            temp_c = temp_override_c
-            if temp_c is None:
-                try:
-                    health = self.worker_state.get_health()
-                    raw_t = health.get("temp_c")
-                    if raw_t is not None and not isinstance(raw_t, bool):
-                        tf = float(raw_t)
-                        if math.isfinite(tf):
-                            temp_c = tf
-                except Exception:
-                    temp_c = None
+            temp_c = temp_override_c if temp_override_c is not None else self._current_temp_c()
 
             with self.worker_state.lock:
                 pause_at = float(self.worker_state.safety.pause_running_at_c)
@@ -1564,31 +1669,51 @@ class ServiceSupervisor:
                         resumed.append(name)
             return {"temp_c": temp_c, "paused": paused, "resumed": resumed}
 
+    def _current_temp_c(self) -> float | None:
+        try:
+            raw_t = self.worker_state.get_health().get("temp_c")
+            if raw_t is not None and not isinstance(raw_t, bool) and math.isfinite(float(raw_t)):
+                return float(raw_t)
+        except Exception:
+            pass
+        return None
+
     def _thermal_pause_service(self, name: str, temp_c: float, limit_c: float) -> bool:
-        with self._service_op_lock(name):
-            with self._lock:
-                svc = self._services.get(name)
-                if svc is None or svc.desired_state != "running" or svc.status not in {"running", "restarting"}:
-                    return False
-                adapter = svc.adapter
-            LOG.warning("Thermal auto-pause '%s' at %.1fC (>= %.1fC)", name, temp_c, limit_c)
-            if adapter == "tier3_docker":
-                if not self._docker_action(name, "stop"):
-                    LOG.warning("Thermal pause failed stopping Docker container '%s'; will retry", name)
-                    return False
-                self._stop_port_guards(name)
-            else:
-                self._stop_local_supervisor_thread(name)
-            with self._lock:
-                svc = self._services.get(name)
-                if svc is not None and svc.desired_state == "running":
-                    svc.status = "thermal_paused"
-                    svc.desired_state = "thermal_paused"
-                    svc.last_error = f"auto-paused at {temp_c:.1f}C (limit {limit_c:.1f}C)"
-                    self._mark_service_mutated_locked(name)
-                    self._save_services_locked()
-                    return True
+        with self._lock:
+            waiting = name in self._starting
+        op_lock = self._service_op_lock(name)
+        # An app that is just starting can take minutes. The other hot apps do not wait for it; the next check gets it.
+        if not op_lock.acquire(blocking=not waiting):
             return False
+        try:
+            return self._thermal_pause_locked(name, temp_c, limit_c)
+        finally:
+            op_lock.release()
+
+    def _thermal_pause_locked(self, name: str, temp_c: float, limit_c: float) -> bool:
+        with self._lock:
+            svc = self._services.get(name)
+            if svc is None or svc.desired_state != "running" or svc.status not in {"running", "restarting"}:
+                return False
+        LOG.warning("Thermal auto-pause '%s' at %.1fC (>= %.1fC)", name, temp_c, limit_c)
+        if svc.adapter == "tier3_docker":
+            if not self._stop_container(svc):
+                LOG.warning("Thermal pause failed stopping Docker container '%s'; will retry", name)
+                return False
+            self._stop_port_guards(name)
+        else:
+            self._stop_local_supervisor_thread(name)
+        with self._lock:
+            self._starting.pop(name, None)
+            svc = self._services.get(name)
+            if svc is not None and svc.desired_state == "running":
+                svc.status = "thermal_paused"
+                svc.desired_state = "thermal_paused"
+                svc.last_error = f"auto-paused at {temp_c:.1f}C (limit {limit_c:.1f}C)"
+                self._mark_service_mutated_locked(name)
+                self._save_services_locked()
+                return True
+        return False
 
     def _thermal_resume_service(self, name: str, temp_c: float, resume_c: float) -> bool:
         with self._service_op_lock(name):
@@ -1659,6 +1784,10 @@ class ServiceSupervisor:
                 )
                 if svc.power_hold:
                     summaries[-1]["power_hold"] = True
+                if self._starting.get(svc.name) is svc:
+                    # Its secret:// values are asked for after its turn, or it would start before its database.
+                    summaries[-1]["starting"] = True
+                    continue
                 # Failed container inspection must not imply a stopped container or force secret redeploy.
                 if svc.adapter == "tier3_docker" and self._last_inspect_ok.get(svc.name) is False:
                     summaries[-1]["inspection_ok"] = False
@@ -1727,7 +1856,8 @@ class ServiceSupervisor:
                 docker_names = [
                     name
                     for name, svc in self._services.items()
-                    if svc.adapter == "tier3_docker" and not svc.bootstrap_pending
+                    # An app that waits for its start gets a new container soon: what the old one does says nothing.
+                    if svc.adapter == "tier3_docker" and not svc.bootstrap_pending and self._starting.get(name) is not svc
                 ]
             running = [name for name in docker_names if self._container_unchanged(name)]
             if running:
@@ -1768,6 +1898,8 @@ class ServiceSupervisor:
     def _status_with_guards(self, svc: ManagedService) -> dict[str, Any]:
         """`svc.to_status_dict()` plus the live state of its allow_from guards; caller holds `_lock`."""
         rec = svc.to_status_dict()
+        if self._starting.get(svc.name) is svc:
+            rec["starting"] = True
         previous = self._previous.get(svc.name)
         if previous is not None:
             rec["previous"] = {"deployment_id": str(previous.manifest.get("_deployment_id") or ""), "image": previous.image}
@@ -2029,7 +2161,11 @@ class ServiceSupervisor:
             private = {(i["proto"], i["internal"]): i["loopback_port"] for i, _proxy in self._guards.get(name) or []}
             paused = ("too hot" if svc.desired_state == "thermal_paused" else "" if svc.desired_state != "stopped"
                       else "power cut" if svc.power_hold else "stopped by hand")
+            starting = self._starting.get(name) is svc
         out: dict[str, Any] = {"deployment_id": deployment, "state": "missing", "restarts": 0, "health": ""}
+        if starting and not paused:
+            # "Paused" makes an upgrade wait. A container that is missing now would count as a new version that failed.
+            return 200, {"ok": True, "check": {**out, "state": "restarting", "paused": "the phone is still starting its apps"}}
         eng = self._container_engine()
         fmt = "{{.State.Status}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}"
         try:
@@ -2769,6 +2905,20 @@ class ServiceSupervisor:
         return ""
 
     def _start_service_internal(self, name: str, *, bootstrap: bool = False) -> tuple[bool, str]:
+        ok, err = False, "the start was interrupted"
+        try:
+            ok, err = self._start_with_adapter(name, bootstrap=bootstrap)
+            return ok, err
+        except Exception as exc:
+            err = str(exc)[:300]
+            raise
+        finally:
+            with self._lock:  # whoever started it, it waits no longer
+                svc = self._starting.pop(name, None)
+                if svc is not None and not ok and svc.status == "restarting":
+                    svc.status, svc.last_error = "failed", err
+
+    def _start_with_adapter(self, name: str, *, bootstrap: bool) -> tuple[bool, str]:
         with self._lock:
             svc = self._services.get(name)
             if svc is None:
@@ -2795,14 +2945,26 @@ class ServiceSupervisor:
             if svc is None:
                 return True
             adapter = svc.adapter
+        stopped = True
         if adapter == "tier3_docker":
-            staged_id = svc.manifest.get("_deployment_id") if svc.bootstrap_pending else None
-            stopped = self._docker_action(name, "stop", deployment_id=staged_id)
+            stopped = self._stop_container(svc)
             # Close the public port even if the container did not stop: it then stays loopback-only.
             self._stop_port_guards(name)
-            return stopped
-        self._stop_local_supervisor_thread(name)
-        return True
+        else:
+            self._stop_local_supervisor_thread(name)
+        if stopped:
+            with self._lock:
+                self._starting.pop(name, None)
+        return stopped
+
+    def _stop_container(self, svc: ManagedService) -> bool:
+        staged_id = svc.manifest.get("_deployment_id") if svc.bootstrap_pending else None
+        if self._docker_action(svc.name, "stop", deployment_id=staged_id):
+            return True
+        with self._lock:
+            waiting = self._starting.get(svc.name) is svc
+        # An app that still waits for its start may have no container to stop. Removing also succeeds without one.
+        return waiting and self._docker_action(svc.name, "rm")
 
     # ------------------------------------------------------------------
     # allow_from guards (Tier 3 Docker)
@@ -3183,6 +3345,7 @@ class ServiceSupervisor:
         """
         wanted: dict[str, str] = {}
         images: dict[str, str] = {}
+        seen: dict[str, tuple[ManagedService, int]] = {}
         with self._lock:
             for name in names:
                 svc = self._services.get(name)
@@ -3196,6 +3359,7 @@ class ServiceSupervisor:
                 except (KeyError, TypeError, OSError, ValueError):
                     continue
                 images[name] = str(cfg["image"])
+                seen[name] = svc, self._service_generations.get(name, 0)
                 wanted[name] = self._run_fingerprint(svc, self._container_options(svc, cfg, svc.ports, {}), mounts,
                                                      {**cfg["env"], **svc.env}, self._container_tail(cfg))
         eng = self._container_engine() if wanted else None
@@ -3239,7 +3403,10 @@ class ServiceSupervisor:
             if not image_id or current.get(images[name], "").split(":")[-1] != image_id.split(":")[-1]:
                 continue
             with self._lock:
-                svc = self._services[name]
+                svc, generation = seen[name]
+                if (self._services.get(name) is not svc or self._service_generations.get(name, 0) != generation
+                        or svc.desired_state != "running"):
+                    continue  # stopped, started, replaced or removed while the engine was asked
                 svc.status = "running"
                 svc.pid_or_id = cid
                 svc.started_at = started_at
@@ -3453,6 +3620,7 @@ class ServiceSupervisor:
                 svc = self._services.get(name)
                 if (
                     svc is not svc_snap
+                    or self._starting.get(name) is svc
                     or self._service_generations.get(name, 0) != captured_gen
                     or str(svc.manifest.get("_deployment_id", "")) != captured_dep_id
                 ):
@@ -4183,11 +4351,15 @@ class ServiceSupervisor:
                         continue
         # Ensure any autostart + desired running service that isn't running yet gets started
         with self._lock:
-            to_start = [
-                s.name
-                for s in self._services.values()
+            missing = [
+                s for s in self._services.values()
                 if s.autostart and not s.bootstrap_pending and s.desired_state == "running" and s.status == "stopped"
             ]
+            to_start = [s.name for s in missing]
+            if self._starting:  # the worker still starts its apps: these take their turn, databases first
+                for svc in missing:
+                    self._await_start_locked(svc)
+                to_start = []
         for name in to_start:
             try:
                 self._start_service_internal(name)
