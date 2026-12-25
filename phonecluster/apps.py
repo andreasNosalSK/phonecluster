@@ -12,7 +12,6 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import logging
-import math
 import os
 import re
 import socket
@@ -290,10 +289,9 @@ def _validate_profile_fields(raw: dict[str, Any]) -> dict[str, Any]:
         raw_c = raw["max_cpus"]
         if isinstance(raw_c, bool) or not isinstance(raw_c, (int, float)):
             raise ValueError("max_cpus must be a number")
-        cf = float(raw_c)
-        if not math.isfinite(cf) or not (0.1 <= cf <= 128.0):
+        if not (0.1 <= raw_c <= 128.0):  # also false for NaN, and no error for a number too big for a float
             raise ValueError("max_cpus must be between 0.1 and 128.0")
-        max_cpus = round(cf, 2)
+        max_cpus = round(float(raw_c), 2)
 
     thermal_pausable = bool(raw.get("thermal_pausable", False))
     opt_in = bool(raw.get("opt_in", False))
@@ -566,7 +564,10 @@ def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int]:
 
 def _parse_profile(data: bytes) -> dict[str, Any]:
     """Validate the contents of a profile file."""
-    raw = json.loads(data.decode("utf-8"))
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("Profile has too many lists and maps inside each other") from None
     # Encoding a parsed file again makes it at most 6 times longer (a DEL byte becomes "\u007f"), so
     # only a large file needs `validate_profile`'s exact size check.
     if isinstance(raw, dict) and len(data) * 6 <= MAX_PROFILE_BYTES:

@@ -149,5 +149,27 @@ class TestLoginsOfOtherApps(unittest.TestCase):
         self.assertFalse([w for w in catalog.import_profile(profile, dry_run=True)["warnings"] if "other app" in w or "another app" in w])
 
 
+class TestSavedProfiles(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.apps = Path(folder.name)
+        self.custom = self.apps / "custom"
+        self.custom.mkdir()
+        self.catalog = AppCatalog(apps_dir=self.apps)
+
+    def profile(self, name: str, **more) -> dict:
+        return {"name": name, "type": "app", "category": "other", "ports": [],
+                "adapters": {"tier3_docker": {"image": "example/app:1.0"}}, **more}
+
+    def test_one_odd_file_does_not_hide_the_whole_catalog(self) -> None:
+        (self.apps / "good.json").write_text(json.dumps(self.profile("good")))
+        for text in (json.dumps(self.profile("odd", max_cpus=10**400)), '{"name": ' + "[" * 200_000 + "]" * 200_000 + "}", "", "[]"):
+            with self.subTest(text=text[:20]), self.assertLogs("phonecluster", "WARNING"):
+                (self.custom / "odd.json").write_text(text)
+                self.assertEqual([p["name"] for p in self.catalog.list_profiles()], ["good"])
+        self.assertFalse(self.catalog.import_profile(self.profile("odd", max_cpus=10**400), dry_run=True)["valid"])
+
+
 if __name__ == "__main__":
     unittest.main()
