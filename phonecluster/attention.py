@@ -39,7 +39,7 @@ def _ago(ts: Any, now: float) -> str:
 def collect(*, login_required: bool, backups: dict[str, Any] | None = None, failover: dict[str, Any] | None = None,
             radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
             nodes: list[dict[str, Any]] | None = None, power: dict[str, Any] | None = None,
-            now: float | None = None) -> list[dict[str, Any]]:
+            offsite: dict[str, Any] | None = None, now: float | None = None) -> list[dict[str, Any]]:
     """Problems worth the owner's time, worst first. Inputs that are None were not available."""
     t = time.time() if now is None else float(now)
     items: list[dict[str, Any]] = []
@@ -147,6 +147,23 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         elif health == "retrying":
             items.append(_item(f"backup:{app}", "warn", f"Backup of {app} failed, retrying", err[:200], tab="apps"))
 
+    off = offsite or {}
+    if off.get("configured") and off.get("policy_error"):
+        items.append(_item("offsite-config", "warn", "Offsite backup copies need a setting", str(off["policy_error"])[:300],
+                           command="pc backup offsite status", tab="apps"))
+    elif off.get("configured") and off.get("enabled"):
+        old = [app for app, row in sorted((off.get("apps") or {}).items()) if row.get("stale")]
+        err = str(off.get("last_error") or "")
+        if old or err:
+            what = f"No current copy of {', '.join(old[:4])}{' and others' if len(old) > 4 else ''}. " if old else ""
+            items.append(_item("offsite", "warn", "Offsite backup copies are out of date" if old
+                               else "Offsite backup copy failed, retrying", (what + err[:200]).strip(),
+                               command="pc backup offsite push", tab="apps"))
+    if off.get("configured") and not off.get("key_saved") and not off.get("policy_error"):
+        items.append(_item("offsite-key", "warn", "Save the backup key somewhere else",
+                           "It is only on this Master. If the Master dies, nobody can open the offsite copies without it.",
+                           command="pc backup offsite key", tab="apps"))
+
     rv = radios or {}
     bridges = rv.get("bridges") or []
     svc = rv.get("service") or {}
@@ -217,6 +234,7 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
     return collect(
         login_required=bool(cfg.dashboard_require_auth) if login_required is None else login_required,
         backups=backups, failover=failover,
+        offsite=safe("offsite", lambda: controller.offsite.status()) if hasattr(controller, "offsite") else None,
         radios=safe("radios", lambda: radios_view(cfg)),
         remote=safe("remote", lambda: remote_view(cfg)),
         nodes=nodes,

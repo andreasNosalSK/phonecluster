@@ -32,6 +32,7 @@ from .secrets_store import EncryptedSecretsStore, reconcile_secret_hydration
 from .ups_guard import ClusterUpsGuard, MainsProbe
 from .wan_failover import WanFailoverController
 from .app_backups import AppBackupManager
+from .backup_offsite import OffsiteManager
 from .failover import FailoverManager, source_unreachable
 from .auth import (
     MAX_EXEC_RESPONSE_BYTES,
@@ -469,6 +470,7 @@ class MasterController:
         )
         self.wan_failover = WanFailoverController(self)
         self.app_backups = AppBackupManager(self)
+        self.offsite = OffsiteManager(self)
         self.failover = FailoverManager(self, backups=self.app_backups)
         # Only the long-running Master daemon (the dashboard) acts on failover and backup schedules;
         # short-lived CLI processes that also poll health must never start moving apps.
@@ -2323,6 +2325,10 @@ class MasterController:
                 self.app_backups.tick(snapshots)
             except Exception as exc:
                 LOG.warning("Backup schedule tick error: %s", exc)
+            try:
+                self.offsite.tick()
+            except Exception as exc:
+                LOG.warning("Offsite copy tick error: %s", exc)
         try:
             if any(
                 snap.online and isinstance(snap.health, dict) and snap.health.get("needs_secret_hydration")

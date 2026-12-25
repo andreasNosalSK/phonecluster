@@ -25,7 +25,7 @@ throwaway directory, and records the results in `config/backup_status.json`.
 Design notes:
 - Archives always land on the Master (`<master_backup_dir>/apps/<app>/`, or `backups.target_dir`).
   A backup kept only on the phone it protects is useless when that phone dies, and failover
-  restores read from here. `pc backup sync` can copy the directory off-site.
+  restores read from here. `backup_offsite.py` keeps encrypted, checked copies somewhere else.
 - SD-card friendly: the worker builds the archive in memory and streams it over pinned TLS, the
   Master writes it once (atomically, mode 0600), skips the write entirely when the app's files are
   unchanged since the last archive, and rewrites the status file only when something changed.
@@ -391,7 +391,8 @@ def verified_snapshot(entry: dict[str, Any], record: dict[str, Any], snapshot_id
         return None
     # First-kit archives only carried the ID of the most recent successful verification.
     checked = arc.get("verified_ok", snapshot_id == entry.get("last_verified_ok_snapshot_id"))
-    return dict(arc) if checked is True else None
+    # A copy sent offsite in the meantime does not make it another backup: plans compare this record.
+    return {k: v for k, v in arc.items() if not k.startswith("offsite_")} if checked is True else None
 
 
 def _usable_id(entry: dict[str, Any], snapshot_id: str | None) -> bool:
@@ -1139,6 +1140,24 @@ class AppBackupManager:
         return resp
 
 
+def _files_into(root: Path, prefix: str) -> Callable[[str], BinaryIO | None]:
+    """Opens each archive member below `prefix` as a file below `root`, which must be a resolved path."""
+    def create(member: str) -> BinaryIO | None:
+        if not member.startswith(prefix):
+            return None
+        rel = member[len(prefix):]
+        parts = PurePosixPath(rel).parts
+        if not parts or any(p in {"", ".", ".."} for p in parts) or rel.startswith("/"):
+            raise ValueError(f"Unsafe path in backup: {rel!r}")
+        dest = root.joinpath(*parts)
+        if root not in dest.resolve().parents:
+            raise ValueError(f"Unsafe path in backup: {rel!r}")
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return open(dest, "wb")
+
+    return create
+
+
 def verify_archive_by_restore(
     plain_tar_gz: bytes,
     app: str,
@@ -1164,21 +1183,8 @@ def verify_archive_by_restore(
         root = Path(td).resolve()
         os.chmod(root, 0o700)
 
-        def _create(member: str) -> BinaryIO | None:
-            if not member.startswith(prefix):
-                return None
-            rel = member[len(prefix):]
-            parts = PurePosixPath(rel).parts
-            if not parts or any(p in {"", ".", ".."} for p in parts) or rel.startswith("/"):
-                raise ValueError(f"Unsafe path in backup: {rel!r}")
-            dest = root.joinpath(*parts)
-            if root not in dest.resolve().parents:
-                raise ValueError(f"Unsafe path in backup: {rel!r}")
-            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            return open(dest, "wb")
-
         # Files go straight from the archive to the folder: a large app need not fit into memory.
-        manifest, _kept = _scan_complete_archive(plain_tar_gz, app, keep=lambda _rel: False, open_file=_create)
+        manifest, _kept = _scan_complete_archive(plain_tar_gz, app, keep=lambda _rel: False, open_file=_files_into(root, prefix))
         checks.append("worker confirmed complete collection without omissions")
         checks.append(f"archive opens and all {len(manifest['files'])} files match the manifest")
         mine = {k[len(prefix):]: str(sha).lower() for k, sha in manifest["files"].items() if k.startswith(prefix)}
