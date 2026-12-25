@@ -104,10 +104,10 @@ pc selftest --reboot-test     # also restart one worker's daemon and check it co
 Each step prints `PASS`, `FAIL` (with a `fix:` line) or `SKIP`, and the command exits 0 only when nothing failed. For example, with two worker phones:
 
 ```text
-PhoneCluster 0.1.0 self-test (live) on all 3 node(s)
-PASS  Node answers (pinned TLS, version) [node0]: same-device loopback, version 0.1.0, 11 ms
-PASS  Node answers (pinned TLS, version) [node1]: pinned TLS, version 0.1.0, 14 ms
-PASS  Node answers (pinned TLS, version) [node2]: pinned TLS, version 0.1.0, 12 ms
+PhoneCluster 0.2.0 self-test (live) on all 3 node(s)
+PASS  Node answers (pinned TLS, version) [node0]: same-device loopback, version 0.2.0, 11 ms
+PASS  Node answers (pinned TLS, version) [node1]: pinned TLS, version 0.2.0, 14 ms
+PASS  Node answers (pinned TLS, version) [node2]: pinned TLS, version 0.2.0, 12 ms
 PASS  Test app via ingress [node1]: tier1_termux on port 18799 answered through a Master ingress relay
 PASS  Test app via ingress [node2]: tier1_termux on port 18799 answered through a Master ingress relay
 PASS  Job round trip [node0]: echo job ran and its output came back

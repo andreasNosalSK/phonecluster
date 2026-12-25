@@ -56,6 +56,10 @@ Commands run on the Master unless the step says otherwise.
 | D3 | `pc backup run uptime-kuma`, then `pc backup verify uptime-kuma` | A backup is made and the check passes. |
 | D4 | Next morning: `pc backup status` | Last backup is from last night and verified. Nothing about it in Needs attention. |
 | D5 | Open the app's phone page and look at **If this phone fails** | The app shows the backup a restore would use (from D3 or last night), the last check, and "needs you" with the reason (an app with data is restored by hand unless you set `auto_restore` and `"fencing": "operator"`). |
+| D6 | `pc apps upgrade`, then `pc apps upgrade <app> --dry-run` for an app it lists as outdated (skip D6 and D7 if there is none) | A list of running and available versions, then the planned steps. Nothing changes. |
+| D7 | `pc apps upgrade <app>`, best with an app whose data you can lose. When it is done: `pc apps rollback <app>` | The app is only away for a moment, its data is still there, and the rollback brings the old version back. |
+| D8 | Follow "Offsite copies" in the [setup guide](SETUP_GUIDE.md) with a USB drive, up to `pc backup offsite test` and `pc backup offsite push` | The key is shown for you to save, the test passes, and `pc backup offsite status` lists the app from D1. **Never send us the key.** |
+| D9 | Dashboard → Health → **Cluster map** | Every phone with its apps, and lines between apps that need each other. Tapping an app shows what depends on it. |
 
 ## E. Failover (15 min, needs two worker phones)
 
@@ -126,5 +130,5 @@ Do **one** of these. Tailscale is easier; WireGuard needs a router port and a pu
 - Run `pc doctor` again and compare with A2.
 - Send back the list of step numbers that didn't match, plus anything that was confusing.
 
-When everything here passes, cut the first signed release (`scripts/release.sh 1.0.0`) so phones update to a verified
+When everything here passes, cut the first signed release (`scripts/release.sh 0.2.0`) so phones update to a verified
 version instead of plain `main`.

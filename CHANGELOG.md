@@ -9,10 +9,13 @@ The first signed release. It turns spare phones into one small Linux cluster wit
 and the `pc` command. Nothing before it was published as a release.
 
 **Highlights**
-- **1,069 ready-made profiles** (379 apps and 690 stacks) in 15 categories, hardened and with pinned image versions.
+- **1,069 ready-made profiles** (379 apps and 690 stacks) in 15 categories, hardened, nearly all with a fixed image version.
 - **Easy setup:** one command for the Master, then `pc add` for each phone: Android, Ubuntu Touch, postmarketOS and other Linux phones.
 - **A web dashboard** made for old phones, and `pc btop` for the whole cluster in the terminal.
 - **Runs unattended:** scheduled and checked backups, automatic failover, battery, heat and power-cut protection, alerts on your phone.
+- **Backups that outlive the Master:** if you turn it on, every app backup is also stored encrypted on a drive, an SFTP server or S3 storage, with step-by-step recovery on a new Master.
+- **Upgrades you can take back:** `pc apps upgrade` backs up an app, replaces it, and restores the old version when the new one does not work.
+- **Big apps on small phones:** `pc apps split` spreads a compose file or an AI model over several phones, and the cluster map shows how the parts connect.
 - **Secure by default:** pinned TLS between Master and phones, generated logins, and signed releases you can verify.
 
 **Already running PhoneCluster from `main`?** `pc update --sync` moves you to this release. To accept only signed releases
@@ -111,7 +114,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
   - **Engineering & Science:**
     - Apps: `marimo`, `rstudio`.
     - Templates: `chip-design-stack`, `circuit-design-stack`, `data-science-stack`, `iot-course-stack`, `statistics-lab-stack`.
-  - **Public default logins:** Baby Buddy, Calibre-Web, Domoticz, Grocy, Kanboard, PiGallery 2, Shiori and Wiki-Go start with a login everybody knows and offer no setting for it. Their notes say so: change it right after deploying.
+  - **Public default logins:** Baby Buddy, Calibre-Web, Grocy, Kanboard, PiGallery 2, Shiori and Wiki-Go start with a login everybody knows and offer no setting for it. Their notes say so: change it right after deploying.
 - **`pc btop`, a match for the real btop** (`pc top` still works and opens the same view; `pc top --classic` is the old one):
   - **Look:** btop's layout and exact default colours, braille graphs with colour gradients, titles and keys in the box borders, a graph for each kind of memory, disk activity, processes that fade with distance, and a CPU history per process.
   - **For a cluster:** the CPU graph shows the total above the line and the busiest phone below it. Every core of every phone is listed, or one line per phone when they do not all fit.

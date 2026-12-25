@@ -19,6 +19,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from phonecluster.auth import ReplayCache, build_auth_headers
 from phonecluster.autoupdate import (
@@ -534,6 +535,10 @@ class EndToEndCanaryAutoUpdateTests(unittest.TestCase):
     """Full local E2E: OpenSSH-signed git tags, 2 pinned-TLS workers, homestack preservation, all 4 backup targets & rollback."""
 
     def setUp(self) -> None:
+        # The cluster in this test runs v0.1.0, whatever version PhoneCluster itself has by now.
+        installed = mock.patch("phonecluster.autoupdate.PACKAGE_VERSION", "0.1.0")
+        installed.start()
+        self.addCleanup(installed.stop)
         self._td = tempfile.TemporaryDirectory(prefix="pc-au-e2e-")
         self.root = Path(self._td.name).resolve()
         self.home = self.root / "home"

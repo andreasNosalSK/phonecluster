@@ -80,7 +80,10 @@ pc update --sync                      # Update to the latest verified release & 
 pc update status                      # Signed release or unsigned code? (trust the key: pc update trust-key)
 pc selftest                           # End-to-end cluster check: TLS, versions, test app via ingress, jobs, backups
 pc backup status                      # Last backup and last verified restore test for every app
+pc backup offsite status              # Encrypted copies of the backups outside the Master (set up: pc backup offsite config)
 pc failover status                    # Which phones are down and what happens to their apps
+pc apps upgrade                       # Which running apps have a newer version (pc apps upgrade <app>, pc apps rollback <app>)
+pc apps split docker-compose.yml      # Preview how a big app or AI model spreads over several phones
 pc node remove usb1 --purge-udev      # Cleanly retire a phone
 ```
 
