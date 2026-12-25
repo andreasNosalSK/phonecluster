@@ -72,6 +72,7 @@ MAX_PRINTERS = 64
 MAX_QUEUE_ITEMS = 256
 MAX_AI_WORKERS = 32
 SNAPSHOT_CACHE_TTL_SEC = 2.0
+KEEP_FREE_BYTES = 512 * 1024 * 1024  # with less left on the phone, old uploads are deleted before a new one is kept
 # Not image/svg+xml: opened on its own it runs the scripts of a hostile camera on the hub's own address.
 _PICTURE_TYPES = frozenset({"image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/avif"})
 PARALLEL_POLLS = 8  # printers asked at the same time
@@ -4767,6 +4768,7 @@ class PrintFarmHub:
             dest = (up_dir / safe_fn).resolve()
             if dest.parent != up_dir:
                 raise ValueError("Unsafe archive destination path")
+            self._make_room_for_upload(len(data))
             _atomic_write_bytes(dest, data, mode=0o640)
             archived_path = str(dest)
 
@@ -4836,6 +4838,31 @@ class PrintFarmHub:
     def list_queue(self) -> list[dict[str, Any]]:
         with self._lock:
             return [{k: v for k, v in item.items() if k != "archived_path"} for item in self.queue]
+
+    def _make_room_for_upload(self, size: int) -> None:
+        """Delete the oldest uploads that no job in the queue needs, while the phone is nearly full."""
+        assert self.data_dir is not None
+        root = self.data_dir / "uploads"
+        if shutil.disk_usage(root).free >= KEEP_FREE_BYTES + size:
+            return
+        with self._lock:
+            needed = {str(item.get("archived_path") or "") for item in self.queue}
+        old: list[tuple[float, Path]] = []
+        for path in root.glob("*/*"):
+            try:
+                changed = path.lstat().st_mtime
+            except OSError:
+                continue
+            being_written = path.name.endswith(".tmp") and time.time() - changed < 3600
+            if not being_written and str(path.resolve()) not in needed:
+                old.append((changed, path))
+        for _changed, path in sorted(old):
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            if shutil.disk_usage(root).free >= KEEP_FREE_BYTES + size:
+                return
 
     def _room_in_queue_locked(self) -> bool:
         """Jobs that were sent to a printer stay listed, but the oldest of them make room for new ones."""

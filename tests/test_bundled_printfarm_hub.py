@@ -7,6 +7,7 @@ import http.client
 import importlib.util
 import io
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -469,6 +470,29 @@ class TestUploads(unittest.TestCase):
             self.hub.start_queued_job(jobs[0])
             self.hub.enqueue_job({"printer_id": "a", "filename": "1.gcode"})
             self.assertEqual([j["filename"] for j in self.hub.list_queue()], ["2.gcode", "new.gcode", "1.gcode"])
+
+    def test_old_uploads_make_room_when_the_phone_is_nearly_full(self) -> None:
+        folder = self.data_dir / "uploads" / "a"
+        self.hub.handle_upload("a", "waiting.gcode", b"G28\n", enqueue=True)
+        for name in ("old.gcode", "newer.gcode"):
+            self.hub.handle_upload("a", name, b"G28\n")
+        for age, name in ((300, "waiting.gcode"), (200, "old.gcode"), (100, "newer.gcode")):
+            when = time.time() - age
+            os.utime(folder / name, (when, when))
+        (folder / ".half.gcode.x.tmp").write_bytes(b"G")  # being written by another upload right now
+        free = [hub_mod.KEEP_FREE_BYTES - 1, hub_mod.KEEP_FREE_BYTES + 100]
+
+        def disk_usage(_path: Any) -> Any:
+            return mock.Mock(free=free.pop(0) if len(free) > 1 else free[0])
+
+        with mock.patch.object(hub_mod.shutil, "disk_usage", disk_usage):
+            self.hub.handle_upload("a", "next.gcode", b"G28\n")
+        self.assertEqual(
+            sorted(p.name for p in folder.iterdir()), [".half.gcode.x.tmp", "newer.gcode", "next.gcode", "waiting.gcode"]
+        )
+        with mock.patch.object(hub_mod.shutil, "disk_usage", return_value=mock.Mock(free=0)):
+            self.hub.handle_upload("a", "last.gcode", b"G28\n")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [".half.gcode.x.tmp", "last.gcode", "waiting.gcode"])
 
 
 class TestOddAnswersFromOtherServices(unittest.TestCase):
