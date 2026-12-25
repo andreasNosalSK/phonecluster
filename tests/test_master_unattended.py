@@ -328,6 +328,17 @@ class PowerCutTests(unittest.TestCase):
         self.run_for(guard, 20)
         self.assertIn("jotty", self.phones.running())
 
+    def test_a_ups_that_was_taken_out_of_the_settings_does_not_leave_a_power_cut_behind(self) -> None:
+        for nid in self.phones.nodes:
+            self.phones.status[nid], self.phones.pct[nid] = "UNKNOWN", None  # phones without a battery
+        mains = SimpleNamespace(read=lambda target, now: {"on_battery": True if target else None, "source": target, "error": ""})
+        guard = _guard(self.phones, self.dir, mains, nut_ups="ups@localhost")
+        self.run_for(guard, 80)
+        self.assertIn("in progress", guard.hold_reason())
+        guard.controller.config.ups_guard["nut_ups"] = ""
+        self.run_for(guard, 80)
+        self.assertIn("just came back", guard.hold_reason())
+
 
 if __name__ == "__main__":
     unittest.main()

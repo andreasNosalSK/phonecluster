@@ -395,6 +395,7 @@ class ClusterUpsGuard:
         self._last_transition_ts: int = 0
         self._last_tick_ts: int = 0
         self._outage_started_at: int = 0
+        self._outage_ups: str = ""  # the network UPS that reported this power cut, when no phone did
         self._recovered_at: int = 0
         self._recovered_steady: float | None = None
         self._outage_min_pct: int | None = None
@@ -459,6 +460,7 @@ class ClusterUpsGuard:
             self._state = data["state"]
         self._last_transition_ts = num("last_transition_ts")
         self._outage_started_at = num("outage_started_at")
+        self._outage_ups = str(data.get("outage_ups") or "")
         self._recovered_at = num("recovered_at")
         age = float(self._now_fn()) - self._recovered_at
         if self._recovered_at and 0 <= age < SETTLE_SEC:
@@ -477,6 +479,7 @@ class ClusterUpsGuard:
             "state": self._state,
             "last_transition_ts": self._last_transition_ts,
             "outage_started_at": self._outage_started_at,
+            "outage_ups": self._outage_ups,
             "recovered_at": self._recovered_at,
             "outage_min_pct": self._outage_min_pct,
             "shed_apps": list(self._shed_apps),
@@ -963,7 +966,8 @@ class ClusterUpsGuard:
                         and 100 * len(discharging) >= cfg.blackout_share_pct * len(monitored))
             by_mains = bool(mains.get("on_battery")) and (bool(cfg.nut_ups) or bool(discharging) or not monitored)
             blackout_poll = by_share or by_mains
-            powered_poll = not blackout_poll and (bool(monitored) or mains.get("on_battery") is False)
+            powered_poll = not blackout_poll and (bool(monitored) or mains.get("on_battery") is False
+                                                  or bool(self._outage_ups) and cfg.nut_ups != self._outage_ups)
 
             if self._state == "ac_power":
                 self._ac_recovery_streak = 0
@@ -975,6 +979,7 @@ class ClusterUpsGuard:
                         self._state = "blackout"
                         transition = "ac_power->blackout"
                         self._outage_started_at = self._streak_began_at
+                        self._outage_ups = "" if by_share else cfg.nut_ups
                         self._outage_min_pct = min_pct
                         self._shed_apps = [a for a in self._ready_to_resume if a.get("ok", True)]
                         self._ready_to_resume = []
