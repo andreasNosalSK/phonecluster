@@ -523,19 +523,19 @@ class EncryptedVaultBackupTests(unittest.TestCase):
             key_bytes = key_path.read_bytes()
             key_hex = key_bytes.hex()
             seen_argvs: list[list[str]] = []
-            orig_run = subprocess.run
+            orig_popen = subprocess.Popen
 
-            def _spy_run(argv: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess:
+            def _spy_popen(argv: list[str], *args: object, **kwargs: object) -> subprocess.Popen:
                 seen_argvs.append([str(a) for a in argv])
                 self.assertIn("pass_fds", kwargs)
                 self.assertTrue(len(kwargs["pass_fds"]) == 1)  # type: ignore[arg-type]
                 joined = " ".join(str(a) for a in argv)
                 self.assertNotIn(key_hex, joined)
                 self.assertIn("-pass fd:", joined)
-                return orig_run(argv, *args, **kwargs)
+                return orig_popen(argv, *args, **kwargs)
 
             plaintext = b"PhoneCluster confidential profile snapshot tar payload " * 64
-            with mock.patch("phonecluster.state_vault.subprocess.run", side_effect=_spy_run):
+            with mock.patch("phonecluster.state_vault.subprocess.Popen", side_effect=_spy_popen):
                 enc = encrypt_vault_bytes(plaintext, key_bytes)
                 self.assertTrue(enc.startswith(VAULT_ENC_MAGIC))
                 dec = decrypt_vault_bytes(enc, key_bytes)

@@ -366,6 +366,24 @@ class BackupTests(ClusterFixture):
         self.assertEqual(self.backups.latest_archive("db", verified_only=True)["snapshot_id"], first["snapshot_id"])
         self.assertEqual(self.backups.status()["apps"][0]["health"], "unverified")
 
+    def test_index_of_an_earlier_version_is_kept_and_each_step_reads_it_once(self):
+        self.place("db", "w1", {"docker-data/item": b"one"})
+        first = self.backups.run_backup("db")
+        path = self.backups.store().path
+        before = json.loads(path.read_text())
+        indented = json.dumps(before, indent=2, sort_keys=True) + "\n"  # as written up to 0.2.0
+        path.write_text(indented)
+        self.cluster.data["w1"]["db"]["docker-data/item"] = b"two"
+        store = self.backups.store()
+        with mock.patch.object(type(store), "load", autospec=True, side_effect=type(store).load) as load:
+            second = self.backups.run_backup("db")
+        self.assertEqual(load.call_count, 2)  # before the phone is asked, and under the lock when it is recorded
+        after = json.loads(path.read_text())
+        self.assertEqual([a["snapshot_id"] for a in after["apps"]["db"]["archives"]],
+                         [first["snapshot_id"], second["snapshot_id"]])
+        self.assertEqual(after["apps"]["db"]["archives"][0], before["apps"]["db"]["archives"][0])
+        self.assertLess(len(path.read_text()), len(json.dumps(after, indent=2)))
+
     def test_unchanged_source_repairs_same_size_archive_damage(self):
         self.place("db", "w1", {"docker-data/item": b"one"})
         first = self.backups.run_backup("db")

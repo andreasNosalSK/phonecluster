@@ -24,6 +24,7 @@ import logging
 import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
@@ -43,6 +44,7 @@ MIN_WAIT_SEC, MAX_WAIT_SEC = 30.0, 3600.0
 DOWNLOAD_WAIT_SEC = 3600.0
 MIN_FREE_GB = 1.0
 POLL_SEC = 3.0
+DOWNLOADS_AHEAD = 4  # `--all`: the next upgrades whose phones may download already
 STABLE_SEC = 10.0
 STABLE_AFTER_RESTART_SEC = 45.0
 MAX_RESTARTS = 5
@@ -419,7 +421,7 @@ class AppUpgradeManager:
     def upgrade_app(
         self, app: str, *, dry_run: bool = False, skip_backup: bool = False, allow_major: bool = False,
         health_timeout_sec: float = DEFAULT_WAIT_SEC, ingress_manager: Any | None = None, save_config_fn: Any | None = None,
-        start_ingress_listener: bool = True, progress: Callable[[str], None] | None = None,
+        start_ingress_listener: bool = True, progress: Callable[[str], None] | None = None, _asked: set[str] | None = None,
     ) -> dict[str, Any]:
         """Bring one app to the catalog's version. Raises UpgradeRefused when nothing was changed.
 
@@ -451,7 +453,7 @@ class AppUpgradeManager:
         node, target = plan["_node"], plan["target_image"]
         if plan["_modern"]:
             say(f"Downloading {plan['target_version']}")
-            self._download(node, target)
+            self._download(node, target, asked_before=name in (_asked or ()))
         if plan["backup"]:
             say("Backing up")
         with self._locks(name, plan["backup"]) as jobs_done:
@@ -512,8 +514,11 @@ class AppUpgradeManager:
         except (OSError, ValueError) as exc:
             LOG.warning("Could not update the upgrade history of %s: %s", app, exc)
 
-    def _download(self, node: Any, image: str) -> None:
-        """Have the phone fetch `image` and wait for it. The running version is not touched."""
+    def _download(self, node: Any, image: str, *, asked_before: bool = False) -> None:
+        """Have the phone fetch `image` and wait for it. The running version is not touched.
+
+        `asked_before`: a failure may be that of the early download, so try once more.
+        """
         deadline, silent = self._clock() + DOWNLOAD_WAIT_SEC, 0
         while True:
             code, resp = self.controller.apps._worker_request(
@@ -526,6 +531,9 @@ class AppUpgradeManager:
                 if state.get("state") == "present":
                     return
                 if state.get("state") == "error":
+                    if asked_before:
+                        asked_before = False
+                        continue
                     raise UpgradeRefused(f"{node.id} could not download {image}: {str(state.get('error') or 'unknown error').rstrip('.')}. "
                                          "The current version keeps running", "phone")
             else:
@@ -666,7 +674,7 @@ class AppUpgradeManager:
         restarts, gone = 0, 0
         while True:
             seen, now = self._look(node, app, profile, before["modern"]), self._clock()
-            state, why = "bad", ""
+            state, why, pause = "bad", "", POLL_SEC
             if seen is None:
                 state, why, steady = "unknown", f"{node.id} does not answer. Check the phone", None
             elif seen["deployment_id"] != deployment_id:
@@ -686,11 +694,13 @@ class AppUpgradeManager:
                 if not why and steady is None:
                     steady = now
                 restarts = count
-                if steady is not None and now - steady >= (STABLE_AFTER_RESTART_SEC if count else STABLE_SEC):
+                left = POLL_SEC if steady is None else steady + (STABLE_AFTER_RESTART_SEC if count else STABLE_SEC) - now
+                if left <= 0:
                     return "ok", ""
+                pause = min(POLL_SEC, left)  # look again exactly when it has been up long enough
             if now - start >= wait:
                 return state, why or "it did not stay up long enough"
-            self._sleep(POLL_SEC)
+            self._sleep(pause)
 
     # -- going back -------------------------------------------------------------
 
@@ -929,30 +939,66 @@ class AppUpgradeManager:
 
     # -- all of them ----------------------------------------------------------------
 
+    def _download_ahead(self, busy_node: str, rows: list[dict[str, Any]], asked: set[str], skip_backup: bool) -> None:
+        """Let other phones download for the next upgrades while one runs: one image per phone, a few phones at a time.
+
+        Only what an upgrade would download right now, by the same checks. Best effort: each upgrade makes sure itself.
+        """
+        nodes = {busy_node}
+        for row in rows:
+            app, node_id = row["app"], row["node_id"]
+            if node_id in nodes or not row["update_available"] or row["major"] or row.get("interrupted"):
+                continue
+            nodes.add(node_id)
+            if app in asked:
+                continue
+            asked.add(app)
+            try:
+                plan = self._plan(app, skip_backup=skip_backup, wait_sec=DEFAULT_WAIT_SEC)
+                if plan["_modern"] and plan["changes"] and not plan["needs_confirmation"]:
+                    self.controller.apps._worker_request(plan["_node"], "POST", "/services/prefetch", timeout_sec=5.0, max_attempts=1,
+                                                         payload={"images": [plan["target_image"]]})
+            except Exception as exc:  # noqa: BLE001 - only a head start; the upgrade itself reports real problems
+                LOG.debug("No early download for %s: %s", app, exc)
+
     def upgrade_all(self, *, dry_run: bool = False, skip_backup: bool = False, health_timeout_sec: float = DEFAULT_WAIT_SEC,
                     progress: Callable[[str], None] | None = None, **how: Any) -> dict[str, Any]:
         """Every outdated app, one after another. Leaves out big steps and phones that are off, and stops at the first failure."""
         done: list[dict[str, Any]] = []
         skipped: list[dict[str, str]] = []
-        for row in self.check_deployed_upgrades():
+        rows = [r for r in self.check_deployed_upgrades()
+                if r.get("interrupted") or r["major"] or r["downgrade"] or r["update_available"]]
+        asked: set[str] = set()
+
+        def one(idx: int) -> tuple[dict[str, Any] | None, str]:
+            """`(result, "")`, or `(None, why it is left out)`."""
+            row = rows[idx]
             app = row["app"]
             if row.get("interrupted"):
-                skipped.append({"app": app, "reason": f"An earlier upgrade was interrupted. Run `pc apps upgrade {app}` or `pc apps rollback {app}`"})
-                continue
+                return None, f"An earlier upgrade was interrupted. Run `pc apps upgrade {app}` or `pc apps rollback {app}`"
             if row["major"] or row["downgrade"]:
-                skipped.append({"app": app, "reason": f"{row['reason']} Upgrade it on its own: `pc apps upgrade {app} --allow-major`"})
-                continue
-            if not row["update_available"]:
-                continue
-            tell = (lambda text, a=app: progress(f"{a}: {text}")) if progress else None
+                return None, f"{row['reason']} Upgrade it on its own: `pc apps upgrade {app} --allow-major`"
+            tell = (lambda text: progress(f"{app}: {text}")) if progress else None
+            if not dry_run:
+                pool.submit(self._download_ahead, row["node_id"], rows[idx + 1:idx + 1 + DOWNLOADS_AHEAD], asked, skip_backup)
             try:
-                res = self.upgrade_app(app, dry_run=dry_run, skip_backup=skip_backup, health_timeout_sec=health_timeout_sec, progress=tell, **how)
+                return self.upgrade_app(app, dry_run=dry_run, skip_backup=skip_backup, health_timeout_sec=health_timeout_sec,
+                                        progress=tell, _asked=asked, **how), ""
             except UpgradeRefused as exc:
                 if exc.kind:
-                    skipped.append({"app": app, "reason": str(exc)})
+                    return None, str(exc)
+                return {"ok": False, "app": app, "node_id": row["node_id"], "result": "refused", "error": str(exc), "warnings": []}, ""
+
+        # Looking at the phones changes nothing, so a dry run asks several at once. Upgrades run one by one.
+        pool = ThreadPoolExecutor(max_workers=8 if dry_run else 1)
+        try:
+            for row, (res, why) in zip(rows, (pool.map if dry_run else map)(one, range(len(rows)))):
+                if res is None:
+                    skipped.append({"app": row["app"], "reason": why})
                     continue
-                res = {"ok": False, "app": app, "node_id": row["node_id"], "result": "refused", "error": str(exc), "warnings": []}
-            done.append(res)
-            if not res.get("ok"):
-                break
+                done.append(res)
+                if not res.get("ok"):
+                    break
+        finally:
+            pool.shutdown(cancel_futures=True)
         return {"ok": all(r.get("ok") for r in done), "dry_run": dry_run, "apps": done, "skipped": skipped}

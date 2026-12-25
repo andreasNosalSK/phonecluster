@@ -8,7 +8,7 @@ from unittest import mock
 
 from phonecluster import master
 from phonecluster.config import ClusterConfig, NodeConfig
-from phonecluster.master import MasterController, NodeSnapshot
+from phonecluster.master import JobSpec, MasterController, NodeSnapshot
 
 
 class PollTests(unittest.TestCase):
@@ -62,11 +62,51 @@ class PollTests(unittest.TestCase):
             self.assertEqual(sorted(asked), ["p03", "p07"])
             self.assertEqual(self.ctrl.poll_health(node_ids=[]), [])
 
+    def test_settings_and_job_lists_reach_the_others_first_too(self) -> None:
+        for ask_one, ask_all, rows in (
+            ("push_config_to_node", self.ctrl.push_config_to_all, lambda r: r["results"]),
+            ("push_thermal_to_node", self.ctrl.push_thermal_to_all, lambda r: r["results"]),
+            ("get_node_jobs", self.ctrl.get_all_jobs, lambda r: r),
+        ):
+            rest, lock, left = threading.Event(), threading.Lock(), [20]
+
+            def ask(node: NodeConfig, *_args: object, **_kw: object) -> dict[str, object]:
+                quiet = int(node.id[1:]) < 20  # more than are asked at a time, and first in the list
+                if quiet:
+                    self.assertTrue(rest.wait(20), "the other phones were never asked")
+                with lock:
+                    left[0] -= not quiet
+                    if not left[0]:
+                        rest.set()
+                return {"node_id": node.id, "ok": not quiet, "persisted": not quiet}
+
+            with self.subTest(ask_one), mock.patch.object(self.ctrl, ask_one, ask), \
+                    mock.patch.object(master, "POLL_SPREAD_SEC", 0.05):
+                result = ask_all()
+                self.assertEqual([r["node_id"] for r in rows(result)], [n.id for n in self.nodes])
+                self.assertEqual([r["ok"] for r in rows(result)], [False] * 20 + [True] * 20)
+                if isinstance(result, dict):
+                    self.assertEqual((result["ok_count"], result["total"]), (20, 40))
+
     def test_an_error_in_a_check_is_raised_not_swallowed(self) -> None:
         for error in (RuntimeError("bug"), TimeoutError("bug")):
             with self.subTest(error), mock.patch.object(self.ctrl, "check_node_health", side_effect=error):
                 with self.assertRaises(type(error)):
                     self.ctrl.poll_health()
+
+    def test_a_command_for_all_phones_runs_on_all_at_the_same_time(self) -> None:
+        together = threading.Barrier(len(self.nodes), timeout=20)  # breaks when some have to wait for others
+
+        def run(_node: NodeConfig, spec: JobSpec) -> tuple[str, dict[str, object]]:
+            together.wait()
+            return "ok", {"job_id": spec.job_id, "returncode": 0}
+
+        snaps = [NodeSnapshot(n, online=True, health={"ready_for_jobs": True}) for n in self.nodes]
+        with mock.patch.object(self.ctrl, "poll_health", return_value=snaps), \
+                mock.patch.object(self.ctrl, "exec_on_node", run):
+            outcomes = self.ctrl.run_single(JobSpec(index=0, job_id="j", command="true"), target="all")
+        self.assertEqual([o.node_id for o in outcomes], [n.id for n in self.nodes])
+        self.assertTrue(all(o.ok for o in outcomes))
 
 
 if __name__ == "__main__":

@@ -83,6 +83,8 @@ UNREACHABLE_FULL_RECHECK_SEC = 30.0
 POLL_THREADS = 16
 POLL_SPREAD_SEC = 0.5
 POLL_EXTRA_THREADS = 48
+# `--target all` runs on this many phones at a time. The threads only wait for the phones.
+BROADCAST_THREADS = 128
 # How long a job waits for a phone that was off at the last poll to accept a connection.
 DISPATCH_GRACE_SEC = 0.2
 _MAX_JOBS_RESP_BYTES = 512 * 1024
@@ -1078,7 +1080,7 @@ class MasterController:
                 ]
             outcomes: list[JobOutcome] = []
             prepared = [(s, _job_for(s.node)) for s in chosen]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(chosen))) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(BROADCAST_THREADS, len(chosen))) as pool:
                 fut_map = {
                     pool.submit(self.exec_on_node, s.node, enriched): s
                     for s, enriched in prepared
@@ -3184,14 +3186,7 @@ class MasterController:
         """Query active & recent jobs across all configured nodes in parallel."""
         with self.config_lock:
             nodes = list(self.config.nodes)
-        if not nodes:
-            return []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
-            futs = {pool.submit(self.get_node_jobs, n): idx for idx, n in enumerate(nodes)}
-            out: list[dict[str, Any] | None] = [None] * len(nodes)
-            for fut in concurrent.futures.as_completed(futs):
-                out[futs[fut]] = fut.result()
-        return [item for item in out if item is not None]
+        return self._ask_each(nodes, self.get_node_jobs)
 
     def push_config_to_node(self, node: NodeConfig, timeout_sec: float = 3.0) -> dict[str, Any]:
         """Push Master's live safety, concurrency, and Master-IP allowlist settings to one worker."""
@@ -3300,12 +3295,7 @@ class MasterController:
                 nodes = [n for n in self.config.nodes if n.id not in quarantined]
         if not nodes:
             return {"ok_count": 0, "persisted_count": 0, "total": 0, "results": []}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
-            futs = {pool.submit(self.push_config_to_node, n, timeout_sec): idx for idx, n in enumerate(nodes)}
-            ordered: list[dict[str, Any] | None] = [None] * len(nodes)
-            for fut in concurrent.futures.as_completed(futs):
-                ordered[futs[fut]] = fut.result()
-        results = [r for r in ordered if r is not None]
+        results = self._ask_each(nodes, lambda n: self.push_config_to_node(n, timeout_sec))
         ok_count = sum(1 for r in results if r.get("ok"))
         persisted_count = sum(1 for r in results if r.get("ok") and r.get("persisted"))
         return {"ok_count": ok_count, "persisted_count": persisted_count, "total": len(results), "results": results}
@@ -3377,12 +3367,7 @@ class MasterController:
                 nodes = [n for n in self.config.nodes if n.id not in quarantined]
         if not nodes:
             return {"ok_count": 0, "total": 0, "results": []}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
-            futs = {pool.submit(self.push_thermal_to_node, n, timeout_sec=timeout_sec): idx for idx, n in enumerate(nodes)}
-            ordered: list[dict[str, Any] | None] = [None] * len(nodes)
-            for fut in concurrent.futures.as_completed(futs):
-                ordered[futs[fut]] = fut.result()
-        results = [r for r in ordered if r is not None]
+        results = self._ask_each(nodes, lambda n: self.push_thermal_to_node(n, timeout_sec=timeout_sec))
         ok_count = sum(1 for r in results if r.get("ok"))
         return {"ok_count": ok_count, "total": len(results), "results": results}
 

@@ -88,6 +88,8 @@ A port may carry a source allowlist, `"ports": [{"proto": "tcp", "internal": 102
 
 For `tier3_docker` the worker downloads the image before it stops the running version. If the download fails or takes longer than 270 seconds, it answers HTTP 500 and leaves the installed version alone. A slow download goes on in the background, so a later deploy continues from there.
 
+A worker answers before its apps are up. An app that still waits for its start after a worker restart has the status `restarting` and `starting: true`, here and in `managed_services` of `GET /health`.
+
 **Upgrades** (`service_features` lists `app_upgrade`): with `"upgrade": {"from_deployment_id", "deployment_id", "keep_env", "known_env"}` a `tier3_docker` deploy replaces exactly that deployment (409 when another one runs) and takes the new 32-character hexadecimal `deployment_id` from the Master. The worker keeps what it replaced, also across a restart, until the next deploy, `rollback` or removal; `GET /services` shows it as `previous` (`deployment_id`, `image`). `keep_env` names settings whose values only the phone has. `null` keeps every password-like value that the new definition would change or drop, except the names in `known_env`. The reply lists the kept names, never the values.
 
 ### `POST /services/prefetch` *(Auth required)*
@@ -158,7 +160,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
 | `GET /` | None | Accessible btop-inspired HTML/CSS/JS Control Center + Web Terminal. Has an `ETag`; answers `304` to a matching `If-None-Match`, as does the full `GET /api/apps/catalog`. The page loads its script from `/pwa/app-<hash>.js`, which browsers keep and which gets a new name with every update |
-| `GET /api/live` | None | Single-request combined `summary`, `jobs`, and `history` (sparklines) payload, gzipped if the client accepts it. Sampled every 4 s while somebody asks for it or something is happening, otherwise every 15 s; `X-PhoneCluster-Sample-Age` gives its age |
+| `GET /api/live` | None | Single-request combined `summary`, `jobs`, and `history` (sparklines) payload, gzipped if the client accepts it. Sampled every 4 s while somebody asks for it or something is happening, otherwise every 15 s; `X-PhoneCluster-Sample-Age` gives its age. With `?history=new` and the last answer's `ETag` in `If-None-Match`, `history` may bring only the points since that answer: then it has `added: true`, and `keep` says how many points to keep per line |
 | `GET /api/metrics` | None | Time-series ring buffer (last 60 samples) for cluster & per-node CPU/RAM/Temp/Net |
 | `GET /api/status` | None | From the live sample, at most 8 s old. Unified cluster summary + per-node health + non-secret safety thresholds + per-node Master→worker transport (`worker_tls`, see [Master→worker TLS controls](#masterworker-tls-controls)) |
 | `GET /api/jobs` | None | Live active & recent jobs across every configured phone |

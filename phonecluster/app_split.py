@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -274,6 +275,15 @@ def _with_secrets(key: str, value: str, literals: Mapping[str, str]) -> str:
     return re.sub(r"(?i)(\b(?:password|pwd)=)([^&;\s]+)", lambda m: m.group(1) + literals.get(m.group(2), m.group(2)), value)
 
 
+def _inspect_all(inspect: Inspector | None, images: list[str]) -> dict[str, Future[dict[str, Any]]]:
+    """Ask the registries about each image once, a few at a time. Each answer or error is in its future."""
+    wanted = [i for i in dict.fromkeys(images) if i]
+    if inspect is None or not wanted:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(4, len(wanted))) as pool:
+        return {image: pool.submit(inspect, image) for image in wanted}
+
+
 def split_compose(
     compose: dict[str, Any],
     *,
@@ -323,12 +333,13 @@ def split_compose(
     # --- what the registries say
     images: dict[str, dict[str, Any]] = {}
     wrong_arch: list[str] = []
+    asked = _inspect_all(inspect, [str(svc.get("image") or "") for svc in services.values()])
     for svc_name, svc in services.items():
         image = str(svc.get("image") or "")
-        if inspect is None or not image:
+        if image not in asked:
             continue
         try:
-            images[svc_name] = inspect(image)
+            images[svc_name] = asked[image].result()
         except Exception as exc:  # noqa: BLE001 - a private or unreachable registry must not stop the conversion
             warnings.append(f"{svc_name}: could not check {image}: {exc}")
             continue

@@ -67,7 +67,7 @@ from .tls_ca import (
     validate_san,
 )
 from .gateway import BAD_HEADER_CHAR_RE, CoalescingWriter
-from .ingress import _LISTEN_POLL_SEC, _shutdown
+from .ingress import _ACCEPT_RETRY_SEC, _LISTEN_POLL_SEC, RelaySelector, _listener_is_gone, _shutdown
 from .workertls import (
     INSTALL_OPENSSL_HINT,
     find_openssl,
@@ -1216,7 +1216,7 @@ def _relay_bidirectional(
     """
     client_sock.setblocking(False)
     upstream_sock.setblocking(False)
-    sel = selectors.DefaultSelector()
+    sel = RelaySelector()
     ssl_want_read = (ssl.SSLWantReadError,) if ssl is not None else ()
     ssl_want_write = (ssl.SSLWantWriteError,) if ssl is not None else ()
     ssl_eof_err = (ssl.SSLEOFError,) if ssl is not None else ()
@@ -1523,8 +1523,13 @@ class HostnameHTTPSServer:
                 client, addr = sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                return
+            except OSError as exc:
+                if self._stop.is_set() or _listener_is_gone(exc):
+                    return
+                with self._lock:
+                    self.last_error = str(exc)[:180]
+                self._stop.wait(_ACCEPT_RETRY_SEC)
+                continue
             if not self._sem.acquire(blocking=False):
                 with self._lock:
                     self.rejected_connections += 1

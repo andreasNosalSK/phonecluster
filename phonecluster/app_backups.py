@@ -465,7 +465,9 @@ class BackupStatusStore:
             return raw
 
     def save(self, data: dict[str, Any]) -> bool:
-        payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        # Not indented: every backup and every check writes the whole index to the SD card, and an older Python needs
+        # three times as long to indent it. To read it: python3 -m json.tool config/backup_status.json
+        payload = (json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
         with self._lock:
             try:
                 if self.path.read_bytes() == payload:
@@ -611,12 +613,12 @@ class AppBackupManager:
         """Back up one app's persistent data from its worker to the Master. Records the outcome."""
         clean = validate_app_name(app)
         with self._job_lock, self.controller.apps._app_operation(clean, self.config_path()):
-            self.store().load(strict=True)  # Do not start a collection with a damaged index.
             return self._run_backup_locked(clean, reason=reason)
 
     def _run_backup_locked(self, app: str, *, reason: str) -> dict[str, Any]:
         now = float(self._now())
         store = self.store()
+        prev = store.load(strict=True)["apps"].get(app, {})  # Do not start a collection with a damaged index.
         pol = self.policy()
         apol = self.app_policy(app, pol)
         rec = self.deployed_apps().get(app)
@@ -645,7 +647,6 @@ class AppBackupManager:
                 "app_filter": app,
             }
             key = vault._load_encryption_key_bytes()
-            prev = store.load(strict=True)["apps"].get(app, {})
             newest = _reusable_archive(prev, installation_id=installation_id, node_id=node_id, encrypted=key is not None)
             known = str((newest or {}).get("fingerprint") or "")
             # The phone still reads and hashes every file, but need not pack and send what is already here.

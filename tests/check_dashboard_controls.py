@@ -623,6 +623,42 @@ class DashboardControls(unittest.TestCase):
         self.page.keyboard.press("Escape")
         expect(modal).to_be_hidden()
 
+    def test_a_refresh_with_the_same_answers_leaves_the_apps_tab_alone(self):
+        self.get_json["/api/reliability"] = {
+            "backups": {"now": 100000, "enabled": True, "apps": [
+                {"app": "db", "deployed": True, "node_id": "phone-a", "health": "ok", "archives": 4, "last_success_at": 90000, "usable_verified_at": 90000}]},
+            "failover": {"enabled": True, "nodes": {"phone-a": {"state": "online"}}, "events": [{"at": 90000, "message": "phone-a is back"}],
+                         "pending": [{"app": "web", "from_node": "phone-b", "backup_snapshot_id": "s1", "backup_created_at": 90000}]}}
+        self.open_apps_with_upgrades()
+        expect(self.page.get_by_role("button", name="Update available: db")).to_be_visible()
+        checks = self.page.locator("#reliability-backups").get_by_role("button", name="Check")
+        expect(checks).to_be_visible()
+        checks.focus()
+        again = """async () => {
+            const seen = [];
+            const watch = new MutationObserver(all => seen.push(...all.map(m => m.type + ' ' + m.target.nodeName + ' ' + m.target.className)));
+            for (const id of ['apps-home-grid', 'apps-deployed-table', 'reliability-card']) {
+                watch.observe(document.getElementById(id), { childList: true, characterData: true, attributes: true, subtree: true });
+            }
+            await Promise.all([loadDeployedServices(), loadAppUpgrades(), loadReliabilityPanel()]);
+            await new Promise(done => setTimeout(done, 0));
+            return seen.filter(m => !m.includes('offsite'));
+        }"""
+        self.assertEqual(self.page.evaluate(again), [])
+        # A finished job changes its own row, and the keyboard stays where it was.
+        self.get_json["/api/reliability"]["jobs"] = [{"app": "db", "kind": "verify", "state": "failed", "error": "bad"}]
+        self.page.evaluate(again)
+        expect(self.page.locator("#reliability-backups")).to_contain_text("Last verify failed")
+        expect(checks).to_be_focused()
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.calls[-1], ("/api/backup/verify", {"app": "db"}))
+        search, rows = self.page.locator("#apps-deployed-search"), self.page.locator("#apps-deployed-table tr[data-key]")
+        search.fill("nothing like it")
+        expect(rows).to_have_count(0)
+        search.fill("")
+        expect(rows).to_have_count(1)
+        expect(self.page.locator(".upg-mark")).to_have_count(1)
+
     def test_only_one_dialog_is_open_after_a_search_and_lock_closes_every_kind(self):
         self.open_apps_with_upgrades()
         self.get_json["/api/backup/snapshots"] = {"app": "db", "snapshots": []}
@@ -892,6 +928,22 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate("Promise.all([window.logsDone, window.inventoryDone])")
         expect(self.page.locator("#app-logs-viewer")).to_be_empty()
         self.assertEqual(self.page.evaluate("deployedServicesCache.length"), 0)
+
+    def test_app_list_loaded_for_the_logs_is_drawn_when_the_apps_are_opened(self):
+        self.get_json["/api/apps/deployed"] = {"services": [
+            {"name": "web", "node_id": "phone-a", "status": "running", "ports": [{"internal": 80, "expose": 8080}]}]}
+        rows = self.page.locator("#apps-deployed-table tr[data-key]")
+        self.page.locator("#tab-logs").click()
+        expect(self.page.locator("#logs-service")).to_contain_text("web on phone-a")
+        self.assertEqual([rows.count(), self.page.locator("#apps-home-grid > *").count()], [0, 0])
+        self.page.route("**/api/apps/deployed", lambda r: self.held.append(r))
+        self.page.locator("#tab-apps").click()
+        expect(rows).to_have_count(1)  # at once, while the newer list is on its way
+        expect(self.page.locator("#apps-home-grid > *")).to_have_count(1)
+        self.page.locator("#tab-logs").click()
+        self.page.evaluate("deployedStale = true; clearToken(true)")
+        self.page.locator("#tab-apps").click()
+        expect(self.page.locator("#apps-deployed-table")).to_contain_text("Log in")
 
     def test_slow_logs_do_not_replace_new_selection(self):
         def logs(route):
@@ -1346,7 +1398,7 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator("#conn-banner")).to_be_hidden()
         self.assertEqual(self.page.evaluate("[window.draws, lastLive === window.shown]"), [0, True])
         self.page.evaluate("refreshLive()")
-        self.assertEqual(asked, [("", None, True), ("", '"one"', True), ("fresh=1", None, True)])
+        self.assertEqual(asked, [("", None, True), ("history=new", '"one"', True), ("fresh=1", None, True)])
         self.page.evaluate("lastLive = null")
         self.page.evaluate(poll)
         self.assertEqual(asked.pop()[1], None)
@@ -1359,12 +1411,58 @@ class DashboardControls(unittest.TestCase):
         del asked[:]
         self.page.evaluate(poll)
         self.page.evaluate(poll)  # read-only from here on, with an answer of its own
-        self.assertEqual(asked, [("", None, False), ("", '"one"', False)])
+        self.assertEqual(asked, [("", None, False), ("history=new", '"one"', False)])
 
         self.page.unroute("**/api/live*")
         self.page.route("**/api/live*", lambda route: route.fulfill(status=401, json={"error": "locked"}))
         self.page.evaluate(poll)
         self.assertEqual(self.page.evaluate("[liveTag, liveText]"), ["", ""])
+
+    def test_a_header_that_says_the_same_is_not_written_again(self):
+        sample = self.page.evaluate("lastLive")
+        self.page.route("**/api/live*", lambda route: route.fulfill(
+            status=304 if route.request.headers.get("if-none-match") else 200, json=sample,
+            headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": "200"}))
+        self.page.evaluate("refreshLive({fresh: false})")
+        expect(self.page.locator("#last-updated")).to_contain_text("Updated 3 min ago")
+        writes = self.page.evaluate("""async () => {
+            const seen = [];
+            const watch = new MutationObserver(all => seen.push(...all.map(m => m.target.id)));
+            for (const id of ['last-updated', 'cluster-title']) watch.observe(document.getElementById(id), { childList: true, characterData: true, subtree: true });
+            await refreshLive({ fresh: false });
+            renderLastUpdated();
+            await new Promise(done => setTimeout(done, 0));
+            return seen;
+        }""")
+        self.assertEqual(writes, [])
+
+    def test_new_chart_points_join_the_ones_the_page_has(self):
+        def point(ts):
+            return {"ts": ts, "cpu_pct": ts, "ram_pct": 1, "net_rx_kbps": 1, "net_tx_kbps": 1}
+
+        whole = {"cluster": [point(1), point(2), point(3)], "nodes": {"phone-a": [point(2), point(3)], "gone": [point(3)]}}
+        new = {"added": True, "keep": 3, "cluster": [point(4)], "nodes": {"phone-a": [point(4)], "constructor": [point(4)]}}
+        base = {**self.page.evaluate("lastLive"), "history": whole}
+        self.page.evaluate("lastLive = null; liveText = ''")
+
+        def live(route):
+            known = route.request.headers.get("if-none-match")
+            route.fulfill(headers={"ETag": '"two"' if known else '"one"'}, json={**base, "history": new} if known else base)
+
+        self.page.route("**/api/live*", live)
+        times = "() => [lastLive.history.cluster, lastLive.history.nodes['phone-a'], lastLive.history.nodes.constructor].map(s => Array.isArray(s) ? s.map(p => p.ts) : null)"
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.assertEqual(self.page.evaluate(times), [[1, 2, 3], [2, 3], None])
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.assertEqual(self.page.evaluate(times), [[2, 3, 4], [2, 3, 4], [4]])
+        self.assertEqual(self.page.evaluate("Object.keys(lastLive.history.nodes)"), ["phone-a", "constructor"])
+        # A sample that could not be shown is not built upon: the next poll asks for everything.
+        new["cluster"] = [point(5)]
+        self.page.evaluate("() => { window.draw = renderOverview; renderOverview = () => { throw new Error('test'); }; }")
+        self.page.evaluate("refreshLive({fresh: false})")
+        self.assertEqual(self.page.evaluate("liveTag"), "")
+        self.page.evaluate("renderOverview = window.draw; refreshLive({fresh: false})")
+        self.assertEqual(self.page.evaluate(times), [[1, 2, 3], [2, 3], None])
 
     def test_a_304_nobody_asked_for_is_an_error_not_a_sample(self):
         self.page.route("**/api/live*", lambda route: route.fulfill(status=304))
@@ -1726,6 +1824,42 @@ class DashboardControls(unittest.TestCase):
         self.assertEqual(self.page.locator(".topo-svg .wire path").count(), 0)
         self.page.evaluate("pickTopologyApp('application-7')")
         self.assertEqual(self.page.locator(".topo-svg .wire.on path").count(), 2)
+
+    def test_choosing_an_app_marks_the_map_that_is_there(self):
+        apps = [("web-with-a-very-long-name-that-is-cut", "phone-1", "running"), ("db", "phone-2", "running"), ("cache", "phone-2", "running"),
+                ("queue", "phone-3", "stopped"), ("ghost", "", "missing"), ("alone", "phone-3", "running")]
+        data = self.topology(3, apps)
+        data["links"] = [{"from": f, "to": t, "kind": "link", "ok": ok} for f, t, ok in (
+            (apps[0][0], "db", True), ("db", "cache", True), ("cache", "queue", False), ("db", "ghost", False), ("alone", apps[0][0], True))]
+        self.get_json["/api/topology"] = data
+        self.page.locator("#topo-card > summary").click()
+        expect(self.page.locator(".topo-svg")).to_be_visible()
+        # The same as a map that is drawn from nothing, whatever was chosen before.
+        self.assertEqual(self.page.evaluate("""names => {
+          const svg = document.querySelector('.topo-svg'), first = document.querySelector('#topo-problems li'), wrong = [];
+          for (const name of names) {
+            pickTopologyApp(name);
+            const shown = document.querySelector('.topo-svg');
+            if (shown !== svg || !first.isConnected) wrong.push('drawn again: ' + name);
+            // an emptied class list differs only by its order, so compare names, attributes and text
+            const say = n => [n.nodeName, n.textContent, ...Array.from(n.attributes || [], a => a.name + '=' + (a.name === 'class' ? a.value.split(' ').sort().join(' ') : a.value)).sort()].join('|');
+            const flat = root => [root, ...root.querySelectorAll('*')].map(say);
+            const a = flat(shown), b = flat(_topoSvg(_topoWidth));
+            if (a.length !== b.length || a.some((x, i) => x !== b[i])) wrong.push(name + ': ' + a.find((x, i) => x !== b[i]));
+          }
+          return wrong; }""", [apps[0][0], "db", "db", "", "ghost", "cache", "alone", "queue", ""]), [])
+        # The button that chose the app keeps the keyboard.
+        show = self.page.get_by_role("button", name="Show cache on the map")
+        show.focus()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator(".topo-svg [aria-pressed='true']")).to_have_attribute("data-app", "cache")
+        expect(show).to_be_focused()
+        self.page.locator("[data-app='db']").click()
+        expect(self.page.locator("[data-app='db']")).to_be_focused()
+        self.assertEqual(self.page.locator(".topo-svg [tabindex='0']").count(), 1)
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator(".topo-svg [aria-pressed='true']")).to_have_count(0)
+        expect(self.page.locator("#topo-info")).to_be_hidden()
 
 
 if __name__ == "__main__":

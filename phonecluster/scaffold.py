@@ -37,6 +37,35 @@ def _resolve_apps_dir(apps_dir: Path | str | None) -> Path:
     return Path(apps_dir).resolve()
 
 
+_PORTS_SEEN: dict[str, tuple[tuple[int, ...], str, frozenset[int]]] = {}  # path -> (file signature, app, ports)
+
+
+def _exposed_ports(entry: os.DirEntry[str]) -> tuple[str, frozenset[int]]:
+    """`(app name, exposed ports)` of one catalog file. Splitting a compose file asks once per part, so only a changed file is read again."""
+    try:
+        st = entry.stat(follow_symlinks=False)
+        sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        seen = _PORTS_SEEN.get(entry.path)
+        if seen is not None and seen[0] == sig:
+            return seen[1], seen[2]
+        raw = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        LOG.debug("Skipping unreadable catalog file %s during port scan: %s", entry.path, exc)
+        return "", frozenset()
+    app, ports = "", set()
+    if isinstance(raw, dict) and str(raw.get("type") or "app").strip().lower() != "stack":
+        app = str(raw.get("name") or entry.name[:-5]).strip().lower()
+        specs = raw.get("ports")
+        for spec in specs if isinstance(specs, list) else []:
+            if not isinstance(spec, dict):
+                continue
+            port = spec.get("internal") if spec.get("expose") is None else spec["expose"]
+            if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+                ports.add(port)
+    _PORTS_SEEN[entry.path] = (sig, app, frozenset(ports))
+    return app, _PORTS_SEEN[entry.path][2]
+
+
 def collect_used_ports(
     apps_dir: Path | str | None = None,
     *,
@@ -50,34 +79,12 @@ def collect_used_ports(
     for folder in (base, base / "custom"):
         if not folder.is_dir() or folder.is_symlink():
             continue
-        for entry in sorted(folder.glob("*.json")):
-            if entry.is_symlink() or not entry.is_file():
-                continue
-            try:
-                raw = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                LOG.debug("Skipping unreadable catalog file %s during port scan: %s", entry, exc)
-                continue
-            if not isinstance(raw, dict):
-                continue
-            if str(raw.get("type") or "app").strip().lower() == "stack":
-                continue
-            app_name = str(raw.get("name") or entry.stem).strip().lower()
-            if excluded and app_name == excluded:
-                continue
-            ports = raw.get("ports")
-            if not isinstance(ports, list):
-                continue
-            for port_spec in ports:
-                if not isinstance(port_spec, dict):
-                    continue
-                candidate = port_spec.get("expose")
-                if candidate is None:
-                    candidate = port_spec.get("internal")
-                if isinstance(candidate, bool) or not isinstance(candidate, int):
-                    continue
-                if 1 <= candidate <= 65535:
-                    used.add(int(candidate))
+        with os.scandir(folder) as entries:
+            files = [e for e in entries if e.name.endswith(".json") and e.is_file(follow_symlinks=False)]
+        for entry in files:
+            app_name, ports = _exposed_ports(entry)
+            if not excluded or app_name != excluded:
+                used |= ports
     return used
 
 

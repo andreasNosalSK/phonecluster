@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import copy
 import dataclasses
@@ -3475,6 +3476,14 @@ function patchHtml(el, html) {
   patchInto(el, t.content, true);
 }
 
+// For long lists that seldom change: does nothing when the same markup is still there. Use it for every patch of `el`.
+function patchHtmlIfNew(el, html) {
+  if (!el || (el._html === html && el.firstChild && el.firstChild === el._htmlStart)) return;
+  patchHtml(el, html);
+  el._html = html;
+  el._htmlStart = el.firstChild;
+}
+
 /* ---------------- LCD numerals ---------------- */
 // Each glyph: width in pixels, then seven rows as base-32 digits (one bit per pixel).
 const PX_GLYPHS = {
@@ -3505,6 +3514,11 @@ function pxSvg(text) {
     x += w + 1;
   }
   return '<svg class="px" viewBox="0 0 ' + Math.max(1, x - 1) + ' 7" preserveAspectRatio="xMinYMid" shape-rendering="crispEdges" aria-hidden="true"><path d="' + d + '"/></svg>';
+}
+
+// Writing a text again that is there already makes the browser lay out and paint that part of the page again.
+function setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
 }
 
 function setPx(id, text) {
@@ -3645,14 +3659,14 @@ function _fmtAge(sec) {
   return Math.round(sec / 3600) + ' h ago';
 }
 
-function renderLastUpdated() {
+function renderLastUpdated(goodSample) {
   const el = document.getElementById('last-updated');
   // Leave error and status messages alone until the next good sample replaces them.
-  if (!el || !_lastSampleRecvMs || !(el.textContent === '' || el.textContent.startsWith('Updated '))) return;
+  if (!el || !_lastSampleRecvMs || !(goodSample || el.textContent === '' || el.textContent.startsWith('Updated '))) return;
   // Wall time accounts for sleep on devices whose monotonic clock pauses. A
   // backwards date correction must never make this same sample look younger.
   const age = Math.max(0, Date.now() - _lastSampleRecvMs, performance.now() - _sampleMonotonicMs) / 1000;
-  el.textContent = 'Updated ' + _fmtAge(age) + (_lastSampleNote ? ' · ' + _lastSampleNote : '');
+  setText(el, 'Updated ' + _fmtAge(age) + (_lastSampleNote ? ' · ' + _lastSampleNote : ''));
 }
 
 function renderPoolStrip(summary) {
@@ -4422,10 +4436,12 @@ function scrubSensitiveDom(scrubFleet) {
   const gwIso = document.getElementById('gw-isolation-box');
   if (gwIso) gwIso.innerHTML = '';
   const appDep = document.getElementById('apps-deployed-table');
+  if (appDep) appDep._html = '';
   if (appDep) appDep.innerHTML = '<p class="hint">Log in (top of the page) to manage supervised services.</p>';
   appCatalogCache = [];
   _catalogEtag = '';
   deployedServicesCache = [];
+  deployedStale = false;
   renderAppsHome([]);
   populateLogsPicker();
   pendingCustomProfileObj = null;
@@ -5076,7 +5092,13 @@ function selectTab(name, opts) {
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
-  if (name === 'apps') { loadDeployedServices(); loadAppUpgrades(); loadReliabilityPanel(); loadRadiosPanel(); }
+  if (name === 'apps') {
+    if (deployedStale) renderDeployedServices();
+    loadDeployedServices();
+    loadAppUpgrades();
+    loadReliabilityPanel();
+    loadRadiosPanel();
+  }
   if (name === 'deploy') {
     if (appCatalogCache.length && !_catalogLast) renderAppCatalog();  // the cards trimAppCatalog() took off
     loadAppCatalog();
@@ -5334,6 +5356,14 @@ let liveText = '';  // the last answer: the phones are sampled less often than t
 let liveTag = '';  // the Master's name for that answer; sent along, so that it need not send the same one again
 let liveTagToken = '';  // the login it was given to
 
+// The charts' points come once. A later answer brings those since the last one and says how many to keep.
+function joinHistory(have, add) {
+  const join = (a, b) => (a || []).concat(b).slice(-add.keep);
+  const nodes = {};
+  for (const id of Object.keys(add.nodes)) nodes[id] = join(hasOwn(have.nodes, id) ? have.nodes[id] : [], add.nodes[id]);
+  return { cluster: join(have.cluster, add.cluster), nodes };
+}
+
 async function refreshLive(opts) {
   const wantFresh = !(opts && opts.fresh === false);
   if (liveInFlight) {
@@ -5355,7 +5385,7 @@ async function refreshLive(opts) {
   try {
     const early = !wantFresh && earlyLive && earlyLive.token === token ? earlyLive : null;
     earlyLive = null;
-    r = early ? await early.reply : await apiFetch(wantFresh ? '/api/live?fresh=1' : '/api/live',
+    r = early ? await early.reply : await apiFetch(wantFresh ? '/api/live?fresh=1' : (tag ? '/api/live?history=new' : '/api/live'),
       { timeoutMs: 15000, headers: tag ? { 'If-None-Match': tag } : {} });
     const waitedSec = early && early.arrivedMs ? (performance.now() - early.arrivedMs) / 1000 : 0;  // here before this script was
     if (!current()) return;
@@ -5403,6 +5433,10 @@ async function refreshLive(opts) {
       scheduleRefresh();
     }
     document.body.classList.remove('locked');
+    if (!sameSample) {
+      liveTag = '';  // until this sample is shown, so that a failure asks for everything again
+      if (live.history && live.history.added) live.history = joinHistory(lastLive.history, live.history);
+    }
     lastLive = live;
     noteLiveResult(true);
     updateDocTitle();
@@ -5411,7 +5445,7 @@ async function refreshLive(opts) {
     const d = live.summary;
     const nodesArr = Array.isArray(d.nodes) ? d.nodes : [];
 
-    document.getElementById('cluster-title').textContent = d.cluster_name || 'PhoneCluster';
+    setText(document.getElementById('cluster-title'), d.cluster_name || 'PhoneCluster');
     const serverNow = Date.parse(r.headers.get('Date') || '') / 1000;
     const sampledAt = Number(d.timestamp);
     // Both timestamps use the Master's clock. HTTP Date drops fractional seconds.
@@ -5424,12 +5458,12 @@ async function refreshLive(opts) {
     _sampleMonotonicMs = performance.now() - (ageAtReceipt || 0) * 1000;
     _lastSampleNote = (d.nodes_online ?? 0) + '/' + (d.nodes_total ?? nodesArr.length) + ' phones connected';
     const luEl = document.getElementById('last-updated');
-    luEl.textContent = ageAtReceipt == null ? 'Sample age unknown · ' + _lastSampleNote : '';
-    renderLastUpdated();
+    if (ageAtReceipt == null) setText(luEl, 'Sample age unknown · ' + _lastSampleNote);
+    else renderLastUpdated(true);
     // The browser's first date formatting is slow (some 100 ms on an old phone), so the numbers go first.
     afterPaint(() => {
       luEl.title = Number.isFinite(sampledAt) && sampledAt > 0 ? 'Sampled ' + new Date(sampledAt * 1000).toLocaleString() : '';
-      document.getElementById('lcd-clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      setText(document.getElementById('lcd-clock'), new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
     });
     if (sameSample) { keepTag(); return; }
 
@@ -9548,9 +9582,10 @@ function renderReliabilityPanel(data) {
   const now = Number(b.now || f.now || Date.now() / 1000);
   const jobs = {};
   (Array.isArray(data && data.jobs) ? data.jobs : []).forEach(j => { if (j && j.app) jobs[j.app] = j; });
-  const chips = document.getElementById('reliability-chips');
-  if (chips) {
-    chips.replaceChildren();
+  // Asked for every 3 seconds while a job runs, so each part is built aside and only what differs is put on the page.
+  const chipsBox = document.getElementById('reliability-chips');
+  if (chipsBox) {
+    const chips = document.createDocumentFragment();
     chips.appendChild(_usbhPill(b.enabled ? 'ok' : 'neutral', 'Scheduled backups: ' + (b.enabled ? 'on' : 'off')));
     chips.appendChild(_usbhPill(f.enabled ? 'ok' : 'neutral', 'Automatic failover: ' + (f.enabled ? 'on' : 'off')));
     Object.entries(f.nodes || {}).forEach(([nid, info]) => {
@@ -9561,10 +9596,10 @@ function renderReliabilityPanel(data) {
       chips.appendChild(_usbhPill(tone, label));
     });
     [b.policy_error, f.policy_error].filter(Boolean).forEach(err => chips.appendChild(_usbhPill('bad', 'Settings problem: ' + err)));
+    patchInto(chipsBox, chips);
   }
   const wrap = document.getElementById('reliability-backups');
   if (wrap) {
-    wrap.replaceChildren();
     const rows = Array.isArray(b.apps) ? b.apps : [];
     if (!rows.length) {
       wrap.textContent = 'No deployed apps yet.';
@@ -9582,6 +9617,7 @@ function renderReliabilityPanel(data) {
       const modes = f.app_modes || {};
       rows.forEach(r => {
         const tr = _usbhEl('tr');
+        tr.dataset.key = r.app;
         tr.appendChild(_usbhEl('td', 'mono', r.app));
         const nodeTd = _usbhEl('td');
         if (r.node_id) {
@@ -9629,13 +9665,15 @@ function renderReliabilityPanel(data) {
           if (r.deployed && r.health !== 'off') {
             const bBtn = _usbhEl('button', 'small', 'Back up now');
             bBtn.title = 'Back up ' + r.app + ' from ' + (r.node_id || 'its phone') + ' now';
-            bBtn.addEventListener('click', () => startReliabilityAction('/api/backup/run', { app: r.app }, 'Backup of ' + r.app + ' started'));
+            bBtn.dataset.key = 'run';
+            bBtn.onclick = () => startReliabilityAction('/api/backup/run', { app: r.app }, 'Backup of ' + r.app + ' started');
             act.appendChild(bBtn);
           }
           if (r.archives) {
             const vBtn = _usbhEl('button', 'small', 'Check');
             vBtn.title = 'Test-restore the newest backup of ' + r.app + ' into a throwaway folder';
-            vBtn.addEventListener('click', () => startReliabilityAction('/api/backup/verify', { app: r.app }, 'Checking the newest backup of ' + r.app));
+            vBtn.dataset.key = 'check';
+            vBtn.onclick = () => startReliabilityAction('/api/backup/verify', { app: r.app }, 'Checking the newest backup of ' + r.app);
             act.appendChild(vBtn);
           }
           if (job && job.state === 'failed') {
@@ -9648,7 +9686,8 @@ function renderReliabilityPanel(data) {
           const sBtn = _usbhEl('button', 'small', 'See backups');
           sBtn.title = 'Which backups of ' + r.app + ' exist and which can be restored';
           sBtn.dataset.relKey = 'copies:' + r.app;
-          sBtn.addEventListener('click', () => openBackupDialog('copies', r.app));
+          sBtn.dataset.key = 'copies';
+          sBtn.onclick = () => openBackupDialog('copies', r.app);
           act.appendChild(sBtn);
         }
         tr.appendChild(act);
@@ -9657,21 +9696,24 @@ function renderReliabilityPanel(data) {
       });
       table.appendChild(tb);
       box.appendChild(table);
-      wrap.appendChild(box);
+      const next = document.createDocumentFragment();
+      next.appendChild(box);
+      patchInto(wrap, next);
     }
   }
-  const waiting = document.getElementById('reliability-waiting');
-  if (waiting) {
-    waiting.replaceChildren();
+  const waitingBox = document.getElementById('reliability-waiting');
+  if (waitingBox) {
+    const waiting = document.createDocumentFragment();
     (f.pending || []).forEach(p => {
       const line = _usbhEl('p', 'hint');
+      line.dataset.key = 'waiting:' + p.app;
       if (p.uncertain_target) {
         line.appendChild(_usbhPill('bad', 'CHECK BOTH COPIES'));
         line.appendChild(document.createTextNode(' ' + p.app + ' on ' + p.from_node + ' and ' +
           p.uncertain_target + '. The destination is unconfirmed. Automatic retries are paused. '));
         const cBtn = _usbhEl('button', 'small', 'Check both copies…');
         cBtn.dataset.relKey = 'incident:' + p.app;
-        cBtn.addEventListener('click', () => openBackupDialog('incident', p.app));
+        cBtn.onclick = () => openBackupDialog('incident', p.app);
         line.appendChild(cBtn);
         waiting.appendChild(line);
         return;
@@ -9693,21 +9735,23 @@ function renderReliabilityPanel(data) {
           rBtn.disabled = true;
           rBtn.title = 'Restoring from the dashboard needs dashboard login: pc dashboard-login on';
         }
-        rBtn.addEventListener('click', () => restoreFromDashboard(p, target, now));
+        rBtn.onclick = () => restoreFromDashboard(p, target, now);
         line.appendChild(rBtn);
       }
       waiting.appendChild(line);
     });
     (f.stale_copies || []).forEach(c => {
       const line = _usbhEl('p', 'hint');
+      line.dataset.key = 'old:' + c.app + '@' + c.node_id;
       line.appendChild(_usbhPill('warn', 'OLD COPY'));
       line.appendChild(document.createTextNode(' ' + c.app + ' on ' + c.node_id + (c.stopped ? ' was stopped; remove it once checked.' : ' will be stopped when that phone returns.')));
       waiting.appendChild(line);
     });
+    patchInto(waitingBox, waiting);
   }
-  const evWrap = document.getElementById('reliability-events');
-  if (evWrap) {
-    evWrap.replaceChildren();
+  const eventsBox = document.getElementById('reliability-events');
+  if (eventsBox) {
+    const evWrap = document.createDocumentFragment();
     const evs = Array.isArray(f.events) ? f.events.slice(0, 8) : [];
     if (evs.length) {
       evWrap.appendChild(_usbhEl('h3', '', 'Recent failover events'));
@@ -9718,6 +9762,7 @@ function renderReliabilityPanel(data) {
       });
       evWrap.appendChild(ul);
     }
+    patchInto(eventsBox, evWrap);
   }
   renderOffsiteLine();
   if (_relDialog && _relDialog.kind === 'copies') {
@@ -10759,7 +10804,7 @@ function renderAppsHome(svcs) {
     const up = st === 'running' || st === 'starting' || st === 'restarting';
     return { s, st, up, href: up ? appWebHref(s) : null };
   }).sort((a, b) => (b.href ? 1 : 0) - (a.href ? 1 : 0) || String(a.s.name).localeCompare(String(b.s.name)) || String(a.s.node_id).localeCompare(String(b.s.node_id)));
-  patchHtml(document.getElementById('apps-home-grid'), items.map(({ s, st, up, href }) => {
+  patchHtmlIfNew(document.getElementById('apps-home-grid'), items.map(({ s, st, up, href }) => {
     const mark = st === 'failed' ? '<span class="mark">!</span>' : (st === 'thermal_paused' ? '<span class="mark warn">°</span>' : '');
     const stTxt = st === 'thermal_paused' ? 'cooling' : st.replace(/_/g, ' ');
     const tip = s.name + ' on ' + s.node_id + ' (' + stTxt + '). ' + (href ? 'Opens in a new tab' : 'Show it in the list');
@@ -10786,12 +10831,13 @@ function renderDeployedServices() {
   const sumEl = document.getElementById('apps-deployed-summary');
   const fbar = document.getElementById('apps-deployed-filter-bar');
   if (!tbl) return;
+  deployedStale = false;
   const svcs = Array.isArray(deployedServicesCache) ? deployedServicesCache : [];
   renderAppsHome(svcs.filter(s => s && s.name));
   if (!svcs.length) {
     if (sumEl) { sumEl.replaceChildren(); sumEl.hidden = true; }
     if (fbar) fbar.hidden = true;
-    patchHtml(tbl, emptyStateHtml('📦', 'Nothing deployed yet',
+    patchHtmlIfNew(tbl, emptyStateHtml('📦', 'Nothing deployed yet',
       'Pick an app or a ready-made stack from the catalog. It is placed on the best phone automatically.',
       '<button class="small primary" onclick="selectTab(\'deploy\', { fromUser: true })">Browse apps</button>'));
     return;
@@ -10845,12 +10891,12 @@ function renderDeployedServices() {
     return true;
   });
   if (!filtered.length) {
-    patchHtml(tbl, emptyStateHtml('🔎', 'No deployed apps match this filter',
+    patchHtmlIfNew(tbl, emptyStateHtml('🔎', 'No deployed apps match this filter',
       'Try clearing the search box or switching status/phone filters.',
       '<button class="small primary" onclick="clearDeployedFilters()">Clear filters</button>'));
     return;
   }
-  patchHtml(tbl, '<div style="overflow-x:auto;"><table class="svc-table"><thead><tr>'
+  patchHtmlIfNew(tbl, '<div style="overflow-x:auto;"><table class="svc-table"><thead><tr>'
     + '<th>App</th><th>Phone</th><th>Status</th><th>Ports</th><th>Actions</th>'
     + '</tr></thead><tbody>'
     + filtered.map(s => {
@@ -10941,17 +10987,23 @@ async function loadAppUpgrades() {
 }
 
 // These sit next to what renderDeployedServices() draws and survive its refreshes (_keep).
-function _upgSlot(parent, cls, build) {
-  let slot = Array.from(parent.children).find(c => c.classList.contains(cls));
-  if (!build) { slot?.remove(); return; }
+function _upgButton(parent, slotCls, app, cls, text) {
+  let slot = Array.from(parent.children).find(c => c.classList.contains(slotCls));
+  if (!text) { slot?.remove(); return; }
   if (!slot) {
-    slot = _usbhEl('span', cls);
+    slot = _usbhEl('span', slotCls);
     slot._keep = true;
+    const b = _usbhEl('button');
+    b.type = 'button';
+    b.onclick = () => openUpgradeDialog(app);
+    slot.appendChild(b);
     parent.appendChild(slot);
   }
-  const next = document.createDocumentFragment();
-  build(next);
-  patchInto(slot, next);
+  const b = slot.firstChild;
+  if (b.className === cls && b.textContent === text) return;
+  b.className = cls;
+  b.textContent = text;
+  b.setAttribute('aria-label', text + ': ' + app);
 }
 
 function markAppUpgrades() {
@@ -10964,17 +11016,10 @@ function markAppUpgrades() {
     const job = _upgJob(app);
     const busy = (job && job.state === 'running') || (row && row.upgrade_running);
     const label = !mine ? '' : (busy ? 'Upgrading…' : (row.interrupted ? 'Upgrade interrupted' : (row.update_available ? 'Update available' : '')));
-    const button = (cls, text) => to => {
-      const b = _usbhEl('button', cls, text);
-      b.type = 'button';
-      b.setAttribute('aria-label', text + ': ' + app);
-      b.onclick = () => openUpgradeDialog(app);
-      to.appendChild(b);
-    };
     const cell = tr.cells[0];
     const more = tr.querySelector('.svc-more');
-    if (cell) _upgSlot(cell, 'upg-mark', label ? button('pill copyable ' + (row.interrupted && !busy ? 'warn' : 'accent'), label) : null);
-    if (more) _upgSlot(more, 'upg-more', mine ? button('small', 'Version') : null);
+    if (cell) _upgButton(cell, 'upg-mark', app, 'pill copyable ' + (label && row.interrupted && !busy ? 'warn' : 'accent'), label);
+    if (more) _upgButton(more, 'upg-more', app, 'small', mine ? 'Version' : '');
   });
 }
 
@@ -11149,7 +11194,8 @@ async function loadDeployedServices() {
         logAppsList.appendChild(o);
       });
     }
-    renderDeployedServices();
+    if (document.getElementById('panel-apps').classList.contains('active')) renderDeployedServices();
+    else deployedStale = true;
     if (appCatalogCache.length && document.getElementById('panel-deploy').classList.contains('active')) renderAppCatalog();
   } catch (e) {
     if (!current()) return;
@@ -11294,6 +11340,7 @@ function closeAppLogs() {
 }
 
 let deployedServicesCache = [];
+let deployedStale = false;  // the list came for another tab; the Apps tab draws it when it is opened
 
 function populateLogsPicker() {
   const sel = document.getElementById('logs-service');
@@ -13739,34 +13786,6 @@ function _topoSvg(width) {
     y += h + 4;
   }
 
-  // --- who needs whom
-  const picked = _topoPick;
-  for (const l of _topo.links) {
-    const a = spot[l.from], b = spot[l.to];
-    if (!a || !b) continue;
-    const bad = _topoBroken(l), mine = l.from === picked || l.to === picked;
-    if (quiet && !bad && !mine) continue;
-    let ax, bx, d;
-    if (a.col === b.col) {
-      const out = a.x + a.w + 20 < W ? 1 : -1;
-      ax = out > 0 ? a.x + a.w : a.x; bx = out > 0 ? b.x + b.w : b.x;
-      const bend = out * Math.min(18, 9 + Math.abs(a.y - b.y) / 14);
-      d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx + bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
-    } else {
-      const right = b.x > a.x;
-      ax = right ? a.x + a.w : a.x; bx = right ? b.x : b.x + b.w;
-      const bend = (right ? 1 : -1) * Math.max(14, Math.min(60, Math.abs(bx - ax) / 2));
-      d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx - bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
-    }
-    const cls = 'wire' + (bad ? ' bad' : '') + (mine ? ' on' + (l.to === picked ? ' user' : '') : (picked ? ' dim' : ''));
-    const line = _svgEl('g', { class: cls }), end = _svgEl('g', { class: cls });
-    const path = _svgEl('path', { d });
-    if (mine && !bad) path.setAttribute('pathLength', 100);  // for the drawing-in animation
-    line.appendChild(path);
-    end.appendChild(_svgEl('circle', { cx: bx, cy: b.mid, r: mine ? 4 : 3 }));
-    if (mine) wires.append(line); else wires.prepend(line);
-    ends.appendChild(end);
-  }
   document.getElementById('topo-quiet').hidden = !quiet;
   svg.setAttribute('viewBox', '0 0 ' + W + ' ' + (y + 2));
   svg.setAttribute('width', width);
@@ -13774,12 +13793,11 @@ function _topoSvg(width) {
 
   // --- one stop for the Tab key, arrows inside
   const all = order.flat();
-  const start = all.find(n => n.dataset.key === _topoAt) || all[0];
-  if (start) start.setAttribute('tabindex', '0');
+  const tabStop = n => all.forEach(x => x.setAttribute('tabindex', x === n ? '0' : '-1'));
   svg.addEventListener('focusin', e => {
     const n = e.target.closest('[data-key]');
     if (!n) return;
-    all.forEach(x => x.setAttribute('tabindex', x === n ? '0' : '-1'));
+    tabStop(n);
     _topoAt = n.dataset.key;
   });
   svg.addEventListener('keydown', e => {
@@ -13798,6 +13816,42 @@ function _topoSvg(width) {
     e.preventDefault();
     if (to) { to.focus(); to.scrollIntoView({ block: 'nearest' }); }
   });
+
+  // --- all that depends on the chosen app: its marks, and who needs whom
+  svg._pick = () => {
+    const picked = _topoPick;
+    for (const name in spot) spot[name].mark(picked);
+    wires.replaceChildren();
+    ends.replaceChildren();
+    for (const l of _topo.links) {
+      const a = spot[l.from], b = spot[l.to];
+      if (!a || !b) continue;
+      const bad = _topoBroken(l), mine = l.from === picked || l.to === picked;
+      if (quiet && !bad && !mine) continue;
+      let ax, bx, d;
+      if (a.col === b.col) {
+        const out = a.x + a.w + 20 < W ? 1 : -1;
+        ax = out > 0 ? a.x + a.w : a.x; bx = out > 0 ? b.x + b.w : b.x;
+        const bend = out * Math.min(18, 9 + Math.abs(a.y - b.y) / 14);
+        d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx + bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
+      } else {
+        const right = b.x > a.x;
+        ax = right ? a.x + a.w : a.x; bx = right ? b.x : b.x + b.w;
+        const bend = (right ? 1 : -1) * Math.max(14, Math.min(60, Math.abs(bx - ax) / 2));
+        d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx - bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
+      }
+      const cls = 'wire' + (bad ? ' bad' : '') + (mine ? ' on' + (l.to === picked ? ' user' : '') : (picked ? ' dim' : ''));
+      const line = _svgEl('g', { class: cls }), end = _svgEl('g', { class: cls });
+      const path = _svgEl('path', { d });
+      if (mine && !bad) path.setAttribute('pathLength', 100);  // for the drawing-in animation
+      line.appendChild(path);
+      end.appendChild(_svgEl('circle', { cx: bx, cy: b.mid, r: mine ? 4 : 3 }));
+      if (mine) wires.append(line); else wires.prepend(line);
+      ends.appendChild(end);
+    }
+    tabStop(all.find(n => n.dataset.key === _topoAt) || all[0]);
+  };
+  svg._pick();
   return svg;
 }
 
@@ -13844,28 +13898,41 @@ function _topoPhone(p, apps, g, cables, nodes, spot) {
 
 function _topoApp(a, g, parent, spot) {
   const { needs, users } = _topoLinks(a.name);
-  const near = _topoPick && (needs.some(l => l.to === _topoPick) || users.some(l => l.from === _topoPick));
-  const me = a.name === _topoPick;
   const broken = needs.some(_topoBroken);
-  const node = _svgEl('g', { class: 'topo-app ' + a.state + (g.col < 0 ? ' lost' : '') + (me ? ' me' : (near ? ' near' : (_topoPick ? ' dim' : ''))),
-    role: 'button', tabindex: '-1', 'aria-pressed': String(me), 'data-key': 'app:' + a.name, 'data-app': a.name, 'aria-label': _topoAppLabel(a) });
+  const node = _svgEl('g', { class: 'topo-app ' + a.state + (g.col < 0 ? ' lost' : ''),
+    role: 'button', tabindex: '-1', 'aria-pressed': 'false', 'data-key': 'app:' + a.name, 'data-app': a.name, 'aria-label': _topoAppLabel(a) });
   const my = g.y + g.h / 2;
+  const say = me => g.fit(a.name, g.w - 26 - (broken ? 17 : 0), 12, me ? 700 : 500);
+  const text = _svgEl('text', { class: 'ink', x: g.x + 21, y: my + 4.2 }, say(false));
   node.append(_svgEl('rect', { class: 'line', x: g.x + 2, y: g.y + 1, width: g.w - 4, height: g.h - 2, rx: 4 }),
-    _svgEl('circle', { class: 'dot', cx: g.x + 11.5, cy: my, r: 3.5 }),
-    _svgEl('text', { class: 'ink', x: g.x + 21, y: my + 4.2 }, g.fit(a.name, g.w - 26 - (broken ? 17 : 0), 12, me ? 700 : 500)));
+    _svgEl('circle', { class: 'dot', cx: g.x + 11.5, cy: my, r: 3.5 }), text);
   if (broken) node.append(_svgEl('circle', { class: 'alarm', cx: g.x + g.w - 11, cy: my, r: 7 }), _svgEl('text', { class: 'alarm-text mid', x: g.x + g.w - 11, y: my + 4 }, '!'));
   node.appendChild(_svgEl('title', {}, a.name));
   node.addEventListener('click', () => pickTopologyApp(a.name === _topoPick ? '' : a.name));
   parent.appendChild(node);
   const edge = g.edge || 0;
-  spot[a.name] = { x: g.x - edge, w: g.w + 2 * edge, y: g.y, mid: my, col: g.col };
+  const mark = picked => {
+    const me = a.name === picked;
+    const near = !me && (needs.some(l => l.to === picked) || users.some(l => l.from === picked));
+    if (me !== node.classList.contains('me')) text.textContent = say(me);
+    node.classList.toggle('me', me);
+    node.classList.toggle('near', near);
+    node.classList.toggle('dim', Boolean(picked) && !me && !near);
+    node.setAttribute('aria-pressed', String(me));
+  };
+  spot[a.name] = { x: g.x - edge, w: g.w + 2 * edge, y: g.y, mid: my, col: g.col, mark };
   return node;
 }
 
 function pickTopologyApp(name) {
   _topoPick = name;
   if (name) _topoAt = 'app:' + name;
-  renderTopology();
+  const box = document.getElementById('topo-map');
+  const svg = box?.querySelector('.topo-svg');
+  if (!svg || !_topo) { renderTopology(); return; }
+  _topoInfo();
+  svg._pick();
+  if (box.contains(document.activeElement)) svg.querySelector('[tabindex="0"]')?.focus({ preventScroll: true });
 }
 
 function _topoProblems() {
@@ -15203,7 +15270,8 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         self._live_sample_gen: int = 0
         self._live_cached_obj_id: int = 0
         self._live_cached_cfg_sig: tuple[Any, ...] = ()
-        self._live_json_cache: dict[tuple[int, bool], bytes] = {}
+        self._live_json_cache: dict[tuple[int, bool, int], bytes] = {}  # (sample, access, sample the page has)
+        self._live_histories: collections.deque[tuple[int, Any]] = collections.deque(maxlen=8)  # of the last samples
         self._catalog_cache_lock = threading.Lock()
         self._catalog_cache: tuple[Any, bytes, bytes] | None = None
         self._live_sample_lock = threading.Lock()
@@ -15461,6 +15529,8 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             self._live_cached_obj_id = id(live)
             self._live_cached_cfg_sig = cfg_sig
             self._live_json_cache.clear()
+            self._live_gzip_cache.clear()
+            self._live_histories.append((self._live_sample_gen, live.get("history")))
             return True
 
     def get_live_snapshot(self, fresh: bool = False) -> dict[str, Any] | None:
@@ -15594,13 +15664,54 @@ class DashboardHTTPServer(NoLookupHTTPServer):
                 self._digest_report = kept
         return kept[1]
 
-    def live_etag(self, raw: bytes, *, is_authed: bool, gzipped: bool) -> str:
-        """Names a `/api/live` body by its sample, or "" when `raw` is no longer the current one."""
-        with self._live_state_lock:
-            gen = self._live_sample_gen
-            if self._live_json_cache.get((gen, bool(is_authed))) is not raw:
-                return ""
+    def _live_tag(self, gen: int, *, is_authed: bool, gzipped: bool) -> str:
+        """The ETag of `/api/live` for sample number `gen`."""
         return f'"{self._live_etag_salt}-{gen}{"-all" if is_authed else "-public"}{"-gz" if gzipped else ""}"'
+
+    def _added_history(self, since: int, gen: int) -> dict[str, Any] | None:
+        """The chart points that sample `gen` has and sample `since` had not, or None when that is not known.
+
+        Caller holds `_live_state_lock`. The points are half of `/api/live`, and a page has all but the newest.
+        """
+        kept = dict(self._live_histories)
+        old, new = kept.get(since), kept.get(gen)
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return None
+
+        def added(before: list[Any], now: list[Any]) -> list[Any]:
+            for i in range(len(now), 0, -1):
+                if before and now[i - 1] is before[-1]:
+                    return now[i:]
+            if before:
+                raise LookupError  # another series, such as a phone that was removed and added again
+            return now
+
+        try:
+            return {
+                "added": True, "keep": len(new["cluster"]), "cluster": added(old["cluster"], new["cluster"]),
+                "nodes": {nid: added(old["nodes"].get(nid) or [], points) for nid, points in new["nodes"].items()},
+            }
+        except LookupError:
+            return None
+
+    def live_answer(
+        self, *, is_authed: bool, gzipped: bool, fresh: bool = False, known: str = "", only_new_history: bool = False,
+    ) -> tuple[bytes, float, str] | None:
+        """(body, monotonic sample time, ETag) of `/api/live`.
+
+        `known` is the ETag of the sample the page has. With `only_new_history` the body then brings only the chart
+        points since that sample, marked `added`. For the sample it has already, only the ETag of the answer counts.
+        """
+        since = 0
+        if only_new_history:
+            with self._live_state_lock:
+                since = next((gen for gen, _ in self._live_histories
+                              if self._live_tag(gen, is_authed=is_authed, gzipped=gzipped) == known), 0)
+        found = self._live_json(is_authed=is_authed, fresh=fresh, since=since)
+        if found is None:
+            return None
+        body, sampled_mono, gen = found
+        return body, sampled_mono, self._live_tag(gen, is_authed=is_authed, gzipped=gzipped)
 
     def get_live_json_bytes(self, *, is_authed: bool, fresh: bool = False) -> bytes | None:
         """Return strict UTF-8 JSON bytes for `/api/live`, cached by immutable sample generation and access level."""
@@ -15609,6 +15720,11 @@ class DashboardHTTPServer(NoLookupHTTPServer):
 
     def get_live_json_response(self, *, is_authed: bool, fresh: bool = False) -> tuple[bytes, float] | None:
         """Pair the cached payload with the same generation's monotonic sample time."""
+        found = self._live_json(is_authed=is_authed, fresh=fresh)
+        return found[:2] if found is not None else None
+
+    def _live_json(self, *, is_authed: bool, fresh: bool = False, since: int = 0) -> tuple[bytes, float, int] | None:
+        """The payload, its sample time and sample number. For the chart history see `live_answer`."""
         reloaded = self.maybe_reload_config()
         if reloaded:
             fresh = True
@@ -15645,24 +15761,28 @@ class DashboardHTTPServer(NoLookupHTTPServer):
                 self._live_json_cache.clear()
             sample_gen = self._live_sample_gen
             sampled_mono = self._live_sampled_mono
-            cached = self._live_json_cache.get((sample_gen, access_key))
+            added = self._added_history(since, sample_gen) if since else None
+            key = (sample_gen, access_key, since if added is not None else 0)
+            cached = self._live_json_cache.get(key)
+            if cached is None and since == sample_gen:  # it has this sample, so any form of it will do
+                cached = next((body for k, body in self._live_json_cache.items() if k[:2] == key[:2]), None)
             if cached is not None:
-                return cached, sampled_mono
+                return cached, sampled_mono, sample_gen
 
-        payload = live
+        payload = live if added is None else {**live, "history": added}
         if not access_key and isinstance(live, dict) and isinstance(live.get("summary"), dict):
-            payload = {**live, "summary": _redact_unauthenticated_summary(live["summary"])}
+            payload = {**payload, "summary": _redact_unauthenticated_summary(live["summary"])}
         encoded = safe_json_dumps(payload).encode("utf-8")
         with self._live_state_lock:
             if self._live_sample_gen == sample_gen and self.latest_live is live:
-                # Keep cache strictly bounded to the current immutable sample generation (at most 2 access levels)
-                if len(self._live_json_cache) >= 2 and (sample_gen, access_key) not in self._live_json_cache:
+                # Only the current sample is kept: 2 access levels, each whole and for a page that has the one before.
+                if len(self._live_json_cache) >= 4 and key not in self._live_json_cache:
                     self._live_json_cache.clear()
-                self._live_json_cache[(sample_gen, access_key)] = encoded
-        return encoded, sampled_mono
+                self._live_json_cache[key] = encoded
+        return encoded, sampled_mono, sample_gen
 
     def gzip_live(self, raw: bytes) -> bytes:
-        """`raw` (a body from `get_live_json_response`) compressed, once per sample for all viewers.
+        """`raw` (a body from `live_answer`) compressed, once per sample for all viewers.
 
         The chart history makes it over 100 KB, sent every few seconds to every open dashboard. It holds
         no login or token, and nothing from the request, so compressing it cannot leak one.
@@ -17124,15 +17244,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/live":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 want_fresh = str((qs.get("fresh") or [""])[0]).strip().lower() in {"1", "true", "yes"}
-                response = self.server.get_live_json_response(is_authed=is_authed, fresh=want_fresh)
+                use_gz = _accepts_gzip(self.headers.get("Accept-Encoding"))
+                response = self.server.live_answer(
+                    is_authed=is_authed, gzipped=use_gz, fresh=want_fresh, known=str(self.headers.get("If-None-Match") or ""),
+                    only_new_history=qs.get("history") == ["new"],
+                )
                 if response is None:
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Waiting for first health sample"})
                 else:
-                    live_bytes, sampled_mono = response
-                    self.server.note_viewer()
                     # The ETag is for clients that remember it themselves: "no-store" keeps this out of browser caches.
-                    use_gz = _accepts_gzip(self.headers.get("Accept-Encoding"))
-                    etag = self.server.live_etag(live_bytes, is_authed=is_authed, gzipped=use_gz)
+                    live_bytes, sampled_mono, etag = response
+                    self.server.note_viewer()
                     self._send(
                         HTTPStatus.OK, "application/json",
                         self.server.gzip_live(live_bytes) if use_gz else live_bytes,
