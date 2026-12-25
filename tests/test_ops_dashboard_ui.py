@@ -121,11 +121,7 @@ class TestOpsDashboardApi(unittest.TestCase):
         self.assertEqual(code, 400)
 
         # Clean fallback when collect_app_volume_usage is not present on controller
-        had_attr = hasattr(self.ctrl, "collect_app_volume_usage")
-        if had_attr:
-            orig = self.ctrl.collect_app_volume_usage
-            delattr(self.ctrl, "collect_app_volume_usage")
-        try:
+        with mock.patch.object(type(self.ctrl), "collect_app_volume_usage", None):
             code, data = self._req("/api/storage/volumes?quota_mb=512", token=self.token)
             self.assertEqual(code, 200)
             self.assertEqual(
@@ -140,9 +136,6 @@ class TestOpsDashboardApi(unittest.TestCase):
                     "supported": False,
                 },
             )
-        finally:
-            if had_attr:
-                self.ctrl.collect_app_volume_usage = orig  # type: ignore[attr-defined]
 
     def test_storage_volumes_delegates_to_controller_and_redacts_secrets(self) -> None:
         seen_quota: list[float | None] = []

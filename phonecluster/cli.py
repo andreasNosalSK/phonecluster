@@ -5712,7 +5712,7 @@ def _cmd_storage_audit(args: argparse.Namespace) -> int:
 
     vol_rep: dict[str, Any] | None = None
     if show_volumes:
-        from .master import MasterController
+        _load_modules("master")
 
         try:
             cfg = load_config(cfg_path)
