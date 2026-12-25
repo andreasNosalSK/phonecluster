@@ -485,6 +485,11 @@ class StartScriptTests(unittest.TestCase):
                 self.assertIn(message, res.stderr)
         self.assertIn("usage", self._run().stderr)
 
+    def test_brackets_in_the_address_of_a_model(self) -> None:
+        res = self._run("head", MODEL_URL="https://127.0.0.1:1/model[Q4].gguf", MODEL_SHA256=SHA, LLAMA_API_KEY="sk-abc")
+        self.assertIn("download stopped", res.stderr)
+        self.assertNotIn("bad range", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

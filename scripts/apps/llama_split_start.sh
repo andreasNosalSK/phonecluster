@@ -41,8 +41,9 @@ trap 'stop_child; exit 0' TERM INT
 checksum_ok() { [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]; }
 
 fetch() { # url file sha256: continues a broken download, and never uses a file with another checksum
+  # -g: brackets are part of the address, not a list of addresses
   if [ ! -f "$2.part" ] || ! checksum_ok "$2.part" "$3"; then
-    curl -fL --proto '=https' --proto-redir '=https' --retry 5 --retry-delay 5 --connect-timeout 20 \
+    curl -g -fL --proto '=https' --proto-redir '=https' --retry 5 --retry-delay 5 --connect-timeout 20 \
       --speed-limit 1000 --speed-time 60 -sS -C - -o "$2.part" -w '%{http_code}' "$1" > "$2.status" &
     CHILD=$!
     if ! wait "$CHILD"; then
