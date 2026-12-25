@@ -783,6 +783,14 @@ class WanFailoverController:
         self._events = self._events[-MAX_WAN_EVENTS:]
         self._persist_transition_state_locked(saved_gateway)
 
+    def anything_to_do(self) -> bool:
+        """Whether a health round needs `tick`: the feature is on, or was switched off while it was in use."""
+        if self._get_config().enabled:
+            return True
+        with self._lock:
+            self._load_state_locked()
+            return self._state != "primary"
+
     def tick(
         self,
         *,

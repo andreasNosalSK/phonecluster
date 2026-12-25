@@ -2312,7 +2312,7 @@ class MasterController:
         except Exception as exc:
             LOG.warning("Charge-loop tick error: %s", exc)
         try:
-            if self.wan_failover._get_config().enabled:
+            if self.wan_failover.anything_to_do():
                 self.wan_failover.tick(snapshots=snapshots)
         except Exception as exc:
             LOG.warning("WAN failover tick error: %s", exc)

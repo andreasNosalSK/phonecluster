@@ -139,6 +139,17 @@ class RestartTests(unittest.TestCase):
         self.assertFalse(wan.is_auto_update_blocked())
         self._assert_own(cfg)
 
+    def test_the_master_still_looks_after_a_failover_when_the_feature_is_switched_off(self) -> None:
+        cfg = self._config()
+        self._ticks(self._start(cfg), DOWN)
+        cfg.wan_failover["enabled"] = False
+        wan = self._start(cfg)  # also after a restart
+        self.assertTrue(wan.anything_to_do())
+        self._ticks(wan, DOWN, 1)
+        self.assertFalse(wan.anything_to_do())
+        self.assertEqual(self.calls[-1], "wan_route_disable")
+        self._assert_own(cfg)
+
     def test_an_unplugged_phone_does_not_keep_the_failover_active(self) -> None:
         for error in ("RTNETLINK answers: No such process", 'Cannot find device "pcusb1"'):
             with self.subTest(error):

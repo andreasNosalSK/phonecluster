@@ -336,7 +336,8 @@ def execute_recovery_request(
         if mode != "rndis":
             return {"ok": False, "error": "WAN failover route requires a Layer-3 USB (rndis) node"}
         wf_cfg = cfg.wan_failover if isinstance(getattr(cfg, "wan_failover", None), dict) else {}
-        if not bool(wf_cfg.get("enabled", False)):
+        # The route may still be there when the feature was switched off during a failover: removing it is always fine.
+        if raw_action == "wan_route_enable" and not bool(wf_cfg.get("enabled", False)):
             return {"ok": False, "error": "WAN failover is not enabled in cluster.json"}
         sim_id = str(wf_cfg.get("sim_node_id") or "").strip()
         if not sim_id or sim_id != node_id:
