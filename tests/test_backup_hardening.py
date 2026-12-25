@@ -13,6 +13,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from phonecluster.backup_verify import verify_backup_archive  # noqa: E402
+from phonecluster.config import NodeConfig  # noqa: E402
+from phonecluster.master import NodeSnapshot  # noqa: E402
+from phonecluster.secrets_store import EncryptedSecretsStore, reconcile_secret_hydration  # noqa: E402
 from phonecluster.state_vault import scan_snapshot_bytes  # noqa: E402
 
 MB = 1024 * 1024
@@ -77,6 +80,29 @@ class HostileArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "too large"):
             scan_snapshot_bytes(raw)
         self.assertLess(tracemalloc.get_traced_memory()[1], 12 * MB)
+
+
+class SecretsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.store = EncryptedSecretsStore(self.root, auto_init_key=True)
+        self.store.set_secret("db", "the-value")
+
+    def test_a_phone_gets_only_the_secrets_of_its_own_apps(self):
+        apps = {"mine": {"node_id": "w1", "env": {"P": "secret://db"}}, "other": {"node_id": "w2", "env": {"P": "secret://db"}}}
+        asks_for_all = NodeSnapshot(node=NodeConfig(id="w1", host="127.0.0.1"), online=True,
+                                    health={"needs_secret_hydration": ["mine", "other"]})
+        sent = []
+
+        def send(node, app, env, _rec):
+            sent.append((node.id, app, env["P"]))
+            return {"ok": True}
+
+        res = reconcile_secret_hydration(None, [asks_for_all], self.store, apps_state=apps, hydrate_fn=send)
+        self.assertEqual(sent, [("w1", "mine", "the-value")])
+        self.assertEqual([s["app"] for s in res["skipped"]], ["other"])
 
 
 if __name__ == "__main__":

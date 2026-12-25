@@ -819,6 +819,9 @@ def reconcile_secret_hydration(
             if not isinstance(rec, Mapping):
                 skipped.append({"node_id": node_id, "app": app_name, "reason": "not_in_apps_state"})
                 continue
+            if not node_id or rec.get("node_id") != node_id:  # the phone wrote this list: it may ask for its own apps only
+                skipped.append({"node_id": node_id, "app": app_name, "reason": "app_runs_on_another_node"})
+                continue
 
             env_map: dict[str, str] = {}
             for key in ("env", "env_overrides"):
