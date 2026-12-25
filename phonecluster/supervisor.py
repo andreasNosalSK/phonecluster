@@ -3152,6 +3152,13 @@ class ServiceSupervisor:
                 svc.last_error = err
             return False, err
 
+        host_args: list[str] = []
+        if adapter_cfg["network_mode"] != "host":
+            try:  # before the old container goes: after a power cut the router may not answer yet, and that one runs
+                host_args = container_host_args(svc.env.get(HOSTS_ENV, ""))
+            except ValueError as exc:
+                return _fail(str(exc))
+
         cname = f"pc-app-{name}"
         # Prepare Snap-confined persistent directories (and stage bundled app script if included)
         try:
@@ -3207,7 +3214,7 @@ class ServiceSupervisor:
             return _fail(err)
 
         runtime_secret_env = dict(getattr(svc, "_runtime_secret_env", None) or {})
-        options = self._container_options(svc, adapter_cfg, ports, loopback_by_idx)
+        options = self._container_options(svc, adapter_cfg, ports, loopback_by_idx, host_args)
         tail = self._container_tail(adapter_cfg)
         cmd: list[str] = ["run", "-d", "--name", cname, *options]
         if not guards and not runtime_secret_env and not svc.bootstrap_pending:
@@ -3279,7 +3286,7 @@ class ServiceSupervisor:
 
     @staticmethod
     def _container_options(svc: ManagedService, adapter_cfg: dict[str, Any], ports: list[dict[str, Any]],
-                           loopback_by_idx: dict[int, int]) -> list[str]:
+                           loopback_by_idx: dict[int, int], host_args: list[str]) -> list[str]:
         """The `docker run` options that follow from the app's settings (without name, env and mounts)."""
         cmd: list[str] = [
             "--restart",
@@ -3316,7 +3323,7 @@ class ServiceSupervisor:
         if adapter_cfg["network_mode"] == "host":
             cmd.extend(["--network", "host"])
             return cmd
-        cmd.extend(container_host_args(svc.env.get(HOSTS_ENV, "")))
+        cmd.extend(host_args)
         for idx, p in enumerate(ports):
             internal = int(p["internal"])
             expose = int(p["expose"]) if p.get("expose") else internal
@@ -3354,8 +3361,9 @@ class ServiceSupervisor:
         images: dict[str, str] = {}
         seen: dict[str, tuple[ManagedService, int]] = {}
         with self._lock:
-            for name in names:
-                svc = self._services.get(name)
+            found = [(name, self._services.get(name), self._service_generations.get(name, 0)) for name in names]
+        if found:  # without the lock: looking up a phone's name can take long while the router still starts
+            for name, svc, generation in found:
                 if (svc is None or svc.adapter != "tier3_docker" or svc.secret_refs or svc._runtime_secret_env
                         or ports_need_guard(svc.ports) or not svc.manifest.get("_deployment_id")
                         or os.path.lexists(self.restored_dir / name)):
@@ -3363,11 +3371,12 @@ class ServiceSupervisor:
                 try:
                     cfg = validate_docker_adapter(svc.manifest["adapters"]["tier3_docker"])
                     mounts = self._mount_args(svc.persistent_dir, cfg, create=False)
+                    hosts = [] if cfg["network_mode"] == "host" else container_host_args(svc.env.get(HOSTS_ENV, ""))
                 except (KeyError, TypeError, OSError, ValueError):
                     continue
                 images[name] = str(cfg["image"])
-                seen[name] = svc, self._service_generations.get(name, 0)
-                wanted[name] = self._run_fingerprint(svc, self._container_options(svc, cfg, svc.ports, {}), mounts,
+                seen[name] = svc, generation
+                wanted[name] = self._run_fingerprint(svc, self._container_options(svc, cfg, svc.ports, {}, hosts), mounts,
                                                      {**cfg["env"], **svc.env}, self._container_tail(cfg))
         eng = self._container_engine() if wanted else None
         if eng is None:

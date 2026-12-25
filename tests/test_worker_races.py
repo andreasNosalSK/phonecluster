@@ -101,5 +101,68 @@ class ReloadTests(test_worker_start.StartFixture):
         self.assertEqual(self.eng.begun, ["api", "zdb"])
 
 
+class HostNameTests(test_worker_start.StartFixture):
+    """Apps made by `pc apps split` name the phones of their other parts."""
+
+    def deploy_split(self) -> None:
+        with mock.patch.object(supervisor.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("192.0.2.7", 0))]):
+            self.assertEqual(self.deploy(self.sup, "web", env={HOSTS_ENV: "db=phone4.lan"})[0], 200)
+
+    def test_a_router_that_still_starts_does_not_cost_the_running_app(self) -> None:
+        self.deploy_split()
+        before = self.eng.box["pc-app-web"]["id"]
+        with mock.patch.object(supervisor.socket, "getaddrinfo", side_effect=OSError("no DNS yet")):
+            code, body = self.sup.service_action("web", {"action": "start"})
+        self.assertEqual(code, 500)
+        self.assertIn("phone4.lan", body["error"])
+        self.assertEqual(self.eng.box["pc-app-web"]["id"], before)
+
+    def test_an_unknown_name_does_not_restart_the_other_apps(self) -> None:
+        for name in ("api", "zdb"):
+            self.deploy(self.sup, name)
+        self.deploy_split()
+        self.sup.stop()
+        self.eng.begun.clear()
+        self.sup = self.worker()
+        with mock.patch.object(supervisor.socket, "getaddrinfo", side_effect=OSError("no DNS yet")):
+            self.sup.start()
+        self.assertEqual(self.eng.begun, [])
+
+    def test_the_worker_answers_while_a_name_is_looked_up(self) -> None:
+        self.deploy_split()
+        self.sup.stop()
+        self.sup = self.worker()
+        asked, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(*_a, **_k):
+            asked.set()
+            go.wait(20)
+            return [(2, 1, 6, "", ("192.0.2.7", 0))]
+
+        with mock.patch.object(supervisor.socket, "getaddrinfo", slow):
+            self.addCleanup(self.finish)
+            self.sup.start(wait=False)
+            self.assertTrue(asked.wait(5))
+            t = threading.Thread(target=self.sup.health_snapshot, daemon=True)
+            t.start()
+            t.join(5)
+            hangs = t.is_alive()
+            go.set()
+            self.finish()
+        self.assertFalse(hangs, "a health request waits for DNS")
+
+    def test_a_failed_start_closes_the_port_guards_again(self) -> None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        ports = [{"proto": "tcp", "internal": 80, "expose": port, "allow_from": ["192.0.2.1"]}]
+        with mock.patch.object(supervisor.socket, "getaddrinfo", side_effect=OSError("no DNS yet")):
+            code, body = self.deploy(self.sup, "web", ports=ports, env={HOSTS_ENV: "db=phone4.lan"})
+        self.assertEqual(code, 500, body)
+        with socket.socket() as s:
+            self.assertNotEqual(s.connect_ex(("127.0.0.1", port)), 0, "nobody owns this open port any more")
+
+
 if __name__ == "__main__":
     unittest.main()
