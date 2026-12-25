@@ -876,6 +876,22 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator("#app-logs-viewer")).to_be_empty()
         self.assertEqual(self.page.evaluate("deployedServicesCache.length"), 0)
 
+    def test_app_list_loaded_for_the_logs_is_drawn_when_the_apps_are_opened(self):
+        self.get_json["/api/apps/deployed"] = {"services": [
+            {"name": "web", "node_id": "phone-a", "status": "running", "ports": [{"internal": 80, "expose": 8080}]}]}
+        rows = self.page.locator("#apps-deployed-table tr[data-key]")
+        self.page.locator("#tab-logs").click()
+        expect(self.page.locator("#logs-service")).to_contain_text("web on phone-a")
+        self.assertEqual([rows.count(), self.page.locator("#apps-home-grid > *").count()], [0, 0])
+        self.page.route("**/api/apps/deployed", lambda r: self.held.append(r))
+        self.page.locator("#tab-apps").click()
+        expect(rows).to_have_count(1)  # at once, while the newer list is on its way
+        expect(self.page.locator("#apps-home-grid > *")).to_have_count(1)
+        self.page.locator("#tab-logs").click()
+        self.page.evaluate("deployedStale = true; clearToken(true)")
+        self.page.locator("#tab-apps").click()
+        expect(self.page.locator("#apps-deployed-table")).to_contain_text("Log in")
+
     def test_slow_logs_do_not_replace_new_selection(self):
         def logs(route):
             if "name=first" in route.request.url:

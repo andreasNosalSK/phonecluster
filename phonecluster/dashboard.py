@@ -4430,6 +4430,7 @@ function scrubSensitiveDom(scrubFleet) {
   appCatalogCache = [];
   _catalogEtag = '';
   deployedServicesCache = [];
+  deployedStale = false;
   renderAppsHome([]);
   populateLogsPicker();
   pendingCustomProfileObj = null;
@@ -5080,7 +5081,13 @@ function selectTab(name, opts) {
   if (name === 'jobs') { renderPipeBuilder(); updateMapJobCount(); }
   if (name === 'workloads') loadWorkloads();
   if (name === 'network') { loadNetworkCenter(); loadRemotePanel(); }
-  if (name === 'apps') { loadDeployedServices(); loadAppUpgrades(); loadReliabilityPanel(); loadRadiosPanel(); }
+  if (name === 'apps') {
+    if (deployedStale) renderDeployedServices();
+    loadDeployedServices();
+    loadAppUpgrades();
+    loadReliabilityPanel();
+    loadRadiosPanel();
+  }
   if (name === 'deploy') {
     if (appCatalogCache.length && !_catalogLast) renderAppCatalog();  // the cards trimAppCatalog() took off
     loadAppCatalog();
@@ -10802,6 +10809,7 @@ function renderDeployedServices() {
   const sumEl = document.getElementById('apps-deployed-summary');
   const fbar = document.getElementById('apps-deployed-filter-bar');
   if (!tbl) return;
+  deployedStale = false;
   const svcs = Array.isArray(deployedServicesCache) ? deployedServicesCache : [];
   renderAppsHome(svcs.filter(s => s && s.name));
   if (!svcs.length) {
@@ -11165,7 +11173,8 @@ async function loadDeployedServices() {
         logAppsList.appendChild(o);
       });
     }
-    renderDeployedServices();
+    if (document.getElementById('panel-apps').classList.contains('active')) renderDeployedServices();
+    else deployedStale = true;
     if (appCatalogCache.length && document.getElementById('panel-deploy').classList.contains('active')) renderAppCatalog();
   } catch (e) {
     if (!current()) return;
@@ -11310,6 +11319,7 @@ function closeAppLogs() {
 }
 
 let deployedServicesCache = [];
+let deployedStale = false;  // the list came for another tab; the Apps tab draws it when it is opened
 
 function populateLogsPicker() {
   const sel = document.getElementById('logs-service');
