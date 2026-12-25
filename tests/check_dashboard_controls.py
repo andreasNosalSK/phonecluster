@@ -606,6 +606,37 @@ class DashboardControls(unittest.TestCase):
         self.page.keyboard.press("Escape")
         expect(modal).to_be_hidden()
 
+    def test_only_one_dialog_is_open_after_a_search_and_lock_closes_every_kind(self):
+        self.open_apps_with_upgrades()
+        self.get_json["/api/backup/snapshots"] = {"app": "db", "snapshots": []}
+        openers = {"#upgrade-modal": "openUpgradeDialog('db')", "#split-modal": "openSplitDialog('compose')", "#backup-modal": "openBackupDialog('backups', 'db')"}
+        for shown, opener in openers.items():
+            self.page.evaluate(opener)
+            expect(self.page.locator(shown)).to_be_visible()
+            self.page.keyboard.press("Escape")
+            expect(self.page.locator(shown)).to_be_hidden()
+            self.page.evaluate(opener)
+            self.page.keyboard.press("Control+k")
+            self.page.locator("#search-input").fill("Cluster map")
+            self.page.keyboard.press("Enter")
+            expect(self.page.locator("#topo-card")).to_have_attribute("open", "")
+            self.assertEqual(self.page.locator(".modal-backdrop:visible").count(), 0, shown)
+            self.page.evaluate("selectTab('apps')")
+        for opener in openers.values():
+            self.page.evaluate(opener)
+        self.page.evaluate("clearToken(true)")
+        self.assertEqual(self.page.locator(".modal-backdrop:visible").count(), 0)
+        for body in ("#upgrade-body", "#split-form", "#split-plan", "#topo-map"):
+            self.assertEqual(self.page.locator(body).inner_text(), "", body)
+
+    def test_a_long_connection_summary_does_not_widen_the_page(self):
+        self.page.evaluate("const b = document.getElementById('overview-transport-pill'); b.style.display = '';"
+                           " b.textContent = '1 phone on USB, 12 phones on Wi-Fi'")
+        for width in (900, 768, 641, 320):
+            self.page.set_viewport_size({"width": width, "height": 800})
+            self.page.wait_for_timeout(100)
+            self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
+
     def test_a_big_step_needs_a_second_click_and_a_refusal_is_shown(self):
         modal = self.open_apps_with_upgrades(target_version="17.0", major=True, reason="Big step: the new version may not read the old files.")
         self.page.get_by_role("button", name="Update available: db").click()

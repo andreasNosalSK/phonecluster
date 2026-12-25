@@ -825,7 +825,7 @@ function scriptMissing() {
   .lcd-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 16px; margin-top: 9px; font-size: 0.82rem; font-weight: 600; }
   .lcd-foot .pill { background: transparent; border: none; color: inherit; padding: 0; font-size: inherit; }
   .quick-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; padding: 10px 2px 0; }
-  .quick-strip button { background: var(--surface-2); border-radius: 14px; padding: 8px 12px; font-size: 0.9rem; }
+  .quick-strip button { background: var(--surface-2); border-radius: 14px; padding: 8px 12px; font-size: 0.9rem; min-width: 0; white-space: normal; }
   [data-theme="light"] .quick-strip button { background: var(--surface); }
   .quick-strip button.go { background: #1f7a45; border-color: transparent; color: #fff; }
   .quick-strip button.go:hover { background: #238a4e; }
