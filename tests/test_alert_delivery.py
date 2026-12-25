@@ -66,6 +66,25 @@ class HeaderTests(AlertTests):
             self.assertEqual(mgr.ping_deadman_once()["detail"], "HTTP 200")
 
 
+class ClockTests(AlertTests):
+    def test_a_clock_set_back_by_hours_silences_nothing(self) -> None:
+        wall, steady = [1_800_000_000.0], [50.0]
+        opener = mock.Mock()
+        opener.open.side_effect = lambda *_a, **_k: mock.MagicMock(__enter__=lambda _s: SimpleNamespace(status=200))
+        with mock.patch.object(alerts.time, "time", lambda: wall[0]), mock.patch.object(alerts.time, "monotonic", lambda: steady[0]):
+            mgr = self.manager(opener=opener, webhook_url="https://192.0.2.1/x", cooldown_sec=300,
+                               deadman_ping_url="https://192.0.2.1/ping", deadman_interval_sec=300)
+            self.assertTrue(mgr.dispatch("k", "Hot", "", wait=True)["dispatched"])
+            self.assertEqual(mgr.dispatch("k", "Hot", "", wait=True)["reason"], "cooldown_active")
+            self.assertTrue(mgr._deadman_due(300))
+            mgr.ping_deadman_once()
+            self.assertFalse(mgr._deadman_due(300))
+            wall[0] -= 6 * 3600
+            steady[0] += 301
+            self.assertTrue(mgr.dispatch("k", "Hot", "", wait=True)["dispatched"])
+            self.assertTrue(mgr._deadman_due(300))
+
+
 real = alerts._http_post_bytes
 
 if __name__ == "__main__":

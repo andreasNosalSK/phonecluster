@@ -263,6 +263,7 @@ class AlertManager:
         )
         self._opener = opener or _ALERT_OPENER
         self._now_fn = now_fn or time.time
+        self._steady = now_fn or time.monotonic  # for waiting times: the time of day of a Raspberry Pi can jump by hours
 
         self._lock = threading.RLock()
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=MAX_ALERT_QUEUE)
@@ -272,6 +273,7 @@ class AlertManager:
         self._last_sent_by_key: dict[str, float] = {}
         self._history: list[dict[str, Any]] = self._load_history()
         self._last_deadman_ts: int = 0
+        self._last_deadman_at: float | None = None  # the same on the steady clock
         self._last_deadman_ok: bool | None = None
         self._last_deadman_detail: str = ""
         if auto_start:
@@ -356,13 +358,15 @@ class AlertManager:
             _cluster_cfg, acfg = self._cfg()
             iv = max(30, int(acfg.deadman_interval_sec or 300))
             if acfg.enabled and acfg.deadman_ping_url:
-                now = float(self._now_fn())
-                if (now - float(self._last_deadman_ts)) >= iv:
+                if self._deadman_due(iv):
                     try:
                         self.ping_deadman_once()
                     except Exception as exc:  # pragma: no cover
                         LOG.debug("Dead-man's switch ping failed: %s", exc)
             self._stop_event.wait(min(15.0, float(iv)))
+
+    def _deadman_due(self, interval_sec: float) -> bool:
+        return self._last_deadman_at is None or self._steady() - self._last_deadman_at >= interval_sec
 
     def ping_deadman_once(self) -> dict[str, Any]:
         """Send one dead-man's switch heartbeat GET/POST to `alerts.deadman_ping_url`."""
@@ -387,6 +391,7 @@ class AlertManager:
         now_i = int(self._now_fn())
         with self._lock:
             self._last_deadman_ts = now_i
+            self._last_deadman_at = float(self._steady())
             self._last_deadman_ok = ok
             self._last_deadman_detail = detail
         return {"ok": ok, "ts": now_i, "detail": detail}
@@ -536,19 +541,19 @@ class AlertManager:
         if not bypass_cooldown and SEVERITY_RANK[sev] < SEVERITY_RANK.get(acfg.min_severity, 1):
             return {"dispatched": False, "reason": "below_min_severity", "severity": sev, "min_severity": acfg.min_severity}
 
-        now = float(self._now_fn())
+        now, steady = float(self._now_fn()), float(self._steady())
         clean_key = str(event_key or "generic").strip()[:120]
         with self._lock:
             if not bypass_cooldown and acfg.cooldown_sec > 0:
                 last_t = self._last_sent_by_key.get(clean_key)
-                if last_t is not None and (now - last_t) < float(acfg.cooldown_sec):
+                if last_t is not None and (steady - last_t) < float(acfg.cooldown_sec):
                     return {
                         "dispatched": False,
                         "reason": "cooldown_active",
                         "event_key": clean_key,
-                        "retry_after_sec": int(float(acfg.cooldown_sec) - (now - last_t)),
+                        "retry_after_sec": int(float(acfg.cooldown_sec) - (steady - last_t)),
                     }
-            self._last_sent_by_key[clean_key] = now
+            self._last_sent_by_key[clean_key] = steady
 
         item = {
             "ts": int(now),
