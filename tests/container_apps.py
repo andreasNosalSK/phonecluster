@@ -3443,8 +3443,9 @@ def check_velocity(ctx: Ctx) -> None:
     status = poll(lambda: minecraft_status(ctx.ports[25577]), bool, 180, 4)
     version = str((status or {}).get("version", {}).get("name", ""))
     ctx.expect("answers a Minecraft status ping as Velocity", "velocity" in version.lower(), version or "no answer")
-    res = ctx.exec(["ls", "/server"])
-    ctx.expect("keeps its settings in the mounted folder", "velocity.toml" in res.stdout, (res.stdout + res.stderr)[-160:])
+    if ctx.container:
+        res = ctx.exec(["ls", "/server"])
+        ctx.expect("keeps its settings in the mounted folder", "velocity.toml" in res.stdout, (res.stdout + res.stderr)[-160:])
 
 
 def check_vibration(ctx: Ctx) -> None:
