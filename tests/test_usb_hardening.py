@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from phonecluster import phone_details
+from phonecluster import phone_details, usb_hardening
 from phonecluster.cli import main as cli_main
 from phonecluster.config import (
     AdbNodeConfig,
@@ -1212,6 +1212,42 @@ class TestDoctorCliAndDashboardTab5(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
                     t.join(timeout=3.0)
+
+
+class UsbGuardTestWindowTests(unittest.TestCase):
+    """`--test-seconds` promises that the old rules come back when the new ones cut off the keyboard."""
+
+    def _apply(self, folder: Path, rollback_works: bool) -> "tuple[dict, list[str], Path]":
+        rules = folder / "rules.conf"
+        rules.write_text("allow # before\n", encoding="utf-8")
+        ran: list[str] = []
+
+        def runner(argv: list, **_kw: object) -> subprocess.CompletedProcess:
+            ran.append(argv[0])
+            if argv[0] == "systemd-run":
+                self.assertIn("before", rules.read_text(encoding="utf-8"), "the new rules were there before the way back")
+                return subprocess.CompletedProcess(argv, 0 if rollback_works else 1, "", "Unit already exists")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        policy = {"rules_path": str(rules), "rules_conf": "reject # new\n"}
+        return usb_hardening.apply_usbguard_policy(policy, dry_run=False, test_seconds=30, cmd_runner=runner), ran, rules
+
+    def test_the_old_rules_are_kept_for_the_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res, ran, rules = self._apply(Path(tmp), rollback_works=True)
+            self.assertTrue(res["applied"] and res["rollback_scheduled"])
+            self.assertEqual(ran, ["systemd-run", "systemctl"])
+            self.assertIn("new", rules.read_text(encoding="utf-8"))
+            self.assertIn("before", (rules.parent / ".rules.conf.phonecluster-rollback").read_text(encoding="utf-8"))
+
+    def test_without_a_rollback_nothing_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res, ran, rules = self._apply(Path(tmp), rollback_works=False)
+            self.assertFalse(res["applied"])
+            self.assertIn("Nothing was changed", res["error"])
+            self.assertEqual(ran, ["systemd-run"])
+            self.assertIn("before", rules.read_text(encoding="utf-8"))
+            self.assertFalse((rules.parent / ".rules.conf.phonecluster-rollback").exists())
 
 
 if __name__ == "__main__":
