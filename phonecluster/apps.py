@@ -2062,6 +2062,7 @@ class AppManager:
         upgrade: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         guarded = ports_need_guard(profile.get("ports"))
+        home = ""  # the phone with the data of an app that is deployed again, and no phone was named
         if config_path is not None:
             state = self.load_apps_state(config_path=config_path, strict=True)
             record = state.get(profile["name"], {})
@@ -2069,6 +2070,11 @@ class AppManager:
                 raise ValueError(f"Finish or cancel the prepared move of '{profile['name']}' before redeploying")
             if record.get("previous_copy"):
                 raise ValueError(f"Complete source cleanup for '{profile['name']}' on {record['previous_copy']['node_id']} before redeploying")
+            if not target_node and failover_check is None and not create_only:
+                with self.controller.config_lock:
+                    home = next((n.id for n in self.controller.config.nodes if n.id == record.get("node_id")), "")
+                if home:  # another phone would start an empty copy next to the one that runs
+                    target_node, room_checked = home, True
         eff_exclude = set(exclude_nodes or set())
         apps_state_snapshot = self.load_apps_state(config_path=config_path, strict=False) if config_path is not None else {}
         if not target_node and (profile.get("anti_affinity") or apps_state_snapshot):
@@ -2101,7 +2107,13 @@ class AppManager:
             snapshots = self._poll_reachable(off or [])
         try:
             snap, adapter, reason = place(snapshots)
-        except ValueError:
+        except ValueError as exc:
+            if home:
+                raise ValueError(
+                    f"{exc}. '{profile['name']}' stays on {home}, where its data is. Nothing was changed. To move it: "
+                    f"pc apps move {profile['name']} --to <phone>. To start it without its data elsewhere: "
+                    f"pc apps deploy {profile['name']} --node <phone>"
+                ) from None
             if not off:
                 raise
             snapshots = self.controller.poll_health()  # perhaps the phone it needs is back by now
