@@ -62,6 +62,32 @@ class PollTests(unittest.TestCase):
             self.assertEqual(sorted(asked), ["p03", "p07"])
             self.assertEqual(self.ctrl.poll_health(node_ids=[]), [])
 
+    def test_settings_and_job_lists_reach_the_others_first_too(self) -> None:
+        for ask_one, ask_all, rows in (
+            ("push_config_to_node", self.ctrl.push_config_to_all, lambda r: r["results"]),
+            ("push_thermal_to_node", self.ctrl.push_thermal_to_all, lambda r: r["results"]),
+            ("get_node_jobs", self.ctrl.get_all_jobs, lambda r: r),
+        ):
+            rest, lock, left = threading.Event(), threading.Lock(), [20]
+
+            def ask(node: NodeConfig, *_args: object, **_kw: object) -> dict[str, object]:
+                quiet = int(node.id[1:]) < 20  # more than are asked at a time, and first in the list
+                if quiet:
+                    self.assertTrue(rest.wait(20), "the other phones were never asked")
+                with lock:
+                    left[0] -= not quiet
+                    if not left[0]:
+                        rest.set()
+                return {"node_id": node.id, "ok": not quiet, "persisted": not quiet}
+
+            with self.subTest(ask_one), mock.patch.object(self.ctrl, ask_one, ask), \
+                    mock.patch.object(master, "POLL_SPREAD_SEC", 0.05):
+                result = ask_all()
+                self.assertEqual([r["node_id"] for r in rows(result)], [n.id for n in self.nodes])
+                self.assertEqual([r["ok"] for r in rows(result)], [False] * 20 + [True] * 20)
+                if isinstance(result, dict):
+                    self.assertEqual((result["ok_count"], result["total"]), (20, 40))
+
     def test_an_error_in_a_check_is_raised_not_swallowed(self) -> None:
         for error in (RuntimeError("bug"), TimeoutError("bug")):
             with self.subTest(error), mock.patch.object(self.ctrl, "check_node_health", side_effect=error):
