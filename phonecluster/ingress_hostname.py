@@ -123,6 +123,10 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
         "upgrade",
     }
 )
+# Never dropped because a `Connection:` header names them: without them a body would look like the next request.
+_FRAMING_HEADERS: frozenset[str] = frozenset({"host", "content-length", "transfer-encoding"})
+# Not passed on after a chunked body, where they would get around the checks of the header block.
+_DROPPED_TRAILERS: frozenset[str] = _STRIPPED_PROXY_HEADERS | _HOP_BY_HOP_HEADERS | _FRAMING_HEADERS | {"cookie"}
 _ADGUARD_TLDS: tuple[str, ...] = ("home.arpa", "lan", "internal")
 
 
@@ -1047,6 +1051,8 @@ def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket 
         if not raw_size or not _HEX_CHUNK_RE.fullmatch(raw_size):
             raise _HttpProtocolError(400, "Bad Request", "Malformed chunked size")
         chunk_len = int(raw_size, 16)
+        # Written anew, without chunk extensions: apps disagree about where a strange one ends.
+        size_line = b"%x\r\n" % chunk_len
         dst_sock.sendall(size_line)
         total += len(size_line)
         if chunk_len == 0:
@@ -1058,6 +1064,12 @@ def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket 
                 trailer_total += len(tline)
                 if trailer_total > MAX_HTTP_HEADER_BYTES:
                     raise _HttpProtocolError(431, "Request Header Fields Too Large")
+                if tline != b"\r\n":
+                    name, colon, value = tline[:-2].decode("latin-1").partition(":")
+                    if not colon or not _HTTP_HEADER_NAME_RE.fullmatch(name) or BAD_HEADER_CHAR_RE.search(value):
+                        raise _HttpProtocolError(400, "Bad Request", "Malformed chunked trailer")
+                    if name.lower().replace("_", "-") in _DROPPED_TRAILERS:
+                        continue
                 dst_sock.sendall(tline)
                 total += len(tline)
                 if tline == b"\r\n":
@@ -1096,12 +1108,12 @@ def _build_forwarded_request_head(
     strip_auth_cookie: bool,
 ) -> bytes:
     """Strip client-spoofed proxy headers and emit authoritative forwarding headers."""
-    conn_extra_strip = _connection_tokens(headers)
+    conn_extra_strip = _connection_tokens(headers) - _FRAMING_HEADERS
 
     lines = [f"{method} {target} HTTP/1.1"]
     for name, val in headers:
         low = name.lower()
-        if low in _STRIPPED_PROXY_HEADERS:
+        if low.replace("_", "-") in _STRIPPED_PROXY_HEADERS:  # many apps read X_Real_IP as X-Real-IP
             continue
         if low in _HOP_BY_HOP_HEADERS:
             continue
@@ -1135,7 +1147,7 @@ def _build_forwarded_response_head(
     *,
     keep_alive_sec: float = 0.0,
 ) -> bytes:
-    conn_extra_strip = _connection_tokens(headers)
+    conn_extra_strip = _connection_tokens(headers) - _FRAMING_HEADERS
     if keep_alive_sec:
         version = "HTTP/1.1"  # an app that answers in HTTP/1.0 does not decide about the browser's connection
     status_line = f"{version} {status_code}" + (f" {reason}" if reason else "")

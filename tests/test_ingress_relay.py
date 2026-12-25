@@ -969,7 +969,7 @@ class TestHostnameStreaming(unittest.TestCase):
         return out, src, writer, reader
 
     def test_small_chunks_are_joined_and_nothing_waits_for_later_data(self) -> None:
-        events = [b"5\r\nhello\r\n", b"3;ext=1\r\nabc\r\n" * 100, b"0\r\nX-T: 1\r\n\r\n"]
+        events = [b"5\r\nhello\r\n", b"3\r\nabc\r\n" * 100, b"0\r\nX-T: 1\r\n\r\n"]
         out, src, writer, reader = self._stream(events)
         total = hostname_mod._stream_chunked_body(reader, writer)
         writer.flush()
