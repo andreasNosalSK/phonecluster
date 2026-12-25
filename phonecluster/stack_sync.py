@@ -109,8 +109,14 @@ def export_cluster_stack(
 ) -> dict[str, Any]:
     """Export declarative, secret-free desired cluster state suitable for version control."""
     cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
-    state_map = controller.apps.load_apps_state(config_path=cfg_p)
     warnings: list[str] = []
+    try:
+        state_map = controller.apps.load_apps_state(config_path=cfg_p, strict=True)
+    except (OSError, ValueError) as exc:
+        LOG.warning("export_cluster_stack: apps_state.json cannot be read: %s", exc)
+        warnings.append("The list of deployed apps (apps_state.json) cannot be read. This export has no settings of the apps, "
+                        "and leaves out apps on phones that are offline. Do not replace a good export with it.")
+        state_map = {}
     if live_svcs is None:
         try:
             live_svcs = controller.apps.list_deployed()

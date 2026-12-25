@@ -18,6 +18,9 @@ sys.path.insert(0, str(REPO))
 from phonecluster.app_split import parse_env_text, split_compose, write_split
 from phonecluster.apps import AppCatalog
 from phonecluster.compose_import import ComposeError, convert_compose_service, parse_compose
+from phonecluster.config import create_default_config
+from phonecluster.master import MasterController
+from phonecluster.stack_sync import export_cluster_stack
 
 HEAD = "services:\n  web:\n    image: example/web:1.0\n"
 
@@ -196,6 +199,18 @@ class TestSavedProfiles(unittest.TestCase):
                 with mock.patch("os.replace", side_effect=full), self.assertRaises(OSError):
                     write_split(plan, apps_dir=self.apps, overwrite=bool(before))
                 self.assertEqual({p.name: p.read_text() for p in self.custom.iterdir()}, before)
+
+    def test_an_export_says_when_the_list_of_apps_is_damaged(self) -> None:
+        ctrl = MasterController(create_default_config())
+        config = self.apps / "cluster.json"
+        state = self.apps / "apps_state.json"
+        state.write_text(json.dumps({"schema_version": 1, "apps": {"web": {"node_id": "node1", "env": {"A": "b"}}}}))
+        good = export_cluster_stack(ctrl, config_path=config, live_svcs=[])
+        self.assertEqual(([a["app"] for a in good["apps"]], good.get("warnings")), (["web"], None))
+        state.write_text("")
+        with self.assertLogs("phonecluster", "WARNING"):  # `pc stack export -o file` shows only this
+            damaged = export_cluster_stack(ctrl, config_path=config, live_svcs=[])
+        self.assertIn("cannot be read", damaged["warnings"][0])
 
 
 if __name__ == "__main__":
