@@ -319,6 +319,443 @@ def _host_with_default_port(netloc: str, scheme: str) -> str:
         return h if p == default_p else raw
     return raw
 
+_OPS_CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)([^/\s@]+)@")
+_OPS_SECRET_KV_RE = re.compile(
+    r"(?i)\b(authorization\s*:\s*bearer\s+|bearer\s+|(?:api[_-]?key|auth[_-]?token|access[_-]?token|secret[_-]?key|password|passwd|token|secret)\s*[=:]\s*)([^\s,;\"'&]+)"
+)
+_SAFE_SENSOR_OPTION_KEYS = frozenset({
+    "mode",
+    "source",
+    "fps",
+    "resolution",
+    "sample_rate_hz",
+    "window_size",
+    "interval_sec",
+    "shift_cols",
+    "shift_rows",
+})
+_SENSITIVE_FIELD_MARKERS = ("secret", "token", "password", "passwd", "credential", "api_key", "apikey", "auth")
+_VALID_BENCH_MODES = frozenset({"ping", "cpu", "usb_vs_wifi"})
+_MAX_BENCH_PING_NODES = 32
+_MAX_BENCH_TRANSPORT_NODES = 8
+
+
+def _collect_cluster_secrets(controller: MasterController) -> tuple[str, ...]:
+    """Gather configured non-empty secrets so ops outputs/errors never accidentally echo them."""
+    found: list[str] = []
+    seen: set[str] = set()
+    with controller.config_lock:
+        cfg = controller.config
+        candidates = [
+            getattr(cfg, "auth_token", ""),
+            getattr(cfg, "app_secret_key", ""),
+        ]
+        for node in getattr(cfg, "nodes", []) or []:
+            candidates.append(getattr(node, "auth_token", ""))
+    for raw in candidates:
+        s = str(raw or "").strip()
+        if len(s) >= 8 and s not in seen:
+            seen.add(s)
+            found.append(s)
+    return tuple(found)
+
+
+def _redact_ops_text(text: Any, secrets_to_mask: tuple[str, ...] = (), *, limit: int = 400) -> str:
+    """Strip control characters, mask tokens/URL credentials/kv secrets, and cap length."""
+    out = _CTRL_CHARS_STRIP_RE.sub(" ", str(text or "")).strip()
+    if not out:
+        return ""
+    for sec in secrets_to_mask:
+        if sec and sec in out:
+            out = out.replace(sec, "[redacted]")
+    out = _OPS_CRED_URL_RE.sub(r"\1[redacted]@", out)
+    out = _OPS_SECRET_KV_RE.sub(r"\1[redacted]", out)
+    out = " ".join(out.split())
+    if limit > 3 and len(out) > limit:
+        return out[: limit - 3] + "..."
+    return out
+
+
+def _redact_sensor_target(url: Any) -> tuple[str, str, int | None]:
+    """Return strictly `(scheme://host[:port], host, port)` with userinfo/path/query/fragment stripped."""
+    clean = str(url or "").strip()
+    if not clean:
+        return "", "", None
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        host = (parsed.hostname or "").strip().strip("[]")
+        port = parsed.port
+    except ValueError:
+        return "", "", None
+    if not host:
+        return "", "", None
+    scheme = (parsed.scheme or "").strip().lower()
+    host_disp = f"[{host}]" if ":" in host else host
+    authority = f"{host_disp}:{port}" if port is not None else host_disp
+    target = f"{scheme}://{authority}" if scheme else authority
+    return target, host, port
+
+
+def _sanitize_volume_report(raw: Any, secrets_to_mask: tuple[str, ...]) -> dict[str, Any]:
+    """Sanitize `collect_app_volume_usage(...)` output so no secrets/env values leak."""
+    if not isinstance(raw, dict):
+        return {
+            "volumes": [],
+            "nodes_checked": [],
+            "nodes_skipped": [],
+            "warnings": [],
+            "total_bytes": 0,
+            "total_mb": 0.0,
+            "supported": True,
+        }
+    clean_vols: list[dict[str, Any]] = []
+    for item in raw.get("volumes") or []:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {}
+        for k, v in item.items():
+            kl = str(k).lower()
+            if kl == "env" or any(m in kl for m in _SENSITIVE_FIELD_MARKERS):
+                continue
+            if isinstance(v, str):
+                entry[str(k)] = _redact_ops_text(v, secrets_to_mask, limit=260)
+            elif isinstance(v, (int, float, bool)) or v is None:
+                entry[str(k)] = v
+        clean_vols.append(entry)
+    total_bytes = int(raw.get("total_bytes") or sum(int(v.get("bytes") or 0) for v in clean_vols))
+    raw_total_mb = raw.get("total_mb")
+    total_mb = (
+        round(float(raw_total_mb), 2)
+        if isinstance(raw_total_mb, (int, float)) and not isinstance(raw_total_mb, bool) and math.isfinite(float(raw_total_mb))
+        else round(total_bytes / (1024.0 * 1024.0), 2)
+    )
+    out: dict[str, Any] = {
+        "volumes": clean_vols,
+        "nodes_checked": [str(n) for n in (raw.get("nodes_checked") or [])],
+        "nodes_skipped": [
+            _redact_ops_text(n, secrets_to_mask, limit=180)
+            if not isinstance(n, dict)
+            else {
+                str(dk): _redact_ops_text(dv, secrets_to_mask, limit=180) if isinstance(dv, str) else dv
+                for dk, dv in n.items()
+                if not any(m in str(dk).lower() for m in _SENSITIVE_FIELD_MARKERS)
+            }
+            for n in (raw.get("nodes_skipped") or [])
+        ],
+        "warnings": [_redact_ops_text(w, secrets_to_mask, limit=240) for w in (raw.get("warnings") or [])],
+        "total_bytes": total_bytes,
+        "total_mb": total_mb,
+        "supported": bool(raw.get("supported", True)),
+    }
+    if raw.get("timestamp") is not None:
+        out["timestamp"] = raw["timestamp"]
+    return out
+
+
+def _build_sensors_report(server: DashboardHTTPServer, *, node_id: str | None = None) -> dict[str, Any]:
+    """Return strictly sanitized per-node sensor bridge config & status (`camera`, `imu`, `oled`)."""
+    from .phone_sensors import VALID_SENSOR_KINDS
+
+    ctrl = server.controller
+    secrets_to_mask = _collect_cluster_secrets(ctrl)
+    with ctrl.config_lock:
+        nodes_cfg = list(ctrl.config.nodes)
+    if node_id is not None:
+        nodes_cfg = [n for n in nodes_cfg if n.id == node_id]
+
+    live_nodes: dict[str, dict[str, Any]] = {}
+    latest_live = server.latest_live
+    if isinstance(latest_live, dict):
+        summary = latest_live.get("summary")
+        if isinstance(summary, dict):
+            for nd in summary.get("nodes") or []:
+                if isinstance(nd, dict) and nd.get("id"):
+                    live_nodes[str(nd["id"])] = nd
+
+    raw_status: dict[str, Any] = {}
+    mgr = getattr(ctrl, "phone_sensors", None)
+    if mgr is not None and callable(getattr(mgr, "status", None)):
+        raw_status = mgr.status(node_id=node_id) or {}
+
+    bridges_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in raw_status.get("bridges") or []:
+        if not isinstance(row, dict):
+            continue
+        nid = str(row.get("node_id") or "").strip()
+        kind = str(row.get("kind") or "").strip().lower()
+        if nid and kind in VALID_SENSOR_KINDS:
+            bridges_by_key[(nid, kind)] = row
+
+    sanitized_bridges: list[dict[str, Any]] = []
+    node_rows: list[dict[str, Any]] = []
+    active_count = 0
+
+    for node in nodes_cfg:
+        live_nd = live_nodes.get(node.id) or {}
+        online = bool(live_nd.get("online")) if live_nd else None
+        live_health = live_nd.get("health") if isinstance(live_nd.get("health"), dict) else {}
+        managed_by_name: dict[str, dict[str, Any]] = {}
+        for svc in live_health.get("managed_services") or []:
+            if isinstance(svc, dict) and svc.get("name"):
+                managed_by_name[str(svc["name"])] = svc
+
+        sensors_map: dict[str, dict[str, Any]] = {}
+        for kind in VALID_SENSOR_KINDS:
+            svc_name = f"pc-sensor-{kind}"
+            row = bridges_by_key.get((node.id, kind))
+            live_svc = managed_by_name.get(svc_name)
+            live_running = bool(live_svc and str(live_svc.get("status", "")).lower() == "running")
+            configured = row is not None
+            enabled = bool(row.get("enabled")) if row is not None else live_running
+            state = str(row.get("state") or "configured") if row is not None else ("running" if live_running else "unconfigured")
+            running = (state.lower() == "running") or live_running
+            if running:
+                state = "running"
+                active_count += 1
+            target, target_host, target_port = _redact_sensor_target(row.get("target_url") if row is not None else "")
+            raw_opts = row.get("options") if (row is not None and isinstance(row.get("options"), dict)) else {}
+            safe_opts = {
+                str(k): v
+                for k, v in raw_opts.items()
+                if str(k) in _SAFE_SENSOR_OPTION_KEYS and isinstance(v, (str, int, float, bool))
+            }
+            entry = {
+                "node_id": node.id,
+                "kind": kind,
+                "service_name": svc_name,
+                "configured": configured,
+                "enabled": enabled,
+                "running": running,
+                "state": state,
+                "target": target,
+                "target_host": target_host,
+                "target_port": target_port,
+                "options": safe_opts,
+                "updated_at": int(row.get("updated_at") or 0) if row is not None else 0,
+                "last_error": _redact_ops_text(row.get("last_error") if row is not None else "", secrets_to_mask, limit=200),
+            }
+            sensors_map[kind] = entry
+            if configured or running:
+                sanitized_bridges.append(entry)
+
+        node_rows.append(
+            {
+                "node_id": node.id,
+                "role": str(node.role or "worker"),
+                "tier": int(getattr(node, "tier", 0) or 0),
+                "online": online,
+                "sensors": sensors_map,
+            }
+        )
+
+    return {
+        "kinds": list(VALID_SENSOR_KINDS),
+        "bridge_count": len(sanitized_bridges),
+        "active_count": active_count,
+        "nodes": node_rows,
+        "bridges": sanitized_bridges,
+    }
+
+
+def _sanitize_selftest_step(raw: Any, secrets_to_mask: tuple[str, ...]) -> dict[str, str]:
+    d = raw.to_dict() if hasattr(raw, "to_dict") and callable(raw.to_dict) else (raw if isinstance(raw, dict) else {})
+    status_raw = str(d.get("status") or "SKIP").strip().upper()
+    status = status_raw if status_raw in {"PASS", "FAIL", "SKIP"} else "FAIL"
+    return {
+        "step": _redact_ops_text(d.get("step") or "Check", secrets_to_mask, limit=120),
+        "status": status,
+        "node": _redact_ops_text(d.get("node") or "", secrets_to_mask, limit=64),
+        "detail": _redact_ops_text(d.get("detail") or "", secrets_to_mask, limit=360),
+        "fix": _redact_ops_text(d.get("fix") or "", secrets_to_mask, limit=300),
+    }
+
+
+def _execute_dashboard_selftest(
+    controller: MasterController,
+    *,
+    config_path: Path | None,
+    dry_run: bool,
+    node_id: str | None,
+    on_step: Any,
+    secrets_to_mask: tuple[str, ...],
+) -> dict[str, Any]:
+    """Run `phonecluster.selftest` safely and normalize steps/counts."""
+    from . import selftest as selftest_mod
+
+    run_fn = getattr(selftest_mod, "run_selftest", None)
+    if callable(run_fn):
+        report = run_fn(
+            controller,
+            dry_run=dry_run,
+            node=node_id,
+            config_path=config_path,
+        )
+    else:
+        ops = selftest_mod.ClusterOps(
+            controller,
+            config_path or DEFAULT_CONFIG_PATH,
+            Path(__file__).resolve().parent.parent,
+        )
+
+        def _emit(step_res: Any) -> None:
+            if callable(on_step):
+                on_step(_sanitize_selftest_step(step_res, secrets_to_mask))
+
+        runner = selftest_mod.SelfTest(
+            ops,
+            node_ids=([node_id] if node_id else ()),
+            dry_run=dry_run,
+            emit=_emit,
+        )
+        report = runner.run()
+
+    if not isinstance(report, dict):
+        report = {}
+    raw_steps = report.get("steps") if isinstance(report.get("steps"), list) else (report.get("results") or [])
+    steps = [_sanitize_selftest_step(s, secrets_to_mask) for s in raw_steps]
+    counts = report.get("counts") if isinstance(report.get("counts"), dict) else {}
+    passed = int(report.get("passed", counts.get("PASS", sum(1 for s in steps if s["status"] == "PASS"))))
+    failed = int(report.get("failed", counts.get("FAIL", sum(1 for s in steps if s["status"] == "FAIL"))))
+    skipped = int(report.get("skipped", counts.get("SKIP", sum(1 for s in steps if s["status"] == "SKIP"))))
+    ok = bool(report.get("ok", failed == 0))
+    return {
+        "ok": ok,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "steps": steps,
+    }
+
+
+def _execute_dashboard_bench(
+    controller: MasterController,
+    *,
+    mode: str,
+    node_id: str | None,
+    secrets_to_mask: tuple[str, ...],
+) -> tuple[bool, dict[str, Any]]:
+    """Run a safe, short-duration quick benchmark (`ping`, `cpu`, or `usb_vs_wifi`)."""
+    from .bench import run_cpu_bench, run_transport_bench
+
+    if mode == "cpu":
+        cpu_res = run_cpu_bench(duration_sec=0.5, workers=1)
+        ok = bool(cpu_res.get("ok"))
+        rows = [
+            {
+                "target": node_id or "master",
+                "metric": "CPU (SHA-256 + Int)",
+                "value": f"{cpu_res.get('score', 0)} score",
+                "detail": (
+                    f"{cpu_res.get('ops_per_sec', 0)} ops/s · "
+                    f"{cpu_res.get('mb_per_sec', 0)} MB/s · "
+                    f"{cpu_res.get('duration_sec', 0)}s ({cpu_res.get('cpu_count', 1)} cores)"
+                ),
+                "ok": ok,
+            }
+        ]
+        return ok, {"kind": "cpu", "cpu": cpu_res, "rows": rows}
+
+    with controller.config_lock:
+        all_nodes = list(controller.config.nodes)
+
+    if mode == "ping":
+        targets = [n for n in all_nodes if n.id == node_id] if node_id else all_nodes[:_MAX_BENCH_PING_NODES]
+
+        def _probe_ping(node: NodeConfig) -> dict[str, Any]:
+            lats: list[float] = []
+            last_err = ""
+            for attempt in range(3):
+                snap = controller.check_node_health(node)
+                if snap.online:
+                    lats.append(max(0.0, float(snap.latency_ms or 0.0)))
+                else:
+                    last_err = _redact_ops_text(snap.error or "unreachable", secrets_to_mask, limit=180)
+                    if attempt == 0:
+                        break
+            online = len(lats) > 0
+            return {
+                "node_id": node.id,
+                "online": online,
+                "samples": len(lats),
+                "min_ms": round(min(lats), 2) if lats else None,
+                "avg_ms": round(sum(lats) / float(len(lats)), 2) if lats else None,
+                "max_ms": round(max(lats), 2) if lats else None,
+                "error": "" if online else last_err,
+            }
+
+        if not targets:
+            return False, {"kind": "ping", "nodes": [], "rows": []}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(targets)))) as pool:
+            node_results = list(pool.map(_probe_ping, targets))
+        rows = [
+            {
+                "target": r["node_id"],
+                "metric": "Health Ping RTT",
+                "value": f"{r['avg_ms']:.1f} ms" if r["online"] and r["avg_ms"] is not None else "offline",
+                "detail": (
+                    f"min {r['min_ms']:.1f} ms · max {r['max_ms']:.1f} ms ({r['samples']} probes)"
+                    if r["online"] and r["min_ms"] is not None and r["max_ms"] is not None
+                    else (r["error"] or "unreachable")
+                ),
+                "ok": bool(r["online"]),
+            }
+            for r in node_results
+        ]
+        return any(r["online"] for r in node_results), {"kind": "ping", "nodes": node_results, "rows": rows}
+
+    # mode == "usb_vs_wifi"
+    if node_id:
+        targets = [n for n in all_nodes if n.id == node_id]
+    else:
+        dual = [n for n in all_nodes if getattr(n, "usb_host", "") and (getattr(n, "wifi_host", "") or n.host)]
+        workers = [n for n in all_nodes if getattr(n, "role", "worker") != "master"]
+        targets = (dual or workers or all_nodes)[:_MAX_BENCH_TRANSPORT_NODES]
+
+    if not targets:
+        return False, {"kind": "usb_vs_wifi", "nodes": [], "rows": []}
+
+    def _probe_transport(node: NodeConfig) -> dict[str, Any]:
+        rep = run_transport_bench(controller, node.id, samples=3, timeout_sec=2.0)
+        planes_clean: dict[str, dict[str, Any]] = {}
+        for pname in ("usb", "wifi"):
+            p = dict((rep.get("planes") or {}).get(pname) or {})
+            if "last_error" in p:
+                p["last_error"] = _redact_ops_text(p["last_error"], secrets_to_mask, limit=180)
+            planes_clean[pname] = p
+        return {
+            "ok": bool(rep.get("ok")),
+            "node_id": node.id,
+            "planes": planes_clean,
+            "comparison": dict(rep.get("comparison") or {}),
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(targets)))) as pool:
+        t_results = list(pool.map(_probe_transport, targets))
+
+    rows = []
+    for r in t_results:
+        usb_p = r["planes"].get("usb") or {}
+        wifi_p = r["planes"].get("wifi") or {}
+        comp = r.get("comparison") or {}
+        usb_str = f"USB {usb_p['avg_ms']:.1f}ms" if usb_p.get("avg_ms") is not None else "USB n/a"
+        wifi_str = f"Wi-Fi {wifi_p['avg_ms']:.1f}ms" if wifi_p.get("avg_ms") is not None else "Wi-Fi n/a"
+        faster = str(comp.get("faster_plane") or "unavailable")
+        speedup = comp.get("usb_speedup_vs_wifi")
+        val = f"{faster.upper()} faster" if faster in {"usb", "wifi"} else faster
+        if faster == "usb" and speedup is not None:
+            val = f"USB {speedup}x faster"
+        rows.append(
+            {
+                "target": r["node_id"],
+                "metric": "USB vs Wi-Fi",
+                "value": val,
+                "detail": f"{usb_str} · {wifi_str}",
+                "ok": bool(r["ok"]),
+            }
+        )
+    return any(r["ok"] for r in t_results), {"kind": "usb_vs_wifi", "nodes": t_results, "rows": rows}
+
+
 LIVE_SAMPLE_SEC = 4.0  # how often the phones are polled while a dashboard is open or something is happening
 QUIET_SAMPLE_SEC = 15.0  # ... and when nobody looks and all is quiet
 LIVE_VIEWER_SEC = 60.0  # a dashboard counts as open this long after its last request
@@ -1335,6 +1772,26 @@ function scriptMissing() {
   #panel-network .pill { white-space: normal; }
   #btn-shortcuts, button.small[aria-label^="Move step"], button.small[aria-label="Remove step"] { min-width: 40px; }
 
+  .ops-vol-bar-wrap { min-width: 110px; max-width: 220px; }
+  .ops-vol-sub { font-size: 0.78rem; color: var(--muted); margin-top: 3px; }
+  .ops-step-list { display: flex; flex-direction: column; gap: 7px; }
+  .ops-step-row {
+    background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--radius-s);
+    padding: 9px 11px; overflow-wrap: anywhere;
+  }
+  .ops-step-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+  .ops-step-detail { font-size: 0.84rem; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
+  .ops-step-fix {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px;
+    margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); font-size: 0.82rem;
+  }
+  .ops-sensor-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 8px; }
+  .ops-sensor-node {
+    background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--radius-s);
+    padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  }
+  .ops-sensor-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
   /* ---- Medium and small screens ---- */
   @media (max-width: 900px) {
     .lcd-main { gap: 16px 22px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1438,6 +1895,9 @@ function scriptMissing() {
     .jobs-table td.cmd { grid-column: 1 / -1; grid-row: 2; overflow-wrap: anywhere; }
     .jobs-table td.job-id { grid-row: 3; color: var(--muted); font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; }
     .jobs-table td.job-act { grid-column: 2 / -1; grid-row: 3; text-align: right; }
+    #ops-volumes-quota { width: 100% !important; flex: 1 1 120px; }
+    .ops-vol-bar-wrap { min-width: 0; max-width: none; }
+    .ops-step-fix { flex-direction: column; align-items: flex-start; }
   }
   @keyframes sheet-in { from { transform: translateY(60px); opacity: 0.4; } }
   @media (pointer: coarse) {
@@ -1795,6 +2255,19 @@ function scriptMissing() {
           </select>
         </div>
         <div id="apps-deployed-table" class="hint" style="margin-bottom:10px;">Log in (top of the page) to inspect and manage supervised services.</div>
+      </div>
+      <div class="card" id="ops-volumes-card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0;">App Storage &amp; Volume Quotas</h2>
+          <div class="row" style="margin:0;">
+            <label class="sr-only" for="ops-volumes-quota">Optional quota override in MB</label>
+            <input id="ops-volumes-quota" type="number" min="1" step="1" placeholder="Quota MB (optional)" aria-label="Optional quota override in MB" style="width:160px;" />
+            <button id="btn-volumes-refresh" class="small" onclick="loadAppVolumes()">Refresh</button>
+          </div>
+        </div>
+        <p class="hint" style="margin-top:0;">Per-app persistent volume disk usage, file counts, and mount free space across phones. Terminal: <code class="mono">pc storage-audit --volumes</code>.</p>
+        <div id="ops-volumes-chips" class="chips" style="margin-bottom:8px;"></div>
+        <div id="ops-volumes-list" class="hint" aria-live="polite">Log in (top of the page) to inspect per-app storage volumes and quotas.</div>
       </div>
       <div class="card" id="reliability-card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
@@ -2283,6 +2756,57 @@ pc dashboard-login status  # check</pre>
 
         <h3 style="margin:10px 0 6px;">Recorded Profile Vault Snapshots</h3>
         <div id="au-snapshots-table" class="hint">Log in (top of the page) to inspect Auto-Update status and Profile Backup Vault snapshots.</div>
+      </div>
+
+      <div id="ops-selftest-card" class="card">
+        <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div>
+            <h2 style="margin:0;" data-jump="Self-test &amp; bench">Cluster Self-Test, Benchmarks &amp; Sensors</h2>
+            <p class="hint" style="margin:2px 0 0;">Verify pinned TLS, test-app ingress round-trip, jobs and backups, inspect hardware sensor bridges, and run safe quick benchmarks.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <span id="ops-selftest-pill" class="pill neutral">Idle</span>
+            <button id="btn-ops-diag-refresh" class="small" onclick="loadOpsDiagnosticsPanel()">Refresh</button>
+          </div>
+        </div>
+
+        <div id="ops-diag-lockout-banner" class="banner warn hidden" role="alert" aria-live="polite" style="margin-bottom:10px;">
+          <div><strong>Self-Test &amp; Benchmark Runs Locked (HTTP 403):</strong> Turn on dashboard login (<code class="mono">pc dashboard-login on</code>, or Settings → Dashboard login) to start self-tests or benchmarks from the Web UI. Read-only status and sensor summaries remain available.</div>
+        </div>
+
+        <h3 style="margin:10px 0 6px;">Cluster Self-Test</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <label class="sr-only" for="ops-selftest-node">Self-test target phone</label>
+          <select id="ops-selftest-node" aria-label="Self-test target phone">
+            <option value="">All phones</option>
+          </select>
+          <button id="btn-selftest-dry" class="small primary" onclick="startSelfTestUi(true)">Dry-Run Self-Test</button>
+          <button id="btn-selftest-full" class="small" onclick="startSelfTestUi(false)">Full Self-Test</button>
+        </div>
+        <div id="ops-selftest-summary" class="chips" style="margin-bottom:8px;"></div>
+        <div id="ops-selftest-results" class="hint" aria-live="polite" style="margin-bottom:14px;">Log in (top of the page) to run or view cluster self-tests.</div>
+
+        <h3 style="margin:12px 0 6px;">Hardware Sensor Bridges</h3>
+        <p class="hint" style="margin-top:0;">Opt-in on-device bridges (<code class="mono">camera</code>, <code class="mono">imu</code>, <code class="mono">oled</code>) managed via <code class="mono">pc sensors</code>. Credentials and env tokens are never shown.</p>
+        <div id="ops-sensors-list" class="hint" style="margin-bottom:14px;">Log in (top of the page) to inspect hardware sensor bridge status.</div>
+
+        <h3 style="margin:12px 0 6px;">Quick Benchmark</h3>
+        <p class="hint" style="margin-top:0;">Safe, bounded cluster checks (no long thermal soak runs from the web UI). Full CLI suite: <code class="mono">pc bench</code>.</p>
+        <div class="row" style="margin-bottom:8px;">
+          <label class="sr-only" for="ops-bench-mode">Benchmark mode</label>
+          <select id="ops-bench-mode" aria-label="Benchmark mode">
+            <option value="ping">Ping / Health Latency (ping)</option>
+            <option value="cpu">Master CPU Score (cpu)</option>
+            <option value="usb_vs_wifi">USB vs Wi-Fi Transport (usb_vs_wifi)</option>
+          </select>
+          <label class="sr-only" for="ops-bench-node">Benchmark target phone</label>
+          <select id="ops-bench-node" aria-label="Benchmark target phone">
+            <option value="">All / default phone</option>
+          </select>
+          <button id="btn-bench-run" class="small primary" onclick="startBenchUi()">Run Benchmark</button>
+          <span id="ops-bench-pill" class="pill neutral">Idle</span>
+        </div>
+        <div id="ops-bench-results" class="hint" aria-live="polite">Log in (top of the page) to run quick benchmarks.</div>
       </div>
     </section>
 
@@ -4314,6 +4838,31 @@ function scrubSensitiveDom(scrubFleet) {
   const logBox = document.getElementById('ops-live-logs-box');
   if (logBox) { logBox.replaceChildren(); logBox.textContent = 'Log in to view merged cluster logs.'; }
   document.getElementById('ops-log-apps-list')?.replaceChildren();
+  clearTimeout(_selftestPollTimer); _selftestPollTimer = null;
+  clearTimeout(_benchPollTimer); _benchPollTimer = null;
+  document.getElementById('ops-volumes-chips')?.replaceChildren();
+  const opsVolList = document.getElementById('ops-volumes-list');
+  if (opsVolList) { opsVolList.replaceChildren(); opsVolList.textContent = 'Log in (top of the page) to inspect per-app storage volumes and quotas.'; }
+  const opsVolQuota = document.getElementById('ops-volumes-quota');
+  if (opsVolQuota) opsVolQuota.value = '';
+  document.getElementById('ops-selftest-summary')?.replaceChildren();
+  const opsStPill = document.getElementById('ops-selftest-pill');
+  if (opsStPill) { opsStPill.textContent = 'Locked'; opsStPill.className = 'pill neutral'; }
+  const opsStRes = document.getElementById('ops-selftest-results');
+  if (opsStRes) { opsStRes.replaceChildren(); opsStRes.textContent = 'Log in (top of the page) to run or view cluster self-tests.'; }
+  const opsBtnDry = document.getElementById('btn-selftest-dry');
+  if (opsBtnDry) opsBtnDry.disabled = false;
+  const opsBtnFull = document.getElementById('btn-selftest-full');
+  if (opsBtnFull) opsBtnFull.disabled = false;
+  const opsSensList = document.getElementById('ops-sensors-list');
+  if (opsSensList) { opsSensList.replaceChildren(); opsSensList.textContent = 'Log in (top of the page) to inspect hardware sensor bridge status.'; }
+  const opsBenchPill = document.getElementById('ops-bench-pill');
+  if (opsBenchPill) { opsBenchPill.textContent = 'Locked'; opsBenchPill.className = 'pill neutral'; }
+  const opsBenchRes = document.getElementById('ops-bench-results');
+  if (opsBenchRes) { opsBenchRes.replaceChildren(); opsBenchRes.textContent = 'Log in (top of the page) to run quick benchmarks.'; }
+  const opsBtnBench = document.getElementById('btn-bench-run');
+  if (opsBtnBench) opsBtnBench.disabled = false;
+  document.getElementById('ops-diag-lockout-banner')?.classList.add('hidden');
   clearTimeout(_relPollTimer); _relPollTimer = null;
   clearTimeout(_radioPollTimer); _radioPollTimer = null;
   clearTimeout(_remotePollTimer); _remotePollTimer = null;
@@ -5093,6 +5642,7 @@ function selectTab(name, opts) {
   if (name === 'apps') {
     if (deployedStale) renderDeployedServices();
     loadDeployedServices();
+    loadAppVolumes();
     loadAppUpgrades();
     loadReliabilityPanel();
     loadRadiosPanel();
@@ -5112,6 +5662,7 @@ function selectTab(name, opts) {
       loadSafetySettings();
       loadThermalControls();
       loadAutoUpdateSection();
+      loadOpsDiagnosticsPanel();
     }
   }
   if (name === 'setup') {
@@ -14084,6 +14635,10 @@ function _buildSearchIndex() {
     { label: 'Split an AI model', hint: 'Lay a big language model over the memory of several phones', words: 'gguf llm llama chat layers', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openSplitDialog('model'), 60); } },
     { label: 'Cluster map', hint: 'Which app is where, and which other apps it needs', words: 'topology graph links dependencies broken', go: () => { selectTab('overview', { fromUser: true }); setTimeout(openTopology, 60); } },
     { label: 'Start Live Cluster Log Stream', hint: 'Open Logs & logins and stream real-time cluster logs', words: 'logs tail stream sse', go: () => { selectTab('logs', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('cluster-logs-card')); if (!_wave1LogAbort) toggleClusterLogStream(); }, 60); } },
+    { label: 'App storage & volumes', hint: 'Inspect per-app volume MB, file counts, and disk quotas', words: 'storage volumes disk quota mb space apps', go: () => { selectTab('apps', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('ops-volumes-card')); loadAppVolumes(); }, 60); } },
+    { label: 'Cluster self-test', hint: 'Run dry-run or full end-to-end cluster self-test', words: 'selftest self-test verify health tls backup', go: () => { selectTab('settings', { fromUser: true }); setTimeout(() => _flashElement(document.getElementById('ops-selftest-card')), 60); } },
+    { label: 'Hardware sensors', hint: 'Inspect per-node camera, IMU, and OLED sensor bridges', words: 'sensors camera imu oled hardware bridges', go: () => { selectTab('settings', { fromUser: true }); setTimeout(() => _flashElement(document.getElementById('ops-sensors-list')), 60); } },
+    { label: 'Benchmark', hint: 'Run quick ping, CPU, or USB vs Wi-Fi transport benchmark', words: 'bench benchmark speed latency ping cpu usb wifi', go: () => { selectTab('settings', { fromUser: true }); setTimeout(() => _flashElement(document.getElementById('ops-bench-results')), 60); } },
     { label: 'Keyboard shortcuts', hint: 'Show all dashboard hotkeys (?)', words: 'keys help hotkeys', go: () => toggleShortcutsModal(true) },
   ];
   if (getToken()) {
@@ -15007,6 +15562,549 @@ function setAppBadgeCount(n) {
   } catch (_e) { /* not supported */ }
 }
 
+/* ---------------- Ops Pack: App Storage Volumes, Self-Test, Sensors & Quick Benchmark (DOM text-node safe) ---------------- */
+
+let _selftestPollTimer = null;
+let _benchPollTimer = null;
+
+function _opsFmtMb(mb) {
+  const n = Number(mb);
+  if (!Number.isFinite(n) || n < 0) return '-';
+  if (n >= 1024) return (n / 1024).toFixed(2) + ' GB';
+  return n >= 100 ? n.toFixed(0) + ' MB' : n.toFixed(1) + ' MB';
+}
+
+function _opsExtractFixCommand(fixText) {
+  const txt = String(fixText || '').trim();
+  const m = txt.match(/`([^`]+)`/);
+  return (m && m[1]) ? m[1].trim() : txt;
+}
+
+function _opsPopulateNodePickers() {
+  const nodes = (lastLive && lastLive.summary && Array.isArray(lastLive.summary.nodes)) ? lastLive.summary.nodes : [];
+  const specs = [
+    ['ops-selftest-node', 'All phones'],
+    ['ops-bench-node', 'All / default phone'],
+  ];
+  for (const [id, defaultLabel] of specs) {
+    const sel = document.getElementById(id);
+    if (!sel) continue;
+    const prev = sel.value || '';
+    const sig = nodes.map(n => String(n.id || '')).join(',');
+    if (sel.dataset.sig === sig && sel.options.length > 0) continue;
+    sel.dataset.sig = sig;
+    sel.replaceChildren();
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = defaultLabel;
+    sel.appendChild(defOpt);
+    for (const nd of nodes) {
+      if (!nd || !nd.id) continue;
+      const opt = document.createElement('option');
+      opt.value = String(nd.id);
+      opt.textContent = String(nd.id) + (nd.role === 'master' ? ' (master)' : '');
+      sel.appendChild(opt);
+    }
+    if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+  }
+}
+
+function renderAppVolumes(data) {
+  const chips = document.getElementById('ops-volumes-chips');
+  const box = document.getElementById('ops-volumes-list');
+  if (!box) return;
+  if (chips) chips.replaceChildren();
+  box.replaceChildren();
+
+  if (!data || typeof data !== 'object') {
+    box.textContent = 'Could not load app storage volumes.';
+    return;
+  }
+  if (data.error) {
+    box.textContent = 'Error loading storage volumes: ' + String(data.error);
+    return;
+  }
+  if (data.supported === false) {
+    if (chips) chips.appendChild(_usbhPill('neutral', 'Volume telemetry pending'));
+    box.textContent = 'Per-app volume reporting is not active on this Master yet. Upgrade or run pc storage-audit --volumes once enabled.';
+    return;
+  }
+
+  const vols = Array.isArray(data.volumes) ? data.volumes : [];
+  const checked = Array.isArray(data.nodes_checked) ? data.nodes_checked : [];
+  const skipped = Array.isArray(data.nodes_skipped) ? data.nodes_skipped : [];
+  const warns = Array.isArray(data.warnings) ? data.warnings : [];
+  const overCnt = vols.filter(v => String(v && v.status || '') === 'over_quota').length;
+  const highCnt = vols.filter(v => {
+    const st = String(v && v.status || '');
+    return st === 'warn' || st === 'disk_low';
+  }).length;
+
+  if (chips) {
+    chips.appendChild(_usbhPill('accent', 'Total: ' + _opsFmtMb(data.total_mb || 0)));
+    chips.appendChild(_usbhPill('neutral', String(vols.length) + (vols.length === 1 ? ' volume' : ' volumes')));
+    chips.appendChild(_usbhPill('neutral', String(checked.length) + ' phone' + (checked.length === 1 ? '' : 's') + ' checked'));
+    if (skipped.length) chips.appendChild(_usbhPill('warn', String(skipped.length) + ' skipped'));
+    if (overCnt > 0) chips.appendChild(_usbhPill('bad', String(overCnt) + ' over quota'));
+    else if (highCnt > 0) chips.appendChild(_usbhPill('warn', String(highCnt) + ' high'));
+  }
+
+  if (!vols.length) {
+    box.textContent = 'No persistent app volumes reported across checked phones.';
+  } else {
+    const tbl = _usbhEl('table', 'svc-table ops-vol-table');
+    const thead = document.createElement('thead');
+    const htr = document.createElement('tr');
+    for (const lbl of ['App', 'Size', 'Usage', 'Mount free', 'Status']) {
+      htr.appendChild(_usbhEl('th', '', lbl));
+    }
+    thead.appendChild(htr);
+    tbl.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (const v of vols) {
+      if (!v || typeof v !== 'object') continue;
+      const tr = document.createElement('tr');
+
+      const tdApp = document.createElement('td');
+      tdApp.setAttribute('data-label', 'App');
+      tdApp.appendChild(_usbhEl('strong', 'mono', String(v.app || '?')));
+      if (v.node_id) {
+        tdApp.appendChild(document.createTextNode(' '));
+        tdApp.appendChild(_usbhPill('neutral', String(v.node_id)));
+      }
+      if (v.truncated) {
+        tdApp.appendChild(_usbhEl('div', 'ops-vol-sub', 'Scan capped (large volume)'));
+      }
+      tr.appendChild(tdApp);
+
+      const tdSize = document.createElement('td');
+      tdSize.setAttribute('data-label', 'Size');
+      tdSize.appendChild(_usbhEl('div', 'mono', _opsFmtMb(v.mb ?? ((Number(v.bytes) || 0) / (1024 * 1024)))));
+      const fc = Number(v.file_count);
+      if (Number.isFinite(fc)) {
+        tdSize.appendChild(_usbhEl('div', 'ops-vol-sub', String(fc) + (fc === 1 ? ' file' : ' files')));
+      }
+      tr.appendChild(tdSize);
+
+      const status = String(v.status || 'ok').toLowerCase();
+      const quotaMb = Number(v.quota_mb || 0);
+      const quotaPct = Number(v.quota_pct);
+      const mountUsedPct = Number(v.mount_used_pct);
+      let barPct = 0;
+      let barSub = '';
+      if (quotaMb > 0 && Number.isFinite(quotaPct)) {
+        barPct = Math.max(0, Math.min(100, quotaPct));
+        barSub = quotaPct.toFixed(0) + '% of ' + _opsFmtMb(quotaMb) + ' quota';
+      } else if (Number.isFinite(mountUsedPct)) {
+        barPct = Math.max(0, Math.min(100, mountUsedPct));
+        barSub = mountUsedPct.toFixed(0) + '% of mount';
+      }
+      let barTone = 'disk';
+      if (status === 'over_quota' || status === 'disk_low') barTone = 'bad';
+      else if (status === 'warn') barTone = 'warn';
+      else if (quotaMb > 0) barTone = 'ok';
+
+      const tdUsage = document.createElement('td');
+      tdUsage.setAttribute('data-label', 'Usage');
+      const wrap = _usbhEl('div', 'ops-vol-bar-wrap');
+      const bar = _usbhEl('div', 'bar ' + barTone);
+      const fill = document.createElement('span');
+      fill.style.width = barPct.toFixed(1) + '%';
+      bar.appendChild(fill);
+      wrap.appendChild(bar);
+      if (barSub) wrap.appendChild(_usbhEl('div', 'ops-vol-sub', barSub));
+      tdUsage.appendChild(wrap);
+      tr.appendChild(tdUsage);
+
+      const tdFree = document.createElement('td');
+      tdFree.setAttribute('data-label', 'Mount free');
+      const freeMb = Number(v.mount_free_mb);
+      const totalMb = Number(v.mount_total_mb);
+      tdFree.appendChild(_usbhEl('div', 'mono', Number.isFinite(freeMb) ? (_opsFmtMb(freeMb) + ' free') : '-'));
+      if (Number.isFinite(totalMb) && totalMb > 0) {
+        tdFree.appendChild(_usbhEl('div', 'ops-vol-sub', 'of ' + _opsFmtMb(totalMb)));
+      }
+      tr.appendChild(tdFree);
+
+      const tdStatus = document.createElement('td');
+      tdStatus.setAttribute('data-label', 'Status');
+      if (status === 'over_quota') tdStatus.appendChild(_usbhPill('bad', 'Over quota'));
+      else if (status === 'disk_low') tdStatus.appendChild(_usbhPill('bad', 'High · Disk low'));
+      else if (status === 'warn') tdStatus.appendChild(_usbhPill('warn', 'High'));
+      else tdStatus.appendChild(_usbhPill('ok', 'OK'));
+      tr.appendChild(tdStatus);
+
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    box.appendChild(tbl);
+  }
+
+  for (const w of warns) {
+    box.appendChild(_usbhEl('div', 'hint', 'Warning: ' + String(w)));
+  }
+}
+
+async function loadAppVolumes() {
+  const box = document.getElementById('ops-volumes-list');
+  if (!getToken()) {
+    if (box) { box.replaceChildren(); box.textContent = 'Log in (top of the page) to inspect per-app storage volumes and quotas.'; }
+    return;
+  }
+  const guard = appRequestGuard();
+  const quotaInp = document.getElementById('ops-volumes-quota');
+  const rawQuota = quotaInp ? String(quotaInp.value || '').trim() : '';
+  let url = '/api/storage/volumes';
+  if (rawQuota) {
+    const parsedQ = Number(rawQuota);
+    if (!Number.isFinite(parsedQ) || parsedQ <= 0) {
+      showToast('Quota override must be a positive number in MB.', 'bad');
+      return;
+    }
+    url += '?quota_mb=' + encodeURIComponent(String(parsedQ));
+  }
+  try {
+    const r = await apiFetch(url, { timeoutMs: 12000 });
+    const data = await readJsonSafe(r);
+    if (!guard()) return;
+    if (r.status === 401 || r.status === 429) {
+      handleAuthFailure(r.status, data && data.retry_after_sec);
+      return;
+    }
+    renderAppVolumes(data || { error: 'HTTP ' + r.status });
+  } catch (e) {
+    if (!guard()) return;
+    renderAppVolumes({ error: e && e.message ? e.message : String(e) });
+  }
+}
+
+function renderSelfTestResults(data) {
+  const pill = document.getElementById('ops-selftest-pill');
+  const summary = document.getElementById('ops-selftest-summary');
+  const box = document.getElementById('ops-selftest-results');
+  const btnDry = document.getElementById('btn-selftest-dry');
+  const btnFull = document.getElementById('btn-selftest-full');
+  const lockBanner = document.getElementById('ops-diag-lockout-banner');
+
+  if (!box) return;
+  if (lockBanner && data && typeof data.dashboard_require_auth === 'boolean') {
+    lockBanner.classList.toggle('hidden', data.dashboard_require_auth);
+  }
+  if (summary) summary.replaceChildren();
+  box.replaceChildren();
+
+  if (!data || typeof data !== 'object') {
+    if (pill) { pill.textContent = 'Idle'; pill.className = 'pill neutral'; }
+    box.textContent = 'No self-test has been run yet.';
+    return;
+  }
+
+  const running = Boolean(data.running);
+  if (btnDry) btnDry.disabled = running;
+  if (btnFull) btnFull.disabled = running;
+
+  if (pill) {
+    if (running) { pill.textContent = 'Running...'; pill.className = 'pill accent'; }
+    else if (data.ok === true) { pill.textContent = 'Passed'; pill.className = 'pill ok'; }
+    else if (data.ok === false) { pill.textContent = 'Failed'; pill.className = 'pill bad'; }
+    else { pill.textContent = 'Idle'; pill.className = 'pill neutral'; }
+  }
+
+  const steps = Array.isArray(data.steps) ? data.steps : [];
+  if (summary && (running || data.finished_at || steps.length)) {
+    summary.appendChild(_usbhPill('neutral', data.dry_run ? 'Mode: Dry-Run' : 'Mode: Full'));
+    if (data.node) summary.appendChild(_usbhPill('neutral', 'Node: ' + String(data.node)));
+    summary.appendChild(_usbhPill('ok', 'PASS: ' + String(data.passed || 0)));
+    summary.appendChild(_usbhPill((data.failed || 0) > 0 ? 'bad' : 'neutral', 'FAIL: ' + String(data.failed || 0)));
+    summary.appendChild(_usbhPill('neutral', 'SKIP: ' + String(data.skipped || 0)));
+  }
+
+  if (data.error) {
+    box.appendChild(_usbhEl('div', 'ops-step-row', 'Error: ' + String(data.error)));
+  }
+
+  if (!steps.length) {
+    if (!data.error) {
+      box.textContent = running ? 'Self-test is running...' : 'No self-test run yet. Click Dry-Run Self-Test or Full Self-Test above.';
+    }
+    return;
+  }
+
+  const list = _usbhEl('div', 'ops-step-list');
+  for (const st of steps) {
+    if (!st || typeof st !== 'object') continue;
+    const row = _usbhEl('div', 'ops-step-row');
+    const head = _usbhEl('div', 'ops-step-head');
+    const status = String(st.status || 'SKIP').toUpperCase();
+    const tone = status === 'PASS' ? 'ok' : (status === 'FAIL' ? 'bad' : 'warn');
+    head.appendChild(_usbhPill(tone, status));
+    head.appendChild(_usbhEl('strong', '', String(st.step || 'Check')));
+    if (st.node) head.appendChild(_usbhPill('neutral', String(st.node)));
+    row.appendChild(head);
+
+    if (st.detail) {
+      row.appendChild(_usbhEl('div', 'ops-step-detail', String(st.detail)));
+    }
+    if (st.fix) {
+      const fixWrap = _usbhEl('div', 'ops-step-fix');
+      fixWrap.appendChild(_usbhEl('span', 'mono', 'Fix: ' + String(st.fix)));
+      const cmd = _opsExtractFixCommand(st.fix);
+      const cpBtn = _usbhEl('button', 'small', 'Copy fix');
+      cpBtn.type = 'button';
+      cpBtn.onclick = () => copyText(cmd, 'Fix command copied');
+      fixWrap.appendChild(cpBtn);
+      row.appendChild(fixWrap);
+    }
+    list.appendChild(row);
+  }
+  box.appendChild(list);
+}
+
+async function loadSelfTestStatus() {
+  if (!getToken()) return;
+  const guard = appRequestGuard();
+  try {
+    const r = await apiFetch('/api/selftest', { timeoutMs: 10000 });
+    const data = await readJsonSafe(r);
+    if (!guard()) return;
+    if (r.status === 401 || r.status === 429) {
+      handleAuthFailure(r.status, data && data.retry_after_sec);
+      return;
+    }
+    if (!data) return;
+    renderSelfTestResults(data);
+    clearTimeout(_selftestPollTimer);
+    _selftestPollTimer = null;
+    if (data.running) {
+      _selftestPollTimer = setTimeout(() => { if (guard()) loadSelfTestStatus(); }, 1000);
+    }
+  } catch (_e) {
+    /* keep last rendered status on transient error */
+  }
+}
+
+async function startSelfTestUi(dryRun) {
+  const guard = appRequestGuard();
+  const nodeSel = document.getElementById('ops-selftest-node');
+  const payload = { dry_run: Boolean(dryRun) };
+  if (nodeSel && nodeSel.value) payload.node = nodeSel.value;
+
+  const data = await authPost('/api/selftest', payload);
+  if (!guard()) return;
+  if (data.error) {
+    showToast('Self-test: ' + String(data.error), 'bad');
+    if (String(data.error).toLowerCase().includes('already running')) loadSelfTestStatus();
+    return;
+  }
+  showToast(dryRun ? 'Dry-run self-test started.' : 'Full cluster self-test started.', 'ok');
+  renderSelfTestResults(data);
+  clearTimeout(_selftestPollTimer);
+  _selftestPollTimer = setTimeout(() => { if (guard()) loadSelfTestStatus(); }, 1000);
+}
+
+function renderSensorsList(data) {
+  const box = document.getElementById('ops-sensors-list');
+  if (!box) return;
+  box.replaceChildren();
+  if (!data || typeof data !== 'object' || data.error) {
+    box.textContent = data && data.error ? ('Error loading sensors: ' + String(data.error)) : 'No sensor data available.';
+    return;
+  }
+  const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+  const kinds = Array.isArray(data.kinds) && data.kinds.length ? data.kinds : ['camera', 'imu', 'oled'];
+  if (!nodes.length) {
+    box.textContent = 'No cluster nodes configured yet.';
+    return;
+  }
+  const grid = _usbhEl('div', 'ops-sensor-grid');
+  for (const nd of nodes) {
+    if (!nd || typeof nd !== 'object') continue;
+    const card = _usbhEl('div', 'ops-sensor-node');
+    const head = _usbhEl('div', 'ops-step-head');
+    head.appendChild(_usbhEl('strong', 'mono', String(nd.node_id || '?')));
+    if (nd.online === true) head.appendChild(_usbhPill('ok', 'online'));
+    else if (nd.online === false) head.appendChild(_usbhPill('bad', 'offline'));
+    card.appendChild(head);
+
+    const pills = _usbhEl('div', 'ops-sensor-pills');
+    const sensors = (nd.sensors && typeof nd.sensors === 'object') ? nd.sensors : {};
+    for (const kind of kinds) {
+      const s = sensors[kind] || {};
+      const state = String(s.state || (s.running ? 'running' : (s.enabled ? 'enabled' : 'off'))).toLowerCase();
+      let tone = 'neutral';
+      let label = String(kind) + ': off';
+      if (s.running || state === 'running') { tone = 'ok'; label = String(kind) + ': running'; }
+      else if (state === 'error') { tone = 'bad'; label = String(kind) + ': error'; }
+      else if (s.enabled || state === 'configured' || state === 'stopped') { tone = 'warn'; label = String(kind) + ': ' + state; }
+      const p = _usbhPill(tone, label);
+      if (s.target) p.title = 'Target: ' + String(s.target);
+      pills.appendChild(p);
+    }
+    card.appendChild(pills);
+
+    for (const kind of kinds) {
+      const s = sensors[kind];
+      if (s && s.target) {
+        card.appendChild(_usbhEl('div', 'ops-vol-sub mono', String(kind) + ' -> ' + String(s.target)));
+      }
+    }
+    grid.appendChild(card);
+  }
+  box.appendChild(grid);
+}
+
+async function loadSensorsStatus() {
+  if (!getToken()) return;
+  const guard = appRequestGuard();
+  try {
+    const r = await apiFetch('/api/sensors', { timeoutMs: 10000 });
+    const data = await readJsonSafe(r);
+    if (!guard()) return;
+    if (r.status === 401 || r.status === 429) {
+      handleAuthFailure(r.status, data && data.retry_after_sec);
+      return;
+    }
+    renderSensorsList(data || { error: 'HTTP ' + r.status });
+  } catch (e) {
+    if (!guard()) return;
+    renderSensorsList({ error: e && e.message ? e.message : String(e) });
+  }
+}
+
+function renderBenchResults(data) {
+  const pill = document.getElementById('ops-bench-pill');
+  const box = document.getElementById('ops-bench-results');
+  const btn = document.getElementById('btn-bench-run');
+  const lockBanner = document.getElementById('ops-diag-lockout-banner');
+
+  if (!box) return;
+  if (lockBanner && data && typeof data.dashboard_require_auth === 'boolean') {
+    lockBanner.classList.toggle('hidden', data.dashboard_require_auth);
+  }
+  box.replaceChildren();
+  if (!data || typeof data !== 'object') {
+    if (pill) { pill.textContent = 'Idle'; pill.className = 'pill neutral'; }
+    box.textContent = 'No quick benchmark run yet.';
+    return;
+  }
+
+  const running = Boolean(data.running);
+  if (btn) btn.disabled = running;
+  if (pill) {
+    if (running) { pill.textContent = 'Running...'; pill.className = 'pill accent'; }
+    else if (data.ok === true) { pill.textContent = 'Done (' + String(data.mode || 'bench') + ')'; pill.className = 'pill ok'; }
+    else if (data.ok === false) { pill.textContent = 'Failed'; pill.className = 'pill bad'; }
+    else { pill.textContent = 'Idle'; pill.className = 'pill neutral'; }
+  }
+
+  if (data.error) {
+    box.appendChild(_usbhEl('div', 'ops-step-row', 'Error: ' + String(data.error)));
+  }
+
+  const res = data.results;
+  const rows = (res && Array.isArray(res.rows)) ? res.rows : [];
+  if (!rows.length) {
+    if (!data.error) {
+      box.textContent = running ? ('Running ' + String(data.mode || '') + ' benchmark...') : 'Choose ping, cpu, or usb_vs_wifi and click Run Benchmark.';
+    }
+    return;
+  }
+
+  const tbl = _usbhEl('table', 'svc-table');
+  const thead = document.createElement('thead');
+  const htr = document.createElement('tr');
+  for (const lbl of ['Target', 'Metric', 'Result', 'Detail', 'Status']) {
+    htr.appendChild(_usbhEl('th', '', lbl));
+  }
+  thead.appendChild(htr);
+  tbl.appendChild(thead);
+
+  const tbody = document.createElement('tbody');
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const tr = document.createElement('tr');
+    const tdTarget = _usbhEl('td', 'mono', String(row.target || '-'));
+    tdTarget.setAttribute('data-label', 'Target');
+    tr.appendChild(tdTarget);
+
+    const tdMetric = _usbhEl('td', '', String(row.metric || '-'));
+    tdMetric.setAttribute('data-label', 'Metric');
+    tr.appendChild(tdMetric);
+
+    const tdVal = _usbhEl('td', 'mono', String(row.value || '-'));
+    tdVal.setAttribute('data-label', 'Result');
+    tr.appendChild(tdVal);
+
+    const tdDet = _usbhEl('td', 'hint', String(row.detail || ''));
+    tdDet.setAttribute('data-label', 'Detail');
+    tr.appendChild(tdDet);
+
+    const tdSt = document.createElement('td');
+    tdSt.setAttribute('data-label', 'Status');
+    tdSt.appendChild(_usbhPill(row.ok ? 'ok' : 'bad', row.ok ? 'OK' : 'Fail'));
+    tr.appendChild(tdSt);
+
+    tbody.appendChild(tr);
+  }
+  tbl.appendChild(tbody);
+  box.appendChild(tbl);
+}
+
+async function loadBenchStatus() {
+  if (!getToken()) return;
+  const guard = appRequestGuard();
+  try {
+    const r = await apiFetch('/api/bench', { timeoutMs: 10000 });
+    const data = await readJsonSafe(r);
+    if (!guard()) return;
+    if (r.status === 401 || r.status === 429) {
+      handleAuthFailure(r.status, data && data.retry_after_sec);
+      return;
+    }
+    if (!data) return;
+    renderBenchResults(data);
+    clearTimeout(_benchPollTimer);
+    _benchPollTimer = null;
+    if (data.running) {
+      _benchPollTimer = setTimeout(() => { if (guard()) loadBenchStatus(); }, 800);
+    }
+  } catch (_e) {
+    /* keep last rendered status on transient error */
+  }
+}
+
+async function startBenchUi() {
+  const guard = appRequestGuard();
+  const modeSel = document.getElementById('ops-bench-mode');
+  const nodeSel = document.getElementById('ops-bench-node');
+  const mode = (modeSel && modeSel.value) ? modeSel.value : 'ping';
+  const payload = { mode };
+  if (nodeSel && nodeSel.value) payload.node = nodeSel.value;
+
+  const data = await authPost('/api/bench', payload);
+  if (!guard()) return;
+  if (data.error) {
+    showToast('Benchmark: ' + String(data.error), 'bad');
+    if (String(data.error).toLowerCase().includes('already running')) loadBenchStatus();
+    return;
+  }
+  showToast('Quick benchmark (' + mode + ') started.', 'ok');
+  renderBenchResults(data);
+  clearTimeout(_benchPollTimer);
+  _benchPollTimer = setTimeout(() => { if (guard()) loadBenchStatus(); }, 800);
+}
+
+async function loadOpsDiagnosticsPanel() {
+  _opsPopulateNodePickers();
+  if (!getToken()) return;
+  await Promise.all([
+    loadSelfTestStatus(),
+    loadSensorsStatus(),
+    loadBenchStatus(),
+  ]);
+}
+
 function refreshAll() {
   refreshLive({ fresh: true });
   if (document.getElementById('panel-overview')?.classList.contains('active') && getToken()) {
@@ -15020,6 +16118,7 @@ function refreshAll() {
   }
   if (document.getElementById('panel-apps')?.classList.contains('active')) {
     loadDeployedServices();
+    loadAppVolumes();
     loadReliabilityPanel();
     loadAppUpgrades();
     loadRadiosPanel();
@@ -15036,6 +16135,7 @@ function refreshAll() {
       loadSafetySettings();
       loadThermalControls();
       loadAutoUpdateSection();
+      loadOpsDiagnosticsPanel();
     }
   }
   if (document.getElementById('panel-setup').classList.contains('active') && getToken()) {
@@ -15313,6 +16413,31 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         self.reliability_jobs: dict[str, dict[str, Any]] = {}  # dashboard-started backup/verify/restore per app
         self.reliability_jobs_lock = threading.Lock()
         self.offsite_test_lock = threading.Lock()  # one connection test at a time
+        self._selftest_lock = threading.Lock()
+        self._selftest_state: dict[str, Any] = {
+            "running": False,
+            "started_at": None,
+            "finished_at": None,
+            "dry_run": True,
+            "node": None,
+            "ok": None,
+            "passed": 0,
+            "failed": 0,
+            "skipped": 0,
+            "steps": [],
+            "error": "",
+        }
+        self._bench_lock = threading.Lock()
+        self._bench_state: dict[str, Any] = {
+            "running": False,
+            "started_at": None,
+            "finished_at": None,
+            "mode": "",
+            "node": None,
+            "ok": None,
+            "results": None,
+            "error": "",
+        }
         self.adb_rndis_hook = AdbRndisRecoveryHook(
             self.autoupdate_engine.state_dir,
             enabled=bool(getattr(controller.config.usb_watchdog, "enabled", False)),
@@ -16635,6 +17760,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/ingress/tls",
             "/api/ingress/caddyfile",
             "/api/storage/audit",
+            "/api/storage/volumes",
+            "/api/selftest",
+            "/api/sensors",
+            "/api/bench",
             "/api/apps/digests",
             "/api/logs/recent",
             "/api/logs/stream",
@@ -16696,6 +17825,74 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self._send(HTTPStatus.OK, "application/json", raw)
             elif path == "/api/apps/digests":
                 self._send_json(HTTPStatus.OK, self.server.image_digest_report())
+            elif path == "/api/storage/volumes":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                quota_mb: float | None = None
+                if "quota_mb" in qs:
+                    vals = qs.get("quota_mb") or []
+                    if len(vals) != 1 or not str(vals[0]).strip():
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "quota_mb must be a positive number"})
+                        return
+                    try:
+                        parsed_q = float(str(vals[0]).strip())
+                    except ValueError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "quota_mb must be a positive number"})
+                        return
+                    if not math.isfinite(parsed_q) or parsed_q <= 0.0:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "quota_mb must be a positive finite number"})
+                        return
+                    quota_mb = parsed_q
+                collect_fn = getattr(self.server.controller, "collect_app_volume_usage", None)
+                if not callable(collect_fn):
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "volumes": [],
+                            "nodes_checked": [],
+                            "nodes_skipped": [],
+                            "warnings": [],
+                            "total_bytes": 0,
+                            "total_mb": 0.0,
+                            "supported": False,
+                        },
+                    )
+                    return
+                secrets_to_mask = _collect_cluster_secrets(self.server.controller)
+                try:
+                    raw_vol = collect_fn(quota_mb=quota_mb)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": _redact_ops_text(exc, secrets_to_mask, limit=240)})
+                    return
+                self._send_json(HTTPStatus.OK, _sanitize_volume_report(raw_vol, secrets_to_mask))
+            elif path == "/api/selftest":
+                with self.server._selftest_lock:
+                    st_copy = copy.deepcopy(self.server._selftest_state)
+                st_copy["dashboard_require_auth"] = self.server.login_required()
+                self._send_json(HTTPStatus.OK, st_copy)
+            elif path == "/api/sensors":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                node_filter: str | None = None
+                if "node_id" in qs:
+                    vals = qs.get("node_id") or []
+                    if len(vals) != 1 or not str(vals[0]).strip():
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected one valid node_id"})
+                        return
+                    try:
+                        node_filter = validate_node_id(str(vals[0]).strip())
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                    with self.server.controller.config_lock:
+                        known_ids = {n.id for n in self.server.controller.config.nodes}
+                    if node_filter not in known_ids:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown node: {node_filter}"})
+                        return
+                self._send_json(HTTPStatus.OK, _build_sensors_report(self.server, node_id=node_filter))
+            elif path == "/api/bench":
+                with self.server._bench_lock:
+                    b_copy = copy.deepcopy(self.server._bench_state)
+                b_copy["dashboard_require_auth"] = self.server.login_required()
+                self._send_json(HTTPStatus.OK, b_copy)
             elif path == "/api/logs/recent":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=False)
                 node_q = (qs.get("node_id") or [""])[0].strip() or None
@@ -17418,6 +18615,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/nodes/no-battery",
             "/api/ingress/hostname/register",
             "/api/ingress/hostname/remove",
+            "/api/selftest",
+            "/api/bench",
         }
         if path not in valid_paths:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -20221,6 +21420,223 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "removed": removed, "hostname": hostname})
+
+        elif path == "/api/selftest":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            raw_dry = body.get("dry_run", True)
+            if raw_dry is None:
+                dry_run = True
+            elif isinstance(raw_dry, bool):
+                dry_run = raw_dry
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "dry_run must be true or false"})
+                return
+            raw_node = body.get("node")
+            node_id: str | None = None
+            if raw_node is not None and raw_node != "":
+                if not isinstance(raw_node, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "node must be a valid node_id string"})
+                    return
+                try:
+                    node_id = validate_node_id(raw_node.strip())
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                with ctrl.config_lock:
+                    known_ids = {n.id for n in ctrl.config.nodes}
+                if node_id not in known_ids:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown node: {node_id}"})
+                    return
+
+            started_at = int(time.time())
+            with self.server._selftest_lock:
+                if self.server._selftest_state.get("running"):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "A cluster self-test is already running"})
+                    return
+                self.server._selftest_state = {
+                    "running": True,
+                    "started_at": started_at,
+                    "finished_at": None,
+                    "dry_run": dry_run,
+                    "node": node_id,
+                    "ok": None,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "steps": [],
+                    "error": "",
+                }
+                initial_copy = copy.deepcopy(self.server._selftest_state)
+
+            secrets_to_mask = _collect_cluster_secrets(ctrl)
+            cfg_path = self.server.config_path
+
+            def _on_selftest_step(step_dict: dict[str, str]) -> None:
+                with self.server._selftest_lock:
+                    st = self.server._selftest_state
+                    if st.get("started_at") != started_at:
+                        return
+                    st["steps"].append(step_dict)
+                    status_val = step_dict.get("status")
+                    if status_val == "PASS":
+                        st["passed"] = int(st.get("passed") or 0) + 1
+                    elif status_val == "FAIL":
+                        st["failed"] = int(st.get("failed") or 0) + 1
+                    else:
+                        st["skipped"] = int(st.get("skipped") or 0) + 1
+
+            def _run_selftest_bg() -> None:
+                try:
+                    res = _execute_dashboard_selftest(
+                        ctrl,
+                        config_path=cfg_path,
+                        dry_run=dry_run,
+                        node_id=node_id,
+                        on_step=_on_selftest_step,
+                        secrets_to_mask=secrets_to_mask,
+                    )
+                    with self.server._selftest_lock:
+                        self.server._selftest_state = {
+                            "running": False,
+                            "started_at": started_at,
+                            "finished_at": int(time.time()),
+                            "dry_run": dry_run,
+                            "node": node_id,
+                            "ok": bool(res["ok"]),
+                            "passed": int(res["passed"]),
+                            "failed": int(res["failed"]),
+                            "skipped": int(res["skipped"]),
+                            "steps": list(res["steps"]),
+                            "error": "",
+                        }
+                except Exception as exc:
+                    err_msg = _redact_ops_text(exc, secrets_to_mask, limit=300)
+                    LOG.error("Dashboard selftest failed: %s", err_msg)
+                    with self.server._selftest_lock:
+                        prev_steps = list(self.server._selftest_state.get("steps") or [])
+                        self.server._selftest_state = {
+                            "running": False,
+                            "started_at": started_at,
+                            "finished_at": int(time.time()),
+                            "dry_run": dry_run,
+                            "node": node_id,
+                            "ok": False,
+                            "passed": sum(1 for s in prev_steps if s.get("status") == "PASS"),
+                            "failed": sum(1 for s in prev_steps if s.get("status") == "FAIL"),
+                            "skipped": sum(1 for s in prev_steps if s.get("status") == "SKIP"),
+                            "steps": prev_steps,
+                            "error": err_msg,
+                        }
+
+            thread = threading.Thread(target=_run_selftest_bg, name="dash-selftest", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                with self.server._selftest_lock:
+                    self.server._selftest_state["running"] = False
+                    self.server._selftest_state["finished_at"] = int(time.time())
+                    self.server._selftest_state["ok"] = False
+                    self.server._selftest_state["error"] = "Unable to start background thread"
+                raise
+            initial_copy["started"] = True
+            initial_copy["dashboard_require_auth"] = self.server.login_required()
+            self._send_json(HTTPStatus.ACCEPTED, initial_copy)
+
+        elif path == "/api/bench":
+            if not self._require_strict_dashboard_auth_lock():
+                return
+            raw_mode = body.get("mode", "ping")
+            if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in _VALID_BENCH_MODES:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "mode must be one of: ping, cpu, usb_vs_wifi"},
+                )
+                return
+            mode = raw_mode.strip().lower()
+            raw_node = body.get("node")
+            node_id: str | None = None
+            if raw_node is not None and raw_node != "":
+                if not isinstance(raw_node, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "node must be a valid node_id string"})
+                    return
+                try:
+                    node_id = validate_node_id(raw_node.strip())
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                with ctrl.config_lock:
+                    known_ids = {n.id for n in ctrl.config.nodes}
+                if node_id not in known_ids:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown node: {node_id}"})
+                    return
+
+            started_at = int(time.time())
+            with self.server._bench_lock:
+                if self.server._bench_state.get("running"):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "A benchmark is already running"})
+                    return
+                self.server._bench_state = {
+                    "running": True,
+                    "started_at": started_at,
+                    "finished_at": None,
+                    "mode": mode,
+                    "node": node_id,
+                    "ok": None,
+                    "results": None,
+                    "error": "",
+                }
+                initial_copy = copy.deepcopy(self.server._bench_state)
+
+            secrets_to_mask = _collect_cluster_secrets(ctrl)
+
+            def _run_bench_bg() -> None:
+                try:
+                    ok, results = _execute_dashboard_bench(
+                        ctrl,
+                        mode=mode,
+                        node_id=node_id,
+                        secrets_to_mask=secrets_to_mask,
+                    )
+                    with self.server._bench_lock:
+                        self.server._bench_state = {
+                            "running": False,
+                            "started_at": started_at,
+                            "finished_at": int(time.time()),
+                            "mode": mode,
+                            "node": node_id,
+                            "ok": bool(ok),
+                            "results": results,
+                            "error": "",
+                        }
+                except Exception as exc:
+                    err_msg = _redact_ops_text(exc, secrets_to_mask, limit=300)
+                    LOG.error("Dashboard benchmark (%s) failed: %s", mode, err_msg)
+                    with self.server._bench_lock:
+                        self.server._bench_state = {
+                            "running": False,
+                            "started_at": started_at,
+                            "finished_at": int(time.time()),
+                            "mode": mode,
+                            "node": node_id,
+                            "ok": False,
+                            "results": None,
+                            "error": err_msg,
+                        }
+
+            thread = threading.Thread(target=_run_bench_bg, name=f"dash-bench-{mode}", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                with self.server._bench_lock:
+                    self.server._bench_state["running"] = False
+                    self.server._bench_state["finished_at"] = int(time.time())
+                    self.server._bench_state["ok"] = False
+                    self.server._bench_state["error"] = "Unable to start background thread"
+                raise
+            initial_copy["started"] = True
+            initial_copy["dashboard_require_auth"] = self.server.login_required()
+            self._send_json(HTTPStatus.ACCEPTED, initial_copy)
 
 
 def _collect_live(controller: MasterController) -> dict[str, Any]:
