@@ -12,8 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from phonecluster.app_split import parse_env_text, split_compose, write_split
 from phonecluster.apps import AppCatalog
@@ -22,6 +21,7 @@ from phonecluster.config import create_default_config
 from phonecluster.master import MasterController
 from phonecluster.stack_sync import export_cluster_stack
 
+REPO = Path(__file__).resolve().parents[1]
 HEAD = "services:\n  web:\n    image: example/web:1.0\n"
 
 # Each case has to be refused or read. In a process of its own, because a miss costs minutes or all of the memory.
