@@ -1,6 +1,7 @@
 """Backups, secrets and the standby copy against hostile input, wrong clocks and interrupted runs."""
 from __future__ import annotations
 
+import base64
 import gzip
 import io
 import os
@@ -21,7 +22,14 @@ from phonecluster.backup_verify import verify_backup_archive  # noqa: E402
 from phonecluster.config import NodeConfig  # noqa: E402
 from phonecluster.master import NodeSnapshot  # noqa: E402
 from phonecluster.secrets_store import EncryptedSecretsStore, reconcile_secret_hydration  # noqa: E402
-from phonecluster.state_vault import prune_old_snapshots, scan_snapshot_bytes  # noqa: E402
+from phonecluster.state_vault import (  # noqa: E402
+    StateVault,
+    create_worker_state_snapshot,
+    prune_old_snapshots,
+    scan_snapshot_bytes,
+    sha256_bytes,
+    store_received_backup_archive,
+)
 
 MB = 1024 * 1024
 
@@ -193,6 +201,65 @@ class WrongClockRetentionTests(OffsiteFixture):
             os.utime(path, (now - age * DAY, now - age * DAY))
         self.assertEqual(sorted(prune_old_snapshots(folder, keep_backups=3)),
                          ["snap-b-master.tar.gz", "snap-c-master.tar.gz"])
+
+
+class VaultTests(ClusterFixture):
+    """The snapshots of all phones (`pc apps backup`, and before every update)."""
+
+    PHONES = ("w1", "w2")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ctrl.config.nodes = [NodeConfig(id="master", host="127.0.0.1", role="master"),
+                                  *(NodeConfig(id=n, host="127.0.0.9", tier=3) for n in self.PHONES)]
+        self.ctrl.config.auto_update.keep_backups = 2
+        self.ctrl.config.auto_update.backup_target = "master"
+        self.apps = {n: {f"app-{n}": {"docker-data/f": n.encode()}} for n in self.PHONES}
+        self.offline: set = set()
+        self.restored: dict = {}
+        self.vault = StateVault(self.ctrl, config_path=self.cfg_path, repo_root=self.root / "repo",
+                                state_dir=self.root / "state", home_dir=self.root, worker_call_fn=self.phone)
+        self.seconds = 0
+        self._patch(time, "strftime", side_effect=self.stamp)
+
+    def stamp(self, _fmt, *_a) -> str:
+        self.seconds += 1  # every snapshot has its own second, as in real life
+        return f"20261225T{self.seconds // 60:04d}{self.seconds % 60:02d}Z"
+
+    def phone(self, node, path, payload, _timeout):
+        if node.id in self.offline:
+            return 503, {"error": "worker unreachable"}
+        if path == "/backup/snapshot":
+            from test_failover_backups import _FakeSupervisor
+
+            apps = self.apps[node.id]
+            sup = _FakeSupervisor(self.root, {a: {"deployment_id": "d"} for a in apps}, apps)
+            return 200, {"ok": True, **create_worker_state_snapshot(
+                snapshot_id=payload["snapshot_id"], node_id=node.id, supervisor=sup, backup_dir=None, store_local=False,
+                return_archive_b64=True, app_filter=payload["app_filter"])}
+        folder = self.root / f"disk-{node.id}"
+        if path == "/backup/receive":
+            return 200, store_received_backup_archive(
+                filename=payload["filename"], archive_b64=payload["archive_b64"], backup_dir=folder, min_free_disk_mb=1,
+                keep_backups=payload["keep_backups"])
+        if path == "/backup/fetch":
+            return 200, {"ok": True, "archive_b64": base64.b64encode(Path(payload["archive_path"]).read_bytes()).decode()}
+        self.restored[node.id] = base64.b64decode(payload["archive_b64"])
+        return 200, {"restored": True}
+
+    def there(self, snapshot: dict) -> list:
+        files = [loc.split(":")[-1] for w in snapshot["workers"].values() for loc in w["locations"]]
+        return [Path(f).is_file() for f in [snapshot["master"]["archive_path"], *files]]
+
+
+class VaultPhoneNamesTests(VaultTests):
+    PHONES = ("attic-1", "bath-2", "cellar-3", "kitchen-4")
+
+    def test_a_snapshot_of_phones_with_a_dash_in_their_name_is_kept_whole(self):
+        first, second = (self.vault.create_pre_update_snapshot() for _ in range(2))
+        self.assertEqual(self.there(first) + self.there(second), [True] * 10)
+        self.vault.create_pre_update_snapshot()
+        self.assertEqual(self.there(first), [False] * 5)
 
 
 if __name__ == "__main__":

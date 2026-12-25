@@ -1111,6 +1111,9 @@ def read_and_verify_snapshot_bytes(
     return manifest, entries, plain_tar
 
 
+_SNAPSHOT_TIME_RE = re.compile(r"snap-\d{8}T\d{6}Z(?=-)")
+
+
 def _archive_stem_and_group(filename: str) -> tuple[str, str]:
     """Return `(full_stem, logical_snapshot_id)` for a `snap-*.tar.gz[.pcenc]` archive filename."""
     if filename.endswith(".tar.gz.pcenc"):
@@ -1119,6 +1122,10 @@ def _archive_stem_and_group(filename: str) -> tuple[str, str]:
         stem = filename[: -len(".tar.gz")]
     else:
         stem = filename
+    # Only one snapshot runs at a time, so its second names it. A phone's name may have dashes, like the versions.
+    made = _SNAPSHOT_TIME_RE.match(stem)
+    if made:
+        return stem, made.group()
     # Strip trailing `-master` or `-<node_id>` so all archives from one cluster snapshot group together.
     if "-" in stem:
         prefix, suffix = stem.rsplit("-", 1)
