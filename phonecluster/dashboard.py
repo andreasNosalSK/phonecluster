@@ -1089,6 +1089,141 @@ function scriptMissing() {
   .login-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .login-row code { background: var(--surface-3); border-radius: 7px; padding: 3px 9px; user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; max-width: 100%; }
 
+  /* ---- Splitting an app or a model over phones ---- */
+  .split-card { max-width: 760px; }
+  .split-steps { display: flex; gap: 6px; list-style: none; margin: 2px 0 12px; padding: 0; font-size: 0.84rem; color: var(--muted); }
+  .split-steps li { flex: 1 1 0; padding: 0 0 5px; border-bottom: 3px solid var(--border); }
+  .split-steps li[aria-current] { color: var(--fg); font-weight: 700; border-color: var(--accent-fill); }
+  [data-theme="contrast"] .split-steps li:not([aria-current]) { border-color: #6b6b6b; }
+  #split-form .field { margin: 10px 0; }
+  #split-form textarea { width: 100%; }
+  #split-yaml { min-height: 210px; }
+  #split-env { min-height: 90px; }
+  .split-more { margin: 8px 0; font-size: 0.9rem; }
+  .split-more > summary { cursor: pointer; color: var(--accent); width: fit-content; padding: 3px 0; }
+  .split-more.warn { background: var(--warn-bg); border-radius: 12px; padding: 8px 13px; }
+  .split-more.warn > summary { color: var(--warn); font-weight: 700; }
+  .split-check { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; font-size: 0.9rem; overflow-wrap: anywhere; cursor: pointer; }
+  .split-check input { width: 1.05rem; height: 1.05rem; margin: 0.15em 0 0; flex: none; }
+  .split-error { background: var(--bad-bg); border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent); border-radius: 12px; padding: 10px 13px; margin: 10px 0; font-size: 0.9rem; }
+  .split-error-text { white-space: pre-line; overflow-wrap: anywhere; }
+  .split-parts-pick { border: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0 18px; }
+  .split-parts-pick legend { padding: 0; font-weight: 700; }
+  .split-problem { color: var(--bad); font-size: 0.88rem; overflow-wrap: anywhere; }
+  .split-actions { margin: 14px 0 0; }
+  .split-actions .primary { margin-left: auto; }
+  .split-foot { margin: 8px 0 0; }
+  .split-foot.split-problem { color: var(--bad); }
+  .split-summary { font-size: 1.1rem; margin: 4px 0 8px; overflow-wrap: anywhere; }
+  .split-summary:focus { outline: none; }
+  .split-phones, .split-parts { list-style: none; margin: 0; padding: 0; }
+  .split-phone { border: 1px solid var(--border); border-radius: 14px; background: var(--surface-3); padding: 11px 13px; margin: 0 0 10px; }
+  .split-phone.none { border: 1px dashed var(--bad); }
+  .split-phone-head { display: flex; align-items: center; gap: 11px; }
+  .split-phone-name { min-width: 0; line-height: 1.3; overflow-wrap: anywhere; }
+  .split-phone-name strong { display: block; font-family: var(--font-head); }
+  .split-phone-name .hint { margin: 0; font-size: 0.84rem; }
+  .split-handset { flex: none; width: 21px; height: 34px; border-radius: 6px; border: solid var(--shell); border-width: 5px 3px 7px; background: var(--lcd); }
+  [data-theme="contrast"] .split-handset { border-color: var(--shell-hi); }
+  .split-phone.none .split-handset { background: var(--lcd-off); transform: rotate(-6deg); }
+  .split-bar { display: flex; gap: 2px; height: 9px; margin: 9px 0 2px; border-radius: 5px; overflow: hidden; background: var(--surface-2); }
+  .split-bar span { background: var(--c-mem); }
+  .split-bar.over span { background: var(--bad); }
+  .split-part { display: flex; gap: 11px; padding: 10px 0 0; margin-top: 10px; border-top: 1px solid var(--border); }
+  .split-part.plain { border: none; margin: 0; padding-top: 6px; }
+  .split-part .app-icon { width: 34px; height: 34px; border-radius: 10px; font-size: 0.82rem; flex: none; }
+  .split-part-main { min-width: 0; flex: 1; }
+  .split-part-main > .hint { margin: 0; overflow-wrap: anywhere; font-size: 0.82rem; }
+  .split-part-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+  .split-part-top .hint { margin: 0; }
+  .split-facts { font-size: 0.86rem; overflow-wrap: anywhere; margin-top: 2px; }
+  .split-part .split-more { margin: 3px 0 0; font-size: 0.86rem; }
+  .split-tune { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 20px; padding: 4px 0; }
+  .split-tune .field { width: 150px; }
+  .split-skipped .split-check { padding: 0; }
+  .split-layers { display: flex; gap: 3px; margin: 6px 0 14px; }
+  .split-layers span { flex: 1 1 0; min-width: 42px; overflow: hidden; background: var(--lcd); color: var(--lcd-ink); padding: 7px 9px; line-height: 1.25; }
+  .split-layers span:first-child { border-radius: 10px 0 0 10px; } .split-layers span:last-child { border-radius: 0 10px 10px 0; }
+  .split-layers span:only-child { border-radius: 10px; }
+  .split-layers b { display: block; font: 700 1.1rem/1.2 var(--font-head); }
+  .split-layers i { display: block; font-style: normal; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .split-asks { margin: 10px 0 0; }
+
+  /* ---- Cluster map ---- */
+  .topo-problems { list-style: none; margin: 0 0 12px; padding: 0; font-size: 0.92rem; }
+  .topo-problems li { padding: 3px 0 3px 17px; position: relative; overflow-wrap: anywhere; }
+  .topo-problems li::before { content: ''; position: absolute; left: 0; top: 0.72em; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
+  .topo-problems li.bad::before { background: var(--bad); border-radius: 2px; }
+  .topo-problems li.warn::before { background: var(--warn); }
+  .topo-legend { display: flex; flex-wrap: wrap; gap: 3px 18px; margin: 10px 0 0; font-size: 0.82rem; color: var(--muted); }
+  .topo-legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .topo-legend i { width: 24px; border-top: 3px solid var(--shell-hi); }
+  .topo-legend i.wifi { border-top-style: dotted; }
+  .topo-legend i.need { border-top: 2px solid var(--accent); }
+  .topo-legend i.bad { border-top: 2px dashed var(--bad); }
+  .topo-svg { display: block; max-width: 100%; font-family: var(--font-ui); touch-action: manipulation; }
+  .topo-svg text { font-size: 12px; pointer-events: none; user-select: none; -webkit-user-select: none; }
+  .topo-svg .mid { text-anchor: middle; }
+  .topo-svg .shell { fill: var(--shell); stroke: var(--shell-hi); }
+  .topo-svg .part { fill: var(--shell-hi); }
+  .topo-svg .pins { stroke: var(--shell-hi); stroke-width: 4; stroke-dasharray: 3 3; }
+  .topo-svg .scr { fill: var(--scr); }
+  .topo-svg .ink { fill: var(--ink); }
+  .topo-svg .strong, .topo-svg .name { font-weight: 700; font-size: 13px; font-family: var(--font-head); }
+  .topo-svg .small { font-size: 11px; font-weight: 600; }
+  .topo-svg .glyph { fill: none; stroke: var(--ink); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .topo-svg .fill { fill: var(--ink); }
+  .topo-master, .topo-phone { --scr: var(--lcd); --ink: var(--lcd-ink); }
+  .topo-phone.warm { --scr: var(--lcd-warm); }
+  .topo-phone.off { --scr: var(--lcd-off); --ink: var(--fg); }
+  .topo-svg .name, .topo-svg .state { paint-order: stroke; stroke: var(--surface); stroke-width: 5; stroke-linejoin: round; }
+  .topo-svg .name { fill: var(--fg); }
+  .topo-svg .state { fill: var(--muted); }
+  .topo-svg .state.warn { fill: var(--warn); } .topo-svg .state.bad { fill: var(--bad); font-weight: 700; }
+  .topo-svg .area { fill: transparent; }
+  .topo-svg [role="button"] { cursor: pointer; outline: none; }
+  .topo-svg .topo-hit:hover .shell { stroke: var(--accent); }
+  .topo-svg .topo-hit:focus-visible .area { stroke: var(--focus); stroke-width: 3; }
+  .topo-app .line { fill: transparent; }
+  .topo-app .dot { fill: var(--ink); stroke: var(--ink); stroke-width: 1.5; }
+  .topo-app.stopped .dot, .topo-app.off .dot, .topo-app.unknown .dot, .topo-app.lost .dot { fill: none; }
+  .topo-app:hover .line { fill: color-mix(in srgb, var(--ink) 14%, transparent); }
+  .topo-app.near .line { fill: color-mix(in srgb, var(--ink) 16%, transparent); stroke: var(--ink); }
+  .topo-app.me .line { fill: var(--ink); }
+  .topo-app.me .ink { fill: var(--scr); font-weight: 700; }
+  .topo-app.me .dot { fill: var(--scr); stroke: var(--scr); }
+  .topo-app.dim { opacity: 0.7; }
+  .topo-app:focus-visible .line { stroke: var(--focus); stroke-width: 3; }
+  .topo-phone:not(.off) .topo-app:focus-visible .line { stroke: var(--ink); stroke-width: 2.5; }
+  .topo-app.lost { --ink: var(--fg); --scr: var(--surface); }
+  .topo-app.lost .line { stroke: var(--border-hi); stroke-dasharray: 4 3; }
+  .topo-app.lost.near .line, .topo-app.lost:focus-visible .line { stroke-dasharray: none; stroke: var(--focus); }
+  .topo-svg .alarm { fill: var(--bad); stroke: var(--surface); }
+  .topo-svg .alarm-text { fill: var(--surface); font-weight: 800; font-size: 12px; }
+  .topo-svg .tray { fill: none; stroke: var(--border-hi); stroke-width: 1.5; stroke-dasharray: 6 5; }
+  .topo-svg .tray-title { fill: var(--muted); font-weight: 600; }
+  .topo-cables path { fill: none; stroke: var(--shell-hi); stroke-width: 4; stroke-linecap: round; }
+  .topo-cables .wifi { stroke-dasharray: 0.1 6.2; }
+  .topo-cables .cut { stroke: var(--bad); stroke-width: 3; }
+  .wire path { fill: none; stroke: var(--accent); stroke-width: 1.5; opacity: 0.55; }
+  .wire circle { fill: var(--accent); }
+  .wire.dim { opacity: 0.25; }
+  .wire.bad path { stroke: var(--bad); stroke-width: 2.2; stroke-dasharray: 6 4; opacity: 1; }
+  .wire.bad circle { fill: var(--bad); }
+  .wire.on path { stroke-width: 3; opacity: 1; }
+  .wire.on:not(.bad) path { stroke-dasharray: 100; animation: wire-in .45s var(--ease); }
+  .wire.on.user:not(.bad) path { stroke: var(--accent-2); } .wire.on.user:not(.bad) circle { fill: var(--accent-2); }
+  @keyframes wire-in { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+  .topo-info { position: sticky; bottom: calc(var(--tabbar-h) + 8px); z-index: 5; margin: 10px 0 0; padding: 10px 13px 12px; border: 1px solid var(--border-hi); border-radius: 14px; background: var(--surface-2); box-shadow: var(--shadow-pop); }
+  .topo-info-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+  .topo-info-head .hint { margin: 0; }
+  .topo-info-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; max-height: 5.6rem; overflow-y: auto; }
+  .topo-info-row .hint { margin: 0; }
+  .topo-info-row button { overflow-wrap: anywhere; }
+  .topo-info-label { font-size: 0.84rem; font-weight: 700; padding-left: 9px; border-left: 4px solid var(--accent); }
+  .topo-info-row.users .topo-info-label { border-color: var(--accent-2); }
+  #topo-list ul { overflow-wrap: anywhere; }
+
   /* ---- Empty, locked and loading states ---- */
   .empty-state { text-align: center; padding: 26px 16px; }
   .empty-icon { font-size: 1.7rem; line-height: 1; width: 58px; height: 84px; margin: 0 auto 14px; border-radius: 12px; display: grid; place-items: center;
@@ -1366,6 +1501,18 @@ function scriptMissing() {
   </div>
 </div>
 
+<div id="split-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="split-title" hidden>
+  <div class="modal-card split-card">
+    <div class="row" style="justify-content:space-between; margin-bottom:6px; flex-wrap:nowrap;">
+      <h2 id="split-title" style="margin:0;">Split a big app</h2>
+      <button class="small ghost" onclick="closeSplitDialog()" aria-label="Close this window">✕</button>
+    </div>
+    <ol id="split-steps" class="split-steps"><li>1. Describe it</li><li>2. Check the plan</li></ol>
+    <div id="split-form"></div>
+    <div id="split-plan" hidden></div>
+  </div>
+</div>
+
 <div id="shortcuts-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title" hidden onclick="if(event.target===this)toggleShortcutsModal(false)">
   <div class="modal-card">
     <div class="row" style="justify-content:space-between; margin-bottom:10px;">
@@ -1573,6 +1720,19 @@ function scriptMissing() {
 
       <div id="nodes-grid" class="nodes-grid"><div class="card skeleton" aria-hidden="true"><i></i><i></i><i></i></div></div>
 
+      <details id="topo-card" class="card">
+        <summary><strong>Cluster map</strong> <span class="hint">(which app is where, and which other apps it needs)</span></summary>
+        <ul id="topo-problems" class="topo-problems" aria-live="polite"></ul>
+        <p id="topo-quiet" class="hint" hidden>Choose an app to see what it needs. Without a choice only broken links are drawn, because there are many.</p>
+        <div id="topo-map"></div>
+        <div id="topo-info" class="topo-info" aria-live="polite" hidden></div>
+        <div class="topo-legend">
+          <span><i></i> USB</span><span><i class="wifi"></i> Wi-Fi</span><span><i class="need"></i> needs the app at the dot</span><span><i class="bad"></i> cannot reach it</span>
+        </div>
+        <details class="split-more"><summary>As a list</summary><div id="topo-list"></div></details>
+        <button class="small" onclick="loadTopology()">Refresh the map</button>
+      </details>
+
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:10px;">
           <h2 style="margin:0;">Jobs and processes</h2>
@@ -1667,6 +1827,8 @@ function scriptMissing() {
           <h2 style="margin:0;">Deploy an app or stack</h2>
           <div class="row" style="margin:0;">
             <button class="small" onclick="openImportCard('compose')">+ Import Compose / Custom</button>
+            <button id="btn-split-app" class="small" onclick="openSplitDialog('compose')">Split a big app</button>
+            <button id="btn-split-model" class="small" onclick="openSplitDialog('model')">Split an AI model</button>
             <button class="small" onclick="loadAppCatalog()">Refresh catalog</button>
           </div>
         </div>
@@ -3402,7 +3564,7 @@ function _makeCopyable(el, text, okMsg) {
 }
 
 function _syncModalBodyLock() {
-  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'backup-modal', 'upgrade-modal', 'app-detail'];
+  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'backup-modal', 'upgrade-modal', 'split-modal', 'app-detail'];
   const anyOpen = modalIds.some(id => {
     const el = document.getElementById(id);
     return Boolean(el && !el.hidden);
@@ -3411,7 +3573,7 @@ function _syncModalBodyLock() {
 }
 
 function _activeTopModal() {
-  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'backup-modal', 'upgrade-modal', 'app-detail']) {
+  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'backup-modal', 'upgrade-modal', 'split-modal', 'app-detail']) {
     const el = document.getElementById(id);
     if (el && !el.hidden) return el;
   }
@@ -4118,6 +4280,8 @@ function scrubSensitiveDom(scrubFleet) {
   _relData = null;
   closeAppDetail();
   clearAppUpgrades();
+  closeSplitDialog();
+  clearTopology();
   closeNodeTlsEditor();
   if (_wave1LogAbort) {
     try { _wave1LogAbort.abort(); } catch (_e) { /* already aborted */ }
@@ -4669,6 +4833,8 @@ function initPreferences() {
       const phone = document.getElementById('phone-modal');
       if (phone && !phone.hidden) { closePhonePage(); return; }
       if (_relDialog) { closeBackupDialog(); return; }
+      const split = document.getElementById('split-modal');
+      if (split && !split.hidden) { closeSplitDialog(); return; }
       const detail = document.getElementById('app-detail');
       if (detail && !detail.hidden) { closeAppDetail(); return; }
       const tlsEd = document.getElementById('node-tls-editor');
@@ -12888,6 +13054,884 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).catch(() => {});
 }
 
+// ---- Split a big app or an AI model over several phones ----
+// Step 1 asks, step 2 shows the plan. The Master keeps the plan under an id, and confirming starts exactly that one.
+let _split = null;  // {kind, step, plan, skip, memory, own_folders, skip_files, dirty, running}
+let _splitReturnFocus = null;
+
+function _splitField(id, label, input, hint) {
+  const box = _usbhEl('div', 'field');
+  const lab = _usbhEl('label', '', label);
+  lab.htmlFor = id;
+  input.id = id;
+  box.append(lab, input);
+  if (hint) {
+    const h = _usbhEl('div', 'hint', hint);
+    h.id = id + '-hint';
+    input.setAttribute('aria-describedby', h.id);
+    box.appendChild(h);
+  }
+  return box;
+}
+
+function _splitInput(tag, props) {
+  const el = document.createElement(tag);
+  Object.assign(el, { autocomplete: 'off', spellcheck: false }, props);
+  return el;
+}
+
+function _splitCheck(text, checked, onChange) {
+  const lab = _usbhEl('label', 'split-check');
+  const box = _splitInput('input', { type: 'checkbox', checked: Boolean(checked) });
+  box.addEventListener('change', () => onChange(box.checked));
+  lab.append(box, _usbhEl('span', '', text));
+  return lab;
+}
+
+function _splitButton(id, text, cls, fn) {
+  const b = _usbhEl('button', cls, text);
+  b.type = 'button';
+  b.id = id;
+  b.addEventListener('click', fn);
+  return b;
+}
+
+function openSplitDialog(kind) {
+  const modal = document.getElementById('split-modal');
+  if (!modal) return;
+  if (!getToken()) { showToast('Log in first.', 'warn'); return; }
+  if (modal.hidden) _splitReturnFocus = document.activeElement;
+  _split = { kind, plan: null, skip: new Set(), memory: {}, own_folders: false, skip_files: false, dirty: false, running: false };
+  document.getElementById('split-title').textContent = kind === 'model' ? 'Split an AI model' : 'Split a big app';
+  document.getElementById('split-form').replaceChildren(...(kind === 'model' ? _splitModelForm() : _splitComposeForm()));
+  document.getElementById('split-plan').replaceChildren();
+  _splitStep(1);
+  modal.hidden = false;
+  _syncModalBodyLock();
+  document.getElementById(kind === 'model' ? 'split-url' : 'split-yaml').focus();
+}
+
+function closeSplitDialog() {
+  const modal = document.getElementById('split-modal');
+  if (!modal || modal.hidden) return;
+  // The .env text may hold passwords, so nothing of the form stays in the page.
+  modal.querySelectorAll('input, textarea').forEach(el => { el.value = ''; });
+  document.getElementById('split-form').replaceChildren();
+  document.getElementById('split-plan').replaceChildren();
+  _split = null;
+  modal.hidden = true;
+  _syncModalBodyLock();
+  if (_splitReturnFocus && _splitReturnFocus.isConnected) _splitReturnFocus.focus();
+  _splitReturnFocus = null;
+}
+
+function _splitStep(step) {
+  document.getElementById('split-form').hidden = step !== 1;
+  document.getElementById('split-plan').hidden = step === 1;
+  document.querySelectorAll('#split-steps li').forEach((li, i) => {
+    if (i + 1 === step) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
+  });
+  document.querySelector('#split-modal .modal-card').scrollTop = 0;
+}
+
+function _splitComposeForm() {
+  const intro = _usbhEl('p', 'hint', 'Big apps often come in parts: a web page, a database, a cache. Each part gets its own phone here, '
+    + 'so together they can use the memory of several phones. Paste the docker-compose.yml of the app.');
+  const yaml = _splitInput('textarea', { placeholder: 'services:\n  web:\n    image: example/shop:1.0\n    ports: ["8000:8000"]\n  db:\n    image: postgres:16' });
+  const file = _splitInput('input', { type: 'file', accept: '.yml,.yaml,.json', className: 'sr-only' });
+  file.addEventListener('change', () => {
+    const f = file.files && file.files[0];
+    const mine = _split;
+    if (!f) return;
+    if (f.size > 256 * 1024) { _splitError('This file is larger than 256 KB.'); return; }
+    f.text().then(t => { if (mine && mine === _split) yaml.value = t; }).catch(() => _splitError('Could not read this file.'));
+  });
+  const load = _usbhEl('label', 'file-btn', 'Load a file');
+  load.appendChild(file);
+  const more = _usbhEl('details', 'split-more');
+  more.append(_usbhEl('summary', '', 'The app has a .env file'), _splitField('split-env', 'Content of the .env file',
+    _splitInput('textarea', { placeholder: 'DB_PASSWORD=...' }),
+    'Passwords in it are replaced by new ones made for you. This text is gone when you close the window.'));
+  const name = _splitField('split-name', 'Name of the app', _splitInput('input', { maxLength: 32, placeholder: 'shop' }));
+  const error = _usbhEl('div', 'split-error');
+  error.id = 'split-error';
+  error.setAttribute('role', 'alert');
+  error.hidden = true;
+  const row = _usbhEl('div', 'row split-actions');
+  row.appendChild(_splitButton('btn-split-preview', 'Show the plan', 'primary', previewSplit));
+  return [intro, _splitField('split-yaml', 'Compose file', yaml), load, more, name, error, row];
+}
+
+function _splitModelForm() {
+  const intro = _usbhEl('p', 'hint', 'A language model that is too big for one phone can lie in the memory of several. '
+    + 'That makes room for a bigger model. It does not make it faster, because the phones work one after another.');
+  const url = _splitInput('input', { type: 'url', maxLength: 2000, placeholder: 'https://huggingface.co/.../model-Q4_K_M.gguf' });
+  const ctx = document.createElement('select');
+  for (const [v, t] of [[1024, 'Short (1,024 tokens, a page or two)'], [2048, 'Normal (2,048 tokens, about 3 pages)'],
+    [4096, 'Long (4,096 tokens, about 6 pages)'], [8192, 'Very long (8,192 tokens, about 12 pages)'], [16384, 'Huge (16,384 tokens, about 25 pages)']]) {
+    const o = new Option(t, String(v), v === 2048, v === 2048);
+    ctx.appendChild(o);
+  }
+  const grid = _usbhEl('div', 'form-grid');
+  grid.append(_splitField('split-ctx', 'Length of a conversation', ctx, 'Longer needs more memory.'),
+    _splitField('split-name', 'Name (optional)', _splitInput('input', { maxLength: 38, placeholder: 'taken from the file' })));
+  const sha = _splitField('split-sha', 'SHA-256 checksum of the file', _splitInput('input', { maxLength: 64, placeholder: '64 characters' }),
+    'This site does not tell it. The phone needs it to check the download. The page you got the model from usually shows it.');
+  sha.id = 'split-sha-box';
+  sha.hidden = true;
+  const error = _usbhEl('div', 'split-error');
+  error.id = 'split-error';
+  error.setAttribute('role', 'alert');
+  error.hidden = true;
+  const row = _usbhEl('div', 'row split-actions');
+  row.appendChild(_splitButton('btn-split-preview', 'Show the plan', 'primary', previewSplit));
+  url.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); previewSplit(); } });
+  return [intro, _splitField('split-url', 'Address of the model file (.gguf)', url, 'Only its first few megabytes are read now. The download starts when you confirm.'),
+    grid, sha, error, row];
+}
+
+// `extra` may name the parts of the file and the ways around the problem.
+function _splitError(text, extra) {
+  const box = document.getElementById('split-error');
+  if (!box || !_split) return;
+  box.replaceChildren(_usbhEl('div', 'split-error-text', text.replace(/^not split:/, 'This cannot be split as it is:')));
+  const fixes = (extra && extra.fixes) || [];
+  if (fixes.includes('own_folders') || _split.own_folders) {
+    box.appendChild(_splitCheck('Give each part its own folder', _split.own_folders, on => { _split.own_folders = on; }));
+  }
+  if (fixes.includes('skip_files') || _split.skip_files) {
+    box.appendChild(_splitCheck('Leave these files out', _split.skip_files, on => { _split.skip_files = on; }));
+  }
+  const parts = (extra && extra.services) || [];
+  if (parts.length > 1) {
+    const set = _usbhEl('fieldset', 'split-parts-pick');
+    set.appendChild(_usbhEl('legend', '', 'Leave out parts'));
+    for (const p of parts) set.appendChild(_splitCheck(p, _split.skip.has(p), on => { if (on) _split.skip.add(p); else _split.skip.delete(p); }));
+    box.appendChild(set);
+  }
+  box.hidden = !text;
+  if (text) box.scrollIntoView({ block: 'nearest' });
+}
+
+function _splitRequest() {
+  const val = id => (document.getElementById(id)?.value || '').trim();
+  if (_split.kind === 'model') return { mode: 'preview', url: val('split-url'), name: val('split-name'), ctx: Number(val('split-ctx')), sha256: val('split-sha') };
+  return {
+    mode: 'preview', compose: document.getElementById('split-yaml').value, env: document.getElementById('split-env').value, name: val('split-name'),
+    memory: _split.memory, skip: Array.from(_split.skip), own_folders: _split.own_folders, skip_files: _split.skip_files,
+  };
+}
+
+async function previewSplit() {
+  const mine = _split;
+  if (!mine) return;
+  const fromPlan = document.getElementById('split-form').hidden;
+  const body = _splitRequest();
+  if (mine.kind === 'model' ? !body.url : !body.compose.trim()) {
+    _splitError(mine.kind === 'model' ? 'Give the address of a .gguf file first.' : 'Paste the compose file first.');
+    return;
+  }
+  if (mine.kind === 'compose' && !body.name) { _splitError('Give the app a name.'); document.getElementById('split-name').focus(); return; }
+  if (!fromPlan) document.getElementById('split-error').hidden = true;
+  await withBusyAction('split-preview', fromPlan ? 'btn-split-update' : 'btn-split-preview',
+    mine.kind === 'model' ? 'Reading the model file...' : 'Looking at the images...', async () => {
+      const d = await authPost('/api/apps/split-' + mine.kind, body);
+      if (_split !== mine) return;
+      if (!d || !d.ok) {
+        _splitStep(1);
+        _splitError(String((d && d.error) || 'That did not work. Try again.'), d);
+        return;
+      }
+      if (d.needs_sha256) {
+        document.getElementById('split-sha-box').hidden = false;
+        _splitError('The model fits, but its checksum is missing.');
+        document.getElementById('split-sha').focus();
+        return;
+      }
+      showSplitPlan(d);
+    });
+}
+
+function _splitMb(mb) {
+  return Number(mb).toLocaleString('en-US') + ' MB';
+}
+
+// One phone with the parts it gets. The bar is its free memory, filled with what each part needs.
+function _splitPhoneEl(nodeId, parts, rowOf) {
+  const li = _usbhEl('li', 'split-phone' + (nodeId ? '' : ' none'));
+  const head = _usbhEl('div', 'split-phone-head');
+  const icon = _usbhEl('span', 'split-handset');
+  icon.setAttribute('aria-hidden', 'true');
+  const need = parts.reduce((sum, p) => sum + (p.shared ? 0 : p.need_mb), 0);
+  const free = parts[0].free_mb;
+  const over = nodeId && free != null && need > free;
+  const text = _usbhEl('div', 'split-phone-name');
+  text.appendChild(_usbhEl('strong', '', nodeId || 'No phone'));
+  text.appendChild(_usbhEl('span', 'hint', !nodeId ? 'Nothing starts while a part has no phone.'
+    : _splitMb(need) + (free != null ? ' of ' + _splitMb(free) + ' free' : '') + (over ? ', too much' : '')));
+  head.append(icon, text);
+  li.appendChild(head);
+  if (nodeId && free) {
+    const bar = _usbhEl('div', 'split-bar' + (over ? ' over' : ''));
+    bar.setAttribute('aria-hidden', 'true');
+    for (const p of parts) {
+      if (p.shared) continue;
+      const seg = _usbhEl('span');
+      seg.style.width = Math.max(1.5, Math.min(100, p.need_mb / Math.max(free, need) * 100)) + '%';
+      bar.appendChild(seg);
+    }
+    li.appendChild(bar);
+  }
+  const list = _usbhEl('ul', 'split-parts');
+  for (const p of parts) list.appendChild(rowOf(p));
+  li.appendChild(list);
+  return li;
+}
+
+function _splitComposePart(p, plan) {
+  const li = _usbhEl('li', 'split-part');
+  const t = appTile(p.service);
+  const tile = _usbhEl('span', 'app-icon', t.text);
+  tile.style.setProperty('--h', t.hue);
+  tile.setAttribute('aria-hidden', 'true');
+  const main = _usbhEl('div', 'split-part-main');
+  const top = _usbhEl('div', 'split-part-top');
+  top.append(_usbhEl('strong', '', p.service), _usbhEl('span', 'mono hint', _splitMb(p.need_mb)));
+  if (p.shared) top.appendChild(_mkPill('runs already', 'ok'));
+  else if (!p.fits) top.appendChild(_mkPill('does not fit', 'bad'));
+  main.appendChild(top);
+  main.appendChild(_usbhEl('div', 'hint', p.image));
+  if (p.problem) main.appendChild(_usbhEl('div', 'split-problem', p.problem));
+  const byApp = {};
+  for (const x of plan.parts) byApp[x.app] = x.service;
+  const facts = [];
+  if (p.connects_to.length) facts.push('Connects to ' + p.connects_to.map(a => byApp[a] || a).join(', '));
+  const open = p.ports.filter(x => x.port && !x.inside_only).map(x => x.port);
+  if (open.length) facts.push('Opens on port ' + open.join(', '));
+  if (p.logins.length) facts.push('New password for ' + p.logins.join(', '));
+  if (facts.length) main.appendChild(_usbhEl('div', 'split-facts', facts.join(' · ')));
+  const tune = _usbhEl('details', 'split-more');
+  const sum = _usbhEl('summary', '', 'Change');
+  sum.setAttribute('aria-label', 'Change ' + p.service);
+  const mem = _splitInput('input', { type: 'number', min: 64, max: 65536, step: 64, value: _split.memory[p.service] || p.need_mb });
+  mem.addEventListener('input', () => {
+    const mb = Math.round(Number(mem.value));
+    const ok = mb >= 64 && mb <= 65536;
+    if (ok) _split.memory[p.service] = mb;
+    mem.setAttribute('aria-invalid', String(!ok));
+    _splitDirty();
+  });
+  const row = _usbhEl('div', 'split-tune');
+  row.appendChild(_splitField('split-mem-' + p.app, 'Memory it needs (MB)', mem));
+  if (plan.parts.length > 1) {
+    row.appendChild(_splitCheck('Leave this part out', _split.skip.has(p.service), on => {
+      if (on) _split.skip.add(p.service); else _split.skip.delete(p.service);
+      _splitDirty();
+    }));
+  }
+  tune.append(sum, row);
+  main.appendChild(tune);
+  li.append(tile, main);
+  return li;
+}
+
+function _splitDirty() {
+  _split.dirty = true;
+  const go = document.getElementById('btn-split-start');
+  const save = document.getElementById('btn-split-save');
+  if (go) go.hidden = true;
+  if (save) save.hidden = true;
+  const upd = document.getElementById('btn-split-update');
+  if (upd) upd.hidden = false;
+}
+
+function _splitGroups(parts) {
+  const groups = new Map();
+  for (const p of parts) {
+    const key = p.fits === false ? '' : (p.node_id || '');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(p);
+  }
+  return Array.from(groups).sort((a, b) => (a[0] === '' ? 0 : 1) - (b[0] === '' ? 0 : 1));
+}
+
+function _splitLayersEl(plan) {
+  const wrap = _usbhEl('div', 'split-layers');
+  wrap.setAttribute('role', 'img');
+  wrap.setAttribute('aria-label', plan.parts.map(p => 'Layers ' + p.first_layer + ' to ' + (p.first_layer + p.layers - 1) + ' on ' + p.node_id).join('. '));
+  for (const p of plan.parts) {
+    const seg = _usbhEl('span', p.head ? 'head' : '');
+    seg.style.flexGrow = p.layers;
+    seg.append(_usbhEl('b', '', p.layers), _usbhEl('i', '', p.node_id));
+    wrap.appendChild(seg);
+  }
+  return wrap;
+}
+
+function _splitModelPart(p, plan) {
+  const li = _usbhEl('li', 'split-part plain');
+  li.appendChild(_usbhEl('div', 'split-facts', (p.layers ? 'Layers ' + p.first_layer + ' to ' + (p.first_layer + p.layers - 1) + '. ' : '')
+    + (p.head ? 'Stores the model file (' + _splitMb(plan.model.size_mb) + ') and answers the chat.' : 'Lends its memory.')));
+  return li;
+}
+
+function showSplitPlan(plan, message) {
+  if (!_split) return;
+  Object.assign(_split, { plan, dirty: false });
+  const box = document.getElementById('split-plan');
+  const model = plan.kind === 'model';
+  const phones = new Set(plan.parts.map(p => p.node_id).filter(Boolean));
+  const out = [];
+  if (message) {
+    const m = _usbhEl('div', 'split-error');
+    m.setAttribute('role', 'alert');
+    m.appendChild(_usbhEl('div', 'split-error-text', message));
+    out.push(m);
+  }
+  const many = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+  const head = _usbhEl('h3', 'split-summary', model ? plan.summary
+    : plan.name + ': ' + many(plan.parts.length, 'part') + ' on ' + many(phones.size, 'phone') + ', ' + _splitMb(plan.total_mb) + ' together');
+  head.tabIndex = -1;
+  out.push(head);
+  if (!model && plan.parts.length === 1) out.push(_usbhEl('p', 'hint', 'This app is one single part, so it runs on one phone. One program cannot be cut in pieces.'));
+  if (model && plan.mode === 'split') {
+    out.push(_usbhEl('div', 'hint', plan.model.layers + ' layers, in the order the phones work through them'), _splitLayersEl(plan));
+  }
+  const list = _usbhEl('ul', 'split-phones');
+  for (const [id, parts] of _splitGroups(plan.parts)) list.appendChild(_splitPhoneEl(id, parts, p => model ? _splitModelPart(p, plan) : _splitComposePart(p, plan)));
+  out.push(list);
+  if (!model && plan.skipped.length) {
+    const back = _usbhEl('div', 'row split-skipped');
+    back.appendChild(_usbhEl('span', 'hint', 'Left out:'));
+    for (const s of plan.skipped) back.appendChild(_splitCheck(s, true, on => { if (on) _split.skip.add(s); else _split.skip.delete(s); _splitDirty(); }));
+    out.push(back);
+  }
+  const lines = (title, items, open) => {
+    if (!items.length) return;
+    const d = _usbhEl('details', 'split-more' + (open ? ' warn' : ''));
+    d.open = open;
+    d.appendChild(_usbhEl('summary', '', title));
+    const ul = _usbhEl('ul', 'plain-list');
+    items.forEach(t => ul.appendChild(_usbhEl('li', '', t)));
+    d.appendChild(ul);
+    out.push(d);
+  };
+  if (model) {
+    // What each phone does is shown above already.
+    lines('What to expect', plan.explanation.filter(t => !plan.parts.some(p => t.startsWith(p.node_id + ' '))), true);
+    if (plan.mode !== 'refused')
+    out[out.length - 1].classList.remove('warn');
+  } else {
+    lines(many(plan.warnings.length, 'thing') + ' to know before you start', plan.warnings, true);
+    lines('Notes', plan.notes, false);
+  }
+  const taken = plan.builtin.length > 0;
+  const ask = _usbhEl('div', 'split-asks');
+  if (taken) ask.appendChild(_usbhEl('div', 'split-problem', 'The catalog has an app named ' + plan.builtin.join(', ') + '. Go back and take another name.'));
+  else if (plan.exists.length) ask.appendChild(Object.assign(_splitCheck('Replace the saved ' + (plan.exists.length === 1 ? 'app ' : 'apps ') + plan.exists.join(', '), false, _splitReady), { id: 'split-overwrite' }));
+  if (plan.unpinned && plan.unpinned.length) {
+    ask.appendChild(Object.assign(_splitCheck('Use images without a fixed version for ' + plan.unpinned.join(', ') + '. They may change on their own.', false, _splitReady), { id: 'split-latest' }));
+  }
+  if (ask.childNodes.length) out.push(ask);
+  const row = _usbhEl('div', 'row split-actions');
+  row.appendChild(_splitButton('btn-split-back', 'Back', '', () => { if (_split && !_split.running) { _splitStep(1); document.getElementById('btn-split-preview').focus(); } }));
+  if (!model) {
+    const upd = _splitButton('btn-split-update', 'Show the new plan', 'primary', previewSplit);
+    upd.hidden = true;
+    row.appendChild(upd);
+  }
+  if (plan.plan_id && !taken) {
+    row.append(_splitButton('btn-split-save', 'Save without starting', '', () => confirmSplit('save')),
+      _splitButton('btn-split-start', plan.fits && phones.size ? 'Start it on ' + many(phones.size, 'phone') : 'Start it', 'primary', () => confirmSplit('deploy')));
+  }
+  out.push(row, _usbhEl('p', 'hint split-foot', 'Nothing has been changed yet. Starting can take several minutes, because the phones download the parts first.'));
+  box.replaceChildren(...out);
+  _splitStep(2);
+  _splitReady();
+  head.focus({ preventScroll: true });
+}
+
+function _splitReady() {
+  const plan = _split && _split.plan;
+  if (!plan) return;
+  const asked = ['split-overwrite', 'split-latest'].every(id => { const b = document.querySelector('#' + id + ' input'); return !b || b.checked; });
+  const go = document.getElementById('btn-split-start');
+  const save = document.getElementById('btn-split-save');
+  if (go) go.disabled = !asked || !plan.fits;
+  if (save) save.disabled = !asked;
+}
+
+async function confirmSplit(mode) {
+  const mine = _split;
+  if (!mine || !mine.plan || mine.running || mine.dirty) return;
+  mine.running = true;
+  const current = appRequestGuard();
+  const plan = mine.plan;
+  const checked = id => Boolean(document.querySelector('#' + id + ' input')?.checked);
+  const others = Array.from(document.querySelectorAll('#split-plan button, #split-plan input'));
+  const foot = document.querySelector('#split-plan .split-foot');
+  const was = others.map(el => el.disabled);
+  others.forEach(el => { el.disabled = true; });
+  if (foot && mode === 'deploy') foot.textContent = 'You can close this window. The start goes on, and a message tells you when it is done.';
+  let d = null;
+  await withBusyAction('split-confirm', mode === 'save' ? 'btn-split-save' : 'btn-split-start', mode === 'save' ? 'Saving...' : 'Starting...', async () => {
+    d = await authPost('/api/apps/split-' + mine.kind, { mode, plan_id: plan.plan_id, overwrite: checked('split-overwrite'), allow_latest: checked('split-latest') });
+  });
+  if (!current()) return;
+  mine.running = false;
+  const good = Boolean(d && d.ok);
+  if (good || (d && d.services)) { loadAppCatalog(); refreshLive(); }
+  if (_split !== mine) {  // closed in the meantime
+    showToast(good ? plan.name + (mode === 'save' ? ' is saved.' : ' is running.') : plan.name + ': ' + String((d && d.error) || 'it did not start'), good ? 'ok' : 'bad');
+    return;
+  }
+  if (good || (d && d.services)) { _splitDone(plan, d, mode); return; }
+  if (d && d.code === 'plan_changed' && d.plan) { showSplitPlan(d.plan, String(d.error)); return; }
+  others.forEach((el, i) => { el.disabled = was[i]; });
+  if (d && d.code === 'plan_unknown') { _splitStep(1); _splitError(String(d.error)); document.getElementById('btn-split-preview').focus(); return; }
+  _splitReady();
+  if (foot) { foot.textContent = String((d && d.error) || 'That did not work. Try again.'); foot.classList.add('split-problem'); foot.setAttribute('role', 'alert'); }
+}
+
+function _splitDone(plan, d, mode) {
+  const box = document.getElementById('split-plan');
+  const head = _usbhEl('h3', 'split-summary', !d.ok ? plan.name + ' did not start completely' : (mode === 'save' ? plan.name + ' is saved' : plan.name + ' is running'));
+  head.tabIndex = -1;
+  const out = [head];
+  if (!d.ok) out.push(_usbhEl('div', 'split-problem', String(d.error || '')));
+  if (Array.isArray(d.services)) {
+    const ul = _usbhEl('ul', 'plain-list');
+    for (const s of d.services) ul.appendChild(_usbhEl('li', '', s.name + (s.node_id ? ' on ' + s.node_id : '') + (s.ok ? (s.shared ? ' (was running already)' : '') : ': ' + (s.error || 'did not start'))));
+    out.push(ul);
+  } else if (mode === 'save') {
+    out.push(_usbhEl('p', 'hint', 'Start it any time: it is in the list on this page as ' + d.deploy + '.'));
+  }
+  const logins = _usbhEl('div');
+  const row = _usbhEl('div', 'row split-actions');
+  row.append(_splitButton('btn-split-close', 'Close', '', closeSplitDialog),
+    _splitButton('btn-split-apps', mode === 'save' ? 'Look at it' : 'Go to my apps', 'primary', () => {
+      closeSplitDialog();
+      if (mode === 'save') openAppDetail(d.deploy); else selectTab('apps', { fromUser: true });
+    }));
+  out.push(logins, row);
+  box.replaceChildren(...out);
+  document.querySelector('#split-modal .modal-card').scrollTop = 0;
+  head.focus({ preventScroll: true });
+  if (d.ok && mode === 'deploy' && (plan.kind === 'model' || plan.parts.some(p => p.logins.length))) showDeployLogins(d.deploy, logins);
+}
+
+// ---- Cluster map ----
+// The Master on top, every phone on its cable with its apps as the menu on its screen, and lines from each app to the
+// apps it needs. Drawn when the section is opened and again when it is resized. Nothing is polled for it.
+let _topo = null;      // the last answer of /api/topology
+let _topoPick = '';    // the chosen app
+let _topoAt = '';      // the node the arrow keys are on
+let _topoWidth = 0;
+let _topoSeq = 0;
+
+function clearTopology() {
+  _topoSeq++;
+  _topo = null;
+  _topoPick = _topoAt = '';
+  _topoWidth = 0;
+  for (const id of ['topo-map', 'topo-problems', 'topo-info', 'topo-list']) document.getElementById(id)?.replaceChildren();
+  const quiet = document.getElementById('topo-quiet');
+  if (quiet) quiet.hidden = true;
+  const card = document.getElementById('topo-card');
+  if (card) card.open = false;
+}
+
+async function loadTopology() {
+  const box = document.getElementById('topo-map');
+  if (!box) return;
+  if (!getToken()) { box.replaceChildren(_usbhEl('p', 'hint', 'Log in to see the map.')); return; }
+  const current = appRequestGuard();
+  const seq = ++_topoSeq;
+  if (!_topo) box.replaceChildren(_usbhEl('p', 'hint', 'Drawing the map...'));
+  try {
+    const r = await apiFetch('/api/topology', { timeoutMs: 15000 });
+    const d = await readJsonSafe(r);
+    if (!current() || seq !== _topoSeq) return;
+    if (r.status === 401 || r.status === 429) { handleAuthFailure(r.status, d && d.retry_after_sec); return; }
+    if (!r.ok || !d || !Array.isArray(d.phones)) throw new Error((d && d.error) || ('HTTP ' + r.status));
+    _topo = d;
+    if (!d.apps.some(a => a.name === _topoPick)) _topoPick = '';
+    renderTopology();
+  } catch (e) {
+    if (!current() || seq !== _topoSeq) return;
+    const retry = _usbhEl('button', 'small', 'Try again');
+    retry.addEventListener('click', loadTopology);
+    box.replaceChildren(_usbhEl('p', 'hint', 'Could not load the map: ' + (e && e.message ? e.message : String(e))), retry);
+  }
+}
+
+function _svgEl(tag, attrs, text) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  if (text !== undefined) el.textContent = String(text);
+  return el;
+}
+
+const _TOPO_STATE = { ready: 'Ready', paused: 'Paused', off: 'Off', unknown: 'No health data', blocked: 'Quarantined' };
+
+// "db, which is stopped" and so on. `a` is the app that is needed.
+function _topoWhy(a) {
+  if (a.state === 'off') return 'which is on ' + a.node_id + ', and that phone is off';
+  if (a.state === 'stopped') return 'which is stopped on ' + a.node_id;
+  if (a.state === 'gone') return a.node_id ? 'which is no longer on ' + a.node_id : 'whose phone was removed';
+  return 'which is not installed';
+}
+
+function _topoLinks(name) {
+  return { needs: _topo.links.filter(l => l.from === name), users: _topo.links.filter(l => l.to === name) };
+}
+
+function _topoBroken(l) {
+  const from = _topo.apps.find(a => a.name === l.from);
+  return !l.ok && Boolean(from) && from.state === 'running';
+}
+
+function _topoAppLabel(a) {
+  const { needs, users } = _topoLinks(a.name);
+  const state = { running: 'running', stopped: 'stopped', off: 'its phone is off', gone: 'not found on its phone', missing: 'not installed', unknown: 'state unknown' }[a.state];
+  return a.name + (a.node_id ? ' on ' + a.node_id : '') + ', ' + state + '.'
+    + (needs.length ? ' Needs ' + needs.map(l => l.to + (l.ok ? '' : ' (not reachable)')).join(', ') + '.' : '')
+    + (users.length ? ' Needed by ' + users.map(l => l.from).join(', ') + '.' : '');
+}
+
+function _topoPhoneFacts(p) {
+  const facts = [_TOPO_STATE[p.status] || p.status];
+  if (p.link) facts.push(p.link === 'usb' ? 'USB' : 'Wi-Fi');
+  if (p.temp_c != null) facts.push(Math.round(p.temp_c) + '°');
+  if (p.battery_pct != null) facts.push('battery ' + Math.round(p.battery_pct) + '%');
+  if (p.mem_free_mb != null) facts.push(_topoGb(p.mem_free_mb) + ' free');
+  return facts;
+}
+
+function _topoGb(mb) {
+  return mb >= 1000 ? (mb / 1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
+}
+
+function renderTopology() {
+  const box = document.getElementById('topo-map');
+  if (!box || !_topo) return;
+  _topoProblems();
+  _topoList();
+  _topoInfo();
+  if (!_topo.phones.length) { box.replaceChildren(_usbhEl('p', 'hint', 'No phones yet. Add one and it shows up here.')); return; }
+  _topoWidth = box.clientWidth;
+  const hadFocus = box.contains(document.activeElement);
+  box.replaceChildren(_topoSvg(_topoWidth || 320));
+  if (hadFocus) box.querySelector('[tabindex="0"]')?.focus({ preventScroll: true });
+}
+
+function _topoSvg(width) {
+  const k = (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16;  // follows the text size setting
+  const W = width / k;
+  const pen = document.createElement('canvas').getContext('2d');
+  const font = getComputedStyle(document.body).fontFamily;
+  const fit = (text, room, size, weight) => {
+    let s = String(text);
+    if (!pen) return s;
+    pen.font = (weight || 400) + ' ' + size + 'px ' + font;
+    if (pen.measureText(s).width <= room) return s;
+    while (s.length > 1 && pen.measureText(s + '…').width > room) s = s.slice(0, -1);
+    return s + '…';
+  };
+
+  // --- places
+  const LINE = 24, HEAD = 34, FOOT = 17, STUB = 15, LABEL = 40;
+  const phones = _topo.phones;
+  const onPhone = {};
+  const lost = [];
+  const known = new Set(phones.map(p => p.id));
+  for (const a of _topo.apps) {
+    if (a.state === 'gone' || a.state === 'missing' || !known.has(a.node_id)) lost.push(a);
+    else (onPhone[a.node_id] = onPhone[a.node_id] || []).push(a);
+  }
+  const cols = Math.max(1, Math.min(phones.length, Math.floor((W - 12) / 124)));
+  const quiet = _topo.links.length > 4 * Math.max(3, cols);  // too many lines to follow: only the chosen app's and the broken ones
+  const cell = Math.min(224, (W - 12) / cols);
+  const left = phones.length > cols ? Math.max(12, (W - cols * cell) / 2 + 6) : (W - cols * cell) / 2;
+  const bodyW = Math.min(168, cell - 24);
+  const svg = _svgEl('svg', { class: 'topo-svg', role: 'group', 'aria-label': 'Map of the cluster. Arrow keys move, Enter opens.' });
+  const cables = _svgEl('g', { class: 'topo-cables', 'aria-hidden': 'true' });
+  const wires = _svgEl('g', { class: 'topo-wires', 'aria-hidden': 'true' });
+  const nodes = _svgEl('g', {});
+  const ends = _svgEl('g', { class: 'topo-wires', 'aria-hidden': 'true' });
+  svg.append(cables, wires, nodes, ends);  // lines pass behind the phones, never over a name
+
+  // --- the Master: a small board with a lit display
+  const mw = Math.min(230, W - 24), mh = 58, mx = W / 2 - mw / 2;
+  const reach = phones.filter(p => p.status !== 'off').length;
+  const master = _svgEl('g', { class: 'topo-master' });
+  master.append(_svgEl('rect', { class: 'shell', x: mx, y: 1, width: mw, height: mh, rx: 5 }),
+    _svgEl('line', { class: 'pins', x1: mx + 8, x2: mx + mw - 8, y1: 6, y2: 6 }),
+    _svgEl('rect', { class: 'scr', x: mx + 7, y: 11, width: mw - 14, height: mh - 17, rx: 4 }),
+    _svgEl('text', { class: 'ink strong', x: mx + 15, y: 28 }, fit(_topo.name || 'Cluster', mw - 30, 13, 700)),
+    _svgEl('text', { class: 'ink', x: mx + 15, y: 44 }, 'Master · ' + reach + ' of ' + phones.length + (phones.length === 1 ? ' phone on' : ' phones on')));
+  nodes.appendChild(master);
+
+  // --- phones, row by row, hanging on a rail
+  const spot = {};  // app -> its line on a screen
+  const railX = left - 7;
+  let y = 1 + mh + 16, rows = 0;
+  const order = [];  // [[phone, app, app], ...] for the arrow keys
+  for (let r = 0; r < phones.length; r += cols) {
+    const inRow = phones.slice(r, r + cols);
+    const railY = y;
+    const tall = Math.max(...inRow.map(p => HEAD + Math.max(1, (onPhone[p.id] || []).length) * LINE + FOOT));
+    const first = left + cell / 2, last = left + (inRow.length - 1) * cell + cell / 2;
+    if (rows) cables.appendChild(_svgEl('path', { class: 'rail', d: 'M' + railX + ' ' + (1 + mh + 16) + 'V' + railY }));
+    cables.appendChild(_svgEl('path', { class: 'rail', d: 'M' + (rows || phones.length > cols ? Math.min(railX, first) : Math.min(first, W / 2)) + ' ' + railY + 'H' + (rows ? last : Math.max(last, W / 2)) }));
+    inRow.forEach((p, i) => {
+      const cx = left + i * cell + cell / 2;
+      order.push(_topoPhone(p, onPhone[p.id] || [], { cx, top: railY + STUB, w: bodyW, room: cell - 8, railY, LINE, HEAD, FOOT, fit, tall }, cables, nodes, spot));
+    });
+    y = railY + STUB + tall + LABEL + 14;
+    rows++;
+  }
+  cables.appendChild(_svgEl('path', { class: 'rail', d: 'M' + W / 2 + ' ' + (mh + 1) + 'V' + (1 + mh + 16) }));
+
+  // --- apps that are nowhere
+  if (lost.length) {
+    const lc = Math.max(1, Math.min(lost.length, Math.floor((W - 36) / 130))), lw = Math.min(190, (W - 36) / lc);
+    const h = 32 + Math.ceil(lost.length / lc) * (LINE + 4) + 6;
+    nodes.append(_svgEl('rect', { class: 'tray', x: 6, y, width: W - 12, height: h, rx: 12 }), _svgEl('text', { class: 'tray-title', x: 18, y: y + 21 }, 'Not on any phone'));
+    order.push(lost.map((a, i) => _topoApp(a, { x: 18 + (i % lc) * lw, y: y + 30 + Math.floor(i / lc) * (LINE + 4), w: lw - 10, h: LINE, col: -1, row: -1, fit }, nodes, spot)));
+    y += h + 4;
+  }
+
+  // --- who needs whom
+  const picked = _topoPick;
+  for (const l of _topo.links) {
+    const a = spot[l.from], b = spot[l.to];
+    if (!a || !b) continue;
+    const bad = _topoBroken(l), mine = l.from === picked || l.to === picked;
+    if (quiet && !bad && !mine) continue;
+    let ax, bx, d;
+    if (a.col === b.col) {
+      const out = a.x + a.w + 20 < W ? 1 : -1;
+      ax = out > 0 ? a.x + a.w : a.x; bx = out > 0 ? b.x + b.w : b.x;
+      const bend = out * Math.min(18, 9 + Math.abs(a.y - b.y) / 14);
+      d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx + bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
+    } else {
+      const right = b.x > a.x;
+      ax = right ? a.x + a.w : a.x; bx = right ? b.x : b.x + b.w;
+      const bend = (right ? 1 : -1) * Math.max(14, Math.min(60, Math.abs(bx - ax) / 2));
+      d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx - bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
+    }
+    const cls = 'wire' + (bad ? ' bad' : '') + (mine ? ' on' + (l.to === picked ? ' user' : '') : (picked ? ' dim' : ''));
+    const line = _svgEl('g', { class: cls }), end = _svgEl('g', { class: cls });
+    const path = _svgEl('path', { d });
+    if (mine && !bad) path.setAttribute('pathLength', 100);  // for the drawing-in animation
+    line.appendChild(path);
+    end.appendChild(_svgEl('circle', { cx: bx, cy: b.mid, r: mine ? 4 : 3 }));
+    if (mine) wires.append(line); else wires.prepend(line);
+    ends.appendChild(end);
+  }
+  document.getElementById('topo-quiet').hidden = !quiet;
+  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + (y + 2));
+  svg.setAttribute('width', width);
+  svg.setAttribute('height', (y + 2) * k);
+
+  // --- one stop for the Tab key, arrows inside
+  const all = order.flat();
+  const start = all.find(n => n.dataset.key === _topoAt) || all[0];
+  if (start) start.setAttribute('tabindex', '0');
+  svg.addEventListener('focusin', e => {
+    const n = e.target.closest('[data-key]');
+    if (!n) return;
+    all.forEach(x => x.setAttribute('tabindex', x === n ? '0' : '-1'));
+    _topoAt = n.dataset.key;
+  });
+  svg.addEventListener('keydown', e => {
+    const n = e.target.closest && e.target.closest('[data-key]');
+    if (!n || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); n.dispatchEvent(new MouseEvent('click', { bubbles: true })); return; }
+    const c = order.findIndex(col => col.includes(n)), i = order[c].indexOf(n);
+    let to = null;
+    if (e.key === 'ArrowDown') to = order[c][i + 1] || (order[c + cols] || order[order.length - 1])[0];
+    else if (e.key === 'ArrowUp') to = order[c][i - 1] || (order[c - cols] || order[c]).slice(-1)[0];
+    else if (e.key === 'ArrowRight') to = order[c + 1] && (order[c + 1][i] || order[c + 1].slice(-1)[0]);
+    else if (e.key === 'ArrowLeft') to = order[c - 1] && (order[c - 1][i] || order[c - 1].slice(-1)[0]);
+    else if (e.key === 'Home') to = all[0];
+    else if (e.key === 'End') to = all[all.length - 1];
+    else return;
+    e.preventDefault();
+    if (to) { to.focus(); to.scrollIntoView({ block: 'nearest' }); }
+  });
+  return svg;
+}
+
+function _topoPhone(p, apps, g, cables, nodes, spot) {
+  const { cx, top, w, HEAD, FOOT, LINE, fit } = g;
+  const x = cx - w / 2, h = HEAD + Math.max(1, apps.length) * LINE + FOOT;
+  const dark = p.status === 'off' || p.status === 'unknown' || p.status === 'blocked';
+  const wrap = _svgEl('g', { class: 'topo-phone' + (dark ? ' off' : (p.status === 'paused' ? ' warm' : '')) });
+  // the cable: solid for USB, dotted for Wi-Fi, cut when the phone is off
+  if (p.status === 'off') {
+    cables.append(_svgEl('path', { class: 'cut', d: 'M' + cx + ' ' + g.railY + 'v5M' + (cx - 4) + ' ' + (g.railY + 11) + 'l8-6' }));
+  } else {
+    cables.append(_svgEl('path', { class: 'plug' + (p.link === 'usb' ? ' usb' : ' wifi'), d: 'M' + cx + ' ' + g.railY + 'V' + (top + 1) }));
+  }
+  const hit = _svgEl('g', { class: 'topo-hit', role: 'button', tabindex: '-1', 'data-key': 'phone:' + p.id,
+    'aria-label': 'Phone ' + p.id + ', ' + _topoPhoneFacts(p).join(', ') + ', ' + apps.length + (apps.length === 1 ? ' app' : ' apps') + '. Open phone page' });
+  hit.append(_svgEl('rect', { class: 'area', x: x - 4, y: top - 2, width: w + 8, height: h + 42, rx: 14 }),
+    _svgEl('rect', { class: 'shell', x, y: top, width: w, height: h, rx: p.no_battery ? 5 : 15 }));
+  if (p.no_battery) hit.append(_svgEl('line', { class: 'pins', x1: x + 10, x2: x + w - 10, y1: top + 5, y2: top + 5 }));
+  else hit.append(_svgEl('rect', { class: 'part', x: cx - 10, y: top + 5, width: 20, height: 2, rx: 1 }), _svgEl('rect', { class: 'part', x: cx - 11, y: top + h - 9, width: 22, height: 4, rx: 2 }));
+  hit.append(_svgEl('rect', { class: 'scr', x: x + 5, y: top + 12, width: w - 10, height: h - FOOT - 8, rx: 6 }));
+  // status line of the little screen
+  const sy = top + 27;
+  if (p.link === 'usb') hit.append(_svgEl('path', { class: 'glyph', d: 'M' + (x + 12) + ' ' + (sy - 4) + 'h9M' + (x + 21) + ' ' + (sy - 7) + 'v6h4v-6z' }));
+  else if (p.link) hit.append(_svgEl('path', { class: 'glyph', d: 'M' + (x + 12) + ' ' + (sy - 6) + 'q6 -5 12 0M' + (x + 15) + ' ' + (sy - 3) + 'q3 -2.5 6 0M' + (x + 17.5) + ' ' + (sy - 0.5) + 'h1' }));
+  else hit.append(_svgEl('text', { class: 'ink small', x: x + 12, y: sy }, p.status === 'unknown' ? '?' : 'OFF'));
+  if (p.temp_c != null) hit.append(_svgEl('text', { class: 'ink small mid', x: cx, y: sy }, Math.round(p.temp_c) + '°'));
+  if (p.battery_pct != null) {
+    const bw = Math.max(0, Math.min(100, p.battery_pct)) / 100 * 11;
+    hit.append(_svgEl('rect', { class: 'glyph', x: x + w - 27, y: sy - 8, width: 15, height: 8, rx: 1.5 }), _svgEl('rect', { class: 'fill', x: x + w - 25, y: sy - 6, width: bw, height: 4 }));
+  }
+  const ly = top + h + 16;
+  hit.append(_svgEl('text', { class: 'name mid', x: cx, y: ly }, fit(p.id, g.room, 13, 700)));
+  const say = p.status === 'ready' ? (p.mem_free_mb != null ? _topoGb(p.mem_free_mb) + ' free' : 'Ready') : _TOPO_STATE[p.status];
+  hit.append(_svgEl('text', { class: 'state mid' + (p.status === 'ready' ? '' : (p.status === 'paused' ? ' warn' : ' bad')), x: cx, y: ly + 15 }, fit(say, g.room, 12)));
+  hit.addEventListener('click', () => { hit.focus({ preventScroll: true }); openPhonePage(p.id); });
+  wrap.appendChild(hit);
+  if (!apps.length) wrap.appendChild(_svgEl('text', { class: 'ink small mid', x: cx, y: top + HEAD + 15, 'aria-hidden': 'true' }, 'no apps'));
+  const col = [hit];
+  apps.forEach((a, i) => col.push(_topoApp(a, { x: x + 5, y: top + HEAD + i * LINE - 1, w: w - 10, h: LINE, col: Math.round(cx), edge: 5, fit }, wrap, spot)));
+  nodes.appendChild(wrap);
+  return col;
+}
+
+function _topoApp(a, g, parent, spot) {
+  const { needs, users } = _topoLinks(a.name);
+  const near = _topoPick && (needs.some(l => l.to === _topoPick) || users.some(l => l.from === _topoPick));
+  const me = a.name === _topoPick;
+  const broken = needs.some(_topoBroken);
+  const node = _svgEl('g', { class: 'topo-app ' + a.state + (g.col < 0 ? ' lost' : '') + (me ? ' me' : (near ? ' near' : (_topoPick ? ' dim' : ''))),
+    role: 'button', tabindex: '-1', 'aria-pressed': String(me), 'data-key': 'app:' + a.name, 'data-app': a.name, 'aria-label': _topoAppLabel(a) });
+  const my = g.y + g.h / 2;
+  node.append(_svgEl('rect', { class: 'line', x: g.x + 2, y: g.y + 1, width: g.w - 4, height: g.h - 2, rx: 4 }),
+    _svgEl('circle', { class: 'dot', cx: g.x + 11.5, cy: my, r: 3.5 }),
+    _svgEl('text', { class: 'ink', x: g.x + 21, y: my + 4.2 }, g.fit(a.name, g.w - 26 - (broken ? 17 : 0), 12, me ? 700 : 500)));
+  if (broken) node.append(_svgEl('circle', { class: 'alarm', cx: g.x + g.w - 11, cy: my, r: 7 }), _svgEl('text', { class: 'alarm-text mid', x: g.x + g.w - 11, y: my + 4 }, '!'));
+  node.appendChild(_svgEl('title', {}, a.name));
+  node.addEventListener('click', () => pickTopologyApp(a.name === _topoPick ? '' : a.name));
+  parent.appendChild(node);
+  const edge = g.edge || 0;
+  spot[a.name] = { x: g.x - edge, w: g.w + 2 * edge, y: g.y, mid: my, col: g.col };
+  return node;
+}
+
+function pickTopologyApp(name) {
+  _topoPick = name;
+  if (name) _topoAt = 'app:' + name;
+  renderTopology();
+}
+
+function _topoProblems() {
+  const box = document.getElementById('topo-problems');
+  if (!box) return;
+  const apps = {};
+  for (const a of _topo.apps) apps[a.name] = a;
+  const broken = _topo.links.filter(_topoBroken);
+  const off = _topo.phones.filter(p => p.status === 'off').map(p => p.id);
+  const out = [];
+  const say = (tone, text, app) => {
+    const li = _usbhEl('li', tone);
+    li.append(_usbhEl('span', '', text));
+    if (app) {
+      const b = _usbhEl('button', 'linklike', 'Show');
+      b.setAttribute('aria-label', 'Show ' + app + ' on the map');
+      b.addEventListener('click', () => pickTopologyApp(app));
+      li.append(' ', b);
+    }
+    out.push(li);
+  };
+  for (const l of broken.slice(0, 4)) say('bad', l.from + (l.kind === 'hosts' ? ' may need ' : ' needs ') + l.to + ', ' + _topoWhy(apps[l.to] || { state: 'missing' }) + '.', l.from);
+  if (broken.length > 4) say('bad', 'And ' + (broken.length - 4) + ' more broken links, in red below.');
+  if (off.length) say('warn', (off.length === 1 ? off[0] + ' is off.' : off.length + ' phones are off: ' + off.slice(0, 6).join(', ') + (off.length > 6 ? ' and more' : '') + '.'));
+  if (!out.length) say('ok', _topo.links.length ? 'Every app reaches the apps it needs.' : (_topo.apps.length ? 'No app here needs another one.' : 'No apps yet.'));
+  box.replaceChildren(...out);
+}
+
+function _topoInfo() {
+  const box = document.getElementById('topo-info');
+  if (!box) return;
+  const a = _topo.apps.find(x => x.name === _topoPick);
+  box.hidden = !a;
+  if (!a) { box.replaceChildren(); return; }
+  const { needs, users } = _topoLinks(a.name);
+  const head = _usbhEl('div', 'topo-info-head');
+  const close = _usbhEl('button', 'small ghost', '✕');
+  close.setAttribute('aria-label', 'Stop highlighting ' + a.name);
+  close.addEventListener('click', () => { pickTopologyApp(''); document.querySelector('#topo-map [tabindex="0"]')?.focus({ preventScroll: true }); });
+  const title = _usbhEl('div');
+  const where = { running: 'runs on ', stopped: 'stopped on ', off: 'on a phone that is off: ', unknown: 'on ', gone: 'no longer on ' }[a.state];
+  title.append(_usbhEl('strong', '', a.name), ' ', _usbhEl('span', 'hint', a.state === 'missing' ? 'not installed' : (a.node_id ? where + a.node_id : 'its phone was removed')));
+  head.append(title, close);
+  const line = (label, links, end, cls) => {
+    const row = _usbhEl('div', 'topo-info-row ' + cls);
+    row.appendChild(_usbhEl('span', 'topo-info-label', label));
+    if (!links.length) row.appendChild(_usbhEl('span', 'hint', 'nothing'));
+    for (const l of links) {
+      const other = l[end], b = _usbhEl('button', 'small' + (_topoBroken(l) ? ' danger' : ''), other + (_topoBroken(l) ? ' (not reachable)' : ''));
+      b.addEventListener('click', () => { pickTopologyApp(other); document.querySelector('#topo-info button')?.focus({ preventScroll: true }); });
+      row.appendChild(b);
+    }
+    return row;
+  };
+  box.replaceChildren(head, line('Needs', needs, 'to', 'needs'), line('Needed by', users, 'from', 'users'));
+}
+
+function _topoList() {
+  const box = document.getElementById('topo-list');
+  if (!box) return;
+  const ul = _usbhEl('ul', 'plain-list');
+  const appsOf = list => {
+    const inner = _usbhEl('ul');
+    for (const a of list) inner.appendChild(_usbhEl('li', '', _topoAppLabel(a)));
+    return inner;
+  };
+  const known = new Set(_topo.phones.map(p => p.id));
+  for (const p of _topo.phones) {
+    const li = _usbhEl('li');
+    const b = _usbhEl('button', 'linklike', p.id);
+    b.setAttribute('aria-label', 'Open the page of ' + p.id);
+    b.addEventListener('click', () => openPhonePage(p.id));
+    const apps = _topo.apps.filter(a => a.node_id === p.id && a.state !== 'gone');
+    li.append(b, ': ' + _topoPhoneFacts(p).join(', ') + (apps.length ? '' : ', no apps'));
+    if (apps.length) li.appendChild(appsOf(apps));
+    ul.appendChild(li);
+  }
+  const lost = _topo.apps.filter(a => a.state === 'gone' || a.state === 'missing' || !known.has(a.node_id));
+  if (lost.length) {
+    const li = _usbhEl('li', '', 'Not on any phone');
+    li.appendChild(appsOf(lost));
+    ul.appendChild(li);
+  }
+  box.replaceChildren(ul);
+}
+
+function openTopology() {
+  const card = document.getElementById('topo-card');
+  if (!card) return;
+  card.open = true;
+  smoothScrollIntoView(card, 'start');
+}
+
+(function wireTopology() {
+  const card = document.getElementById('topo-card');
+  const box = document.getElementById('topo-map');
+  if (!card || !box) return;
+  card.addEventListener('toggle', () => { if (card.open) loadTopology(); });
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => { if (card.open && _topo && box.clientWidth && box.clientWidth !== _topoWidth) requestAnimationFrame(renderTopology); }).observe(box);
+  }
+})();
+
 // ---- Search (Ctrl+K) ----
 let _searchItems = [];
 let _searchSel = 0;
@@ -12964,6 +14008,9 @@ function _buildSearchIndex() {
     { label: 'Change the screen backlight', hint: 'Lime, amber, ice or paper', words: 'lcd color colour appearance theme amber blue', go: () => { selectTab('settings', { fromUser: true }); setTimeout(() => _flashElement(document.getElementById('appearance-card')), 60); } },
     { label: 'Run Health Check (Doctor)', hint: 'Inspect SSH, Termux:API, thermal, TLS and battery safety', words: 'doctor check diagnose', go: () => { selectTab('overview', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('doctor-card')); runDoctorUi(); }, 60); } },
     { label: 'Import Docker Compose', hint: 'Convert a docker-compose.yml into a hardened PhoneCluster profile', words: 'yaml compose custom profile', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openImportCard('compose'), 60); } },
+    { label: 'Split a big app', hint: 'Give each part of a docker-compose.yml its own phone', words: 'compose parts several phones memory', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openSplitDialog('compose'), 60); } },
+    { label: 'Split an AI model', hint: 'Lay a big language model over the memory of several phones', words: 'gguf llm llama chat layers', go: () => { selectTab('deploy', { fromUser: true }); setTimeout(() => openSplitDialog('model'), 60); } },
+    { label: 'Cluster map', hint: 'Which app is where, and which other apps it needs', words: 'topology graph links dependencies broken', go: () => { selectTab('overview', { fromUser: true }); setTimeout(openTopology, 60); } },
     { label: 'Start Live Cluster Log Stream', hint: 'Open Logs & logins and stream real-time cluster logs', words: 'logs tail stream sse', go: () => { selectTab('logs', { fromUser: true }); setTimeout(() => { _flashElement(document.getElementById('cluster-logs-card')); if (!_wave1LogAbort) toggleClusterLogStream(); }, 60); } },
     { label: 'Keyboard shortcuts', hint: 'Show all dashboard hotkeys (?)', words: 'keys help hotkeys', go: () => toggleShortcutsModal(true) },
   ];
@@ -13050,6 +14097,7 @@ function chooseSearchResult(idx) {
   closeSearch(false);
   if (_phonePageId) closePhonePage();
   closeBackupDialog();
+  closeSplitDialog();
   const detail = document.getElementById('app-detail');
   if (detail && !detail.hidden) closeAppDetail();
   try { it.go(); } catch (_e) { /* the target went away */ }
