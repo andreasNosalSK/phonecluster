@@ -32,6 +32,10 @@ class TestQuietWhileIdle(unittest.TestCase):
         # Without them it logged an error every 5 seconds, and neither its users nor its replication worked
         self.assertIn("single_node = true", profile("couchdb")["adapters"]["tier3_docker"]["command"][1])
 
+    def test_dotnet_apps_do_not_reserve_memory_per_core(self) -> None:
+        # .NET's server garbage collector keeps one heap per CPU core; the workstation one keeps a single heap
+        self.assertEqual(profile("kavita")["env_defaults"]["DOTNET_gcServer"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()
