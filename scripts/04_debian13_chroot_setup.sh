@@ -90,7 +90,9 @@ fi
 
 mkdir -p "${CHROOT_DIR}" /data/local/linux
 
-if [[ ! -d "${CHROOT_DIR}/etc" ]]; then
+# Exists while Debian is being unpacked. If that was cut off, "etc" is there but the rest may be missing.
+UNPACKING="${CHROOT_DIR}/.phonecluster-unpacking"
+if [[ ! -d "${CHROOT_DIR}/etc" || -e "${UNPACKING}" ]]; then
   if [[ -z "${ROOTFS_URL}" ]]; then
     echo "Resolving latest Debian 13 (trixie) arm64 rootfs from images.linuxcontainers.org..."
     BASE_URL="https://images.linuxcontainers.org/images/debian/trixie/arm64/default/"
@@ -106,7 +108,10 @@ if [[ ! -d "${CHROOT_DIR}/etc" ]]; then
   trap 'rm -f "${TMP_TAR}"' EXIT
   curl -fsSL -o "${TMP_TAR}" -- "${ROOTFS_URL}"
   echo "Extracting Debian 13 rootfs into ${CHROOT_DIR}..."
+  touch "${UNPACKING}"
   tar --numeric-owner -xJf "${TMP_TAR}" -C "${CHROOT_DIR}"
+  sync
+  rm -f "${UNPACKING}"
   rm -f "${TMP_TAR}"
   trap - EXIT
 fi
