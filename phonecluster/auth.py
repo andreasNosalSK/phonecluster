@@ -593,8 +593,30 @@ class _SafeWebhookHTTPHandler(urllib.request.HTTPHandler):
         return resp
 
 
-class _SafeWebhookHTTPSHandler(urllib.request.HTTPSHandler):
+class _LateHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler that loads the trusted certificates for its first https request, not when it is made.
+
+    Openers are made while modules are imported, and most processes never send https through them.
+    """
+
+    _tls_ready = False
+
+    def __init__(self) -> None:
+        urllib.request.AbstractHTTPHandler.__init__(self)
+
+    def _prepare_tls(self) -> None:
+        if not self._tls_ready:
+            urllib.request.HTTPSHandler.__init__(self)
+            self._tls_ready = True
+
     def https_open(self, req: Any) -> Any:
+        self._prepare_tls()
+        return super().https_open(req)
+
+
+class _SafeWebhookHTTPSHandler(_LateHTTPSHandler):
+    def https_open(self, req: Any) -> Any:
+        self._prepare_tls()
         allow_priv, allow_lb = getattr(req, "_pc_webhook_policy", (True, True))
         peer_out: list[str] = []
 
@@ -638,7 +660,7 @@ class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def build_direct_opener() -> urllib.request.OpenerDirector:
     """Return a direct LAN opener that ignores host `HTTP_PROXY` env vars and refuses HTTP redirects."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler(), _LateHTTPSHandler())
 
 
 def build_webhook_opener() -> urllib.request.OpenerDirector:
