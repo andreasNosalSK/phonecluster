@@ -380,9 +380,12 @@ def is_encrypted_vault_file(path: Path) -> bool:
         return False
 
 
-def normalize_relpath(raw: str) -> str:
-    """Normalize a repository-relative POSIX path and reject traversal/absolute/NUL paths."""
-    s = str(raw or "").strip()
+def normalize_relpath(raw: str, *, exact: bool = False) -> str:
+    """Normalize a repository-relative POSIX path and reject traversal/absolute/NUL paths.
+
+    `exact` keeps spaces and line ends around it, which the file names of an app may have.
+    """
+    s = str(raw or "") if exact else str(raw or "").strip()
     if not s or "\x00" in s or "\\" in s or s.startswith("/"):
         raise ValueError(f"Unsafe relative path: {raw!r}")
     parts = s.split("/")
@@ -769,7 +772,7 @@ class _SnapshotWriter:
 
     def __setitem__(self, rel: str, data: bytes) -> None:
         try:
-            name = normalize_relpath(rel)
+            name = normalize_relpath(rel, exact=True)
             if name == "manifest.json":
                 raise ValueError("Archive entry cannot overwrite manifest.json")
             if name in self.hashes:
@@ -1032,11 +1035,11 @@ def scan_snapshot_bytes(
             if m.issym() or m.islnk() or m.isdev() or m.isfifo() or m.ischr() or m.isblk():
                 raise ValueError(f"Unsafe tar member type rejected: {m.name!r}")
             if m.isdir():
-                normalize_relpath(m.name.rstrip("/"))
+                normalize_relpath(m.name.rstrip("/"), exact=True)
                 continue
             if not m.isreg() or m.issparse():
                 raise ValueError(f"Unsupported tar member type rejected: {m.name!r}")
-            norm = normalize_relpath(m.name)
+            norm = normalize_relpath(m.name, exact=True)
             if m.size < 0 or total_read + m.size > max_total_bytes:
                 raise ValueError("Snapshot archive exceeds maximum allowed extraction size")
             if m.size > _MAX_KEPT_JSON_BYTES and (

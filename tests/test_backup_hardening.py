@@ -31,6 +31,7 @@ from phonecluster.state_vault import (  # noqa: E402
     create_worker_state_snapshot,
     encrypt_vault_bytes,
     prune_old_snapshots,
+    read_and_verify_snapshot_bytes,
     scan_snapshot_bytes,
     store_received_backup_archive,
 )
@@ -352,6 +353,16 @@ class AppBackupTests(OffsiteFixture):
         self.assertEqual(len(kept), 3)
         self.assertIn(good[1], kept)
         self.assertTrue(Path(kept[good[1]]["path"]).is_file())
+
+    def test_file_names_with_spaces_at_the_end_come_back_unchanged(self):
+        """macOS, for example, stores folder icons as "Icon\\r"."""
+        names = {"docker-data/Icon\r", "docker-data/a ", "docker-data/a", "docker-data/b\n"}
+        self.place("db", "w1", {name: name.encode() for name in names})
+        self.backup(verify=True)
+        _manifest, entries, _warnings = read_and_verify_snapshot_bytes(
+            Path(self.entry()["archives"][-1]["path"]).read_bytes())
+        got = {k[len("appdata/db/"):]: v for k, v in entries.items() if "/docker-data/" in k}
+        self.assertEqual(got, {name: name.encode() for name in names})
 
     def test_encrypted_backups_stay_usable_after_encryption_is_turned_off(self):
         self.ctrl.config.auto_update.encrypt_backups = True
