@@ -2056,7 +2056,12 @@ class StateVault:
                     "restore_app_data": True,
                 }
 
+                want_sha = str(w_meta.get("archive_sha256") or "").lower()
+
                 def _prepare_bytes_for_restore(raw_bytes: bytes, arc_name: str) -> str:
+                    # An archive proves only that it is whole. The phone that stored it could hand out another one.
+                    if want_sha and sha256_bytes(raw_bytes) != want_sha:
+                        raise ValueError(f"The archive {arc_name} is not the one that was stored for '{nid}'")
                     needs_key = raw_bytes.startswith(VAULT_ENC_MAGIC) or arc_name.endswith(".pcenc")
                     wk_bytes = self._load_encryption_key_bytes(require_if_configured=True) if needs_key else None
                     plain_tar = plain_snapshot_bytes(raw_bytes, key_bytes=wk_bytes, archive_name=arc_name)
@@ -2072,8 +2077,11 @@ class StateVault:
                     )
                     if fc != 200 or not fresp.get("ok") or not fresp.get("archive_b64"):
                         return False, str(fresp.get("error") or f"HTTP {fc}")
-                    raw_remote = base64.b64decode(str(fresp["archive_b64"]).encode("ascii"), validate=True)
-                    return True, _prepare_bytes_for_restore(raw_remote, Path(remote_path).name)
+                    try:
+                        raw_remote = base64.b64decode(str(fresp["archive_b64"]), validate=True)
+                        return True, _prepare_bytes_for_restore(raw_remote, Path(remote_path).name)
+                    except (ValueError, tarfile.TarError, EOFError) as exc:
+                        return False, str(exc)
 
                 if source == "worker" or (source == "auto" and worker_copy and not master_copy and storage_copy is None):
                     if not worker_copy:

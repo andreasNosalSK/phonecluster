@@ -287,6 +287,22 @@ class VaultTests(VaultFixture):
             self.vault.create_pre_update_snapshot()
         self.assertEqual(self.there(full), [False] * 3)
 
+    def test_a_storage_phone_cannot_hand_out_another_archive(self):
+        self.ctrl.config.auto_update.backup_target = "storage_node"
+        self.ctrl.config.auto_update.backup_storage_node = "w1"
+        snap = self.vault.create_pre_update_snapshot()
+        disk = self.root / "disk-w1"
+        good = next(disk.glob("*-w2.tar.gz"))
+        genuine = good.read_bytes()
+        good.write_bytes(next(disk.glob("*-w1.tar.gz")).read_bytes())
+        res = self.vault.restore_snapshot(snap["snapshot_id"], restore_master=False, node_ids=["w2"])
+        self.assertFalse(res["ok"])
+        self.assertIn("is not the one", res["workers"]["w2"]["error"])
+        self.assertEqual(self.restored, {})
+        good.write_bytes(genuine)
+        self.assertTrue(self.vault.restore_snapshot(snap["snapshot_id"], restore_master=False)["ok"])
+        self.assertEqual(self.restored["w2"], genuine)
+
 
 class VaultPhoneNamesTests(VaultFixture):
     PHONES = ("attic-1", "bath-2", "cellar-3", "kitchen-4")
