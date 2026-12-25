@@ -943,7 +943,8 @@ def verify_token(headers: Mapping[str, str], expected_token: str) -> bool:
     provided = extract_bearer_token(headers)
     if not provided or not expected_token:
         return False
-    return hmac.compare_digest(provided, expected_token)
+    # As bytes: for text with other than ASCII characters `compare_digest` raises an error instead of saying no.
+    return hmac.compare_digest(provided.encode("utf-8", "surrogatepass"), expected_token.encode("utf-8", "surrogatepass"))
 
 
 class AuthRateLimiter:
