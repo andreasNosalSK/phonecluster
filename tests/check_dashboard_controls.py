@@ -1808,6 +1808,42 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate("pickTopologyApp('application-7')")
         self.assertEqual(self.page.locator(".topo-svg .wire.on path").count(), 2)
 
+    def test_choosing_an_app_marks_the_map_that_is_there(self):
+        apps = [("web-with-a-very-long-name-that-is-cut", "phone-1", "running"), ("db", "phone-2", "running"), ("cache", "phone-2", "running"),
+                ("queue", "phone-3", "stopped"), ("ghost", "", "missing"), ("alone", "phone-3", "running")]
+        data = self.topology(3, apps)
+        data["links"] = [{"from": f, "to": t, "kind": "link", "ok": ok} for f, t, ok in (
+            (apps[0][0], "db", True), ("db", "cache", True), ("cache", "queue", False), ("db", "ghost", False), ("alone", apps[0][0], True))]
+        self.get_json["/api/topology"] = data
+        self.page.locator("#topo-card > summary").click()
+        expect(self.page.locator(".topo-svg")).to_be_visible()
+        # The same as a map that is drawn from nothing, whatever was chosen before.
+        self.assertEqual(self.page.evaluate("""names => {
+          const svg = document.querySelector('.topo-svg'), first = document.querySelector('#topo-problems li'), wrong = [];
+          for (const name of names) {
+            pickTopologyApp(name);
+            const shown = document.querySelector('.topo-svg');
+            if (shown !== svg || !first.isConnected) wrong.push('drawn again: ' + name);
+            // an emptied class list differs only by its order, so compare names, attributes and text
+            const say = n => [n.nodeName, n.textContent, ...Array.from(n.attributes || [], a => a.name + '=' + (a.name === 'class' ? a.value.split(' ').sort().join(' ') : a.value)).sort()].join('|');
+            const flat = root => [root, ...root.querySelectorAll('*')].map(say);
+            const a = flat(shown), b = flat(_topoSvg(_topoWidth));
+            if (a.length !== b.length || a.some((x, i) => x !== b[i])) wrong.push(name + ': ' + a.find((x, i) => x !== b[i]));
+          }
+          return wrong; }""", [apps[0][0], "db", "db", "", "ghost", "cache", "alone", "queue", ""]), [])
+        # The button that chose the app keeps the keyboard.
+        show = self.page.get_by_role("button", name="Show cache on the map")
+        show.focus()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator(".topo-svg [aria-pressed='true']")).to_have_attribute("data-app", "cache")
+        expect(show).to_be_focused()
+        self.page.locator("[data-app='db']").click()
+        expect(self.page.locator("[data-app='db']")).to_be_focused()
+        self.assertEqual(self.page.locator(".topo-svg [tabindex='0']").count(), 1)
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator(".topo-svg [aria-pressed='true']")).to_have_count(0)
+        expect(self.page.locator("#topo-info")).to_be_hidden()
+
 
 if __name__ == "__main__":
     unittest.main()

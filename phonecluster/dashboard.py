@@ -13754,34 +13754,6 @@ function _topoSvg(width) {
     y += h + 4;
   }
 
-  // --- who needs whom
-  const picked = _topoPick;
-  for (const l of _topo.links) {
-    const a = spot[l.from], b = spot[l.to];
-    if (!a || !b) continue;
-    const bad = _topoBroken(l), mine = l.from === picked || l.to === picked;
-    if (quiet && !bad && !mine) continue;
-    let ax, bx, d;
-    if (a.col === b.col) {
-      const out = a.x + a.w + 20 < W ? 1 : -1;
-      ax = out > 0 ? a.x + a.w : a.x; bx = out > 0 ? b.x + b.w : b.x;
-      const bend = out * Math.min(18, 9 + Math.abs(a.y - b.y) / 14);
-      d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx + bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
-    } else {
-      const right = b.x > a.x;
-      ax = right ? a.x + a.w : a.x; bx = right ? b.x : b.x + b.w;
-      const bend = (right ? 1 : -1) * Math.max(14, Math.min(60, Math.abs(bx - ax) / 2));
-      d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx - bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
-    }
-    const cls = 'wire' + (bad ? ' bad' : '') + (mine ? ' on' + (l.to === picked ? ' user' : '') : (picked ? ' dim' : ''));
-    const line = _svgEl('g', { class: cls }), end = _svgEl('g', { class: cls });
-    const path = _svgEl('path', { d });
-    if (mine && !bad) path.setAttribute('pathLength', 100);  // for the drawing-in animation
-    line.appendChild(path);
-    end.appendChild(_svgEl('circle', { cx: bx, cy: b.mid, r: mine ? 4 : 3 }));
-    if (mine) wires.append(line); else wires.prepend(line);
-    ends.appendChild(end);
-  }
   document.getElementById('topo-quiet').hidden = !quiet;
   svg.setAttribute('viewBox', '0 0 ' + W + ' ' + (y + 2));
   svg.setAttribute('width', width);
@@ -13789,12 +13761,11 @@ function _topoSvg(width) {
 
   // --- one stop for the Tab key, arrows inside
   const all = order.flat();
-  const start = all.find(n => n.dataset.key === _topoAt) || all[0];
-  if (start) start.setAttribute('tabindex', '0');
+  const tabStop = n => all.forEach(x => x.setAttribute('tabindex', x === n ? '0' : '-1'));
   svg.addEventListener('focusin', e => {
     const n = e.target.closest('[data-key]');
     if (!n) return;
-    all.forEach(x => x.setAttribute('tabindex', x === n ? '0' : '-1'));
+    tabStop(n);
     _topoAt = n.dataset.key;
   });
   svg.addEventListener('keydown', e => {
@@ -13813,6 +13784,42 @@ function _topoSvg(width) {
     e.preventDefault();
     if (to) { to.focus(); to.scrollIntoView({ block: 'nearest' }); }
   });
+
+  // --- all that depends on the chosen app: its marks, and who needs whom
+  svg._pick = () => {
+    const picked = _topoPick;
+    for (const name in spot) spot[name].mark(picked);
+    wires.replaceChildren();
+    ends.replaceChildren();
+    for (const l of _topo.links) {
+      const a = spot[l.from], b = spot[l.to];
+      if (!a || !b) continue;
+      const bad = _topoBroken(l), mine = l.from === picked || l.to === picked;
+      if (quiet && !bad && !mine) continue;
+      let ax, bx, d;
+      if (a.col === b.col) {
+        const out = a.x + a.w + 20 < W ? 1 : -1;
+        ax = out > 0 ? a.x + a.w : a.x; bx = out > 0 ? b.x + b.w : b.x;
+        const bend = out * Math.min(18, 9 + Math.abs(a.y - b.y) / 14);
+        d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx + bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
+      } else {
+        const right = b.x > a.x;
+        ax = right ? a.x + a.w : a.x; bx = right ? b.x : b.x + b.w;
+        const bend = (right ? 1 : -1) * Math.max(14, Math.min(60, Math.abs(bx - ax) / 2));
+        d = 'M' + ax + ' ' + a.mid + 'C' + (ax + bend) + ' ' + a.mid + ' ' + (bx - bend) + ' ' + b.mid + ' ' + bx + ' ' + b.mid;
+      }
+      const cls = 'wire' + (bad ? ' bad' : '') + (mine ? ' on' + (l.to === picked ? ' user' : '') : (picked ? ' dim' : ''));
+      const line = _svgEl('g', { class: cls }), end = _svgEl('g', { class: cls });
+      const path = _svgEl('path', { d });
+      if (mine && !bad) path.setAttribute('pathLength', 100);  // for the drawing-in animation
+      line.appendChild(path);
+      end.appendChild(_svgEl('circle', { cx: bx, cy: b.mid, r: mine ? 4 : 3 }));
+      if (mine) wires.append(line); else wires.prepend(line);
+      ends.appendChild(end);
+    }
+    tabStop(all.find(n => n.dataset.key === _topoAt) || all[0]);
+  };
+  svg._pick();
   return svg;
 }
 
@@ -13859,28 +13866,41 @@ function _topoPhone(p, apps, g, cables, nodes, spot) {
 
 function _topoApp(a, g, parent, spot) {
   const { needs, users } = _topoLinks(a.name);
-  const near = _topoPick && (needs.some(l => l.to === _topoPick) || users.some(l => l.from === _topoPick));
-  const me = a.name === _topoPick;
   const broken = needs.some(_topoBroken);
-  const node = _svgEl('g', { class: 'topo-app ' + a.state + (g.col < 0 ? ' lost' : '') + (me ? ' me' : (near ? ' near' : (_topoPick ? ' dim' : ''))),
-    role: 'button', tabindex: '-1', 'aria-pressed': String(me), 'data-key': 'app:' + a.name, 'data-app': a.name, 'aria-label': _topoAppLabel(a) });
+  const node = _svgEl('g', { class: 'topo-app ' + a.state + (g.col < 0 ? ' lost' : ''),
+    role: 'button', tabindex: '-1', 'aria-pressed': 'false', 'data-key': 'app:' + a.name, 'data-app': a.name, 'aria-label': _topoAppLabel(a) });
   const my = g.y + g.h / 2;
+  const say = me => g.fit(a.name, g.w - 26 - (broken ? 17 : 0), 12, me ? 700 : 500);
+  const text = _svgEl('text', { class: 'ink', x: g.x + 21, y: my + 4.2 }, say(false));
   node.append(_svgEl('rect', { class: 'line', x: g.x + 2, y: g.y + 1, width: g.w - 4, height: g.h - 2, rx: 4 }),
-    _svgEl('circle', { class: 'dot', cx: g.x + 11.5, cy: my, r: 3.5 }),
-    _svgEl('text', { class: 'ink', x: g.x + 21, y: my + 4.2 }, g.fit(a.name, g.w - 26 - (broken ? 17 : 0), 12, me ? 700 : 500)));
+    _svgEl('circle', { class: 'dot', cx: g.x + 11.5, cy: my, r: 3.5 }), text);
   if (broken) node.append(_svgEl('circle', { class: 'alarm', cx: g.x + g.w - 11, cy: my, r: 7 }), _svgEl('text', { class: 'alarm-text mid', x: g.x + g.w - 11, y: my + 4 }, '!'));
   node.appendChild(_svgEl('title', {}, a.name));
   node.addEventListener('click', () => pickTopologyApp(a.name === _topoPick ? '' : a.name));
   parent.appendChild(node);
   const edge = g.edge || 0;
-  spot[a.name] = { x: g.x - edge, w: g.w + 2 * edge, y: g.y, mid: my, col: g.col };
+  const mark = picked => {
+    const me = a.name === picked;
+    const near = !me && (needs.some(l => l.to === picked) || users.some(l => l.from === picked));
+    if (me !== node.classList.contains('me')) text.textContent = say(me);
+    node.classList.toggle('me', me);
+    node.classList.toggle('near', near);
+    node.classList.toggle('dim', Boolean(picked) && !me && !near);
+    node.setAttribute('aria-pressed', String(me));
+  };
+  spot[a.name] = { x: g.x - edge, w: g.w + 2 * edge, y: g.y, mid: my, col: g.col, mark };
   return node;
 }
 
 function pickTopologyApp(name) {
   _topoPick = name;
   if (name) _topoAt = 'app:' + name;
-  renderTopology();
+  const box = document.getElementById('topo-map');
+  const svg = box?.querySelector('.topo-svg');
+  if (!svg || !_topo) { renderTopology(); return; }
+  _topoInfo();
+  svg._pick();
+  if (box.contains(document.activeElement)) svg.querySelector('[tabindex="0"]')?.focus({ preventScroll: true });
 }
 
 function _topoProblems() {
