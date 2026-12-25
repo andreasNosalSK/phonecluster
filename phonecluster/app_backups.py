@@ -790,6 +790,8 @@ class AppBackupManager:
     def _prune(archives: list[dict[str, Any]], retention: int, keep_snapshot: Any) -> list[dict[str, Any]]:
         """Drop the oldest archives beyond `retention`, never the newest verified-good one."""
         keep = list(archives)
+        if not keep_snapshot:  # the last good one failed a later check, so the one before it is the last good one now
+            keep_snapshot = next((a.get("snapshot_id") for a in reversed(keep) if a.get("verified_ok") is True), None)
         while len(keep) > retention:
             victim_idx = next((i for i, a in enumerate(keep) if a.get("snapshot_id") != keep_snapshot), None)
             if victim_idx is None or victim_idx == len(keep) - 1:

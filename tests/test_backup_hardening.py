@@ -16,7 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_backup_offsite import OffsiteFixture  # noqa: E402
+from test_backup_offsite import KEY, OffsiteFixture  # noqa: E402
 from test_failover_backups import ClusterFixture  # noqa: E402
 
 from phonecluster.backup_verify import verify_backup_archive  # noqa: E402
@@ -25,10 +25,11 @@ from phonecluster.master import NodeSnapshot  # noqa: E402
 from phonecluster.secrets_store import EncryptedSecretsStore, reconcile_secret_hydration  # noqa: E402
 from phonecluster.state_vault import (  # noqa: E402
     StateVault,
+    _build_tar_gz,
     create_worker_state_snapshot,
+    encrypt_vault_bytes,
     prune_old_snapshots,
     scan_snapshot_bytes,
-    sha256_bytes,
     store_received_backup_archive,
 )
 
@@ -334,6 +335,21 @@ class VaultPhoneNamesTests(VaultFixture):
         self.assertEqual(self.there(first) + self.there(second), [True] * 10)
         self.vault.create_pre_update_snapshot()
         self.assertEqual(self.there(first), [False] * 5)
+
+
+class AppBackupTests(OffsiteFixture):
+    def test_checks_that_cannot_run_do_not_cost_the_last_good_backup(self):
+        self.place("db", "w1", dict(self.DATA))
+        good = [self.backup(value=b"good %d" % n, verify=True) for n in range(3)]
+        with mock.patch("phonecluster.app_backups.verify_archive_by_restore", side_effect=OSError("No space left on device")):
+            self.assertFalse(self.backups.run_verify("db")["ok"])
+            for n in range(5):
+                self.backup(value=b"unchecked %d" % n)
+                self.assertFalse(self.backups.run_verify("db")["ok"])
+        kept = {a["snapshot_id"]: a for a in self.entry()["archives"]}
+        self.assertEqual(len(kept), 3)
+        self.assertIn(good[1], kept)
+        self.assertTrue(Path(kept[good[1]]["path"]).is_file())
 
 
 if __name__ == "__main__":
