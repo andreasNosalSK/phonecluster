@@ -104,6 +104,16 @@ class SecretsTests(unittest.TestCase):
         self.assertEqual(sent, [("w1", "mine", "the-value")])
         self.assertEqual([s["app"] for s in res["skipped"]], ["other"])
 
+    def test_a_lost_key_is_named_and_not_replaced_by_a_new_one(self):
+        key = self.store.key_path.read_bytes()
+        self.store.key_path.unlink()
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            self.store.set_secret("new", "x")
+        self.assertFalse(self.store.key_path.exists())
+        self.store.key_path.write_bytes(key)
+        self.store.key_path.chmod(0o600)
+        self.assertEqual(self.store.get_secret("db"), "the-value")
+
 
 if __name__ == "__main__":
     unittest.main()
