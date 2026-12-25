@@ -1795,6 +1795,7 @@ class AppManager:
         ports_override: list[dict[str, Any]] | None = None,
         allow_from: list[str] | None = None,
         limits: dict[str, Any] | None = None,
+        placement: dict[str, str] | None = None,
         exclude_nodes: set[str] | None = None,
         expose: bool = True,
         ingress_manager: Any | None = None,
@@ -1816,6 +1817,7 @@ class AppManager:
 
         `allow_from` (IPs / CIDRs) replaces the source allowlist of every published port (for a stack:
         of every service that publishes one). Placements that cannot enforce it are refused.
+        `placement` puts apps of a stack on exactly these phones (`{app: node_id}`), this time only.
         """
         profile = self.catalog.get_profile(profile_name)
         if _failover_check is not None and (profile["type"] != "app" or profile["name"] != profile_name):
@@ -1843,6 +1845,8 @@ class AppManager:
             from .scheduling_rules import topological_deploy_order, wait_for_dependencies_healthy
 
             ordered_services = topological_deploy_order(profile["services"], catalog=self.catalog)
+            if placement:
+                ordered_services = [{**s, "node": s.get("node") or placement.get(s["app"])} for s in ordered_services]
             # Check every service's allowlist before deploying any, so an unenforceable one cannot
             # leave the stack half deployed.
             step_allow: dict[int, list[str]] = {}

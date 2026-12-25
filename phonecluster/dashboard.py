@@ -14340,6 +14340,13 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             self._catalog_cache = (token, raw, gz)
         return raw, gz
 
+    @functools.cached_property
+    def split_plans(self) -> Any:
+        """Plans people look at in the two split dialogs. Loaded when somebody opens one."""
+        from .split_plans import SplitPlans
+
+        return SplitPlans()
+
     def invalidate_live(self) -> None:
         """Mark cached `/api/live` snapshot stale and wake the background sampler immediately."""
         with self._live_state_lock:
@@ -15439,6 +15446,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/info",
             "/api/apps/deployed",
             "/api/apps/upgrades",
+            "/api/topology",
             "/api/phone/details",
             "/api/apps/logs",
             "/api/ingress",
@@ -15871,6 +15879,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.BAD_GATEWAY, {"error": "Service inventory unavailable"})
                         return
                 self._send_json(HTTPStatus.OK, {"services": services})
+            elif path == "/api/topology":
+                from .topology import build_topology
+
+                ctrl = self.server.controller
+                records = ctrl.apps.load_apps_state(config_path=self.server.config_path) if self.server.config_path is not None else {}
+                self._send_json(HTTPStatus.OK, build_topology(self.server.summary(), records))
             elif path == "/api/phone/details":
                 # Master-side records only: backups, failover readiness and the connection timeline.
                 from .phone_details import build as build_phone_details
@@ -16173,6 +16187,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/apps/rollback",
             "/api/apps/import",
             "/api/apps/import-compose",
+            "/api/apps/split-compose",
+            "/api/apps/split-model",
             "/api/apps/profile/delete",
             "/api/ingress/expose",
             "/api/ingress/unexpose",
@@ -16237,6 +16253,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         body_cap = (
             (MAX_PROFILE_BYTES + 4096)
             if path in {"/api/apps/import", "/api/apps/import-compose"}
+            else 16 * 1024 if path == "/api/apps/split-model"
             else MAX_DASHBOARD_BODY
         )
         body = self._read_json(max_bytes=body_cap)
@@ -18199,6 +18216,30 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "notes": res["notes"],
                 },
             )
+
+        elif path in {"/api/apps/split-compose", "/api/apps/split-model"}:
+            from .split_plans import PlanRefused
+
+            def _save_after_split() -> None:
+                if self.server.config_path is not None:
+                    save_config(ctrl.config, self.server.config_path)
+
+            def _deploy_split(name: str, **where: Any) -> dict[str, Any]:
+                try:
+                    return ctrl.apps.deploy(
+                        name, ingress_manager=self.server.ingress_manager, save_config_fn=_save_after_split,
+                        start_ingress_listener=True, config_path=self.server.config_path, **where)
+                finally:
+                    self.server.invalidate_live()
+
+            try:
+                answer = self.server.split_plans.handle(
+                    path.rsplit("-", 1)[1], body, controller=ctrl, phones=self.server.polled_phones,
+                    config_path=self.server.config_path, deploy=_deploy_split)
+            except PlanRefused as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+                return
+            self._send_json(HTTPStatus.OK if answer["ok"] else HTTPStatus.BAD_GATEWAY, answer)
 
         elif path == "/api/apps/profile/delete":
             raw_name = body.get("name")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import functools
 import hashlib
 import hmac
 import http.client
@@ -15,8 +16,10 @@ import secrets
 import socket
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from http import HTTPStatus
 from typing import Any, Mapping
 
@@ -436,6 +439,10 @@ def _is_webhook_redirect_target_unsafe(
     return False
 
 
+class BlockedAddressError(OSError):
+    """The host name leads to an address this request may not go to."""
+
+
 def _connect_validated_webhook_socket(
     host: str,
     port: int,
@@ -465,11 +472,11 @@ def _connect_validated_webhook_socket(
         except ValueError as exc:
             raise OSError(f"Invalid resolved webhook IP {ip_raw!r}") from exc
         if _is_webhook_ip_disallowed(addr):
-            raise OSError(f"Blocked unsafe webhook destination IP {ip_raw}")
+            raise BlockedAddressError(f"Blocked unsafe webhook destination IP {ip_raw}")
         if not allow_loopback and _is_loopback_webhook_addr(addr):
-            raise OSError(f"Blocked webhook redirect to loopback IP {ip_raw}")
+            raise BlockedAddressError(f"Blocked webhook redirect to loopback IP {ip_raw}")
         if not allow_private and _is_non_public_ip(addr):
-            raise OSError(f"Blocked webhook redirect to private/non-public IP {ip_raw}")
+            raise BlockedAddressError(f"Blocked webhook redirect to private/non-public IP {ip_raw}")
     last_exc: OSError | None = None
     for fam, socktype, proto, _cn, sa in infos:
         s: socket.socket | None = None
@@ -642,6 +649,79 @@ def build_webhook_opener() -> urllib.request.OpenerDirector:
         _SafeWebhookHTTPSHandler(),
         _HttpOnlyRedirectHandler(),
     )
+
+
+class _PublicHTTPSConnection(_SafeWebhookHTTPSConnection):
+    """HTTPS to public addresses only, ended at a fixed time however slowly the server answers."""
+
+    def __init__(self, *args: Any, _pc_deadline: float, **kwargs: Any) -> None:
+        super().__init__(*args, _pc_allow_private=False, _pc_allow_loopback=False, **kwargs)
+        self._pc_deadline = _pc_deadline
+
+    def connect(self) -> None:
+        left = self._pc_deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("this takes too long")
+        self.timeout = left if not isinstance(self.timeout, (int, float)) else min(self.timeout, left)
+        try:
+            raw = _connect_validated_webhook_socket(self.host, self.port, self.timeout, self.source_address,
+                                                    allow_private=False, allow_loopback=False)
+        except BlockedAddressError:  # without the address: what a name in this network leads to is nobody's business
+            raise BlockedAddressError("this name leads to a private address, and only public ones are allowed") from None
+        except OSError as exc:
+            if isinstance(exc.__cause__, socket.gaierror):
+                raise OSError(f"no address was found for {self.host[:100]}") from None
+            raise
+        # A timeout only limits one wait. A server that sends a byte now and then would hold on for hours, also in
+        # the TLS handshake and the headers, so a second handle on the connection cuts it off.
+        guard = raw.dup()
+        timer = threading.Timer(max(0.0, self._pc_deadline - time.monotonic()), _cut_off, (guard,))
+        timer.daemon = True
+        timer.start()
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host.strip("[]"))
+        except BaseException:
+            _let_go(timer, guard)
+            raw.close()
+            raise
+        weakref.finalize(self.sock, _let_go, timer, guard)  # the answer keeps the socket, not this object
+
+
+def _cut_off(guard: socket.socket) -> None:
+    try:
+        guard.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _let_go(timer: threading.Timer, guard: socket.socket) -> None:
+    timer.cancel()
+    guard.close()
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._pc_deadline = deadline
+
+    def https_open(self, req: Any) -> Any:
+        return self.do_open(functools.partial(_PublicHTTPSConnection, _pc_deadline=self._pc_deadline), req, context=self._context)
+
+
+class _NoPlainHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: Any) -> Any:
+        raise urllib.error.URLError("only https:// addresses are allowed")
+
+
+def build_public_https_opener(*handlers: Any, limit_sec: float) -> urllib.request.OpenerDirector:
+    """An opener for addresses a browser session names: https only, and only to public addresses.
+
+    Each host name is looked up once and that address is used, also after a redirect, so a name cannot change to a
+    private address in between. All requests of the opener together may take `limit_sec` seconds. No proxy is used:
+    it would look the name up itself.
+    """
+    return urllib.request.build_opener(
+        *handlers, urllib.request.ProxyHandler({}), _NoPlainHTTPHandler(), _PublicHTTPSHandler(time.monotonic() + limit_sec))
 
 
 def read_json_object_bounded(

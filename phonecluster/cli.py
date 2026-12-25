@@ -3998,17 +3998,12 @@ def _part_settings(raw: list[str] | None) -> dict[str, dict[str, str]]:
     return out
 
 
-def _model_app_name(source: str) -> str:
-    stem = re.sub(r"[^a-z0-9]+", "-", re.split(r"[/\\]", source.split("?")[0])[-1].lower().removesuffix(".gguf")).strip("-")
-    return stem[:38].strip("-") or "split-model"
-
-
 def _apps_split_model(args: argparse.Namespace) -> int:
     """`pc apps split <model.gguf>`: the layers of one AI model over the phones that have room for them."""
     from .app_split import write_split
-    from .model_split import build_model_profiles, phones_from_snapshots, plan_model_split, read_gguf_info
+    from .model_split import download_source, model_app_name, model_apps, phones_from_snapshots, plan_model_split, read_gguf_info
 
-    save, name = bool(args.write or args.deploy), args.name or _model_app_name(args.file)
+    save, name = bool(args.write or args.deploy), args.name or model_app_name(args.file)
     try:
         # Everything about compose files would be ignored here, so it is refused instead.
         extra = [flag for flag, value in (("--memory", args.memory), ("--scale", args.scale), ("--port", args.port), ("--set", args.set),
@@ -4016,24 +4011,19 @@ def _apps_split_model(args: argparse.Namespace) -> int:
         if extra:
             raise ValueError(f"{', '.join(extra)}: only for compose files, not for models")
         info = read_gguf_info(args.file)
-        url, sha256 = info["pinned_url"], info["sha256"] or args.sha256
-        if save and not url:
-            raise ValueError("the phones download the model themselves, so give its https address instead of a local file")
-        if save and not sha256:
-            raise ValueError("this site does not tell the file's checksum; add it with --sha256")
+        source = download_source(info, args.sha256) if save else ("", "")
         _load_modules("master")
         cfg = load_config(resolve_config_path(args.config))
         phones = phones_from_snapshots(MasterController(cfg).poll_health(), quarantined=cfg.gateway.quarantined_nodes)
         plan = plan_model_split(info, phones, ctx=args.ctx)
-        built = build_model_profiles(plan, name, url, sha256) if save and plan["ok"] else []
-        stack = built.pop() if len(built) > 1 else None
-        saved = write_split({"profiles": built, "stack": stack, "unpinned": []}, overwrite=args.overwrite) if built else []
+        built = model_apps(plan, name, *source) if save and plan["ok"] else None
+        saved = write_split(built, overwrite=args.overwrite) if built else []
     except (OSError, ValueError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
             return 2
         return _print_err(str(exc))
-    target = [stack["name"]] if stack else [name, "--node", plan["head"]["node_id"]] if plan["ok"] else []
+    target = [built["stack"]["name"]] if built and built["stack"] else [name, "--node", plan["head"]["node_id"]] if plan["ok"] else []
     if args.json:
         print(json.dumps({**plan, "name": name, "saved": [str(p) for p in saved]}, indent=2))
     else:
