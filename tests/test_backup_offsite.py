@@ -753,6 +753,35 @@ class RetentionTests(OffsiteFixture):
 
 
 class SftpTests(OffsiteFixture):
+    def test_a_copy_is_sent_and_read_back_with_one_login_and_compared(self):
+        server = self.sftp()
+        self.place("db", "w1", dict(self.DATA))
+        self.backup()
+        real, damage = subprocess.run, [True]
+
+        def run(argv, **kw):
+            batch = kw.get("input") or ""
+            if "\nput " in batch and damage[0]:  # the server stores something else than it was sent
+                put, get = batch.split("get ", 1)
+                res = real(argv, **{**kw, "input": put})
+                stored = next(server.glob("backups/pc/pcbackup1.db.*"))
+                stored.write_bytes(stored.read_bytes()[:-1] + b"?")
+                return real(argv, **{**kw, "input": batch.splitlines()[0] + "\nget " + get}) if not res.returncode else res
+            return real(argv, **kw)
+
+        self.off._sftp_runner = run
+        res = self.off.push()
+        self.assertFalse(res["ok"])
+        self.assertIn("differs from what was sent", res["error"])
+        self.assertEqual(list(server.glob("backups/pc/*")), [])
+        self.assertNotIn("offsite_copies", self.entry())
+        damage[0] = False
+        self.off._sftp_runner = None
+        (self.root / "sftp.log").unlink()
+        self.assertTrue(self.off.push()["ok"])
+        self.assertEqual(len((self.root / "sftp.log").read_text().splitlines()), 3)  # folder, listing, copy
+        self.assertEqual(len(self.entry()["offsite_copies"]), 1)
+
     def test_command_line_is_strict(self):
         self.sftp()
         key = self.root / "id_ed25519"

@@ -805,14 +805,25 @@ class OffsiteManager:
     def _check_stored(self, target: Any, name: str, data: bytes) -> None:
         stored = _SameAs(data)
         target.fetch(name, stored)
+        self._require_same(stored)
+
+    @staticmethod
+    def _require_same(stored: _SameAs) -> None:
         if not stored.complete():
             raise TargetError("The stored copy differs from what was sent. It does not count as a backup")
 
     def _store(self, target: Any, name: str, data: bytes) -> None:
         """Upload and read back. A copy that is not right is taken away again: nothing has recorded it."""
-        target.put(name, data)
+        at_once = getattr(target, "put_and_fetch", None)
+        if at_once is None:
+            target.put(name, data)
         try:
-            self._check_stored(target, name, data)
+            if at_once is None:
+                self._check_stored(target, name, data)
+            else:
+                stored = _SameAs(data)
+                at_once(name, data, stored)
+                self._require_same(stored)
         except TargetError:
             with contextlib.suppress(*_EXPECTED):
                 target.delete(name)

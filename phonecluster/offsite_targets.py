@@ -260,24 +260,36 @@ class SftpTarget:
         self._run([f'-mkdir "{root}{"/".join(parts[:n])}"' for n in range(1, len(parts) + 1)] + ["pwd"], cd=False)
 
     def put(self, name: str, data: bytes) -> None:
-        _check_name(name)
         with _private_tmp() as td:
-            local = Path(td) / "upload"
-            _atomic_write_bytes(local, data, mode=0o600)
-            # Some servers refuse to rename onto a file. One with this name was never recorded as a copy.
-            self._run([f'put -f "{local}" ".{name}.part"', f'-rm "{name}"', f'rename ".{name}.part" "{name}"'],
-                      timeout=2 * 3600.0)
+            self._run(self._upload(name, data, Path(td)), timeout=2 * 3600.0)
 
     def fetch(self, name: str, sink: Any) -> None:
-        _check_name(name)
         with _private_tmp() as td:
             local = Path(td) / "download"
-            self._run([f'get "{name}" "{local}"'], timeout=2 * 3600.0)
-            try:
-                with open(local, "rb") as fh:
-                    _copy_capped(fh.read, sink)
-            except OSError as exc:
-                raise TargetError(f"Cannot read {name} back from {self.host}: {exc.strerror or exc}") from None
+            self._run([f'get "{_check_name(name)}" "{local}"'], timeout=2 * 3600.0)
+            self._read(local, name, sink)
+
+    def put_and_fetch(self, name: str, data: bytes, sink: Any) -> None:
+        """Both with one login, which takes longer than sending a small backup. After an error the copy may be there."""
+        with _private_tmp() as td:
+            local = Path(td) / "download"
+            self._run([*self._upload(name, data, Path(td)), f'get "{name}" "{local}"'], timeout=4 * 3600.0)
+            self._read(local, name, sink)
+
+    @staticmethod
+    def _upload(name: str, data: bytes, folder: Path) -> list[str]:
+        local = folder / "upload"
+        _check_name(name)
+        _atomic_write_bytes(local, data, mode=0o600)
+        # Some servers refuse to rename onto a file. One with this name was never recorded as a copy.
+        return [f'put -f "{local}" ".{name}.part"', f'-rm "{name}"', f'rename ".{name}.part" "{name}"']
+
+    def _read(self, local: Path, name: str, sink: Any) -> None:
+        try:
+            with open(local, "rb") as fh:
+                _copy_capped(fh.read, sink)
+        except OSError as exc:
+            raise TargetError(f"Cannot read {name} back from {self.host}: {exc.strerror or exc}") from None
 
     @staticmethod
     def _parse_listing(out: str) -> dict[str, int]:
