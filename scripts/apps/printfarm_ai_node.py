@@ -1718,6 +1718,9 @@ def make_handler(engine: PrintVisionEngine, api_token: str | None = None) -> typ
                 return
 
             raw = self.rfile.read(clen) if clen > 0 else b""
+            if len(raw) != clen:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "truncated body"})
+                return
             ct = (self.headers.get("Content-Type") or "").lower()
 
             try:

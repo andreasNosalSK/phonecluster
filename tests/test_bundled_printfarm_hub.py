@@ -7,6 +7,7 @@ import http.client
 import importlib.util
 import json
 import socket
+import tempfile
 import threading
 import time
 import unittest
@@ -334,6 +335,59 @@ class TestWebAnswers(unittest.TestCase):
         self._add("b")
         status, _, body = self._get("/api/status", If_None_Match=headers["etag"])
         self.assertEqual((status, [p["id"] for p in json.loads(body)["printers"]]), (200, ["a", "b"]))
+
+
+class RecordingDriver:
+    """In place of a printer: keeps what it was asked to print."""
+
+    def __init__(self) -> None:
+        self.prints: list[bytes] = []
+        self.entered = threading.Event()
+        self.may_go_on = threading.Event()
+        self.may_go_on.set()
+
+    def upload(self, printer: dict[str, Any], filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
+        self.prints.append(data)
+        self.entered.set()
+        self.may_go_on.wait(10)
+        return {"ok": True, "print_started": start_print, "detail": ""}
+
+
+class TestUploads(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.data_dir = Path(folder.name)
+        self.hub = hub_mod.PrintFarmHub(allow_loopback_urls=True, data_dir=self.data_dir)
+        self.hub.upsert_printer({"id": "a", "driver": "moonraker", "host": "127.0.0.1", "port": 9})
+        self.driver = RecordingDriver()
+        self.hub.drivers["moonraker"] = self.driver
+
+    def test_half_an_upload_is_not_printed(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), hub_mod.make_handler(self.hub, "test-token"))
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        part = (
+            b"--B\r\nContent-Disposition: form-data; name=\"print\"\r\n\r\ntrue\r\n"
+            b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"cube.gcode\"\r\n\r\nG28\nG1 X10\n"
+        )
+        whole = part + b"G1 X20\n\r\n--B--\r\n"
+        for body in (part, whole):
+            with socket.create_connection(server.server_address, timeout=10) as conn:
+                conn.sendall(
+                    b"POST /slicer/a/api/files/local HTTP/1.1\r\nHost: hub\r\nX-Api-Key: test-token\r\n"
+                    b"Content-Type: multipart/form-data; boundary=B\r\nContent-Length: %d\r\n\r\n" % len(whole) + body
+                )
+                conn.shutdown(socket.SHUT_WR)  # the slicer was closed, or the Wi-Fi went away
+                with conn.makefile("rb") as answer:
+                    status = answer.readline()
+            if body is part:
+                self.assertEqual(self.driver.prints, [])
+                self.assertIn(b"400", status)
+        self.assertEqual(self.driver.prints, [b"G28\nG1 X10\nG1 X20\n"])
 
 
 if __name__ == "__main__":

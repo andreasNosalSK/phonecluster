@@ -1219,6 +1219,9 @@ def make_handler(watcher: PrintFarmFleetAI, api_token: str | None = None) -> typ
                 self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 4 MB"}')
                 return
             raw = self.rfile.read(clen) if clen > 0 else b""
+            if len(raw) != clen:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"truncated body"}')
+                return
             ct = (self.headers.get("Content-Type") or "").lower()
             try:
                 if path == "/api/analyze":

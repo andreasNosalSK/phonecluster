@@ -6662,7 +6662,11 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 return None
             if clen > 0:
                 self._send_continue_if_expected()
-                return self.rfile.read(clen)
+                body = self.rfile.read(clen)
+                if len(body) != clen:  # the sender is gone: half a G-code file must not be printed
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated body"})
+                    return None
+                return body
             return b""
 
         def _parse_path_and_query(self) -> tuple[str, dict[str, str]]:
