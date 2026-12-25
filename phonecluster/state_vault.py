@@ -856,6 +856,67 @@ def _store_archive(dest_file: Path, data: bytes, manifest: dict[str, Any]) -> di
 
 
 MAX_SNAPSHOT_EXTRACT_BYTES = 512 * 1024 * 1024
+MAX_SNAPSHOT_MEMBERS = 5000
+_MAX_TAR_HEADER_BYTES = 1024 * 1024  # for one member. A long path needs about 6 KB
+_MAX_KEPT_JSON_BYTES = 16 * 1024 * 1024  # manifest.json and the settings of an app
+
+
+class UntrustedTar:
+    """Reads a tar archive that anyone may have made, member by member (`with UntrustedTar(raw) as tar: for m in tar`).
+
+    `tarfile` reads the headers in front of a member into memory whatever size they claim, and a few hundred KB of
+    gzip can hold gigabytes of them. Here such an archive is a ValueError, and so is one that jumps back or never ends.
+    """
+
+    def __init__(self, raw: bytes, *, max_total_bytes: int) -> None:
+        self._fh: Any = gzip.GzipFile(fileobj=io.BytesIO(raw)) if raw[:2] == b"\x1f\x8b" else io.BytesIO(raw)
+        self._limit = max_total_bytes + 64 * 1024 * 1024  # headers and padding of all members
+        self._header_left: int | None = _MAX_TAR_HEADER_BYTES
+        try:
+            self._tar = tarfile.open(fileobj=self, mode="r:")  # type: ignore[call-overload]
+        except gzip.BadGzipFile as exc:
+            raise tarfile.ReadError("not a gzip file") from exc
+        except RecursionError:
+            raise ValueError("The archive has too many headers in front of a file") from None
+
+    def __enter__(self) -> "UntrustedTar":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._tar.close()
+        self._fh.close()
+
+    def __iter__(self) -> Iterator[tarfile.TarInfo]:
+        while True:
+            self._header_left = _MAX_TAR_HEADER_BYTES
+            try:
+                member = self._tar.next()
+            except RecursionError:
+                raise ValueError("The archive has too many headers in front of a file") from None
+            self._header_left = None
+            if member is None:
+                return
+            yield member
+
+    def extractfile(self, member: tarfile.TarInfo) -> Any:
+        return self._tar.extractfile(member)
+
+    # What `tarfile` calls:
+
+    def tell(self) -> int:
+        return self._fh.tell()
+
+    def seek(self, pos: int, whence: int = 0) -> int:
+        if whence != 0 or pos < self._fh.tell() or pos > self._limit:
+            raise ValueError("The archive has impossible sizes")
+        return self._fh.seek(pos)
+
+    def read(self, size: int = -1) -> bytes:
+        if self._header_left is not None:
+            if size < 0 or size > self._header_left:
+                raise ValueError("The archive has too large headers in front of a file")
+            self._header_left -= size
+        return self._fh.read(size)
 
 
 def read_and_verify_snapshot_archive(
@@ -957,22 +1018,27 @@ def scan_snapshot_bytes(
     kept: dict[str, bytes] = {}
     hashes: dict[str, str] = {}
     total_read = 0
-    with tarfile.open(fileobj=io.BytesIO(plain_tar), mode="r:gz") as tf:
+    if plain_tar[:2] != b"\x1f\x8b":
+        raise tarfile.ReadError("not a gzip file")
+    with UntrustedTar(plain_tar, max_total_bytes=max_total_bytes) as tf:
         # Reading members in order decompresses the archive once. Listing them first would do it twice.
         for count, m in enumerate(tf, start=1):
-            if count > 5000:
-                raise ValueError("Snapshot archive has too many entries (more than 5000)")
+            if count > MAX_SNAPSHOT_MEMBERS:
+                raise ValueError(f"Snapshot archive has too many entries (more than {MAX_SNAPSHOT_MEMBERS})")
             # Strict member type defense: reject symlinks, hardlinks, FIFOs, devices
             if m.issym() or m.islnk() or m.isdev() or m.isfifo() or m.ischr() or m.isblk():
                 raise ValueError(f"Unsafe tar member type rejected: {m.name!r}")
             if m.isdir():
                 normalize_relpath(m.name.rstrip("/"))
                 continue
-            if not m.isreg():
+            if not m.isreg() or m.issparse():
                 raise ValueError(f"Unsupported tar member type rejected: {m.name!r}")
             norm = normalize_relpath(m.name)
             if m.size < 0 or total_read + m.size > max_total_bytes:
                 raise ValueError("Snapshot archive exceeds maximum allowed extraction size")
+            if m.size > _MAX_KEPT_JSON_BYTES and (
+                    norm == "manifest.json" or (norm.endswith("/meta.json") and norm.count("/") == 2)):
+                raise ValueError(f"{norm!r} in the snapshot archive is too large")
             if norm in hashes:
                 raise ValueError(f"Duplicate tar member rejected: {norm!r}")
             fobj = tf.extractfile(m)
@@ -1005,7 +1071,7 @@ def scan_snapshot_bytes(
         raise ValueError("Snapshot archive missing manifest.json")
     try:
         manifest = json.loads(kept.pop("manifest.json").decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"Corrupt manifest.json in snapshot archive: {exc}") from exc
     if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
         raise ValueError("Malformed manifest.json in snapshot archive")
