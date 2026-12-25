@@ -135,6 +135,7 @@ LOG = logging.getLogger("phonecluster.dashboard")
 
 MAX_DASHBOARD_BODY = 2 * 1024 * 1024
 MAX_PAIR_COMPLETE_BODY = 64 * 1024
+OFFSITE_TEST_MAX_SEC = 25
 MAX_CUSTOM_SERVICES = 64
 MAX_CLUSTER_NODES = 256
 MAX_GATEWAY_RULES = 500
@@ -1048,6 +1049,15 @@ function scriptMissing() {
   .search-label { font-weight: 600; overflow-wrap: anywhere; }
   .search-hint { color: var(--muted); font-size: 0.85rem; overflow-wrap: anywhere; }
   .search-flash { outline: 3px solid var(--accent-fill); outline-offset: 3px; transition: outline-color 1.2s; }
+  .backup-card { max-width: 640px; overflow-wrap: anywhere; }
+  .backup-card h3 { margin: 18px 0 6px; font-size: 1.05rem; }
+  .backup-card h3:focus { outline: none; }
+  .backup-card p { margin: 6px 0; }
+  .copy-list { list-style: none; margin: 10px 0 0; padding: 0; }
+  .copy-list > li { padding: 10px 0; border-top: 1px solid var(--border); }
+  .copy-list .row { margin: 0; gap: 6px 10px; }
+  .attest { display: flex; gap: 11px; align-items: flex-start; padding: 11px 0; border-top: 1px solid var(--border); cursor: pointer; color: var(--fg); font-size: 1rem; font-weight: 400; }
+  .attest input { flex: none; width: 20px; height: 20px; min-height: 0; margin: 2px 0 0; padding: 0; }
   .phone-card { max-width: 780px; }
   .phone-card h2 { font-size: 1.4rem; }
   .phone-card h3 { margin: 22px 0 8px; font-size: 1.05rem; }
@@ -1099,6 +1109,8 @@ function scriptMissing() {
   .svc-sub { color: var(--muted); font-size: 0.78rem; }
   .svc-actions { white-space: nowrap; }
   .svc-actions button { margin: 2px 0; }
+  .rel-table .svc-actions > * { margin-right: 4px; white-space: nowrap; }
+  @media (max-width: 1100px) { .rel-table .svc-actions, .rel-table .svc-actions > * { white-space: normal; } }
   .svc-more { display: inline-block; vertical-align: top; }
   .svc-more > summary {
     display: inline-block; list-style: none; cursor: pointer; margin: 2px 0; padding: 5px 11px; border: 1px solid transparent; border-radius: var(--radius-s);
@@ -1276,6 +1288,8 @@ function scriptMissing() {
     .svc-table td.svc-actions { white-space: normal !important; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
     .svc-table td { white-space: normal; }
     .svc-table .svc-actions button { margin: 0; }
+    .rel-table td.svc-actions { grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); }
+    .rel-table .svc-actions > * { margin-right: 0; }
     .svc-more { text-align: center; }
     .svc-more[open] { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
     .svc-more > summary { grid-column: 1 / -1; padding: 7px 0; }
@@ -1314,6 +1328,16 @@ function scriptMissing() {
     <input id="search-input" type="search" role="combobox" aria-expanded="false" aria-haspopup="listbox" autocomplete="off" spellcheck="false" placeholder="Search apps, phones, settings, actions…" aria-controls="search-results" aria-autocomplete="list" />
     <ul id="search-results" class="search-results" role="listbox" aria-label="Results"></ul>
     <p class="hint" style="margin:8px 2px 0; font-size:0.8rem;">↑ ↓ to choose · Enter to open · Esc to close · <span class="kbd">Ctrl</span>/<span class="kbd">Cmd</span>+<span class="kbd">K</span> anywhere</p>
+  </div>
+</div>
+
+<div id="backup-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="backup-title" hidden onclick="if(event.target===this)closeBackupDialog()">
+  <div class="modal-card backup-card">
+    <div class="row" style="justify-content:space-between; margin-bottom:4px; gap:8px; flex-wrap:nowrap; align-items:flex-start;">
+      <h2 id="backup-title" style="margin:0; flex:1 1 0; min-width:0;">Backups</h2>
+      <button id="backup-close" class="small ghost" onclick="closeBackupDialog()" aria-label="Close">✕</button>
+    </div>
+    <div id="backup-body"></div>
   </div>
 </div>
 
@@ -1607,8 +1631,10 @@ function scriptMissing() {
         </div>
         <p class="hint" style="margin-top:0;">Scheduled backups are checked by restoring them into a throwaway folder. If a phone stays offline, apps without data move automatically; apps with data wait for <code class="mono">pc failover restore &lt;app&gt; --to &lt;node&gt;</code>. Settings: <code class="mono">"backups"</code> and <code class="mono">"failover"</code> in cluster.json.</p>
         <div id="reliability-chips" class="row" style="margin:0 0 8px 0;"></div>
+        <div id="reliability-waiting" style="margin-bottom:8px;"></div>
         <div id="reliability-backups" class="hint">Log in to see backup and failover status.</div>
-        <div id="reliability-waiting" style="margin-top:8px;"></div>
+        <div id="reliability-offsite" style="margin-top:10px;"></div>
+        <div id="offsite-test-result" class="hint" role="status"></div>
         <div id="reliability-events" style="margin-top:8px;"></div>
       </div>
       <div class="card" id="radios-card">
@@ -3365,7 +3391,7 @@ function _makeCopyable(el, text, okMsg) {
 }
 
 function _syncModalBodyLock() {
-  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'app-detail'];
+  const modalIds = ['search-modal', 'phone-modal', 'shortcuts-modal', 'backup-modal', 'app-detail'];
   const anyOpen = modalIds.some(id => {
     const el = document.getElementById(id);
     return Boolean(el && !el.hidden);
@@ -3374,7 +3400,7 @@ function _syncModalBodyLock() {
 }
 
 function _activeTopModal() {
-  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'app-detail']) {
+  for (const id of ['search-modal', 'shortcuts-modal', 'phone-modal', 'backup-modal', 'app-detail']) {
     const el = document.getElementById(id);
     if (el && !el.hidden) return el;
   }
@@ -4077,6 +4103,8 @@ function scrubSensitiveDom(scrubFleet) {
   const toastMsg = document.getElementById('toast-msg');
   if (toastMsg) toastMsg.textContent = '';
   if (_phonePageId) closePhonePage();
+  closeBackupDialog();
+  _relData = null;
   closeAppDetail();
   closeNodeTlsEditor();
   if (_wave1LogAbort) {
@@ -4140,6 +4168,8 @@ function scrubSensitiveDom(scrubFleet) {
   const relBak = document.getElementById('reliability-backups');
   if (relBak) { relBak.replaceChildren(); relBak.textContent = 'Log in to see backup and failover status.'; }
   document.getElementById('reliability-waiting')?.replaceChildren();
+  document.getElementById('reliability-offsite')?.replaceChildren();
+  document.getElementById('offsite-test-result')?.replaceChildren();
   document.getElementById('reliability-events')?.replaceChildren();
   document.getElementById('radios-chips')?.replaceChildren();
   const radBr = document.getElementById('radios-bridges');
@@ -4624,6 +4654,7 @@ function initPreferences() {
       if (modal && !modal.hidden) { toggleShortcutsModal(false); return; }
       const phone = document.getElementById('phone-modal');
       if (phone && !phone.hidden) { closePhonePage(); return; }
+      if (_relDialog) { closeBackupDialog(); return; }
       const detail = document.getElementById('app-detail');
       if (detail && !detail.hidden) { closeAppDetail(); return; }
       const tlsEd = document.getElementById('node-tls-editor');
@@ -9329,6 +9360,7 @@ const _REL_TONE = { ok: 'ok', unverified: 'warn', pending: 'neutral', retrying: 
 const _REL_MODE = { auto: 'moves automatically', manual: 'alert + restore offer', auto_restore: 'auto-restores from backup', pinned: 'pinned, stays down' };
 
 function renderReliabilityPanel(data) {
+  _relData = data;
   const b = (data && data.backups) || {};
   const f = (data && data.failover) || {};
   const now = Number(b.now || f.now || Date.now() / 1000);
@@ -9357,10 +9389,11 @@ function renderReliabilityPanel(data) {
     } else {
       const box = _usbhEl('div');
       box.style.overflowX = 'auto';
-      const table = _usbhEl('table');
+      const table = _usbhEl('table', 'svc-table rel-table');
       const thead = _usbhEl('thead');
       const hr = _usbhEl('tr');
-      ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Verified copy', 'If its phone dies', ''].forEach(h => hr.appendChild(_usbhEl('th', '', h)));
+      const heads = ['App', 'Phone', 'Backup state', 'Last backup', 'Size', 'Verified copy', 'If its phone dies', ''];
+      heads.forEach(h => hr.appendChild(_usbhEl('th', '', h)));
       thead.appendChild(hr);
       table.appendChild(thead);
       const tb = _usbhEl('tbody');
@@ -9406,7 +9439,7 @@ function renderReliabilityPanel(data) {
         const modeTd = _usbhEl('td', '', needsFence ? 'alert + restore offer' : (_REL_MODE[modes[r.app]] || '-'));
         if (needsFence) modeTd.title = 'Automatic restore needs "fencing": "operator" in this app\'s failover settings';
         tr.appendChild(modeTd);
-        const act = _usbhEl('td');
+        const act = _usbhEl('td', 'svc-actions');
         const job = jobs[r.app];
         if (job && job.state === 'running') {
           act.appendChild(_usbhPill('warn', ({ backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…' }[job.kind] || 'Working…')));
@@ -9420,18 +9453,24 @@ function renderReliabilityPanel(data) {
           if (r.archives) {
             const vBtn = _usbhEl('button', 'small', 'Check');
             vBtn.title = 'Test-restore the newest backup of ' + r.app + ' into a throwaway folder';
-            vBtn.style.marginLeft = '4px';
             vBtn.addEventListener('click', () => startReliabilityAction('/api/backup/verify', { app: r.app }, 'Checking the newest backup of ' + r.app));
             act.appendChild(vBtn);
           }
           if (job && job.state === 'failed') {
             const fail = _usbhPill('bad', 'Last ' + job.kind + ' failed');
             fail.title = job.error || '';
-            fail.style.marginLeft = '4px';
             act.appendChild(fail);
           }
         }
+        if (r.archives || r.health !== 'off') {
+          const sBtn = _usbhEl('button', 'small', 'See backups');
+          sBtn.title = 'Which backups of ' + r.app + ' exist and which can be restored';
+          sBtn.dataset.relKey = 'copies:' + r.app;
+          sBtn.addEventListener('click', () => openBackupDialog('copies', r.app));
+          act.appendChild(sBtn);
+        }
         tr.appendChild(act);
+        Array.from(tr.children).forEach((td, i) => { if (i && heads[i]) td.dataset.label = heads[i]; });
         tb.appendChild(tr);
       });
       table.appendChild(tb);
@@ -9447,7 +9486,11 @@ function renderReliabilityPanel(data) {
       if (p.uncertain_target) {
         line.appendChild(_usbhPill('bad', 'CHECK BOTH COPIES'));
         line.appendChild(document.createTextNode(' ' + p.app + ' on ' + p.from_node + ' and ' +
-          p.uncertain_target + '. The destination is unconfirmed. Automatic retries are paused.'));
+          p.uncertain_target + '. The destination is unconfirmed. Automatic retries are paused. '));
+        const cBtn = _usbhEl('button', 'small', 'Check both copies…');
+        cBtn.dataset.relKey = 'incident:' + p.app;
+        cBtn.addEventListener('click', () => openBackupDialog('incident', p.app));
+        line.appendChild(cBtn);
         waiting.appendChild(line);
         return;
       }
@@ -9493,6 +9536,405 @@ function renderReliabilityPanel(data) {
       });
       evWrap.appendChild(ul);
     }
+  }
+  renderOffsiteLine();
+  if (_relDialog && _relDialog.kind === 'copies') {
+    const busy = _copiesBusy(_relDialog.app);
+    if (_relDialog.wasBusy && !busy) loadCopies(); else renderCopies();
+    _relDialog.wasBusy = Boolean(busy);
+  }
+}
+
+let _relData = null;         // the last answer of /api/reliability
+let _relDialog = null;       // the open dialog: the backups of one app, or its interrupted move
+let _relReturnFocus = null;
+let _relReturnKey = '';
+const _LOGIN_NEEDED = 'This needs dashboard login. Turn it on with: pc dashboard-login on';
+
+function _offsite() {
+  const o = _relData && _relData.offsite;
+  return o && o.configured ? o : null;
+}
+
+function renderOffsiteLine() {
+  const wrap = document.getElementById('reliability-offsite');
+  if (!wrap) return;
+  const now = Number((_relData && _relData.backups && _relData.backups.now) || Date.now() / 1000);
+  const o = _offsite();
+  const frag = document.createDocumentFragment();
+  const line = _usbhEl('div', 'row');
+  line.style.margin = '0';
+  const btn = (label, fn, key) => {
+    const b = _usbhEl('button', 'small', label);
+    b.dataset.key = key;
+    b.onclick = fn;
+    line.appendChild(b);
+    return b;
+  };
+  if (!o) {
+    line.appendChild(_usbhPill('neutral', 'No offsite copies'));
+    line.appendChild(_usbhEl('span', 'hint', 'All backups are on the Master. A copy in another place also survives fire, theft and a broken Master. Set it up on the Master with pc backup offsite config'));
+    btn('Copy command', () => copyText('pc backup offsite config', 'Copied: pc backup offsite config'), 'off-cmd');
+    frag.appendChild(line);
+    patchInto(wrap, frag);
+    return;
+  }
+  const stale = Object.entries(o.apps || {}).filter(([, a]) => a && a.stale).map(([name]) => name);
+  const problems = [
+    o.policy_error && 'Settings problem: ' + o.policy_error,
+    o.last_error && 'Last copy failed: ' + o.last_error,
+    stale.length && 'Offsite copy too old: ' + stale.join(', '),
+    o.key_saved === false && 'Keep a copy of the backup key somewhere else too. Without it nobody can open the offsite copies if the Master is lost.',
+  ].filter(Boolean);
+  const target = o.target || {};
+  line.appendChild(_usbhPill(problems.length ? 'warn' : (o.enabled === false ? 'neutral' : 'ok'),
+    o.enabled === false ? 'Offsite copies: off' : 'Offsite copies'));
+  line.appendChild(_usbhEl('span', '', (target.label || target.type || 'Offsite') + ', last copy ' + _relAge(o.last_push_at, now)));
+  if (o.running) {
+    line.appendChild(_usbhPill('warn', 'Copying…'));
+  } else {
+    const all = btn('Copy all offsite now', () => startReliabilityAction('/api/backup/offsite/push', {}, 'Copying all backups offsite'), 'off-all');
+    const test = btn('Test', () => testOffsite(), 'off-test');
+    test.title = 'Check that the Master can write to, read from and clean up at the offsite place';
+    if (!_relData.can_restore) {
+      all.disabled = test.disabled = true;
+      line.appendChild(_usbhEl('span', 'hint', _LOGIN_NEEDED));
+    }
+  }
+  frag.appendChild(line);
+  problems.forEach(text => frag.appendChild(_usbhEl('p', 'hint', text)));
+  patchInto(wrap, frag);
+}
+
+async function testOffsite() {
+  const current = appRequestGuard();
+  const show = nodes => document.getElementById('offsite-test-result')?.replaceChildren(...nodes);
+  await withBusyAction('offsite-test', null, '', async () => {
+    show([_usbhEl('p', '', 'Testing. This can take half a minute…')]);
+    const res = await authPost('/api/backup/offsite/test', {});
+    if (!current()) return;
+    const head = _usbhEl('p');
+    head.appendChild(_usbhPill(res.ok && !res.error ? 'ok' : 'bad', res.ok && !res.error ? 'Test passed' : 'Test failed'));
+    if (res.error) head.appendChild(document.createTextNode(' ' + res.error));
+    const steps = _usbhEl('ul');
+    (Array.isArray(res.steps) ? res.steps : []).forEach(st => {
+      const text = typeof st === 'object' && st
+        ? [st.name || st.step || st.label, st.detail || st.error || (st.ok === false ? 'failed' : (st.ok ? 'ok' : ''))].filter(Boolean).join(': ')
+        : String(st);
+      steps.appendChild(_usbhEl('li', '', text));
+    });
+    show(steps.childNodes.length ? [head, steps] : [head]);
+  });
+}
+
+function openBackupDialog(kind, app) {
+  const modal = document.getElementById('backup-modal');
+  if (!modal || !getToken()) return;
+  _relReturnFocus = document.activeElement;
+  _relReturnKey = (_relReturnFocus && _relReturnFocus.dataset && _relReturnFocus.dataset.relKey) || kind + ':' + app;
+  _relDialog = { kind, app: String(app), busy: false, error: '' };
+  document.getElementById('backup-title').textContent = kind === 'incident' ? 'Check both copies of ' + app : 'Backups of ' + app;
+  modal.hidden = false;
+  _syncModalBodyLock();
+  modal.querySelector('.modal-card').scrollTop = 0;
+  document.getElementById('backup-close').focus();
+  if (kind === 'incident') inspectIncident(); else loadCopies();
+}
+
+function closeBackupDialog() {
+  const modal = document.getElementById('backup-modal');
+  if (!modal || !_relDialog) return;
+  _relDialog = null;
+  modal.hidden = true;
+  document.getElementById('backup-title').textContent = 'Backups';
+  document.getElementById('backup-body').replaceChildren();
+  _syncModalBodyLock();
+  // The table may have been drawn again behind the dialog, or the button is on a tab that is not shown now.
+  const back = _relReturnFocus && _relReturnFocus.isConnected && _relReturnFocus.offsetParent ? _relReturnFocus
+    : Array.from(document.querySelectorAll('#reliability-card [data-rel-key]')).find(el => el.dataset.relKey === _relReturnKey);
+  _relReturnFocus = null;
+  if (back && back.focus) back.focus({ preventScroll: true });
+}
+
+/* The backups of one app */
+const _COPY_STATE = {
+  ready: ['ok', 'Checked, can be restored', ''],
+  unchecked: ['warn', 'Not checked yet', ''],
+  failed: ['bad', 'Check failed', 'It cannot be restored.'],
+  earlier: ['neutral', 'From an earlier installation', 'The app was installed again since, or this copy is from an older PhoneCluster. Failover does not use it.'],
+  unusable: ['bad', 'Cannot be restored', 'It is not certain that this copy is complete.'],
+  missing: ['bad', 'File missing or damaged', 'The file on the Master is gone or has a different size.'],
+};
+
+function _copiesBusy(app) {
+  const job = ((_relData && _relData.jobs) || []).find(j => j && j.app === app);
+  if (job && job.state === 'running') return { backup: 'Backing up…', verify: 'Checking…', restore: 'Restoring…' }[job.kind] || 'Working…';
+  const o = _offsite();
+  return o && o.running ? 'Copying offsite…' : '';
+}
+
+async function loadCopies() {
+  const dlg = _relDialog;
+  if (!dlg || dlg.kind !== 'copies') return;
+  const current = appRequestGuard();
+  const seq = dlg.seq = (dlg.seq || 0) + 1;
+  renderCopies();
+  let data = null;
+  let error = '';
+  try {
+    const r = await apiFetch('/api/backup/snapshots?app=' + encodeURIComponent(dlg.app), { timeoutMs: 12000 });
+    const d = await readJsonSafe(r);
+    if (!current() || _relDialog !== dlg || seq !== dlg.seq) return;
+    if (r.status === 401 || r.status === 429) { handleAuthFailure(r.status, d && d.retry_after_sec); return; }
+    if (r.ok && d && Array.isArray(d.snapshots)) data = d;
+    else error = (d && d.error) || 'Could not load the backups (HTTP ' + r.status + ')';
+  } catch (_e) {
+    if (!current() || _relDialog !== dlg || seq !== dlg.seq) return;
+    error = 'The Master did not answer.';
+  }
+  dlg.data = data;
+  dlg.error = error;
+  renderCopies();
+}
+
+function renderCopies() {
+  const dlg = _relDialog;
+  const body = document.getElementById('backup-body');
+  if (!dlg || dlg.kind !== 'copies' || !body) return;
+  const app = dlg.app;
+  const d = dlg.data;
+  const frag = document.createDocumentFragment();
+  const button = (parent, label, key, fn) => {
+    const b = _usbhEl('button', 'small', label);
+    b.dataset.key = key;
+    b.onclick = fn;
+    parent.appendChild(b);
+    return b;
+  };
+  if (dlg.error) {
+    const p = _usbhEl('p');
+    p.appendChild(_usbhPill('bad', 'Cannot show the backups'));
+    p.appendChild(document.createTextNode(' ' + dlg.error));
+    frag.appendChild(p);
+    button(frag, 'Try again', 'retry', () => { dlg.error = ''; loadCopies(); });
+  } else if (!d) {
+    frag.appendChild(_usbhEl('p', 'hint', 'Loading…'));
+  } else {
+    const o = _offsite();
+    const now = Number(d.now);
+    const newest = d.snapshots[0];
+    let intro = d.deployed ? app + ' runs on ' + d.node_id + '. ' : app + ' is not installed now. ';
+    if (newest && Number(d.last_success_at) > Number(newest.created_at)) {
+      intro += 'Last backup run ' + _relAge(d.last_success_at, now) + ': nothing had changed since the newest copy.';
+    } else if (newest) {
+      intro += 'Newest copy ' + _relAge(newest.created_at, now) + '.';
+    }
+    frag.appendChild(_usbhEl('p', 'hint', intro));
+    const acts = _usbhEl('div', 'row');
+    acts.dataset.key = 'acts';
+    const busy = _copiesBusy(app);
+    const start = (url, msg) => { dlg.wasBusy = true; startReliabilityAction(url, { app }, msg); };
+    if (busy) {
+      acts.appendChild(_usbhPill('warn', busy));
+    } else {
+      if (d.deployed) button(acts, 'Back up now', 'backup', () => start('/api/backup/run', 'Backup of ' + app + ' started'));
+      if (newest && d.deployed) button(acts, 'Check newest', 'check', () => start('/api/backup/verify', 'Checking the newest backup of ' + app))
+        .title = 'Test-restore the newest backup into a throwaway folder';
+      if (newest && o) {
+        button(acts, 'Copy offsite', 'offsite', () => start('/api/backup/offsite/push', 'Copying the backups of ' + app + ' offsite'))
+          .disabled = !_relData.can_restore;
+        if (!_relData.can_restore) acts.appendChild(_usbhEl('span', 'hint', 'Copy offsite: ' + _LOGIN_NEEDED));
+      }
+    }
+    frag.appendChild(acts);
+    const job = ((_relData && _relData.jobs) || []).find(j => j && j.app === app);
+    if (job && job.state === 'failed') {
+      frag.appendChild(_usbhEl('p', 'hint', 'Last ' + ({ verify: 'check', restore: 'restore' }[job.kind] || 'backup') + ' failed: ' + (job.error || 'unknown reason')));
+    }
+    const off = o && o.apps && o.apps[app];
+    if (off && off.stale) frag.appendChild(_usbhEl('p', 'hint', 'The offsite copy is too old: ' + _relAge(off.last_synced_at, now) + '.'));
+    if (!newest) {
+      frag.appendChild(_usbhEl('p', '', 'There are no backups of ' + app + ' yet.'));
+    } else {
+      const list = _usbhEl('ul', 'copy-list');
+      d.snapshots.forEach((c, i) => {
+        const [tone, label, why] = _COPY_STATE[c.state] || ['neutral', String(c.state), ''];
+        const when = new Date(Number(c.created_at) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+        const li = _usbhEl('li');
+        li.dataset.key = 'copy-' + i + c.snapshot_id;
+        const head = _usbhEl('div', 'row');
+        head.style.justifyContent = 'space-between';
+        head.appendChild(_usbhEl('strong', '', when));
+        head.appendChild(_usbhPill(tone, label));
+        li.appendChild(head);
+        const facts = [_relAge(c.created_at, now), _relSize(c.size_bytes), 'from ' + c.node_id, c.encrypted ? 'encrypted' : 'not encrypted'];
+        if (c.offsite_synced_at) facts.push('copied offsite ' + _relAge(c.offsite_synced_at, now));
+        else if (o) facts.push('not offsite yet');
+        li.appendChild(_usbhEl('div', 'hint', facts.join(' · ')));
+        const notes = [c.check_error && c.check_error.replace(/\.$/, '') + '.', why];
+        if (!i && d.deployed) {  // what to do is worth saying once, for the copy that counts
+          if (c.state === 'unchecked') notes.push('Press “Check newest” to test it.');
+          else if (c.state !== 'ready') notes.push('Make a new backup.');
+        }
+        if (notes.some(Boolean)) li.appendChild(_usbhEl('div', 'hint', notes.filter(Boolean).join(' ')));
+        const id = _usbhEl('button', 'linklike', 'Copy ID');
+        id.style.fontSize = '0.82rem';
+        id.setAttribute('aria-label', 'Copy the ID of the backup from ' + when);
+        id.title = 'For pc failover restore ' + app + ' --snapshot <ID>';
+        id.onclick = () => copyText(c.snapshot_id, 'Copied the backup ID');
+        li.appendChild(id);
+        list.appendChild(li);
+      });
+      frag.appendChild(list);
+    }
+  }
+  patchInto(body, frag);
+  const modal = document.getElementById('backup-modal');
+  if (_activeTopModal() === modal && !modal.contains(document.activeElement)) document.getElementById('backup-close').focus({ preventScroll: true });
+}
+
+/* An interrupted move: look first (nothing changes), then confirm exactly what was shown */
+async function inspectIncident() {
+  const dlg = _relDialog;
+  if (!dlg || dlg.kind !== 'incident' || dlg.busy) return;
+  const current = appRequestGuard();
+  Object.assign(dlg, { busy: true, step: 1, result: null });
+  renderIncident();
+  await loadReliabilityPanel();
+  if (!current() || _relDialog !== dlg) return;
+  dlg.incident = (((_relData || {}).failover || {}).pending || []).find(p => p && p.app === dlg.app && p.uncertain_target) || null;
+  dlg.error = '';
+  if (_relData && !dlg.incident) {
+    dlg.gone = true;
+  } else if (_relData && !_relData.can_restore) {
+    dlg.error = _LOGIN_NEEDED;
+  } else {
+    const res = await authPost('/api/failover/reconcile', { app: dlg.app, confirm: false });
+    if (!current() || _relDialog !== dlg) return;
+    if (res.error || !res.operation_id) dlg.error = res.error || 'Unexpected answer from the Master.';
+    else dlg.result = res;
+  }
+  dlg.busy = false;
+  renderIncident();
+}
+
+async function confirmIncident(shown) {
+  const dlg = _relDialog;
+  if (!dlg || dlg.busy || dlg.result !== shown) return;
+  const current = appRequestGuard();
+  dlg.busy = true;
+  document.querySelectorAll('#backup-body button, #backup-body input').forEach(el => { el.disabled = true; });
+  const res = await authPost('/api/failover/reconcile', { app: shown.app, confirm: true, expected_operation_id: shown.operation_id });
+  if (!current()) return;
+  if (res.cleared) {
+    if (_relDialog === dlg) closeBackupDialog();
+    showToast('Done. ' + shown.app + ' belongs on ' + shown.owner + '. Nothing was changed on the phones.', 'ok');
+    loadReliabilityPanel();
+    loadAttentionPanel(true);
+    return;
+  }
+  const error = res.error || 'Unexpected answer from the Master.';
+  if (_relDialog !== dlg) { showToast('Not confirmed: ' + error, 'bad'); return; }
+  Object.assign(dlg, { busy: false, step: 1, result: null, error });
+  renderIncident(true);
+}
+
+function renderIncident(moveFocus) {
+  const dlg = _relDialog;
+  const body = document.getElementById('backup-body');
+  if (!dlg || dlg.kind !== 'incident' || !body) return;
+  const app = dlg.app;
+  const hadFocus = body.contains(document.activeElement);
+  body.replaceChildren();
+  const add = (tag, cls, text) => body.appendChild(_usbhEl(tag, cls, text));
+  const res = dlg.result;
+  // What the inspection reports counts; the panel only fills in while it runs or when it refuses.
+  const from = res ? res.from_node : (dlg.incident || {}).from_node;
+  const target = res ? res.target : (dlg.incident || {}).uncertain_target;
+  const heading = add('h3', '', dlg.step === 2 ? 'Step 2 of 2: confirm' : 'Step 1 of 2: look at both phones');
+  heading.tabIndex = -1;
+  const acts = _usbhEl('div', 'row');
+  acts.style.marginTop = '14px';
+  const button = (label, cls, fn) => {
+    const b = _usbhEl('button', cls, label);
+    b.onclick = fn;
+    acts.appendChild(b);
+    return b;
+  };
+  if (dlg.gone) {
+    heading.textContent = 'Nothing to check';
+    add('p', '', 'The interrupted move of ' + app + ' has been dealt with already.');
+    button('Close', '', () => closeBackupDialog());
+  } else if (dlg.step === 2 && res) {
+    add('p', '', 'The Master cannot see everything, so it relies on you. Tick each line only if you checked it yourself.');
+    const boxes = [
+      'The copy of ' + app + ' on ' + res.owner + ' is the right one, and no other copy is running. I looked at ' + from + ' and ' + target + '.',
+      'Nothing is still being copied to or started on ' + from + ' or ' + target + '.',
+      'Links and other apps that use ' + app + ' lead to ' + res.owner + '.',
+    ].map(text => {
+      const label = add('label', 'attest');
+      const box = _usbhEl('input');
+      box.type = 'checkbox';
+      label.appendChild(box);
+      label.appendChild(_usbhEl('span', '', text));
+      return box;
+    });
+    add('p', 'hint', 'This only clears the warning. It does not start, stop or delete anything on a phone. Automatic failover may move ' + app + ' again afterwards.');
+    button('Back', '', () => { dlg.step = 1; renderIncident(true); });
+    const ok = button('Confirm: ' + app + ' belongs on ' + res.owner, 'primary', () => {
+      if (boxes.every(b => b.checked)) confirmIncident(res);
+    });
+    ok.disabled = true;
+    boxes.forEach(b => { b.onchange = () => { ok.disabled = !boxes.every(x => x.checked); }; });
+  } else {
+    if (from && target) {
+      const since = dlg.incident && (!res || dlg.incident.operation_id === res.operation_id) && dlg.incident.since;
+      const now = Number(((_relData || {}).failover || {}).now || Date.now() / 1000);
+      add('p', '', 'Moving ' + app + ' from ' + from + ' to ' + target + ' was interrupted' + (since ? ' ' + _relAge(since, now) : '')
+        + '. The Master does not know whether ' + target + ' started it. Two running copies could each save different data, so ' + app + ' is not moved again until you have looked.');
+      const list = add('ul', 'copy-list');
+      [[from, app + ' was here before the move.'], [target, app + ' was being started here.']].forEach(([nid, text]) => {
+        const li = _usbhEl('li');
+        const row = _usbhEl('div', 'row');
+        row.style.justifyContent = 'space-between';
+        const left = _usbhEl('span');
+        left.appendChild(_usbhEl('strong', '', nid));
+        const st = ((((_relData || {}).failover || {}).nodes || {})[nid] || {}).state;
+        if (st && st !== 'unknown') {
+          left.appendChild(document.createTextNode(' '));
+          left.appendChild(_usbhPill(st === 'online' ? 'ok' : 'warn', st === 'online' ? 'answers' : 'not reliably reachable'));
+        }
+        row.appendChild(left);
+        const open = _usbhEl('button', 'small', 'Open ' + nid);
+        open.onclick = () => openPhonePage(nid);
+        row.appendChild(open);
+        li.appendChild(row);
+        li.appendChild(_usbhEl('div', 'hint', text));
+        list.appendChild(li);
+      });
+    }
+    add('h3', '', 'What the Master found');
+    const found = add('p');
+    found.setAttribute('role', 'status');
+    if (dlg.busy) {
+      found.textContent = 'Asking the phones…';
+    } else if (res) {
+      found.appendChild(_usbhPill('ok', res.owner === target ? 'One copy' : 'No copy on ' + target));
+      found.appendChild(document.createTextNode(res.owner === target
+        ? ' ' + app + ' runs once, on ' + target + ', and the Master has it recorded there. ' + from + ' has no copy registered.'
+        : ' The Master has ' + app + ' recorded on ' + from + ', and ' + target + ' has no copy registered. ' + from + ' itself was not asked, so check that one yourself.'));
+    } else {
+      found.appendChild(_usbhPill('bad', 'Not settled'));
+      found.appendChild(document.createTextNode(' ' + (dlg.error || '')));
+      add('p', 'hint', 'Nothing was changed. Sort this out first, then check again. The same check in a terminal: pc failover reconcile ' + app);
+    }
+    button('Check again', '', () => inspectIncident()).disabled = dlg.busy;
+    if (res) button('I looked at both, continue', 'primary', () => { dlg.step = 2; renderIncident(true); });
+  }
+  body.appendChild(acts);
+  if (moveFocus || hadFocus) {
+    heading.focus({ preventScroll: true });
+    if (moveFocus) document.querySelector('#backup-modal .modal-card').scrollTop = 0;
   }
 }
 
@@ -9681,7 +10123,12 @@ function renderAttentionPanel(items) {
       pg.onclick = () => openPhonePage(nodeMatch[1]);
       acts.appendChild(pg);
     }
-    if (it.tab && it.tab !== 'overview') {
+    const copiesMatch = /^check-copies:(.+)$/.exec(it.action || '');
+    if (copiesMatch) {
+      const chk = _usbhEl('button', 'small primary', 'Check both copies');
+      chk.onclick = () => { selectTab('apps', { fromUser: true }); openBackupDialog('incident', copiesMatch[1]); };
+      acts.appendChild(chk);
+    } else if (it.tab && it.tab !== 'overview') {
       const go = _usbhEl('button', 'small ghost', 'Open ' + _tabLabel(it.tab));
       go.onclick = () => selectTab(it.tab, { fromUser: true });
       acts.appendChild(go);
@@ -10090,7 +10537,7 @@ async function loadReliabilityPanel() {
     renderReliabilityPanel(d);
     // While something started here is still running, refresh until it finishes.
     clearTimeout(_relPollTimer);
-    const busy = Array.isArray(d.jobs) && d.jobs.some(j => j && j.state === 'running');
+    const busy = (Array.isArray(d.jobs) && d.jobs.some(j => j && j.state === 'running')) || Boolean(d.offsite && d.offsite.running);
     if (busy && document.getElementById('panel-apps')?.classList.contains('active')) {
       _relPollTimer = setTimeout(() => whenShown(loadReliabilityPanel), 3000);
     }
@@ -12361,6 +12808,7 @@ function chooseSearchResult(idx) {
   if (!it) return;
   closeSearch(false);
   if (_phonePageId) closePhonePage();
+  closeBackupDialog();
   const detail = document.getElementById('app-detail');
   if (detail && !detail.hidden) closeAppDetail();
   try { it.go(); } catch (_e) { /* the target went away */ }
@@ -13500,6 +13948,7 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         self.sse_limiter = SSEClientLimiter(max_clients=4)
         self.reliability_jobs: dict[str, dict[str, Any]] = {}  # dashboard-started backup/verify/restore per app
         self.reliability_jobs_lock = threading.Lock()
+        self.offsite_test_lock = threading.Lock()  # one connection test at a time
         self.adb_rndis_hook = AdbRndisRecoveryHook(
             self.autoupdate_engine.state_dir,
             enabled=bool(getattr(controller.config.usb_watchdog, "enabled", False)),
@@ -14469,6 +14918,104 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         view["can_change"] = self.server.login_required()
         return view
 
+    def _offsite_status(self) -> dict[str, Any] | None:
+        offsite = getattr(self.server.controller, "offsite", None)
+        if offsite is None:
+            return None
+        try:
+            return offsite.status()
+        except (OSError, ValueError, RuntimeError) as exc:  # the local backups must stay visible
+            return {"configured": True, "policy_error": str(exc)}
+
+    def _handle_offsite_action(self, path: str, body: dict[str, Any]) -> None:
+        """Copy backups offsite in the background, or test the connection within `OFFSITE_TEST_MAX_SEC`."""
+        if not self._require_strict_dashboard_auth_lock():
+            return
+        ctrl = self.server.controller
+        offsite = getattr(ctrl, "offsite", None)
+        status = self._offsite_status() or {}
+        if not status.get("configured"):
+            self._send_json(HTTPStatus.CONFLICT, {
+                "error": "Offsite copies are not set up yet. Run `pc backup offsite config` on the Master"})
+            return
+        if path.endswith("/push"):
+            try:
+                app = None if body.get("app") in (None, "") else validate_app_name(str(body["app"]))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            try:
+                if app:
+                    ctrl.app_backups.snapshots(app)  # an unknown app or an unreadable list ends here
+                started = bool(offsite.push_async(app).get("started"))
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0] if exc.args else str(exc)})
+                return
+            except (ValueError, OSError, RuntimeError) as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            if not started:
+                self._send_json(HTTPStatus.CONFLICT, {"error": "An offsite copy is already running"})
+                return
+            self._send_json(HTTPStatus.ACCEPTED, {"started": True, "app": app})
+            return
+
+        lock = self.server.offsite_test_lock
+        if not lock.acquire(blocking=False):
+            self._send_json(HTTPStatus.CONFLICT, {"error": "A test is still running. Try again in a minute"})
+            return
+        result: list[dict[str, Any]] = []
+
+        def runner() -> None:
+            try:
+                res = offsite.test()
+                result.append({"ok": bool(res.get("ok")), "steps": list(res.get("steps") or []),
+                               "error": str(res.get("error") or "")})
+            except Exception as exc:  # shown on the card instead of a silent thread death
+                LOG.exception("Offsite test failed")
+                result.append({"ok": False, "steps": [], "error": str(exc)})
+            finally:
+                lock.release()
+
+        thread = threading.Thread(target=runner, name="dash-offsite-test", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            lock.release()
+            raise
+        thread.join(OFFSITE_TEST_MAX_SEC)
+        self._send_json(HTTPStatus.OK, result[0] if result else {
+            "ok": False, "steps": [], "error": f"No answer within {OFFSITE_TEST_MAX_SEC} seconds. "
+                                               "Check the address and the Master's internet connection"})
+
+    def _handle_reconcile(self, body: dict[str, Any]) -> None:
+        """Look at an interrupted failover, or clear exactly the one that was shown. No worker is changed."""
+        if not self._require_strict_dashboard_auth_lock():
+            return
+        confirm, operation = body.get("confirm", False), body.get("expected_operation_id")
+        try:
+            app = validate_app_name(str(body.get("app") or ""))
+            if not isinstance(confirm, bool):
+                raise ValueError("confirm must be true or false")
+            if confirm and not (isinstance(operation, str) and operation):
+                raise ValueError("Look at both copies first. Confirming needs the expected_operation_id shown there")
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        with self.server.reliability_jobs_lock:
+            job = self.server.reliability_jobs.get(app) or {}
+        if job.get("state") == "running":
+            self._send_json(HTTPStatus.CONFLICT, {"error": f"A {job['kind']} of '{app}' is running. Wait for it to finish"})
+            return
+        try:
+            res = self.server.controller.failover.reconcile(
+                app, confirmed=confirm, expected_operation_id=operation if confirm else None)
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            self._send_json(HTTPStatus.CONFLICT, {"error": msg})
+            return
+        self._send_json(HTTPStatus.OK, res)
+
     def _require_strict_dashboard_auth_lock(self) -> bool:
         """Enforce HTTP 403 lockout on sensitive mutating routes unless `--require-auth` is enabled."""
         if not self.server.login_required():
@@ -14633,6 +15180,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/secrets",
             "/api/cron",
             "/api/reliability",
+            "/api/backup/snapshots",
             "/api/serial-bridges",
             "/api/remote-access",
             "/api/attention",
@@ -14778,9 +15326,27 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {
                     "backups": ctrl.app_backups.status(),
                     "failover": ctrl.failover.status(event_limit=20),
+                    "offsite": self._offsite_status(),
                     "jobs": jobs,
                     "can_restore": self.server.login_required(),
                 })
+            elif path == "/api/backup/snapshots":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                try:
+                    raw_app, = qs.get("app", [])
+                    app = validate_app_name(raw_app)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected one valid app name"})
+                    return
+                try:
+                    listed = self.server.controller.app_backups.snapshots(app)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": exc.args[0]})
+                    return
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, listed)
             elif path == "/api/serial-bridges":
                 from .serial_bridge import dashboard_view
 
@@ -15359,6 +15925,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/backup/run",
             "/api/backup/verify",
             "/api/failover/restore",
+            "/api/failover/reconcile",
+            "/api/backup/offsite/push",
+            "/api/backup/offsite/test",
             "/api/serial-bridges/add",
             "/api/serial-bridges/remove",
             "/api/remote-access/add",
@@ -17973,6 +18542,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         elif path in {"/api/backup/run", "/api/backup/verify", "/api/failover/restore"}:
             self._handle_reliability_action(path, body)
+
+        elif path == "/api/failover/reconcile":
+            self._handle_reconcile(body)
+
+        elif path in {"/api/backup/offsite/push", "/api/backup/offsite/test"}:
+            self._handle_offsite_action(path, body)
 
         elif path in {"/api/serial-bridges/add", "/api/serial-bridges/remove"}:
             # Sharing a radio opens a TCP port to it, so this needs dashboard login like other risky changes.

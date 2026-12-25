@@ -110,8 +110,9 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         if p.get("uncertain_target"):
             detail = (f"Inspect {p.get('from_node') or '?'} and {p['uncertain_target']}. "
                       "Automatic retries are paused until the placement is confirmed.")
-            items.append(_item(f"failover:{app}", "bad", f"Check both copies of {app}", detail,
-                               command=f"pc failover reconcile {shlex.quote(app)}", tab="apps"))
+            items.append({**_item(f"failover:{app}", "bad", f"Check both copies of {app}", detail,
+                                  command=f"pc failover reconcile {shlex.quote(app)}", tab="apps"),
+                          "action": f"check-copies:{app}"})
             continue
         target = str(p.get("suggested_node") or "")
         cmd = f"pc failover restore {shlex.quote(app)}" + (f" --to {shlex.quote(target)}" if target else " --to <phone>")

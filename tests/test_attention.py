@@ -47,6 +47,7 @@ class TestCollect(unittest.TestCase):
         by_id = {i["id"]: i for i in items}
         self.assertIn("still be running", by_id["node-health:w1"]["detail"])
         self.assertEqual(by_id["failover:db"]["command"], "pc failover reconcile db")
+        self.assertEqual(by_id["failover:db"]["action"], "check-copies:db")
 
     def test_failover_waiting_for_a_restore(self) -> None:
         items = attention.collect(login_required=True, now=NOW, failover={"pending": [

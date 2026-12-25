@@ -537,6 +537,8 @@ class TestDashboardHtmlSecurityAndUxContracts(unittest.TestCase):
             "attention-card",
             "setup-card",
             "reliability-backups",
+            "reliability-offsite",
+            "closeBackupDialog()",
             "radios-bridges",
             "ops-live-logs-box",
             "ops-log-apps-list",

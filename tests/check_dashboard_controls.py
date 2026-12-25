@@ -367,7 +367,181 @@ class DashboardControls(unittest.TestCase):
         waiting = self.page.locator("#reliability-waiting")
         expect(waiting).to_contain_text("CHECK BOTH COPIES")
         expect(waiting).to_contain_text("db on w1 and w2")
-        expect(waiting.locator("button")).to_have_count(0)
+        expect(waiting.locator("button")).to_have_text(["Check both copies…"])
+
+    def backups_fixture(self, **offsite):
+        self.get_json["/api/reliability"] = {
+            "can_restore": True, "jobs": [], "failover": {"nodes": {"w1": {"state": "online"}}},
+            "backups": {"enabled": True, "now": 100000, "apps": [
+                {"app": "db", "deployed": True, "node_id": "w1", "health": "ok", "archives": 4}]}}
+        if offsite:
+            self.get_json["/api/reliability"]["offsite"] = {
+                "configured": True, "enabled": True, "target": {"label": "Bucket"}, "last_push_at": 96400,
+                "key_saved": True, "apps": {}, **offsite}
+        copy = {"size_bytes": 2048, "node_id": "w1", "encrypted": True, "check_error": "", "offsite_synced_at": None}
+        self.get_json["/api/backup/snapshots"] = {
+            "app": "db", "now": 100000, "deployed": True, "node_id": "w1", "last_success_at": 99000, "snapshots": [
+                {**copy, "snapshot_id": "s4", "created_at": 96400, "state": "unchecked"},
+                {**copy, "snapshot_id": "s3", "created_at": 86400, "state": "failed", "check_error": "<b>damaged</b>"},
+                {**copy, "snapshot_id": "s2", "created_at": 76400, "state": "ready", "offsite_synced_at": 96400},
+                {**copy, "snapshot_id": "s1", "created_at": 6400, "state": "earlier"}]}
+        self.page.locator("#tab-apps").click()
+        expect(self.page.locator("#reliability-backups")).to_contain_text("db")
+
+    def test_backups_dialog_tells_the_copies_apart_and_lock_clears_it(self):
+        self.backups_fixture(last_error="no write access")
+        offsite = self.page.locator("#reliability-offsite")
+        expect(offsite).to_contain_text("Bucket, last copy 60 min ago")
+        expect(offsite).to_contain_text("Last copy failed: no write access")
+        opener = self.page.get_by_role("button", name="See backups")
+        opener.click()
+        dialog = self.page.get_by_role("dialog", name="Backups of db")
+        expect(dialog.locator(".copy-list .pill")).to_have_text(
+            ["Not checked yet", "Check failed", "Checked, can be restored", "From an earlier installation"])
+        expect(dialog).to_contain_text("nothing had changed since the newest copy")
+        expect(dialog).to_contain_text("<b>damaged</b>. It cannot be restored.")
+        expect(dialog.locator("li").nth(2)).to_contain_text("copied offsite 60 min ago")
+        expect(dialog.locator("li").nth(0)).to_contain_text("not offsite yet")
+        self.responses["/api/backup/offsite/push"] = {"started": True}
+        dialog.get_by_role("button", name="Copy offsite").click()
+        expect(self.page.locator("#toast-msg")).to_contain_text("Copying the backups of db offsite")
+        self.assertIn(("/api/backup/offsite/push", {"app": "db"}), self.calls)
+        self.page.set_viewport_size({"width": 320, "height": 640})
+        self.assertEqual(self.page.evaluate("""() => {
+            const card = document.querySelector('#backup-modal .modal-card');
+            return card.scrollWidth - card.clientWidth;
+        }"""), 0)
+        self.page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        expect(opener).to_be_focused()  # although the table was drawn again
+        opener.click()
+        expect(self.page.locator("#backup-body")).to_contain_text("Check failed")
+        self.page.evaluate("clearToken(true)")
+        expect(self.page.locator("#backup-modal")).to_be_hidden()
+        expect(self.page.locator("#backup-body")).to_be_empty()
+        expect(offsite).to_be_empty()
+        self.assertIsNone(self.page.evaluate("_relData"))
+
+    def test_an_unreadable_backup_list_is_not_shown_as_no_backups(self):
+        self.backups_fixture()
+        expect(self.page.locator("#reliability-offsite")).to_contain_text("pc backup offsite config")
+        self.page.route("**/api/backup/snapshots*", lambda route: route.fulfill(
+            status=503, json={"error": "The list of backups on the Master is unreadable"}))
+        self.page.get_by_role("button", name="See backups").click()
+        body = self.page.locator("#backup-body")
+        expect(body).to_contain_text("The list of backups on the Master is unreadable")
+        expect(body).not_to_contain_text("no backups of")
+        self.page.unroute("**/api/backup/snapshots*")
+        body.get_by_role("button", name="Try again").click()
+        expect(body.locator(".copy-list > li")).to_have_count(4)
+
+    def test_backups_dialog_follows_a_job_and_asks_nothing_once_closed(self):
+        self.backups_fixture()
+        self.page.clock.install()
+        asked = []
+        self.page.on("request", lambda req: asked.append(urlsplit(req.url).path))
+        self.page.get_by_role("button", name="See backups").click()
+        body = self.page.locator("#backup-body")
+        expect(body.locator(".copy-list > li")).to_have_count(4)
+        self.get_json["/api/reliability"]["jobs"] = [{"app": "db", "kind": "verify", "state": "running"}]
+        body.get_by_role("button", name="Check newest").click()
+        expect(body).to_contain_text("Checking…")
+        self.get_json["/api/reliability"]["jobs"] = [{"app": "db", "kind": "verify", "state": "done"}]
+        self.get_json["/api/backup/snapshots"]["snapshots"][0]["state"] = "ready"
+        self.page.clock.run_for(3100)
+        expect(body.locator(".copy-list .pill").first).to_have_text("Checked, can be restored")
+        self.page.keyboard.press("Escape")
+        asked.clear()
+        self.page.clock.run_for(20000)
+        self.assertEqual([path for path in asked if "backup" in path or "reliability" in path], [])
+
+    def incident_fixture(self, answer):
+        """`answer(body)` gives the reply to each /api/failover/reconcile."""
+        self.backups_fixture()
+        self.get_json["/api/reliability"]["failover"]["pending"] = [
+            {"app": "db", "from_node": "w1", "uncertain_target": "w2", "operation_id": "op-1", "since": 96400}]
+        self.checks = []
+
+        def reconcile(route):
+            self.checks.append(route.request.post_data_json)
+            status, reply = answer(self.checks[-1])
+            route.fulfill(status=status, json=reply)
+
+        self.page.route("**/api/failover/reconcile", reconcile)
+
+    def test_both_copies_are_looked_at_first_and_confirmed_on_purpose(self):
+        shown = {"app": "db", "owner": "w1", "from_node": "w1", "target": "w2", "operation_id": "op-1", "cleared": False}
+        self.incident_fixture(lambda body: (200, {**shown, "cleared": body["confirm"]}))
+        self.page.locator("#tab-overview").click()
+        self.page.wait_for_function("() => !_attentionBusy")
+        self.get_json["/api/attention"] = {"items": [{
+            "id": "failover:db", "severity": "bad", "title": "Check both copies of db", "tab": "apps",
+            "action": "check-copies:db", "command": "pc failover reconcile db"}]}
+        self.page.evaluate("loadAttentionPanel(true)")
+        self.page.locator("#attention-list").get_by_role("button", name="Check both copies").click()
+        dialog = self.page.get_by_role("dialog", name="Check both copies of db")
+        expect(dialog).to_contain_text("Moving db from w1 to w2 was interrupted")
+        expect(dialog).to_contain_text("w2 has no copy registered")
+        dialog.get_by_role("button", name="Open w2").click()  # look at the phone, then come back
+        expect(self.page.locator("#phone-modal")).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#phone-modal")).to_be_hidden()
+        expect(dialog.get_by_role("button", name="Open w2")).to_be_focused()
+        self.assertEqual(self.checks, [{"app": "db", "confirm": False}])
+
+        dialog.get_by_role("button", name="I looked at both").click()
+        confirm = dialog.get_by_role("button", name="Confirm: db belongs on w1")
+        expect(dialog.get_by_role("heading", name="Step 2 of 2")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(confirm).to_be_disabled()
+        for _ in range(3):
+            expect(confirm).to_be_disabled()
+            self.page.keyboard.press("Tab")
+            self.page.keyboard.press("Space")
+        expect(confirm).to_be_enabled()
+        self.assertEqual(len(self.checks), 1)
+        confirm.click()
+        expect(dialog).to_be_hidden()
+        expect(self.page.locator("#toast-msg")).to_contain_text("db belongs on w1")
+        self.assertEqual(self.checks[1:], [{"app": "db", "confirm": True, "expected_operation_id": "op-1"}])
+
+    def test_a_refused_check_offers_no_confirmation_and_a_stale_one_starts_again(self):
+        shown = {"app": "db", "owner": "w1", "from_node": "w1", "target": "w2", "operation_id": "op-1", "cleared": False}
+        replies = [(409, {"error": "An instance is still registered on w2. Inspect both copies"}), (200, shown),
+                   (409, {"error": "This is not the interrupted recovery of 'db' you looked at."})]
+        self.incident_fixture(lambda body: replies.pop(0))
+        self.page.evaluate("loadReliabilityPanel()")
+        self.page.locator("#reliability-waiting").get_by_role("button", name="Check both copies").click()
+        dialog = self.page.locator("#backup-modal")
+        expect(dialog).to_contain_text("An instance is still registered on w2. Inspect both copies")
+        expect(dialog.get_by_role("button", name="continue")).to_have_count(0)
+        dialog.get_by_role("button", name="Check again").click()
+        dialog.get_by_role("button", name="I looked at both").click()
+        for box in dialog.get_by_role("checkbox").all():
+            box.check()
+        # The panel behind the dialog already knows a newer incident: what was shown is what is sent.
+        self.get_json["/api/reliability"]["failover"]["pending"][0]["operation_id"] = "op-2"
+        self.page.evaluate("loadReliabilityPanel()")
+        dialog.get_by_role("button", name="Confirm: db").click()
+        expect(dialog).to_contain_text("not the interrupted recovery of 'db' you looked at")
+        expect(dialog).to_contain_text("Step 1 of 2")
+        expect(dialog.get_by_role("checkbox")).to_have_count(0)
+        self.assertEqual(self.checks[-1]["expected_operation_id"], "op-1")
+
+    def test_lock_closes_the_incident_and_a_late_answer_stays_out(self):
+        self.backups_fixture()
+        self.get_json["/api/reliability"]["failover"]["pending"] = [
+            {"app": "db", "from_node": "w1", "uncertain_target": "w2", "operation_id": "op-1"}]
+        self.hold_paths.add("/api/failover/reconcile")
+        with self.page.expect_request("**/api/failover/reconcile"):
+            self.page.evaluate("() => { openBackupDialog('incident', 'db'); }")
+        expect(self.page.locator("#backup-body")).to_contain_text("Asking the phones")
+        self.page.evaluate("clearToken(true); sessionStorage.setItem('pc_token', 'fixture')")
+        self.held[0].fulfill(json={"app": "db", "owner": "w1", "from_node": "w1", "target": "w2", "operation_id": "op-1"})
+        self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(self.page.locator("#backup-modal")).to_be_hidden()
+        expect(self.page.locator("#backup-body")).to_be_empty()
+        expect(self.page.locator("#backup-title")).to_have_text("Backups")
 
     def test_lock_clears_backup_reasons_and_discards_late_reliability_response(self):
         self.get_json["/api/reliability"] = {"backups": {"now": 100000, "apps": [

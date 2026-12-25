@@ -953,6 +953,55 @@ class AppBackupManager:
             })
         return {"enabled": pol.enabled, "policy_error": pol_err, "now": int(now), "apps": rows}
 
+    def snapshots(self, app: str) -> dict[str, Any]:
+        """The copies kept for one app, newest first, for people: no file paths and no hashes."""
+        app = validate_app_name(app)
+        index = self.store().load()
+        if index.get("state_error"):
+            raise ValueError("The list of backups on the Master is unreadable, so it is unknown which backups exist. "
+                             "Scheduled backups are paused. Check config/backup_status.json on the Master")
+        try:
+            rec = self.controller.apps.load_apps_state(config_path=self.config_path(), strict=True).get(app) or {}
+        except (OSError, ValueError):
+            raise ValueError("The Master's record of installed apps is unreadable, so it is unknown which backups "
+                             "belong to this installation. Check config/apps_state.json on the Master") from None
+        entry = index["apps"].get(app)
+        if entry is None and not rec.get("node_id"):
+            raise KeyError(f"No app or backup named '{app}'")
+        entry = entry or {}
+        rows = []
+        for arc in reversed(entry.get("archives") or []):
+            sid = arc.get("snapshot_id")
+            path = Path(str(arc.get("path") or ""))
+            try:
+                present = not path.is_symlink() and path.is_file() and path.stat().st_size == arc.get("size_bytes")
+            except OSError:
+                present = False
+            newest_check_failed = entry.get("last_verify_ok") is False and sid == entry.get("last_verified_snapshot_id")
+            error = ""
+            if not present:
+                state = "missing"
+            elif not same_installation(arc, rec):
+                state = "earlier"  # before "failed": checking such a copy fails for this reason alone
+            elif verified_snapshot(entry, rec, sid):
+                state = "ready"
+            elif arc.get("verified_ok") is False or newest_check_failed:
+                state = "failed"
+                if newest_check_failed:
+                    error = str(entry.get("last_verify_error") or "").replace(str(path), "the backup file")
+            else:
+                state = "unchecked" if _usable_id(entry, sid) else "unusable"
+            rows.append({
+                "snapshot_id": sid, "created_at": arc.get("created_at"), "size_bytes": arc.get("size_bytes"),
+                "node_id": arc.get("node_id") or "", "encrypted": bool(arc.get("encrypted")),
+                "state": state, "verified": state == "ready", "check_error": error,
+                "current_installation": same_installation(arc, rec),
+                "offsite_synced_at": arc.get("offsite_synced_at"),
+            })
+        return {"app": app, "now": int(self._now()), "deployed": bool(rec.get("node_id")),
+                "node_id": rec.get("node_id") or "", "last_success_at": entry.get("last_success_at"),
+                "snapshots": rows}
+
     # -- daemon tick ------------------------------------------------------
 
     def tick(self, snapshots: list[Any] | None = None) -> list[tuple[str, str]]:
