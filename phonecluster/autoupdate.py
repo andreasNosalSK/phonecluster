@@ -20,6 +20,7 @@ and its Worker phone fleet with zero external pip dependencies:
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import logging
 import os
@@ -76,6 +77,24 @@ def parse_semver_tag(ref: str) -> tuple[int, int, int] | None:
     if not m:
         return None
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def _active_jobs(health: dict[str, Any]) -> int:
+    """The number of running jobs a phone reports; 0 for nonsense, so that one phone cannot stop every update."""
+    try:
+        return max(0, int(health.get("active_jobs") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _service_states(answer: dict[str, Any]) -> dict[str, str]:
+    """`{name: status}` from a phone's `/services` answer, without anything malformed."""
+    services = answer.get("services")
+    return {
+        str(s.get("name")): str(s.get("status") or "")
+        for s in (services if isinstance(services, list) else [])
+        if isinstance(s, dict) and s.get("name")
+    }
 
 
 def normalize_version_tag(raw: str) -> str:
@@ -483,14 +502,14 @@ class AutoUpdateEngine:
             except Exception:
                 parsed = {"error": str(exc)}
             return int(exc.code), parsed
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:  # the last: half an answer
             return 599, {"ok": False, "error": f"Worker '{node.id}' unreachable over pinned TLS: {exc}"}
 
         try:
             parsed_ok = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
             if not isinstance(parsed_ok, dict):
                 parsed_ok = {"raw": parsed_ok}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             return 502, {"ok": False, "error": f"Invalid JSON from worker '{node.id}': {exc}"}
         return code, parsed_ok
 
@@ -770,11 +789,7 @@ class AutoUpdateEngine:
         sc, sresp = self._strict_worker_call(node, "GET", "/services", payload=None, timeout_sec=10.0)
         if sc != 200:
             return False, hresp, [], str(sresp.get("error") or f"GET /services HTTP {sc}")
-        running = sorted(
-            str(s.get("name"))
-            for s in (sresp.get("services") or [])
-            if isinstance(s, dict) and s.get("name") and s.get("status") == "running"
-        )
+        running = sorted(name for name, status in _service_states(sresp).items() if status == "running")
         return True, hresp, running, ""
 
     def _probe_baselines(self, nodes: list[NodeConfig]) -> list[tuple[bool, dict[str, Any], list[str], str]]:
@@ -809,11 +824,7 @@ class AutoUpdateEngine:
                 else:
                     sc, sresp = self._strict_worker_call(node, "GET", "/services", payload=None, timeout_sec=6.0)
                     if sc == 200:
-                        svcs = {
-                            str(s.get("name")): str(s.get("status") or "")
-                            for s in (sresp.get("services") or [])
-                            if isinstance(s, dict) and s.get("name")
-                        }
+                        svcs = _service_states(sresp)
                         missing = [p for p in expected_running if svcs.get(p) != "running"]
                         if not missing:
                             return True, "healthy_and_profiles_intact"
@@ -826,7 +837,15 @@ class AutoUpdateEngine:
                 return False, last_err
             time.sleep(0.5)
 
-    def _deploy_manifest_to_worker(
+    def _deploy_manifest_to_worker(self, node: NodeConfig, **kwargs: Any) -> tuple[bool, str]:
+        """Update one phone. Any error counts as a failed update: the caller must still be able to roll back."""
+        try:
+            return self._push_manifest_and_verify(node, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - otherwise the Master and some phones would stay on the new code
+            LOG.exception("Updating worker '%s' failed", node.id)
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def _push_manifest_and_verify(
         self,
         node: NodeConfig,
         *,
@@ -1043,7 +1062,7 @@ class AutoUpdateEngine:
                 if ok_p:
                     online_workers.append(node)
                     baseline_profiles[node.id] = running_profs
-                    active_jobs_total += int(health.get("active_jobs") or 0)
+                    active_jobs_total += _active_jobs(health)
                 else:
                     # Hard-fail immediately if a configured worker violates pinned TLS policy!
                     if "Pinned TLS policy refused" in err:

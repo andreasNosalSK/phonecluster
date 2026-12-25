@@ -140,5 +140,68 @@ class RenamedTagTests(UpdateFixture):
         self.assertIn("v1.1.0", detail)
 
 
+class NonsenseAnswerTests(UpdateFixture):
+    def test_half_an_answer_while_the_phone_restarts_is_asked_again(self) -> None:
+        self.release("v1.1.0")
+        engine = self.engine()
+        engine._worker_call_fn = None
+        seen = []
+
+        def open_(req, timeout):
+            path = req.selector if hasattr(req, "selector") else req.full_url
+            seen.append(path)
+            raise http.client.IncompleteRead(b"{")
+
+        engine._strict_opener = SimpleNamespace(open=open_)
+        node = self.controller.config.nodes[0]
+        with mock.patch("phonecluster.autoupdate.worker_request", return_value=SimpleNamespace(selector="/health")):
+            code, answer = engine._strict_worker_call(node, "GET", "/health")
+        self.assertEqual(seen, ["/health"])
+        self.assertEqual(code, 599)
+        self.assertIn("phone1", answer["error"])
+
+    def test_an_unexpected_error_during_the_rollout_puts_the_old_version_back(self) -> None:
+        self.release("v1.1.0")
+
+        def nonsense(node, path, payload):
+            if path == "/health" and self.phones[node.id] == self.commits["v1.1.0"]:
+                return 200, {"code_sha": self.phones[node.id]}
+            if path == "/services" and self.phones[node.id] == self.commits["v1.1.0"]:
+                return 200, {"services": 7}
+            if path == "/services":
+                return 200, {"services": [{"name": "app", "status": "running"}]}
+        self.hook = nonsense
+        res = self.engine().run(trigger="timer")
+        self.assertEqual(res["status"], "rolled_back", res)
+        self.assertEqual(self.head(), self.commits["v1.0.0"])
+
+    def test_an_update_that_cannot_be_sent_puts_the_old_version_back(self) -> None:
+        self.release("v1.1.0")
+        engine, failed = self.engine(), []
+
+        def send(node, **kwargs):
+            if not failed:
+                failed.append(node.id)
+                raise ValueError("Too many code files")
+            return True, "healthy"
+
+        with mock.patch.object(engine, "_push_manifest_and_verify", side_effect=send), \
+                self.assertLogs("phonecluster.autoupdate", "ERROR"):
+            res = engine.run(trigger="timer")
+        self.assertEqual(res["status"], "rolled_back", res)
+        self.assertIn("Too many code files", res["message"])
+        self.assertEqual(self.head(), self.commits["v1.0.0"])
+
+    def test_one_phone_with_nonsense_in_its_health_does_not_block_updates(self) -> None:
+        self.release("v1.1.0")
+
+        def nonsense(node, path, payload):
+            if node.id == "phone2" and path == "/health":
+                return 200, {"active_jobs": "many", "code_sha": self.phones[node.id]}
+        self.hook = nonsense
+        res = self.engine().run(trigger="timer")
+        self.assertEqual(res["status"], "updated", res)
+
+
 if __name__ == "__main__":
     unittest.main()
