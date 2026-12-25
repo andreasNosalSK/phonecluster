@@ -170,6 +170,12 @@ class UpgradeHistory:
             _atomic_write_bytes(self.path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
 
 
+def _superseded(pending: dict[str, Any], rec: dict[str, Any] | None) -> bool:
+    """The app was deployed again, moved or restored since that upgrade was cut short, so there is nothing to finish."""
+    now_id = (rec or {}).get("deployment_id")
+    return bool(now_id) and now_id not in {pending.get(k) for k in ("previous_deployment_id", "deployment_id", "rollback_id")}
+
+
 def _process_alive(pid: Any) -> bool:
     if not isinstance(pid, int) or pid <= 1:
         return False
@@ -266,7 +272,7 @@ class AppUpgradeManager:
             row["last"] = {k: entry["last"].get(k) for k in
                            ("result", "at", "from_image", "to_image", "snapshot_id", "message") if entry["last"].get(k)}
         pending, back = entry.get("pending") or {}, entry.get("rollback") or {}
-        if pending:
+        if pending and not _superseded(pending, rec):
             running = _process_alive(pending.get("pid")) and 0 <= self._now() - float(pending.get("at") or 0) < 2 * 3600
             row["upgrade_running" if running else "interrupted"] = True
             row["rollback"] = self._rollback_info(pending)
@@ -434,7 +440,8 @@ class AppUpgradeManager:
         say = progress or (lambda _text: None)
         how = {"ingress_manager": ingress_manager, "save_config_fn": save_config_fn,
                "start_ingress_listener": start_ingress_listener}
-        if (self.history().load().get(name) or {}).get("pending"):
+        pending = (self.history().load().get(name) or {}).get("pending")
+        if pending and not (dry_run and _superseded(pending, self._records().get(name))):
             if dry_run:
                 return {"ok": True, "app": name, "dry_run": True, "interrupted": True, "changes": True, "warnings": [], "steps": [
                     "An earlier upgrade was interrupted. Look at what the phone runs now.",
@@ -888,11 +895,15 @@ class AppUpgradeManager:
             info = (self.history().load().get(app) or {}).get("pending")
             if not info:
                 return None  # it was still running and is done now
-            node, _snap, svc = self._preflight(app, self._records().get(app))
+            rec = self._records().get(app)
+            node, _snap, svc = self._preflight(app, rec)
             now_id = str(svc.get("deployment_id") or "")
             old = version_label(info["previous_image"])
             if now_id == info["previous_deployment_id"]:
                 self._close(app, "failed", info, f"The upgrade was interrupted before it changed anything. {old} still runs.")
+                return None
+            if _superseded(info, rec) and now_id == rec["deployment_id"]:
+                self._close(app, "failed", info, "The upgrade was interrupted, and the app was deployed again since.")
                 return None
             profile = self._profile(app)[0]
             if profile is None or node.id != info["node_id"] or now_id not in (info["deployment_id"], info.get("rollback_id")):

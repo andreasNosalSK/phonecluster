@@ -767,6 +767,25 @@ class UpgradeTests(MasterFixture):
         res = self.up.rollback_app("db")
         self.assertEqual((res["result"], self.container()["image"], self.record("db")["image"]), ("rolled_back", "db:16.2", "db:16.2"))
 
+    def test_a_new_deploy_ends_an_upgrade_that_was_cut_short(self) -> None:
+        """It is what the refusal tells people to do, so it must help."""
+        def unplug(path, _payload, reply):
+            if path == "/services/deploy":
+                self.online = False
+            return reply
+
+        self.deploy("web")
+        self.pin("web", "web:1.1")
+        self.after = unplug
+        self.assertEqual(self.up.upgrade_app("web")["result"], "uncertain")
+        self.after, self.online = None, True
+        self.deploy("web")
+        self.assertFalse(self.row("web").get("interrupted"))
+        self.pin("web", "web:1.2")
+        self.assertNotIn("interrupted", self.up.upgrade_app("web", dry_run=True))
+        self.assertEqual(self.up.upgrade_app("web")["result"], "upgraded")
+        self.assertNotIn("pending", self.history("web"))
+
     def test_other_ports_open_new_routes_and_going_back_restores_the_old_ones(self) -> None:
         manager = mock.Mock()
         manager.expose.side_effect = lambda route, **_k: {"ok": True}
