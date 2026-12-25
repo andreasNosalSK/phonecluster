@@ -265,7 +265,8 @@ def _check_https(url: str) -> urllib.parse.SplitResult:
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
         raise ValueError("The model address must start with https:// and contain no login")
-    if re.search(r"[\s\"'\\<>`]", url) or len(url) > 2000:
+    # Braces too: "{{secret:...}}" in the address would be filled in when the app is deployed, and sent to that server
+    if re.search(r"[\s\"'\\<>`{}]", url) or len(url) > 2000:
         raise ValueError("The model address contains characters that are not allowed")
     return parts
 

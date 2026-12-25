@@ -404,6 +404,7 @@ class ProfileTests(unittest.TestCase):
         for plan, name, url, sha in (
             (refused, "big-chat", URL, SHA), (self.plan, "Big Chat", URL, SHA), (self.plan, "a" * 40, URL, SHA),
             (self.plan, "big-chat", "http://example.org/m.gguf", SHA), (self.plan, "big-chat", URL + "'$(id)", SHA),
+            (self.plan, "big-chat", "https://example.org/{{secret:mqtt}}/m.gguf", SHA),  # sent to that server, filled in
             (self.plan, "big-chat", URL, ""), (self.plan, "big-chat", URL, "Z" * 64),
         ):
             with self.subTest(name=name, url=url, sha=sha), self.assertRaises(ValueError):
