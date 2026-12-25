@@ -857,7 +857,7 @@ def _store_archive(dest_file: Path, data: bytes, manifest: dict[str, Any]) -> di
 
 MAX_SNAPSHOT_EXTRACT_BYTES = 512 * 1024 * 1024
 MAX_SNAPSHOT_MEMBERS = 5000
-_MAX_TAR_HEADER_BYTES = 1024 * 1024  # for one member. A long path needs about 6 KB
+_MAX_TAR_HEADER_BYTES = 256 * 1024  # for one member. A long path needs about 6 KB
 _MAX_KEPT_JSON_BYTES = 16 * 1024 * 1024  # manifest.json and the settings of an app
 
 
