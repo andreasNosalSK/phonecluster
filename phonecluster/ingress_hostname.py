@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover - every supported Python build ships ssl
     ssl = None  # type: ignore[assignment]
 
 from .allowfrom import SourceAllowlist, validate_allow_from
-from .config import normalize_host, validate_app_name, validate_host
+from .config import is_loopback_or_unspecified_host, normalize_host, validate_app_name, validate_host
 from .forward_auth import (
     AUTH_PATH_PREFIX,
     MAX_LOGIN_FORM_BYTES,
@@ -909,8 +909,10 @@ class _BufferedSocketReader:
 
 
 def _read_http_head(
-    sock: socket.socket, *, max_bytes: int = MAX_HTTP_HEADER_BYTES, initial: bytes = b""
+    sock: socket.socket, *, max_bytes: int = MAX_HTTP_HEADER_BYTES, initial: bytes = b"", within_sec: float = 0.0
 ) -> tuple[bytes, bytes]:
+    """Read one header block. With `within_sec` all of it must arrive in that time, not only the next byte."""
+    deadline = time.monotonic() + within_sec
     buf = bytearray(initial)
     while True:
         idx = buf.find(b"\r\n\r\n")
@@ -919,6 +921,11 @@ def _read_http_head(
             return bytes(buf[:end]), bytes(buf[end:])
         if len(buf) >= max_bytes:
             raise _HttpProtocolError(431, "Request Header Fields Too Large")
+        if within_sec:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _HttpProtocolError(408, "Request Timeout", "The request headers took too long")
+            sock.settimeout(remaining)
         chunk = sock.recv(min(STREAM_CHUNK_BYTES, max_bytes - len(buf) + 1))
         if not chunk:
             if not buf:
@@ -1485,6 +1492,9 @@ class HostnameHTTPSServer:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._sem = threading.BoundedSemaphore(self._max_connections)
+        # One device must not take every connection away from the others.
+        self._max_per_client = max(1, self._max_connections * 3 // 4)
+        self._per_client: dict[str, int] = {}
         self._sock: socket.socket | None = None
         self._ssl_ctx: Any = None
         self._accept_thread: threading.Thread | None = None
@@ -1577,26 +1587,39 @@ class HostnameHTTPSServer:
                     self.last_error = str(exc)[:180]
                 self._stop.wait(_ACCEPT_RETRY_SEC)
                 continue
-            if not self._sem.acquire(blocking=False):
+            client_ip = self._canonical_client_ip(addr)
+            with self._lock:
+                full = (self._per_client.get(client_ip, 0) >= self._max_per_client
+                        and not is_loopback_or_unspecified_host(client_ip))
+            if full or not self._sem.acquire(blocking=False):
                 with self._lock:
                     self.rejected_connections += 1
                 with contextlib.suppress(OSError):
                     client.close()
                 continue
             with self._lock:
+                self._per_client[client_ip] = self._per_client.get(client_ip, 0) + 1
                 self.active_connections += 1
                 self.total_connections += 1
             try:
-                t = threading.Thread(target=self._handle_conn, args=(client, addr), daemon=True)
+                t = threading.Thread(target=self._handle_conn, args=(client, addr, client_ip), daemon=True)
                 t.start()
             except RuntimeError as exc:
                 with self._lock:
                     self.active_connections = max(0, self.active_connections - 1)
                     self.rejected_connections += 1
                     self.last_error = str(exc)[:180]
+                    self._forget_client_locked(client_ip)
                 with contextlib.suppress(OSError):
                     client.close()
                 self._sem.release()
+
+    def _forget_client_locked(self, client_ip: str) -> None:
+        left = self._per_client.get(client_ip, 0) - 1
+        if left > 0:
+            self._per_client[client_ip] = left
+        else:
+            self._per_client.pop(client_ip, None)
 
     @staticmethod
     def _canonical_client_ip(addr: Any) -> str:
@@ -1619,7 +1642,7 @@ class HostnameHTTPSServer:
                 raw_up.close()
             raise
 
-    def _handle_conn(self, client: socket.socket, addr: Any) -> None:
+    def _handle_conn(self, client: socket.socket, addr: Any, client_ip: str) -> None:
         tls_sock: socket.socket | None = None
         negotiated_sni = ""
         try:
@@ -1651,6 +1674,7 @@ class HostnameHTTPSServer:
                 (tls_sock if tls_sock is not None else client).close()
             with self._lock:
                 self.active_connections = max(0, self.active_connections - 1)
+                self._forget_client_locked(client_ip)
             self._sem.release()
 
     def _wait_for_next_request(self, tls_sock: socket.socket) -> bytes:
@@ -1697,10 +1721,10 @@ class HostnameHTTPSServer:
                 _graceful_close(tls_sock)
                 return False
 
-            tls_sock.settimeout(self._idle_timeout)
             head_bytes, req_leftover = _read_http_head(
-                tls_sock, max_bytes=MAX_HTTP_HEADER_BYTES, initial=received
+                tls_sock, max_bytes=MAX_HTTP_HEADER_BYTES, initial=received, within_sec=self._idle_timeout
             )
+            tls_sock.settimeout(self._idle_timeout)
             if not head_bytes:
                 return False
             method, target, version, headers = _parse_request_head(head_bytes)

@@ -1427,6 +1427,9 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
         max_conn = max(4, config.gateway.max_connections)
         self.conn_sem = threading.BoundedSemaphore(max_conn)
         self.max_connections_per_node = max(4, max_conn // 2)
+        # Before the login only the address is known: one device must not take every slot with idle connections.
+        self._max_per_client = self.max_connections_per_node + 4
+        self._per_client: dict[str, int] = {}
         self._thread_sem = threading.BoundedSemaphore(max(16, max_conn + 8))
         self.rate_limiter = AuthRateLimiter(max_failures=15, window_sec=60.0, block_sec=60.0)
         self._node_req_lock = threading.Lock()
@@ -1445,20 +1448,38 @@ class NetworkGuardServer(socketserver.ThreadingTCPServer):
         super().__init__((bind_host, addr[1]), _NetworkGuardHandler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._thread_sem.acquire(blocking=False):
+        ip_key = self._canonical_ip_key(str(client_address[0]))
+        with self._active_conns_lock:
+            mine = self._per_client.get(ip_key, 0)
+            full = mine >= self._max_per_client and not is_loopback_or_unspecified_host(ip_key)
+            if not full and self._thread_sem.acquire(blocking=False):
+                self._per_client[ip_key] = mine + 1
+            else:
+                full = True
+        if full:
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except Exception:
-            self._thread_sem.release()
+            self._release_client(client_address)
             raise
+
+    def _release_client(self, client_address: Any) -> None:
+        ip_key = self._canonical_ip_key(str(client_address[0]))
+        with self._active_conns_lock:
+            left = self._per_client.get(ip_key, 0) - 1
+            if left > 0:
+                self._per_client[ip_key] = left
+            else:
+                self._per_client.pop(ip_key, None)
+        self._thread_sem.release()
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._thread_sem.release()
+            self._release_client(client_address)
 
     @staticmethod
     def _canonical_ip_key(ip_str: str) -> str:

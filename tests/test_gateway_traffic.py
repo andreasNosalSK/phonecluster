@@ -147,6 +147,28 @@ class TestLiveRules(_ProxyCase):
         self.assertEqual(len(waits), 1)
 
 
+class TestSlots(_ProxyCase):
+    def test_one_device_without_a_login_cannot_take_all_connections(self) -> None:
+        server = self.manager._server
+        real = server._canonical_ip_key
+
+        with mock.patch.object(server, "_canonical_ip_key", lambda _ip: "192.0.2.1"):
+            idle = [socket.create_connection(("127.0.0.1", self.port), timeout=5.0) for _ in range(40)]
+            for sock in idle:
+                self.addCleanup(sock.close)
+            self.assertEqual(idle[-1].recv(1), b"")  # accepted in order: the last one is refused
+        self.assertEqual(server._per_client, {"192.0.2.1": server._max_per_client})
+        self.assertEqual(self._status(self._connect_request()), 200)
+        with mock.patch.object(server, "_canonical_ip_key", lambda ip: "192.0.2.1"):
+            for sock in idle:
+                sock.close()
+            deadline = time.monotonic() + 10.0
+            while server._per_client.get("192.0.2.1") and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(server._per_client.get("192.0.2.1"), None)
+        self.assertEqual(real("::ffff:192.0.2.1"), "192.0.2.1")
+
+
 class TestTunnels(_ProxyCase):
     BULK = bytes((i * 7) % 251 for i in range(1024 * 1024)) * 6
 

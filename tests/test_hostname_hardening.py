@@ -132,6 +132,42 @@ class SmugglingTests(_NameCase):
         self.assertIn(b"\r\nX_Other: kept\r\n", got)
 
 
+class SlowClientTests(_NameCase):
+    def test_a_header_block_that_never_ends_is_given_up(self) -> None:
+        """Every byte arrives in time, the whole never does. The clock is a stand-in: nothing waits."""
+        clock = [0.0]
+
+        class Trickle:
+            sent = 0
+
+            def settimeout(self, _sec: float) -> None:
+                pass
+
+            def recv(self, _size: int) -> bytes:
+                clock[0] += 1.0
+                self.sent += 1
+                return b"x"
+
+        sock = Trickle()
+        with mock.patch.object(mod.time, "monotonic", lambda: clock[0]), \
+                self.assertRaises(mod._HttpProtocolError) as caught:
+            mod._read_http_head(sock, within_sec=60.0)
+        self.assertEqual((caught.exception.status, sock.sent), (408, 60))
+
+    def test_one_device_cannot_take_all_connections(self) -> None:
+        srv = self._server(max_connections=4)
+        with mock.patch.object(srv, "_canonical_client_ip", return_value="192.0.2.1"):
+            held = [self._open(srv) for _ in range(3)]
+            with self.assertRaises(OSError):  # refused before the handshake
+                self._open(srv)
+        sock = self._open(srv)  # another device
+        sock.sendall(f"GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode())
+        self.assertIn(b" 200 ", sock.recv(4096))
+        self.app.next_request()
+        for s in held:
+            s.close()
+
+
 class ManagerTests(_NameCase):
     """`IngressManager` applies every change of the saved routes to the running listener."""
 
