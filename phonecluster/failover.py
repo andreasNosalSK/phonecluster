@@ -184,6 +184,7 @@ class NodeWatch:
     ok_since: float = 0.0
     down_since: float = 0.0
     handled: bool = False
+    left_alone: bool = False  # down, but the charge loop has its power off: noted once, looked at again every round
     last_error: str = ""
 
 
@@ -213,11 +214,11 @@ class NodeHealthTracker:
                 w.state = RECOVERING
                 w.ok_since = now
                 if pol.recovery_sec <= 0:
-                    w.state, w.handled, w.down_since = ONLINE, False, 0.0
+                    w.state, w.handled, w.left_alone, w.down_since = ONLINE, False, False, 0.0
                     return "returned+recovered"
                 return "returned"
             if w.state == RECOVERING and now - w.ok_since >= pol.recovery_sec:
-                w.state, w.handled, w.down_since = ONLINE, False, 0.0
+                w.state, w.handled, w.left_alone, w.down_since = ONLINE, False, False, 0.0
                 return "recovered"
             return None
         w.last_error = error
@@ -578,10 +579,13 @@ class FailoverManager:
 
     def _on_down(self, nid: str, pol: FailoverPolicy, now: float) -> list[tuple[str, str]]:
         w = self.tracker.nodes[nid]
-        w.handled = True
         if self._intentionally_off(nid):
+            if w.left_alone:
+                return []
+            w.left_alone = True
             self._event("skipped", f"{nid} was switched off on purpose by the charge loop; its apps were left alone", node_id=nid)
             return []
+        w.handled = True
         planned: list[tuple[str, str]] = []
         offers: list[dict[str, Any]] = []
         apps = self._apps_on(nid)

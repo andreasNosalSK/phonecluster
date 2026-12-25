@@ -48,6 +48,21 @@ class RestoredVersionTests(Cluster):
         self.assertEqual(self.restored_image(None), "db:1")
 
 
+class PhoneSwitchedOffOnPurposeTests(Cluster):
+    def test_its_apps_move_once_the_charger_is_on_again_and_it_still_does_not_answer(self) -> None:
+        self.place("web", "w1")
+        self.poll()
+        off = {"w1"}
+        self.ctrl.charge_loop = SimpleNamespace(is_node_intentionally_off=lambda nid: nid in off)
+        self.go_down("w1")
+        self.poll(5)
+        self.assertEqual(self.record("web")["node_id"], "w1")
+        self.assertEqual([e["kind"] for e in self.fo_state()["events"]].count("skipped"), 1)
+        off.clear()
+        self.poll()
+        self.assertEqual(self.record("web")["node_id"], "w2")
+
+
 class ClockJumpTests(Cluster):
     """A Raspberry Pi has no clock battery: after a boot its clock jumps by hours once the network answers."""
 
