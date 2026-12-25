@@ -114,6 +114,13 @@ class GgufHeaderTests(unittest.TestCase):
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 parse(data)
 
+    def test_a_word_list_reads_the_same_wherever_a_piece_ends(self) -> None:
+        data = gguf(vocab=40, extra=[_kv("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 3) + _s("") + _s("x" * 300) + _s("y"))])
+        whole = parse(data)
+        for first in range(24, 900):
+            with mock.patch.multiple(ms, _FIRST_READ=first, _NEXT_READ=1):
+                self.assertEqual(parse(data), whole, first)
+
     def test_never_reads_more_than_the_limit(self) -> None:
         asked: list[int] = []
 
@@ -175,11 +182,17 @@ class WebAddressTests(unittest.TestCase):
         self.assertTrue(seen[0].startswith(URL))
 
     def test_big_header_is_read_in_pieces(self) -> None:
-        with mock.patch.object(ms, "_FIRST_READ", 1000):
+        with mock.patch.multiple(ms, _FIRST_READ=1000, _NEXT_READ=1000):
             info, seen = self._read(gguf(vocab=3000), "https://example.org/m.gguf")
         self.assertEqual(info["vocab_size"], 3000)
         self.assertGreater(len(seen), 2)
         self.assertIsNone(info["sha256"])
+
+    def test_the_header_of_a_big_model_takes_two_reads(self) -> None:
+        words = [_kv("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 150_000) + _s("a word pair of a tokenizer, 40 letters..") * 150_000)]
+        info, seen = self._read(gguf(extra=words), "https://example.org/m.gguf")
+        self.assertEqual(info["layer_bytes"], [4096] * 4)
+        self.assertEqual(len(seen), 2)
 
     def test_refuses_servers_without_ranges_and_bad_addresses(self) -> None:
         with self.assertRaisesRegex(ValueError, "cannot send parts"):
