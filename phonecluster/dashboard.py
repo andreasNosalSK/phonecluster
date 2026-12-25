@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import html
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -138,6 +139,7 @@ LOG = logging.getLogger("phonecluster.dashboard")
 MAX_DASHBOARD_BODY = 2 * 1024 * 1024
 MAX_PAIR_COMPLETE_BODY = 64 * 1024
 OFFSITE_TEST_MAX_SEC = 25
+REQUEST_HEAD_SEC = 15.0  # for the first line and all headers of a request together
 MAX_CUSTOM_SERVICES = 64
 MAX_CLUSTER_NODES = 256
 MAX_GATEWAY_RULES = 500
@@ -16373,7 +16375,9 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         self._fleet_changed_mono = float("-inf")
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
         self._conn_sem = threading.BoundedSemaphore(64)
+        self._login_sem = threading.BoundedSemaphore(16)  # more, only for devices that have logged in
         self._ip_lock = threading.Lock()
+        self._logged_in: dict[str, None] = {}  # addresses that sent the right token, oldest first
         self._ip_conns: dict[str, int] = {}
         self._max_conns_per_ip = 16
         self._max_conns_loopback = 48
@@ -16997,9 +17001,23 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             LOG.info("Stopped built-in USB 3.0 Hub Auto-Heal Watchdog.")
         return {"running": False, "interval_sec": 5.0, "last_sync_ts": 0, "online_serials": []}
 
+    def note_login(self, client_ip: str) -> None:
+        with self._ip_lock:
+            self._logged_in.pop(client_ip, None)
+            self._logged_in[client_ip] = None
+            if len(self._logged_in) > 256:
+                del self._logged_in[next(iter(self._logged_in))]
+
+    def _limit_key(self, client_ip: str) -> str:
+        """Whom to count a request for. All IPv6 devices of a home share one network, which counts as one visitor:
+        a device that has logged in is counted on its own, so the others cannot use up its share."""
+        key = AuthRateLimiter._norm_ip(client_ip)
+        with self._ip_lock:
+            return f"logged in {client_ip}" if "/" in key and client_ip in self._logged_in else key
+
     def _acquire_ip_slot(self, client_address: Any) -> str | None:
         raw_ip = str(client_address[0]) if client_address else ""
-        key = AuthRateLimiter._norm_ip(raw_ip)
+        key = self._limit_key(normalize_host(raw_ip))
         is_lo = False
         try:
             ip_obj = ipaddress.ip_address(normalize_host(raw_ip))
@@ -17027,32 +17045,37 @@ class DashboardHTTPServer(NoLookupHTTPServer):
                 self._ip_conns[key] = cur - 1
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._conn_sem.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
+        slot = self._conn_sem
+        if not slot.acquire(blocking=False):
+            slot = self._login_sem
+            with self._ip_lock:
+                known = normalize_host(str(client_address[0])) in self._logged_in
+            if not known or not slot.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
         ip_key = self._acquire_ip_slot(client_address)
         if ip_key is None:
-            self._conn_sem.release()
+            slot.release()
             self.shutdown_request(request)
             return
         try:
             t = threading.Thread(
                 target=self._process_request_thread_tracked,
-                args=(request, client_address, ip_key),
+                args=(request, client_address, ip_key, slot),
                 daemon=self.daemon_threads,
             )
             t.start()
         except Exception:
             self._release_ip_slot(ip_key)
-            self._conn_sem.release()
+            slot.release()
             raise
 
-    def _process_request_thread_tracked(self, request: Any, client_address: Any, ip_key: str) -> None:
+    def _process_request_thread_tracked(self, request: Any, client_address: Any, ip_key: str, slot: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
             self._release_ip_slot(ip_key)
-            self._conn_sem.release()
+            slot.release()
 
     def shutdown(self) -> None:
         try:
@@ -17097,9 +17120,41 @@ class _StreamEnd:
         return self.is_set()
 
 
+class _RequestReader(io.RawIOBase):
+    """Reads a request from its connection. A visitor who sends the headers a byte at a time is cut off at `head_until`."""
+
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection = connection
+        self.head_until: float | None = time.monotonic() + REQUEST_HEAD_SEC
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        if self.head_until is not None:
+            left = self.head_until - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("the request headers took too long")
+            self._connection.settimeout(left)
+        return self._connection.recv_into(buffer)
+
+
 class DashboardRequestHandler(BaseHTTPRequestHandler):
     server: DashboardHTTPServer
     timeout = 15.0
+
+    def setup(self) -> None:
+        super().setup()
+        self.rfile.close()
+        self._reader = _RequestReader(self.connection)
+        self.rfile = io.BufferedReader(self._reader)
+
+    def parse_request(self) -> bool:
+        try:
+            return super().parse_request()
+        finally:
+            self._reader.head_until = None
+            self.connection.settimeout(self.timeout)
 
     def version_string(self) -> str:
         return "PhoneCluster"
@@ -17424,7 +17479,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         client_ip = normalize_host(str(self.client_address[0]))
         # Any web page can make the owner's browser send requests without a token, but none with one. They are
         # counted on their own, so such a page cannot lock the owner out.
-        counted_as = client_ip if extract_bearer_token(self.headers) else f"no token {AuthRateLimiter._norm_ip(client_ip)}"
+        counted_as = self.server._limit_key(client_ip)
+        if not extract_bearer_token(self.headers):
+            counted_as = f"no token {counted_as}"
         blocked, retry_after = self.server.rate_limiter.is_blocked(counted_as)
         if blocked:
             self._send_json(
@@ -17436,7 +17493,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self.server.rate_limiter.record_failure(counted_as)
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized (invalid or missing auth_token)"})
             return False
-        self.server.rate_limiter.record_success(client_ip)
+        self.server.rate_limiter.record_success(counted_as)
+        self.server.note_login(client_ip)
         return True
 
     def _require_read_auth_if_locked(self) -> bool:

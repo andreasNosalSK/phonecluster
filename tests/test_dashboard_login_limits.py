@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from phonecluster import dashboard
 from phonecluster.auth import _connect_validated_webhook_socket, _is_webhook_redirect_target_unsafe, is_webhook_target_unsafe, verify_token
@@ -99,6 +103,72 @@ class DashboardLoginTest(unittest.TestCase):
         for path in ("/api/apps/import-compose", "/api/apps/split-compose"):
             self.assertEqual(self.ask(path, method="POST", compose="\ud800"), 400)
         self.assertEqual(self.ask("/api/gateway/logs/clear", method="POST", note="\U0001f600"), 200)
+
+    def open_half(self, source: str = "127.0.0.1") -> socket.socket:
+        """A connection that has sent only the start of a request."""
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10.0, source_address=(source, 0))
+        self.addCleanup(sock.close)
+        sock.sendall(b"GET /api/auth/status HTTP/1.1\r\nX-Slow: ")
+        return sock
+
+    def wait_until(self, what: str, done: object) -> None:
+        end = time.monotonic() + 20.0
+        while not done():  # type: ignore[operator]
+            self.assertLess(time.monotonic(), end, what)
+            time.sleep(0.01)
+
+    def test_headers_sent_a_byte_at_a_time_do_not_hold_a_connection(self) -> None:
+        with mock.patch.object(dashboard, "REQUEST_HEAD_SEC", 0.5):
+            sock = self.open_half()
+            self.wait_until("the connection is taken", lambda: self.server._ip_conns)
+            sock.settimeout(0.02)
+
+            def cut_off() -> bool:
+                try:
+                    sock.sendall(b"a")
+                    return sock.recv(100) == b""
+                except socket.timeout:
+                    return False
+                except OSError:
+                    return True
+
+            self.wait_until("the connection is still open", cut_off)
+        self.wait_until("its place is free again", lambda: not self.server._ip_conns)
+        self.assertEqual(self.ask(), 200)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs several loopback addresses")
+    def test_somebody_who_takes_every_connection_does_not_keep_the_owner_out(self) -> None:
+        self.server._conn_sem = threading.BoundedSemaphore(3)
+        self.assertEqual(self.ask(source="127.0.0.9"), 200)
+        self.wait_until("the login has ended", lambda: not self.server._ip_conns)
+        for source in ("127.0.0.2", "127.0.0.3", "127.0.0.4"):
+            self.open_half(source)
+        self.wait_until("all places are taken", lambda: len(self.server._ip_conns) == 3)
+        with self.assertRaises(OSError):
+            self.ask(source="127.0.0.5")
+        self.assertEqual(self.ask(source="127.0.0.9"), 200)
+
+    def test_other_ipv6_devices_at_home_do_not_use_up_the_owners_logins(self) -> None:
+        # All of them have the same first half of the address, which the limits count as one visitor.
+        accept, owner, other = self.server.get_request, "2001:db8:1:2::10", "2001:db8:1:2::66"
+        visitor = [owner]
+        self.server.get_request = lambda: (accept()[0], (visitor[0], 1, 0, 0))  # type: ignore[method-assign]
+        self.assertEqual(self.ask(), 200)
+        visitor[0] = other
+        for _ in range(10):
+            self.assertEqual(self.ask(token="wrong"), 401)
+        self.assertEqual(self.ask(), 429)
+        self.wait_until("no connection is open", lambda: not self.server._ip_conns)
+        self.server._max_conns_per_ip = 1
+        self.open_half()
+        self.wait_until("the other device has a connection", lambda: self.server._ip_conns)
+        visitor[0] = owner
+        self.assertEqual(self.ask(), 200)
+        for _ in range(10):  # its own wrong guesses count as before
+            self.wait_until("its last request has ended", lambda: len(self.server._ip_conns) == 1)
+            self.assertEqual(self.ask(token="wrong"), 401)
+        self.wait_until("its last request has ended", lambda: len(self.server._ip_conns) == 1)
+        self.assertEqual(self.ask(), 429)
 
 
 if __name__ == "__main__":
