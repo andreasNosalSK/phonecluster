@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -30,6 +31,8 @@ from .compose_import import (
 )
 from .scaffold import RESERVED_CORE_PORTS, _atomic_write_profile, _resolve_apps_dir, collect_used_ports
 from .supervisor import HOSTS_ENV
+
+LOG = logging.getLogger("phonecluster.app_split")
 
 MAX_PARTS = 16
 MAX_COPIES = 8
@@ -611,13 +614,25 @@ def write_split(plan: Mapping[str, Any], *, apps_dir: Path | str | None = None, 
         if builtin.exists() or (custom.exists() and not overwrite):
             raise FileExistsError(f"a profile named '{profile['name']}' exists already; pick another --name"
                                   + ("" if builtin.exists() else " or pass --overwrite"))
-    saved = [write_imported_profile({"name": p["name"], "profile": p, "pinned": True}, apps_dir=apps_dir, overwrite=overwrite)
-             for p in plan["profiles"]]
-    if not stack:
-        return saved
-    path = base / "custom" / f"{stack['name']}.json"
-    _atomic_write_profile(base / "custom", path, json.dumps(stack, indent=2) + "\n")
-    return [*saved, path]
+    paths = [base / "custom" / f"{p['name']}.json" for p in everything]
+    before = {path: path.read_text(encoding="utf-8") if path.exists() else None for path in paths}
+    try:
+        for p in plan["profiles"]:
+            write_imported_profile({"name": p["name"], "profile": p, "pinned": True}, apps_dir=apps_dir, overwrite=overwrite)
+        if stack:
+            _atomic_write_profile(base / "custom", paths[-1], json.dumps(stack, indent=2) + "\n")
+    except Exception:
+        for path in sorted(paths, key=lambda path: before[path] is not None):  # new files first: a full disk needs the room
+            old = before[path]
+            try:
+                if old is None:
+                    path.unlink(missing_ok=True)
+                elif path.read_text(encoding="utf-8") != old:
+                    _atomic_write_profile(base / "custom", path, old)
+            except (OSError, ValueError) as exc:
+                LOG.warning("Could not put back %s: %s", path, exc)
+        raise
+    return paths
 
 
 __all__ = ["load_settings", "parse_env_text", "read_env_file", "split_compose", "write_split"]

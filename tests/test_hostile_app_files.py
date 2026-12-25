@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -178,6 +179,23 @@ class TestSavedProfiles(unittest.TestCase):
                 mock.patch("os.replace", side_effect=lambda src, dst: order.append(("replace", Path(dst).name))):
             self.catalog.import_profile(self.profile("game"))
         self.assertEqual(order, [("sync", True), ("replace", "game.json")])
+
+    def test_a_split_that_cannot_be_saved_leaves_everything_as_it_was(self) -> None:
+        plan = split_compose(parse_compose("services:\n  a: {image: 'example/a:1.0'}\n  b: {image: 'example/b:1.0'}\n"), name="shop", apps_dir=self.apps)
+        real = os.replace
+
+        def full(src, dst):
+            if Path(dst).name == "shop-b.json":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(src, dst)
+
+        for before in ({}, {"shop-a.json": json.dumps(self.profile("shop-a"))}):
+            with self.subTest(before=list(before)):
+                for name, text in before.items():
+                    (self.custom / name).write_text(text)
+                with mock.patch("os.replace", side_effect=full), self.assertRaises(OSError):
+                    write_split(plan, apps_dir=self.apps, overwrite=bool(before))
+                self.assertEqual({p.name: p.read_text() for p in self.custom.iterdir()}, before)
 
 
 if __name__ == "__main__":
