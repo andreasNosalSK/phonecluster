@@ -144,5 +144,44 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(srv._big_bodies, {})
 
 
+@unittest.skipUnless(workertls.find_openssl(), "needs openssl")
+class CertificateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name) / "tls"
+        old = workertls.ensure_worker_identity(self.dir)
+        self.old = old.fingerprint
+        state = WorkerState("n1", "worker", "tok-12345678", SafetyConfig(), health_provider=lambda: {},
+                            tls_fingerprint=self.old)
+        self.srv = WorkerHTTPServer(("127.0.0.1", 0), state, tls_dir=self.dir,
+                                    tls_context=workertls.build_server_context(old.cert_path, old.key_path))
+        self.addCleanup(self.srv.server_close)
+        self.assertEqual(self.srv.handle_tls_rotate({"action": "stage"})[0], 200)
+
+    def full_disk(self, action: str) -> None:
+        """The action fails between the two files."""
+        real, failed = worker._atomic_write_tls_file, []
+
+        def write(dest: Path, data: bytes, mode: int) -> None:
+            if dest == self.dir / workertls.CERT_FILENAME and not failed:
+                failed.append(1)
+                raise OSError(28, "No space left on device")
+            real(dest, data, mode)
+
+        with mock.patch.object(worker, "_atomic_write_tls_file", write):
+            self.assertEqual(self.srv.handle_tls_rotate({"action": action})[0], 500)
+
+    def test_a_failed_change_keeps_the_old_certificate_usable(self) -> None:
+        self.full_disk("activate")
+        self.assertEqual(workertls.load_worker_identity(self.dir).fingerprint, self.old)
+
+    def test_a_failed_way_back_keeps_the_current_certificate_usable(self) -> None:
+        self.assertEqual(self.srv.handle_tls_rotate({"action": "activate"})[0], 200)
+        new = self.srv.state.tls_fingerprint
+        self.full_disk("rollback")
+        self.assertEqual(workertls.load_worker_identity(self.dir).fingerprint, new)
+
+
 if __name__ == "__main__":
     unittest.main()

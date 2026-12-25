@@ -2043,6 +2043,23 @@ def _atomic_write_tls_file(dest: Path, data: bytes, mode: int) -> None:
         raise
 
 
+def _replace_tls_pair(cert_path: Path, key_path: Path, cert: bytes, key: bytes, build_context: Callable[[], Any]) -> Any:
+    """Write key and certificate and load them. When that fails, the old two return: one new and one old file
+    are useless together, and the Master could not reach the worker after its next start."""
+    old = [(p, p.read_bytes(), mode) for p, mode in ((key_path, 0o600), (cert_path, 0o644)) if p.is_file()]
+    try:
+        _atomic_write_tls_file(key_path, key, 0o600)
+        _atomic_write_tls_file(cert_path, cert, 0o644)
+        return build_context()
+    except Exception:
+        for path, data, mode in old:
+            try:
+                _atomic_write_tls_file(path, data, mode)
+            except (OSError, TLSIdentityError) as exc:
+                LOG.error("Could not put back %s: %s", path, exc)
+        raise
+
+
 def _read_regular_tls_bytes(path: Path) -> bytes:
     if path.is_symlink() or not path.is_file():
         raise TLSIdentityError(f"TLS artifact is missing or not a regular file: {path}")
@@ -2349,9 +2366,8 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
                         _atomic_write_tls_file(prev_dir / KEY_FILENAME, old_key_bytes, 0o600)
                         _atomic_write_tls_file(prev_dir / CERT_FILENAME, old_cert_bytes, 0o644)
                     # Swap active key & cert atomically, then build & hot-swap live SSLContext
-                    _atomic_write_tls_file(active_key, stg_key_bytes, 0o600)
-                    _atomic_write_tls_file(active_cert, stg_cert_bytes, 0o644)
-                    new_ctx = self._build_live_context(tls_dir, active_cert, active_key)
+                    new_ctx = _replace_tls_pair(active_cert, active_key, stg_cert_bytes, stg_key_bytes,
+                                                lambda: self._build_live_context(tls_dir, active_cert, active_key))
                 except Exception as exc:
                     return HTTPStatus.INTERNAL_SERVER_ERROR, {
                         "ok": False,
@@ -2409,9 +2425,8 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
             active_key = tls_dir / KEY_FILENAME
             try:
                 _private_dir(tls_dir)
-                _atomic_write_tls_file(active_key, prev_key_bytes, 0o600)
-                _atomic_write_tls_file(active_cert, prev_cert_bytes, 0o644)
-                restored_ctx = self._build_live_context(tls_dir, active_cert, active_key)
+                restored_ctx = _replace_tls_pair(active_cert, active_key, prev_cert_bytes, prev_key_bytes,
+                                                 lambda: self._build_live_context(tls_dir, active_cert, active_key))
             except Exception as exc:
                 return HTTPStatus.INTERNAL_SERVER_ERROR, {
                     "ok": False,
