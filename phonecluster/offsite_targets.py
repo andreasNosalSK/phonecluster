@@ -44,6 +44,7 @@ from .state_vault import MAX_REMOTE_ARCHIVE_BYTES, _atomic_write_bytes, _nearest
 MAX_OBJECT_BYTES = MAX_REMOTE_ARCHIVE_BYTES + 1024 * 1024
 OBJECT_PREFIX = "pcbackup1"  # every name this program writes starts with it
 _BLOCK = 256 * 1024
+_SEND_BLOCK = 64 * 1024  # http.client takes 8 KB otherwise, which is twice the work for a large upload
 _KEEP_FREE_BYTES = 64 * 1024 * 1024
 _REMOTE_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]*$")
 _SAFE_NAME_RE = re.compile(r"^" + OBJECT_PREFIX + r"[A-Za-z0-9._-]{1,200}$")
@@ -394,10 +395,10 @@ class S3Target:
         peers: list[str] = []
         conn: http.client.HTTPConnection
         if self.scheme == "https":
-            conn = _SafeWebhookHTTPSConnection(self.host, self.port, timeout=60, _pc_peer_out=peers,
+            conn = _SafeWebhookHTTPSConnection(self.host, self.port, timeout=60, _pc_peer_out=peers, blocksize=_SEND_BLOCK,
                                                context=self._ssl or ssl.create_default_context())
         else:
-            conn = _SafeWebhookHTTPConnection(self.host, self.port, timeout=60, _pc_peer_out=peers)
+            conn = _SafeWebhookHTTPConnection(self.host, self.port, timeout=60, _pc_peer_out=peers, blocksize=_SEND_BLOCK)
         try:
             conn.connect()
             if self.scheme == "http" and not _is_non_public_ip(ipaddress.ip_address(peers[-1])):
