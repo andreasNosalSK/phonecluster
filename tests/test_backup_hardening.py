@@ -305,6 +305,14 @@ class VaultTests(VaultFixture):
         self.assertTrue(self.vault.restore_snapshot(snap["snapshot_id"], restore_master=False)["ok"])
         self.assertEqual(self.restored["w2"], genuine)
 
+    def test_one_damaged_archive_does_not_stop_the_restore_of_the_other_phones(self):
+        snap = self.vault.create_pre_update_snapshot()
+        next((self.root / "backups").glob("*-w1.tar.gz")).write_bytes(b"damaged")
+        res = self.vault.restore_snapshot(snap["snapshot_id"], restore_master=False)
+        self.assertFalse(res["ok"])
+        self.assertIn("is not the one", res["workers"]["w1"]["error"])
+        self.assertEqual(list(self.restored), ["w2"])
+
     def test_a_damaged_list_of_snapshots_is_not_started_anew(self):
         self.vault.create_pre_update_snapshot()
         index = self.root / "state" / "snapshots_index.json"

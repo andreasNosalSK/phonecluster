@@ -2104,7 +2104,12 @@ class StateVault:
                 else:
                     if master_copy and Path(master_copy).is_file():
                         mc_p = Path(master_copy)
-                        payload["archive_b64"] = _prepare_bytes_for_restore(mc_p.read_bytes(), mc_p.name)
+                        try:
+                            payload["archive_b64"] = _prepare_bytes_for_restore(mc_p.read_bytes(), mc_p.name)
+                        except (ValueError, tarfile.TarError, EOFError, OSError) as exc:
+                            out["workers"][nid] = {"restored": False, "error": str(exc)}
+                            out["ok"] = False
+                            continue
                     elif storage_copy is not None:
                         snid, spath = storage_copy
                         s_node = node_map.get(snid)
