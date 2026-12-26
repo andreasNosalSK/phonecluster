@@ -9578,7 +9578,7 @@ document.getElementById('apps-catalog-grid').addEventListener('click', e => {
 const _appCards = new WeakMap();  // catalog entry -> its finished card, so filtering only moves cards around
 
 // Profiles that say what role they play in their description ("START HERE: ...") are ranked within a category.
-const APP_ROLE_RANK = [['START HERE', 0], ['RECOMMENDED', 0], ['ONE PHONE', 1], ['ALTERNATIVE', 2], ['ADD-ON', 3], ['STANDALONE', 4]];
+const APP_ROLE_RANK = [['START HERE', 0], ['RECOMMENDED', 0], ['ALL IN ONE', 1], ['ONE PHONE', 1], ['ALTERNATIVE', 2], ['ADD-ON', 3], ['STANDALONE', 4]];
 function _appRole(p) {
   const up = String(p.description || '').toUpperCase();
   return APP_ROLE_RANK.find(([label]) => up.startsWith(label)) || null;

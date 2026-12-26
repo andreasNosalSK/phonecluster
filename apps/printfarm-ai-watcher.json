@@ -47,7 +47,7 @@
       "env": { "PORT": "8180", "DATA_DIR": "/app/data" }
     },
     "tier2_debian": {
-      "apt": ["python3", "mosquitto-clients"],
+      "apt": ["python3"],
       "install_script": "scripts/apps/printfarm_fleet_ai.py",
       "workdir": "/srv/phonecluster/printfarm-ai-watcher",
       "start_cmd": "python3 /srv/phonecluster/printfarm-ai-watcher/printfarm_fleet_ai.py"

@@ -15,7 +15,7 @@ It uses only AndroidX, Jetpack Compose, Kotlin Coroutines, `java.net.HttpURLConn
   - **Phone Cards** displaying `Ready` / `Health unavailable` / `Offline` badges, USB / Wi-Fi active plane chips, CPU/load, RAM, temperature, and battery status. Tap any phone to inspect full diagnostics, **Cordon / Uncordon**, or toggle **No-Battery Mode**.
 - **Apps Tab** (`Deployed` | `Catalog`):
   - **Deployed**: inspect running services, ports, status, and trigger `Start` / `Stop` / `Restart` or 1-tap `Upgrade` when `/api/apps/upgrades` reports an available update.
-  - **Catalog**: live search and category filter chips across all 1,069 built-in homelab profiles (RAM, preferred tiers, architecture) with a 1-tap Deploy confirmation dialog.
+  - **Catalog**: live search and category filter chips across all 1,070 built-in homelab profiles (RAM, preferred tiers, architecture) with a 1-tap Deploy confirmation dialog.
 - **Ops Tab**:
   - **Cluster Self-Test**: trigger `Run Dry-Run` or `Run Full` (`/api/selftest`) and inspect per-step `PASS` / `FAIL` / `SKIP` results with fix hints.
   - **App Storage & Quotas**: live per-app volume usage bars and quota status badges (`/api/storage/volumes`).

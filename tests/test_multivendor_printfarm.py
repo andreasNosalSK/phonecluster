@@ -856,6 +856,7 @@ class TestPrintFarmChoices(unittest.TestCase):
     ROLES = {
         "unified-printfarm-stack": "START HERE",
         "printfarm-starter-stack": "ONE PHONE",
+        "printlab-complete-stack": "ALL IN ONE",
         "klipper-fleet-stack": "ALTERNATIVE",
         "bambu-local-farm-stack": "ALTERNATIVE",
         "fdm-monster": "ALTERNATIVE",
@@ -879,6 +880,20 @@ class TestPrintFarmChoices(unittest.TestCase):
             with self.subTest(addon):
                 overlap = {s["app"] for s in cat.get_profile(addon)["services"]} & farm_apps
                 self.assertEqual(overlap, set(), "deploying an add-on must not redeploy (or move) a farm app")
+
+    def test_the_hub_reaches_its_partners_after_they_moved_to_another_phone(self) -> None:
+        """The automatic search knows only the phones on which the apps ran when the hub was deployed."""
+        needs = {"SPOOLMAN_URL": "spoolman", "GO2RTC_URL": "go2rtc-camera-hub", "AIR_QUALITY_HUB_URL": "air-quality-ai-guardian"}
+        cat = AppCatalog()
+        for path in sorted((Path(__file__).resolve().parent.parent / "apps").glob("*.json")):
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if raw["type"] != "stack":
+                continue
+            services = {s["app"]: s.get("env") or {} for s in cat.get_profile(raw["name"])["services"]}
+            for key, app in needs.items():
+                if "printfarm-hub" in services and app in services:
+                    with self.subTest(stack=raw["name"], app=app):
+                        self.assertEqual(services["printfarm-hub"].get(key), f"http://{{{{service:{app}}}}}")
 
     def test_catalog_lists_roles_first(self) -> None:
         from phonecluster.dashboard import DASHBOARD_HTML

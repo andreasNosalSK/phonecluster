@@ -1,0 +1,69 @@
+{
+  "name": "printlab-complete-stack",
+  "type": "stack",
+  "category": "printfarm",
+  "tags": [
+    "printfarm",
+    "3dprinting",
+    "klipper",
+    "prusa",
+    "bambu",
+    "ai",
+    "spoolman",
+    "air-quality",
+    "mqtt",
+    "home-assistant",
+    "raspberry-pi-5",
+    "stack"
+  ],
+  "hardware_notes": "For a Raspberry Pi 5 or 2-3 phones, already connected: hub (8185), cameras (1984), Spoolman (7912), AI check (8181), air (8182), MQTT. Register your exhaust fan at the air hub; put the air sensor in the room, not in the enclosure.",
+  "description": "ALL IN ONE: the whole print lab: PrintFarm Hub, cameras, Spoolman, AI failure check, air safety with exhaust fan control, and Home Assistant over MQTT",
+  "services": [
+    {
+      "app": "mosquitto",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "go2rtc-camera-hub",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "spoolman",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-ai-node",
+      "env": {},
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "air-quality-ai-guardian",
+      "env": {
+        "HA_MQTT_DISCOVERY": "TRUE",
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "node": null,
+      "tier": null
+    },
+    {
+      "app": "printfarm-hub",
+      "env": {
+        "SPOOLMAN_URL": "http://{{service:spoolman}}",
+        "GO2RTC_URL": "http://{{service:go2rtc-camera-hub}}",
+        "AIR_QUALITY_HUB_URL": "http://{{service:air-quality-ai-guardian}}",
+        "MQTT_HOST": "{{service:mosquitto:host}}",
+        "MQTT_PORT": "{{service:mosquitto:port}}"
+      },
+      "node": null,
+      "tier": null
+    }
+  ]
+}

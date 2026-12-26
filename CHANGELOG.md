@@ -9,7 +9,7 @@ The first signed release. It turns spare phones into one small Linux cluster wit
 and the `pc` command. Nothing before it was published as a release.
 
 **Highlights**
-- **1,069 ready-made profiles** (379 apps and 690 stacks) in 15 categories, hardened, nearly all with a fixed image version.
+- **1,070 ready-made profiles** (379 apps and 691 stacks) in 15 categories, hardened, nearly all with a fixed image version.
 - **Easy setup:** one command for the Master, then `pc add` for each phone: Android, Ubuntu Touch, postmarketOS and other Linux phones.
 - **A web dashboard** made for old phones, and `pc btop` for the whole cluster in the terminal.
 - **Runs unattended:** scheduled and checked backups, automatic failover, battery, heat and power-cut protection, alerts on your phone.
@@ -22,7 +22,7 @@ and the `pc` command. Nothing before it was published as a release.
 from then on, trust the release key once: see [release keys](docs/release-keys/README.md).
 
 ### Added
-- **Native Android Companion app (`android/`):** Kotlin + Jetpack Compose + Material 3 app (`com.phonecluster.companion`, `minSdk=26`, zero third-party HTTP/JSON runtime dependencies) connecting to any Master over LAN, Tailscale HTTPS, or Emulator (`10.0.2.2:8080`) with instant Lock scrubbing, Fleet/Apps/Ops/Settings tabs, 1,069-profile catalog browsing, storage quotas, and self-test triggering. See [Android Companion guide](docs/ANDROID_COMPANION.md).
+- **Native Android Companion app (`android/`):** Kotlin + Jetpack Compose + Material 3 app (`com.phonecluster.companion`, `minSdk=26`, zero third-party HTTP/JSON runtime dependencies) connecting to any Master over LAN, Tailscale HTTPS, or Emulator (`10.0.2.2:8080`) with instant Lock scrubbing, Fleet/Apps/Ops/Settings tabs, 1,070-profile catalog browsing, storage quotas, and self-test triggering. See [Android Companion guide](docs/ANDROID_COMPANION.md).
 - **Per-app volume disk quotas (`pc storage-audit --volumes`, `GET /storage/volumes`, `GET /api/storage/volumes`):** symlink-safe bounded scanning across Tier 3/2/1 persistent app roots, parallel Master collection with graceful 404 skip on older workers, `over_quota` / `disk_low` items in **Needs attention**, and a Dashboard usage-bar card under **Apps**.
 - **Dashboard ops panel (`Settings → Cluster Self-Test, Benchmarks & Sensors`):** guarded background runners (`409` on concurrent run, auth + CSRF + `403` lockout) for `GET/POST /api/selftest`, `GET/POST /api/bench`, and sanitized `GET /api/sensors`, with Command Palette entries and full Lock scrubbing.
 - **See every backup of an app in the dashboard** (Apps → Backups & failover → See backups): which copies can be restored, which failed their check, were never checked or belong to an earlier installation, and which are offsite. The offsite place, its last copy and problems are shown there too, with a test button.
