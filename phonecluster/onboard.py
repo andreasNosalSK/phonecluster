@@ -37,8 +37,10 @@ Implements a single deterministic pipeline (`run_onboard`) covering:
 from __future__ import annotations
 
 import copy
+import glob
 import hashlib
 import hmac
+import http.client
 import inspect
 import ipaddress
 import json
@@ -49,18 +51,19 @@ import shlex
 import shutil
 import stat
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, Iterator, Optional, Sequence, Union
 
 from .auth import build_signed_auth_headers
 from .config import (
+    exclusive_file_lock,
     DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
     DEFAULT_WORKER_PORT,
@@ -2171,14 +2174,15 @@ def _find_local_checksums(directory: Path, apk_name: str) -> Optional[str]:
     return None
 
 
-def _http_fetch_bytes(url: str, *, http_opener: Optional[Any] = None, timeout: float = 30.0, max_bytes: int = 128 * 1024 * 1024) -> bytes:
+@contextmanager
+def _http_open(url: str, *, http_opener: Optional[Any] = None, timeout: float = 30.0, offset: int = 0) -> Iterator[Any]:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ValueError(f"Refusing non-HTTPS APK/release download URL: {url!r}")
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "PhoneCluster-Onboard/1.0", "Accept": "application/vnd.github+json"},
-    )
+    headers = {"User-Agent": "PhoneCluster-Onboard/1.0", "Accept": "application/vnd.github+json"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    req = urllib.request.Request(url, headers=headers)
     opener = http_opener if http_opener is not None else urllib.request.build_opener()
     with opener.open(req, timeout=timeout) as resp:
         if hasattr(resp, "geturl"):
@@ -2189,6 +2193,62 @@ def _http_fetch_bytes(url: str, *, http_opener: Optional[Any] = None, timeout: f
                     raise ValueError(
                         f"Refusing HTTPS->non-HTTPS redirect downgrade for {url!r} -> {final_url!r}"
                     )
+        yield resp
+
+
+def _http_download(
+    url: str,
+    part: Path,
+    *,
+    http_opener: Optional[Any] = None,
+    max_bytes: int = 128 * 1024 * 1024,
+) -> None:
+    """Download `url` to `part`. What an interrupted download left there is kept and continued, also by a later start.
+
+    The caller must compare the checksum: only that shows that all pieces belong to the same file.
+    """
+    attempts = 5
+    for attempt in range(1, attempts + 1):
+        fd = os.open(part, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "r+b") as fh:
+            offset = fh.seek(0, os.SEEK_END)
+            try:
+                with _http_open(url, http_opener=http_opener, timeout=30.0, offset=offset) as resp:
+                    headers = getattr(resp, "headers", None) or {}
+                    content_range = str(headers.get("Content-Range") or "")
+                    if offset and not (getattr(resp, "status", 200) == 206 and content_range.startswith(f"bytes {offset}-")):
+                        offset = 0  # this server sends the whole file again
+                        fh.seek(0)
+                        fh.truncate()
+                    length = str(headers.get("Content-Length") or "")
+                    size = offset
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise ValueError(f"Downloaded payload from {url} exceeded {max_bytes} byte limit")
+                        fh.write(chunk)
+                    if length.isdigit() and size < offset + int(length):
+                        raise ConnectionError(f"the connection ended after {size} bytes")
+                fh.flush()
+                os.fsync(fh.fileno())
+                return
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code == 416:  # nothing follows what is here: it is complete (the checksum will tell), or wrong
+                    return
+                if exc.code < 500 or attempt == attempts:
+                    raise
+            except (OSError, http.client.HTTPException) as exc:  # Wi-Fi dropped, or nothing arrived for 30 seconds
+                if attempt == attempts:
+                    raise OSError(f"the download stopped ({exc}). Run this again: it continues where it stopped") from exc
+        time.sleep(3.0)
+
+
+def _http_fetch_bytes(url: str, *, http_opener: Optional[Any] = None, timeout: float = 30.0, max_bytes: int = 128 * 1024 * 1024) -> bytes:
+    with _http_open(url, http_opener=http_opener, timeout=timeout) as resp:
         data = resp.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"Downloaded payload from {url} exceeded {max_bytes} byte limit")
@@ -2296,33 +2356,32 @@ def resolve_cached_apk(
         raise ValueError(f"Release for '{asset_name}' is missing a SHA-256 checksum asset; refusing unverified download.")
 
     checksums_text = _http_fetch_bytes(ck_url, http_opener=http_opener, timeout=20.0, max_bytes=512 * 1024).decode("utf-8", errors="replace")
-    apk_bytes = _http_fetch_bytes(dl_url, http_opener=http_opener, timeout=120.0)
-
     effective_cache.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{asset_name}.", suffix=".tmp", dir=str(effective_cache))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(apk_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if not verify_apk_sha256(tmp_path, checksums_text, asset_name):
-            raise ValueError(
-                f"SHA-256 checksum verification FAILED for downloaded APK '{asset_name}'; discarding file."
-            )
-        digest = _compute_file_sha256(tmp_path)
-        dest_apk = effective_cache / asset_name
-        if dest_apk.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink APK path: {dest_apk}")
-        os.chmod(tmp_path, 0o644)
-        os.replace(str(tmp_path), str(dest_apk))
+    dest_apk = effective_cache / asset_name
+    if dest_apk.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink APK path: {dest_apk}")
+    tmp_path = effective_cache / f".{asset_name}.part"
+    with exclusive_file_lock(effective_cache / ".download.lock"):  # two commands must not write one file together
+        if not verify_apk_sha256(dest_apk, checksums_text, asset_name):  # unless the other command has just finished it
+            for entry in effective_cache.glob(f".{glob.escape(asset_name.split('_', 1)[0])}_*.part"):
+                if entry.name != tmp_path.name:
+                    entry.unlink(missing_ok=True)  # an older version that will never be finished
+            try:
+                _http_download(dl_url, tmp_path, http_opener=http_opener)  # tens of MB: written as they arrive
+                if not verify_apk_sha256(tmp_path, checksums_text, asset_name):
+                    raise ValueError(
+                        f"SHA-256 checksum verification FAILED for downloaded APK '{asset_name}'; discarding file."
+                    )
+            except ValueError:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            os.chmod(tmp_path, 0o644)
+            os.replace(str(tmp_path), str(dest_apk))
+        digest = _compute_file_sha256(dest_apk)
         sidecar = effective_cache / f"{asset_name}.sha256"
         if not sidecar.is_symlink():
             sidecar.write_text(f"{digest}  {asset_name}\n", encoding="utf-8")
             os.chmod(sidecar, 0o644)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
     return {
         "ok": True,
@@ -3344,6 +3403,8 @@ def run_onboard(
                 if pkg_name in installed_pkgs and clean_apk_dir is None:
                     apk_results[app_kind] = {"ok": True, "already_installed": True, "package": pkg_name}
                     continue
+                if not is_dry_run:
+                    _emit(f"  Getting the {app_kind} app for the phone (downloaded once, then kept for the next phones)...")
                 apk_res = resolve_cached_apk(
                     app_kind,
                     abi=abi,

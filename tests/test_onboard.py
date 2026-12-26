@@ -609,6 +609,54 @@ class TestStage3TermuxSuiteAndScripts(unittest.TestCase):
             self.assertFalse((bad_cache / apk_name).exists())
             self.assertEqual(list(bad_cache.glob("*.tmp")), [])
 
+    def test_an_app_download_that_stops_is_continued(self) -> None:
+        name = "termux-app_v0.119.0+apt-android-7-github-debug_arm64-v8a.apk"
+        base = "https://github.com/termux/termux-app/releases/download/v0.119.0/"
+        apk = os.urandom(3_000_000)
+        rel = json.dumps({"assets": [{"name": n, "browser_download_url": base + n} for n in (name, "termux-app_sha256sums")]})
+
+        class Github:
+            """Drops the connection after `limit` bytes of the app; `resumes` is whether it understands Range."""
+
+            def __init__(self, limit: int, resumes: bool = True) -> None:
+                self.limit, self.resumes, self.sent = limit, resumes, []
+
+            def open(self, req, timeout: float = 30.0):
+                if not req.full_url.endswith(".apk"):
+                    text = rel if "api.github" in req.full_url else f"{hashlib.sha256(apk).hexdigest()}  {name}"
+                    return _FakeHTTPResponse(text.encode())
+                start = int(req.get_header("Range", "bytes=0-")[6:-1]) if self.resumes else 0
+                body = apk[start:start + self.limit]
+                self.sent.append((start, len(body)))
+                resp = _FakeHTTPResponse(body, status=206 if start else 200)
+                resp.headers = {"Content-Length": str(len(apk) - start)}
+                if start:
+                    resp.headers["Content-Range"] = f"bytes {start}-{len(apk) - 1}/{len(apk)}"
+                return resp
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("phonecluster.onboard.time.sleep"):
+            cache = Path(td)
+            (cache / ".termux-app_v0.118.0+github-debug_arm64-v8a.apk.part").write_bytes(b"old")
+            wifi = Github(500_000)
+            with self.assertRaisesRegex(OSError, "continues where it stopped"):
+                resolve_cached_apk("termux", cache_dir=cache, http_opener=wifi)
+            self.assertEqual([p.name for p in cache.glob(".*.part")], [f".{name}.part"], "the old version's part is gone")
+            better = Github(len(apk))
+            res = resolve_cached_apk("termux", cache_dir=cache, http_opener=better)
+            self.assertEqual(Path(res["path"]).read_bytes(), apk)
+            self.assertEqual(sum(n for _, n in wifi.sent + better.sent), len(apk), "a part was sent twice")
+            self.assertEqual(list(cache.glob(".*.part")), [])
+            # A server that always sends the whole file, and a part that belongs to something else.
+            Path(res["path"]).unlink()
+            (cache / f".{name}.part").write_bytes(b"x" * 1000)
+            res = resolve_cached_apk("termux", cache_dir=cache, http_opener=Github(len(apk), resumes=False))
+            self.assertEqual(Path(res["path"]).read_bytes(), apk)
+            Path(res["path"]).unlink()
+            (cache / f".{name}.part").write_bytes(b"x" * 1000)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                resolve_cached_apk("termux", cache_dir=cache, http_opener=Github(len(apk)))
+            self.assertEqual(list(cache.glob("*.apk")) + list(cache.glob(".*.part")), [])
+
     def test_select_termux_api_and_boot_assets(self) -> None:
         api_assets = [
             {"name": "termux-api-app_v0.51.0+github.debug.apk", "browser_download_url": "https://example.invalid/api.apk"},
